@@ -1,118 +1,103 @@
-//! A film that was begun at a level and is playing with no sound: the ladder that tries to give it
-//! one, and the one player a pin's film is ever begun again for.
+//! Audio guard: heals a film launched at a level that is playing with no sound.
 //!
-//! **The roads to a silent film are one page over** (see `playback_trace`): a launch that handed its
-//! player a level and a player that never opened a device from it look identical from this side of the
-//! process boundary, and the difference is only ever read off the player — `aid` for a track,
-//! `current-ao` and `audio-out-params` for an output, `audio-device` for the one that was asked for,
-//! and `volume` and `mute` for a player that has all of that and was told to be quiet. So this module
-//! asks the same six questions the trace asks, reads the same verdict out of them
-//! (`playback_trace::Verdict`), and then *does* something about it, which is the whole of what the
-//! trace is not for.
+//! Verdicts are `playback_trace::Verdict` values: the six mpv answers (`aid`, `audio-device`,
+//! `current-ao`, `audio-out-params`, `volume`, `mute`) plus one OS session look
+//! (`audio_session::look_and_cure`).
+//! - `NoTrack`: `aid == "no"` (a launch or resident given `--aid=no`; see `video_launch::AudioForm`).
+//!   No track means no Windows audio session. An absent `aid` is `Unanswered`, not `NoTrack` (see
+//!   `playback_trace::EngineAnswers::verdict`).
+//! - `NoDevice`: track selected, no real output opened (`current-ao` empty/absent/`null`, or
+//!   `audio-out-params` absent; see `playback_trace::EngineAnswers::an_output_opened`).
+//! - `Silent`: track + open output + player told to be quiet (`volume <= 0` or `mute == true`; see
+//!   `playback_trace::EngineAnswers::told_to_be_quiet`).
+//! - `SessionMuted`: player answers `Heard` but Windows' `ISimpleAudioVolume` for its pid is muted
+//!   (folded in by `audio_session::Seen::the_verdict_of`). WHY a separate road: two mute switches,
+//!   and the player sees only its own; a captured run had 2 of 18 players muted while mpv reported
+//!   `volume 94 mute no`, session `mixer 1.000`, `channels 1.000 1.000`.
 //!
-//! **The fourth road is not the player's at all, and it is asked at the same read.** A captured run
-//! proved it: two players of eighteen had a Windows audio session that was **muted** while mpv reported
-//! `volume 94 mute no` — two switches, and the player can see only its own — with that session's slider
-//! at `mixer 1.000` and its channels at `1.000 1.000`, so nothing a hand had moved was down. So every
-//! read this guard makes asks the machine as well as the player (`audio_session::look_and_cure`), on
-//! the same probe thread and straight after the six engine questions, and the answer comes back folded
-//! into the verdict: a player whose own answers are sound and whose session is still muted is
-//! `Verdict::SessionMuted`, and the mute is taken off there and then — **whether or not
-//! `RHP_PLAYBACK_TRACE` is set**, because the trace is the recorder and this is the fix. **No rung of
-//! this ladder is written for it**: the ladder's writes are the player's, and a player whose own
-//! answers are sound has nothing wrong with it.
+//! Session cure is not a ladder rung: `audio_session::look_and_cure` runs on the same probe thread,
+//! immediately after `playback_trace::ask_the_engine`, on every read and whether or not
+//! `RHP_PLAYBACK_TRACE` is set (the trace records, the cure fixes; see `audio_session`).
+//! `SetMute(false)` is written when `mute == true` unless `mixer` reads below `A_SLIDER_UP` (0.0005);
+//! a missing slider (`None`) still takes the mute off. A slider at ~0 is the user's hand and is left
+//! alone (`Cure::TurnedDown`, line `session turned down ... left alone`; `audio_session::the_warrant`).
+//! A guard-held level of 0 on mpv (`the_level_moved`) makes the warrant `Cure::Nothing`
+//! (`launched_without_audio`), so a still-muted session there is reported `SessionMuted` and left
+//! untouched (ffplay at 0 still warrants the cure).
+//! `the_step` maps `SessionMuted` to `Step::Nothing`: the ladder
+//! writes player properties only and this player's own answers are sound. FFmpeg's player gets no
+//! session look (no read-back to attach it to); a traced launch still logs its session line via
+//! `audio_session::watch_the_mixer`.
 //!
-//! **And a session muted with its slider at nothing is left exactly as it is**: that is a hand in
-//! Windows' own mixer, and putting it back would overwrite a deliberate setting — so it is written down
-//! (`session turned down … left alone`) and the film plays on as the user left it. The mute switch is
-//! taken as this app's business and the slider as the user's, which is the whole of the line the cure
-//! draws (see `audio_session`). **FFmpeg's player is given no look**: its ladder is a line on its own
-//! stream and it has no read-back to hang one on, so what a traced run writes about its session stays a
-//! line and nothing more (see `audio_session::watch_the_mixer`).
+//! Ladder (`the_step`), each rung at most once (`Spent`):
+//! 1. `NoTrack` -> `mpv_ipc::ask_for_a_track` (`set_property aid auto`): the launch's own road healed.
+//! 2. `NoDevice` -> `mpv_ipc::ask_for_an_audio_device` (`set_property audio-device auto`), which
+//!    makes mpv reload its audio output. CONTRACT: a first read of the `opening` shape (real driver
+//!    in `current-ao`, no `audio-out-params`;
+//!    `playback_trace::EngineAnswers::a_driver_with_no_params`) yields `Step::AskAgain` and spends
+//!    `spend.opening`; a second consecutive read of that shape earns the write. That shape is also a
+//!    player mid-open (548 ms after launch in a captured run), and reloading the output under a
+//!    player about to open it would be the guard's own fault. `aid=no` and `current-ao=null` are
+//!    answers, not mid-open: those rungs fire on the first read.
+//! 3. `Silent` -> re-assert `Guard::volume` via `mpv_ipc::set_volume` (which also asks `aid` back if
+//!    the player was launched audio-off) and then `mpv_ipc::set_muted(pid, false)`.
+//! 4. Not heard after the in-place rungs -> `Step::BeginAgain` when `Road::Pin` and `!spend.again`,
+//!    else `Step::GiveUp`. A pin relaunches at most once per player's life (`SPENT`):
+//!    `pin_playback::begin_the_pinned_film_again_for_its_sound` restarts at the pin's playhead and
+//!    existing pause state. The replacement launch is armed with `SPENT` (via `REBIRTH`): one read,
+//!    then `Heard`/`SessionMuted` or `GaveUp`.
 //!
-//! **The ladder, each rung taken at most once, and each rung entered on what the read-back said:**
+//! INVARIANT: `Guard::volume` is the level this app last *asked* this player for, not the launch
+//! level. `the_level_moved` updates it from app writes only. The guard's own `AskForALevel` write
+//! goes through `mpv_ipc::set_volume` while `tick` already holds the `GUARD` lock; recording it
+//! there would re-lock `GUARD` (deadlock) and feed the guard its own write. A hand-dragged player at
+//! `volume 0` keeps its track (`mpv_ipc::set_volume` only moves the property), so a stale launch
+//! level would make the level rung write the launch level back over the hand; with `asked == 0`,
+//! `video_launch::mpv_launched_without_audio` makes `verdict` return `Heard` and no rung fires.
 //!
-//! 1. `aid` is `no` or absent — a track asked back for with `set_property aid auto`, which is the
-//!    launch's own road healed: a film the level handed `--aid=no` has no track selected, and no
-//!    track is no session in Windows' Volume Mixer (see `video_launch::AudioForm`).
-//! 2. no output opened from the track that is selected — `set_property audio-device auto`, which
-//!    mpv answers by reloading its audio output, so a device that was refused while the film was
-//!    starting gets one more attempt at it. **It is written on the second read of that shape, not on
-//!    the first**: a driver named on `current-ao` with no `audio-out-params` beside it is also exactly
-//!    what a player half a second into its start looks like (see
-//!    `EngineAnswers::a_driver_with_no_params`), and an output reinitialised under a player that was
-//!    about to open it is the guard's own fault rather than the film's. `aid=no`, and a driver of
-//!    `null`, are answers and not a player mid-open, so each takes its rung on the first read.
-//! 3. neither heard, and the player says it is open — **the level this app last asked this player
-//!    for asserted again**, with the player's own `mute` taken off beside it (`Verdict::Silent`): a
-//!    track selected, an output open, and a player told to be quiet is a film that every other answer
-//!    calls sound. The level itself is written by the one function that owns it (`mpv_ipc::set_volume`),
-//!    so a player the launch gave no track to has it asked back for by the same line.
+//! Hover vs pin (`Road`): a hover ladder has the in-place rungs only (`Road::relaunches() == false`);
+//! the resident's player must not pay a cold relaunch (that wait is what `mpv_resident` saves). A
+//! pin that adopts a hover player flips the same guard to `Road::Pin` (`a_pin_took_it_over`, called
+//! by `pin_film_host::promote_the_hover_film_host`). Each serve re-arms a fresh ladder for the same
+//! pid: `reads = 0`, `wants_again = false`, `report = None`.
 //!
-//! **The level is the one that was last *asked* for, not the one the film began at** (see
-//! `the_level_moved`), because a hand moves it while the film plays and a level dragged to nothing is
-//! not a film to cure: mpv keeps the track at `volume 0`, so a pin silenced by hand reads exactly as
-//! one something else silenced, and the launch's level put back over the hand is the bug this seam
-//! closes. A level of nothing is the silence the setting chose, which the verdict already exempts.
-//! 4. neither heard — **one** new player, with the arguments, the second and the pause the one it
-//!    replaces had, and one read of that player. Then the ladder ends.
+//! Nothing fights the film: only audio properties are written, and the only player begun is the
+//! replacement at the second the pin's clock already says and its existing pause state; no pause
+//! toggle, no seek.
 //!
-//! **A ladder that ends is written once, and the last rung is the one written whole** (see
-//! `a_give_up`): a film that plays with no sound and that nothing could cure is the case there will be
-//! no reproducer for, so its ending carries the launch's form and the level it asked for, the six
-//! answers of the read that gave up, and the verdict they come to — one line with the whole of what is
-//! known about that player in it.
+//! FFmpeg's player (`Engine::Ffplay`): no pipe, so its ladder is one rung. A guarded launch pipes
+//! stderr and drains it (`player_logs::drain_a_players_errors`); a line matching `AUDIO_FAILURES`
+//! yields `Report::Spoke` -> `BeginAgain` once, then `GiveUp`. `guarded` excludes hover FFmpeg
+//! (`guarded(Ffplay, true, _) == false`), so `the_step_of_a_signature` ignoring `road` is safe. A
+//! launch with neither guard nor trace gets `Stdio::null` and no drain thread.
 //!
-//! **A hover's ladder is the in-place rungs and nothing else** (see `Road`): a hover is a film that
-//! comes and goes, its player is the resident's, and the wait a fresh player costs is the whole of
-//! what the resident exists to save — so a hover gives up where a pin begins a player again. A hover's
-//! per-serve reads are the whole of what there is to know about it, and they are the whole of what
-//! there is to know about any player: no film is put on a schedule.
+//! WHY no re-read schedule after `Heard`: a removed sparse schedule (+2/+4/+8 s, then every 10 s for
+//! the film's length) hunted a never-observed failure mode (heard at first read, silent later);
+//! every captured muted film was born muted and caught by the first read. Reads now come only from
+//! the arm, the ask-again rung, and reads caused by rungs (`aid`, `audio-device`, level, replacement
+//! read-back); every read also looks at the session.
 //!
-//! **Nothing here fights the film.** No pause is toggled, no seek is asked, and the only level written
-//! is the one this app last asked the player for, put back on a player silenced under it — and
-//! a film held by the handover's own pause is *begun again held* rather than resumed: the only things
-//! this module writes are the audio properties, and the only player it begins is a replacement at the
-//! second the pin's clock already says (see
-//! `pin_playback::begin_the_pinned_film_again_for_its_sound`).
+//! Ask-again (`Step::AskAgain`) is bounded by player readiness, not a wall clock:
+//! - `Verdict::Unanswered`: re-probe every `AUDIO_SETTLING` until the player says anything (`Heard`,
+//!   `SessionMuted`, `NoTrack`, `NoDevice`, `Silent`), up to `ASKS_OF_A_SILENT_PLAYER` re-asks
+//!   (`spend.asks`); then `Step::GiveUp`, whose line carries everything known (`a_give_up`).
+//! - `NoDevice` with `opening`: one spare read (rung 2).
 //!
-//! **FFmpeg's player has no pipe, so its ladder is one rung and it is the last one.** It can be told
-//! nothing, and it reports the device it could not open on the standard error this app used to throw
-//! away — so a launch it stands behind pipes that stream and drains it (see
-//! `player_logs::drain_a_players_errors`), and a line matching [`AUDIO_FAILURES`] in a launch this
-//! guard stands behind is one player begun again. Not two, and never for a line it did not see. A
-//! launch it does not stand behind is given `null` and no thread, the way every ordinary launch is.
+//! A healthy player is one read and done.
 //!
-//! **A player that answered `heard` is asked nothing further, and the sparse schedule that used to ask
-//! again is gone.** It sampled a pin's film at +2 s, +4 s and +8 s and then every ten seconds for as
-//! long as it played, for a failure mode that has never once been observed: a player heard at its first
-//! read that went silent later. Every muted film captured so far was **born** muted and caught by that
-//! first read, so the schedule bought a case that has not happened with a poll for the whole length of
-//! a film. **What reads a player now is the ladder and nothing else**: the one read [`AUDIO_SETTLING`]
-//! after it comes up, the ask-again rung, and every read the rungs themselves cause — after `aid`,
-//! after `audio-device`, after a level, and the read-back of a player begun in another's place. Each of
-//! those still asks the session, and each still cures a muted one.
+//! Guard end: `Finish::Heard`, `Finish::SessionMuted` or `Finish::GaveUp` traces one line and clears
+//! `GUARD`. `Step::BeginAgain` sets `spend.again` and `wants_again`; `tick` returns the path only on a
+//! tick with `may_begin_again` (caller `event_loop` passes `pin_swap_hold.is_none()`), after recording
+//! `REBIRTH` and clearing `GUARD`. `a_player_ended(pid)` clears `GUARD` for that pid; a probe waking
+//! after that or for another pid returns before reading (`still_watched`). `REBIRTH` is one slot
+//! taken by the next pin launch: same path -> `SPENT`, any other path -> `Spent::default`.
 //!
-//! **The one wait with more than one read behind it is the ask-again rung, and it is bounded by the
-//! player's own readiness rather than by a schedule.** A player is not ready at a wall clock: a 4 GB
-//! file off a slow disk can spend several seconds before mpv has created its audio client at all, and a
-//! player that has said nothing yet is exactly the player nobody can ask anything of. So it is asked
-//! again every [`AUDIO_SETTLING`] for as long as it says nothing, and not once more the moment it says
-//! **anything** — heard, no track, no device or silent (see `ASKS_OF_A_SILENT_PLAYER`) — and the cap
-//! that ends the asking is a give-up, which already carries everything known. A healthy player is still
-//! the one read it always was.
-//!
-//! **The guard ends where a read says so, and the reads end with it.** A give-up and a session the
-//! mixer would not unmute are written once and the player is let go of; `a_player_ended` clears the
-//! guard outright, and a probe that wakes to a guard that is not its own reads no pipe and reports
-//! nothing. The relaunch stays a player's own — **at most once in its whole life**, not once per
-//! episode (see `SPENT`) — so a device that is genuinely gone is never begun again for.
-//!
-//! **The loop never waits, and nothing here runs on it.** A player that has only just been begun has
-//! no pipe yet, and waiting for one is a wait no tick may pay (see `mpv_ipc::get_property_within`,
-//! which is bounded per question and only ever called from a thread). So a thread asks and leaves the
-//! answer where the tick finds it — the shape `playback_trace::watch_the_engine` and the log drain
-//! already have — and the tick is what writes, decides and asks for the player.
+//! ORDER/threading: the preview loop never waits. `arm` and rung writes spawn `spawn_probe`; the probe
+//! thread sleeps `AUDIO_SETTLING`, checks `still_watched(pid)`, asks `playback_trace::ask_the_engine`
+//! (six `mpv_ipc::get_property_within` calls, up to `AN_ANSWER_WAIT` each to open the pipe, then a
+//! bounded read), calls `audio_session::look_and_cure`, traces `audio_session::a_cure_line`, and
+//! stores `Report::Answers` under `GUARD`. `tick` runs on the preview loop and is the only
+//! writer/decider; it holds `GUARD` for the whole step.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -123,78 +108,68 @@ use super::playback_trace::note_playback_trace;
 use super::playback_trace::{EngineAnswers, Verdict};
 use super::video_launch::{AudioForm, Engine};
 
-/// How long a player is given before its sound is read, and before each read of it after that.
+/// Settling wait before a player's sound is first read and before every re-read.
 ///
-/// **No earlier, because the answer would be the guard's own invention**: a player that has only just
-/// been begun has not opened its device yet, and a verdict read off that gap is rung two invented by
-/// the guard itself. It is the same wait the trace gives a launch for the same reason, and a little
-/// longer — the trace is describing a film, and this is deciding what to do to one. It is also the
-/// wait before every ask-again read, because the thing an unanswered player needs is exactly this:
-/// more of the time it has not had yet (see `ASKS_OF_A_SILENT_PLAYER`).
+/// WHY: a just-begun player has not opened its device yet, and a verdict read in that gap invents
+/// rung 2 (`NoDevice`). Same purpose as the trace's `playback_trace::ENGINE_SETTING_UP` (350 ms),
+/// slightly longer because this decides what to do to the film rather than only recording it. Also
+/// the wait before each ask-again read: an unanswered player needs more of the time it has not had
+/// yet (see `ASKS_OF_A_SILENT_PLAYER`).
 const AUDIO_SETTLING: Duration = Duration::from_millis(500);
 
-/// **How many times a player that has answered nothing at all is asked again, and why the asking is
-/// bounded by the player rather than by a clock.** A player is not ready at a wall clock: a 4 GB file
-/// on a slow disk can take several seconds before mpv has created its audio client, and a guard that
-/// read such a player once, saw nothing, and gave up would never look at the session that client owns
-/// — the one mute nothing else in this app can see. So a player that has said nothing is asked again
-/// after another [`AUDIO_SETTLING`], and again, and the asking stops the moment it says **anything**:
-/// heard, no track, no device or silent. A healthy player is therefore still the one read it always
-/// was, and only a player that is not ready yet keeps being asked.
+/// Maximum re-asks of a player that has answered nothing at all (`Spent::asks` cap).
 ///
-/// Sixty asks, each of them a settling before the read and whatever the six questions themselves take,
-/// puts the last of them a little past half a minute after the player came up, and that is where the
-/// ladder gives up on it (see `a_give_up`): a film whose player never says anything is one nothing here
-/// can be done for, and the line it leaves carries everything that is known about it.
+/// WHY bounded by player readiness, not a wall clock: a 4 GB file on a slow disk can take seconds
+/// before mpv creates its audio client, and a guard that read once, saw nothing and gave up would
+/// never look at the session that client owns (the mute nothing else sees). So an `Unanswered`
+/// player is re-probed after each [`AUDIO_SETTLING`] until it answers anything (`Heard`,
+/// `SessionMuted`, `NoTrack`, `NoDevice`, `Silent`); a healthy player is still one read.
+///
+/// 60 re-asks x 500 ms settling = 30 s after the initial read, plus per-question pipe waits; then
+/// `Step::GiveUp` (`a_give_up` carries everything known). The arm read is not counted.
 const ASKS_OF_A_SILENT_PLAYER: u8 = 60;
 
-/// The lines FFmpeg's player writes when it could not open a sound device, and nothing else.
+/// Lowercased FFmpeg audio-device failure fragments; nothing else may trigger a relaunch.
 ///
-/// **Each one is a whole lowercased fragment of a line and none of them is a wildcard**, so a warning
-/// about anything else — a file that would not open, a decoder that fell back to software, a frame
-/// that was dropped — is not in this table and never begins a player again. That strictness is the
-/// point: the relaunch this table causes takes a picture off the screen for the moment it takes, so
-/// only a line that *is* an audio device's failure may ask for one.
+/// CONTRACT: `names_an_audio_failure` matches with `str::contains` on the `to_ascii_lowercase`d
+/// line — substring fragments, not whole-line matches or globs. A fragment matches inside a longer
+/// line (e.g. `failed to initialize audio` also matches `Failed to initialize audio filters!`).
+/// Other warnings (file open failure, decoder fallback, dropped frame) are absent and never
+/// relaunch. WHY strict: a false match burns the player's single relaunch (`SPENT`) and restarts
+/// the film.
 const AUDIO_FAILURES: [&str; 4] = [
-    // `Could not open audio device: <the driver's own error>`, which is what ffplay prints when
-    // SDL refused it — a device another player holds, or a driver that would not start.
+    // ffplay: `Could not open audio device: <driver error>` — SDL refused it (device held by
+    // another player, or a driver that would not start).
     "could not open audio device",
-    // SDL's audio subsystem failing before a device was ever asked for.
+    // SDL audio subsystem failed before a device was requested.
     "failed to initialize the sdl audio",
-    // FFmpeg's own initialisation of what it does with a soundtrack it has decoded.
+    // FFmpeg audio output initialisation failed.
     "failed to initialize audio",
-    // And the resampler's own spelling of the same refusal.
+    // Resampler spelling of the same refusal.
     "could not initialize audio",
 ];
 
-/// Whether a line is one of the failures [`AUDIO_FAILURES`] names, matched without a case and
-/// without a wildcard.
+/// Whether `line` contains any [`AUDIO_FAILURES`] fragment (ASCII case-insensitive).
 fn names_an_audio_failure(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
     AUDIO_FAILURES.iter().any(|failure| line.contains(failure))
 }
 
-/// Which launches the guard stands behind: **every film begun at a level** — on a pin's road for both
-/// players, and on a hover's for mpv alone — and no film whose level the launch itself resolved to
-/// nothing.
+/// Whether a launch is guarded: every film launched at a level — pin road for mpv and ffplay, hover
+/// road for mpv only — and no launch where the level itself means no audio.
 ///
-/// The form is the one rule both routes' arguments are built from (see
-/// `video_launch::launched_without_audio`): only mpv at a level of zero is given no track at all, so
-/// only that launch has no ladder to climb — FFmpeg's player keeps its track at every level and is
-/// turned down at the mixer (see `audio_session`), which is a silence that can still be a fault.
+/// `video_launch::launched_without_audio`: only mpv at volume 0 gets `--aid=no` (no ladder needed);
+/// ffplay keeps its track at every level and is turned down at the mixer (`audio_session`), so its
+/// silence at 0 is still guardable.
 ///
-/// **A hover is watched too, because the resident is the player a stale audio decision lives longest
-/// in**: one process handed file after file down a pipe, begun at whatever level the first hover had,
-/// with every per-file option `loadfile` re-applies — `--aid=no` among them — and a pipe that only
-/// asks the track back when the launch recorded the audio as off (see `mpv_resident` and
-/// `mpv_ipc::set_volume`). A hover's ladder is the in-place rungs and nothing else, which is what
-/// `Road` says and what `arm` records.
+/// WHY hovers are guarded: the resident is where a stale audio decision lives longest — one mpv
+/// process serves file after file, every `loadfile` re-applies per-file options (`--aid=no` among
+/// them), and `mpv_ipc::set_volume` only asks the track back when the launch recorded audio as off.
+/// Hover ladder = in-place rungs only (`Road::Hover`).
 ///
-/// **FFmpeg's player is the one launch a hover is still not guarded on**, and for a reason of its own:
-/// its ladder has no in-place rung at all — it can be told nothing — so a hover's guard on it could
-/// only ever give up, and a hover that is piped and drained for nothing is the ordinary hover this app
-/// has always made (see `video_playback`, which pipes its errors on exactly the launches that are
-/// guarded).
+/// WHY hover + Ffplay is excluded: ffplay has no in-place rung (nothing can be told to it); its
+/// only rung is a relaunch (`the_step_of_a_signature`), which is a pin's. `video_playback` pipes
+/// and drains stderr only on launches that are guarded or traced.
 pub(super) fn guarded(engine: Engine, for_a_hover: bool, volume: u32) -> bool {
     if super::video_launch::launched_without_audio(engine, volume) {
         return false;
@@ -202,17 +177,15 @@ pub(super) fn guarded(engine: Engine, for_a_hover: bool, volume: u32) -> bool {
     engine == Engine::Mpv || !for_a_hover
 }
 
-/// Which road armed the guard, and the whole of the difference between them: a pin's film may be
-/// begun again at the end of the ladder and is watched once it was heard, and a hover's may not.
+/// Which road armed the guard; the only behavioral difference is whether a relaunch rung exists.
 ///
-/// **The two are one guard and one set of questions**, so the difference is a value on the guard rather
-/// than a second ladder: what a read said, what has been spent and what a probe is asked are all the
+/// Both roads share one guard and one question set: read result, `Spent` and probe inputs are the
 /// same facts on either road (see `the_step`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Road {
-    /// A pin's own film: cured in place, and begun again once.
+    /// Pin film: cured in place, may be begun again once.
     Pin,
-    /// A hover's film, on a cold launch or on the resident's serve: cured in place, and then left.
+    /// Hover film (cold launch or resident serve): cured in place, then left as is.
     Hover,
 }
 
@@ -222,7 +195,7 @@ impl Road {
         self == Self::Pin
     }
 
-    /// The word a line about the guard names the road by.
+    /// Trace word for the road.
     fn word(self) -> &'static str {
         match self {
             Self::Pin => "pin",
@@ -231,32 +204,31 @@ impl Road {
     }
 }
 
-/// What a guard has already spent of its ladder, so that no rung is taken twice (see `the_step`).
+/// Rungs a guard has already spent, so no rung is taken twice (see `the_step`).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct Spent {
-    /// **How many times a player that has answered nothing at all has been asked again** (see
-    /// `ASKS_OF_A_SILENT_PLAYER`) — the read the arming began is not one of them: the counter the cap is
-    /// read from, and the one thing that stops a player which never speaks from being asked for ever. A
-    /// player that answers anything spends none of them; the ladder takes the rung that answer earned.
+    /// Re-asks spent on a player that has answered nothing at all (see `ASKS_OF_A_SILENT_PLAYER`);
+    /// the arming read does not count. Read against the cap by `the_step`; incremented in `tick`
+    /// only when the read's verdict is `Verdict::Unanswered`.
     asks: u8,
-    /// The second read a player that named a driver with nothing playing through it is given, which
-    /// is the shape a player still opening its output has as readily as a silent film does: the
-    /// output is not reloaded under a player that may be about to open it (see
-    /// `EngineAnswers::a_driver_with_no_params`).
+    /// Whether the one spare read for the `opening` shape (`NoDevice` with a real driver in
+    /// `current-ao` and no `audio-out-params`) has been spent; a second consecutive read asks for
+    /// the device (see `EngineAnswers::a_driver_with_no_params`). Set in `the_step_of_a_read`.
     opening: bool,
-    /// `aid` asked back for.
+    /// `aid auto` asked back.
     track: bool,
-    /// `audio-device` handed `auto`.
+    /// `audio-device auto` written.
     device: bool,
-    /// The level the launch asked for, asserted again, with the player's own mute taken off beside it.
+    /// Guard-held level re-asserted via `mpv_ipc::set_volume`, with `mpv_ipc::set_muted(false)`
+    /// beside it.
     level: bool,
-    /// The one player begun again.
+    /// The one relaunch spent.
     again: bool,
 }
 
-/// Every rung spent, the second look included: what a player begun in place of one whose own ladder had
-/// reached its last rung is handed — **one read, and then nothing**, whichever way that read goes — so
-/// that a film with no device at all is not begun again for ever (see `the_rebirth_of`).
+/// Every rung spent, `opening` included: the arm state handed to a replacement player (via
+/// `REBIRTH`) so it gets exactly one read — `Heard`/`SessionMuted` ends it, any fault gives up —
+/// and a film with no device is never relaunched forever (see `the_rebirth_of`, `the_step`).
 const SPENT: Spent = Spent {
     asks: ASKS_OF_A_SILENT_PLAYER,
     opening: true,
@@ -266,131 +238,128 @@ const SPENT: Spent = Spent {
     again: true,
 };
 
-/// What a player has said, and no tick has read yet.
+/// What a player has said and no tick has read yet.
 enum Report {
-    /// The six answers an mpv gave, and what the machine's own look at its session came to (see
-    /// `playback_trace::ask_the_engine` and `audio_session::look_and_cure`).
+    /// Six mpv answers plus the machine's session look (`playback_trace::ask_the_engine`,
+    /// `audio_session::look_and_cure`).
     ///
-    /// **The look is boxed because a traced one carries a session's whole identity and the sessions
-    /// beside it** (see `audio_session::Seen`), which is several strings and a list against the six
-    /// answers' own — and this slot is held under a lock between a probe and a tick, so what it costs to
-    /// hold is a line rather than an allocation per read.
+    /// `seen` is boxed: `Seen` carries session identity strings and neighbours beside the six
+    /// answers, and this slot sits in `GUARD` between probe and tick.
     Answers {
         answers: EngineAnswers,
         seen: Box<Seen>,
     },
-    /// A line FFmpeg's player wrote that is one of its audio failures (see `AUDIO_FAILURES`).
+    /// An FFmpeg stderr line matching `AUDIO_FAILURES`.
     Spoke,
 }
 
 /// One rung of the ladder, or an end of it (see `the_step`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
-    /// Heard, so there is nothing left to do — or a report this guard has nothing to say about.
+    /// `Heard` / `SessionMuted`, or a report this guard has nothing to say about.
     Nothing,
-    /// Ask the player the same six questions once more, and write no property at all.
+    /// Re-ask the six questions once more; no property written.
     AskAgain,
-    /// `aid` back to `auto`: the launch's own road.
+    /// `aid` back to `auto` (the launch's own road).
     AskForATrack,
-    /// `audio-device` back to `auto`, which makes mpv reload its audio output.
+    /// `audio-device` back to `auto`; mpv reloads its audio output.
     AskForADevice,
-    /// The level the launch asked for, asserted again, and the player's own mute taken off.
+    /// Re-assert `Guard::volume` and take mpv's own `mute` off.
     AskForALevel,
-    /// One new player, at the end of the ladder.
+    /// One new player at the end of the ladder (pin road only).
     BeginAgain,
-    /// Nothing left to try, and the film plays on as it is.
+    /// Nothing left to try; the film plays on as it is.
     GiveUp,
 }
 
-/// What a tick has decided the guard ends with, and the read that decided it.
+/// How a tick's ladder ended, with the read that ended it.
 ///
-/// **The last rung is the one ending written down whole**, so it carries the answers it was reached
-/// on: a film nothing could cure is the one case there will be no reproducer for, and the two words
-/// `gave up` on their own say nothing about which road ended there (see `a_give_up`).
+/// The give-up ending is written whole with its answers: a film nothing could cure has no reproducer,
+/// and `gave up` alone would not say which road ended there (see `a_give_up`).
 enum Finish {
-    /// The player was heard: the line a healthy film's ladder ends on.
+    /// Player heard: traces `audio guard heard pid {pid}`.
     Heard,
-    /// **A player whose own answers are sound and whose session is still muted**: a hand at the mixer's
-    /// slider, or a mute the mixer would not take off. There is nothing left to do to the player — the
-    /// session's own line was written where it was found (see `Verdict::SessionMuted`) — so this is the
-    /// end of the ladder, and it says which of the two it ended on rather than reading as sound.
+    /// Player's own answers sound, Windows session still muted: the mixer refused the unmute
+    /// (`Cure::Refused`), a mute at a near-zero slider was left alone (`Cure::TurnedDown`), or the
+    /// mute was not warranted (`Cure::Nothing`, e.g. mpv guard-held level 0;
+    /// `audio_session::the_warrant`). The read-back already carries `verdict session-muted` plus the
+    /// session clause, and a refused/turned-down cure wrote its own line at the look
+    /// (`audio_session::a_cure_line`); this end traces `audio guard session-muted pid {pid}`, not
+    /// `heard`.
     SessionMuted,
-    /// Nothing left to try, and the six answers the last read gave — `None` for the player whose
-    /// only answer was a line on its own stream.
+    /// Nothing left to try, with the six answers of the last read — `None` for FFmpeg's stream-only
+    /// answer (`a_give_up` writes `verdict spoke`).
     GaveUp(Option<EngineAnswers>),
 }
 
-/// The one player under the guard: what it was begun at, what has been tried, and what it has said.
+/// The one player under guard: launch facts, spent rungs, and last read.
 struct Guard {
-    /// The player this guard is armed for, which is the only one its reports are taken from.
+    /// Player pid; only reports and events matching this pid act on the guard.
     pid: u32,
-    /// The film it is showing, which is what a relaunch is asked about and what a replacement is
-    /// recognised by (see `the_rebirth_of`).
+    /// Film being shown; key for the relaunch path returned by `tick` and the `REBIRTH` match.
     path: PathBuf,
-    /// Which player it is, because the two have different ladders.
+    /// Player engine; mpv and ffplay have different ladders.
     engine: Engine,
-    /// Which road armed it, because the two roads end differently (see `Road`).
+    /// Road that armed the guard (see `Road`).
     road: Road,
-    /// **The level this app last asked this player for**: the launch's to begin with, and then
-    /// whatever a hand moved it to (see `the_level_moved`). It is what a `Silent` player is taken back
-    /// up to, and it is the level the verdict is read against — a level of nothing being the silence
-    /// the setting chose rather than a film to cure — and it is not the level the player reports, which
-    /// is the fact the verdict was read from (see `playback_trace::EngineAnswers::told_to_be_quiet`).
+    /// Level this app last asked this player for: launch level, then updated by `the_level_moved`
+    /// (see `Verdict::Silent`). What `AskForALevel` re-asserts and what `verdict` is read against
+    /// (0 -> `Heard` via `video_launch::mpv_launched_without_audio`). Not the player's reported
+    /// volume (see `playback_trace::EngineAnswers::told_to_be_quiet`).
     volume: u32,
-    /// **What the launch gave this player, in the words the launch line writes it in**: `aid=no` or
-    /// `-an`, or the level with the gain measured for the file folded into it (see
-    /// `video_launch::AudioForm`). It is read once, at the arming, where the level and the gain are
-    /// both in hand — so that the line a give-up writes says what was *asked* of the player rather
-    /// than what a later read guesses at (see `a_give_up`).
+    /// Launch form in `playback_trace::a_launch` words: `aid=no` / `-an`, or level+gain
+    /// (`video_launch::AudioForm`). Built once at arm time while level and gain are in hand, so
+    /// `a_give_up` reports what was asked rather than what a later read guesses.
     form: String,
     spend: Spent,
-    /// What the thread last read, and no tick has acted on.
+    /// Last probe report not yet consumed by `tick`.
     report: Option<Report>,
-    /// Whether the ladder has decided on its last rung and no tick has begun that player yet. A tick
-    /// with a picture changing hands under it leaves this standing rather than spending the rung,
-    /// which is why it is a flag and not the return value of one call (see `tick`).
+    /// `Step::BeginAgain` decided (`spend.again` already set) but no tick has launched the replacement
+    /// yet. A tick with `may_begin_again == false` (pin picture swapping; caller `event_loop` passes
+    /// `pin_swap_hold.is_none()`) leaves it standing; while set, `tick` consumes no report.
     wants_again: bool,
-    /// How many read-backs this player has had: what the trace lines are numbered by, so a run of
-    /// them reads in the order they happened.
+    /// Read-backs taken from this player; `tick` increments before writing the read-back line, whose
+    /// trace numbering this is.
     reads: u8,
 }
 
 impl Guard {
-    /// **A pin that has taken this player over is the pin's from here**, whatever road armed the guard:
-    /// the process and the reads already taken from it do not change, and the rungs a hover may never
-    /// take are a pin's to take (see `a_pin_took_it_over` and `the_step`).
+    /// Switch the guard to `Road::Pin` when a pin adopts this player, whatever road armed it.
+    /// Player, reads and `Spent` stay; only the allowed rungs change (relaunch becomes legal; see
+    /// free fn `a_pin_took_it_over` and `the_step`).
     fn a_pin_took_it_over(&mut self) {
         self.road = Road::Pin;
     }
 }
 
-/// **One guard, because there is one player on screen.** Every road that begins a film for a pin
-/// arms this, so the newest launch is the one watched and a player that has been replaced is not
-/// asked anything more.
+/// The single armed guard for the one guarded player on screen.
+///
+/// CONTRACT: the newest `arm` replaces the slot; only events matching `Guard::pid` act on it
+/// (`report`, `still_watched`, `the_level_moved`, `a_pin_took_it_over`, `a_player_ended`). A probe
+/// for a replaced pid returns at `still_watched`; a same-pid serve re-arms a fresh guard.
 static GUARD: Mutex<Option<Guard>> = Mutex::new(None);
 
-/// The player whose relaunch the ladder has just spent, and the file it was showing.
+/// Relaunch record: film path the ladder just spent `BeginAgain` for, consumed by the next pin
+/// launch.
 ///
-/// It is one slot and it is consumed by the very next launch, because a player begun again is a
-/// launch like any other and is armed like any other: without it, the replacement would start at the
-/// top of the ladder and a film with no device at all would be begun again once per probe, for ever.
-/// A record nothing consumes — a relaunch the pin declined, because it had already walked off the
-/// film — is cleared by the next launch, which is the chain having ended.
+/// CONTRACT: one slot; `the_rebirth_of` takes it and arms the next pin guard with `SPENT` iff the
+/// launched path matches, else `Spent::default()`. Without it the replacement would start at the top
+/// of the ladder and a device-less film would relaunch forever.
+/// GOTCHA: if `pin_playback::begin_the_pinned_film_again_for_its_sound` declines the relaunch,
+/// nothing clears the slot here; it persists until the next pin launch and matches it if the path is
+/// the same. A hover launch never eats it (`the_spend_for` returns `Spent::default()` without
+/// taking the slot).
 static REBIRTH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Arm the guard for a player this app has just begun, where that player is one it stands behind
-/// (see `guarded`).
+/// Arm the guard for a player this app just begun, when `guarded` says it is watched.
 ///
-/// **Once per launched player**, which is the arming being here and not in the tick: what is watched
-/// is what was begun, and a player this app did not begin is nobody's to heal.
+/// Once per launched player: arming here (not in `tick`) means only players this app begun are
+/// watched. Replaces `GUARD` under the lock, traces the arm line, and for mpv spawns `spawn_probe`.
 ///
-/// **A hover's serve arms it as well, and a serve is a new episode of the same pid**: the resident is
-/// handed one file after another, so what the serve before it spent belongs to that file — the ladder
-/// is armed whole again, with no read counted and nothing heard yet. That reset is the arming itself
-/// rather than a second step, because a guard is never carried across a file: a probe of the serve
-/// before it reports to nothing (see `report`), and the pin's `REBIRTH` record — the one thing that is
-/// carried, and only from a relaunch to the player begun in its place — is not a hover's to spend (see
-/// `the_spend_for`).
+/// A hover serve re-arms the same pid as a new episode: fresh ladder (`reads = 0`, `wants_again =
+/// false`, `report = None`), so nothing of the previous file is carried. `REBIRTH` is pin-only and a
+/// hover never takes it (see `the_spend_for`). A probe of the previous serve finds the newer guard
+/// for the same pid and reads with its level.
 pub(super) fn arm(
     pid: u32,
     path: &Path,
@@ -420,20 +389,18 @@ pub(super) fn arm(
         if spend == SPENT { "spent" } else { "whole" },
     );
 
-    // A player with a pipe is asked what it did with the sound; FFmpeg's player has none, and is read
-    // off its own stream instead (see `a_players_line`).
+    // mpv has a pipe to ask; FFmpeg's player has none and is read off its drained stderr instead
+    // (see `a_players_line`).
     if engine == Engine::Mpv {
         spawn_probe(pid);
     }
 }
 
-/// The guard one launch arms: the player, the road it was begun on, the level it was asked for, and a
-/// ladder that starts at its top.
+/// Build the guard one launch arms, with a ladder from its top unless `the_spend_for` hands on spent
+/// rungs (pin replacement only).
 ///
-/// **A serve is a new episode of the same pid, so nothing of the one before it is carried**: no read is
-/// counted and no relaunch is waiting for a tick — only the rungs are handed on, and only ever within
-/// one player's life (see `the_spend_for`). That is the whole of the reset a serve gets, and it is the
-/// arming rather than a second step: a guard built here has nothing of any other file in it.
+/// A serve is a new episode of the same pid: `reads = 0`, `wants_again = false`, `report = None`;
+/// only `spend` can be inherited, and only within one player's life.
 fn the_guard_a_launch_arms(
     pid: u32,
     path: &Path,
@@ -448,8 +415,8 @@ fn the_guard_a_launch_arms(
         engine,
         road,
         volume,
-        // The same call the launch's own line is built from, so that a give-up cannot say the
-        // player was handed anything other than what it was handed (see `playback_trace::a_launch`).
+        // Same call the launch line is built from, so a give-up cannot misstate what the player
+        // was handed (see `playback_trace::a_launch`).
         form: AudioForm::of(engine, volume, gain).word(engine),
         spend: the_spend_for(road, path),
         report: None,
@@ -458,12 +425,11 @@ fn the_guard_a_launch_arms(
     }
 }
 
-/// What a guard is handed of the ladder: every rung, unless the player it is watching was begun in
-/// place of one whose own ladder had already reached the last rung.
+/// Spent rungs the guard of this launch starts with.
 ///
-/// **A hover reads no record at all**, which is more than spending none of it: the `REBIRTH` slot is
-/// emptied by whoever reads it, so a serve that read a pin's relaunch record would end a chain that no
-/// file of its own had begun (see `the_spend_on`).
+/// Hover: always `Spent::default()`, and `REBIRTH` is not touched — reading it consumes the slot, so
+/// a serve must not read a pin's pending relaunch record (see `the_spend_on`).
+/// Pin: `the_spend_on(road, the_rebirth_of(path))`.
 fn the_spend_for(road: Road, path: &Path) -> Spent {
     match road {
         Road::Hover => Spent::default(),
@@ -471,13 +437,11 @@ fn the_spend_for(road: Road, path: &Path) -> Spent {
     }
 }
 
-/// The rule [`the_spend_for`] asks, with the record passed in rather than taken, so that it can be
-/// answered without one.
+/// Pure Pin/Hover rule behind `the_spend_for` (record passed in so tests can call it without
+/// `REBIRTH`): `Pin -> recorded`, `Hover -> Spent::default()`.
 ///
-/// **A hover spends nothing it did not spend on its own file.** The record is a pin's relaunch handed to
-/// the player begun in its place, and the hover road never begins one: a serve that took it would
-/// inherit rungs a film it never replaced had already used, and a hover whose audio went stale would be
-/// left with no cure at all.
+/// A hover spends nothing on a pin's record: a hover never relaunches, so it must not inherit rungs
+/// spent by another film's relaunch or it would be left with no cure at all.
 fn the_spend_on(road: Road, recorded: Spent) -> Spent {
     match road {
         Road::Pin => recorded,
@@ -485,14 +449,14 @@ fn the_spend_on(road: Road, recorded: Spent) -> Spent {
     }
 }
 
-/// What a guard is handed of the ladder: every rung, unless the player it is watching was begun in
-/// place of one whose own ladder had already reached the last rung.
+/// Take the `REBIRTH` slot (consumed by this read) and compare its path with `path` via
+/// `the_spend_of`: same film -> `SPENT`, absent or another film -> `Spent::default()`.
 fn the_rebirth_of(path: &Path) -> Spent {
     let recorded = REBIRTH.lock().ok().and_then(|mut slot| slot.take());
     the_spend_of(recorded.as_deref(), path)
 }
 
-/// The rule the record above is read by, on its own so that it can be answered without the record.
+/// Pure path rule behind `the_rebirth_of`: same path -> `SPENT`, anything else -> `Spent::default()`.
 fn the_spend_of(recorded: Option<&Path>, path: &Path) -> Spent {
     if recorded == Some(path) {
         SPENT
@@ -501,16 +465,15 @@ fn the_spend_of(recorded: Option<&Path>, path: &Path) -> Spent {
     }
 }
 
-/// Ask the player what it did with the sound, on a thread of its own.
+/// Ask the player what it did with the sound, on a dedicated `audio-guard` thread.
 ///
-/// **Never on the preview loop** (see the module note). The thread waits, asks, and leaves the answer
-/// where the tick finds it (see `report`); the wait is the settling above plus the patience one
-/// question is offered a pipe that is not there yet.
+/// ORDER: sleep `AUDIO_SETTLING`, check `still_watched(pid)` (return without reading if the guard is
+/// gone or for another pid), `playback_trace::ask_the_engine` (six questions, each offered
+/// `AN_ANSWER_WAIT` to open the pipe then a bounded read), `audio_session::look_and_cure`, trace
+/// `audio_session::a_cure_line`, store `Report::Answers` via `report`.
 ///
-/// **A probe whose player is no longer this guard's asks nothing at all**: a thread that was asleep
-/// when the film ended wakes to a guard that has been cleared (see `a_player_ended`) and reads no pipe
-/// for a process that is not there. Nothing is retried: a read is only ever begun by the arming or by
-/// a rung, and a guard that has let its player go begins neither.
+/// Never on the preview loop (module note). Nothing is retried in-thread: another read only comes
+/// from an arm or from a rung spawning a new probe.
 fn spawn_probe(pid: u32) {
     let _ = std::thread::Builder::new()
         .name("audio-guard".to_string())
@@ -521,13 +484,10 @@ fn spawn_probe(pid: u32) {
             };
             let answers = super::playback_trace::ask_the_engine(pid);
 
-            // **And the machine, on this same thread and straight after the player**. The session
-            // Windows has for this pid is looked at here, at no other time and for no player that is
-            // not this guard's — the read-back is the one cadence either of them has, so a looked-at
-            // session costs a walk of the mixer per read and nothing else (see `audio_session`). The
-            // look is made whether or not the trace is asked for, because the trace is the recorder
-            // and the cure is the fix; what it came to goes back with the answers, so the tick reads
-            // one report rather than two.
+            // GOTCHA: the OS session look runs on this same thread straight after the six engine
+            // questions, on every read and whether or not `RHP_PLAYBACK_TRACE` is set (trace =
+            // recorder, cure = fix; see `audio_session::look_and_cure`). One walk of the mixer per
+            // read; its result rides back in the same report as the answers.
             let seen = super::audio_session::look_and_cure(pid, asked, engine);
             if let Some(line) = super::audio_session::a_cure_line(pid, &seen) {
                 note_playback_trace!("{line}");
@@ -543,15 +503,12 @@ fn spawn_probe(pid: u32) {
         });
 }
 
-/// The level the guard is still holding this player to, and which player it is, where this player is
-/// still the one it guards (see `spawn_probe`).
+/// `(volume, engine)` of the guard holding `pid`, or `None` when no guard holds it (see
+/// `spawn_probe`).
 ///
-/// **The level comes back with the answer**, because it is the half of the session rule that says a
-/// launch begun without audio is never cured — and so does the engine, because which launch that is
-/// depends on the player: only mpv at zero is given no track (see
-/// `video_launch::launched_without_audio`). A serve re-arms this guard for the same pid at the level
-/// of its new file, so a probe that carried the level it was begun at would heal a silence the
-/// setting chose (see `audio_session::the_warrant`).
+/// The current guard's level is returned, not the arm-time one: a same-pid serve re-arms the level
+/// of its new file, and `audio_session::the_warrant` must judge the session against that level and
+/// engine (`video_launch::launched_without_audio`), or it would cure a silence the setting chose.
 fn still_watched(pid: u32) -> Option<(u32, Engine)> {
     GUARD
         .lock()
@@ -561,7 +518,9 @@ fn still_watched(pid: u32) -> Option<(u32, Engine)> {
         .map(|guard| (guard.volume, guard.engine))
 }
 
-/// Note what a player said, where the guard is that player's, and answer whether it was.
+/// Store `what` as the guard's unread report iff the guard holds `pid`; returns whether stored.
+/// CONTRACT: overwrites any previous unread report; `false` (and the report is dropped) when no
+/// guard is armed or it holds another pid.
 fn report(pid: u32, what: Report) -> bool {
     let Ok(mut slot) = GUARD.lock() else {
         return false;
@@ -575,11 +534,11 @@ fn report(pid: u32, what: Report) -> bool {
     }
 }
 
-/// One line FFmpeg's player wrote on its own error stream, read by the thread that drains it.
+/// One FFmpeg stderr line from `player_logs::drain_a_players_errors`: if it matches `AUDIO_FAILURES`
+/// and `report(pid, Report::Spoke)` lands, traces the signature line.
 ///
-/// **The signature list is deliberately short** (see `AUDIO_FAILURES`): what this costs a run that
-/// matches is a picture taken off the pin for the moment a player takes to open the file, so only a
-/// line that is a device's failure may ask for one.
+/// Strict match only (see `AUDIO_FAILURES`): a false match burns the player's single relaunch
+/// (`SPENT`) and restarts the film.
 pub(super) fn a_players_line(pid: u32, line: &str) {
     if !names_an_audio_failure(line) {
         return;
@@ -589,14 +548,13 @@ pub(super) fn a_players_line(pid: u32, line: &str) {
     }
 }
 
-/// A pin has taken a hover's player over as its own picture (see
-/// `pin_film_host::promote_the_hover_film_host`): the game is the pin's from here, so the rungs a hover
-/// may never take are the pin's to take again.
+/// Switch a hover-armed guard to `Road::Pin` when a pin adopts that player
+/// (`pin_film_host::promote_the_hover_film_host`): the rungs a hover may never take become available.
 ///
-/// **Nothing is re-read and nothing is re-armed.** The player did not change and the reads already
-/// taken were taken from it; what changes is only what may be done about what they said — and a hover's
-/// film is exactly the one a pin is most likely to take up, so a guard left on the hover's road would
-/// be a pin that can never begin its player again (see `Road`).
+/// Nothing is re-read or re-armed: the player and the reads already taken are unchanged; only what
+/// may be done about them changes. Without this, a pin that adopts a hover's film could never
+/// relaunch its player (see `Road`). An already-`Pin` guard or another pid is a no-op (no trace
+/// line); a switch traces `audio guard a pin took it over pid {pid}`.
 pub(super) fn a_pin_took_it_over(pid: u32) {
     let Ok(mut slot) = GUARD.lock() else {
         return;
@@ -610,29 +568,25 @@ pub(super) fn a_pin_took_it_over(pid: u32) {
     }
 }
 
-/// **The level this app has just asked a player for, where that player is the one this guard holds.**
-/// The guard stands for what was last *asked* of the player rather than for what its launch began it
-/// at, because a hand moves the level while the film plays — and a level moved to nothing is the half
-/// of that the guard has to know about (see `Verdict::Silent`).
+/// Record that this app just asked the guarded player `pid` for level `level`.
 ///
-/// **A player dragged to `volume 0` keeps its track**, which is why the read is the one this exists
-/// for: `mpv_ipc::set_volume` deliberately leaves the decoder alone, so a film a hand has taken down
-/// to silence answers `volume 0` with a track, an output and params — indistinguishable, to a ladder
-/// that still believes the launch's level, from a film something else silenced. Ten seconds later the
-/// level rung would write the launch's level back over the hand. With the record moved here, that
-/// read is the silence the setting asked for and no rung fires; and a level moved to 60 makes the
-/// level rung assert 60 rather than the 40 the film began at.
+/// INVARIANT this keeps: `Guard::volume` is the level last *asked* for, not the launch level,
+/// because a hand moves the level while the film plays (see `Verdict::Silent`). `mpv_ipc::set_volume`
+/// leaves the decoder alone, so a hand-dragged player at `volume 0` answers track + output + params
+/// at `volume 0`: with the launch level still held, a later read would take `Silent` and write the
+/// launch level back over the hand. With the record at 0, `verdict(0)` is `Heard`
+/// (`video_launch::mpv_launched_without_audio`) and no rung fires; moved to 60, `AskForALevel`
+/// asserts 60, not the launch's 40.
 ///
-/// **The roads call this, not `mpv_ipc::set_volume`**, and the difference is the loop not closing on
-/// itself. The guard's own `AskForALevel` writes through that function with this guard's lock held
-/// (see `tick`), so a seam inside it would be the guard feeding itself: a level it wrote recorded as a
-/// level a hand had moved, taken while the lock it already holds is taken again. So a write the guard
-/// makes moves nothing, and only the app's own writes do — where each of them landed, which is the
-/// rule `PinVolume::playing_at` keeps beside it: a level no player took is still owed to the next one,
-/// and the player behind the bar is still at the level the guard already holds.
+/// ORDER/CONTRACT: only app write roads call this — `pin_chrome_layout::set_the_pin_players_level`
+/// and `pin_playback::adopt_the_hovered_film_in_the_host` — and only after `mpv_ipc::set_volume`
+/// landed, matching `PinVolume::playing_at`'s rule (a level no player took is still owed to the
+/// next one). `mpv_ipc::set_volume` must NOT call it: `tick`'s `Step::AskForALevel` calls that
+/// function while holding the `GUARD` lock, so it would re-lock `GUARD` (deadlock) and record the
+/// guard's own write as a hand's.
 ///
-/// Nothing is written about the move: every read-back already carries the level it is read against
-/// (`asked`), and a drag is a hundred moves a second, so a line per move would bury the ladder.
+/// No trace line: every read-back already prints `asked` (`a_read_back`), and a drag calls this per
+/// pointer move.
 pub(super) fn the_level_moved(pid: u32, level: u32) {
     let Ok(mut slot) = GUARD.lock() else {
         return;
@@ -642,10 +596,11 @@ pub(super) fn the_level_moved(pid: u32, level: u32) {
     }
 }
 
-/// A player this app was watching has ended, which is the end of any guard on it: the stream that
-/// would report for it is closed, the film a hover's serve was watched for is over however long the
-/// resident stands by, and a guard left standing would be waiting on a player that is not showing it
-/// anything (see `player_logs`, whose threads end where the player does).
+/// Clear `GUARD` if it holds `pid`: the player ended (`player_logs` drain EOF, `video_playback`
+/// kill, `mpv_resident::finish` for a served hover).
+///
+/// A guard left standing would let a later probe read a dead or idle player and write audio
+/// properties onto it; the next serve or launch re-arms a fresh guard.
 pub(super) fn a_player_ended(pid: u32) {
     if let Ok(mut slot) = GUARD.lock() {
         if slot.as_ref().is_some_and(|guard| guard.pid == pid) {
@@ -654,33 +609,33 @@ pub(super) fn a_player_ended(pid: u32) {
     }
 }
 
-/// Take one tick's worth of the guard's business, and answer the film whose player the ladder has
-/// decided to begin again — once, on the tick that may begin it.
+/// Run one tick of the guard: consume the pending report, take its rung, write/ask/spawn as the rung
+/// says, and return the film path when the ladder decided `BeginAgain` and this tick may launch it.
 ///
-/// `may_begin_again` is the loop's own answer to whether a player can be begun this tick at all: a
-/// picture changing hands is the pin's and is not a wait to launch under (see
-/// `pin_playback::begin_the_pinned_film_again_for_its_sound`). A rung decided on a tick that may not
-/// take it is held, not spent.
+/// `may_begin_again` is the loop's answer to whether a player may be begun this tick (a pin picture
+/// changing hands is not a launch to do under; caller `event_loop` passes `pin_swap_hold.is_none()`
+/// and hands a returned path to `pin_playback::begin_the_pinned_film_again_for_its_sound`).
+/// CONTRACT: `BeginAgain` spends `spend.again` and sets `wants_again` even when `may_begin_again` is
+/// false; only returning the path waits. Any `Finish` writes one trace line, and a terminal finish
+/// clears `GUARD`; `wants_again` keeps the guard alive until a tick that may relaunch.
 pub(super) fn tick(may_begin_again: bool) -> Option<PathBuf> {
     let Ok(mut slot) = GUARD.lock() else {
         return None;
     };
     let guard = slot.as_mut()?;
 
-    // **Nothing is read while a relaunch is waiting for its tick.** A report that arrives in that
-    // gap — FFmpeg's player says a thing more than once — must not be read as a rung of its own, or
-    // the last rung would be given up on before it was ever taken.
+    // INVARIANT: while `wants_again` is set no report is consumed. A report arriving in the gap
+    // (e.g. FFmpeg prints the failure line twice) must not become a rung of its own, or with
+    // `spend.again` already true it would turn into `GiveUp` before the relaunch tick ran.
     let mut finish = None;
     if !guard.wants_again {
         if let Some(report) = guard.report.take() {
             guard.reads = guard.reads.saturating_add(1);
             let read = the_step_of_a_read(guard, report);
             match read.step {
-                // **Heard is where the guard ends, and that player is read no more**: the one read, the
-                // rung it earned and the read-back of that rung are the whole of what a player is
-                // asked, so a film whose sound came up is done with (see the module note). A player
-                // whose own answers are sound and whose session is still muted was not heard, and its
-                // end says which of the two it is (see `Finish`).
+                // `Step::Nothing` ends the guard: `SessionMuted` keeps its own end word, anything
+                // else (including a mismatched report with `verdict: None`) ends as `Heard`. A
+                // healthy player is read once and never polled again (see `Finish`).
                 Step::Nothing => {
                     finish = Some(if read.verdict == Some(Verdict::SessionMuted) {
                         Finish::SessionMuted
@@ -690,9 +645,8 @@ pub(super) fn tick(may_begin_again: bool) -> Option<PathBuf> {
                 }
                 Step::GiveUp => finish = Some(Finish::GaveUp(read.answers)),
                 Step::AskAgain => {
-                    // **Only a player that said nothing spends one of its asks** (see
-                    // `ASKS_OF_A_SILENT_PLAYER`): the spare read a player still opening its output is
-                    // given is the `opening` rung, spent where the read was read.
+                    // INVARIANT: only an `Unanswered` read spends an ask (`spend.asks`); the spare
+                    // read the `opening` shape earns is `spend.opening`, set in `the_step_of_a_read`.
                     if read.verdict == Some(Verdict::Unanswered) {
                         guard.spend.asks = guard.spend.asks.saturating_add(1);
                     }
@@ -719,10 +673,11 @@ pub(super) fn tick(may_begin_again: bool) -> Option<PathBuf> {
                     );
                     spawn_probe(guard.pid);
                 }
-                // **The level is taken back up through the one function that owns it** (see
-                // `mpv_ipc::set_volume`, which is also what asks a track back for a player the launch
-                // gave none), and the player's own mute is taken off beside it: a level nobody can
-                // hear through a mute is not the level asserted again (see `Verdict::Silent`).
+                // ORDER: re-assert `Guard::volume` through `mpv_ipc::set_volume` (the one owner; it
+                // also asks `aid` back for a player launched audio-off), then clear mpv's own mute
+                // with `set_muted(pid, false)`: a level nobody can hear through a mute is not the
+                // level asserted again (see `Verdict::Silent`). `&&` short-circuits, so the mute is
+                // only cleared when the level write landed.
                 Step::AskForALevel => {
                     guard.spend.level = true;
                     let landed = super::mpv_ipc::set_volume(guard.pid, guard.volume)
@@ -745,9 +700,8 @@ pub(super) fn tick(may_begin_again: bool) -> Option<PathBuf> {
 
     let pid = guard.pid;
     let relaunch = (guard.wants_again && may_begin_again).then(|| guard.path.clone());
-    // **A ladder that ends is written once, and the last rung is the one written whole** (see
-    // `a_give_up`): a film nothing could cure leaves the one line a run without a reproducer is read
-    // from, and every other ending keeps the word it always had.
+    // One end line per finished ladder: `heard`, `session-muted`, or the whole give-up line
+    // (`a_give_up`).
     if let Some(finish) = &finish {
         match finish {
             Finish::Heard => note_playback_trace!("audio guard heard pid {pid}"),
@@ -760,8 +714,8 @@ pub(super) fn tick(may_begin_again: bool) -> Option<PathBuf> {
 
     match relaunch {
         Some(path) => {
-            // The player begun in its place is watched at the end of the ladder and not from its top,
-            // so that the one relaunch this guard is allowed is the only one the film gets (see
+            // Record the path for the replacement launch: `the_rebirth_of` consumes it and arms the
+            // new guard with `SPENT`, so this player's single relaunch is the film's last rung (see
             // `REBIRTH`).
             if let Ok(mut rebirth) = REBIRTH.lock() {
                 *rebirth = Some(path.clone());
@@ -774,7 +728,7 @@ pub(super) fn tick(may_begin_again: bool) -> Option<PathBuf> {
             Some(path)
         }
         None => {
-            // The two ends of a ladder are a guard that has nothing left to watch for.
+            // Any `Finish` ends the guard; with `finish == None` the guard stays armed.
             if finish.is_some() {
                 *slot = None;
             }
@@ -783,34 +737,32 @@ pub(super) fn tick(may_begin_again: bool) -> Option<PathBuf> {
     }
 }
 
-/// What one read comes to: the rung it earns, the verdict it was read as, and the answers an ending is
+/// Result of one read: the rung earned, the verdict it was read as, and the answers an ending is
 /// written from.
 ///
-/// **The verdict comes back with the step** because the two ends of a ladder are not one word: a player
-/// whose own answers are sound and whose Windows session is muted is not a player that was heard, and
-/// an end-of-ladder line that said so would be the one lie this module could print (see `Finish`). The
-/// answers come back beside it for the same kind of reason — a tick that reaches `GiveUp` has the very
-/// read that reached it to write (see `a_give_up`), and the player with no pipe hands none back.
+/// `verdict` rides beside `step` because `Step::Nothing` has two ends (`Heard` vs `SessionMuted`,
+/// see `Finish`); `answers` rides beside it so `GiveUp` can write the read that reached it
+/// (`a_give_up`), with `None` for FFmpeg's stream-only answer.
 struct AStep {
     step: Step,
-    /// What the read was read as, and `None` for a player that answered nothing this app can read.
+    /// Verdict of the read; `None` when the read answered nothing this app can read (FFmpeg Spoke or
+    /// mismatched engine/report).
     verdict: Option<Verdict>,
     answers: Option<EngineAnswers>,
 }
 
-/// What one report comes to, with the line the read-back is written as.
+/// Map one `Report` to an `AStep`; for mpv, traces the read-back and spends `spend.opening` when the
+/// opening retry fires; for FFmpeg Spoke, applies `the_step_of_a_signature`.
 fn the_step_of_a_read(guard: &mut Guard, report: Report) -> AStep {
     match (guard.engine, report) {
         (Engine::Mpv, Report::Answers { answers, seen }) => {
-            // **The machine's own answer is folded into the player's**, which is the whole of the fourth
-            // road: a player that is heard and a session that is muted is `session-muted`, and one
-            // whose mute the look took off is heard (see `Seen::the_verdict_of`).
+            // Fold the OS session answer into the player's verdict (fourth road): Heard + muted
+            // session => `SessionMuted`; Heard + mute the cure cleared => `Heard` (see
+            // `Seen::the_verdict_of`).
             let verdict = seen.the_verdict_of(answers.verdict(guard.volume));
-            // **Every read is written, because a player is only ever read once past its first**: there
-            // is no second read of a film that was heard for a line to be held back from (see the
-            // module note). It is written before the step is taken either way, so that a run reads what
-            // the player said against what was then done about it even where the step itself is what
-            // fails.
+            // Every mpv read writes its read-back, before the step is acted on, so trace and action
+            // pair up even when the write the step asks for fails. No schedule produces unlogged
+            // reads (see the module note).
             note_playback_trace!(
                 "{}",
                 a_read_back(guard.pid, guard.reads, guard.volume, &answers, &seen)
@@ -818,10 +770,10 @@ fn the_step_of_a_read(guard: &mut Guard, report: Report) -> AStep {
 
             let opening = answers.a_driver_with_no_params();
             let step = the_step(verdict, guard.spend, opening, guard.road);
-            // The second look a player still opening its output is given is this read's own rung, and
-            // is spent here rather than in the tick, which cannot tell one second look from the other.
-            // An `Unanswered` read that also names a driver spends only the other one: nothing was
-            // learned about its track, so nothing is known about its output either.
+            // `spend.opening` is spent here, not in `tick`, because `tick` cannot tell this AskAgain
+            // (device mid-open) from the Unanswered loop's. An `Unanswered` read that also has the
+            // opening shape spends only `asks`: nothing is known about its output because nothing is
+            // known about its track.
             if step == Step::AskAgain && verdict == Verdict::NoDevice && opening {
                 guard.spend.opening = true;
             }
@@ -839,7 +791,9 @@ fn the_step_of_a_read(guard: &mut Guard, report: Report) -> AStep {
                 answers: None,
             }
         }
-        // An answer one player gives and the other does not: nothing is known, so nothing is done.
+        // Engine/report mismatch (never produced in production: only `a_players_line` makes `Spoke`,
+        // only `spawn_probe` makes `Answers`): `Nothing` with `verdict: None`, which `tick` maps to
+        // `Finish::Heard`.
         _ => AStep {
             step: Step::Nothing,
             verdict: None,
@@ -848,24 +802,21 @@ fn the_step_of_a_read(guard: &mut Guard, report: Report) -> AStep {
     }
 }
 
-/// The line one read-back is written as: the level the launch asked for, the six properties the player
-/// reported, what they come to, and the machine's own answer beside them — the trace's own `engine truth`
-/// line with this ladder's numbering on it, because a film watched by the guard is read per rung rather
-/// than once.
+/// Line for one mpv read-back: `asked` level, the six reported properties, the folded verdict, and
+/// the session clause.
 ///
-/// **`asked` is the launch's level and `volume` the player's own**, the two words the third road is read
-/// by: a player reporting 0 or `mute yes` on a launch that asked for 100 is a film that is open and was
-/// told to be quiet. **`audio-device` is the device that was asked for and `current-ao` the driver that
-/// opened**, so the line says both halves of what the cure is about: a player asked for `auto` and
-/// playing through `null` is a different fault from one asked for a device it was given. Both are
-/// written as `-` where a player answered nothing, which is how a build without the property has always
-/// read.
+/// UNIT/words: `asked` is the guard-held app-asked level (`Guard::volume`, not necessarily the
+/// launch level); `volume`/`mute` are the player's own reported values. `audio-device` is the device
+/// asked for, `current-ao` the driver in use. Absent answers print as `-` (`the_level_word`,
+/// `the_flag_word`, `unwrap_or("-")`), as an older build without the property always has.
 ///
-/// **The last two words are the machine's, and they are what tells the four silences apart on one line**
-/// (see `audio_session::the_session_word`): `verdict silent` is the player's own `volume 0` or its own
-/// `mute yes`, `verdict session-muted` with `session mixer 1.000 mute yes` is Windows silencing a player
-/// that reports itself unmuted, `verdict no-device` is a device that never opened, and `session mixer
-/// 0.000 mute yes left-alone` is a hand on the mixer's own slider, which nothing here touches.
+/// The trailing `verdict <word>` and `session ...` clauses (`audio_session::the_session_word`) tell
+/// the silences apart on one line: `verdict silent` = player's own `volume 0` / `mute yes`; `verdict
+/// session-muted` + `session mixer 1.000 mute yes` (`cure-failed`/`left-alone` suffix appended when
+/// a cure was attempted or declined; none for `Cure::Nothing`) = Windows session muted under a
+/// player reporting sound; `verdict no-device` = no output opened (or driver named, no params);
+/// `verdict unanswered` = no answer. `session mixer 0.000 mute yes left-alone` is the user's own
+/// slider, never touched here.
 fn a_read_back(pid: u32, read: u8, asked: u32, answers: &EngineAnswers, seen: &Seen) -> String {
     format!(
         "audio read-back pid {pid} read {read} asked {asked} volume {} mute {} aid {} \
@@ -881,21 +832,16 @@ fn a_read_back(pid: u32, read: u8, asked: u32, answers: &EngineAnswers, seen: &S
     )
 }
 
-/// **The one line a ladder that gave up leaves behind: everything known about the player**, in a single
-/// line, because a film that plays silently and that nothing could cure is the case there will be no
-/// reproducer for.
+/// Single-line give-up summary: everything known about the player from the last read (the case with
+/// no reproducer).
 ///
-/// What it carries is the whole of what was asked and the whole of what was answered: the launch's form
-/// and the level it asked for (the form is the launch's own word for what the player was handed, see
-/// `video_launch::AudioForm`), the six properties the player reported — `aid`, `audio-device`,
-/// `current-ao`, `audio-out-params`, `volume` and `mute`, each `-` where it said nothing, which is how a
-/// build without the property has always read — and the verdict they come to beside them. **The engine
-/// with no pipe answers none of the six**: FFmpeg's player can only be read off its own stream, so its
-/// line says the form, the level and the one thing it did say — the failure it wrote, which is `spoke`
-/// (see `AUDIO_FAILURES`).
+/// Fields: pid, engine, road, reads, `form` (launch form word, `video_launch::AudioForm`), `asked`
+/// (guard-held level), the six answers (aid, audio-device, current-ao, audio-out-params, volume,
+/// mute; each `-` when unanswered), and `verdict` — `answers.verdict(guard.volume)` word, or `spoke`
+/// when `answers` is `None`. FFmpeg has no pipe and answers none of the six; its line says form,
+/// level and `spoke` (see `AUDIO_FAILURES`).
 ///
-/// It is built from the answers rather than from a player, so a test can pin the shape of the one line a
-/// field log may have nothing else to say about.
+/// Pure over `Guard` + answers rather than the live player, so a test can pin the give-up format.
 fn a_give_up(guard: &Guard, answers: Option<&EngineAnswers>) -> String {
     let verdict = match answers {
         Some(answers) => super::playback_trace::the_verdict_word(answers.verdict(guard.volume)),
@@ -920,32 +866,25 @@ fn a_give_up(guard: &Guard, answers: Option<&EngineAnswers>) -> String {
     )
 }
 
-/// **The ladder's decisions, and nothing else** — what a read-back asks for next, out of the rungs
-/// this guard has left.
+/// The ladder's decision table: next `Step` for `verdict` given spent rungs, `opening` shape, `road`.
 ///
-/// A film that was heard ends it wherever it is found. A player that answered **nothing at all** is
-/// asked again, and again, until it says anything or the cap runs out (see
-/// `ASKS_OF_A_SILENT_PLAYER`): nothing was learned about its sound, so nothing may be done to it. A
-/// track with no output from it escalates past the track, because asking for a track it already has
-/// is a property written for nothing. And both cures spent with neither heard is the last rung — one
-/// new player on a pin's road, and nothing at all on a hover's — after which there is nothing left to
-/// say.
+/// Match-arm order matters (top to bottom):
+/// - `Heard | SessionMuted` -> `Nothing`; `SessionMuted`'s cure was the session look
+///   (`audio_session::look_and_cure`), not a player write, so nothing further is asked.
+/// - `Unanswered`: `AskAgain` while `spend.asks < ASKS_OF_A_SILENT_PLAYER`, else `GiveUp`. Nothing
+///   was learned about sound, so nothing is written to the player.
+/// - `NoTrack`: `AskForATrack` if `!spend.track`, else falls through to the device rung
+///   (`AskForADevice` if `!spend.device`): asking for a track it already has would write nothing.
+/// - `NoDevice`: `AskAgain` when `opening && !spend.opening` (first read of the mid-open shape; see
+///   `EngineAnswers::a_driver_with_no_params`), else `AskForADevice` if `!spend.device`.
+/// - `Silent`: `AskForALevel` if `!spend.level`, else `BeginAgain` when `road.relaunches() &&
+///   !spend.again`, else `GiveUp`. A silent player already has track + output, so neither of those
+///   rungs is tried (see `Verdict::Silent`).
+/// - `NoTrack`/`NoDevice` with the device rung spent: `BeginAgain` when `road.relaunches()` and
+///   `!spend.again`, else `GiveUp`.
 ///
-/// `opening` is the shape of a read that named a real driver on `current-ao` with no
-/// `audio-out-params` beside it (see `EngineAnswers::a_driver_with_no_params`): the one read that is
-/// both a silent film and a player mid-open, and the reason the device cure is written on its second
-/// reading. `aid=no` and a `null` driver are answers, so each of those takes its rung on the first
+/// `aid=no` and a `null` driver are answers (`opening == false`), so their rungs fire on the first
 /// read.
-///
-/// **`Silent` is the verdict the other two are not, and it outranks them**: a track and an output are
-/// the two things its player already has, so the level is what is asserted rather than a track or a
-/// device asked for again (see `Verdict::Silent`). A player still quiet after that is one new player on
-/// a pin's road — and nothing at all on a hover's, whose rungs stop where `Road` says.
-///
-/// **`SessionMuted` asks for nothing at all**, and that is the whole of its rung: the player's own
-/// answers are sound, so a track, a device or a level asserted again would be three writes to a film
-/// that is not what is muted. The mute was taken off the session where the read was made, or left
-/// where a hand put it (see `audio_session::look_and_cure`), and that read is the ladder's end.
 fn the_step(verdict: Verdict, spend: Spent, opening: bool, road: Road) -> Step {
     match verdict {
         Verdict::Heard | Verdict::SessionMuted => Step::Nothing,
@@ -962,8 +901,11 @@ fn the_step(verdict: Verdict, spend: Spent, opening: bool, road: Road) -> Step {
     }
 }
 
-/// The same ladder for the player with no pipe: a signature it wrote is the whole of what is known
-/// about it, and one player begun again is the whole of what can be done about it.
+/// FFmpeg ladder: a matched signature is all that is known; one relaunch is all that can be done.
+/// `spend.again` -> `GiveUp`, else `BeginAgain`.
+///
+/// INVARIANT: ignores `road` because FFmpeg guards are only ever armed on `Road::Pin`
+/// (`guarded(Ffplay, true, _) == false`); a hover never reaches this function.
 fn the_step_of_a_signature(spend: Spent) -> Step {
     if spend.again {
         Step::GiveUp
@@ -978,9 +920,9 @@ mod tests {
     use super::super::tests::the_room_to_itself;
     use super::*;
 
-    /// A player with a track, an output and its params, reporting `volume` from `mute` off — the shape
-    /// every one of the three silences shares, which is why the level it reports is what tells them
-    /// apart.
+    /// A player with a track, an open output and params, unmuted, at `volume`: the shape shared by
+    /// `Heard`, `Silent` (volume 0) and, before the session fold, `SessionMuted`, so the reported
+    /// `volume` is what tells them apart.
     fn a_player_at(volume: f64) -> EngineAnswers {
         EngineAnswers {
             aid: Some("1".to_string()),
@@ -992,12 +934,11 @@ mod tests {
         }
     }
 
-    /// Arm the one guard the suite has for a player of a test's own, at the level its launch asked for.
+    /// Arm the suite's single `GUARD` slot for a test player at the launch level.
     ///
-    /// **The slot rather than a guard in hand**, because the level a hand moves is a fact about the
-    /// player this app is watching and not about a value passed down a call: `the_level_moved` is the
-    /// only way in, and it answers only for the pid it holds (see `GUARD`). Each test is given a pid of
-    /// its own so that a probe thread of one cannot report into the guard of another.
+    /// Goes through the slot, not a guard in hand: `the_level_moved` is the only way to move a level
+    /// and it acts only on the guard's pid (see `GUARD`). Each test that arms the slot uses a unique
+    /// pid so a probe thread of one test cannot report into another's guard.
     fn arm_the_slot(pid: u32, level: u32) {
         let guard = the_guard_a_launch_arms(pid, &a_film(), level, None, Engine::Mpv, Road::Pin);
         if let Ok(mut slot) = GUARD.lock() {
@@ -1005,14 +946,13 @@ mod tests {
         }
     }
 
-    /// A file named as a film is, for the rules that turn on which one is being shown.
+    /// Test film path for path-keyed rules.
     fn a_film() -> PathBuf {
         PathBuf::from("a-film.mkv")
     }
 
-    /// What a tick is handed when the player's answers are all there is to know: a look that found no
-    /// session says nothing about a mute, so the read is the player's own (see
-    /// `Seen::the_verdict_of`).
+    /// A report with no session found (`Seen::Absent`): the fold leaves the player's own verdict
+    /// unchanged (see `Seen::the_verdict_of`).
     fn a_report(answers: EngineAnswers) -> Report {
         Report::Answers {
             answers,
@@ -1020,8 +960,8 @@ mod tests {
         }
     }
 
-    /// The same read with a muted session, and the mute the mixer would not take off beside it — the
-    /// fourth road as a tick sees it when the cure failed.
+    /// Report with a muted session (`Seen::there(Some(1.0), Some(true), cure)`): the fourth road as a
+    /// read sees it.
     fn a_muted_report(answers: EngineAnswers, cure: Cure) -> Report {
         Report::Answers {
             answers,
@@ -1029,8 +969,8 @@ mod tests {
         }
     }
 
-    /// A guard on the player of [`a_film`], for the rules that are asked of one read rather than of
-    /// the slot the guard lives in.
+    /// A `Road::Pin`, pid-7 mpv guard at volume 40 for pure one-read rule tests (not the `GUARD`
+    /// slot).
     fn a_guard(engine: Engine, spend: Spent) -> Guard {
         Guard {
             pid: 7,
@@ -1046,9 +986,8 @@ mod tests {
         }
     }
 
-    /// **Which launch is watched at all**: any film begun at a level, on either road — the pin's own
-    /// and a hover's — and no film the launch itself gave no track, and no hover on FFmpeg's player,
-    /// whose ladder has no in-place rung to climb.
+    /// Which launches are watched: any film launched at a level on either road, except volume 0 (the
+    /// launch's own audio-off form) and hover FFmpeg (no in-place rung).
     #[test]
     fn every_film_begun_at_a_level_is_watched_and_a_hover_on_ffmpeg_is_not() {
         assert!(
@@ -1074,9 +1013,9 @@ mod tests {
         );
     }
 
-    /// **The ladder itself**, rung by rung, taken from what the read-back said and never from a write
-    /// having landed: no track is a track asked back for, a track with no output is the device, and a
-    /// film still silent after both is one player begun again.
+    /// Ladder rungs from the read-back alone: `NoTrack` -> track, `NoDevice` -> device, track asked
+    /// but still `NoTrack`/`NoDevice` -> device, both cures spent -> one relaunch (pin), `SPENT` ->
+    /// give up.
     #[test]
     fn the_ladder_escalates_on_what_the_player_said() {
         let fresh = Spent::default();
@@ -1133,12 +1072,10 @@ mod tests {
         );
     }
 
-    /// **A player that is open and was told to be quiet is taken back up to the level the launch
-    /// asked for**, and never asked for a track or a device it already has: `Silent` is the one verdict
-    /// whose two other cures are beside the point.
-    ///
-    /// A player still quiet after the level has had everything a pin's ladder can give it, so it is one
-    /// new player — once, and never on a hover, whose rungs are the in-place ones only.
+    /// `Silent` re-asserts the guard-held level (`AskForALevel`), never track/device (the player
+    /// already has both); a pin still silent after the level rung begins one new player, and `SPENT`
+    /// gives up. Hover has no relaunch; covered by
+    /// `a_hovers_ladder_has_no_rung_that_begins_a_player_again`.
     #[test]
     fn a_silent_player_has_its_level_asserted_and_only_a_pin_begins_one_again() {
         let fresh = Spent::default();
@@ -1168,9 +1105,8 @@ mod tests {
         );
     }
 
-    /// **A hover's ladder is the in-place rungs and nothing else.** A `no-track`, a `no-device` and a
-    /// `Silent` read each earn their cure where the player stands, and every rung spent is the end of
-    /// it — a hover never begins a player again, whatever its read-back said.
+    /// Hover ladder: `NoTrack`/`NoDevice`/`Silent` each earn their in-place cure, and once all cures
+    /// (or `SPENT`) are spent the result is `GiveUp` — a hover never relaunches.
     #[test]
     fn a_hovers_ladder_has_no_rung_that_begins_a_player_again() {
         let fresh = Spent::default();
@@ -1205,9 +1141,9 @@ mod tests {
         }
     }
 
-    /// **A serve is a new episode of the same pid, so it starts at the top of the ladder** — and the
-    /// pin's `REBIRTH` record is not a hover's to spend, or a hover served after a pin's declined
-    /// relaunch would be handed a spent ladder and every one of its cures would be gone.
+    /// `the_spend_on` rule: a hover launch is always `Spent::default()` even when the record matched
+    /// its own path (`SPENT`), so a hover never inherits a pin's relaunch record; `Pin` passes it
+    /// through.
     #[test]
     fn a_serve_arms_the_ladder_whole_and_spends_no_pins_record() {
         assert_eq!(
@@ -1227,8 +1163,8 @@ mod tests {
         );
     }
 
-    /// **The arming is the reset.** A guard built for a serve counts no read and has no relaunch
-    /// waiting for a tick — whatever the guard it replaces had done with the file before it.
+    /// Arming a guard is the serve reset: `reads == 0`, `wants_again == false`, `spend == default`,
+    /// `volume` = launch level — nothing carried from the previous file on that pid.
     #[test]
     fn a_serve_arms_a_ladder_with_no_read_of_the_one_before_it() {
         let guard = the_guard_a_launch_arms(7, &a_film(), 100, None, Engine::Mpv, Road::Hover);
@@ -1243,10 +1179,9 @@ mod tests {
         assert_eq!(guard.volume, 100, "the level it was asked for is kept");
     }
 
-    /// **A pin that takes a hover's player over gets the pin's road**: the same process and the same
-    /// reads, with the two rungs a hover may never take now the pin's — which is the difference between
-    /// a film that can be begun again and one that cannot (see
-    /// `pin_film_host::promote_the_hover_film_host`).
+    /// A pin adopting a hover's player flips the same guard to `Road::Pin`:
+    /// `Guard::a_pin_took_it_over` unlocks the relaunch rung (hover gave `GiveUp` with cures spent;
+    /// pin now `BeginAgain`). See `pin_film_host::promote_the_hover_film_host`.
     #[test]
     fn a_player_a_pin_took_over_gets_the_pins_rungs() {
         let mut guard = a_guard(Engine::Mpv, Spent::default());
@@ -1273,12 +1208,11 @@ mod tests {
         );
     }
 
-    /// **A driver named with nothing playing through it is read twice before anything is written to
-    /// it.** That read is `no-device` to the verdict and a player half a second into its start to the
-    /// eye — the shape a captured run had 548 ms after its launch — so the first one earns the same
-    /// spare read a player that answered nothing does, and only a second consecutive one of that shape
-    /// earns `audio-device=auto`. A `null` driver, and no track at all, are answers rather than a
-    /// player mid-open: each takes its rung on the first read, exactly as it always did.
+    /// The `opening` shape (`NoDevice`, driver in `current-ao`, no `audio-out-params`) gets one spare
+    /// read: first read `AskAgain`, second `AskForADevice`. A captured run saw this shape 548 ms after
+    /// launch, which is a player mid-open as much as a lost device. `opening == false` (`null` driver
+    /// or no driver) asks for the device on the first read; `NoTrack` with `opening == true` still
+    /// takes `AskForATrack` first.
     #[test]
     fn a_driver_named_with_nothing_playing_is_read_once_more_before_the_device_is_asked_for() {
         let fresh = Spent::default();
@@ -1315,11 +1249,10 @@ mod tests {
         );
     }
 
-    /// **The fourth silence asks nothing of the player.** A session muted under a player whose every
-    /// answer is sound is a film the ladder has no rung for: a track, a device and a level are the three
-    /// things that player already has, and what is muted is the machine's session rather than the
-    /// player. So the rung is none on either road and with every rung spent — the cure is the session's
-    /// own, and it was taken where the read was made (see `audio_session::look_and_cure`).
+    /// `SessionMuted` asks nothing of the player on any road or spend state (`Step::Nothing`): track,
+    /// device and level are already sound; the fix was the session look
+    /// (`audio_session::look_and_cure`). Also pins that a refused-cure muted read is traced once as
+    /// `verdict session-muted` + `session mixer 1.000 mute yes cure-failed` and spends no rung.
     #[test]
     fn a_session_muted_under_a_sound_player_asks_nothing_of_the_player() {
         assert_eq!(
@@ -1337,8 +1270,8 @@ mod tests {
             "and a player begun in place of another is not asked for a rung either"
         );
 
-        // Which is what a tick sees: the read is written, the player is not written to, and the ladder's
-        // end says the mute is the machine's rather than reading it as sound.
+        // Read through `the_step_of_a_read`: the read-back is written once, no rung is spent, and
+        // the verdict is `session-muted` (`tick` maps that to `Finish::SessionMuted`).
         use super::super::playback_trace::{clear_noted, noted_lines};
 
         let heard = EngineAnswers {
@@ -1371,14 +1304,10 @@ mod tests {
         );
     }
 
-    /// **A player that answers nothing is asked again, and the asking is bounded by the player's own
-    /// readiness and not by a clock.** A 4 GB file off a slow disk can spend several seconds before
-    /// mpv has created its audio client at all, and a player that has said nothing yet is the one player
-    /// nobody can ask anything of — so it is asked again every [`AUDIO_SETTLING`] for as long as it says
-    /// nothing, and not once more the moment it says **anything**.
-    ///
-    /// A player that has said nothing is never begun again, and the player a spent ladder began is given
-    /// no look past its first: the one verdict the guard may not act on is the one it never got.
+    /// `Unanswered` re-asks every `AUDIO_SETTLING` until the player answers anything, capped at
+    /// `ASKS_OF_A_SILENT_PLAYER` (60 x 500 ms = 30 s before per-question waits), then `GiveUp`.
+    /// `SPENT` gives up at once. Any non-`Unanswered` verdict takes its own rung and leaves
+    /// `spend.asks` untouched; an `Unanswered` player is never relaunched.
     #[test]
     fn a_player_that_says_nothing_is_asked_until_it_answers_or_the_cap_is_reached() {
         assert_eq!(
@@ -1409,8 +1338,8 @@ mod tests {
             "and a player begun in place of another is given no look at all"
         );
 
-        // **An answer of any kind stops the asking**, whatever it is: the ladder takes the rung that
-        // answer earned and the asks it never needed are left unspent.
+        // Any non-`Unanswered` verdict stops the asking: it takes the rung it earned, and
+        // `spend.asks` is not touched (the count stays 2 here).
         let asked_twice = Spent {
             asks: 2,
             ..Spent::default()
@@ -1441,11 +1370,8 @@ mod tests {
         );
     }
 
-    /// **A player that answered `heard` is asked nothing further.** The one read after it comes up,
-    /// the asks a player that has said nothing is owed, and the read-backs of the rungs it earns are
-    /// the whole of what the guard asks a film — so a read that comes back heard is the end of it: the
-    /// guard is cleared, no thread is left asleep behind it, and a probe that reports afterwards
-    /// reports to nothing.
+    /// `Heard` is the terminal end: `tick(false)` returns `None`, clears `GUARD`, a later `report`
+    /// returns false and the run traces `audio guard heard pid 12`. No further read is scheduled.
     #[test]
     fn a_player_that_answered_heard_is_asked_nothing_further() {
         use super::super::playback_trace::{clear_noted, noted_lines};
@@ -1474,8 +1400,8 @@ mod tests {
         );
     }
 
-    /// FFmpeg's player has no pipe, so its ladder is a signature and then a relaunch — once, and then
-    /// nothing, whatever it writes afterwards.
+    /// FFmpeg ladder: first signature `BeginAgain`, `spend.again` (or `SPENT`) `GiveUp` — never
+    /// twice.
     #[test]
     fn a_signature_begins_the_player_once() {
         let fresh = Spent::default();
@@ -1491,8 +1417,8 @@ mod tests {
         assert_eq!(the_step_of_a_signature(SPENT), Step::GiveUp);
     }
 
-    /// **The record a replacement is watched by**: the ladder is handed on only to the film the
-    /// record names, and a record for another film is a chain that has ended rather than a rung.
+    /// `the_spend_of` path key: `None` or another film -> `Spent::default()`, same path -> `SPENT`.
+    /// A record for another film is an ended chain (the pin declined or moved off the film).
     #[test]
     fn a_replacement_is_watched_with_the_last_rung_spent_and_only_for_its_own_film() {
         assert_eq!(the_spend_of(None, &a_film()), Spent::default());
@@ -1504,9 +1430,10 @@ mod tests {
         );
     }
 
-    /// **The strict matcher, and what strictness is for**: a device that would not open is one of the
-    /// four lines below and an ordinary warning about anything else is not a reason to take a picture
-    /// off the screen and begin a player again.
+    /// `names_an_audio_failure` matches only the four `AUDIO_FAILURES` fragments, ASCII
+    /// case-insensitively: real ffplay failures (including `Failed to initialize audio filters!` via
+    /// the `failed to initialize audio` fragment) match; unrelated warnings do not (a false match
+    /// would spend the pin's single relaunch and restart the film).
     #[test]
     fn only_an_audio_devices_failure_is_a_signature() {
         for line in [
@@ -1515,7 +1442,7 @@ mod tests {
             "Failed to initialize the SDL audio subsystem: No available audio device",
             "Failed to initialize audio filters!",
             "Could not initialize audio resampler",
-            // A player that capitalises the whole of its sentence is the same sentence.
+            // ASCII-lowercased match: an all-caps sentence matches the same fragment.
             "COULD NOT OPEN AUDIO DEVICE",
         ] {
             assert!(
@@ -1542,11 +1469,9 @@ mod tests {
         }
     }
 
-    /// **What a read-back is read as**: the level the launch asked for, the six answers the player gave
-    /// named as the trace names them, the verdict they come to, and the machine's own answer beside them
-    /// — so a field log carries the whole of the ladder's evidence: the level asked for beside the level
-    /// the player is at, the device that was asked for beside the driver that answered it, and `-` where
-    /// a player said nothing to either.
+    /// Read-back line shape: `asked` level, six reported properties, folded verdict and session
+    /// clause, with `-` for every unanswered value. Pins the heard, silent (`volume 0` vs `asked 100`)
+    /// and unanswered forms word for word.
     #[test]
     fn a_read_back_is_the_players_own_answers_and_the_verdict_they_come_to() {
         let answers = EngineAnswers {
@@ -1563,8 +1488,8 @@ mod tests {
              current-ao wasapi audio-out-params {\"samplerate\":48000} verdict heard session none"
         );
 
-        // And the third road, as the read-back writes it: a player at nothing on a launch that asked for
-        // 100 is the film the level rung exists for.
+        // Third road (`Verdict::Silent`): player at `volume 0` on `asked 100` prints `verdict
+        // silent`.
         let quiet = EngineAnswers {
             volume: Some(0.0),
             ..answers
@@ -1584,11 +1509,10 @@ mod tests {
         );
     }
 
-    /// **The four silences are four words on one line, and none of them can be read as another.** A
-    /// player at nothing is `silent`; a player with a device it could not open is `no-device`; a player
-    /// whose every answer is sound and whose Windows session is muted is `session-muted`, with the
-    /// mixer's own slider and switch beside it; and a session muted by a hand, with its slider down, is
-    /// written as left alone rather than as this app's failure.
+    /// Session fold in the read-back: muted session with refused cure -> `verdict session-muted` +
+    /// `session mixer 1.000 mute yes cure-failed`; slider-at-zero mute -> `verdict session-muted` +
+    /// `session mixer 0.000 mute yes left-alone`; unmuted cure -> `verdict heard` + `session mixer
+    /// 1.000 mute yes cured`. (Player-only `silent` is pinned in the previous test.)
     #[test]
     fn a_read_back_names_which_of_the_four_silences_it_found() {
         let heard = EngineAnswers {
@@ -1618,8 +1542,7 @@ mod tests {
             "a hand on the mixer's own slider is written down and not restored"
         );
 
-        // And a session whose mute the cure took off is a film that has its sound: the write is the
-        // whole of what was wrong with it.
+        // A mute the cure cleared is `Heard`; the line still reports the session state found.
         let cured = Seen::there(Some(1.0), Some(true), Cure::Unmuted);
         assert!(
             a_read_back(23724, 6, 100, &heard, &cured)
@@ -1628,10 +1551,9 @@ mod tests {
         );
     }
 
-    /// **The one line a ladder that gave up leaves behind**: everything that was asked of the player and
-    /// everything it answered, in a single line — the film nothing could cure is the case a field log is
-    /// read from with no reproducer behind it, so the post-mortem has to be whole. The player with no
-    /// pipe answers none of the six, and says so as `-` rather than by guessing.
+    /// Give-up line carries everything known: pid, engine, road, reads, form, asked level, six
+    /// answers (`-` where unanswered), verdict. Pins the mpv (`verdict no-device`) and FFmpeg (`verdict
+    /// spoke`, all six `-`) shapes exactly.
     #[test]
     fn a_give_up_carries_the_whole_of_what_is_known_about_the_player() {
         let answers = EngineAnswers {
@@ -1653,8 +1575,7 @@ mod tests {
              they come to, on the one line a run without a reproducer is read from"
         );
 
-        // FFmpeg's player has no pipe to answer any of the six down: what it said is a line on its own
-        // stream, and the line names that rather than inventing answers.
+        // FFmpeg has no pipe: no answers, only the form/level it was handed and `verdict spoke`.
         let mut ffplay = a_guard(Engine::Ffplay, SPENT);
         ffplay.form = "-an".to_string();
         ffplay.reads = 1;
@@ -1665,8 +1586,8 @@ mod tests {
         );
     }
 
-    /// **The answers a give-up is written from are the ones the last rung was reached on**: the read
-    /// hands them back beside its step, and the player with no pipe hands back nothing (see `a_give_up`).
+    /// `GiveUp` carries the answers of the read that reached it (`AStep::answers`); FFmpeg's `Spoke`
+    /// read has `answers: None` (see `a_give_up`).
     #[test]
     fn the_last_rung_hands_back_the_read_that_reached_it() {
         let mut mpv = a_guard(
@@ -1692,12 +1613,10 @@ mod tests {
         );
     }
 
-    /// **A player dragged to `volume 0` is not a film something else silenced.** mpv keeps the track
-    /// when it is told a level of nothing, so a pin a hand has taken to the bottom of its knob answers
-    /// with a track, an output and its params at `volume 0` — the read the `Silent` rule was written
-    /// for, and the one that used to bring the launch's level back over the hand a read later.
-    /// With the level moved, that read is the silence the setting chose (`mpv_launched_without_audio`),
-    /// so no rung is taken, nothing is written to the player at all, and the guard lets it go.
+    /// A hand at `volume 0` is not `Silent`: `the_level_moved(7, 0)` makes `verdict(0)` return `Heard`
+    /// (`video_launch::mpv_launched_without_audio`), so the `volume 0` read earns `Step::Nothing`,
+    /// `tick` writes nothing to the player (`mpv_ipc` noted lines empty) and clears the guard. Without
+    /// the level record the level rung would write the launch level back over the hand.
     #[test]
     fn a_level_moved_to_nothing_is_not_a_player_that_was_silenced() {
         use super::super::mpv_ipc::{clear_noted, noted_lines};
@@ -1705,8 +1624,7 @@ mod tests {
         let _room = the_room_to_itself();
         arm_the_slot(7, 40);
 
-        // The hand goes to the bottom of the knob and it goes there exactly: `volume 0`, and the
-        // track left standing behind it (see `mpv_ipc::set_volume`).
+        // Hand dragged to the bottom: `volume 0`, track left in place (`mpv_ipc::set_volume`).
         the_level_moved(7, 0);
         assert_eq!(
             still_watched(7),
@@ -1730,9 +1648,8 @@ mod tests {
         );
     }
 
-    /// **A level moved after the launch is the level a `Silent` player is taken to**: the ladder's third
-    /// rung asserts what this app last asked the player for, so a film moved to 60 and silenced under
-    /// that is brought back to 60 rather than to the 40 its launch began at.
+    /// `AskForALevel` asserts the guard-held level: after `the_level_moved(8, 60)`, a `volume 0` read
+    /// writes `set_property volume 60` then `mute false` (in that order), not the launch level 40.
     #[test]
     fn a_level_moved_after_the_launch_is_what_a_silent_player_is_taken_to() {
         use super::super::mpv_ipc::{clear_noted, forget_pipe, noted_lines, remember_pipe};
@@ -1765,8 +1682,8 @@ mod tests {
         a_player_ended(8);
     }
 
-    /// **Another player's level is not this guard's to hold**: a level moved on a pid the guard is not
-    /// armed for changes nothing, and the read it does hold is still the read it always was.
+    /// `the_level_moved` is pid-scoped: a move on pid 10 leaves the pid-9 guard at 40, and a `volume 0`
+    /// read on the held pid still yields `AskForALevel`.
     #[test]
     fn a_level_moved_on_a_player_the_guard_does_not_hold_changes_nothing() {
         let _room = the_room_to_itself();
@@ -1800,10 +1717,9 @@ mod tests {
         a_player_ended(9);
     }
 
-    /// **A level the guard writes is not a hand**, which is where the seam sits: the level rung writes
-    /// through `mpv_ipc::set_volume`, and a seam inside that function would be the guard feeding its
-    /// own record — on the lock it already holds (see `the_level_moved`). So the record stays where the
-    /// hand left it, whatever the ladder writes.
+    /// Direct `mpv_ipc::set_volume(11, 30)` (not through `the_level_moved`) and the level rung's own
+    /// `set_volume(11, 40)` both leave `Guard::volume` at 40: `mpv_ipc::set_volume` must never call
+    /// `the_level_moved`, or `tick`'s lock-holding `AskForALevel` would deadlock/re-feed the record.
     #[test]
     fn the_guards_own_writes_do_not_move_the_level_it_holds() {
         use super::super::mpv_ipc::{forget_pipe, remember_pipe};

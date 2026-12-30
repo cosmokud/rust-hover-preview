@@ -1,22 +1,24 @@
-//! Detached viewer exit latch: ends a detached viewer process once its pin closes.
+//! Detached viewer exit latch: ends a detached viewer process once its standalone pin closes,
+//! unless a repin is owed for a document-mode switch.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::requests::pinned;
 use crate::app::detach;
 
-/// Latches true once a detached viewer's pin has been observed up, so closing it exits the process.
+/// Latches true once `settle` observes a detached pin up (never cleared in production); a pin never
+/// seen up cannot end the process.
 static THIS_WINDOW_WAS_UP: AtomicBool = AtomicBool::new(false);
 
-/// Whether a detached viewer process may end now: it has been a window of its own with its pin up,
-/// the pin is down, and no repin is owed it.
+/// CONTRACT: true iff `detached && !pinned && was_up && !a_repin_is_owed` — a detached process whose
+/// pin was up, is now down, and has no repin owed.
 ///
-/// **A repin takes the pin down without ending the window.** Switching a document pin's mode ends
-/// its pin for a moment and takes its file up again through a hover (see
-/// `pin_bubble::switch_document_mode` and the preview loop's repin ask), and a detached window is
-/// the same pin in a process of its own: the process has to stay alive while the synthetic hover
-/// settles and the pin is promoted back. Without this gate the end of the pin for the switch was
-/// the end of the process that drew the window.
+/// WHY `a_repin_is_owed`: switching a document pin's mode ends the pin briefly and re-takes its file
+/// through a synthetic hover, then promotes it back (`pin_bubble::switch_document_mode` ->
+/// `crate::app::seam::ask_for_a_repin`, consumed by the preview loop's `repin_owed`). A detached
+/// window is the same pin in its own process, so the pin-down moment must not exit it while the
+/// synthetic hover settles and the pin is promoted back; without this gate the switch killed the
+/// process that drew the window.
 fn a_detached_window_may_go(
     detached: bool,
     pinned: bool,
@@ -26,8 +28,9 @@ fn a_detached_window_may_go(
     detached && !pinned && was_up && !a_repin_is_owed
 }
 
-/// End a detached viewer process once its standalone pin closes, or keep it alive while
-/// `a_repin_is_owed` says the pin is coming back through the hover its mode switch raised.
+/// Tick hook (called each preview-loop tick): latch the pin ever up; when detached, pin down, latch
+/// set and no repin owed, end the process (`crate::app::detach::the_process_may_go`). Non-detached
+/// processes are a no-op.
 pub(super) fn settle(a_repin_is_owed: bool) {
     let detached = detach::is_detached();
     let up = pinned();

@@ -1,39 +1,37 @@
-//! Decoded pictures kept by the version of the file they came from, so a second hover of the
-//! same file at the same size costs a lookup rather than a decode.
+//! Decoded picture frames keyed by file version, pixel size and metadata pixel-key, so a repeat
+//! hover of the same file at the same box costs a lookup rather than a decode.
 
 use super::*;
 
-/// A frame's place in the cache and what it is accounted as. The cache's own order is the
-/// least-recently-used order (`crate::cache::BoundedCache`), so an entry carries no stamp of its
-/// own: a counter rather than a clock was enough, and the table's own links make the eviction O(1).
+/// One cached frame and its accounted byte charge.
+///
+/// Entry order is the table's own LRU list (`crate::cache::BoundedCache` links), so an entry
+/// carries no timestamp or counter; `pop_lru` is O(1) with no scan or key clone.
 pub(super) struct ImageCacheEntry {
-    /// Held behind an `Arc` because a frame is the size of the box it is decoded into —
-    /// 33 MB at 4K — and both the store and every hit used to copy all of it: a cache that
-    /// exists to avoid decoding a file was paying a memcpy per answer instead. One allocation
-    /// is made where the pixels are, and the cache and the player share it.
+    /// Shared with the media/player rather than copied: a 4K RGBA frame is ~33 MB.
+    /// CONTRACT: cache hits clone the `Arc`, never the pixel buffer.
     pub(super) frame: Arc<ImageFrame>,
-    /// The pixels plus the key's path, the key and entry structures and the table's own share.
+    /// Byte charge from `image_cache_entry_bytes` (pixels, path bytes, key/entry structs and
+    /// `IMAGE_CACHE_BUCKET_OVERHEAD`).
     pub(super) bytes: usize,
 }
 
-/// The file's modification time and length: what says a file is not the one that
-/// was decoded last time.
+/// File identity: modification time (`None` if unreadable) and length; a mismatch invalidates
+/// the cached frame. A missing file gives `(None, 0)` (see `file_version`).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct FileVersion {
     pub(super) modified: Option<SystemTime>,
     pub(super) len: u64,
 }
 
-/// What a held frame is only valid for.
+/// Validity key for a cached frame.
 ///
-/// The file and its version are the obvious part. The pixel size is there as
-/// well because a frame is stored decoded *and scaled*: the same photo shown at
-/// 100% and at fit-to-screen really is different pixels, so only the size that
-/// was asked for can be handed back for it. And the metadata key is there
-/// because two settings of `Apply Metadata` can make the same file at the same
-/// size two different pictures: orientation and an ICC conversion are applied
-/// after the decode, so a frame made with EXIF off is not the frame made with it
-/// on (see `formats::metadata`).
+/// - `width`/`height`: frames are stored decoded *and scaled* to the requested box, so a
+///   different size is different pixels.
+/// - `metadata`: `u8` bitmask from `crate::formats::metadata::Settings::pixel_key`
+///   (`exif | xmp << 1 | icc << 2`); EXIF/XMP orientation and ICC-to-sRGB conversion are applied
+///   after decode, so toggling any of those three changes the pixels.
+///   XREF: `src/formats/metadata.rs::Settings::pixel_key`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct ImageCacheKey {
     pub(super) path: PathBuf,
@@ -43,12 +41,12 @@ pub(super) struct ImageCacheKey {
     pub(super) metadata: u8,
 }
 
-/// The most frames the cache may hold, whatever the byte budget allows: the ceiling documented
-/// beside `image_cache_mb` (see `ARCHITECTURE.md`). A sweep of many tiny pictures must not grow
-/// the table without end when each frame is a handful of bytes.
+/// Entry-count ceiling beside the `image_cache_mb` byte budget (`ARCHITECTURE.md`, frame-cache
+/// paragraph): a sweep of many tiny frames must not grow keys/buckets without bound.
 pub(super) const IMAGE_CACHE_MAX_ENTRIES: usize = 2048;
 
-/// Bytes one `HashMap` slot and its control overhead take beyond the key and value themselves.
+/// Flat per-entry allowance for `BoundedCache`'s `HashMap` index slot and control overhead beyond
+/// the key/value sizes counted in `image_cache_entry_bytes`.
 pub(super) const IMAGE_CACHE_BUCKET_OVERHEAD: usize = 64;
 
 pub(super) struct ImageCache {
@@ -81,8 +79,10 @@ pub(super) fn file_version(path: &Path) -> FileVersion {
     }
 }
 
-/// The memory the cache may hold, read from the configuration each time rather
-/// than captured, so an edit to `image_cache_mb` applies without a restart.
+/// Live byte budget from `CONFIG.image_cache_mb` (sanitized `0..=MAX_IMAGE_CACHE_MB`; `0` means
+/// hold nothing), read per call rather than captured so an edit applies without a restart.
+/// UNIT: result = `image_cache_mb` value * 1024 * 1024 bytes; `DEFAULT_IMAGE_CACHE_MB` if the
+/// lock fails.
 pub(super) fn image_cache_limit_bytes() -> usize {
     let megabytes = CONFIG
         .lock()
@@ -92,9 +92,9 @@ pub(super) fn image_cache_limit_bytes() -> usize {
     megabytes as usize * 1024 * 1024
 }
 
-/// What an entry is accounted as: the decoded pixels, the path's own bytes, the key and entry
-/// structures, and the table slot they sit in — so a cache of many tiny pictures is counted for
-/// the keys and buckets it holds and not only for the few pixels it decoded.
+/// Byte charge for one entry: decoded pixels + path bytes + `ImageCacheKey` + `ImageCacheEntry`
+/// sizes + `IMAGE_CACHE_BUCKET_OVERHEAD`, so tiny pictures are charged for keys and buckets too.
+/// Does not count the `Arc<ImageFrame>` allocation itself.
 pub(super) fn image_cache_entry_bytes(key: &ImageCacheKey, frame: &ImageFrame) -> usize {
     frame.pixels.len()
         + key.path.as_os_str().len()
@@ -103,19 +103,16 @@ pub(super) fn image_cache_entry_bytes(key: &ImageCacheKey, frame: &ImageFrame) -
         + IMAGE_CACHE_BUCKET_OVERHEAD
 }
 
-/// Drop frames, least recently used first, until the cache fits inside `limit`.
+/// Evict LRU frames (`BoundedCache::pop_lru`) until `cache.bytes <= limit`.
 ///
-/// A limit of zero empties it, which is what makes `image_cache_mb = 0` mean
-/// "hold nothing" rather than "hold everything until something else is stored".
+/// CONTRACT:
+/// - `limit == 0` empties the cache, so `image_cache_mb = 0` means "hold nothing".
+/// - Pure over `limit`; callers read the live budget with `image_cache_limit_bytes`
+///   (`image_cache_get`/`image_cache_put` on each call, `trim_image_cache` when the tray lowers
+///   `image_cache_mb`).
 ///
-/// The one thing it is for is memory: the budget is read from the configuration on every call,
-/// so a figure typed into the tray applies at the next decode rather than at a restart, and a
-/// figure typed down frees what is already held at the moment it is set (`trim_image_cache`)
-/// rather than at the next decode that happens to pass through. Which frames go is a policy —
-/// *least recently used*, not *largest*, and not *first decoded* — because a cache of decoded
-/// frames that evicts by size keeps re-decoding a file the user has moved on from and evicts
-/// nothing at all when every frame is the same size. The order is the table's own, so popping
-/// the oldest frame is O(1) rather than a scan and a key clone per drop.
+/// WHY LRU: drops least-recently-used, not largest or first-decoded; the table's own links make
+/// each pop O(1) with no scan or key clone.
 pub(super) fn image_cache_trim(cache: &mut ImageCache, limit: usize) {
     while cache.bytes > limit {
         let Some((_, dropped)) = cache.entries.pop_lru() else {
@@ -126,9 +123,9 @@ pub(super) fn image_cache_trim(cache: &mut ImageCache, limit: usize) {
     }
 }
 
-/// Trim the image cache to the configured size now, which is what the tray asks for
-/// when a smaller size is chosen: what is over the new budget is freed at the moment
-/// it is set rather than at the next decode that happens to pass through here.
+/// Trim `IMAGE_CACHE` to the live configured budget now. Tray `set_image_cache_mb` publishes
+/// `PreviewMessage::TrimCaches` -> `src/ui/preview_window/requests.rs::trim_caches` calls this,
+/// so a lowered `image_cache_mb` frees held frames immediately rather than at the next decode.
 pub(crate) fn trim_image_cache() {
     let limit = image_cache_limit_bytes();
     if let Ok(mut cache) = IMAGE_CACHE.lock() {
@@ -136,28 +133,28 @@ pub(crate) fn trim_image_cache() {
     }
 }
 
-/// Give back every decoded frame the run is holding, which is what the away timer asks for once
-/// nobody is at the keyboard to hover a picture (see `app::away_flush`).
+/// Empty `IMAGE_CACHE` now. Nothing on screen is taken: media holds its own `Arc<ImageFrame>`
+/// reference, and the cache's is one of several rather than the last.
 ///
-/// The whole of the pool is emptied rather than trimmed to a smaller figure: what a flush is for is
-/// a machine left alone, and a cache holding "as much as the budget allows" of pictures nobody is
-/// looking at is the thing being given back rather than a smaller version of it. Nothing on screen
-/// is taken by it — a window is drawn from the frames it holds through the media, and the cache's
-/// reference is one of several rather than the last.
+/// Callers: away flush (`src/app/away_flush.rs::flush_the_caches` ->
+/// `src/ui/preview_window.rs::flush_the_memory_caches`) and window detach
+/// (`src/ui/preview_window/pin_detach.rs::detach_the_pinned_window`).
 pub(crate) fn clear_image_cache() {
     if let Ok(mut cache) = IMAGE_CACHE.lock() {
         image_cache_clear(&mut cache);
     }
 }
 
-/// Empty the pool and give its tables back. `BoundedCache::clear` shrinks the index, the entry
-/// table and the free list before returning, so the capacity a full pool took is not kept.
+/// Clear entries and reset `bytes`. `BoundedCache::clear` calls `shrink_to_fit` on the index,
+/// entry table and free list, so the arena capacity a full pool took is returned (`capacity`
+/// stays `IMAGE_CACHE_MAX_ENTRIES`).
 pub(super) fn image_cache_clear(cache: &mut ImageCache) {
     cache.entries.clear();
     cache.bytes = 0;
 }
 
-/// The frame held for `key`, if the cache still has it.
+/// Frame held for `key` in `IMAGE_CACHE`, after trimming to the live budget; `None` if absent
+/// or the lock is poisoned. `BoundedCache::get` promotes the hit to MRU.
 pub(super) fn image_cache_get(key: &ImageCacheKey) -> Option<Arc<ImageFrame>> {
     let limit = image_cache_limit_bytes();
     let mut cache = IMAGE_CACHE.lock().ok()?;
@@ -165,7 +162,8 @@ pub(super) fn image_cache_get(key: &ImageCacheKey) -> Option<Arc<ImageFrame>> {
     image_cache_get_from(&mut cache, key, limit)
 }
 
-/// The same lookup against a cache the caller holds, for a trim or a test that owns its own.
+/// `image_cache_get` against a caller-owned cache and explicit `limit`; currently used only by
+/// unit tests that own their cache (`src/ui/preview_window/tests/cache.rs`).
 pub(super) fn image_cache_get_from(
     cache: &mut ImageCache,
     key: &ImageCacheKey,
@@ -175,7 +173,8 @@ pub(super) fn image_cache_get_from(
     cache.entries.get(key).map(|entry| &entry.frame).cloned()
 }
 
-/// Hold `frame` for `key`, dropping whatever no longer fits beside it.
+/// Store `frame` under `key` in `IMAGE_CACHE` with the live budget, dropping whatever no longer
+/// fits. No-op if the lock is poisoned or the entry exceeds the whole budget.
 pub(super) fn image_cache_put(key: ImageCacheKey, frame: Arc<ImageFrame>) {
     let limit = image_cache_limit_bytes();
     let Ok(mut cache) = IMAGE_CACHE.lock() else {
@@ -185,9 +184,12 @@ pub(super) fn image_cache_put(key: ImageCacheKey, frame: Arc<ImageFrame>) {
     image_cache_put_into(&mut cache, key, frame, limit);
 }
 
-/// The same store against a cache the caller holds, keeping both the byte budget and the entry
-/// ceiling: a key not in the pool at the ceiling drops the least recently used frame first so the
-/// table's own eviction never drops one whose bytes were not subtracted here.
+/// Store `frame` under `key` in a caller-owned cache, enforcing both `limit` and
+/// `IMAGE_CACHE_MAX_ENTRIES`; trims before and after, and replaces any existing entry's bytes.
+///
+/// GOTCHA: `BoundedCache::insert` evicts LRU internally at capacity without returning the dropped
+/// entry, so a new key at the ceiling is pre-evicted here with `pop_lru` to subtract its bytes.
+/// INVARIANT: `cache.bytes` equals the sum of held `ImageCacheEntry::bytes`.
 pub(super) fn image_cache_put_into(
     cache: &mut ImageCache,
     key: ImageCacheKey,
@@ -197,8 +199,7 @@ pub(super) fn image_cache_put_into(
     image_cache_trim(cache, limit);
 
     let bytes = image_cache_entry_bytes(&key, &frame);
-    // A frame larger than the whole budget would evict everything else and still
-    // not fit, so it is simply not held.
+    // Oversize frame: would evict everything else and still exceed `limit`; leave uncached.
     if bytes > limit {
         return;
     }

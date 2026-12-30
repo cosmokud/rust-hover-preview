@@ -1,9 +1,9 @@
 //! Owned `FilmSurface` seam and `FilmHostSession` state machine.
 //!
 //! Consolidates film host HWND creation/destruction, DWM thumbnail registration/update/teardown,
-//! resize, display/DPI move, and chrome ownership sync behind a single testable seam.
-//! RAII guards (`HostGuard`, `ThumbnailGuard`) guarantee 1:1 create/destroy and
-//! register/unregister parity across normal teardown, swap, and error/early-return paths.
+//! resize, display/DPI move and chrome ownership sync behind one testable seam.
+//! INVARIANT: `HostGuard`/`ThumbnailGuard` guarantee 1:1 create/destroy and register/unregister
+//! parity across normal teardown, source swap and error/early-return paths.
 
 use std::path::PathBuf;
 
@@ -19,7 +19,7 @@ use super::pin_trace::note_pin_trace;
 use super::{pin_film_host, ScreenRegion};
 
 /// Platform seam for film host HWNDs and their DWM thumbnail registrations.
-/// Handles are `isize` (`0` = invalid/none) so headless tests can run without Win32 windows.
+/// UNIT: handles are `isize`; `0` = invalid/none, so headless tests run without Win32 windows.
 pub(super) trait FilmSurface {
     fn create_host(&self, always_on_top: bool) -> Option<isize>;
     fn destroy_host(&self, host: isize) -> bool;
@@ -36,7 +36,8 @@ pub(super) trait FilmSurface {
     fn sync_chrome(&self, host: isize, owned: bool, visible: bool) -> bool;
 }
 
-/// RAII guard for a newly created host HWND. Destroys on drop unless committed.
+/// RAII guard for a newly created host HWND; destroys on drop unless `commit`ted.
+/// `create` rejects `None` or `0` from `FilmSurface::create_host`.
 pub(super) struct HostGuard<'a> {
     surface: &'a dyn FilmSurface,
     hwnd: isize,
@@ -74,7 +75,8 @@ impl Drop for HostGuard<'_> {
     }
 }
 
-/// RAII guard for a newly registered DWM thumbnail. Unregisters on drop unless committed.
+/// RAII guard for a newly registered DWM thumbnail; unregisters on drop unless `commit`ted.
+/// `register` rejects `None` or `0` from `FilmSurface::register_thumbnail`.
 pub(super) struct ThumbnailGuard<'a> {
     surface: &'a dyn FilmSurface,
     registration: isize,
@@ -127,8 +129,10 @@ pub(super) struct ActiveThumbnail {
     pub(super) src: Option<(i32, i32, i32, i32)>,
 }
 
-/// Cohesive owned state for a single film host lifecycle (attach, resize, move-display,
-/// sync-chrome, source swap, and unified teardown).
+/// Owned state for one film host lifecycle: attach, resize, move-display, sync-chrome, source
+/// swap and unified teardown.
+/// INVARIANT: every owned HWND/thumbnail has a matching destroy/unregister; `detach` is
+/// idempotent and clears all fields.
 #[derive(Default)]
 pub(super) struct FilmHostSession {
     host_hwnd: Option<isize>,
@@ -189,8 +193,13 @@ impl FilmHostSession {
         self.visible
     }
 
-    /// Attach a host HWND (either adopting an existing hover host or creating a fresh one).
-    /// Tears down any previously owned host first so no HWND is ever overwritten/leaked.
+    /// Attach a host HWND: adopt `adopted_host` (non-zero) or create a fresh one.
+    ///
+    /// CONTRACT:
+    /// - Same non-zero adopted host already attached -> returned unchanged (no detach/sync).
+    /// - Any other previously owned host is `detach`ed first, so no HWND is overwritten/leaked.
+    /// - Adopted or fresh hosts get `sync_chrome(host, true, false)`; on failure an adopted host
+    ///   is left untouched and a created host is destroyed by `HostGuard` drop, returning `None`.
     pub(super) fn attach(
         &mut self,
         surface: &dyn FilmSurface,
@@ -228,8 +237,11 @@ impl FilmHostSession {
         Some(hwnd)
     }
 
-    /// Register and configure a DWM thumbnail for `source` in the attached host.
-    /// Rolls back the registration if property update fails.
+    /// Register or update a DWM thumbnail for `source` in the attached host.
+    ///
+    /// Same host + source already registered -> `update_thumbnail` in place (updates
+    /// `source_process`, `dest`, `src`); a failed update unregisters that standing registration
+    /// and clears `thumbnail`. Otherwise delegates to `swap_source`.
     pub(super) fn attach_source(
         &mut self,
         surface: &dyn FilmSurface,
@@ -265,8 +277,9 @@ impl FilmHostSession {
         self.swap_source(surface, source, pid, dest, src)
     }
 
-    /// Hand over the thumbnail to a new source window without blanking the old one on failure.
-    /// Guarantees 1:1 register/unregister parity on both success and error paths.
+    /// Hand the thumbnail to `new_source` without blanking the old one on failure: register and
+    /// update the incoming thumbnail first (`ThumbnailGuard` unregisters it if the update fails,
+    /// leaving the old registration intact), then unregister the old one after commit.
     pub(super) fn swap_source(
         &mut self,
         surface: &dyn FilmSurface,
@@ -304,7 +317,9 @@ impl FilmHostSession {
         true
     }
 
-    /// Resize the host and re-point the active thumbnail to the new destination/crop.
+    /// Resize the host and re-point the active thumbnail to `dest`/`src`.
+    /// GOTCHA: if the host resize succeeds but the thumbnail update fails, the new `region` stays
+    /// stored/applied, the thumbnail is unregistered and cleared, and the call returns false.
     pub(super) fn resize(
         &mut self,
         surface: &dyn FilmSurface,
@@ -332,7 +347,10 @@ impl FilmHostSession {
         true
     }
 
-    /// Move the host onto a display with a new DPI and update the active thumbnail.
+    /// Move the host to `region` on a display at `dpi` and re-point the active thumbnail.
+    /// GOTCHA: partial-failure contract matches `resize`: a host move failure returns false with
+    /// no state change; a later thumbnail update failure keeps `region`/`dpi` and clears the
+    /// thumbnail.
     pub(super) fn move_display(
         &mut self,
         surface: &dyn FilmSurface,
@@ -362,7 +380,7 @@ impl FilmHostSession {
         true
     }
 
-    /// Synchronize pin chrome ownership and host visibility.
+    /// Sync pin chrome ownership and host visibility; state fields update only on surface success.
     pub(super) fn sync_chrome(
         &mut self,
         surface: &dyn FilmSurface,
@@ -381,8 +399,9 @@ impl FilmHostSession {
     }
 
     /// Unified teardown: unregister thumbnail -> unown chrome -> destroy host -> clear state.
-    /// Order is load-bearing: DWM thumbnail must unregister before its destination HWND dies,
-    /// and pin chrome must be unowned before destroying the host or Windows destroys the chrome.
+    /// ORDER: DWM thumbnail must unregister before its destination HWND dies, and pin chrome must
+    /// be unowned (`sync_chrome(host, false, false)`) before destroying the host or Windows
+    /// destroys the owned chrome with it. Idempotent via `Option::take`.
     pub(super) fn detach(&mut self, surface: &dyn FilmSurface) {
         if let Some(active) = self.thumbnail.take() {
             let _ = surface.unregister_thumbnail(active.registration);
@@ -404,6 +423,11 @@ impl FilmHostSession {
 }
 
 /// Real Win32/DWM adapter for [`FilmSurface`].
+///
+/// GOTCHA: `create_host` ignores `always_on_top` (`pin_film_host::create_raw_host` always sets
+/// `WS_EX_APPWINDOW`); `sync_chrome` ignores `host` and drives the process-global film host via
+/// `pin_film_host::sync_chrome_ownership` / `pin_film_host::set_the_pin_film_host_visible`;
+/// `move_display` ignores `dpi` and just calls `resize_host`.
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(super) struct Win32FilmSurface;
@@ -611,6 +635,8 @@ impl RecordedFilmSurface {
         }
     }
 
+    /// Seed an externally owned adopted host: counted as created + live so `destroy_host` can
+    /// retire it and `has_no_leaks` balances (no `CreateHost` call is logged).
     pub(super) fn seed_adopted_host(&self, hwnd: isize) {
         let mut s = self.state.lock().unwrap();
         s.created_hosts += 1;

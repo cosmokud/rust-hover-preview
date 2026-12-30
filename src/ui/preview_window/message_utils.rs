@@ -1,9 +1,11 @@
-//! The small helpers the window and the hook share: the point a mouse message carries, and what
-//! the Explorer hook asks of a pinned window.
+//! Small helpers shared across `preview_window`: mouse-message point decoding, text scroll target,
+//! and pin hit-test predicates used by `window_proc`, `pin_input`, `event_loop`, `f3d_player` and `pin_info_panel`.
 
 use super::*;
 
-/// Where a scroll of `lines` from the preview's current position lands.
+/// First-line scroll target `lines` away from the current text preview position (negative = up).
+/// CONTRACT: `None` when no media/text preview is loaded or the lock is poisoned; clamped by
+/// `TextPreviewState::scrolled_by` to `0..=max_first_line`.
 pub(super) fn text_scroll_target(lines: i64) -> Option<usize> {
     CURRENT_MEDIA.lock().ok().and_then(|media| {
         media
@@ -13,20 +15,21 @@ pub(super) fn text_scroll_target(lines: i64) -> Option<usize> {
     })
 }
 
-/// The point a mouse message was delivered at, in window coordinates.
+/// Decode a mouse message `lparam` into signed `(x, y)`.
+/// UNIT: GET_X_LPARAM/GET_Y_LPARAM semantics: low 16 bits x, high 16 bits y, each sign-extended from i16.
 pub(super) fn message_point(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     (x, y)
 }
 
-/// Whether a point on a pinned window is the volume button: what a press on the popup's own button
-/// has to be told apart from a press anywhere else, since the one keeps the popup and the other
-/// puts it away (see `pinned_press`).
+/// Whether `(x, y)` in window client coordinates lands on a volume button: the pinned transport bar's
+/// `Volume` part or a pinned audio card's `Volume` control.
 ///
-/// A sound's own button is asked about too, and for the same reason: it is the same control drawn
-/// in a different place, and a press on it that closed the popup would have the release open it
-/// straight back up.
+/// WHY: `pin_input::pinned_press_on` closes the volume popup on any press except one on its button;
+/// closing it here would make the button's release reopen it immediately (`pinned_transport_release`).
+/// Both places draw the same control (bar strip vs audio card), so both are tested: `bar.top` is
+/// subtracted for `pin_chrome::transport_part_at`, and `pin_audio_control_at` takes window coordinates.
 pub(super) fn pin_point_is_volume_button(x: i32, y: i32) -> bool {
     let on_the_bar = pinned_transport_geometry().is_some_and(|bar| {
         y >= bar.top
@@ -43,14 +46,14 @@ pub(super) fn pin_point_is_volume_button(x: i32, y: i32) -> bool {
             .unwrap_or(false)
 }
 
-/// Whether a press on the media belongs to the pin rather than to the media.
+/// Whether a press on the pin's media content band belongs to the pin window rather than the media.
 ///
-/// It is the pin's for every kind and every part of the frame — a hand on the picture carries the
-/// window the way a hand on a title bar does, which is what a window's body is for — with one
-/// exception: a page of text is worked in from edge to edge, so the whole of its frame is the
-/// page's. The text is what a drag selects and the margins around it are where a caret at a line's
-/// own end goes, while the scrollbar is the page's own drag; none of it is a handle that carries
-/// the window (see `pinned_press`).
+/// CONTRACT: `false` only when the loaded media has `text_state` (a pinned text page, worked edge to
+/// edge: drag selects, margins place a line-end caret, scrollbar drags); `true` for every other kind
+/// and when no media is loaded or the lock is poisoned.
+/// WHY: non-text content is the window handle (pan/carry the pin, `pin_input::pinned_press_on`); a
+/// text page must not carry the window from any press in its band (see
+/// `src/ui/preview_window/tests/text_selection.rs::a_press_anywhere_on_a_page_of_text_is_the_pages_own`).
 pub(super) fn pinned_content_is_the_pins() -> bool {
     CURRENT_MEDIA
         .lock()

@@ -1,26 +1,18 @@
-//! A sound: the track read out of the file, the loudness measured off it, the gain it is
-//! normalised to, the player it is given, and the clock it is asked against.
+//! Audio preview backend: file probe, loudness measurement and gain, player choice,
+//! end-of-pass rules and the clock for sound cards.
 
 use super::dimensions::audio_font_scale_percent;
 use super::*;
 use crate::config::config::{DEFAULT_AUDIO_VOLUME, DEFAULT_VIDEO_VOLUME};
 use crate::formats::routing::NavCategory;
 
-/// How loud a video is played, which is read when one is started rather than when the
-/// setting changes: a preview is a few seconds long, and the next one is played at
-/// whatever the volume is by then.
+/// Video preview volume (UNIT: percent 0..=100), read when a player is started so a change
+/// reaches the next preview, not one already running.
 ///
-/// **A level this cannot read is the setting's own default and never a bare `0`**, which is not the
-/// same statement: `0` is the *no-audio form* a launch is built from (see `video_launch::AudioForm`),
-/// so a lock that failed would otherwise be a film asked for with no soundtrack at all — silence
-/// decided by a poisoned mutex rather than by anything the user set. `DEFAULT_VIDEO_VOLUME` is
-/// itself zero, which is a film an untouched tray plays silently on purpose; what this changes is
-/// that a failed read answers the same number for the same reason the file does, rather than a
-/// number that happens to mean the same thing.
-///
-/// A detached window reads its own remembered level instead (see
-/// `crate::app::detach::detached_volume`), so neither the shared setting nor another window's
-/// knob moves it.
+/// CONTRACT: a failed `CONFIG` lock answers `DEFAULT_VIDEO_VOLUME` (= 0, an untouched tray plays
+/// films silently on purpose), the setting's own default rather than an arbitrary `0`; `0` is the
+/// no-audio launch form (`src/ui/preview_window/video_launch.rs::AudioForm`). A detached window
+/// reads its own remembered level (`src/app/detach.rs::detached_volume(false)`).
 pub(super) fn current_video_volume() -> u32 {
     if let Some(level) = crate::app::detach::detached_volume(false) {
         return level;
@@ -31,15 +23,11 @@ pub(super) fn current_video_volume() -> u32 {
         .unwrap_or(DEFAULT_VIDEO_VOLUME)
 }
 
-/// The volume a sound is previewed at, read the way the video's is: from the configuration at
-/// the moment a player is started, so a change in the tray reaches the next hover.
+/// Audio preview volume (UNIT: percent 0..=100), read at player start like the video's.
 ///
-/// The same default rather than a bare `0`, and here it is the half that really heals: a sound is
-/// previewed at `DEFAULT_AUDIO_VOLUME` — quiet, and not silent — so a failed read that answered zero
-/// would be a sound file played as a film with no audio track is, which is a card with nothing behind
-/// it.
-///
-/// A detached window reads its own remembered level instead, for the same reason the video's does.
+/// CONTRACT: a failed `CONFIG` lock answers `DEFAULT_AUDIO_VOLUME` (= 10, quiet but audible; a
+/// bare `0` would play the sound silent). A detached window reads its own remembered level
+/// (`src/app/detach.rs::detached_volume(true)`).
 pub(super) fn current_audio_volume() -> u32 {
     if let Some(level) = crate::app::detach::detached_volume(true) {
         return level;
@@ -50,10 +38,9 @@ pub(super) fn current_audio_volume() -> u32 {
         .unwrap_or(DEFAULT_AUDIO_VOLUME)
 }
 
-/// Where a sound starts, read the way the volume is and at the same moment: from the
-/// configuration as a player is started, so a change in the tray reaches the next hover — and
-/// a sound already playing is left where it is rather than dropped somewhere else, which is
-/// what a seek asked of a running engine would be.
+/// Start position rule for a hovered sound (`AudioSeek`; default `DEFAULT_AUDIO_SEEK` =
+/// `Remember`), read at player start so a change reaches the next hover only.
+/// XREF: `src/readers/audio_seek.rs::start_position`.
 pub(super) fn current_audio_seek() -> AudioSeek {
     CONFIG
         .lock()
@@ -61,10 +48,9 @@ pub(super) fn current_audio_seek() -> AudioSeek {
         .unwrap_or(DEFAULT_AUDIO_SEEK)
 }
 
-/// The top of the band a card's mark is read from, in hertz, or nothing where the setting is
-/// `off`: read as the card is painted rather than as a player is started, because it is a
-/// question about the drawing and not about the sound — a change reaches the card already on
-/// screen the next time it is drawn (see `audio_meter::output_beat`).
+/// Top of the beat band in Hz (`BeatHz::top`), or `None` for `Off`; read at paint time so a
+/// change reaches a card already on screen on its next draw.
+/// XREF: `src/ui/preview_window/audio_meter.rs::output_beat`.
 pub(super) fn current_beat_hz() -> Option<u32> {
     CONFIG
         .lock()
@@ -73,10 +59,9 @@ pub(super) fn current_beat_hz() -> Option<u32> {
         .top()
 }
 
-/// Where a pinned sound starts, read the way the hover's is and at
-/// the same moment: from the pin's own setting as a player is
-/// started, so a change in the tray reaches the next pin — and a
-/// sound already playing is left where it is.
+/// Start position rule for a pinned sound (`Pin Mode Audio Seek`; default
+/// `DEFAULT_PIN_MODE_AUDIO_SEEK` = `Start`), read at player start so a change reaches the next
+/// pin only.
 pub(super) fn current_pin_mode_audio_seek() -> AudioSeek {
     CONFIG
         .lock()
@@ -84,12 +69,10 @@ pub(super) fn current_pin_mode_audio_seek() -> AudioSeek {
         .unwrap_or(DEFAULT_PIN_MODE_AUDIO_SEEK)
 }
 
-/// Whether the play position of the sound on screen is written down as its
-/// card is repainted — the one moment anything knows it (see the tick's
-/// clock-and-bar repaint). Which setting answers is the sound's own: a
-/// pinned file's is the pin's `Pin Mode Audio Seek`, a hovered file's the
-/// tray's `Audio Seek`, the same two answers the start positions are read
-/// from (see `current_pin_mode_audio_seek` and `current_audio_seek`).
+/// Whether the clock the sound's card shows is written to the remembered position as the card is
+/// repainted (`AudioSeek::Remember` only); pinned reads `Pin Mode Audio Seek`, hovered reads tray
+/// `Audio Seek` (same settings as the start positions).
+/// XREF: writer `src/ui/preview_window/event_loop.rs` -> `src/readers/audio_seek.rs::remember`.
 pub(super) fn position_is_remembered(pinned: bool) -> bool {
     let seek = if pinned {
         current_pin_mode_audio_seek()
@@ -100,12 +83,11 @@ pub(super) fn position_is_remembered(pinned: bool) -> bool {
     seek == AudioSeek::Remember
 }
 
-/// Whether a hovered sound loops, read the way the pin's seek is and at the same
-/// moment: from the setting as a player is started, so a change in the tray reaches
-/// the next hover — and a sound already playing is left where it is.
+/// Whether a hovered sound loops (tray `Audio Loop`; default `DEFAULT_AUDIO_LOOP` = true), read
+/// at player start so a change reaches the next hover only.
 ///
-/// A sound that is *not* to be looped is a sound the player plays once, and the end
-/// of it is silence rather than another pass (see `wrap_audio_player`).
+/// `false`: the player plays one pass; the hover pass end drops the clock and never restarts
+/// (`wrap_audio_player`).
 pub(super) fn current_audio_loop() -> bool {
     CONFIG
         .lock()
@@ -113,12 +95,12 @@ pub(super) fn current_audio_loop() -> bool {
         .unwrap_or(DEFAULT_AUDIO_LOOP)
 }
 
-/// What a *pinned* sound does at the end of its file — the sound's own end-of-file setting,
-/// read the way the hover's loop is and at the same moment.
+/// What a pinned sound does at the end of a pass (tray `Pin Mode → End of File`; default
+/// `DEFAULT_PIN_MODE_AUDIO_END_OF_FILE` = `Loop`), read at player start.
 ///
-/// `Pause` is the sound left where its file ended, `Loop` the sound beginning again, and
-/// `Continue` a step on to the next sound — the file beside it, or a random one of the folder
-/// where the pin's own shuffle says so (see `wrap_audio_player` and `pin_walk`).
+/// Mapping: `Pause` -> `PinPassEnd::Held` (stopped, card held at 0:00, next play restarts);
+/// `Loop` -> `PinPassEnd::Wrap`; `Continue` -> `PinPassEnd::Walk`
+/// (`src/ui/preview_window/pin_walk.rs::ask_pin_walk`, anchor filter and shuffle as Next).
 pub(super) fn current_pin_mode_audio_end_of_file() -> PinEndOfFile {
     CONFIG
         .lock()
@@ -126,15 +108,14 @@ pub(super) fn current_pin_mode_audio_end_of_file() -> PinEndOfFile {
         .unwrap_or(DEFAULT_PIN_MODE_AUDIO_END_OF_FILE)
 }
 
-/// What a sound's card is built with: the theme, which is the one setting a painted
-/// preview answers to, and the font size the Audio Scaling share names — the default
-/// text size at the 10% anchor, scaled by the share's fraction of it (see
-/// `audio_font_scale_percent`). The Audio Scaling setting decides the room the card
-/// is laid out over and the size the card is drawn at together (see `audio_box_room`),
-/// so the text font size no longer moves the card at all: the card's font is the
-/// share's own, and what a change to Preview Settings → Text → Font Size does to a text
-/// preview
-/// is something a sound's card never does.
+/// Options a sound's card is built with, read from `CONFIG` now.
+///
+/// `font_scale_percent` = `audio_font_scale_percent(cfg.audio_scale)` inside
+/// `src/ui/preview_window/dimensions.rs`: `DEFAULT_TEXT_FONT_SCALE_PERCENT` (125) scaled by
+/// `min(share, 1.0) / (DEFAULT_AUDIO_SCALE_PERCENT / 100)` (`share` = `target_scale` or 1.0), so
+/// the Audio Scaling share sets the card's room (`audio_box_room`) and font together; tray
+/// Text → Font Size never reaches an audio card. Failed lock -> `TextTheme::Light` +
+/// `DEFAULT_AUDIO_SCALE`.
 pub(super) fn current_audio_options() -> AudioPreviewOptions {
     CONFIG
         .lock()
@@ -150,15 +131,13 @@ pub(super) fn current_audio_options() -> AudioPreviewOptions {
         })
 }
 
-/// The theme a sound's card is painted with, read the way
-/// `current_audio_options` reads it: from the configuration, for the
-/// one setting that still reaches a card already on screen. The Audio
-/// Scaling share a card is drawn at is the share it was drawn with for
-/// as long as that drawing is on screen (see `MediaData::audio_scale`),
-/// but the theme is not a size — it is a re-styling, and the repaints
-/// of a card on screen compose it over the font the remembered share
-/// names (see `MediaData::refresh_audio_card` and
-/// `MediaData::relayout_audio_card`).
+/// Theme for a sound card, re-read from `CONFIG` on every repaint (failed lock ->
+/// `TextTheme::Light`).
+///
+/// The theme is the one card option that still follows the configuration for a drawing already
+/// on screen: the Audio Scaling share is fixed to `MediaData::audio_scale`, and repaints/relayouts
+/// (`MediaData::refresh_audio_card`, `MediaData::relayout_audio_card`) compose this theme over the
+/// frame's share via `audio_options_of`.
 pub(super) fn current_audio_theme() -> TextTheme {
     CONFIG
         .lock()
@@ -166,12 +145,10 @@ pub(super) fn current_audio_theme() -> TextTheme {
         .unwrap_or(TextTheme::Light)
 }
 
-/// The options a sound's card is drawn with, from the share its card
-/// is drawn at: the theme the configuration now answers — the Theme
-/// setting still re-styles a card on screen — over the font the share
-/// names, which is the size the card keeps for as long as that drawing
-/// is on screen (see `MediaData::audio_scale` and
-/// `PinnedPreview::audio_scale`).
+/// Card options for a drawing at `scale`: fresh theme (`current_audio_theme`), font percent from
+/// `scale` (`audio_font_scale_percent`), and current `audio_mark_offset_y` (failed lock ->
+/// `DEFAULT_AUDIO_MARK_OFFSET_Y`).
+/// XREF: repaints use `MediaData::audio_scale`, pins `PinnedPreview::audio_scale`.
 pub(super) fn audio_options_of(scale: PreviewScale) -> AudioPreviewOptions {
     AudioPreviewOptions {
         theme: current_audio_theme(),
@@ -183,10 +160,9 @@ pub(super) fn audio_options_of(scale: PreviewScale) -> AudioPreviewOptions {
     }
 }
 
-/// The share of the display a sound's card is laid out over, read the way the
-/// options are: from the configuration at the moment a box is measured, so a
-/// change in the tray reaches the next hover rather than a card already on
-/// screen (see `audio_box_room`).
+/// Audio Scaling share (default `DEFAULT_AUDIO_SCALE` = 10%), read when a card is loaded or
+/// measured so a change reaches the next hover/pin card, never one already on screen.
+/// XREF: `src/ui/preview_window/dimensions.rs::audio_box_room`, `load_audio_card`.
 pub(super) fn current_audio_scale() -> PreviewScale {
     CONFIG
         .lock()
@@ -194,62 +170,52 @@ pub(super) fn current_audio_scale() -> PreviewScale {
         .unwrap_or(DEFAULT_AUDIO_SCALE)
 }
 
-/// How long a sound's probe is given — the source reader's own read of a file, or FFmpeg's
-/// container probe — before the wait for it is over. The same cap a video's probe has, and for
-/// the same reason: a probe that has run this long is a file nothing is coming back from.
+/// `UNIT: seconds` (10). Cap on the `ffprobe` sound probe (`ffprobe_audio_track`), same value
+/// and rationale as `src/ui/preview_window/video_probe.rs::VIDEO_PROBE_TIMEOUT_SECS`: a probe
+/// still silent after this is killed (`wait_bounded`) and answers nothing. The in-process
+/// `audio_probe` (`src/readers/video_player/frame_copy.rs::audio_probe`) is not bounded here.
 pub(super) const AUDIO_PROBE_TIMEOUT_SECS: u64 = 10;
 
-/// How often a sound's card is painted again while a player is running. The clock changes once
-/// a second and the bar creeps by a few pixels in that time, so four times a second is smooth
-/// to the eye and a fraction of what a video's own frames cost.
+/// `UNIT: Duration` (250 ms, 4 Hz). Repaint cadence for a sound card at rest; while a sound is
+/// playing, a marquee moves, or the beat pulse is falling, the loop uses `AUDIO_NAME_REPAINT`
+/// (`src/ui/preview_window/event_loop.rs` cadence match).
 pub(super) const AUDIO_CARD_REPAINT: Duration = Duration::from_millis(250);
 
-/// How often a card whose name does not fit is painted again, which is the same question asked
-/// for the one thing about a card that moves faster than a clock: a name is scrolled across it
-/// at about an advance a 100 ms, and a cadence coarse enough for a clock to read smoothly would
-/// show that as a slideshow. A card is some four hundred pixels square, so what thirty of them
-/// a second costs is a fraction of what the spinner's own overlay costs at the same rate (see
-/// `AUDIO_CARD_REPAINT`).
+/// `UNIT: Duration` (33 ms, ~30 Hz). Repaint cadence while a name/facts marquee moves, a sound
+/// plays, or its beat pulse falls (`src/ui/preview_window/event_loop.rs` cadence match).
+/// WHY: `NameScroll::advance` steps `max(1, advance * cadence_ms / NAME_ADVANCE_MS)` px per
+/// repaint (`NAME_ADVANCE_MS` = 100, ~10 advances/s, `src/text/audio_preview/card.rs`).
 pub(super) const AUDIO_NAME_REPAINT: Duration = Duration::from_millis(33);
 
-/// A card that is stale the moment it is asked about, rather than at the next of its own
-/// repaints: a sound a key has held or let go, a second a press on the card's own bar has taken
-/// the file to, and a pass that has gone round under a card still drawn at the end of the last
-/// one.
+/// One-shot force-repaint flag for audio cards and pin chrome: consumers `swap(false, AcqRel)`
+/// each tick and repaint at once instead of waiting for `AUDIO_CARD_REPAINT` /
+/// `AUDIO_NAME_REPAINT`; writers `store(true, Release)`.
 ///
-/// The first two are answered by the loop rather than by the window that asked — the clock a card
-/// is drawn from is this loop's (see `toggle_pinned_audio` and `settle_pinned_audio_seek`) — and
-/// the third by the loop alone, since the player is what ends a pass and the card is then at the
-/// other end of the file. A card a quarter of a second behind the hand that just used it, or a
-/// quarter of a second behind the sound that just went round, is a card that has not caught up,
-/// and the quarter of a second is the whole of what the cadence above is.
+/// Set by state a card paint cannot see coming: key hold/release
+/// (`src/ui/preview_window/pin_playback.rs::toggle_pinned_audio`), a seek applied by the loop
+/// (`src/ui/preview_window/pin_chrome_layout.rs::settle_pinned_audio_seek`), a pass end
+/// (`wrap_audio_player`, `end_a_sound_a_pin_took_up`, engine `Held` in `event_loop`), pin
+/// restore, volume/popup and hover-state changes.
 pub(super) static AUDIO_CARD_DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// Whether the preview of `path` is a sound — the form a caller with no hover of its own asks.
-/// See `HoverFacts::is_audio` for what the answer is.
-///
-/// What this used to do and no longer does is worth a line: it copied the audio list out of the
-/// configuration under one lock, read the file's entry, took the lock a second time for the
-/// content answer, and then compared the list itself — a deep copy of sixteen `Vec<String>` and
-/// a `PathBuf` each, two hundred allocations, to read one list and one flag, on every hover of
-/// a sound, and two locks where one was asked for.
+/// Whether `path` is previewed as a sound, for callers with no hover facts of their own
+/// (`HoverFacts::read(path).is_audio()`; see
+/// `src/ui/preview_window/hover_facts.rs::HoverFacts::is_audio`).
 pub(super) fn drawn_as_audio(path: &Path) -> bool {
     HoverFacts::read(path).is_audio()
 }
 
-/// What a sound's card says, with the clock as it stands — or nothing for a file with no track
-/// behind it, which is a file no probe has answered for or one nothing here can play.
+/// Card model for a sound at the given clock and marquee offsets, or `None` when
+/// `audio_track::probed(path)` holds no `Track` (`Probed::NotAsked`: unprobed or nothing
+/// playable).
 ///
-/// `name_offset` is how far a name the card has no room for has been scrolled and `facts_offset`
-/// how far its facts line has been, in the same way: both are nothing for the card a hover is
-/// measured with and for the first frame of one, and both are what the repaints of a moving card
-/// hand over (see `audio_preview::NameScroll`).
-///
-/// `chrome` is what the card's own controls are saying, and nothing at all for a card a hover
-/// shows — a hover's own window is a window nobody is in, so a click on one of its buttons would
-/// land on the file behind it (see `audio_preview::Card::controls`). It is handed over rather than
-/// asked for under the media's own lock, which is what `refresh_audio_card` and
-/// `relayout_audio_card` are both reached holding (see `pinned_audio_chrome`).
+/// `name_offset` / `facts_offset`: marquee scroll in px (`0` for hover measure and first frame;
+/// repaints pass `NameScroll::offset`; `src/text/audio_preview/card.rs::NameScroll`).
+/// `chrome`: pin controls; `None` for a hover card whose window takes no clicks
+/// (`src/text/audio_preview/card.rs::Card::controls`).
+/// GOTCHA: `chrome` is passed in (`pinned_audio_chrome`) because `refresh_audio_card` and
+/// `relayout_audio_card` run with `CURRENT_MEDIA` held; taking the pin lock under it inverts the
+/// order used elsewhere (pin lock -> `CURRENT_MEDIA`, e.g. `toggle_pinned_playback`).
 pub(super) fn audio_card(
     path: &Path,
     elapsed: Option<f64>,
@@ -274,13 +240,12 @@ pub(super) fn audio_card(
     })
 }
 
-/// The scroll a sound's facts line needs, if it needs one: the line the card is drawn with, measured
-/// against the room the clock in it leaves. Nothing for a file no probe answers for, which is a file
-/// with no card, and so no facts line above its bar either (see `audio_preview::facts_scroll`).
+/// Marquee scroll for a sound's facts line (`src/text/audio_preview/card.rs::facts_scroll`), or
+/// `None` when `audio_card` finds no track; measured against the room the clock leaves.
 ///
-/// It is asked at the two moments a card is put up — a preview that has just arrived and a file
-/// swapped into a pin — for the same reason the name's own scroll is: a scroll is put up with the
-/// card rather than left over from the file before it.
+/// Asked at card put-up: hover preview arrival (`event_loop`) and a file swapped into a pin
+/// (`src/ui/preview_window/pin_install.rs::install_pinned_media`), so the scroll starts with the
+/// card.
 pub(super) fn audio_facts_marquee(
     path: &Path,
     elapsed: Option<f64>,
@@ -298,11 +263,9 @@ pub(super) fn audio_facts_marquee(
     ))
 }
 
-/// The row a sound's facts line is drawn in, in the card's own pixels: where a pointer resting on the
-/// line is, which is what engages the line's scroll (see `audio_preview::NameScroll::set_engaged`).
-///
-/// Nothing for a file no probe answers for, which is a file with no card and so no line either (see
-/// `audio_facts_marquee`).
+/// Facts-line row in card pixels (a pointer resting on it engages/releases the marquee;
+/// `src/text/audio_preview/card.rs::NameScroll::set_engaged`), or `None` with no track.
+/// XREF: stored by `src/ui/preview_window/pin_lifecycle.rs::note_audio_facts_rect`.
 pub(super) fn audio_facts_rect(
     path: &Path,
     elapsed: Option<f64>,
@@ -315,18 +278,17 @@ pub(super) fn audio_facts_rect(
     audio_preview::facts_rect(&card, width, dpi, current_audio_options())
 }
 
-/// The card a sound is previewed as, painted into the box the layout settled on.
+/// Build the painted card for a hovered sound into the layout's box; stores
+/// `audio_scale: Some(current_audio_scale())` so repaints/relayouts keep this font share (see
+/// `MediaData::audio_scale`).
 pub(super) fn load_audio_card(path: &Path, width: u32, height: u32, dpi: u32) -> Option<MediaData> {
-    // No controls: this is the card a *hover* shows, whose own window is a window nobody is in
-    // (see `audio_card`).
+    // No controls: hover card (its window takes no clicks — see `audio_card`).
     let card = audio_card(path, None, None, 0, 0, None)?;
-    // The share the frame is painted at is the frame's own from
-    // here on: every repaint of it paints with the options that
-    // share names rather than asking the configuration again (see
-    // `MediaData::audio_scale`), so a change to Audio Scaling
-    // reaches the next hover and the next pin only — and the pin
-    // taken up over this hover remembers the very same share (see
-    // `take_up_pinned_window`).
+    // The frame's own share from here on: repaints/relayouts paint with
+    // `audio_options_of(scale)` from `MediaData::audio_scale` (font pinned, theme/mark offset
+    // re-read), so an Audio Scaling change reaches the next hover/pin only. A pin taken up over
+    // this hover reads the same `MediaData::audio_scale`
+    // (`src/ui/preview_window/pin_install.rs::take_up_pinned_window`).
     let scale = current_audio_scale();
     let (pixels, width, height) =
         audio_preview::render(&card, width, height, dpi, audio_options_of(scale))?;
@@ -350,17 +312,14 @@ pub(super) fn load_audio_card(path: &Path, width: u32, height: u32, dpi: u32) ->
     })
 }
 
-/// What this machine has for playing a sound: Windows' own decoders where one of them reaches
-/// the format, and FFmpeg's player where none does.
+/// Full probe for a sound: `probe_audio_track_briefly` (engine `audio_probe` first, then
+/// `ffprobe_audio_track`), `counted_length` (raw AAC), then `measure_audio_gain` when a track
+/// came back.
 ///
-/// The two are asked in the order the chain names them, and the first that answers is the
-/// player the file is played by: the engine answers for a file it can decode — which is the
-/// whole of what its probe is for — and everything else is FFmpeg's, where FFmpeg is installed
-/// at all. A file neither answers for is a file with no preview.
-///
-/// The loudness of a file that plays is measured here as well, where the tray's `Normalize` asks for
-/// it: one read of one file, on the thread the hover is waiting on anyway, and the gain every
-/// hover after this one is played at (see `measure_audio_gain`).
+/// CONTRACT: `None` when neither probe answers (no preview). Runs on the caller's thread (via
+/// `audio_track::ask` from the hover probe, never the tick); the loudness measure is one full
+/// decode done here for later hovers
+/// (`src/shell/tray/commands/toggles.rs::toggle_normalize_volume`).
 pub(super) fn probe_audio_track(path: &Path) -> Option<audio_track::Track> {
     let track = probe_audio_track_briefly(path);
 
@@ -373,27 +332,24 @@ pub(super) fn probe_audio_track(path: &Path) -> Option<audio_track::Track> {
     track
 }
 
-/// What a file is, without what playing it costs: the same two roads `probe_audio_track` takes, less
-/// the length correction and the loudness measure — which are answers about *playing* the file, read
-/// by running over the whole of it, and are nothing a row of a list is asking.
+/// Probe without playing-only work: same two probes as `probe_audio_track` plus
+/// `with_a_bit_rate`, without `counted_length` (file walk) or the loudness measure.
 ///
-/// It is the playlist's own probe (see `pin_playlist::start_the_prober`): a folder of songs is a
-/// folder's worth of files to read, and the measure a card waits for on its one file would be the
-/// whole of a list waiting a minute for its facts.
+/// Playlist sweep probe (`src/ui/preview_window/pin_playlist.rs::start_the_prober`): a folder of
+/// files must not pay a full decode per row.
 pub(super) fn probe_audio_track_briefly(path: &Path) -> Option<audio_track::Track> {
     video_player::audio_probe(path)
         .or_else(|| ffprobe_audio_track(path))
         .map(|track| with_a_bit_rate(track, path))
 }
 
-/// The track with a bit rate filled in where the probe that answered one left it out, since a
-/// card draws no `kbps` fact without one (see `audio_preview::facts_of`).
+/// Fill `Track::bitrate` when the probe left it out (without it the card omits its kbps fact;
+/// `src/text/audio_preview/card.rs::facts_of`).
 ///
-/// What a probe states is authoritative and kept as it is. Failing that, the file's own size over
-/// the length the probe stated is the average its container would have stated — the same number,
-/// read off the file rather than off the container. Only a file with no length either is asked
-/// FFmpeg, whose report states the container's average beside the stream's (see
-/// `ffprobe_audio_track`); that ask happens once per file, with the answer the memo holds.
+/// ORDER: keep a stated bitrate; else file size over `duration` (`average_bit_rate`); else
+/// `ffprobe_audio_track(...).bitrate` (container average). Through `audio_track::ask`
+/// (`src/readers/audio_track.rs::ask`) the whole probe, including that ffprobe pass, is memoized
+/// per file version.
 pub(super) fn with_a_bit_rate(track: audio_track::Track, path: &Path) -> audio_track::Track {
     if track.bitrate.is_some() {
         return track;
@@ -413,11 +369,11 @@ pub(super) fn with_a_bit_rate(track: audio_track::Track, path: &Path) -> audio_t
     }
 }
 
-/// The rate a file of its own size over `duration` seconds averages, in bits a second — the unit
-/// `Track::bitrate` is stated in by both probes, and the one `bitrate_label` draws.
+/// Average bitrate of a file: `bytes * 8 / duration` rounded; UNIT bits per second (the unit of
+/// `Track::bitrate`, drawn by `src/text/audio_preview/card.rs::bitrate_label`).
 ///
-/// Nothing where the length is not a length (a probe can state `0`, and a division by it is no
-/// rate at all) and nothing where the file is smaller than a hundredth of a second's worth.
+/// `None` when metadata fails, `duration <= 0.0`, the rounded rate exceeds `u32::MAX`, or it
+/// rounds to `0`.
 fn average_bit_rate(path: &Path, duration: f64) -> Option<u32> {
     let bytes = std::fs::metadata(path).ok()?.len();
     let bitrate = (bytes as f64 * 8.0 / duration).round();
@@ -427,17 +383,13 @@ fn average_bit_rate(path: &Path, duration: f64) -> Option<u32> {
         .filter(|bitrate| *bitrate > 0)
 }
 
-/// The track a sound is held as, with the length its own frames answer for in place of the
-/// length the probe read where the file is a raw AAC stream (see `aac_stream`).
+/// Replace a probe's duration with the frame-counted length for raw ADTS AAC
+/// (`src/readers/aac_stream.rs::duration`); other codecs and files the walk rejects (e.g.
+/// `.m4a`) are returned unchanged.
 ///
-/// What a card draws its bar and its clock against is this number, and what both engines read
-/// off a raw stream is an estimate from the bit rate — which a stream estimated short turns
-/// into a card saying the end of the file has been reached, with the bar filled, while the last
-/// seconds of the sound are still being heard (see `audio_clock`).
-///
-/// A file the probe calls AAC and that is not a raw stream is left exactly as it was: the sound
-/// of an `.m4a` is AAC too, and its length is the container's own, stated rather than counted
-/// (see `aac_stream::duration`).
+/// WHY: both engines estimate a raw stream's length from bitrate; a short estimate fills the bar
+/// and shows EOF while sound is still playing (`audio_clock`).
+/// Test: `src/ui/preview_window/tests/pin_audio_facts.rs::a_raw_aac_streams_length_is_counted_rather_than_estimated`.
 pub(super) fn counted_length(track: audio_track::Track, path: &Path) -> audio_track::Track {
     if track.codec.as_deref() != Some("AAC") {
         return track;
@@ -452,23 +404,20 @@ pub(super) fn counted_length(track: audio_track::Track, path: &Path) -> audio_tr
     }
 }
 
-/// What FFmpeg's own probe reports about a file, and the player that would play it.
-///
-/// The container is opened and its streams read rather than the file played to find out, which
-/// is the pair of answers this side wants: whether there is a sound in the file at all, and
-/// what the card beside it says. A machine without FFmpeg is answered by the engine above or
-/// not at all.
+/// Probe a file with `ffprobe.exe` (`src/formats/codecs.rs::ffprobe_available`), reading container
+/// streams rather than playing; `Some(Track { player: Player::Ffmpeg, .. })` for any report with
+/// an audio stream, `None` when ffprobe is unavailable/fails/times out or holds no audio.
 pub(super) fn ffprobe_audio_track(path: &Path) -> Option<audio_track::Track> {
-    // Asked of the probe's own presence rather than the player's: it is this program's report the
-    // card is drawn from, and a machine can hold it with no player beside it — which is the only
-    // backend a FLAC has here, the engine in this process decoding nothing for it.
+    // ffprobe's own presence, not the player's: the card's facts come from ffprobe, and a build
+    // can ship ffprobe without ffplay (`src/formats/codecs.rs::ffprobe_available` WHY: gating on
+    // the player dropped FLAC card facts on such machines).
     if !codecs::ffprobe_available() {
         return None;
     }
 
-    // Spawned rather than run through `Command::output` so that the probe is in the job before
-    // it is waited on, and waited for under a cap rather than for as long as it takes — the
-    // same arrangement the video path's own probes have (see `wait_bounded`).
+    // Spawned so `src/app/engine_processes.rs::adopt` puts it in the job before any wait, then
+    // waited under `AUDIO_PROBE_TIMEOUT_SECS`
+    // (`src/ui/preview_window/video_probe.rs::wait_bounded` kills at the deadline).
     let program = codecs::ffprobe_program()?;
     let child = engine_processes::hidden_command(program)
         .args([
@@ -479,9 +428,8 @@ pub(super) fn ffprobe_audio_track(path: &Path) -> Option<audio_track::Track> {
             "-fflags",
             "+genpts+discardcorrupt+igndts",
             "-show_entries",
-            // The container's own average, which is the one rate a stream that states none leaves:
-            // it is written after the streams, once the length has been (see
-            // `audio_track_from_report`).
+            // Container average, fallback for a stream that states no rate: ffprobe writes
+            // format entries after all streams, `duration` first (`audio_track_from_report`).
             "format=duration,bit_rate:stream=codec_type,codec_name,sample_rate,channels,bit_rate",
             "-of",
             "default=noprint_wrappers=1",
@@ -500,16 +448,13 @@ pub(super) fn ffprobe_audio_track(path: &Path) -> Option<audio_track::Track> {
     audio_track_from_report(&report)
 }
 
-/// The track an `ffprobe` report describes, or nothing where the file holds no sound.
+/// Parse an `ffprobe` report (`-of default=noprint_wrappers=1`) into `Track { player: Ffmpeg }`,
+/// or `None` when no `codec_type=audio` stream appears.
 ///
-/// The entries arrive one stream at a time, and a stream's own codec name arrives
-/// ahead of the `codec_type` line that says what the stream is — so the name is
-/// held until that line names its stream, and a stream that turns out to be a
-/// picture (the cover art a file with its art inside itself carries, named as a
-/// video stream beside the sound) leaves the sound's own name where it was
-/// rather than taking it. What follows a `codec_type=audio` line is that
-/// stream's own fields and nothing of the streams before it — which is what
-/// makes a film with a soundtrack distinguishable from a song.
+/// GOTCHA: fields arrive stream by stream with `codec_name` before `codec_type`; the name is held
+/// until the type line, adopted for an audio stream and dropped for a picture (cover art).
+/// Stream fields are read only while `in_audio`; `in_file` starts at the `duration` line, after
+/// all streams, after which `bit_rate` is the container average.
 pub(super) fn audio_track_from_report(report: &str) -> Option<audio_track::Track> {
     let mut in_audio = false;
     let mut heard_audio = false;
@@ -520,8 +465,8 @@ pub(super) fn audio_track_from_report(report: &str) -> Option<audio_track::Track
     let mut bitrate: Option<u32> = None;
     let mut overall: Option<u32> = None;
     let mut duration: Option<f64> = None;
-    // Set by the first line of the file's own entries, which arrive after every stream's: a bit
-    // rate read past this is the container's average and not a stream's.
+    // Format entries (`duration`, then format `bit_rate`) come after all streams: a `bit_rate`
+    // read past this is the container average, not a stream's.
     let mut in_file = false;
 
     for line in report.lines() {
@@ -534,9 +479,8 @@ pub(super) fn audio_track_from_report(report: &str) -> Option<audio_track::Track
             "codec_type" => {
                 in_audio = value == "audio";
                 heard_audio |= in_audio;
-                // The name held is the stream this line names, arrived ahead of
-                // the line that says so: the sound's own where the stream is a
-                // sound, and one to forget where it is a picture.
+                // `codec_name` arrived before `codec_type`: adopt it for an audio stream, forget
+                // it for a picture.
                 if in_audio {
                     codec = held_codec.take();
                 } else {
@@ -561,14 +505,14 @@ pub(super) fn audio_track_from_report(report: &str) -> Option<audio_track::Track
         codec,
         rate: rate.filter(|rate| *rate > 0),
         channels: channels.filter(|channels| *channels > 0),
-        // The sound's own stream where it states one, and the file's average where it does not.
+        // Stream bitrate preferred; container average as fallback.
         bitrate: bitrate.or(overall).filter(|bitrate| *bitrate > 0),
         duration: duration.filter(|duration| *duration > 0.0),
     })
 }
 
-/// What a codec is called, by the name FFmpeg writes it under: the words a person reads on a
-/// label where the codec has one, and the name itself where it does not.
+/// Friendly label for an FFmpeg codec name (`Track::codec`): known names mapped (as in
+/// `src/readers/video_player/frame_copy.rs::codec_name`), `pcm_*` -> `PCM`, else upper-cased.
 pub(super) fn codec_label(name: &str) -> String {
     match name {
         "mp3" => "MP3",
@@ -599,24 +543,23 @@ pub(super) fn codec_label(name: &str) -> String {
     .to_string()
 }
 
-/// How long a sound's loudness is given — a decode of every sample in the file, which is what a
-/// loudness that is the file's own costs — before the wait for it is over.
-///
-/// It is longer than the probe's own cap for what it reads: a probe reads a header, and this reads
-/// the file. The cap is for the file no meter is coming back from, and one this side gives up on
-/// is played as it holds rather than waited for (see `finish_gain_scan`).
+/// `UNIT: seconds` (15). Cap on the loudness decode (`measure_audio_loudness`), longer than
+/// `AUDIO_PROBE_TIMEOUT_SECS` because it decodes every sample, not a header. A timeout answers
+/// `None`, stored as gain `1.0` (`finish_gain_scan`): played as it holds.
 pub(super) const AUDIO_GAIN_TIMEOUT_SECS: u64 = 15;
 
-/// The sounds whose loudness is being measured right now, which is what keeps a file hovered
-/// twice in the time one measurement takes from being read twice (see `begin_gain_scan`).
+/// Paths whose loudness is being measured right now; dedupes concurrent scans of one file
+/// (`begin_gain_scan` / `end_gain_scan`). A poisoned lock admits and releases nothing.
 pub(super) static MEASURING_GAIN: Lazy<Mutex<Vec<PathBuf>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// Reads in flight this list holds before it is emptied, the same bound and the same reasoning as
-/// the measure list's own (see `MEASURING_MAX_ENTRIES`).
+/// Bound on `MEASURING_GAIN`: at this length the whole list is cleared (same bound and reasoning
+/// as `src/ui/preview_window/hover_facts.rs::MEASURING_MAX_ENTRIES`); clearing can drop in-flight
+/// entries, at worst re-admitting a duplicate scan.
 pub(super) const MEASURING_GAIN_MAX_ENTRIES: usize = 64;
 
-/// Whether a sound's loudness is measured and applied at all: the setting is on and this machine
-/// has the two programs that make it possible (see `codecs::normalize_available`).
+/// Whether a sound's loudness is measured and applied: `config.normalize_volume` (default
+/// `DEFAULT_NORMALIZE_VOLUME` = false) AND `codecs::normalize_available` (`ffmpeg.exe` for
+/// `ebur128` and `ffplay.exe` for the gain filter).
 pub(super) fn normalizing_audio() -> bool {
     let wanted = CONFIG
         .lock()
@@ -626,8 +569,9 @@ pub(super) fn normalizing_audio() -> bool {
     normalize_available_for(wanted)
 }
 
-/// The same question for a video's soundtrack, which is a setting of its own and on where the app
-/// starts (see `normalize_video_volume`).
+/// Same for a video's soundtrack: `config.normalize_video_volume` (default
+/// `DEFAULT_NORMALIZE_VIDEO_VOLUME` = false) AND `codecs::normalize_available`.
+/// XREF: `src/shell/tray/commands/toggles.rs::toggle_normalize_video_volume`.
 pub(super) fn normalizing_video() -> bool {
     let wanted = CONFIG
         .lock()
@@ -637,12 +581,15 @@ pub(super) fn normalizing_video() -> bool {
     normalize_available_for(wanted)
 }
 
-/// Whether a loudness may be measured and applied at all, for whichever kind asked for it.
+/// `wanted && codecs::normalize_available()`: the half both gates above share.
 pub(super) fn normalize_available_for(wanted: bool) -> bool {
     wanted && codecs::normalize_available()
 }
 
-/// Say that this file's loudness is being measured, answering whether one already is.
+/// Claim `path` in `MEASURING_GAIN`; `false` when already running or the lock is poisoned.
+/// CONTRACT: a `true` answer must be paired with `end_gain_scan` (done by `finish_gain_scan`).
+/// GOTCHA: at `MEASURING_GAIN_MAX_ENTRIES` the list is cleared, so other in-flight scans lose
+/// their claim and may be re-admitted.
 pub(super) fn begin_gain_scan(path: &Path) -> bool {
     let Ok(mut measuring) = MEASURING_GAIN.lock() else {
         return false;
@@ -661,7 +608,7 @@ pub(super) fn begin_gain_scan(path: &Path) -> bool {
     true
 }
 
-/// Say that the measurement of this file's loudness is done with.
+/// Release `path` from `MEASURING_GAIN`; no-op on a poisoned lock (entry stays).
 pub(super) fn end_gain_scan(path: &Path) {
     let Ok(mut measuring) = MEASURING_GAIN.lock() else {
         return;
@@ -670,15 +617,15 @@ pub(super) fn end_gain_scan(path: &Path) {
     measuring.retain(|running| running != path);
 }
 
-/// Measure a sound's loudness where `Normalize` asks for it and nothing has measured it yet, on the
-/// thread that asked — which is a thread a hover is waiting on and never the tick (see
-/// `probe_audio_track`).
+/// Measure a sound's loudness on the calling thread when `normalizing_audio()` and no gain is
+/// memoized (`measure_gain`); called from `probe_audio_track` on the hover-waiting probe thread,
+/// never the preview tick.
 pub(super) fn measure_audio_gain(path: &Path) {
     measure_gain(path, normalizing_audio());
 }
 
-/// The measurement itself, for whichever kind asked for it: one read per file, held whether or not
-/// it answered (see `finish_gain_scan`).
+/// Shared measurement body: no-op when `!wanted` or `audio_track::gain(path)` is already `Some`
+/// (`Some(1.0)` is a stored result too); one active scan per path via `begin_gain_scan`.
 pub(super) fn measure_gain(path: &Path, wanted: bool) {
     if !wanted || audio_track::gain(path).is_some() {
         return;
@@ -689,12 +636,12 @@ pub(super) fn measure_gain(path: &Path, wanted: bool) {
     }
 }
 
-/// The same measurement on a thread of its own, for a sound that was probed before `Normalize`
-/// was on — or probed on a machine that had no FFmpeg to measure it with.
+/// Measure off-thread when no gain is memoized yet and no scan is already running.
 ///
-/// Nothing waits for it and nothing is held up by it: the sound being hovered is played as the
-/// file holds it, and what it measures is measured for the hover after this one (see
-/// `start_audio_playback`).
+/// For a sound playing unmeasured (Normalize enabled after it was probed, or FFmpeg added later):
+/// nothing waits on it; the current pass plays as the file holds and the gain is used from the
+/// next start (`start_audio_playback_at` calls this on `gain == None`). Also used for video
+/// soundtracks (`src/ui/preview_window/video_playback.rs`).
 pub(super) fn spawn_gain_scan(path: &Path) {
     if audio_track::gain(path).is_some() || !begin_gain_scan(path) {
         return;
@@ -705,13 +652,12 @@ pub(super) fn spawn_gain_scan(path: &Path) {
     std::thread::spawn(move || finish_gain_scan(&path));
 }
 
-/// Measure a sound's loudness and hold the gain it asked for, which is where every measurement of
-/// one ends.
+/// Measure and store the gain (`audio_track::remember_gain`), always releasing the
+/// `MEASURING_GAIN` claim (`end_gain_scan`).
 ///
-/// A measurement that answered nothing — a meter that failed, a file with no sound stream in it,
-/// a read that ran past its cap — is held as a gain of one rather than left unmeasured: what such
-/// a file is played at is what it holds, and a file that cannot be measured is not measured again
-/// on every hover of it.
+/// CONTRACT: a failed/silent/timed-out measurement is stored as `1.0` (`unwrap_or(1.0)`), not
+/// left unmeasured — the file plays as it holds and is not re-measured on later hovers. A stored
+/// `Some(1.0)` still routes to the FFmpeg filter (`audio_track::gain`).
 pub(super) fn finish_gain_scan(path: &Path) {
     let gain = measure_audio_loudness(path).unwrap_or(1.0);
 
@@ -719,67 +665,41 @@ pub(super) fn finish_gain_scan(path: &Path) {
     end_gain_scan(path);
 }
 
-/// The level a sound is brought to before it is played, in the units the meter reads: ITU-R
-/// BS.1770 integrated loudness, where `0 LUFS` is a full-scale sine and a number is how loud the
-/// file *sounds* rather than where its loudest sample happens to sit.
+/// Target integrated loudness for `Normalize`, `UNIT: LUFS` (ITU-R BS.1770), `-14.0`.
 ///
-/// It is `-14 LUFS` because that is the level everything a sound is likely to be played beside is
-/// already at — every music service normalizes to it, and it is what a listener's ear has been
-/// trained on rather than what the format's ceiling allows. That last part is the whole of the
-/// difference between this and what the switch used to do, and it is deliberate: the target is a
-/// property of the app, so two files of the same loudness are given the same gain whatever their
-/// peaks happen to be. A target read off the file — the gain that brings *its* loudest sample to
-/// full scale — is a target the file chooses, and it makes the gain a statement about how hard the
-/// file was limited: two Suno renders at the same `-13.3 LUFS`, one limited to a peak of `0 dBFS`
-/// and one to `-2 dBFS`, came out 2 dB apart, which is the bug.
-///
-/// A file already at the target is therefore played exactly as it holds — a gain of one — and
-/// that is an answer rather than a lack of one: nothing has to be measured for a caller to tell
-/// it apart from a file nothing has measured (see `audio_track::gain`).
+/// WHY -14: streaming services normalize to it, and the target is an app property so equal
+/// loudness gives equal gain whatever the peaks. Rejected: peak-normalizing to full scale made
+/// two files at `-13.3 LUFS` with peaks at `0` and `-2 dBFS` come out 2 dB apart
+/// (`src/ui/preview_window/tests/pin_keys.rs::a_files_loudness_and_not_its_peak_is_what_normalize_measures`).
+/// A file already at target measures as gain `1.0`, an answer distinct from unmeasured `None`
+/// (`audio_track::gain`).
 pub(super) const NORMALIZE_TARGET_LUFS: f64 = -14.0;
 
-/// How far above a file's own loudest inter-sample peak it may be lifted: the ceiling a gain that
-/// carries a file's peaks up is not carried past.
+/// True-peak ceiling for any gain that lifts a file, `UNIT: dBTP` (`-1.0`).
 ///
-/// Loudness is an average and a peak is a worst case, so the two disagree — a heavily limited
-/// master measures loud and peaks at `0 dBFS`, and lifting it to `-14 LUFS` from a quieter one is
-/// worth twenty decibels that land on samples that are already at the ceiling, where a decoder
-/// clips them into the flat top nobody mixed on purpose. `-1 dBTP` is the ceiling every streaming
-/// codec works to and is short of that.
-///
-/// It is a clamp and not a limit on what a file may be played at: a file that needs more gain
-/// than its headroom allows is given the headroom and stops there, left quieter than the target
-/// rather than torn. The cost is that two files needing more than they have get gains decided by
-/// their peaks again, in the one case where there is nothing else to decide them by — a clipped
-/// file and a clipped file are both already torn.
+/// WHY: loudness is an average and peak is worst case; lifting a limited master to the target
+/// would clip samples already at `0 dBFS`. Formula (`audio_gain_from_report`):
+/// `ceiling = 10^((ceiling_dbfs - peak) / 20)`, `gain = wanted.min(ceiling.max(1.0))`.
+/// CONTRACT: the ceiling never binds on a reduction (`ceiling.max(1.0)`): a loud file is still
+/// brought down to target even when its peaks exceed the ceiling.
 pub(super) const NORMALIZE_PEAK_CEILING_DBFS: f64 = -1.0;
 
-/// The gain that brings a sound to the level the tray's `Normalize` plays files at, as FFmpeg's own
-/// `ebur128` measures it — or nothing where it could not be asked.
+/// Measure a sound's gain against `NORMALIZE_TARGET_LUFS` / `NORMALIZE_PEAK_CEILING_DBFS` with
+/// FFmpeg's `ebur128` filter (`-map 0:a:0` only, output discarded via `-f null -`), or `None`
+/// when FFmpeg is unavailable/fails/times out.
 ///
-/// `ebur128` is the ITU-R BS.1770 scanner, and what this asks of it is the `Summary` it writes at
-/// the end of the pass: `I:` is the integrated loudness of the whole file and `Peak:` its true
-/// peak, and the gain is what carries the first to the target without carrying the second past the
-/// ceiling (see `NORMALIZE_TARGET_LUFS` and `NORMALIZE_PEAK_CEILING_DBFS`). `peak=true` is what
-/// asks for that peak at all, and `framelog=quiet` is what stops the scanner writing a line for
-/// every hundredth of a second on the way — a report of forty lines rather than one of two
-/// thousand, which is a file's own worth of work thrown away on a hover.
-///
-/// `loudnorm` is the other meter FFmpeg has and it answers the same question with a JSON object
-/// rather than a summary, and it was not the one to ask: its own pass runs the whole of a dynamic
-/// normalization to produce the numbers, which is 8× the decode for an answer this throws away —
-/// 0.45s against 3.8s for a three-minute file.
-///
-/// Only the file's own sound stream is handed to the meter, and what it writes is nothing — the
-/// pass is the measurement (see `Normalize`).
+/// Reads the `Summary` block: `I:` integrated loudness (LUFS), `Peak:` true peak (dBFS, asked
+/// for by `peak=true`). `framelog=quiet` suppresses the per-frame lines, leaving a summary-sized
+/// report instead of thousands of lines.
+/// WHY `ebur128` over `loudnorm`: `loudnorm` runs a full dynamic normalization pass per
+/// measurement (several times the decode cost) for numbers this discards.
 pub(super) fn measure_audio_loudness(path: &Path) -> Option<f64> {
     if !codecs::normalize_available() {
         return None;
     }
 
-    // Spawned and waited for under a cap, the arrangement every probe here has: a meter left
-    // behind by a crash is one the job ends, and one that has not answered by the deadline is
-    // killed rather than waited for (see `wait_bounded`).
+    // Adopted by the job and waited under `AUDIO_GAIN_TIMEOUT_SECS`; `wait_bounded` kills at the
+    // deadline (same arrangement as `ffprobe_audio_track`).
     let program = codecs::ffmpeg_program()?;
     let child = engine_processes::hidden_command(program)
         .args(["-v", "info", "-nostdin", "-hide_banner"])
@@ -800,17 +720,13 @@ pub(super) fn measure_audio_loudness(path: &Path) -> Option<f64> {
     audio_gain_from_report(&report)
 }
 
-/// The gain an `ebur128` report asks for: what brings a file's measured loudness to the target,
-/// held short of its own true peak's ceiling.
+/// Gain asked for by an `ebur128` report: `10^((target - I) / 20)` clamped so the true peak
+/// stays at `NORMALIZE_PEAK_CEILING_DBFS` (`gain = wanted.min(ceiling.max(1.0))`), or `None`
+/// when no finite `Summary:` `I:` / `Peak:` pair parses.
 ///
-/// What is read is the `Summary` block rather than the first line that looks like it: a scanner
-/// told to log every frame writes `I:` and `TPK:` on each of them as it goes, and those are the
-/// momentary readings of a moment — the summary is the whole of the file.
-///
-/// Nothing finite to read is nothing to apply. A file of silence reports a true peak of `-inf` dB
-/// and an integrated loudness at the floor of the scale, and what either of those would ask for is
-/// every sample of it times an infinity — a file with nothing to hear is left as it is rather than
-/// lifted to whatever the format's noise floor happens to be.
+/// GOTCHA: parse the `Summary:` block — per-frame lines repeat `I:` and `TPK:` with momentary
+/// values. Non-finite values (silence reports `Peak: -inf`) return `None`, as does a gain that is
+/// not finite or not positive.
 pub(super) fn audio_gain_from_report(report: &str) -> Option<f64> {
     let summary = report.split_once("Summary:")?.1;
 
@@ -822,10 +738,8 @@ pub(super) fn audio_gain_from_report(report: &str) -> Option<f64> {
     }
 
     let wanted = 10f64.powf((NORMALIZE_TARGET_LUFS - integrated) / 20.0);
-    // What the file's own headroom allows, and unity where it has none to give: a gain below one
-    // makes the file quieter and cannot clip it, so the ceiling does not bind on a reduction —
-    // which is what lets a file whose peaks already stand past it still be brought to the target
-    // rather than pushed further from it.
+    // Headroom clamp; `max(1.0)` floor so a reduction (gain <= 1.0) is never blocked by the
+    // ceiling.
     let ceiling = 10f64.powf((NORMALIZE_PEAK_CEILING_DBFS - peak) / 20.0);
 
     let gain = wanted.min(ceiling.max(1.0));
@@ -833,8 +747,8 @@ pub(super) fn audio_gain_from_report(report: &str) -> Option<f64> {
     (gain.is_finite() && gain > 0.0).then_some(gain)
 }
 
-/// One number out of an `ebur128` summary: the first line under the name, which is a field whose
-/// width moves with the number in it and so is read by whitespace rather than by column.
+/// First whitespace-separated number after `field` on the first line of `summary` containing it;
+/// parsed by whitespace because the value column width moves with the number.
 pub(super) fn read_ebur128(summary: &str, field: &str) -> Option<f64> {
     summary
         .lines()
@@ -843,29 +757,19 @@ pub(super) fn read_ebur128(summary: &str, field: &str) -> Option<f64> {
         .and_then(|value| value.parse::<f64>().ok())
 }
 
-/// Which player is playing `path` now: the file's own answer, unless `Normalize` has measured a
-/// gain for it, which is FFmpeg's to apply and not the engine's.
+/// Which player actually plays `path` now: `player_for_gain(track.player, normalizing_audio(),
+/// audio_track::gain(path))`. A measured gain forces FFmpeg (the Windows media engine cannot
+/// take an `-af` filter), so a file probed `Native` may still be playing in ffplay.
 ///
-/// The probe's answer is the machine's own question — does this engine have a decoder for the
-/// file — and it is the right answer to *start* a sound in on its own. It is the wrong answer to
-/// every question asked while the sound plays, because `start_audio_playback` plays a file with a
-/// gain through FFmpeg whatever the probe said: a gain is a filter, and the engine Windows has
-/// cannot be handed one. So a quiet MP3 — anything `Normalize` measures as short of the target —
-/// is probed `Native` and played by FFmpeg, and a site that branches on the probe alone then
-/// speaks to an engine with no session while the sound is being heard from a process.
-///
-/// Every question about a playing sound therefore asks this rather than `track.player`: the pause
-/// a key asks for, the seek a press on the bar asks for, and the clock a card is drawn from.
+/// CONTRACT: every runtime question about a playing sound (pause, seek, clock) uses this, never
+/// `track.player`.
 pub(super) fn playing_player(path: &Path, track: &audio_track::Track) -> Player {
     player_for_gain(track.player, normalizing_audio(), audio_track::gain(path))
 }
 
-/// The same answer with the three facts it is made of handed in rather than asked for, which is
-/// what makes it testable on a machine with no FFmpeg in it — the whole question is whether a gain
-/// is in play, and where the gain came from is the caller's business.
-///
-/// A gain of one is not the absence of one: it is what a file already standing at the target
-/// measures as, and it is a filter like any other, so it goes to FFmpeg the same way.
+/// Pure rule behind `playing_player`: `Player::Ffmpeg` when `normalizing && gain.is_some()`,
+/// else `probed`. `Some(1.0)` is a measured gain (a filter like any other), not `None`.
+/// Test: `src/ui/preview_window/tests/pin_keys.rs::a_gain_puts_a_probed_native_sound_on_ffmpegs_player`.
 pub(super) fn player_for_gain(probed: Player, normalizing: bool, gain: Option<f64>) -> Player {
     if normalizing && gain.is_some() {
         return Player::Ffmpeg;
@@ -874,26 +778,16 @@ pub(super) fn player_for_gain(probed: Player, normalizing: bool, gain: Option<f6
     probed
 }
 
-/// Whether a sound is being held where it stands, which is the one question both ends of a press
-/// on a pinned sound's card are answered from: a press turns a sound that is going into one held,
-/// and a sound that is held into one going again, and the play button's glyph says which of the
-/// two it is.
+/// Whether a pinned sound is held (paused): the one answer both a press
+/// (`src/ui/preview_window/pin_playback.rs::toggle_pinned_audio`) and the play glyph
+/// (`src/ui/preview_window/pin_lifecycle.rs::pinned_audio_chrome`) read.
 ///
-/// The engine's answer is the one this app cannot write down, and the whole of the fault that
-/// came of trying: a session that was asked to hold is a session that is still there, so asking
-/// whether one is *playing* answered yes for a sound nobody could hear — the press then asked a
-/// held sound to hold again, the pin was left with a sound paused for ever and no way to let it
-/// go, and the card went on drawing the glyph of a sound that was going. The hold is the engine's
-/// own state, so it is the engine that is asked (see [`video_player::is_paused`]).
-///
-/// A player of this app's is the other way round and was always this side's answer: it cannot be
-/// told anything once it is running, so a hold is that player ended with the second it had got to
-/// kept, and the sound is held at that second for the player that takes its place (see
-/// [`audio_clock`]).
-///
-/// Three arguments rather than a path because the engine is a thread-local the preview thread
-/// holds and a question that has to be asked with a borrow of it is a question that cannot be
-/// asked in a test at all (see `a_sound_that_has_played_to_its_end`).
+/// Native: the engine's own paused state (`engine_paused` from `video_player::is_paused`), never
+/// `is_playing` — a held engine session still exists, so `is_playing` is true for a paused sound.
+/// FFmpeg: this app ended the player and kept the held second in `paused` (`audio_clock`).
+/// Plain args rather than a path so the rule is testable without the preview thread's
+/// thread-local session (same shape as
+/// `src/readers/video_player/playback.rs::a_sound_that_has_played_to_its_end`).
 pub(super) fn a_sound_that_is_held(
     paused: Option<f64>,
     player: Player,
@@ -902,33 +796,31 @@ pub(super) fn a_sound_that_is_held(
     paused.is_some() || (player == Player::Native && engine_paused)
 }
 
-/// Start the player a sound's card is drawn against, answering whether a player that was
-/// expected arrived.
+/// Start the player a sound's card is drawn against; `true` means a player came up.
 ///
-/// A card is drawn whether or not anything plays, and a level of nothing is a player like any other
-/// level: what the caller is told is whether the player that *was* asked for came up — a sound no
-/// engine here will actually play is a hover answered with nothing rather than a card whose clock
-/// can never move.
+/// CONTRACT: `false` when `audio_track::playable` is `None` or the chosen player failed to start;
+/// `true` means the caller can arm a clock (`media.video_process.is_some()` for FFmpeg,
+/// `video_player::is_playing()` for the engine). Volume 0 still starts a player: silence is a
+/// level, not the absence of playback (see `start_audio_playback_at`).
 ///
-/// `start` is where in the file the sound is dropped, and it is the caller's answer: it is a
-/// question about the file's length and the tray's `Volume → Audio Seek`, both of which are
-/// read where the hover is answered (see `audio_seek::start_position`).
+/// `start` is seconds into the file, computed by the caller
+/// (`src/readers/audio_seek.rs::start_position` from file length and `Volume → Audio Seek` at the
+/// hover; `0.0` for a wrap pass in `wrap_audio_player`).
 ///
-/// Which player a sound is started in is settled here too, and the gain measured for the file is
-/// the whole of that question: where the tray's `Normalize` is on and a gain has been measured for
-/// the file, FFmpeg's player is the one it is started in — a gain is a filter there, and the engine
-/// Windows has cannot be handed one — while every other file is played by whichever engine its own
-/// probe answered for.
+/// Player choice: `normalizing_audio()` (tray `Normalize` on and `codecs::normalize_available()`)
+/// with `audio_track::gain(path)` = `Some` forces FFmpeg (`-af` filter; the Windows media engine
+/// cannot take a filter); every other file uses the engine its probe chose (`playing_player`).
 pub(super) fn start_audio_playback(path: &Path, media: &mut MediaData, start: f64) -> bool {
     start_audio_playback_at(path, media, start, current_audio_volume())
 }
 
-/// The same, at a level the caller names rather than the one the tray names: what a pin's own
-/// player is begun at, where the level belongs to the window it was moved on and not to the setting
-/// a hover reads (see `PinVolume`).
+/// Same as `start_audio_playback` at a caller-named `volume` (percent 0..=100), applied to the
+/// player's session/mixer, never as an FFmpeg filter.
 ///
-/// `volume` is a parameter for that reason alone — the rest of this is one function either way, and
-/// two copies of it would be two answers to one question about which player a file is started in.
+/// WHY `volume`: a pin's player starts at that window's own level (`PinVolume` in
+/// `src/ui/preview_window/pin_chrome_layout.rs`, a knob moved on the pin) rather than
+/// `current_audio_volume()` (the tray setting a hover reads). One function keeps one answer to
+/// which player starts a file.
 pub(super) fn start_audio_playback_at(
     path: &Path,
     media: &mut MediaData,
@@ -939,33 +831,30 @@ pub(super) fn start_audio_playback_at(
         return false;
     };
 
-    // Any fresh start supersedes a pass end that was owed the sound the pin took up: what the debt
-    // was left for is a player already going round this file (see `owe_a_pass_end`).
+    // A fresh start rebuilds the player under the current loop rule, superseding any pass-end debt
+    // owed from a pin take-up (see `owe_a_pass_end`).
     drop_the_owed_pass_end();
 
-    // A player the hover before this one left behind is ended before this one starts, which is
-    // the check the video path makes before it spawns its own: a sound must not go on playing
-    // over the sound of the file the pointer has moved to. The engine's own session is stopped
-    // by `play_audio` rather than here, and this is what answers for the other engine — a
-    // player that has not been confirmed gone, whose process handle the hover that started it
-    // took with it when it ended.
+    // ORDER: sweep the previous preview's FFmpeg player (`VIDEO_PID`) before starting another so
+    // two sounds never overlap; same sweep as the video path
+    // (`src/ui/preview_window/pin_install.rs::swap_pinned_media`). The engine session is stopped by
+    // `video_player::play_audio` itself; this covers the FFmpeg player whose `Child` handle was
+    // dropped with its hover before the process was confirmed gone.
     kill_stray_video_process();
 
-    // A level of nothing is handed to the player like any other level rather than answered here:
-    // silence is what a player at zero is, not the absence of one, so the sound goes on playing and
-    // stays seekable with nothing to hear. Both players already read a zero as silence while they
-    // run — the engine as a mute (`video_player::Session::begin`) and FFmpeg's player as a mixer
-    // session at zero (`audio_session::ask_the_mixer`).
+    // INVARIANT: volume 0 still starts a player and keeps the sound seekable; zero means silence,
+    // not "no audio". Engine: `SetMuted(true)` in
+    // `src/readers/video_player/session.rs::Session::begin`. FFmpeg: mixer session at 0.0 via
+    // `src/ui/preview_window/audio_session.rs::ask_the_mixer` (never a mute).
     if normalizing_audio() {
         match audio_track::gain(path) {
-            // A gain of one is a gain: a file measured as already standing at the target is played
-            // through the filter like every other measured file, rather than being read as a file
-            // that has nothing to apply.
+            // `Some(1.0)` is a measured gain, not "no gain": target-standing files and
+            // failed/silent measurements are stored as 1.0 (`finish_gain_scan`) and still take the
+            // FFmpeg filter.
             Some(gain) => {
-                // The engine's own session is let go first, which is what a file that has just been
-                // handed to the other player needs: a sound already playing natively — the hover
-                // that started before this file's loudness was measured — must not go on playing
-                // over the gain it asked for (see `video_player::stop`).
+                // ORDER: stop the engine session before handing the file to FFmpeg so a natively
+                // playing sound (started before its gain was measured) does not overlap the
+                // filtered player (`src/readers/video_player/playback.rs::stop`).
                 video_player::stop();
 
                 media.video_process =
@@ -973,96 +862,80 @@ pub(super) fn start_audio_playback_at(
 
                 return media.video_process.is_some();
             }
-            // Nothing has measured the file, so this hover is played as the file holds it: a decode
-            // of every sample is not work for the tick, and what the scan is started for is the
-            // hover after this one (see `spawn_gain_scan`).
+            // Unmeasured (`gain` `None`): play this hover as the file holds, and measure on a side
+            // thread for the next hover — decoding every sample is never inline work for the tick
+            // (see `spawn_gain_scan`).
             None => spawn_gain_scan(path),
         }
     }
 
-    // Which player this file is played by, which is the answer the rest of the app asks
-    // `playing_player` for while the sound is up (see it).
+    // Effective player (probe + normalization gain): same answer `playing_player` gives while the
+    // sound is up.
     match playing_player(path, &track) {
         Player::Native => {
-            // A hover that lands on the file already playing leaves it playing, the same way
-            // the FFmpeg path compares the file it last started.
+            // Fast path: same file already playing on the engine returns `true` without restarting,
+            // re-seeking or touching volume; `pin_install.rs::swap_pinned_media` relies on it to
+            // keep the session, then applies its own `video_player::seek(start)`.
             if video_player::playing_path().as_deref() == Some(path) && video_player::is_playing() {
                 return true;
             }
 
-            // Whether the engine goes round for as long as the sound is on screen:
-            // a hovered sound loops where its own loop switch says so, and a pinned
-            // one where the pin's end of file is a loop — every other pinned sound
-            // is one the engine plays once, and the end of it is what either moves
-            // the pin on, steps through the folder, or stops it (see `pin_audio_loops`).
+            // `loop_` = `pin_audio_loops()`: hover uses `audio_loop`; pinned uses
+            // `pin_mode_audio_end_of_file == Loop`, else the engine plays once and `audio_ended`
+            // reports the pass end (`pinned_native_audio_end`).
             video_player::play_audio(path, volume, start, pin_audio_loops());
             video_player::is_playing()
         }
         Player::Ffmpeg => {
-            // A gain measured for the file is FFmpeg's filter and goes with it; the branch above
-            // is where a file with one was already taken, so this is a player started with no gain.
+            // Starts with no gain filter: the `Some(gain)` arm above returned whenever
+            // `normalizing_audio() && gain.is_some()`; reaching here means the probe chose FFmpeg
+            // or normalization is off/unavailable (`playing_player`).
             media.video_process = start_audio_player(path, volume, start, None, pin_audio_loops());
             media.video_process.is_some()
         }
     }
 }
 
-/// Whether the player a sound is begun in is the one that takes the file round itself, rather
-/// than a pass this side has to put round after it has ended.
+/// Whether the player takes the whole file round itself (`ffplay -loop 0`) instead of one pass
+/// whose exit this side wraps (`wrap_audio_player`).
 ///
-/// It is `ffplay`'s own `-loop 0`, and the two facts it is made of are the two the player is
-/// begun with: a sound that is to be looped, begun at the beginning of its file. The position
-/// a loop of the player's seeks back to *is* the position it was begun at — `-ss` is the one
-/// value that seek-back reads — so a sound begun in the middle of its file is given no loop of
-/// its own, and the end of its pass is its exit instead (see `start_audio_player`).
+/// Formula: `loop_ && !(start.is_finite() && start > 0.0)` — `start` in seconds; a finite
+/// `start > 0.0` gets `-ss` and no `-loop` (`start_audio_player`).
+/// GOTCHA: `ffplay -loop` loops back to the `-ss` start position, so looping a mid-file start
+/// would replay only the tail. Mid-file starts play once and exit; `wrap_audio_player` restarts
+/// them at 0:00 with the loop.
 ///
-/// The clock asks the same question of the same two facts, and for the same reason: a player
-/// that takes the file round itself never exits, so it never ends a pass for this side to turn
-/// over, and a clock held at the whole of the file would stand at the end of it for as long as
-/// the sound went on being heard (see `audio_clock`).
+/// Clock (`audio_clock`): a self-looping player never exits, so no pass end exists; elapsed time
+/// wraps modulo duration instead of clamping at the end.
 pub(super) fn player_loops_itself(loop_: bool, start: f64) -> bool {
     loop_ && !(start.is_finite() && start > 0.0)
 }
 
-/// Start FFmpeg's player on a sound: no window at all, which is the whole of what this side asks
-/// of it, and **the file's own measured gain as the filter's whole job** — the app's level is never
-/// in it, and is put on the session Windows gives the player instead (see `audio_session::ask_the_mixer`).
-/// A file nothing has measured is played as the file holds it, which is FFmpeg's own 100%.
+/// FFmpeg `-af` filter for a sound's measured gain: `volume=<gain:.4>`, or `None` when unmeasured.
 ///
-/// A sound is looped while it is hovered, as a video is: what a hover is for is the file, and a
-/// sound that stopped under a pointer that had not moved would be a preview that ended on its
-/// own. The card's clock wraps with it (see `audio_clock`).
-///
-/// Where the sound starts is `-ss`, and it is an option of the *input* rather than of the
-/// player: what it does is seek the file before anything of it is read, which is a player that
-/// begins at that second rather than one that plays its way there. What it costs is nothing:
-/// the seek is the player's own, and nothing is decoded before it.
-///
-/// A player given such a second is given no loop, and that is `ffplay`'s arrangement rather than
-/// this side's: the position its own loop seeks back to *is* the position it was started at —
-/// `-ss` is the one value that seek-back reads — so a sound dropped half way into a file would
-/// go round the second half of it for as long as it was hovered. That pass is played once
-/// instead, `-autoexit` being what ends it at the end of the file, and what this side starts in
-/// its place plays the whole file and loops from the beginning of it (see
-/// `wrap_audio_player`): every pass after the first goes back to 0:00 whatever the file is and
-/// whatever the setting started it at. It is the same rule the engine Windows has is held to,
-/// where `SetLoop` restarts the whole presentation rather than a seek into it — one answer for
-/// both players, and this side's own hand under the half that has none.
-///
-/// A sound that starts at the beginning of its file is that second player already, so it is
-/// given that player's own loop rather than a pass for this side to restart after.
-///
-/// Which of the two a player is begun with is [`player_loops_itself`], and the card's clock is
-/// read by the same answer: a player that loops itself never exits, so there is no pass of it
-/// for this side to turn over and the clock is the thing that goes round (see `audio_clock`).
-/// The `-af` argument a sound's player is started with, and nothing where the file has no measured
-/// gain: **the gain alone**, never the app's level (see `audio_session::ask_the_mixer`).
-///
-/// A gain of one is a gain, so a measured file standing at the target is still given the filter.
+/// CONTRACT: gain only, never the app's level (that goes to the mixer session,
+/// `src/ui/preview_window/audio_session.rs::ask_the_mixer`). A gain of 1.0 still yields a filter
+/// (`volume=1.0000`): it is the stored answer for a file already at target and for failed/silent
+/// measurements (`finish_gain_scan`; see `audio_track::gain`).
 pub(super) fn audio_gain_filter(gain: Option<f64>) -> Option<String> {
     gain.map(|gain| format!("volume={gain:.4}"))
 }
 
+/// Start FFmpeg's (`ffplay`) player on a sound with no window: `-nodisp -autoexit -loglevel quiet`.
+///
+/// Arg order: `-af` from `audio_gain_filter(gain)` only; then `-ss <start:.3>` or `-loop 0`; then
+/// the path as the input.
+/// - `-af`: measured gain only, never the app's level (mixer session after spawn,
+///   `audio_session::ask_the_mixer`).
+/// - `start` finite and `> 0.0`: `-ss` seeks the input before decode; no `-loop`, so the pass
+///   plays once and exits at EOF (`-autoexit`).
+/// - else `player_loops_itself(loop_, start)` (`loop_` from `pin_audio_loops()`): `-loop 0` loops
+///   the whole file from 0:00.
+/// - A non-looping pass exit is answered by `wrap_audio_player` (restart at 0:00, pin walk, hold).
+///
+/// Child bookkeeping: recorded as `Kind::Player` (`engine_processes::record_player`), noted in
+/// `VIDEO_PID` with `FFPLAY_IMAGE_NAME` (`note_player_process`), `VIDEO_HWND` cleared (no window),
+/// and given its level via the mixer session.
 pub(super) fn start_audio_player(
     path: &Path,
     volume: u32,
@@ -1075,8 +948,7 @@ pub(super) fn start_audio_player(
     );
     command.args(["-nodisp", "-autoexit", "-loglevel", "quiet"]);
 
-    // The file's own measured gain, where one was, and nothing else: the app's level reaches the
-    // player through its mixer session (see `audio_gain_filter`).
+    // Measured gain only; the app's level goes to the mixer session (see `audio_gain_filter`).
     if let Some(filter) = audio_gain_filter(gain) {
         command.args(["-af", &filter]);
     }
@@ -1084,11 +956,8 @@ pub(super) fn start_audio_player(
     if start.is_finite() && start > 0.0 {
         command.args(["-ss", &format!("{start:.3}")]);
     } else if player_loops_itself(loop_, start) {
-        // The whole file, looped by the player itself: with no position given to it, the
-        // position its loop returns to is the beginning of the file. A pass that is not
-        // to be looped is played once instead, and its exit is what the wrap answers —
-        // with another pass, the next file, or nothing, as the end of file says (see
-        // `wrap_audio_player`).
+        // `-loop 0` with no `-ss`: ffplay loops back to 0:00. Non-looping/mid-file passes exit at
+        // EOF (`-autoexit`) and are answered by `wrap_audio_player`.
         command.args(["-loop", "0"]);
     }
 
@@ -1100,47 +969,41 @@ pub(super) fn start_audio_player(
             .stderr(Stdio::null()),
     )?;
 
-    // The player is this app's own child, taken charge of the way every other one is: the job
-    // ends it when the app does, and the record answers for a run that never got to end it. It
-    // is recorded as the player rather than as an engine, because what ends it is its hover
-    // ending.
+    // `Kind::Player` record: job-scoped with the app and persisted so the next run's reaper ends a
+    // player orphaned by a crash; excluded from engine sweeps (`engine_processes::record_player`).
     engine_processes::record_player(FFPLAY_IMAGE_NAME, child.id());
-    // A sound's player is found by the id in `VIDEO_PID` and swept by the checks that kill a
-    // stray one, so the name that id is verified as is written with it. It is FFmpeg's either
-    // way: the audio route has no other player.
+    // Publishes `VIDEO_PID` + image name (`FFPLAY_IMAGE_NAME`) so stray sweeps verify the pid's
+    // image before killing (`ffplay_window::kill_stray_video_process`); audio has no other player.
     note_player_process(child.id(), FFPLAY_IMAGE_NAME);
+    // INVARIANT: audio ffplay has no window; clear any handle left by a video player so window
+    // tracking never reads a stale `VIDEO_HWND`.
     VIDEO_HWND.store(0, Ordering::SeqCst);
 
-    // The level is the session's, asked for as the player is begun: a level of nothing is a session
-    // at nothing, so the sound is there to be turned up (see `audio_session::ask_the_mixer`).
+    // Level goes to the mixer session asynchronously (never blocks the preview tick); 0 is a
+    // slider at 0.0, not a mute (`src/ui/preview_window/audio_session.rs::ask_the_mixer`).
     audio_session::ask_the_mixer(child.id(), volume);
 
     Some(child)
 }
 
-/// How long a player has to have lived before its exit is read as the end of the file it was
-/// given, where the file's own length says nothing shorter than this.
+/// `UNIT: seconds` (1.0). Stop-duration floor for reading an FFmpeg pass exit as end-of-file.
 ///
-/// A player that has stopped is either one that played its file through or one that never played
-/// it at all — a machine with no output device, a decoder that will not have the file — and the
-/// second of those stops within a moment of starting. Time is the only thing that tells the two
-/// apart, and what it is spent on is the difference between a sound that goes round again and a
-/// process spawned a tick apart for as long as the file is hovered. What this sits at is past
-/// every failure a player of these files has and under the pass any file is hovered for, and it
-/// is a ceiling on what is asked rather than the bar itself: a pass shorter than it — the last
-/// moment of a short file, which `Random` can land in — is asked only to have been played (see
-/// `reached_the_end`).
+/// WHY: a stopped player either played its file through or failed to start (no output device, no
+/// decoder), and both stop within a moment; elapsed time is the only discriminator. 1.0 s is past
+/// every such startup failure and below any hover pass.
+/// CONTRACT: ceiling on the threshold, not the threshold itself: `reached_the_end` uses
+/// `min(length - offset, AUDIO_WRAP_MINIMUM)` for a known length, so a shorter remaining pass
+/// (e.g. `AudioSeek::Random` landing near EOF) needs only its own length elapsed; unknown length
+/// uses 1.0 s.
 pub(super) const AUDIO_WRAP_MINIMUM: f64 = 1.0;
 
-/// Whether a player that has stopped is one that reached the end of the file it was handed.
+/// Whether an FFmpeg player's exit counts as reaching the end of the pass it was given.
 ///
-/// What the player was given is the file from the second the sound was dropped in to its own
-/// end, so the length the file says it has is what that pass takes — except that a length is a
-/// container's own reading of a header and is a little out for some formats, which is why it is
-/// used as a ceiling on what is asked for rather than as the answer itself: a stop is read as the
-/// end of the file where the player lived for [`AUDIO_WRAP_MINIMUM`], or for the whole of a pass
-/// shorter than that. A player cannot have lived past the end of the pass it was given, and the
-/// last moment of a short file is a pass of its own.
+/// CONTRACT: `pass = max(length - offset, 0)` (or `AUDIO_WRAP_MINIMUM` when `length` is `None`);
+/// returns `played.as_secs_f64() >= pass.min(AUDIO_WRAP_MINIMUM)`.
+/// WHY: container length is a header reading and slightly wrong for some formats, so it is a
+/// ceiling, not an exact target; a pass shorter than `AUDIO_WRAP_MINIMUM` is judged against its
+/// own remaining length. `offset` = `-ss` start in seconds; `played` = child lifetime.
 pub(super) fn reached_the_end(played: Duration, length: Option<f64>, offset: f64) -> bool {
     let pass = length
         .map(|length| (length - offset).max(0.0))
@@ -1149,30 +1012,19 @@ pub(super) fn reached_the_end(played: Duration, length: Option<f64>, offset: f64
     played.as_secs_f64() >= pass.min(AUDIO_WRAP_MINIMUM)
 }
 
-/// Whether the sound now on screen goes round on its own: a hovered sound loops where its own
-/// loop switch says so, and a pinned one where the pin's end of file is a loop — every other
-/// sound is one the engine plays once, and the end of it is what either moves the pin on, steps
-/// through the folder, or stops it (see `wrap_audio_player`).
+/// Whether the current sound loops itself: pinned -> `pin_mode_audio_end_of_file == Loop`; hover ->
+/// `audio_loop` (default `true`).
 ///
-/// The setting is the pin's own, so a hover preview — a sound the pointer is on rather than one a
-/// pin was asked to keep — is answered by its own switch, and which of the two it is is asked of
-/// the pin rather than of the file: a hover is refused at every door while a pin is up (see
-/// `hover_is_shown`), so a sound being begun while one is up is the pin's own sound.
+/// Takes no path on purpose (an earlier version asked whether a path belonged to the pin): during
+/// `swap_pinned_media` the incoming sound's player starts before the pin's path is updated, so a
+/// path check fell back to the hover switch (default loop = true). A self-looping player
+/// (`player_loops_itself`) never exits, so `End of File` was never read and `audio_clock` stood at
+/// the file's end from the first pass on (regression test:
+/// `src/ui/preview_window/tests/pin_keys.rs::a_sound_a_pin_is_about_to_show_is_begun_with_the_pin_s_end_of_file`).
 ///
-/// The file is deliberately not consulted, and that is the whole of a bug this answered wrongly:
-/// the pin does not own the file it is *about to* show. A swap begins the incoming sound's
-/// player (see `swap_pinned_media`) before the install writes the new path into the pin, so a
-/// walk step — a sound dropped at the beginning of its file where the pin's own seek says so —
-/// asked this with a path the pin had not been given yet, fell to the *hover's* switch, and a
-/// hovered sound loops by default. What came of it was a player taking the file round on its own
-/// (`player_loops_itself`), which never exits: no pass ended, so `End of File` was never read
-/// again for the sound the pin was showing, and the card's clock — which asks the pin's answer
-/// (see `audio_clock`) — stood at the whole of the file from the first pass on.
-///
-/// shortcut: a rule changed while a sound the player already takes round itself is going is not
-/// read until that player is begun again — a seek, a resume, a swap, a take-up, which is the
-/// bargain `set_pin_end_of_file` documents; upgrade where the `End of File` row has to reach a
-/// sound that is already going round.
+/// GOTCHA: a rule changed while a self-looping player is running is not seen until the player is
+/// restarted (seek, resume, swap, take-up); `src/shell/tray/commands/setters.rs::set_pin_end_of_file`
+/// documents this. Upgrade point if `End of File` must affect an already self-looping sound.
 pub(super) fn pin_audio_loops() -> bool {
     if pinned() {
         current_pin_mode_audio_end_of_file() == PinEndOfFile::Loop
@@ -1181,30 +1033,26 @@ pub(super) fn pin_audio_loops() -> bool {
     }
 }
 
-/// What the end of a pinned sound's pass asks for: a pass round the same file, a step on to
-/// the next sound of the walk, or a card left standing with nothing playing.
+/// What a pinned sound does at the end of a pass; derived from `PinEndOfFile` by `pinned_pass_end`.
 ///
-/// It is the one answer both of the pin's players' ends are read by — a sound FFmpeg plays
-/// whose pass has come to an end (`wrap_audio_player`) and a sound the engine Windows has
-/// that has played to the end of its file (`pinned_native_audio_end`) — so that the two
-/// ends cannot come to different answers about what the one setting means. The setting is
-/// the pin's own end of file: `Pause` leaves the sound where it ended, `Loop` is a sound that
-/// goes round, and `Continue` is the walk's next file, the same ask the card's own **Next**
-/// button makes and shuffled the same way (see `pin_audio_loops` and `pin_walk`).
+/// Single answer read by both end paths — `wrap_audio_player` (FFmpeg exit) and
+/// `pinned_native_audio_end` (media engine `audio_ended`) — so one setting cannot diverge between
+/// players. Mapping: `Pause` -> `Held` (nothing playing; card held at 0:00, next play restarts from
+/// the beginning), `Loop` -> `Wrap`, `Continue` -> `Walk` (same Next-button walk and shuffle;
+/// `src/ui/preview_window/pin_walk.rs::ask_pin_walk`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PinPassEnd {
-    /// The sound goes round again from the beginning of its file.
+    /// Sound restarts at 0:00 (self-looping player, or a new player started by `wrap_audio_player`).
     Wrap,
-    /// The next file of the walk is asked for, with the walk's own wait (see `ask_pin_walk`).
+    /// Ask the pin walk for the next file; caller arms `PinWait` (see `ask_pin_walk`).
     Walk,
-    /// Nothing is playing and nothing is asked for: the card is left held at the beginning
-    /// of the file, where the button it shows starts the sound again from.
+    /// Nothing playing, nothing requested: card held at 0:00 so the play button restarts from the
+    /// beginning of the file.
     Held,
 }
 
-/// What the end of a pinned sound's pass is, for the end of file the pin plays under: split
-/// out so that the one rule both players' ends are read by can be read and tested without a
-/// player, a file or a configuration (see `PinPassEnd`).
+/// Map `PinEndOfFile` -> `PinPassEnd`; pure so the rule is testable without player, file or config
+/// (test: `src/ui/preview_window/tests/video_hold.rs::a_pinned_pass_ends_by_the_pins_own_end_of_file`).
 pub(super) fn pinned_pass_end(end_of_file: PinEndOfFile) -> PinPassEnd {
     match end_of_file {
         PinEndOfFile::Pause => PinPassEnd::Held,
@@ -1213,30 +1061,27 @@ pub(super) fn pinned_pass_end(end_of_file: PinEndOfFile) -> PinPassEnd {
     }
 }
 
-/// The same, read out of the pin's own end-of-file setting: the one place the configuration
-/// is asked what the end of a pass means (see `pinned_pass_end`).
+/// `pinned_pass_end` applied to the current `pin_mode_audio_end_of_file` config value.
 pub(super) fn current_pin_pass_end() -> PinPassEnd {
     pinned_pass_end(current_pin_mode_audio_end_of_file())
 }
 
-/// What the end of a pinned sound the engine Windows is playing asks for, where that sound
-/// has reached the end of its file at all — nothing at all where it has not, which is also
-/// every sound the engine is not playing and every sound the pin is not showing.
+/// Pass end for a pinned sound played by the Windows media engine: `Some(end)` once the engine
+/// reports EOF, `None` otherwise (not pinned / different path / not playing / not ended / looping).
 ///
-/// The engine was asked not to loop a sound whose end of file is not a loop when the player was
-/// started (see `start_audio_playback_at`), so its end is its own to report: the engine's
-/// word for it, or its clock at the length of the file, is the end of the
-/// sound. A path is part of the question because the engine holds one sound at
-/// a time — a file the engine is not playing has not ended, whatever the clock
-/// of the file on screen says (see `video_player::audio_ended`).
+/// `start_audio_playback_at` starts the engine with `loop_ = pin_audio_loops()`; when
+/// `pin_audio_loops` is false it plays once and
+/// `src/readers/video_player/playback.rs::audio_ended` reports the end via the engine `ENDED` flag
+/// or a non-paused clock at/past container length. `path` is required because the engine holds one
+/// sound at a time: a file it is not playing has not ended, whatever the on-screen clock says.
 pub(super) fn pinned_native_audio_end(path: &Path) -> Option<PinPassEnd> {
     if !(pinned() && pinned_path().as_deref() == Some(path)) {
         return None;
     }
 
     match current_pin_pass_end() {
-        // A sound the engine was asked to loop has no end to answer for, whatever its own
-        // clock says at the seam between two passes of it (see `pin_audio_loops`).
+        // Self-looping engine sound (`pin_audio_loops` true) never ends; ignore the clock at the
+        // loop seam.
         PinPassEnd::Wrap => None,
         end => {
             let ended = video_player::playing_path().as_deref() == Some(path)
@@ -1247,35 +1092,33 @@ pub(super) fn pinned_native_audio_end(path: &Path) -> Option<PinPassEnd> {
     }
 }
 
-/// Put a sound FFmpeg plays round to the beginning of its file where the player it was given has
-/// reached the end of it.
+/// Wrap an FFmpeg sound's finished pass: restart at 0:00 (looping), ask the pin walk
+/// (`PinPassEnd::Walk`), or hold the card at 0:00 (`PinPassEnd::Held`).
 ///
-/// The player this side starts for a sound dropped into the middle of a file plays that pass and
-/// stops — see `start_audio_player` for why the loop cannot be the player's own — so the end of
-/// the file is the player's exit, and what is started in its place is a player of the whole file
-/// which loops from the beginning of it. Every pass after the first therefore goes back to 0:00,
-/// whatever the file is and whatever the setting started it at.
+/// Precondition: `media.video_process` holds the FFmpeg player this preview started (hover or
+/// pin). `try_wait() == Ok(None)` means still running -> return.
 ///
-/// What the card's clock is drawn from moves with the player, and that is the whole of what a
-/// wrap is on this side: the moment the sound was put in at is replaced by the moment the new
-/// player started, and the position the clock is counted from by the beginning of the file. A
-/// player that reports nothing at all is a clock of this app's, and a clock still counted from
-/// the second the *old* pass was dropped in at would have the card say the sound was a minute
-/// into a file whose playing was heard to begin.
+/// Exited child cleanup: `VIDEO_HWND = 0`, `VIDEO_PID` CAS to 0, `clear_player_image(pid)`,
+/// `engine_processes::forget(pid)`, `refresh_a_player_may_be_running()`.
 ///
-/// A player whose stop is not read as the end of its file by `reached_the_end` — one that never
-/// played anything — is not started again: the card is left with no clock rather than with
-/// another player, which is the answer a file this machine will not play gets.
+/// Not `reached_the_end(played, length, *offset)` -> failed start/decode: `*started = None`, dirty
+/// card, return (no clock, no restart).
 ///
-/// A pinned sound whose end of file is `Continue` is not wrapped at all: the end of
-/// its file is the end of the sound, and what is asked for in the player's place is
-/// the next file of the folder, the same ask the caption's own **Next** button
-/// makes (see `ask_pin_walk`). The walk is the planner's work, so the wait for
-/// its answer is the pin's own — the same arc a **Next** press turns (see
-/// `PinWait`). One whose end of file is `Pause` neither goes round nor moves the pin on:
-/// the card is left *held*, the file standing at its beginning with the play button up,
-/// which is where the press that starts the sound again begins it (see `PinPassEnd` and
-/// `toggle_pinned_audio`).
+/// End-of-pass decision:
+/// - Pinned (`pinned() && pinned_path() == Some(path)`): `current_pin_pass_end()`. `Walk` ->
+///   `*started = None`, dirty, `ask_pin_walk(path, 1, anchor)`, `*wait = Some(PinWait::new())`,
+///   return. `Held` -> `*started = None`, `*paused = Some(0.0)`, dirty, return. `Wrap` falls through.
+/// - Hover: `!current_audio_loop()` -> `*started = None`, dirty, return (plays once).
+///
+/// Restart: `start_audio_playback(path, media, 0.0)` starts the whole file from 0:00 (it loops
+/// itself when `pin_audio_loops()` is true — see `player_loops_itself`). On success
+/// `*started = Some(Instant::now())`, `*offset = 0.0`; on failure `*started = None`.
+/// `AUDIO_CARD_DIRTY` forces the card repaint now instead of waiting up to `AUDIO_CARD_REPAINT`
+/// (250 ms): the clock moved from EOF to 0:00.
+/// GOTCHA: `start_audio_playback` uses `current_audio_volume()` (tray `Volume → Audio` or detached
+/// window's remembered level), not `pinned_audio_level()`. A pinned sound with a pin-specific level
+/// restarts at the tray level after its first pass; `restart_pinned_audio` is the path that keeps
+/// the pin level.
 pub(super) fn wrap_audio_player(
     media: &mut MediaData,
     path: &Path,
@@ -1289,8 +1132,8 @@ pub(super) fn wrap_audio_player(
         return;
     };
 
-    // The field holds the player this hover started and no other, and a process that has been
-    // waited on is a process that has ended: a player that is still going is not one to replace.
+    // `media.video_process` holds only the FFmpeg player this preview started; `try_wait() ==
+    // Ok(None)` means still running, so nothing to wrap.
     if matches!(process.try_wait(), Ok(None)) {
         return;
     }
@@ -1298,9 +1141,8 @@ pub(super) fn wrap_audio_player(
     let played = started.map(|at| at.elapsed()).unwrap_or_default();
     let length = audio_track::playable(path).and_then(|track| track.duration);
 
-    // The player is confirmed gone — a process that has been waited on has ended — so the record
-    // of it goes with it rather than being left for the leftover-process sweep to find, exactly
-    // as the end of a video's player is answered for (see `is_video_process_running`).
+    // Player confirmed exited: clear `VIDEO_PID`, `VIDEO_HWND`, image and persisted record rather
+    // than leaving them to the stray sweep (same cleanup as `ffplay_window::is_video_process_running`).
     let pid = process.id();
     media.video_process = None;
     VIDEO_HWND.store(0, Ordering::SeqCst);
@@ -1309,19 +1151,14 @@ pub(super) fn wrap_audio_player(
     engine_processes::forget(pid);
     refresh_a_player_may_be_running();
 
+    // Not a real pass end (failed start/decode): drop the clock, never restart.
     if !reached_the_end(played, length, *offset) {
         *started = None;
         AUDIO_CARD_DIRTY.store(true, Ordering::Release);
         return;
     }
 
-    // What the end of the pass means: a pinned sound whose end of file is `Pause` stops
-    // at the end of its file — the pass is not gone round, no file is asked for, and the
-    // card is left held at the beginning of it, where the play button it now shows starts
-    // the sound again from — and a `Continue` is the next file of the folder,
-    // the same ask the caption's own **Next** button makes, with the same wait for its
-    // answer. A hovered sound whose loop is off
-    // stops the same way; one whose loop is on is wrapped below.
+    // Pinned: apply `current_pin_pass_end()`. Hover: stop unless `current_audio_loop()`.
     if pinned() && pinned_path().as_deref() == Some(path) {
         match current_pin_pass_end() {
             PinPassEnd::Wrap => {}
@@ -1333,11 +1170,8 @@ pub(super) fn wrap_audio_player(
                 *wait = Some(PinWait::new());
                 return;
             }
-            // A sound that has ended is a sound nothing is playing, so the card is left
-            // held rather than reading as one still going: the second it is held at is the
-            // beginning of the file, because that is where the press that starts it again
-            // will begin it, and a card held at the end of a file would be a press that
-            // played its last moment and stopped again (see `toggle_pinned_audio`).
+            // Held at 0:00, not at EOF: a press restarts from the held second, so holding at the
+            // end would replay the last instant and stop again (`toggle_pinned_audio`).
             PinPassEnd::Held => {
                 *started = None;
                 *paused = Some(0.0);
@@ -1351,9 +1185,8 @@ pub(super) fn wrap_audio_player(
         return;
     }
 
-    // The pass after this one is the whole file, started the way the hover started the player it
-    // replaces: the same volume, the same care about a process left behind, and the same answer
-    // as to whether a player arrived at all.
+    // Restart: whole file from 0:00 via `start_audio_playback` — same stray sweep and arrival test
+    // as a hover, but volume comes from `current_audio_volume()`, not the pin's level (see GOTCHA).
     start_audio_playback(path, media, 0.0);
 
     if media.video_process.is_some() {
@@ -1363,54 +1196,52 @@ pub(super) fn wrap_audio_player(
         *started = None;
     }
 
-    // The card is at the other end of the file from where it was drawn a moment ago, and this
-    // side's clock no longer wraps itself, so nothing would ask for it again until the next of
-    // its own repaints: a card sitting at the whole of a file for a quarter of a second after
-    // the sound has gone round (see `AUDIO_CARD_DIRTY`).
+    // Dirty now: the card moved from end-of-pass back to 0:00 and would otherwise show the old
+    // clock until the next `AUDIO_CARD_REPAINT` (250 ms) tick (`AUDIO_CARD_DIRTY`).
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
 }
 
-/// A pass end a take-up owes the sound it came up on: the file, and the second it stood at when
-/// the pin took it up.
+/// Pass end owed by a pin take-up: `path` = sound taken up; `from` = seconds position at take-up
+/// (fall-back seam baseline in `a_sound_has_gone_round`).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct OwedEnd {
     pub(super) path: PathBuf,
     pub(super) from: f64,
 }
 
-/// The pass end a take-up owes, if there is one (see [`owe_a_pass_end`]).
+/// Global debt slot (`Mutex<Option<OwedEnd>>`) for the pass end a pin take-up owes the current
+/// sound; set by `owe_a_pass_end`, cleared by `drop_the_owed_pass_end` or
+/// `end_a_sound_a_pin_took_up`.
 ///
-/// A pin comes up on the sound the hover was already playing, and no player is begun for it at the
-/// take-up, so a player the hover left taking its file round on its own (`player_loops_itself`) is
-/// left running: it never exits, so no pass of it ever ends for the pin's `End of File` to be read
-/// at. Beginning the sound again is what tells a player anything, and it is what killed and
-/// rebuilt the player in the middle of a phrase — the audible gap the *first* pin of a file had,
-/// and only the first, because a file with a remembered position is begun at that position and is
-/// given no loop of its own. So the rule the pin asks for is applied at the seam instead: the
-/// pass is played out, and its end is answered where the clock says the file has come round (see
-/// [`end_a_sound_a_pin_took_up`]).
+/// WHY: a pin can come up on a sound the hover already plays. If the hover started a self-looping
+/// player (`player_loops_itself`) while the pin's rule differs, no pass ever ends and `End of File`
+/// is unreachable. Restarting at take-up caused an audible gap mid-phrase (only on a file's first
+/// pin, because a remembered position starts mid-file and is not self-looping). Instead play the
+/// pass out and apply the pin rule at the seam when `a_sound_has_gone_round` fires
+/// (`end_a_sound_a_pin_took_up`). A fresh start (`start_audio_playback_at`) or owner mismatch drops
+/// the debt.
 static A_PASS_END_IS_OWED: Lazy<Mutex<Option<OwedEnd>>> = Lazy::new(|| Mutex::new(None));
 
-/// How near the end of its file a sound has to be for its pass to be read as ended.
+/// `UNIT: seconds` (0.05). Near-EOF threshold: `position >= duration - A_PASS_END_SEAM` reads as
+/// pass end (`a_sound_has_gone_round`).
 ///
-/// A player that loops itself never exits, so the clock is the only thing that can say the file has
-/// come round, and it is read on the tick: a seam fifty milliseconds short is a read that does not
-/// miss, where an exact one can fall between two ticks — and the pass of a looping player is
-/// already going round at that moment, so the little that is cut is the tail the next pass would
-/// have repeated anyway.
+/// WHY 50 ms: a self-looping player never exits, so the tick-sampled clock is the only seam
+/// detector; an exact `position >= duration` can fall between two ticks. The 50 ms cut is the tail
+/// the next pass repeats anyway.
 pub(super) const A_PASS_END_SEAM: f64 = 0.05;
 
-/// How far a clock has to fall below the second a sound was taken up at before that fall is read
-/// as the file going round rather than as the clock being a little out.
+/// `UNIT: seconds` (0.5). Fall-back threshold: `position + A_PASS_END_MARGIN < from` reads as a
+/// wrapped clock rather than jitter (`a_sound_has_gone_round`). Also the minimum time-to-EOF for a
+/// take-up to wait for the seam instead of restarting: `duration - played > A_PASS_END_MARGIN`
+/// (`a_pass_end_is_owed`).
 pub(super) const A_PASS_END_MARGIN: f64 = 0.5;
 
-/// Whether a pin taking a sound up has to leave the rule change to the end of the pass instead of
-/// beginning the player again: the two rules disagree, *and* the file's end is a moment this side
-/// can name, *and* it is not already at hand.
+/// Whether a pin take-up leaves a rule change for the pass seam instead of restarting the player:
+/// `a_taken_up_sound_is_begun_again(hover_loops, pin_loops, from)` AND `duration` is known AND
+/// `duration - played > A_PASS_END_MARGIN`.
 ///
-/// Where no end can be named — a file whose length nothing has read — there is no seam to apply
-/// the pin's rule at, and where the end is a moment away the seam is the next tick: both are begun
-/// again exactly as they always were (see [`take_up_pinned_audio`]).
+/// `false` -> restart immediately (`take_up_pinned_audio`): no seam exists without a known length,
+/// and an end within `A_PASS_END_MARGIN` is next tick, where a restart is indistinguishable.
 pub(super) fn a_pass_end_is_owed(
     hover_loops: bool,
     pin_loops: bool,
@@ -1425,20 +1256,19 @@ pub(super) fn a_pass_end_is_owed(
     duration.is_some_and(|duration| duration - played > A_PASS_END_MARGIN)
 }
 
-/// Whether the pass of a sound has come round: the clock stands at the end of the file, or it has
-/// fallen back past the second the sound was taken up at.
+/// Whether a sound's pass has come round at the seam: `position >= duration - A_PASS_END_SEAM`
+/// (app-clock player held at length, `audio_clock`) OR
+/// `position + A_PASS_END_MARGIN < from` (native engine clock wrapping to 0).
 ///
-/// The two are the two shapes a player's clock takes at the seam — this app's own player is
-/// counted up to the length of the file and is held there (`audio_clock`), while the engine
-/// Windows has reports a clock of its own that wraps back to the beginning of the file — and the
-/// fall is measured against the second of the take-up rather than against zero because that is the
-/// only second both clocks were seen at.
+/// WHY measure the fall against `from` (take-up seconds) and not 0: `from` is the one position both
+/// clock shapes were seen at. Test:
+/// `src/ui/preview_window/tests/pin_keys.rs::a_sound_has_gone_round_at_its_end_or_a_clock_that_fell_back`.
 pub(super) fn a_sound_has_gone_round(position: f64, from: f64, duration: f64) -> bool {
     position + A_PASS_END_MARGIN < from || position >= duration - A_PASS_END_SEAM
 }
 
-/// Record that the sound a pin has just taken up is owed the end of its pass (see
-/// [`A_PASS_END_IS_OWED`]).
+/// Store the pass-end debt for `path` at take-up position `from` (seconds);
+/// poison-recovering write to `A_PASS_END_IS_OWED`.
 pub(super) fn owe_a_pass_end(path: &Path, from: f64) {
     *A_PASS_END_IS_OWED
         .lock()
@@ -1448,26 +1278,33 @@ pub(super) fn owe_a_pass_end(path: &Path, from: f64) {
     });
 }
 
-/// Forget a pass end that was owed: it has been answered, or the sound it was owed to is gone.
+/// Clear the owed pass end: answered, superseded by a fresh start, or its sound is gone.
+/// GOTCHA: ignores a poisoned lock (`if let Ok`), leaving the debt set.
 pub(super) fn drop_the_owed_pass_end() {
     if let Ok(mut owed) = A_PASS_END_IS_OWED.lock() {
         *owed = None;
     }
 }
 
-/// The pass end owed, if any — the record a test reads rather than a question the app asks.
+/// Test-only reader of `A_PASS_END_IS_OWED`; clones the debt (`#[cfg(test)]`).
 #[cfg(test)]
 pub(super) fn owed_pass_end() -> Option<OwedEnd> {
     A_PASS_END_IS_OWED.lock().ok().and_then(|owed| owed.clone())
 }
 
-/// Answer the end of the pass a pin's take-up owed the sound it came up on, on the tick the clock
-/// says the file has come round (see [`A_PASS_END_IS_OWED`]).
+/// Apply a take-up pass-end debt once `a_sound_has_gone_round` reports the seam; called each tick
+/// before `pinned_native_audio_end` (see `A_PASS_END_IS_OWED`).
 ///
-/// The player is ended exactly where the end of its own pass would have ended it, and the pin's
-/// `End of File` is enacted the way the other file-end roads enact it — the walk's next file, or
-/// the card left held at the beginning — so the same setting means the same thing whichever way a
-/// sound reached the end of its file. Nothing here begins a player in the middle of a phrase.
+/// ORDER: clone debt (return if none) -> drop on owner mismatch (not pinned / path != pinned path /
+/// `owed.path != path`) -> drop if `current_pin_pass_end() == Wrap` (running player already loops)
+/// -> return if `paused.is_some()` (no player; debt left for next start to drop) -> require a
+/// playable track and `audio_clock` position + duration -> wait for seam -> drop debt -> stop the
+/// player `playing_player` names (`video_player::stop` / `kill_player_process`) -> `*started = None`,
+/// `*offset = 0.0` -> `Walk`: `ask_pin_walk` + `PinWait`; `Held`: `*paused = Some(0.0)` -> dirty
+/// card.
+///
+/// Never starts a player mid-phrase. Stop lands up to `A_PASS_END_SEAM` before exact EOF for the
+/// app-clock shape, or after the wrap is seen for the native clock.
 pub(super) fn end_a_sound_a_pin_took_up(
     media: &mut MediaData,
     path: &Path,
@@ -1481,23 +1318,22 @@ pub(super) fn end_a_sound_a_pin_took_up(
         return;
     };
 
-    // A debt is owed to the sound the pin took up and no other: a hover that ended, a pin taken
-    // down and a file stepped off from each leave a debt nothing is owed to, and the record goes
-    // with it (a fresh start drops it too, see `start_audio_playback_at`).
+    // Debt belongs only to the sound the pin took up: a hover end, pin teardown or step to another
+    // file drops it instead of letting it misfire (fresh start also drops it, `start_audio_playback_at`).
     if !(pinned() && pinned_path().as_deref() == Some(path) && owed.path == path) {
         drop_the_owed_pass_end();
         return;
     }
 
-    // A pin that now asks for a loop is asking for what the running player already does.
+    // Pin now wants Loop: the running player already loops; debt is stale.
     let end = current_pin_pass_end();
     if end == PinPassEnd::Wrap {
         drop_the_owed_pass_end();
         return;
     }
 
-    // A held sound is a sound whose player has been ended: the second it is held at is not a
-    // reading of a pass, and a sound that is going again is begun by its own road.
+    // Held sound has no player running: its clock is the held second, not a pass reading; leave the
+    // debt for the next player start to drop.
     if paused.is_some() {
         return;
     }
@@ -1534,44 +1370,48 @@ pub(super) fn end_a_sound_a_pin_took_up(
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
 }
 
-/// The whole a sound the engine Windows has is drawn against: the file's own answer where the
-/// file has one, and the engine's where it has not.
+/// Duration (seconds) of a native-engine sound: file's own `from_file` first, engine's
+/// `from_engine` fallback.
 ///
-/// The two are one number for everything but a raw AAC stream: both are the container's own
-/// header, read by the same part of Windows. For one of those, the file's own is the length its
-/// frames were counted to (see `counted_length`) and the engine's is an estimate from the bit
-/// rate, which is out by seconds on ordinary streams and by minutes on long ones — so the file's
-/// own is the one a card's bar is a share of, and the one the seek is measured against.
+/// Both normally come from the same Windows container-header read; the exception is a raw AAC
+/// stream, whose file length is frame-counted (`counted_length` ->
+/// `src/readers/aac_stream.rs::duration`) while the engine estimates from bitrate (seconds or
+/// minutes off). The file's number is what the card bar and seek use. Test:
+/// `src/ui/preview_window/tests/pin_keys.rs::a_native_sounds_length_is_the_one_its_own_file_answers_for`.
 ///
-/// Neither argument rather than a session because the question has to be answerable without one:
-/// a session is a thread-local the preview thread holds, and a question that has to be asked with
-/// a borrow of it is a question that cannot be asked in a test at all — the same shape as
-/// `player_for_gain` and `a_sound_that_is_held` above it.
+/// WHY plain `Option<f64>` args rather than a session: the session is a preview-thread
+/// thread-local; the rule must be testable without one (same shape as `player_for_gain`,
+/// `a_sound_that_is_held` above).
 pub(super) fn native_length(from_file: Option<f64>, from_engine: Option<f64>) -> Option<f64> {
     from_file.or(from_engine)
 }
 
-/// Where the sound is and how long it is: the engine's own clock where Windows plays it, and
-/// this app's clock over the player's start where FFmpeg does. The whole is the file's own
-/// answer either way, and either half is nothing where there is nothing to say it — which is
-/// what a card with no player behind it is drawn with.
+/// Position and duration (seconds) for a sound's card: engine clock for `Player::Native`, app clock
+/// (`from + started.elapsed()`) for FFmpeg (`ffplay` reports no position).
 ///
-/// A sound loops for as long as it is hovered, and where in the file it is *now* is the player's
-/// own: a pass ends when the player this side started is seen to have ended, and the pass after
-/// it begins at 0:00 with a bar that is empty (see `wrap_audio_player`).
+/// `(None, None)` when `path` is not playable (`audio_track::playable`). `paused_at` wins first:
+/// `(Some(at), track.duration)` for any player — holds the shown second for a key-held FFmpeg
+/// sound, a `PinPassEnd::Held` pass end (`wrap_audio_player` for FFmpeg; the
+/// `pinned_native_audio_end` Held arm in `event_loop` for the engine), and
+/// `end_a_sound_a_pin_took_up`. A key-held native sound
+/// (`src/ui/preview_window/pin_playback.rs::toggle_pinned_audio`) stays out of this branch by
+/// leaving `paused_at` `None` and reads the engine's own paused clock.
 ///
-/// The clock over the player's start is counted from the second the sound was put in at as well
-/// — `from` — because `ffplay` reports nothing at all: a file dropped half way into itself draws
-/// its clock and its bar at its middle only if this side counts the first half as already played,
-/// and what a hover would otherwise show is a sound playing from its middle with a card saying it
-/// has just begun.
+/// Native (`started.is_none() && playing_player == Native`):
+/// `(video_player::position(), native_length(track.duration, video_player::duration()))`. The
+/// engine was sought to its start position itself, so its position already includes the offset.
 ///
-/// `paused_at` is what a key answered by holding a pinned sound has to say in its place, and
-/// what the end of a pinned sound's pass says where the pin's end of file is `Pause` — a player
-/// this app ended is a player that measures nothing either way, and a card with no clock at all
-/// is a card that has forgotten where in the file the sound was left. A sound the engine Windows
-/// has is not in this branch, because that engine holds where it is told to and keeps reporting
-/// that second for itself (see `toggle_pinned_audio`).
+/// FFmpeg: `elapsed = started.map(|at| from + at.elapsed().as_secs_f64())` (`from` = seconds the
+/// sound was dropped in at, so a mid-file start draws its middle, not 0:00). With `duration > 0`:
+/// - `player_loops_itself(pin_audio_loops(), from)` -> `elapsed % duration`: a self-looping player
+///   never exits, so its clock is the only position source (same rule as
+///   `src/ui/preview_window/pin_playback.rs::transport_clock`).
+/// - otherwise -> `elapsed.min(duration)`: clamped, never wrapped; the pass ends at the player's
+///   exit, not at the container header length (`reached_the_end`). Wrapping on a short header made
+///   the bar jump to 0:00 before EOF and back at the real pass end.
+///
+/// Without a usable duration the elapsed value passes through unchanged; duration returned is
+/// `track.duration`.
 pub(super) fn audio_clock(
     path: &Path,
     started: Option<Instant>,
@@ -1586,14 +1426,12 @@ pub(super) fn audio_clock(
         return (Some(at), track.duration);
     }
 
-    // The engine's own clock is what a sound the engine plays is measured by, and a sound this side
-    // started a player for is measured by the clock over that player's start — whichever engine the
-    // machine's own decoders would have made of the file: a gain puts a file the engine could have
-    // played into FFmpeg's hands, and a player of this side's reports nothing at all (see
-    // `start_audio_playback` and `audio_started`).
+    // Engine clock only for a native sound with no app-started player (`started.is_none()`). FFmpeg
+    // (including a probed-native file routed to FFmpeg by a normalization gain, `playing_player`)
+    // reports no position and uses the `started` app clock below.
     if started.is_none() && playing_player(path, &track) == Player::Native {
-        // The engine's own clock has the seek in it — it is the engine that was taken to where
-        // the sound starts — so what it reports is the position with nothing added to it.
+        // Engine was sought to `start` by `play_audio`/`Session::begin`, so its position already
+        // includes the start offset; do not add `from`.
         return (
             video_player::position(),
             native_length(track.duration, video_player::duration()),
@@ -1602,31 +1440,17 @@ pub(super) fn audio_clock(
 
     let elapsed = started.map(|at| from + at.elapsed().as_secs_f64());
 
-    // A sound still inside its file is held at the whole of it rather than wrapped round it, and
-    // the end of a pass is the player's exit rather than the length: a container's length is a
-    // header's reading of itself and is a little out for some formats (see `reached_the_end`), so
-    // the two are two answers to one question that do not always agree — and where they disagree
-    // the length is the one that is wrong, because a sound outlives its own header.
-    //
-    // Wrapping here instead meant a file whose header read short went back to 0:00 while the last
-    // moment of it was still playing, and the card's bar with it: a sub-second position is a
-    // pixel or two of bar and a clock still reading zero, so the bar stood a little way along a
-    // card saying 0:00 and then stepped back to nothing as the player's exit turned the pass over
-    // for real. A progress bar going backwards, once in a while, for a file whose header is a
-    // little out — and this side's clock is not the thing that gets to say the pass ended.
-    //
-    // Which is a rule about a pass this side turns over: its end is the player's exit, and a
-    // clock that has run past the length before that exit is describing a sound still being
-    // heard. A player that takes the file round itself has no exit at all, so its clock is the
-    // only thing that can say where the sound is — and it says so by going round (see
-    // `player_loops_itself`).
+    // Non-self-looping player (`!player_loops_itself`): clamp `elapsed.min(duration)`, never wrap;
+    // the pass ends at the player's exit (`wrap_audio_player`), not at container header length
+    // (`reached_the_end`; a short header would jump the bar to 0:00 before EOF and back on the real
+    // pass end — the clock must not declare pass end).
+    // Self-looping player: no exit exists, so the clock is the only position source and wraps
+    // modulo duration (`elapsed % duration`; see `player_loops_itself`).
     let position = match (elapsed, track.duration) {
         (Some(elapsed), Some(duration)) if duration > 0.0 => {
             if player_loops_itself(pin_audio_loops(), from) {
-                // The whole of the passes a player of its own has taken round, gone round with
-                // it: the same rule a pinned film's transport clock is read by (see
-                // `transport_clock`), and the one thing that keeps a seekbar moving under a
-                // sound that is still being heard.
+                // Modulo across passes keeps the bar moving for a self-looping player; same rule
+                // as a pinned film's `transport_clock` (`src/ui/preview_window/pin_playback.rs::transport_clock`).
                 Some(elapsed % duration)
             } else {
                 Some(elapsed.min(duration))

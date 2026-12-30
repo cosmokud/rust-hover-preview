@@ -1,27 +1,21 @@
-//! The viewer's own loading report, read off the pipe it writes it into: **the word a model's
-//! picture is gated on**.
+//! f3d's stdout loading report, drained from its pipe: the truth the model preview's show gate waits on.
 //!
-//! **Why a pipe at all.** f3d draws a scene, and a scene's first render is not its last: VTK clears
-//! the surface to the backdrop colour before the model is in it, so a source whose pixels have lit is
-//! already true for the grey rectangle — and that is the black, then grey, then model a cold hover was
-//! seen as (see `pin_film_thumbnail::the_source_drew`, whose gate this answers instead). What the
-//! viewer does say, and says honestly, is when the file is loaded: measured on f3d 4.0.1, its standard
-//! output carries
-//! `\rLoading probe.stl :   0% |…| [00:00/00:00]\rLoading probe.stl : 100% |████…| [00:00/00:00]\r`,
-//! flushed immediately and readable through a pipe while the process is still alive (150 bytes at
-//! about 150-200 ms from a cold start). The `100%` is the semantic marker; the percentages before it
-//! are the same line being written over.
+//! WHY the report rather than pixels: VTK clears f3d's surface to the backdrop colour before the
+//! model is drawn, so a lit pixel is already true for the grey rectangle (the old black/grey/model
+//! look; see `src/ui/preview_window/pin_film_thumbnail.rs::the_source_drew`, whose gate this feeds).
+//! Measured on f3d 4.0.1 with `loading-progress=true` (`src/formats/f3d_render.rs::launch_args`):
+//! stdout receives `\rLoading probe.stl :   0% ...\r... : 100% ...\r` (~150 bytes, ~150-200 ms
+//! from cold start), flushed while the process lives; `100%` is the semantic marker and the earlier
+//! percentages are the same `\r`-overwritten line.
 //!
-//! **The stream is piped only on a viewer's launch and drained only there** (see
-//! `f3d_player::launch`, and `f3d_render::launch_args`, which asks for the report). The thread is the
-//! pipe's only reader, which is what says a viewer can never be blocked by its own writing; nothing
-//! here runs on an app thread, no read blocks one, and the thread ends when the pipe closes with the
-//! process.
+//! CONTRACT: stdout is piped only for a viewer launch (`src/ui/preview_window/f3d_player.rs::launch`,
+//! creating the pipe in `src/ui/preview_window/never_shown.rs::spawn`) and drained only there.
+//! `drain_it`'s thread is the pipe's sole reader, so f3d can never block on writing; no app thread
+//! blocks on a read; the thread ends when the pipe closes with the process.
 //!
-//! **Two facts are kept per process, and no more**: whether the viewer has reported anything at all —
-//! which says whether waiting for a marker is waiting for something that will never come — and when
-//! the marker arrived. Both lifetime questions the gate asks are answered from the record (see
-//! `pin_film_thumbnail::a_models_loading`).
+//! Record per pid (`ModelLoad`): `reported`, `loaded`, `ended`, `begun`. All `a_models_loading`
+//! decisions (Waiting/Loaded/Unreported) come from it
+//! (`src/ui/preview_window/pin_film_thumbnail.rs::a_models_loading`).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -30,49 +24,46 @@ use std::time::Instant;
 
 use once_cell::sync::Lazy;
 
-/// The marker that says the file is loaded: the last percentage of the loading line. The lines are
-/// separated by `\r` rather than `\n`, so nothing here splits them — the marker is one literal token
-/// and a percentage short of it is a different token (see `the_file_is_loaded`).
+/// Loaded marker in f3d's stdout: the literal `100%` token on the final `\r`-overwritten loading line.
+/// GOTCHA: progress updates end in `\r`, never `\n`; match the raw 5-byte window so `0%`, `10%` and
+/// partial tokens do not match (see `the_file_is_loaded`).
 const THE_FILE_IS_LOADED: &[u8] = b"100%";
 
-/// How much of one read is kept for the next one: a marker split between two reads is put back
-/// together by scanning the tail with the bytes that follow it, and nothing longer than the marker
-/// itself can be half of one.
+/// Bytes of each chunk kept for the next: marker length - 1, enough to re-scan any marker split
+/// across two reads together with the bytes that follow it.
 const LONGEST_TAIL: usize = THE_FILE_IS_LOADED.len() - 1;
 
-/// How long one read may take: a chunk large enough that a loading line arrives whole, and small
-/// enough that a report is one read rather than a buffer held for nothing.
+/// Read chunk size in bytes (512): one stack buffer in `read_the_report`, sized for one loading line.
 const A_READ: usize = 512;
 
-/// How many viewers' reports are kept at once. A model preview has one or two viewers alive — a
-/// swap begins the second while the first is still the picture — so this bound is never reached by
-/// live ones: what it drops is the record of a viewer this app ended long ago, whose pid nothing can
-/// ask about any more (see `note_the_launch`).
+/// Max report records kept; when full `note_the_launch` evicts the oldest `begun`. WHY 4: a model
+/// preview's swap starts a second viewer while the first still shows the picture, and the evicted
+/// record is normally a viewer this app ended long ago, whose pid nothing asks about any more.
 const LIVE_REPORTS: usize = 4;
 
-/// What one viewer's report has said so far, keyed by the process it is the report of.
+/// One viewer's loading report, keyed by the viewer process pid.
 #[derive(Clone, Copy)]
 pub(super) struct ModelLoad {
-    /// Whether the viewer has written anything at all. A viewer that says nothing is one whose
-    /// loading this road cannot wait for (see `a_models_loading`).
+    /// True once the viewer has written any byte; a silent viewer times out at `MODEL_REPORT_WAIT`
+    /// and falls back to pixel sampling (see `src/ui/preview_window/pin_film_thumbnail.rs::a_models_loading`).
     pub(super) reported: bool,
-    /// When the marker arrived, once it has.
+    /// When the `100%` marker first arrived (latched once, never overwritten).
     pub(super) loaded: Option<Instant>,
-    /// Whether the pipe has closed, which is the process ending or its report finishing: nothing
-    /// more is coming either way.
+    /// True once the pipe has closed (EOF or read error): nothing more is coming either way.
     pub(super) ended: bool,
-    /// When the report was begun, which is the clock a silent viewer is waited out on.
+    /// When the record was created; the clock for the `MODEL_REPORT_WAIT`/`MODEL_LOAD_CAP` timeouts in `a_models_loading`.
     pub(super) begun: Instant,
 }
 
 static LOADING: Lazy<Mutex<HashMap<u32, ModelLoad>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// Begin the record of a launch, **before its window exists**: the gate asks this process's report
-/// from the moment its source is adopted, and a source adopted before the record existed would be
-/// answered as a viewer that reports nothing (see `the_load_of`).
+/// Begin a launch's record immediately after spawn, before its window/source can be adopted (ORDER:
+/// `f3d_player::launch` spawns -> `note_the_launch` -> `drain_it`; adoption happens later). Without a
+/// record `the_load_of` returns `None` and the gate falls back to pixels as for a silent viewer.
 ///
-/// A record is written whole rather than amended, so a pid Windows has handed out again — a viewer
-/// this app ended, and the next one begun — is the new viewer's report and never the old one's.
+/// CONTRACT: replaces any existing record for `pid` whole, so a recycled Windows pid is the new
+/// viewer's report, never the old one's; `pid == 0` is ignored; at `LIVE_REPORTS` the oldest `begun`
+/// record is evicted first.
 pub(super) fn note_the_launch(pid: u32) {
     if pid == 0 {
         return;
@@ -100,18 +91,18 @@ pub(super) fn note_the_launch(pid: u32) {
     );
 }
 
-/// What this process's viewer has said about its loading so far, and nothing for a process that is
-/// not one of this app's model viewers.
+/// Copy of the record for `pid`; `None` for a pid this app never launched as a model viewer or a
+/// poisoned lock.
 pub(super) fn the_load_of(pid: u32) -> Option<ModelLoad> {
     LOADING.lock().ok().and_then(|held| held.get(&pid).copied())
 }
 
-/// Read a viewer's report to its end on a thread of its own, and mark the record ended with it (see
-/// the module note).
+/// Drain `report` on a dedicated thread ("model-load") to EOF/error, then mark the record `ended`.
 ///
-/// **The stream is any reader**, because the pipe a viewer's report arrives on is made by the launch
-/// that begins it rather than by a `Command` (see `never_shown`): what this needs of it is `Read`,
-/// to be the only one of it, and to outlive this call by as long as the thread does.
+/// The reader is any `Read + Send + 'static` because the report pipe is created by
+/// `src/ui/preview_window/never_shown.rs::spawn` (a raw `CreatePipe` handle, not `Command` stdout);
+/// the thread must be its only reader, and the reader must outlive this call for the thread's life.
+/// GOTCHA: thread spawn failure is ignored, so `ended` is never set and the gate falls back by timeout.
 pub(super) fn drain_it(report: impl Read + Send + 'static, pid: u32) {
     let _ = std::thread::Builder::new()
         .name("model-load".to_string())
@@ -121,7 +112,7 @@ pub(super) fn drain_it(report: impl Read + Send + 'static, pid: u32) {
         });
 }
 
-/// The end of a report: nothing that did not arrive by now is coming.
+/// Mark the report ended: nothing that did not arrive by now is coming.
 fn note_the_end(pid: u32) {
     if let Ok(mut held) = LOADING.lock() {
         if let Some(report) = held.get_mut(&pid) {
@@ -130,23 +121,21 @@ fn note_the_end(pid: u32) {
     }
 }
 
-/// Whether a window of a viewer's output carries the marker: `100%` where it lies, which is the last
-/// percentage of a loading line and nothing else on that line.
+/// Whether `output` contains the literal marker `100%` anywhere.
 ///
-/// **No line is split off**, and that is deliberate: the report separates its lines with `\r`, and a
-/// `100%` is one literal token wherever it stands in the stream — splitting on `\r` first would also
-/// throw away the half of a token a read happens to end in (see `read_the_report`).
+/// GOTCHA: f3d writes progress with `\r` (overwriting one line), never `\n`, so match the raw window;
+/// do not split on `\r` (that would drop a token half a read ended in) and never accept `0%`/`10%`.
 fn the_file_is_loaded(output: &[u8]) -> bool {
     output
         .windows(THE_FILE_IS_LOADED.len())
         .any(|window| window == THE_FILE_IS_LOADED)
 }
 
-/// Read a viewer's report in chunks until the pipe closes, writing the two facts it is read for.
+/// Read `report` in `A_READ` chunks until EOF/error, feeding each chunk (prefixed with the prior
+/// tail) to `note_the_bytes`; `drain_it` calls `note_the_end` after this returns.
 ///
-/// **A marker split between two reads is still a marker**: the last few bytes of every read are read
-/// again beside the bytes that follow them, and a token longer than that tail cannot be half-written
-/// into it.
+/// INVARIANT: keeping the last `LONGEST_TAIL` bytes and re-scanning them with the next chunk finds
+/// any marker split across two reads.
 fn read_the_report(mut report: impl Read, pid: u32) {
     let mut tail: Vec<u8> = Vec::with_capacity(LONGEST_TAIL);
     let mut chunk = [0u8; A_READ];
@@ -162,8 +151,8 @@ fn read_the_report(mut report: impl Read, pid: u32) {
     }
 }
 
-/// Write what one window of the report says: that the viewer reports at all, and — once, and never
-/// overwritten — when its file was loaded.
+/// Record `reported` when `seen` is non-empty, and latch `loaded` once on the first chunk carrying
+/// the marker (never overwritten afterwards).
 fn note_the_bytes(pid: u32, seen: &[u8]) {
     let loaded = the_file_is_loaded(seen);
     let Ok(mut held) = LOADING.lock() else {
@@ -182,8 +171,7 @@ fn note_the_bytes(pid: u32, seen: &[u8]) {
 mod tests {
     use super::*;
 
-    /// A report that arrives in pieces, the way a pipe hands one over: nothing about a marker may
-    /// depend on where a read happened to end (see `read_the_report`).
+    /// Test `Read` yielding at most `each` bytes per call, simulating pipe chunk boundaries (see `read_the_report`).
     struct InPieces<'a> {
         bytes: &'a [u8],
         each: usize,
@@ -201,14 +189,13 @@ mod tests {
         }
     }
 
-    /// The pids this module's own tests report under: no player's and no test's, so a record left
-    /// behind by one of them cannot be read as another's (see `note_the_launch`).
+    /// Test pids in the 0xF3D0_000x range, chosen away from real Windows pids and other tests' pids so
+    /// `LOADING` records cannot collide (see `note_the_launch`).
     const A_VIEWER: u32 = 0xF3D0_0001;
     const ANOTHER_VIEWER: u32 = 0xF3D0_0002;
 
-    /// **The marker is the file loaded, and a percentage short of it is not the marker.** The report's
-    /// lines are separated by `\r` and the `0%` of a line being written over must never be read as the
-    /// whole of the load.
+    /// `100%` alone is the loaded marker: `0%`, `10%` and partial `100`/`10` do not match; a
+    /// `\r`-overwritten `0%` followed by `100%` does.
     #[test]
     fn only_the_last_percentage_is_the_file_loaded() {
         assert!(!the_file_is_loaded(b""));
@@ -232,8 +219,8 @@ mod tests {
         ));
     }
 
-    /// **A marker the pipe splits is still the marker**, whatever byte a read ends on, and a viewer
-    /// that writes anything at all is one this road can wait for.
+    /// A marker split across pipe reads is still found for every chunk size; `reported` is set and
+    /// `ended` stays false because only `drain_it` calls `note_the_end`.
     #[test]
     fn a_report_is_read_whole_however_the_pipe_splits_it() {
         let report = b"\rLoading probe.stl :   0% |  | [00:00/00:00]\rLoading probe.stl : 100% \
@@ -264,8 +251,8 @@ mod tests {
         }
     }
 
-    /// **A viewer that wrote nothing is one the record says nothing about**, and the close of its pipe
-    /// is the end of the wait rather than a report that is still coming.
+    /// Silent viewer: `reported=false`, `loaded=None`, `note_the_end` sets `ended=true`; a pid never
+    /// launched has no record (`the_load_of` -> `None`).
     #[test]
     fn a_silent_viewer_is_ended_and_never_loaded() {
         note_the_launch(ANOTHER_VIEWER);
