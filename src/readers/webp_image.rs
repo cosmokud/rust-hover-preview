@@ -1,31 +1,25 @@
-//! A still WebP, decoded by libwebp: the reader for a machine whose Windows has no
-//! codec for one.
+//! Still WebP decoded by bundled libwebp: the fallback reader for a machine whose
+//! Windows has no WebP codec installed.
 //!
-//! The codec Windows has for WebP is not one Windows ships — it is the **WebP Image
-//! Extension**, a Store package Windows 11 comes with and Windows 10 usually has to
-//! be given — so a machine without it is a machine the codec path answers with nothing
-//! for. A picture is not something this app loses to a missing package: libwebp is in
-//! the binary already, because it is what plays the WebP that *moves* (see the
-//! animated reader in `preview_window`), so a still is decoded by it where the codec
-//! has nothing to say. The codec is still asked first — it is the reader the machine
-//! prefers, and it is the one that also answers for the formats this app has no decoder
-//! for at all (see `wic_image`) — so what reaches this module is the WebP the codec has
-//! no answer for.
+//! ORDER: the Windows codec is asked first (`src/readers/wic_image.rs::decode`); only
+//! when Windows has no WebP Image Extension (Windows 11 ships it; Windows 10 usually
+//! needs the Store package) does `src/ui/preview_window/load.rs::picture_from_codec`
+//! fall through `dds_image` to `webp_image::decode`. libwebp is already linked for the
+//! animated WebP in `src/ui/preview_window/animated.rs::load_animated_webp`
+//! (`webp-animation` crate; `Cargo.toml` notes one libwebp C library in the graph).
 //!
-//! What the decoder is asked for is the box the layout planned rather than the file's
-//! own size, which is the shape the codec path takes and the reason it takes it: a
-//! forty-megapixel photograph is a fraction of a preview, and libwebp's scaler takes
-//! the size as it decodes. What comes back is the BGRA a frame is composed in, so the
-//! resample and the two conversions the app's own reader pays for are not paid for
-//! here at all.
+//! `decode` asks libwebp to scale while decoding straight into a caller-owned BGRA frame
+//! (`use_scaling = 1`, `MODE_BGRA`) at the layout's `width` × `height`, so the normal
+//! picture path's orientation + Triangle resample + BGRA conversion
+//! (`src/ui/preview_window/load.rs::sized_picture` ->
+//! `src/ui/preview_window/picture_resize.rs::resize_picture_oriented_to_bgra`) is skipped.
 //!
-//! Nothing here is allowed to take the app down with it, and none of it is done before
-//! the file has earned it: the twelve bytes that say whether a file is a WebP at all
-//! are read first, so a `.heic` the codec declined costs a header rather than the whole
-//! file; what is read whole is bounded by the budget every other reader is read under;
-//! and the file's own frame is checked against that budget before anything is
-//! allocated. A file that is not a WebP, a file that will not decode and a picture past
-//! the budget are one answer: no preview.
+//! CONTRACT: `read` validates the 12-byte RIFF/WEBP header before reading the file whole
+//! under `decode_budget_bytes()` (`src/config/config/defaults.rs::read_within_budget`);
+//! `decode` then rejects the file's own frame via `frame_bytes_within_budget(source_w,
+//! source_h, 4)` before allocating the target buffer. Non-WebP, unreadable, over-budget
+//! file or undecodable frame -> `None` (no preview); `dimensions` still reports the header
+//! size when the file fits the budget even if its frame exceeds it.
 
 use crate::config::config::{frame_bytes_within_budget, read_within_budget};
 use libwebp_sys::{
@@ -35,16 +29,18 @@ use libwebp_sys::{
 use std::io::Read;
 use std::path::Path;
 
-/// A still WebP's own size, which is the size the layout places it at.
-///
-/// `None` is a file that is not a WebP and one that will not decode, and both are the
-/// same answer: no preview.
+/// Still WebP's own stored size `(width, height)` from its header (`WebPGetInfo`).
+/// Reads the file under `decode_budget_bytes()` via `read`; `None` for a non-WebP, an
+/// unreadable/over-budget file, or a header libwebp rejects.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     dimensions_of(&read(path)?)
 }
 
-/// A still WebP decoded to exactly `width` by `height`, in the order the preview's own
-/// frame is composed in: BGRA, top-down, four bytes to the pixel.
+/// Decode `path` into exactly `width` × `height` BGRA, top-down, 4 bytes/pixel.
+/// CONTRACT: `width == 0 || height == 0` -> `None`; file's own frame must pass
+/// `frame_bytes_within_budget(source_width, source_height, 4)`; returns `Some` only when
+/// `WebPDecode` returns `VP8_STATUS_OK`. Caller dims are the layout box (small, so
+/// `width * 4` and the dims fit `i32` in the libwebp buffer descriptor).
 pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
@@ -53,17 +49,17 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     let bytes = read(path)?;
     let (source_width, source_height) = dimensions_of(&bytes)?;
 
-    // The budget every other reader is handed before it allocates: it is asked of the
-    // file's own shape rather than of the preview's, because the preview's is this
-    // side's to choose and the file's is not.
+    // Budget check on the file's own frame (4 B/px) before the target buffer is
+    // allocated; asked of the file's shape, not the preview's (the layout picks that).
     frame_bytes_within_budget(source_width, source_height, 4)?;
 
     let stride = (width as usize).checked_mul(4)?;
     let mut pixels = vec![0u8; stride.checked_mul(height as usize)?];
 
-    // The frame is written into the buffer this side owns rather than into one of
-    // libwebp's that would then be copied out of, and the size it is written at is the
-    // preview's own.
+    // External-memory decode: libwebp writes scaled BGRA straight into `pixels` (no
+    // libwebp-owned output buffer to copy out of).
+    // SAFETY: `WebPDecoderConfig` is a C POD struct (ints/pointers/union), so all-zero is a
+    // valid value; `WebPInitDecoderConfig` fills defaults and returns 0 on ABI mismatch.
     let mut config: WebPDecoderConfig = unsafe { std::mem::zeroed() };
     if unsafe { WebPInitDecoderConfig(&mut config) } == 0 {
         return None;
@@ -80,17 +76,20 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
         size: pixels.len(),
     };
 
+    // SAFETY: `bytes` is a live slice; `config` was initialized by `WebPInitDecoderConfig`;
+    // `config.output.u.RGBA` points into `pixels` for `pixels.len()` bytes with row stride
+    // `stride`; `pixels` outlives the call and libwebp writes only within its `size`.
     let status = unsafe { WebPDecode(bytes.as_ptr(), bytes.len(), &mut config) };
 
     (status == VP8_STATUS_OK).then_some(pixels)
 }
 
-/// The file's bytes, when it is a WebP at all.
-///
-/// The container's own signature is settled first — `RIFF`, a little-endian size, and
-/// `WEBP` — so a file that is not one costs twelve bytes and no more. What is read
-/// whole beyond that is read under the budget a hover may ask for, the same way the
-/// animated reader reads its own file.
+/// Raw file bytes when `path` starts with the 12-byte RIFF/WEBP header.
+/// CONTRACT: reads exactly the 12-byte header first (`RIFF` at `0..4`, `WEBP` at `8..12`;
+/// the little-endian RIFF size at `4..8` is not validated); short/unreadable/non-WebP ->
+/// `None` without reading further. Then `read_within_budget(path)` caps the whole-file
+/// read at `decode_budget_bytes()`, like `src/ui/preview_window/animated.rs` does for
+/// animated WebP.
 fn read(path: &Path) -> Option<Vec<u8>> {
     let mut head = [0u8; 12];
     std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
@@ -102,11 +101,8 @@ fn read(path: &Path) -> Option<Vec<u8>> {
     read_within_budget(path)
 }
 
-/// A WebP's own size, read from its header: what the layout is placed from, and what
-/// the budget above is asked of.
-///
-/// A header that will not report one is a file libwebp has refused, which is the same
-/// answer a file that will not decode gets.
+/// `(width, height)` from `WebPGetInfo`; `None` when libwebp rejects the header or
+/// reports a zero dimension (same failure answer as a file that will not decode).
 fn dimensions_of(bytes: &[u8]) -> Option<(u32, u32)> {
     let (mut width, mut height) = (0i32, 0i32);
     let read = unsafe { WebPGetInfo(bytes.as_ptr(), bytes.len(), &mut width, &mut height) };
@@ -118,9 +114,8 @@ fn dimensions_of(bytes: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
 
-    /// A file that is not a WebP is answered with no picture rather than with a guess,
-    /// and the name it carries has nothing to do with it: the container's own signature
-    /// is what this reader asks.
+    /// Signature decides, not extension: PNG bytes named `.webp`, `RIFF` + non-`WEBP`
+    /// (WAVE) bytes and a missing file all yield `None` for both `dimensions` and `decode`.
     #[test]
     fn a_file_that_is_not_a_webp_is_no_picture() {
         let folder = std::env::temp_dir().join("rust-hover-preview-webp-tests");

@@ -1,34 +1,37 @@
-//! The picture a camera raw keeps of itself, for the files nothing else can develop.
+//! Embedded preview of a camera raw, for files no codec or engine can develop.
 //!
-//! A raw is sensor readings, but almost every camera also writes a finished picture beside
-//! them - a JPEG, or an RGB strip - for the camera's own screen and for the thumbnail a file
-//! manager shows. This module finds that picture without developing anything: it walks the
-//! TIFF-style directory a raw is built around, or scans the file for a JPEG stream where the
-//! container is a maker's own (Leaf, Sigma, Minolta), and hands back the largest preview it
-//! can decode.
+//! A raw holds sensor readings, but almost every camera also writes a finished picture (a
+//! JPEG or an uncompressed RGB strip) for its screen and for Explorer's thumbnail. This
+//! module finds that picture without demosaicing: it walks the TIFF-style IFD chain a raw
+//! is built around (`tiff_preview`) and blind-scans the whole buffer for the largest JPEG
+//! stream (`scan_jpeg`, for maker-specific containers like Leaf/Sigma/Minolta), then
+//! decodes the largest candidate.
 //!
-//! It is the last resort, not the first: the codec Windows has develops a raw properly, and
-//! the installed ImageMagick develops the ones it does not, both with demosaicing, white
-//! balance and the camera's own colour matrix. A preview is already developed, but at the
-//! camera's own quality and size - which is exactly what Explorer shows - so it is what is
-//! left when neither engine will draw the file at all.
+//! ORDER: `preview` is the last resort in the picture chain — after the Windows codec, the
+//! `image` crate readers and the ImageMagick engine (XREF:
+//! `src/ui/preview_window/load.rs::load_static_image`,
+//! `src/ui/preview_window/load_dispatch.rs::load_media` -> `load_raw_preview`).
+//! EXCEPTION: `developed_preview` is asked FIRST in `load_static_image` for a linear-RGB
+//! film-scanner raw (largest IFD photometric == 2 with >= 3 samples), which has no Bayer
+//! mosaic; every mosaic raw returns `None` there.
 //!
-//! The read is bounded: a file up to [`MAX_READ_BYTES`] is taken whole, because a preview may
-//! sit anywhere in it and its strips are scattered; a larger file is not read at all. The
-//! samples this was written for are all far under it, and a raw larger than that has a codec
-//! on this machine or is not going to be previewed by a scan of its bytes anyway.
+//! CONTRACT: all entry points first require `is_raw_extension` (name-only,
+//! `src/formats/codecs.rs::is_raw_extension`). `read_all` takes the file whole only when
+//! `1..=MAX_READ_BYTES` (64 MiB), else `None`; a bigger raw is left to the codec/engine.
+//! `dimensions` stops after candidate selection (no pixel decode); `preview` and
+//! `developed_preview` decode the winner.
 
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
-/// How much of a file this reader will take. A camera raw's own preview is somewhere inside
-/// it, and the directory that points at it can be anywhere as well, so the whole file is the
-/// only window that needs no second guess.
+/// Whole-file read cap, UNIT: bytes (64 MiB). A raw's preview can sit anywhere and its
+/// strips are scattered, so the whole file is read; `read_all` rejects length 0 or > cap.
 const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The largest embedded picture of `path`, decoded, or `None` where the file holds none this
-/// reader can find.
+/// Decode the largest embedded picture in raw `path`; `None` when the extension is not a raw
+/// (`is_raw_extension`), the file is unreadable/empty/>`MAX_READ_BYTES`, or no candidate
+/// decodes.
 pub(crate) fn preview(path: &Path) -> Option<image::DynamicImage> {
     if !crate::formats::codecs::is_raw_extension(path) {
         return None;
@@ -39,23 +42,23 @@ pub(crate) fn preview(path: &Path) -> Option<image::DynamicImage> {
     decode(best.0, best.1, best.2, best.3)
 }
 
-/// The camera's own rendering of a raw that has no demosaic to do: a file whose largest
-/// image is plain RGB rather than a colour-filter mosaic, which is what a film scanner
-/// writes.
+/// Decode the embedded preview of a raw whose largest image is linear RGB rather than a
+/// Bayer mosaic (film scanners); `None` for any other file or if the preview will not
+/// decode.
 ///
-/// A scanner has no Bayer pattern - its sensor sees red, green and blue at every position -
-/// so there is nothing for a raw developer to demosaic, and what it would do instead is
-/// guess at the tonal curve of a linear image. The camera's embedded preview is that curve
-/// already applied, and it is the picture the file's own thumbnail shows. So for this one
-/// shape the preview is preferred to a development, and for every mosaic raw it is not.
+/// WHY: a scanner sees RGB at every position, so there is no Bayer pattern to demosaic and
+/// a raw developer would instead guess the tonal curve of a linear image. The embedded
+/// preview already has that curve applied and is the picture the thumbnail shows, so this
+/// shape skips codec/engine development (`load_static_image` asks it first); every mosaic
+/// raw -> `None` here.
 pub(crate) fn developed_preview(path: &Path) -> Option<image::DynamicImage> {
     if !crate::formats::codecs::is_raw_extension(path) {
         return None;
     }
 
     let data = read_all(path)?;
-    // Plain RGB with three or more samples: a scanner's linear picture. A mosaic raw that
-    // reports the RGB photometric (some ORFs do) is one sample deep and is not this.
+    // UNIT: TIFF photometric 2 = RGB, SamplesPerPixel >= 3 = scanner-like linear RGB; a
+    // mosaic raw reporting the RGB photometric (some ORFs do) has 1 sample and fails here.
     let (photometric, samples) = largest_shape(&data)?;
     if photometric != 2 || samples < 3 {
         return None;
@@ -64,11 +67,10 @@ pub(crate) fn developed_preview(path: &Path) -> Option<image::DynamicImage> {
     decode(best.0, best.1, best.2, best.3)
 }
 
-/// The size of the largest embedded picture, without decoding it.
-///
-/// It is what a layout places a raw at when no codec is installed to report the frame it
-/// develops: the thumbnail in the file's first directory is often not the largest picture
-/// the file keeps, and placing a hover by it is a preview the size of a thumbnail.
+/// Stored size `(width, height)` of the largest embedded picture, no pixel decode.
+/// Used by `src/ui/preview_window/pixels.rs::image_dimensions_with_header_check` for raws
+/// after `codec_dimensions`, so the layout uses the largest picture rather than the first
+/// IFD's thumbnail.
 pub(crate) fn dimensions(path: &Path) -> Option<(u32, u32)> {
     if !crate::formats::codecs::is_raw_extension(path) {
         return None;
@@ -79,7 +81,7 @@ pub(crate) fn dimensions(path: &Path) -> Option<(u32, u32)> {
     Some((best.1, best.2))
 }
 
-/// The whole file, where it is one this reader takes at all.
+/// Read the whole file when its length is `1..=MAX_READ_BYTES`; else `None`.
 fn read_all(path: &Path) -> Option<Vec<u8>> {
     let mut file = std::fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
@@ -91,7 +93,11 @@ fn read_all(path: &Path) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// The largest embedded picture in the bytes, as its stream, size and whether it is a JPEG.
+/// Largest embedded-picture candidate over the whole buffer: `(bytes, width, height, jpeg)`.
+/// GOTCHA: `tiff_preview` already merges IFD candidates with `scan_jpeg` unless IFD0 is
+/// JPEG-compressed (`raw_is_jpeg`); this function scans JPEG unconditionally again and
+/// picks the larger area, directory winning ties (`>=`). So non-JPEG raws scan twice and
+/// raw-is-JPEG files still get the blind scan here.
 fn best_picture(data: &[u8]) -> Option<(Vec<u8>, u32, u32, bool)> {
     let from_directory = tiff_preview(data);
     let scan = scan_jpeg(data).map(|(bytes, width, height)| (bytes, width, height, true));
@@ -109,8 +115,12 @@ fn best_picture(data: &[u8]) -> Option<(Vec<u8>, u32, u32, bool)> {
     }
 }
 
-/// The photometric interpretation of the largest image in a TIFF-shaped file, which is the
-/// one that says what the file actually is rather than what a thumbnail of it is.
+/// `(photometric, samples)` of the largest IFD (by pixel area) in a TIFF-shaped file,
+/// including SubIFDs (`0x014A`); the largest image says what the raw actually is, not a
+/// thumbnail.
+/// CONTRACT: starts at IFD0, follows next-IFD links + SubIFDs, skips repeated/zero
+/// offsets, walks at most 32 distinct IFDs (`seen.len() > 32`), keeps the first on equal
+/// area (`>`); any malformed tag read (`?`) -> `None` for the whole file.
 fn largest_shape(data: &[u8]) -> Option<(u32, u32)> {
     let tiff = Tiff::new(data)?;
     let mut pending = vec![tiff.first_ifd()?];
@@ -128,6 +138,8 @@ fn largest_shape(data: &[u8]) -> Option<(u32, u32)> {
         let mut samples = 0u32;
         let mut sub_ifds: Vec<u32> = Vec::new();
 
+        // Tags: 0x0100 width, 0x0101 height, 0x0106 photometric, 0x0115 samples,
+        // 0x014A SubIFDs.
         for index in 0..count as usize {
             let at = ifd + 2 + index * 12;
             let tag = tiff.u16(at)?;
@@ -166,7 +178,8 @@ fn pixels(width: u32, height: u32) -> u64 {
     u64::from(width) * u64::from(height)
 }
 
-/// One candidate: its bytes, its size, and whether those bytes are a JPEG or raw RGB samples.
+/// One embedded-picture candidate: bytes (JPEG stream or raw RGB8 samples), declared size,
+/// and `jpeg` = true for JPEG / false for uncompressed RGB8.
 struct Candidate {
     bytes: Vec<u8>,
     width: u32,
@@ -174,7 +187,17 @@ struct Candidate {
     jpeg: bool,
 }
 
-/// The best embedded picture in a TIFF-shaped raw's directory.
+/// Best embedded-picture candidate found by walking a TIFF-style raw's IFD chain from IFD0
+/// (next-IFD links + SubIFDs `0x014A`; at most 32 distinct IFDs, zero/repeated offsets
+/// skipped).
+///
+/// ORDER/CONTRACT: IFD0 is the sensor reading; `order > 0` or reduced-resolution bit 0
+/// (`0x00FE & 1`) marks a preview candidate. Usable = JPEG (compression 6/7 or `FF D8`
+/// header) or uncompressed RGB8 (`compression == 1`, photometric 2, samples >= 3, bits ==
+/// 8); largest pixel area wins (strict `>`).
+/// GOTCHA: when IFD0 compression == 7 (JPEG-compressed sensor data), this function skips
+/// its own blind `scan_jpeg` and returns the directory best only — but `best_picture` still
+/// scans afterwards. Otherwise the larger of directory/scan wins, scan winning ties (`>=`).
 fn tiff_preview(data: &[u8]) -> Option<(Vec<u8>, u32, u32, bool)> {
     let tiff = Tiff::new(data)?;
     let mut pending = vec![tiff.first_ifd()?];
@@ -231,24 +254,24 @@ fn tiff_preview(data: &[u8]) -> Option<(Vec<u8>, u32, u32, bool)> {
             .and_then(|entry| entry.first_u32(&tiff))
             .unwrap_or(0);
 
-        // The first directory is the sensor reading. If it is a JPEG-compressed one, every
-        // JPEG in the file could be sensor data rather than a picture, so the blind scan
-        // below is not trusted for this file.
+        // IFD0 compression 7 = JPEG-compressed sensor data; a JPEG in the file may then be
+        // sensor data, so skip the blind JPEG scan below for this file (`raw_is_jpeg`).
         if order == 0 && compression == 7 {
             raw_is_jpeg = true;
         }
 
-        // What a preview is: any directory after the first, or one the file itself marks as
-        // a reduced-resolution image. The camera's JPEG previews carry that mark, and the
-        // thumbnails are ordinary second directories.
+        // Preview = any IFD after IFD0, or one whose NewSubfileType (0x00FE) has the
+        // reduced-resolution bit 0 set (camera JPEG previews carry it; thumbnails are
+        // ordinary second directories).
         let is_preview = order > 0 || reduced & 1 != 0;
 
         if is_preview && width > 0 && height > 0 {
             let data_at = strip_or_tile_data(&tags, &tiff);
             if let Some(bytes) = data_at {
                 let jpeg = compression == 6 || compression == 7 || bytes.starts_with(&[0xFF, 0xD8]);
-                // A JPEG preview, or an uncompressed RGB one. Anything else (a compressed
-                // raw with a maker's own scheme) is not a picture this reader can decode.
+                // Usable: JPEG (compression 6 old-style / 7, or a JFIF/Exif SOI magic), or
+                // uncompressed RGB8 (`compression == 1`, photometric 2, >= 3 samples, 8
+                // bits). Maker-specific compressed raw data is rejected.
                 let usable = if jpeg {
                     true
                 } else {
@@ -275,7 +298,7 @@ fn tiff_preview(data: &[u8]) -> Option<(Vec<u8>, u32, u32, bool)> {
             }
         }
 
-        // The next directory in the chain and every SubIFD of this one.
+        // Chain: next IFD offset (after the entry table), then every SubIFD (0x014A).
         if let Some(next) = tiff.u32(ifd + 2 + count as usize * 12) {
             if next != 0 {
                 pending.push(next as usize);
@@ -302,8 +325,8 @@ fn tiff_preview(data: &[u8]) -> Option<(Vec<u8>, u32, u32, bool)> {
         });
     }
 
-    // A directory preview may be a small thumbnail while a full-size JPEG sits in the file
-    // unreferenced by it. The larger of the two is the picture the camera left.
+    // A full-size JPEG may sit in the file unreferenced by any IFD while the directory
+    // preview is a small thumbnail; take the larger (scan wins ties by `>=`).
     let scanned = scan_jpeg(data);
     let best = match (best, scanned) {
         (Some(directory), Some(scan)) => {
@@ -331,7 +354,11 @@ fn tiff_preview(data: &[u8]) -> Option<(Vec<u8>, u32, u32, bool)> {
     Some((best.bytes, best.width, best.height, best.jpeg))
 }
 
-/// The concatenated strip or tile data of one directory.
+/// Concatenate one IFD's strips (`0x0111` offsets / `0x0117` byte counts) or tiles
+/// (`0x0144` / `0x0145`), strips tried before tiles.
+/// CONTRACT: offsets and counts must exist, be non-empty and have equal length; every slice
+/// must lie inside the buffer (`Tiff::slice`); otherwise `None` (falls through to tiles,
+/// then no candidate).
 fn strip_or_tile_data(
     tags: &std::collections::HashMap<u16, Entry>,
     tiff: &Tiff<'_>,
@@ -366,11 +393,14 @@ fn strip_or_tile_data(
     None
 }
 
-/// The largest JPEG stream in the bytes, with the size its frame header declares.
-///
-/// It is a scan rather than a parse of a container this reader does not know: a maker's own
-/// directory (Leaf, Sigma, Minolta) still writes an ordinary JPEG for its screen, and the
-/// stream it writes is the one thing every one of them agrees about.
+/// Largest JPEG stream in `data` (by frame-header pixel area), with its declared
+/// `(width, height)`.
+/// Blind scan for `FF D8 FF` for containers this reader does not know: maker-specific
+/// raws (Leaf, Sigma, Minolta) still write an ordinary JPEG for their screen, which is the
+/// one thing they agree on.
+/// ORDER: `jpeg_end` must find a whole stream; a false start advances `at = start + 3`, a
+/// parsed stream advances to its end; `jpeg_size` must report a nonzero frame; larger area
+/// wins, first wins ties (strict `>`). `None` if no valid stream.
 fn scan_jpeg(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let mut best: Option<(Vec<u8>, u32, u32)> = None;
     let mut at = 0usize;
@@ -383,8 +413,8 @@ fn scan_jpeg(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         })
         .map(|found| found + at)
     {
-        // A start marker that does not lead to a whole stream is a false one inside
-        // some other data: step past it rather than giving up on the file.
+        // A start marker without a complete stream is a false positive in other data:
+        // skip 3 bytes rather than giving up on the file.
         let Some(end) = jpeg_end(data, start) else {
             at = start + 3;
             continue;
@@ -405,9 +435,11 @@ fn scan_jpeg(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     best
 }
 
-/// Where the JPEG stream that begins at `start` ends, by walking its segments to the end of
-/// the entropy-coded data rather than by looking for the next `FF D9` (which could be inside
-/// it).
+/// End offset (exclusive) of the JPEG stream starting at `start` (`FF D8`), walking segment
+/// lengths rather than searching for `FF D9` (which can occur inside entropy data).
+/// GOTCHA: SOS (`0xDA`) skips its header then scans entropy data for `FF` not followed by
+/// `0x00` (stuffed) or `0xD0..=0xD7` (restart); `FF D9` ends the stream, another marker
+/// resumes segment walking; standalone markers (`0x01`, `0xD0..=0xD7`) carry no length.
 fn jpeg_end(data: &[u8], start: usize) -> Option<usize> {
     let mut at = start + 2;
     loop {
@@ -421,8 +453,8 @@ fn jpeg_end(data: &[u8], start: usize) -> Option<usize> {
         if at + 4 > data.len() {
             return None;
         }
-        // Start of scan: the compressed data runs to the next marker that is not a stuffed
-        // byte or a restart marker.
+        // SOS: entropy data runs to the next marker that is not a stuffed 0x00 or a
+        // restart marker (0xD0..=0xD7).
         if marker == 0xDA {
             let length = u16::from_be_bytes([data[at + 2], data[at + 3]]) as usize;
             let mut scan = at + 2 + length;
@@ -433,7 +465,7 @@ fn jpeg_end(data: &[u8], start: usize) -> Option<usize> {
                         if next == 0xD9 {
                             return Some(scan + 2);
                         }
-                        // The next segment (another scan, or a table) starts here.
+                        // Next segment (another scan or a table) starts here.
                         at = scan;
                         break;
                     }
@@ -459,7 +491,9 @@ fn jpeg_end(data: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// The picture size a JPEG's frame header declares.
+/// `(width, height)` declared by the first SOF marker (`0xC0..=0xCF` excluding DHT `0xC4`,
+/// JPG `0xC8`, DAC `0xCC`); walks segment lengths from offset 2 (expects a stream starting
+/// `FF D8`). Zero dimension or malformed segment -> `None`.
 fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
     let mut at = 2usize;
     while at + 9 < data.len() {
@@ -485,7 +519,10 @@ fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Decode a candidate into a picture.
+/// Decode one candidate into a `DynamicImage`.
+/// GOTCHA: the JPEG branch ignores `width`/`height` and decodes from the stream
+/// (`image::load_from_memory`); the RGB8 strip branch requires `bytes.len() >= width *
+/// height * 3` and takes the first `width * height * 3` bytes.
 fn decode(bytes: Vec<u8>, width: u32, height: u32, jpeg: bool) -> Option<image::DynamicImage> {
     if jpeg {
         return image::load_from_memory(&bytes).ok();
@@ -500,7 +537,7 @@ fn decode(bytes: Vec<u8>, width: u32, height: u32, jpeg: bool) -> Option<image::
     Some(image::DynamicImage::ImageRgb8(rgb))
 }
 
-/// A TIFF directory reader over one buffer.
+/// TIFF-style directory reader over one byte buffer; byte order from the `II`/`MM` magic.
 struct Tiff<'a> {
     data: &'a [u8],
     little: bool,
@@ -509,6 +546,7 @@ struct Tiff<'a> {
 struct Entry {
     kind: u16,
     count: u32,
+    /// Absolute offset/position of the first value element (entry + 8 when inline).
     value_at: usize,
 }
 
@@ -522,6 +560,9 @@ impl<'a> Tiff<'a> {
         Some(Self { data, little })
     }
 
+    /// IFD0 offset from bytes 4..8 when the u16 at byte 2 is TIFF magic 42 or an ORF-style
+    /// variant (`0x4F52`/`0x5352`, `IIRO`/`MMOR`/`IIRS`; `0x4352` also accepted; see
+    /// `src/formats/metadata.rs` TIFF magic check); else `None`.
     fn first_ifd(&self) -> Option<usize> {
         let magic = self.u16(2)?;
         match magic {
@@ -552,6 +593,9 @@ impl<'a> Tiff<'a> {
         self.data.get(at..at.checked_add(length)?)
     }
 
+    /// Decode the 12-byte IFD entry at `at`: kind (u16 at +2), count (u32 at +4); value is
+    /// inline at +8 when `type_size(kind) * count <= 4`, else an absolute u32 offset at +8.
+    /// Overflow/malformed -> `None`.
     fn entry(&self, at: usize) -> Option<Entry> {
         let kind = self.u16(at + 2)?;
         let count = self.u32(at + 4)?;
@@ -574,6 +618,7 @@ impl Entry {
         self.values_u32(tiff).into_iter().next()
     }
 
+    /// Values for kind 3 (SHORT, u16) or 4 (LONG, u32); any other kind -> empty `Vec`.
     fn values_u32(&self, tiff: &Tiff<'_>) -> Vec<u32> {
         match self.kind {
             3 => (0..self.count as usize)
@@ -587,6 +632,8 @@ impl Entry {
     }
 }
 
+/// Byte width of TIFF type codes: 1/2/6/7 -> 1, 3/8 -> 2, 4/9/11 -> 4, 5/10/12 -> 8,
+/// unknown -> 1.
 fn type_size(kind: u16) -> usize {
     match kind {
         1 | 2 | 6 | 7 => 1,
@@ -603,7 +650,7 @@ mod tests {
 
     #[test]
     fn a_jpeg_is_found_and_measured() {
-        // A tiny JPEG header with a frame of 320x200, then the end of image.
+        // Synthetic SOF0 JPEG: 320x200 frame header then EOI.
         let mut jpeg = vec![0xFF, 0xD8];
         jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
         jpeg.extend_from_slice(&200u16.to_be_bytes());
@@ -622,7 +669,7 @@ mod tests {
         assert_eq!(stream, jpeg);
     }
 
-    /// A TIFF whose first directory is the reading and whose second is a 4x3, 8-bit RGB
+    /// Synthetic little-endian TIFF: IFD0 (Orientation only) links to IFD1, a 4x3 8-bit RGB
     /// preview in one strip.
     fn a_tiff_with_a_preview() -> Vec<u8> {
         // IFD0: one entry and a pointer to IFD1. IFD1: a 4x3, 8-bit RGB preview in one strip.
@@ -678,9 +725,8 @@ mod tests {
         assert_eq!(bytes, [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 
-    /// The size a raw is placed at is its largest picture's, not the thumbnail a first
-    /// directory often names: a layout placed from the thumbnail draws the whole raw the
-    /// size of a thumbnail.
+    /// `dimensions` reports the largest preview (IFD1 4x3), not IFD0; a non-raw extension
+    /// returns None.
     #[test]
     fn a_raws_size_is_its_largest_picture() {
         let folder = std::env::temp_dir().join("rust-hover-preview-raw-size");

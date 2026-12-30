@@ -19,20 +19,22 @@ use windows::Win32::System::WinRT::{CreateRandomAccessStreamOverStream, BSOS_DEF
 use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use windows::UI::Color;
 
-/// A PDF header may sit behind leading bytes, so the whole first kilobyte is
-/// searched for the signature rather than only its start.
+/// UNIT: bytes; `%PDF-` may sit behind leading bytes, so `has_pdf_header_in` scans the whole
+/// first kilobyte for `PDF_HEADER`, not only offset 0.
 const PDF_HEADER_PROBE_BYTES: usize = 1024;
 const PDF_HEADER: &[u8] = b"%PDF-";
+/// Capacity of both `PAGE_DIMENSIONS` and `BOOK_PAGES` (LRU `BoundedCache`).
 const PAGE_DIMENSION_CACHE_MAX_ENTRIES: usize = 512;
 
-/// A4 portrait at 96 DPI, used to place a preview whose page size is not known
-/// yet. `PdfPage::Size` reports DIPs, which are also 96ths of an inch.
+/// Fallback page size in DIPs (A4 portrait at 96 DPI) used by
+/// `src/ui/preview_window/load.rs::load_pdf_first_page` when `page_dimensions` returns `None`.
+/// UNIT: DIPs (96ths of an inch), matching `PdfPage::Size`.
 pub const DEFAULT_PAGE_WIDTH: u32 = 794;
 pub const DEFAULT_PAGE_HEIGHT: u32 = 1123;
 
-/// What a page's size is only valid for: the file, and the version of it the size was
-/// read from. A file saved again is another document — one exported at another page
-/// size is the case that matters — and its first page can be another shape.
+/// Cache identity of a page measurement: file path plus the version it was read from.
+/// A rewritten file (different length or mtime) is another key — e.g. re-exported at another
+/// page size — so its first page is measured again.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct PageDimensionKey {
     path: PathBuf,
@@ -40,8 +42,8 @@ struct PageDimensionKey {
     len: u64,
 }
 
-/// Page size in DIPs, keyed by the file and its version. `None` records a file that
-/// could not be opened as a PDF, so a broken file is not re-parsed on every hover.
+/// `PageDimensionKey` -> page-1 size in DIPs; `None` caches "could not be read as a PDF" so a
+/// broken/non-PDF file is not re-opened on every hover.
 type PageDimensionCache = crate::cache::BoundedCache<PageDimensionKey, Option<(u32, u32)>>;
 
 static PAGE_DIMENSIONS: Lazy<Mutex<PageDimensionCache>> = Lazy::new(|| {
@@ -50,12 +52,12 @@ static PAGE_DIMENSIONS: Lazy<Mutex<PageDimensionCache>> = Lazy::new(|| {
     ))
 });
 
-/// Which page of a converted book a preview is drawn from, keyed by the file and its version the
-/// way a size is: a book converted again is a book to look at again.
+/// `PageDimensionKey` -> page chosen by `book_page`; keyed by path+version like a size, so a
+/// book converted again is probed again.
 ///
-/// `None` records a file that could not be opened at all, so a document that is not a PDF is not
-/// parsed on every hover of it. What is *not* remembered is a book whose pages are all one colour:
-/// that is an answer about the pages, and it is written down like any other.
+/// `None` caches "not a readable PDF" so it is not re-parsed on every hover. An all-flat book
+/// is still cached as `Some(_)`: `probe_book_page` falls back to page 0 after inspecting
+/// `BOOK_PAGES_MAX` pages, and that choice is cached like any other.
 type BookPageCache = crate::cache::BoundedCache<PageDimensionKey, Option<BookPage>>;
 
 static BOOK_PAGES: Lazy<Mutex<BookPageCache>> = Lazy::new(|| {
@@ -64,8 +66,8 @@ static BOOK_PAGES: Lazy<Mutex<BookPageCache>> = Lazy::new(|| {
     ))
 });
 
-/// Give the page sizes and converted book pages held back, which is what the away timer asks for
-/// (see `app::away_flush`): the next document is opened and read again.
+/// Drop both page caches (`PAGE_DIMENSIONS`, `BOOK_PAGES`); called by the away flush
+/// (`src/app/away_flush.rs::flush_the_caches`) so the next hover re-reads sizes/book pages.
 pub(crate) fn clear_page_caches() {
     if let Ok(mut cache) = PAGE_DIMENSIONS.lock() {
         cache.clear();
@@ -75,15 +77,19 @@ pub(crate) fn clear_page_caches() {
     }
 }
 
-/// Initialize the apartment this module's WinRT calls need. Every thread that
-/// probes or renders a page has to call this once before its first call.
+/// Initialize this thread's COM apartment as MTA (`COINIT_MULTITHREADED`) for the WinRT PDF
+/// calls (`PdfDocument::LoadFromStreamAsync` etc.).
+/// ORDER: every thread that probes or renders a page must call this once before its first
+/// WinRT call; result ignored (a thread already in an STA keeps its apartment).
 pub fn initialize_apartment() {
+    // SAFETY: `CoInitializeEx` with a null reserved pointer and MTA flag is valid per thread;
+    // failure (e.g. `RPC_E_CHANGED_MODE`) is ignored.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 }
 
-/// Whether `path` is named with `extension`, whatever case it is written in.
+/// Whether `path` has extension `extension`, ASCII case-insensitive.
 fn named(path: &Path, extension: &str) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -91,30 +97,12 @@ fn named(path: &Path, extension: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a page may be read from `path`.
+/// Whether `path` is a PDF page this app previews, under the live `CONFIG`: not excluded
+/// (`AppConfig::excludes`) and `is_pdf_file_in` with `config.ebook_extensions`.
 ///
-/// A `.pdf` is one by its name, and with it the two other spellings of the same document the
-/// format's own world writes: `pdfa`, the archival profile of a PDF, and `epdf`, the encapsulated
-/// one, are both pages the Windows engine opens exactly as it opens a `.pdf`. Those three names are
-/// the `[ebook]` list's rather than a rule of this module's — they are the half of the book kind
-/// this reader draws, written down beside the comics it does not (see `ebook_formats`) — so a name
-/// taken out of that list is a name this app stops drawing.
-///
-/// A `.ai` is one when Illustrator saved it the way it saves one by default — with `Create PDF
-/// Compatible File` on, which has been the default since Illustrator 9 — because the document
-/// *is* page 1 of a PDF then, and the private data the application writes beside the artwork is
-/// what the OS engine reads past. Saved without that compatibility the file is PostScript,
-/// which is not a page any engine here can draw, so the bytes are asked rather than believed and
-/// a file that answers no is a file with no preview. That name is a drawing's rather than a book's,
-/// so the answer comes from the file rather than from a list.
-///
-/// Only the name that needs the question pays for it: the three page spellings are answered
-/// without opening anything, and a cloud placeholder is not opened to answer either, which is the
-/// rule every gate in this app follows.
-///
-/// The list is read here because this form is asked by callers that have nothing in hand. A caller
-/// that already holds the configuration asks [`is_pdf_file_in`] instead, which is the same
-/// question with the list handed to it.
+/// CONTRACT: `false` on a poisoned `CONFIG` lock (`unwrap_or(false)`). Callers already holding
+/// the config use `is_pdf_file_in`/`is_pdf_file_in_of` instead (no second lock).
+/// XREF: the name rule is shared with `src/formats/routing.rs::Page::Pdf`.
 pub fn is_pdf_file(path: &Path) -> bool {
     CONFIG
         .lock()
@@ -122,31 +110,32 @@ pub fn is_pdf_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The same question asked of a list the caller already holds, which is the form the hook asks it
-/// in: it resolves a hover with the configuration in hand, and every list it consults it consults
-/// through that copy.
+/// `is_pdf_file` with the caller's already-held `ebook_extensions` list (the form the hook asks
+/// in: `src/shell/explorer_hook/probe_trace.rs::is_media_file_with_facts` holds `CONFIG` and
+/// routes through `src/formats/routing.rs::page_of`, which calls `is_pdf_file_in_of` or this).
 ///
-/// A question that went and read the configuration again would wait on a lock the same thread is
-/// already holding — and a lock taken twice on one thread never comes back, so the thread that
-/// took it never returns to anything else it was doing. The hook's thread is the one that watches
-/// Explorer, and the whole app's other threads queue up behind it on the same lock, which is what
-/// the first PDF a pointer came to rest on used to do to it (see `explorer_hook::is_media_file`).
+/// GOTCHA: must not re-lock `CONFIG`: the hook thread already holds it, and re-locking a
+/// non-reentrant `Mutex` on the same thread deadlocks it — stalling the Explorer watcher and
+/// every other thread queued behind it. The cloud check is one `fs::metadata`
+/// (`src/shell/cloud_files.rs::needs_download`); callers holding `Facts` call
+/// `is_pdf_file_in_of` with `Facts::needs_download` instead.
 pub fn is_pdf_file_in(path: &Path, extensions: &[String]) -> bool {
     is_pdf_file_in_of(path, extensions, cloud_files::needs_download(path))
 }
 
-/// The same question, of a file whose directory entry has already been read.
+/// `is_pdf_file_in` with the cloud-placeholder flag supplied by the caller (already read from
+/// the directory entry: `crate::formats::head::Facts::needs_download`).
 ///
-/// It is the fix above generalised one step further: whether the content of an `.ai` is on this
-/// machine is a question about that entry, and asking it was a second `fs::metadata` on the
-/// thread that places the hover for the answer to six other questions about the same file. A
-/// hover reads the entry once and hands it down (see `crate::formats::head::Facts`), so the
-/// question is asked of the entry rather than of the volume.
+/// CONTRACT: true when `matches_configured_extension(path, extensions)` AND
+/// `src/formats/ebook_formats.rs::page_spelling(path)` (the `[ebook]` list's three PDF
+/// spellings `pdf`/`pdfa`/`epdf`, so route and loader share one rule), OR `named(path, "ai")`
+/// with `!remote` and `has_pdf_header(path)` (a local `.ai` saved with PDF compatibility;
+/// `ai` belongs to `[design]`, never to an extension list). A remote `.ai` placeholder is
+/// never opened; pdf spellings answer by name without opening either.
 pub fn is_pdf_file_in_of(path: &Path, extensions: &[String], remote: bool) -> bool {
-    // The name half of the question is the book's own list and the three spellings a page is
-    // called by, which live where that rule has always been written down
-    // (`formats::ebook_formats::page_spelling`) — so that the router's `Page::Pdf` and this
-    // reader's answer are one rule read twice rather than two rules.
+    // Name half: caller's list membership AND one of the three PDF spellings
+    // (`src/formats/ebook_formats.rs::page_spelling`); one rule for route `Page::Pdf` and
+    // this reader.
     if crate::formats::text_formats::matches_configured_extension(path, extensions)
         && crate::formats::ebook_formats::page_spelling(path)
     {
@@ -156,16 +145,17 @@ pub fn is_pdf_file_in_of(path: &Path, extensions: &[String], remote: bool) -> bo
     named(path, "ai") && !remote && has_pdf_header(path)
 }
 
-/// Whether a PDF preview may be shown for `path`: the file a page would be read
-/// from, and the `Ebook` gate in the tray's `Preview Types` submenu.
+/// Whether a PDF preview may be shown for `path`: `is_pdf_file(path)` and the tray's
+/// `Preview Types -> Ebook` gate (`PreviewType::Ebook.enabled`, i.e. `ebook_preview_enabled`).
 pub fn is_pdf_preview(path: &Path) -> bool {
     is_pdf_file(path) && PreviewType::Ebook.enabled()
 }
 
-/// Page 1's size in DIPs, from the cache when the file has been seen before.
+/// Page 1's size in DIPs, from `PAGE_DIMENSIONS` when this path+version was measured before.
 ///
-/// `None` means the file could not be read as a PDF, which is treated as "not
-/// previewable" rather than as "use a guessed size".
+/// CONTRACT: `None` means the file could not be read as a PDF; it is cached too (so the file
+/// is opened once, not per hover) and callers treat it as "not previewable", never as "use a
+/// guessed size".
 pub fn page_dimensions(path: &Path) -> Option<(u32, u32)> {
     let key = page_dimension_key(path);
     if let Ok(mut cache) = PAGE_DIMENSIONS.lock() {
@@ -180,9 +170,8 @@ pub fn page_dimensions(path: &Path) -> Option<(u32, u32)> {
     dimensions
 }
 
-/// The file and the version of it a page size is read from, read the way every other
-/// held value in this app is: what a file is, is its name as it is now, what it
-/// weighed, and when it was last written.
+/// Cache key for `path` at its current version: path + mtime (`Option`) + length (0 when
+/// `metadata` fails); a rewritten file gets a new key (see `PageDimensionKey`).
 fn page_dimension_key(path: &Path) -> PageDimensionKey {
     let metadata = std::fs::metadata(path).ok();
 
@@ -195,33 +184,31 @@ fn page_dimension_key(path: &Path) -> PageDimensionKey {
     }
 }
 
-/// Record a page size that has been read, so it never has to be read again.
-///
-/// Both the measure and the render open the document — which, because
-/// `Windows.Data.Pdf` is handed a stream, means reading the whole file — so what
-/// one of them read is handed to the other's cache rather than left for it to
-/// find a second time.
+/// Record a page size in `PAGE_DIMENSIONS` (after a probe, or after a render's open via
+/// `remember_opened_dimensions`) so later `page_dimensions` calls answer from cache without
+/// reopening the document.
 fn remember_page_dimensions(key: PageDimensionKey, dimensions: Option<(u32, u32)>) {
     if let Ok(mut cache) = PAGE_DIMENSIONS.lock() {
         cache.insert(key, dimensions);
     }
 }
 
-/// The same, for the page a book is previewed from.
+/// Record `book_page`'s answer in `BOOK_PAGES` under the same path+version key.
 fn remember_book_page(key: PageDimensionKey, page: Option<BookPage>) {
     if let Ok(mut cache) = BOOK_PAGES.lock() {
         cache.insert(key, page);
     }
 }
 
-/// Render page 1 into the largest box that fits `max_width` x `max_height`
-/// without changing the page's aspect ratio, and return BGRA pixels with the
-/// size they were rendered at.
+/// Render page 1 into the largest box fitting `max_width` x `max_height` that keeps the page's
+/// aspect ratio; return opaque BGRA pixels and the frame's own rendered size.
 ///
-/// Nothing is held on this side: the render opens the document and rasters the page, which is
-/// the whole of what a PDF hover costs, and it is paid again on the next hover of the same
-/// file. What was drawn is a screenful of pixels rather than the document, and holding those
-/// costs more than drawing them again (see `Performance → Disk Cache` in the tray).
+/// CONTRACT: `None` when `has_pdf_header` fails, the document cannot be opened, page 0 cannot
+/// be sized/rendered, or the BMP decode fails. Side effect: `remember_opened_dimensions` feeds
+/// the opened document's page-1 size to `PAGE_DIMENSIONS` so layout does not reopen it.
+/// UNIT: BGRA 4 B/px, top-down, alpha 255 (`opaque_bgra`); output length = width*height*4.
+/// WHY no rendered-frame cache: re-rendering one page is cheaper than holding a screenful of
+/// pixels; kept page files are the document cache's (`Performance → Disk Cache` in the tray).
 pub fn render_first_page(
     path: &Path,
     max_width: u32,
@@ -236,7 +223,7 @@ pub fn render_first_page(
     render_opened_first_page(&document, max_width, max_height)
 }
 
-/// Page 1 of a document that has already been opened, fitted and drawn.
+/// Draw page 0 of an opened document into the fitted box (`fit_page`), render, decode.
 fn render_opened_first_page(
     document: &PdfDocument,
     max_width: u32,
@@ -251,47 +238,35 @@ fn render_opened_first_page(
     decode_rendered_page(&bytes, render_width, render_height)
 }
 
-/// How many of a converted book's opening pages are looked at before its own first page is kept
-/// whatever it holds.
+/// UNIT: pages; how many opening pages `probe_book_page` inspects (`0..BOOK_PAGES_MAX`); an
+/// all-flat book falls back to page 0 (`first`).
 const BOOK_PAGES_MAX: u32 = 8;
 
-/// How large a page is drawn to answer whether it says anything. Small, because the question is
-/// only whether the page holds more than one colour, and what it costs is paid before every
-/// preview of the page it is asked about.
+/// UNIT: pixels; side of the square each candidate page is rendered at for the one-colour
+/// test (`is_flat_page`). Small because only colour uniformity is asked, and the answer is
+/// cached in `BOOK_PAGES` so the probe runs once per file version.
 const BOOK_PAGE_PROBE: u32 = 48;
 
-/// The page a converted book is previewed from: which page of the document it is, and that page's
-/// own size in DIPs.
-///
-/// The size is that page's rather than the document's first, because the two are not always the
-/// same and it is this page that is drawn (see [`book_page`]).
+/// Page chosen for a converted book's preview: 0-based page index in the PDF, and that page's
+/// own size in DIPs (it is what `render_book_page` draws and fits).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BookPage {
     pub index: u32,
     pub size: (u32, u32),
 }
 
-/// The page of a converted book a preview is drawn from: the first of its opening pages that is
-/// not one flat colour, with that page's own size.
+/// First opening page of a converted book (indices `0..BOOK_PAGES_MAX`) that is not a single
+/// flat colour, with that page's own size; an all-flat book falls back to page 0 as read.
 ///
-/// A book's first page is very often not a page of the book. What an EPub, a Kindle file and a
-/// Mobipocket one all put first is the cover, and a cover is as likely to be one colour as it is to
-/// be artwork: the quick start guide Calibre ships inside its own installation carries a cover that
-/// is a single pixel, stretched over a whole page, so what a hover on one of those books shows is a
-/// rectangle — which is honestly the book's first page, and says nothing whatever about the book.
-/// What is asked of each page in turn is therefore whether it holds more than one colour, and the
-/// first one that does is the page the preview is made from.
-///
-/// What is *not* skipped is a page that has anything at all on it: a title page, a page of text, a
-/// photograph, a page with one line drawn on it are all answers to "what is this book", and only a
-/// page that is a single colour is not. The walk stops after [`BOOK_PAGES_MAX`] pages, so a book
-/// whose opening pages are all one colour — a scan of blank leaves, a cover that is a colour
-/// swatch — is still previewed from its own first page rather than from nothing, and a document
-/// that cannot be walked at all is answered with page one exactly as it always was.
-///
-/// What this costs is a small render per page looked at, which is why the answer is held between
-/// asks: a hover asks for this twice — the layout to place the preview, the loader to draw it —
-/// and a page that has been looked at once is not looked at again (see `BOOK_PAGES`).
+/// WHY: converted books often start with a cover that is one flat colour (a stretched 1-px
+/// image) or boilerplate, which says nothing about the book. Only a single-colour page is
+/// skipped — any page with content (title page, text, photo, one line) is kept.
+/// CONTRACT: `None` when the file is not a PDF, cannot be opened, or page 0 has no valid size;
+/// `Some(first)` when every inspected page is flat. A page that cannot be rendered counts as
+/// non-flat (`is_flat_page` -> `false`), so it is kept rather than skipped.
+/// The answer is cached in `BOOK_PAGES` by path+version; layout
+/// (`src/ui/preview_window/dimensions.rs`) and loader
+/// (`src/ui/preview_window/load.rs::load_book_page`, `render_book_page`) share that probe.
 pub fn book_page(path: &Path) -> Option<BookPage> {
     let key = page_dimension_key(path);
     if let Ok(mut cache) = BOOK_PAGES.lock() {
@@ -313,8 +288,8 @@ fn probe_book_page(path: &Path) -> Option<BookPage> {
 
     let document = open_document(path)?;
 
-    // The first page's size is what a PDF is measured by, and this is the same opening: what is
-    // read here is handed to that cache rather than left for it to find a second time.
+    // This open also reads page 0's size; hand it to `PAGE_DIMENSIONS` so layout's
+    // `page_dimensions` does not open the document a second time.
     remember_opened_dimensions(path, &document);
 
     let mut first: Option<BookPage> = None;
@@ -345,14 +320,12 @@ fn probe_book_page(path: &Path) -> Option<BookPage> {
     first
 }
 
-/// Whether a page holds one colour and nothing else: nothing but the colour its own background is,
-/// which is a page with nothing on it.
+/// Whether `page` renders as one colour only (blank/flat page): render at
+/// `BOOK_PAGE_PROBE` x `BOOK_PAGE_PROBE`, decode the BMP, test `is_one_colour`.
 ///
-/// The page is drawn small rather than read for its content: a PDF's content is a program, and
-/// what it draws is the answer — a page whose every pixel comes out the same is a page that says
-/// nothing, whatever the program that drew it looks like. A page that cannot be drawn at all is
-/// answered with `false`, which keeps it: a page this side cannot look at is not a page it may
-/// decide the book is without.
+/// WHY draw rather than read content: PDF content is a program; what it draws is the answer.
+/// CONTRACT: `false` on render/decode failure or an empty image — an unviewable page is kept,
+/// never used to skip a book's page.
 fn is_flat_page(page: &PdfPage) -> bool {
     let Some(bytes) = render_page(page, BOOK_PAGE_PROBE, BOOK_PAGE_PROBE) else {
         return false;
@@ -364,7 +337,7 @@ fn is_flat_page(page: &PdfPage) -> bool {
     is_one_colour(&image.to_rgba8())
 }
 
-/// Whether a drawn page holds one colour and nothing else.
+/// Whether every pixel of `image` equals the first; an empty image -> `false` (not flat).
 fn is_one_colour(image: &image::RgbaImage) -> bool {
     let mut pixels = image.pixels();
     let Some(first) = pixels.next() else {
@@ -374,11 +347,10 @@ fn is_one_colour(image: &image::RgbaImage) -> bool {
     pixels.all(|pixel| pixel == first)
 }
 
-/// The page a converted book is drawn from, fitted into the box the caller asks for.
-///
-/// What is drawn is the page [`book_page`] chose rather than the document's first, and it is drawn
-/// into the box the caller names rather than at the page's own size — so the frame that comes back
-/// is the shape the layout measured, made of the page the book is previewed from.
+/// Draw the page `book_page` chose into the box `max_width` x `max_height`, fitted from that
+/// page's own size (`fit_page`) and decoded through `decode_rendered_page`.
+/// CONTRACT: `None` if `book_page`, open, `GetPage`, render or decode fails; returned frame is
+/// opaque BGRA, top-down, `width * height * 4` bytes, fitted to the box (`fit_drawn_page`).
 pub fn render_book_page(
     path: &Path,
     max_width: u32,
@@ -401,13 +373,14 @@ pub fn render_book_page(
     decode_rendered_page(&bytes, render_width, render_height)
 }
 
-/// The page the engine encoded, read into the frame this module hands on.
+/// Decode the engine's BMP into the frame this module hands on: opaque BGRA, top-down,
+/// `width * height * 4` bytes.
 ///
-/// The page is read under the same limits as every other decode of this app, so what a hover can
-/// ask an allocator for is one question with one answer whatever the file was, and the box it was
-/// drawn into is the one this side asked for — a page left at the size the display's own scale
-/// would make of it is a page drawn past the edge of the display the layout fitted it into (see
-/// `fit_drawn_page`).
+/// INVARIANT: decode under `image_decode_limits()` (same alloc budget as every other decode)
+/// and fit with `fit_drawn_page` to the requested box before `opaque_bgra`, because the
+/// engine's destination is in DIPs and it may return a frame scaled by display DPI.
+/// CONTRACT: `None` on decode failure or zero dimensions; `with_guessed_format` detects the
+/// BMP encoder output.
 fn decode_rendered_page(
     bytes: &[u8],
     render_width: u32,
@@ -427,11 +400,12 @@ fn decode_rendered_page(
     Some((opaque_bgra(image.as_raw()), width, height))
 }
 
-/// Hand the size of a document that has just been opened to the cache the measure
-/// reads from, so a file opened for its render is not opened again to be measured.
+/// Read page 0's size from an already-open document (`GetPage(0).Size()` ->
+/// `page_size_in_dips`) and store it in `PAGE_DIMENSIONS` under `page_dimension_key(path)`.
 ///
-/// A document whose first page gives no size is recorded as such, which is what
-/// keeps a broken file from being parsed on every hover.
+/// WHY: `render_first_page` and `probe_book_page` already opened the document; layout's
+/// `page_dimensions` then answers from cache instead of opening it again. `None` (no page 0 or
+/// invalid size) is cached too, so a broken file is not reopened every hover.
 fn remember_opened_dimensions(path: &Path, document: &PdfDocument) {
     let dimensions = document
         .GetPage(0)
@@ -442,6 +416,8 @@ fn remember_opened_dimensions(path: &Path, document: &PdfDocument) {
     remember_page_dimensions(page_dimension_key(path), dimensions);
 }
 
+/// Open the document and read page 0's size in DIPs; `None` if the header check, open, page
+/// lookup or size validation fails.
 fn probe_page_dimensions(path: &Path) -> Option<(u32, u32)> {
     if !has_pdf_header(path) {
         return None;
@@ -452,6 +428,9 @@ fn probe_page_dimensions(path: &Path) -> Option<(u32, u32)> {
     page_size_in_dips(size.Width, size.Height)
 }
 
+/// Validate and round a `PdfPage::Size` (`width`/`height` in DIPs): rejects non-finite or
+/// non-positive values, rounds to nearest and clamps each axis to >= 1.
+/// UNIT: output is DIPs (96/inch), same unit as `PdfPage::Size` and `DEFAULT_PAGE_*`.
 fn page_size_in_dips(width: f32, height: f32) -> Option<(u32, u32)> {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return None;
@@ -463,8 +442,9 @@ fn page_size_in_dips(width: f32, height: f32) -> Option<(u32, u32)> {
     ))
 }
 
-/// The page's own aspect ratio inside the caller's box, so a page that is not
-/// the shape the caller assumed is letterboxed instead of stretched.
+/// Fit a page of `width` x `height` DIPs inside `max_width` x `max_height` preserving aspect
+/// ratio (letterboxed, not stretched): scale = min of the two axis ratios, each target axis
+/// rounded and clamped to `1..=box` on that axis. `None` on invalid page size or zero box.
 fn fit_page(width: f32, height: f32, max_width: u32, max_height: u32) -> Option<(u32, u32)> {
     let (page_width, page_height) = page_size_in_dips(width, height)?;
     if max_width == 0 || max_height == 0 {
@@ -482,22 +462,17 @@ fn fit_page(width: f32, height: f32, max_width: u32, max_height: u32) -> Option<
     Some((target_width, target_height))
 }
 
-/// A page the engine drew, drawn into the box it was asked for.
+/// Fit a frame the PDF engine drew back into the requested box (`max_width` x `max_height`).
 ///
-/// The destination a page is rendered to is in device-independent pixels, so the
-/// engine converts it with the display's own scale instead of taking it as pixels:
-/// where the display a hover is on is the one the system is scaled by — a 4K monitor
-/// at 150% with no other attached, say — the page comes back half again as large as
-/// the box it was given, and twice it at 200%. What comes back is the frame this
-/// module hands on, and the preview window is sized to the frame it is given (see
-/// `render_layered_preview_at`), so a page left at that size is drawn past the edge of
-/// the display the layout fitted it into.
+/// GOTCHA: `PdfPageRenderOptions::SetDestinationWidth`/`SetDestinationHeight` are in DIPs and
+/// the engine converts them with the display's DPI scale: on a display that is the one the
+/// system is scaled by (150%/200%) the returned frame is 1.5x/2x the requested pixels.
+/// `src/ui/preview_window/paint.rs::render_layered_preview_at` sizes the window to the frame
+/// returned, so an overscaled frame would draw past the display edge layout fitted into.
 ///
-/// Fitting it into the box it was asked for is a no-op where the two sizes are already
-/// the same thing — a display at 100%, and a page the engine drew at the size it was
-/// given — and it keeps the page inside the display at every scale. The page's own
-/// shape is kept rather than being stretched into the box, and a page that is already
-/// inside it is handed on untouched rather than resampled.
+/// CONTRACT: no-op when the frame already fits both axes (`<=`), returned untouched with no
+/// resample; otherwise `image::DynamicImage::thumbnail` preserves aspect ratio and fits inside
+/// the box. Inputs are clamped to >= 1.
 fn fit_drawn_page(
     image: image::DynamicImage,
     max_width: u32,
@@ -512,24 +487,21 @@ fn fit_drawn_page(
     image.thumbnail(max_width, max_height)
 }
 
-/// Open the document from a stream over the file itself.
+/// Open `path` as a `PdfDocument` over a COM `IStream` on the file itself (no app-side `Vec`
+/// read of the whole file).
 ///
-/// A PDF is read by seeking: the object graph is found from a table at the end of
-/// the file, and a page's content and the resources it names can be anywhere in
-/// it. A stream over the file lets the engine touch only what page 1 actually
-/// needs, instead of the whole file being read into memory and then copied again
-/// into a stream — so what a hover onto a large PDF costs is proportional to the
-/// page rather than to the file.
-///
-/// The file is opened with the path forms the rest of the app produces, the
-/// verbatim `\\?\` form included, because `SHCreateStreamOnFileEx` is handed the
-/// path rather than the WinRT broker being asked to resolve it — that refusal by
-/// `StorageFile.GetFileFromPathAsync` is why this used to be read into memory by
-/// hand.
+/// GOTCHA: WinRT's `StorageFile.GetFileFromPathAsync` refuses verbatim `\\?\` paths, which
+/// the rest of the app produces; `SHCreateStreamOnFileEx` takes the path directly
+/// (`STGM_READ | STGM_SHARE_DENY_NONE`) and `CreateRandomAccessStreamOverStream` wraps it as
+/// the WinRT stream `LoadFromStreamAsync` consumes.
+/// ORDER: caller's thread must be MTA (`initialize_apartment`); `LoadFromStreamAsync(..).get()`
+/// blocks until loaded and returns `None` on failure.
 fn open_document(path: &Path) -> Option<PdfDocument> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
 
+    // SAFETY: `wide` is NUL-terminated and lives through the call; `SHCreateStreamOnFileEx`
+    // returns an `IStream` borrowed by `CreateRandomAccessStreamOverStream` (ref-counted).
     let stream: IRandomAccessStream = unsafe {
         let file = SHCreateStreamOnFileEx(
             PCWSTR(wide.as_ptr()),
@@ -546,12 +518,15 @@ fn open_document(path: &Path) -> Option<PdfDocument> {
     PdfDocument::LoadFromStreamAsync(&stream).ok()?.get().ok()
 }
 
+/// Render `page` to BMP bytes at `width` x `height`.
+/// GOTCHA: destination is in DIPs, so the engine applies the display's DPI scale
+/// (`decode_rendered_page` -> `fit_drawn_page` fits it back into the requested box).
 fn render_page(page: &PdfPage, width: u32, height: u32) -> Option<Vec<u8>> {
     let options = PdfPageRenderOptions::new().ok()?;
     options.SetDestinationWidth(width).ok()?;
     options.SetDestinationHeight(height).ok()?;
-    // A PDF page carries no background of its own and the preview composites the
-    // frame over the configured background, so the page is painted white here.
+    // A PDF page has no background; the preview composites the frame over the configured
+    // background, so paint white here before `opaque_bgra` forces alpha 255.
     options
         .SetBackgroundColor(Color {
             A: 255,
@@ -560,8 +535,8 @@ fn render_page(page: &PdfPage, width: u32, height: u32) -> Option<Vec<u8>> {
             B: 255,
         })
         .ok()?;
-    // Uncompressed pixels: the renderer's own encode is cheap and the decode on
-    // this side becomes a header parse instead of a PNG inflate.
+    // Uncompressed BMP: encoder is cheap and the decode on this side is a header parse
+    // instead of a PNG inflate.
     options
         .SetBitmapEncoderId(BitmapEncoder::BmpEncoderId().ok()?)
         .ok()?;
@@ -575,6 +550,8 @@ fn render_page(page: &PdfPage, width: u32, height: u32) -> Option<Vec<u8>> {
     read_stream_bytes(&stream)
 }
 
+/// Read the whole `InMemoryRandomAccessStream` into a `Vec<u8>`; `None` when the size is 0
+/// or any WinRT step (`GetInputStreamAt`, `CreateDataReader`, `LoadAsync`, `ReadBytes`) fails.
 fn read_stream_bytes(stream: &InMemoryRandomAccessStream) -> Option<Vec<u8>> {
     let length = stream.Size().ok()? as usize;
     if length == 0 {
@@ -590,10 +567,13 @@ fn read_stream_bytes(stream: &InMemoryRandomAccessStream) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// BGRA for GDI, with the alpha channel written as opaque: the page is painted
-/// on an opaque background above, so whatever the encoder leaves in the fourth
-/// byte cannot make the preview invisible. Shared with the Office renderer, which
-/// draws a page of its own into the same kind of frame.
+/// Convert straight-alpha RGBA bytes to BGRA with alpha forced to 255 (opaque), the frame
+/// form the preview/GDI path expects. PDF pages are painted on white in `render_page`; Office
+/// workbook pictures can carry alpha 0 (Excel's DIB), so forcing the fourth byte keeps either
+/// source opaque and visible.
+/// CONTRACT: output length is `4 * (rgba.len() / 4)`; a trailing partial chunk is dropped.
+/// UNIT: BGRA byte order (B at 0, G at 1, R at 2, A at 3). Shared with
+/// `src/readers/office_preview.rs::render_page`.
 pub(crate) fn opaque_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut bgra = Vec::with_capacity(rgba.len());
     for chunk in rgba.chunks(4) {
@@ -607,8 +587,9 @@ pub(crate) fn opaque_bgra(rgba: &[u8]) -> Vec<u8> {
     bgra
 }
 
-/// Confirm the file really is a PDF before it is handed to the renderer, so a
-/// mislabeled file does not reach the OS parser at all.
+/// Whether `path` opens with `%PDF-` within the first `PDF_HEADER_PROBE_BYTES` bytes, checked
+/// before the file reaches the OS PDF parser (a mislabeled file never does).
+/// CONTRACT: `false` when opening or reading fails; reads at most 1024 bytes.
 fn has_pdf_header(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
@@ -623,7 +604,7 @@ fn has_pdf_header(path: &Path) -> bool {
     has_pdf_header_in(&probe[..read])
 }
 
-/// The same question, asked of bytes that are already in memory.
+/// Same check on in-memory bytes, clamped to `PDF_HEADER_PROBE_BYTES`.
 fn has_pdf_header_in(bytes: &[u8]) -> bool {
     let probe = &bytes[..bytes.len().min(PDF_HEADER_PROBE_BYTES)];
 
@@ -636,10 +617,9 @@ fn has_pdf_header_in(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// The page names are read out of the list a caller hands in — the form the hook asks the
-    /// question in, holding the configuration the list lives in — and a name that has left the
-    /// list is a name this app stops drawing, the list being the reader's rather than this
-    /// module's (see `is_pdf_file_in`).
+    /// CONTRACT: `is_pdf_file_in` accepts the three `[ebook]` PDF spellings only while the
+    /// caller's list claims them (`DEFAULT_EBOOK_EXTENSIONS`); a name removed from the list
+    /// (e.g. `pdf` absent from `cbc,cbr,cbz`) is not a page.
     #[test]
     fn reads_a_page_name_out_of_the_list_it_is_given() {
         let list = crate::formats::text_formats::sanitize_extension_list(
@@ -666,8 +646,8 @@ mod tests {
         );
     }
 
-    /// An Illustrator document is a page when it is one and the list has nothing to say about it:
-    /// the name is a drawing's, so the file's own header is the whole of the answer.
+    /// CONTRACT: `.ai` is a PDF page only when the file bytes carry `%PDF-` (saved with PDF
+    /// compatibility); a PostScript `.ai` is not a page. `.ai` is not in the `[ebook]` list.
     #[test]
     fn reads_an_illustrator_document_by_its_own_header() {
         let folder = std::env::temp_dir()
@@ -697,9 +677,8 @@ mod tests {
         let _ = std::fs::remove_file(&postscript);
     }
 
-    /// The file and its version are what a page's size is read for: a file saved
-    /// again — exported at another page size, say — is measured again rather than
-    /// placed by the shape of the document it used to be.
+    /// `PageDimensionKey` changes when the file is rewritten (length/mtime), so a re-saved
+    /// file is measured again instead of keeping the old page shape.
     #[test]
     fn measures_a_page_again_when_the_file_is_saved_again() {
         let folder = std::env::temp_dir()
@@ -722,15 +701,12 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A page that came back from the engine larger than it was asked for — which is
-    /// what a display that is the one the system is scaled by produces, the destination
-    /// being in DIPs — is drawn into the box it was asked for. The window is sized to
-    /// the page, so a page left at the size the engine drew it at is drawn past the edge
-    /// of the display it was fitted into.
+    /// CONTRACT: `fit_drawn_page` fits a frame the engine overscaled by display DPI (150% or
+    /// 200%; destination was in DIPs) back within the requested box, taking that box's size
+    /// (within 1 px rounding).
     #[test]
     fn draws_a_page_the_engine_overscaled_into_the_box_it_was_given() {
-        // A page fitted into a box of 1000 by 1400, drawn by an engine that took the
-        // destination as DIPs at 150% of it, and at 200%.
+        // UNIT: 1000x1400 box; engine returned 1500x2100 (150%) and 2000x2800 (200%).
         for (drawn_at, given) in [((1500, 2100), (1000, 1400)), ((2000, 2800), (1000, 1400))] {
             let page = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
                 drawn_at.0,
@@ -752,8 +728,8 @@ mod tests {
         }
     }
 
-    /// The page's own shape is what survives the fit: a page that is over on one axis
-    /// is drawn down by that axis rather than stretched into the box's shape.
+    /// CONTRACT: `fit_drawn_page` preserves aspect ratio: 2000x500 into 1000x1000 ->
+    /// 1000x250 (drawn down by the limiting axis, not stretched).
     #[test]
     fn keeps_the_pages_own_shape_when_fitting_it_into_the_box() {
         let page = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
@@ -767,9 +743,8 @@ mod tests {
         assert_eq!((drawn.width(), drawn.height()), (1000, 250));
     }
 
-    /// A page the engine drew at the size it was asked for — every render on a display
-    /// at 100% — is handed on untouched: what a page costs is the pixels the engine
-    /// drew, and nothing is resampled that does not have to be.
+    /// CONTRACT: a frame already `<=` the box is returned untouched (no resample);
+    /// 4x3 into 800x600 keeps the exact pixels.
     #[test]
     fn hands_a_page_that_is_already_inside_the_box_on_untouched() {
         let page = image::RgbaImage::from_fn(4, 3, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
@@ -784,11 +759,9 @@ mod tests {
         );
     }
 
-    /// A page with one colour on it is a page that says nothing, and a page with anything else on
-    /// it — one line, one dot, one shade beside another — is a page of the book.
-    ///
-    /// It is the whole of what a converted book's opening pages are judged by, so what it is worth
-    /// saying is where the line is: one colour is not a page, and every other page is.
+    /// CONTRACT: `is_one_colour` is true for a flat colour (cover swatch / blank page) and
+    /// false for any differing pixel or gradient; a 0x0 image returns `false` (not flat, so a
+    /// converted book keeps it).
     #[test]
     fn reads_a_page_of_one_colour_as_a_page_with_nothing_on_it() {
         let flat = image::RgbaImage::from_pixel(64, 64, image::Rgba([130, 41, 45, 255]));
@@ -820,17 +793,13 @@ mod tests {
         );
     }
 
-    /// Page 1 of the PDFs named in `RHP_PDF_PROBE` (separated by `;`), drawn into a 1000
-    /// by 1400 box through the real engine, reporting both sizes — and the page a converted book
-    /// would be previewed from, which is the first of its opening pages that holds more than one
-    /// colour (see `book_page`).
+    /// Ignored probe over PDF paths in `RHP_PDF_PROBE` (`;` separated): prints `page_dimensions`,
+    /// `book_page`, and the sizes of `render_first_page`/`render_book_page` inside a 1000x1400
+    /// box through the real engine; asserts frame byte length and fit within box.
     ///
-    /// Ignored because it needs files, and because the size the engine draws a page at
-    /// is the one thing about it that depends on the display the machine is on: a display
-    /// that is the one the system is scaled by is handed a page larger than the box it
-    /// was given, which the fit above is what answers. This is the way to ask a machine
-    /// that shows a document too large what its pages really come back at:
-    /// `$env:RHP_PDF_PROBE = "C:\docs\report.pdf"`
+    /// Ignored because it needs real files and the engine's returned size depends on display
+    /// DPI (see `fit_drawn_page`). Usage:
+    /// `$env:RHP_PDF_PROBE = "<project-root>\docs\report.pdf"`
     /// `cargo test -- --ignored --nocapture pdf_engine_probe`
     #[test]
     #[ignore = "reads the files named in RHP_PDF_PROBE"]

@@ -3,29 +3,22 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// The tables a specimen is read from, out of whichever container the file turned out to
-/// be: a font's own table directory, a webfont's compressed one, or one face of a
-/// collection.
+/// `cmap` and `name` table payloads extracted from whichever container the file is (sfnt, WOFF,
+/// WOFF2, or one TTC face), plus TTC face metadata.
 pub(super) struct Tables {
-    /// The character map, as the font stores it.
+    /// Raw `cmap` table bytes (uncompressed, as the font wrote it), if present.
     pub(super) cmap: Option<Vec<u8>>,
-    /// The name table, as the font stores it.
+    /// Raw `name` table bytes, if present.
     pub(super) name: Option<Vec<u8>>,
-    /// How many faces the file holds: more than one is a collection.
+    /// Faces in the file: `1` for non-collections, the TTC face count otherwise.
     pub(super) faces: usize,
-    /// Which of those faces these tables came out of, as an index into it — `0` for a file
-    /// that holds a single font, whatever face the setting named.
+    /// 0-based index of the TTC face these tables came from; `0` for single-face files.
     pub(super) face: usize,
 }
 
-/// Which container the file is, by its own first bytes rather than by what it is called: a
-/// collection, one of the two webfont containers, or an sfnt written out in the open.
-///
-/// `face` is which face of a collection to read, and is ignored by the containers that hold
-/// one font: a `.ttf` is its own face whatever number the setting holds. A file that is
-/// none of the containers — a `.ttf` that holds something else, a download that never
-/// finished — is answered with nothing, which is what keeps a hover from opening a box
-/// nothing would be drawn into.
+/// Extract `Tables` by magic bytes (`ttcf`, `wOFF`, `wOF2`, or an sfnt version), never by file
+/// extension. `face` is the 0-based TTC face index, ignored by single-face containers; unknown
+/// leading bytes -> `None`.
 pub(super) fn tables_of(bytes: &[u8], face: usize) -> Option<Tables> {
     let version = bytes.get(..4)?;
 
@@ -45,14 +38,13 @@ pub(super) fn tables_of(bytes: &[u8], face: usize) -> Option<Tables> {
     None
 }
 
-/// Whether these four bytes begin an sfnt: the TrueType version, the CFF one, or the older
-/// spellings Apple's own fonts still carry.
+/// True for sfnt version tags: `b"\x00\x01\x00\x00"` (TrueType), `OTTO` (CFF), `true`, `typ1`.
 fn is_sfnt_version(bytes: &[u8]) -> bool {
     bytes == b"\x00\x01\x00\x00" || bytes == b"OTTO" || bytes == b"true" || bytes == b"typ1"
 }
 
-/// The two tables, out of the table directory that begins at `at` — a file's own, or the
-/// directory of one face inside a collection.
+/// Read `cmap` and `name` from the sfnt table directory at byte offset `at` (whole file or one TTC
+/// face); `faces: 1, face: 0`.
 fn sfnt_tables(bytes: &[u8], at: usize) -> Option<Tables> {
     Some(Tables {
         cmap: table(bytes, at, b"cmap").map(<[u8]>::to_vec),
@@ -62,8 +54,9 @@ fn sfnt_tables(bytes: &[u8], at: usize) -> Option<Tables> {
     })
 }
 
-/// One table of an sfnt, by its tag: what its own table directory says the table is and
-/// where it lies, which is the only place a table's size is written down.
+/// Locate `tag` in the sfnt table directory at `at` and return its bytes. Layout: `numTables` u16
+/// at `at + 4`, then 16-byte records (`tag`, checksum, offset u32, length u32) from `at + 12`.
+/// `None` if absent or the slice is out of bounds.
 fn table<'a>(bytes: &'a [u8], at: usize, tag: &[u8; 4]) -> Option<&'a [u8]> {
     let count = be_u16(bytes, at + 4)? as usize;
 
@@ -82,13 +75,9 @@ fn table<'a>(bytes: &'a [u8], at: usize, tag: &[u8; 4]) -> Option<&'a [u8]> {
     None
 }
 
-/// The two tables, out of the face of a collection the setting asks for: a `.ttc` is a
-/// directory of faces that share their table data, and what a specimen can be read from is
-/// the directory at one of the offsets it lists.
-///
-/// `face` is that face as an index, and a file that holds fewer faces than it names is read
-/// at the last one it has — which is the same reduction `collection_face` makes where the
-/// face is written out, so the specimen and the file the engine draws are one face.
+/// Read `cmap`/`name` from a TTC face: header tag `ttcf` (4), `numFonts` u32 at 8, face offsets u32
+/// at `12 + 4*i`. `face` is clamped to `faces - 1` — INVARIANT: same clamp as `collection_face`,
+/// so the specimen and the extracted face are the same face. `faces == 0` -> `None`.
 fn collection_tables(bytes: &[u8], face: usize) -> Option<Tables> {
     let faces = be_u32(bytes, 8)? as usize;
     if faces == 0 {
@@ -103,8 +92,9 @@ fn collection_tables(bytes: &[u8], face: usize) -> Option<Tables> {
     Some(tables)
 }
 
-/// The two tables, out of a WOFF container: the same sfnt tables with each of them
-/// compressed on its own and a directory that says where each one lies.
+/// Read `cmap`/`name` from a WOFF 1.0 container: `numTables` u16 at 12, 20-byte records from 44
+/// (`tag`, offset u32, `compLength` u32, `origLength` u32, checksum); each needed table inflated by
+/// `inflate`; other tables skipped.
 fn woff_tables(bytes: &[u8]) -> Option<Tables> {
     let count = be_u16(bytes, 12)? as usize;
     let mut cmap = None;
@@ -138,9 +128,9 @@ fn woff_tables(bytes: &[u8]) -> Option<Tables> {
     })
 }
 
-/// One table of a WOFF container as the font has it: a table the container stored smaller
-/// than it is was deflated, and one it stored whole — the spec's own way of saying a table
-/// did not compress well — is the table itself.
+/// Recover one WOFF table: `stored >= original` means stored uncompressed (copy `data`); otherwise
+/// zlib-inflate it, rejecting `original > decode_budget_bytes()`, reading at most `original + 1`
+/// bytes; `None` on inflate error or output longer than `original`.
 fn inflate(data: &[u8], stored: usize, original: usize) -> Option<Vec<u8>> {
     if stored >= original {
         return Some(data.to_vec());
@@ -159,9 +149,8 @@ fn inflate(data: &[u8], stored: usize, original: usize) -> Option<Vec<u8>> {
     (table.len() <= original).then_some(table)
 }
 
-/// The tables a WOFF2 font numbers its table directory by, which is how the format keeps
-/// the entry small: six bits of the flag byte are an index into this list, and the seventh
-/// value of those six — `63` — says the four letters follow the flag.
+/// WOFF2 known-table tags: low 6 bits of a directory flag byte index this 63-entry list
+/// (0..=62); value `63` means the 4-byte tag follows the flag byte.
 pub(super) const WOFF2_KNOWN_TAGS: [&[u8; 4]; 63] = [
     b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"cvt ", b"fpgm",
     b"glyf", b"loca", b"prep", b"CFF ", b"VORG", b"EBDT", b"EBLC", b"gasp", b"hdmx", b"kern",
@@ -172,17 +161,18 @@ pub(super) const WOFF2_KNOWN_TAGS: [&[u8; 4]; 63] = [
     b"Gloc", b"Feat", b"Sill",
 ];
 
-/// The two tables, out of a WOFF2 container: a directory that says how large each table is
-/// and in what order they were written, and then one Brotli stream holding all of them.
+/// WOFF2 container: `numTables` u16 at 12, `totalCompressedSize` u32 at 20, directory at 48, then
+/// one Brotli stream holding all table bodies in directory order.
 ///
-/// The stream is decompressed only as far as the last table this needs, and only up to what
-/// one hover may decode for, which is what keeps a crafted webfont from being a
-/// decompression bomb: what a stream can ask for is bounded before it is inflated, the same
-/// way a `.svgz` and an animation's frames are.
+/// The stream is decompressed by `decompress` only up to the end of the last needed table
+/// (`needed`) and only if `needed <= decode_budget_bytes()` — the same budget ceiling as `.svgz`
+/// inflation (`src/readers/svg_preview.rs::read_document`) and decoded animation frames.
+/// GOTCHA: flag byte low 6 bits = tag index (63 = 4-byte tag follows), high 2 bits = transform
+/// version: `glyf`/`loca` are transformed at version 0 and raw at 3, every other table is
+/// transformed at version != 0, and a transformed table carries a second `base128` stream length.
 ///
-/// Nothing is reconstructed. A WOFF2 font may store its outlines and its horizontal metrics
-/// transformed — that is what its own reader puts back — but the character map and the name
-/// are never transformed, so what is read here is the table as the font wrote it.
+/// Nothing is reconstructed: outline/`hmtx` transforms are ignored, only `cmap` and `name` are
+/// sliced out, and those tables are never transformed in WOFF2.
 fn woff2_tables(bytes: &[u8]) -> Option<Tables> {
     let count = be_u16(bytes, 12)? as usize;
     let compressed_size = be_u32(bytes, 20)? as usize;
@@ -207,11 +197,9 @@ fn woff2_tables(bytes: &[u8]) -> Option<Tables> {
 
         let original = base128(bytes, &mut offset)? as usize;
 
-        // The two bits above the table's index are the transformation the data is in, and
-        // the one table whose transformed form is the *zero* version is the outline pair:
-        // a `glyf` is stored transformed at 0 and whole at 3, everything else the other way
-        // round. What a transformed table's length in the stream is, is its transformed
-        // length, which is the second length the directory carries.
+        // The two bits above the table's index are the transformation version: `glyf`/`loca`
+        // carry transformed data at 0 and raw at 3; every other table is raw at 0 and transformed
+        // otherwise. A transformed table's stream length is the second length the directory carries.
         let version = flag >> 6;
         let transformed = match &tag {
             b"glyf" | b"loca" => version == 0,
@@ -254,8 +242,10 @@ fn woff2_tables(bytes: &[u8]) -> Option<Tables> {
     })
 }
 
-/// A `UIntBase128`: the way a length is written in a WOFF2 table directory — seven bits to
-/// a byte, most significant first, the top bit saying another byte follows.
+/// WOFF2 `UIntBase128`: 7 bits per byte, most significant group first, high bit = continuation;
+/// max 5 bytes, checked `u32` arithmetic.
+/// CONTRACT: a leading `0x80` is rejected (spec forbids non-minimal encoding); overflow or > 5
+/// bytes -> `None`.
 fn base128(bytes: &[u8], at: &mut usize) -> Option<u32> {
     let mut value: u32 = 0;
 
@@ -263,8 +253,7 @@ fn base128(bytes: &[u8], at: &mut usize) -> Option<u32> {
         let byte = *bytes.get(*at)?;
         *at += 1;
 
-        // A leading zero is not a smaller number, it is a byte the writer had no reason to
-        // write; the specification refuses it and so does this.
+        // Spec forbids a leading 0x80 byte (non-minimal encoding); reject it.
         if index == 0 && byte == 0x80 {
             return None;
         }
@@ -279,19 +268,12 @@ fn base128(bytes: &[u8], at: &mut usize) -> Option<u32> {
     None
 }
 
-/// The decompressed table stream of a WOFF2 font, stopped at `needed` bytes.
-///
-/// The stream is one Brotli stream, so a table near its start cannot be read without
-/// inflating everything before it — and a stream is allowed to say it expands to any size
-/// at all. What bounds that is what the decompressor is asked for: the bytes up to
-/// `needed` and not one more, which is a stream that stops where it is no longer read
-/// rather than one that is inflated whole and thrown away. `needed` is the end of the last
-/// table a specimen reads, so it is bounded by what the font says it holds, and by what a
-/// hover is allowed to decode for as well.
-///
-/// A stream that gives less than the directory said it holds is not read further: a
-/// truncated one, and one that is not a Brotli stream at all, are both answered the same
-/// way — with nothing, which is what keeps a hover from opening a box nothing is drawn in.
+/// Decompress the single WOFF2 Brotli stream just far enough to cover `needed` bytes (end of the
+/// last table a specimen reads).
+/// CONTRACT: `needed == 0` or `needed > decode_budget_bytes()` -> `None`. Reads at most `needed`
+/// bytes in chunks (`Decompressor::new(data, 4096)`), so a decompression bomb is bounded by the
+/// budget before more output than `needed` is produced. `None` if the stream ends early, errors,
+/// or is not Brotli.
 fn decompress(data: &[u8], needed: usize) -> Option<Vec<u8>> {
     if needed == 0 || needed as u64 > decode_budget_bytes() {
         return None;
@@ -313,12 +295,12 @@ fn decompress(data: &[u8], needed: usize) -> Option<Vec<u8>> {
     (stream.len() >= needed).then_some(stream)
 }
 
-/// A font's own character map: what it can draw, asked of it one code point at a time.
+/// A font's character map: coverage/`glyph` lookups over the single best `cmap` subtable.
 ///
-/// Only the Unicode subtables are read — the Windows ones, the Unicode platform's, and the
-/// Mac byte-map a symbol font may carry instead — and of those, the best one the `cmap`
-/// holds: a full Unicode map over a BMP one, either over a symbol one, which is the map
-/// whose code points are the Latin letters shifted into the private use area.
+/// Formats read: 0 (byte map), 4 (segment map, BMP), 6 (range map), 12 (group map, full Unicode).
+/// Subtable ranking (`subtable_score`, then format): full Unicode platforms (3,10 | 0,4..=6) >
+/// BMP platforms (3,1 | 0,0..=3) > (3,0) Windows Symbol and (1,0) Mac Roman; other platform/encoding
+/// pairs ignored. First subtable wins ties.
 pub(super) struct CharacterMap {
     bytes: Vec<u8>,
     offset: usize,
@@ -327,7 +309,9 @@ pub(super) struct CharacterMap {
 }
 
 impl CharacterMap {
-    /// The best subtable of a `cmap`, or nothing for a table with none this reads.
+    /// Pick the highest-weighted readable subtable: weight `score * 4 + {12:3, 4:2, 6:1, 0:0}`;
+    /// strict `>` keeps the first on ties. `symbol` is set only for platform 3 / encoding 0.
+    /// `None` if no record has a readable platform/format.
     pub(super) fn parse(cmap: &[u8]) -> Option<Self> {
         let count = be_u16(cmap, 2)? as usize;
         let mut chosen: Option<(u32, usize, bool)> = None;
@@ -342,8 +326,8 @@ impl CharacterMap {
             let Some(score) = subtable_score(platform, encoding) else {
                 continue;
             };
-            // The formats this reads: the two a modern font uses, the range one an older
-            // one does, and the byte map a symbol font may be written with.
+            // Formats read: 12 (full Unicode), 4 (BMP segments), 6 (range), 0 (byte map); others
+            // skipped.
             let weight = match format {
                 12 => score * 4 + 3,
                 4 => score * 4 + 2,
@@ -367,17 +351,16 @@ impl CharacterMap {
         })
     }
 
-    /// Whether the font draws this character at all.
+    /// `glyph(character).is_some()`: true when `character` maps to a non-zero glyph.
     pub(super) fn maps(&self, character: char) -> bool {
         self.glyph(u32::from(character)).is_some()
     }
 
-    /// The glyph the map sends a code point to, or nothing where it sends it nowhere — a
-    /// glyph of zero is the font saying it has no such character, however the segment or
-    /// the group it fell in was written.
+    /// Glyph id for `code`, or `None` if unmapped: glyph id 0 means "no glyph" whatever format
+    /// produced it and is turned into `None` here.
     fn glyph(&self, code: u32) -> Option<u16> {
-        // A symbol map is the Latin letters shifted into the private use area, which is
-        // what a page that writes `A` is asking such a font for.
+        // Windows Symbol (3,0) maps codes below 0x100 into the Private Use Area at U+F000; shift the
+        // lookup code.
         let code = if self.symbol && code < 0x100 {
             code + 0xf000
         } else {
@@ -395,8 +378,8 @@ impl CharacterMap {
         (glyph != 0).then_some(glyph)
     }
 
-    /// The characters the map holds, in its own order, up to `limit` of them that a
-    /// specimen can draw: what a font that covers none of the sample lines is shown by.
+    /// Up to `limit` drawable characters (`drawable` filter) in the subtable's own code order; the
+    /// fallback line source for fonts covering no `SAMPLE_LINES`.
     pub(super) fn drawable_codes(&self, limit: usize) -> Vec<char> {
         let mut characters = Vec::new();
         let mut visit = |code: u32| {
@@ -418,10 +401,8 @@ impl CharacterMap {
     }
 }
 
-/// How good a `cmap` subtable is for asking what a font draws: the full Unicode maps first,
-/// then the BMP-only ones, and the symbol map — which is a Unicode map, with its code
-/// points shifted — behind them. A subtable of a platform this does not read is no score at
-/// all.
+/// Rank of a `cmap` platform/encoding pair: 3 = full Unicode ((3,10), (0,4..=6)); 2 = BMP-only
+/// ((3,1), (0,0..=3)); 1 = (3,0) Windows Symbol and (1,0) Mac Roman; `None` = ignored.
 fn subtable_score(platform: u16, encoding: u16) -> Option<u32> {
     match (platform, encoding) {
         (3, 10) | (0, 4) | (0, 5) | (0, 6) => Some(3),
@@ -432,9 +413,13 @@ fn subtable_score(platform: u16, encoding: u16) -> Option<u32> {
     }
 }
 
-/// The glyph a format 4 subtable sends a BMP code point to, by the specification's own
-/// arithmetic: the segment the code falls in decides it, and its glyph comes from the
-/// segment's delta, from the glyph array the range offset points into, or from neither.
+/// Format 4 lookup for a BMP code point (`code > 0xFFFF` -> `None`).
+/// Layout: `segCount = segCountX2 / 2` at `offset + 6`; arrays from `offset + 14`: `endCode`,
+/// `reservedPad` (2 bytes), `startCode`, `idDelta`, `idRangeOffset` — each `segCount * 2` bytes.
+/// Linear walk; segments are ascending, so `code < start` of the first segment ending past it ->
+/// `None`. `idRangeOffset == 0` -> `Some(code + idDelta)` (wrapping u16).
+/// GOTCHA: `idRangeOffset != 0` reads `glyphIdArray[rangeOffset/2 + code - startCode]` and returns
+/// it WITHOUT adding `idDelta` (OpenType specifies `+ idDelta` when the fetched glyph is non-zero).
 fn segment_map_glyph(bytes: &[u8], offset: usize, code: u32) -> Option<u16> {
     if code > 0xffff {
         return None;
@@ -467,8 +452,8 @@ fn segment_map_glyph(bytes: &[u8], offset: usize, code: u32) -> Option<u16> {
             return Some(code.wrapping_add(delta));
         }
 
-        // The range offset is measured from its own place in the array rather than from the
-        // table's start, which is the arithmetic that makes this format what it is.
+        // The range offset is measured from its own slot in the idRangeOffset array, not from the
+        // table start: `slot + rangeOffset + (code - start) * 2`.
         let at = range_offsets + index * 2 + range_offset as usize + (code - start) as usize * 2;
 
         return be_u16(bytes, at);
@@ -477,8 +462,9 @@ fn segment_map_glyph(bytes: &[u8], offset: usize, code: u32) -> Option<u16> {
     None
 }
 
-/// The glyph a format 12 subtable sends a code point to: the groups are in ascending order
-/// and a group's glyphs are consecutive from its first.
+/// Format 12 lookup: `numGroups` u32 at `offset + 12`, groups at `offset + 16` (12 bytes each:
+/// `startChar`, `endChar`, `startGlyphID`), ascending. Glyph = `startGlyphID + (code - start)`;
+/// `None` if not in a group or the result exceeds `u16`.
 fn group_map_glyph(bytes: &[u8], offset: usize, code: u32) -> Option<u16> {
     let groups = be_u32(bytes, offset + 12)? as usize;
 
@@ -499,8 +485,8 @@ fn group_map_glyph(bytes: &[u8], offset: usize, code: u32) -> Option<u16> {
     None
 }
 
-/// The glyph a format 6 subtable sends a code point to: one range, and the glyphs its own
-/// array holds.
+/// Format 6 lookup: `firstCode` u16 at `offset + 6`, `entryCount` u16 at `offset + 8`, glyph array
+/// at `offset + 10`; out of range -> `None`.
 fn range_map_glyph(bytes: &[u8], offset: usize, code: u32) -> Option<u16> {
     let first = be_u16(bytes, offset + 6)? as u32;
     let count = be_u16(bytes, offset + 8)? as u32;
@@ -513,7 +499,7 @@ fn range_map_glyph(bytes: &[u8], offset: usize, code: u32) -> Option<u16> {
     be_u16(bytes, offset + 10 + index as usize * 2)
 }
 
-/// The glyph a format 0 subtable sends a byte to.
+/// Format 0 lookup: 256-byte glyph array at `offset + 6`; `code > 0xFF` -> `None`.
 fn byte_map_glyph(bytes: &[u8], offset: usize, code: u32) -> Option<u16> {
     if code > 0xff {
         return None;
@@ -522,15 +508,11 @@ fn byte_map_glyph(bytes: &[u8], offset: usize, code: u32) -> Option<u16> {
     Some(u16::from(*bytes.get(offset + 6 + code as usize)?))
 }
 
-/// Whether a code point is one a specimen can draw: not a control or a space, and not a
-/// variation selector, which is a mark on the character before it rather than a character.
-///
-/// A private-use one *is* drawn, which is the whole of what an icon font has: its glyphs
-/// are the ones it keeps in a private-use area, with no character of any script behind
-/// them, and a line of them is what a specimen of such a font is for. What keeps them off
-/// the lines a text font is judged by is that only the last resort asks for them: the lines
-/// are the ones this app knows, and a font is drawn from its own characters only where it
-/// covers none of them — which no font that draws text ever does.
+/// Whether a code point can appear in a specimen line: valid `char`, not control or whitespace,
+/// not a variation selector (U+FE00..=U+FE0F, U+E0100..=U+E01EF).
+/// Private-use code points ARE returned: that is all an icon font has, and they only reach a
+/// specimen through the fallback (`drawable_codes`), which is used only when no `SAMPLE_LINES`
+/// entry is fully covered.
 fn drawable(code: u32) -> Option<char> {
     let character = char::from_u32(code)?;
 
@@ -543,9 +525,9 @@ fn drawable(code: u32) -> Option<char> {
     (!variation).then_some(character)
 }
 
-/// Every code point a format 4 subtable maps, in its own order, while `visit` asks for
-/// more. Each is walked through the same arithmetic a lookup uses, so the two cannot
-/// disagree about what the font draws.
+/// Walk every mapped BMP code point of a format 4 subtable in segment order, calling `visit(code)`
+/// until it returns `false`; skips sentinel `0xFFFF`. Each code is validated through
+/// `segment_map_glyph` so enumeration and lookup agree.
 fn segment_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) -> bool) {
     let Some(segments) = be_u16(bytes, offset + 6).map(|value| (value / 2) as usize) else {
         return;
@@ -562,8 +544,7 @@ fn segment_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) ->
         };
 
         for code in start..=end {
-            // The segments end with a sentinel that claims the last code point of the BMP;
-            // nothing is drawn for it.
+            // Sentinel segment ends at 0xFFFF; never emit it.
             if code == 0xffff {
                 continue;
             }
@@ -580,7 +561,8 @@ fn segment_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) ->
     }
 }
 
-/// Every code point a format 12 subtable maps, the same way.
+/// Walk every mapped code point of a format 12 subtable in group order (skips glyph 0); stops when
+/// `visit` returns `false`.
 fn group_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) -> bool) {
     let Some(groups) = be_u32(bytes, offset + 12) else {
         return;
@@ -596,9 +578,8 @@ fn group_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) -> b
             return;
         };
 
-        // A group is a run of consecutive code points, and a file is free to claim a run
-        // this side will never walk to its end; what it is not free to do is make a hover
-        // read forever.
+        // GOTCHA: a crafted group can claim a huge run; skip groups spanning more than 0x1_0000
+        // codepoints so a hover cannot spin.
         if end.saturating_sub(start) > 0x1_0000 {
             continue;
         }
@@ -614,7 +595,8 @@ fn group_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) -> b
     }
 }
 
-/// Every code point a format 6 subtable maps, the same way.
+/// Walk mapped code points of a format 6 subtable (skips glyph 0); stops when `visit` returns
+/// `false`.
 fn range_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) -> bool) {
     let Some(first) = be_u16(bytes, offset + 6) else {
         return;
@@ -633,7 +615,8 @@ fn range_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) -> b
     }
 }
 
-/// Every code point a format 0 subtable maps, the same way.
+/// Walk mapped code points 0..=255 of a format 0 subtable (skips glyph 0); stops when `visit`
+/// returns `false`.
 fn byte_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) -> bool) {
     for code in 0..256u32 {
         if byte_map_glyph(bytes, offset, code) == Some(0) {
@@ -645,9 +628,11 @@ fn byte_map_codes(bytes: &[u8], offset: usize, visit: &mut impl FnMut(u32) -> bo
     }
 }
 
-/// The family and style a font calls itself, out of its `name` table: name 1 and name 2,
-/// read from the record that names them best — a Windows English one where the font has it,
-/// and whatever else it has where it does not.
+/// Family and optional style from a `name` table: name IDs 1 (family) and 2 (subfamily), highest
+/// `name_record_score` wins (strict `>` keeps first on ties); text trimmed, empty and undecodable
+/// records skipped. `None` when no non-empty family record exists.
+/// Layout: `count` u16 at 2, `stringOffset` u16 at 4, 12-byte records at 6 (platform, encoding,
+/// language, `nameID`, length, offset — each u16).
 pub(super) fn name_strings(name: &[u8]) -> Option<(String, Option<String>)> {
     let count = be_u16(name, 2)? as usize;
     let storage = be_u16(name, 4)? as usize;
@@ -700,8 +685,8 @@ pub(super) fn name_strings(name: &[u8]) -> Option<(String, Option<String>)> {
     Some((family, style.map(|(_, style)| style)))
 }
 
-/// How good a name record is: the English one a family name is expected in first, then the
-/// platform records that are Unicode by construction, then everything else.
+/// Name record ranking (encoding ID is not considered): (3, 0x0409) Windows English = 5; (0, _)
+/// Unicode = 4; (3, _) other Windows = 3; (1, 0) Mac English = 2; else 1.
 fn name_record_score(platform: u16, language: u16) -> u32 {
     match (platform, language) {
         (3, 0x0409) => 5,
@@ -712,9 +697,9 @@ fn name_record_score(platform: u16, language: u16) -> u32 {
     }
 }
 
-/// One name record as text. The platforms that carry UTF-16 are decoded as such; a Mac
-/// record is read a byte to a character, which is right for the letters a family name is
-/// spelled in and wrong only for the accents an old Mac font might wear.
+/// Decode one name string by platform: 0 (Unicode) and 3 (Windows) are big-endian UTF-16
+/// (`String::from_utf16_lossy`; a trailing odd byte is dropped); 1 (Mac) maps each byte through
+/// `char::from` (Latin-1, not Mac Roman); other platforms -> `None`.
 fn decode_name(platform: u16, bytes: &[u8]) -> Option<String> {
     match platform {
         0 | 3 => {
@@ -732,16 +717,15 @@ fn decode_name(platform: u16, bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// Where the face `face` of a collection begins, and what its outlines are — which is also
-/// what decides what the face is written out as.
-///
-/// The face is clamped to the last one the file holds, the same way `collection_tables`
-/// clamps it, so a file edited between the two reads cannot answer with an offset it has
-/// no face at.
+/// Locate TTC face `face`: returns `(byte offset of the face's sfnt directory, sfnt version tag)`
+/// from the `ttcf` header (`numFonts` u32 at 8, face offsets u32 at `12 + 4*i`; header read is 16
+/// bytes).
+/// CONTRACT: `face` clamped to `faces - 1` (same clamp as `collection_tables`); `None` if not
+/// `ttcf`, `faces == 0`, or any header/offset/version read fails. The version tag decides the
+/// extracted extension: `OTTO` -> `otf`, else `ttf` (`browser_source`).
 pub(super) fn collection_face(path: &Path, face: usize) -> Option<(usize, [u8; 4])> {
     let mut file = File::open(path).ok()?;
-    // The tag, the two version numbers, the face count, and then the face offsets — of
-    // which the one the setting asks for is the one a preview is of.
+    // Header: tag(4) major(2) minor(2) numFonts(4) faceOffsets[numFonts](4 each) -> 12 + 4*at.
     let mut header = [0u8; 16];
     file.read_exact(&mut header).ok()?;
 
@@ -768,15 +752,12 @@ pub(super) fn collection_face(path: &Path, face: usize) -> Option<(usize, [u8; 4
     Some((offset as usize, version))
 }
 
-/// One face of a collection as an sfnt of its own: a header and a table directory of this
-/// face's tables, with the tables themselves copied where the new offsets say.
-///
-/// This is what a `.ttc` has to be turned into to be drawn: the faces of a collection share
-/// a table pool and are found by offsets into it, and no page has a syntax for naming one of
-/// them. A face's directory is an sfnt's directory, so what comes out is the face with its
-/// own tables and nobody else's. The checksums are copied as the face wrote them, which is
-/// what a reader that draws a font does not check; the header's own adjustment is left as it
-/// was for the same reason.
+/// Rebuild one TTC face as a standalone sfnt: sfnt header + this face's 16-byte table records +
+/// its tables copied with 4-byte alignment and recomputed offsets.
+/// CONTRACT: `face` is the byte offset of the face's directory; `numTables` must be `1..=512`;
+/// header binary-search fields set (`searchRange = 2^floor(log2(n)) * 16`, `entrySelector =
+/// floor(log2(n))`, `rangeShift = n * 16 - searchRange`); table checksums and the `head` table's
+/// `checkSumAdjustment` are copied verbatim, not recomputed. `None` on any out-of-bounds slice.
 pub(super) fn extract_face(bytes: &[u8], face: usize) -> Option<Vec<u8>> {
     let version = bytes.get(face..face + 4)?;
     let count = be_u16(bytes, face + 4)? as usize;
@@ -796,9 +777,8 @@ pub(super) fn extract_face(bytes: &[u8], face: usize) -> Option<Vec<u8>> {
         let length = be_u32(bytes, record + 12)? as usize;
         let table = bytes.get(offset..offset.checked_add(length)?)?;
 
-        // Every table's data is copied where this face's own directory says it is, four
-        // bytes apart as an sfnt lays them out — and the tag, the checksum and the length
-        // are the face's own, so what a reader sees is the face rather than a rewrite of it.
+        // Copy tag/checksum/length verbatim; new offset = header + directory + data.len(); pad
+        // data to a 4-byte boundary.
         records.extend_from_slice(tag);
         records.extend_from_slice(&checksum.to_be_bytes());
         records.extend_from_slice(&((12 + count * 16 + data.len()) as u32).to_be_bytes());
@@ -813,8 +793,7 @@ pub(super) fn extract_face(bytes: &[u8], face: usize) -> Option<Vec<u8>> {
     let mut font = Vec::with_capacity(12 + count * 16 + data.len());
     font.extend_from_slice(version);
 
-    // The binary-search fields an sfnt header carries: what a reader that walks the
-    // directory by halving it reads, and nothing this app's own readers use.
+    // Binary-search fields: `power = 2^floor(log2(count))`, `selector = floor(log2(count))`.
     let mut power = 1usize;
     let mut selector = 0u16;
     while power * 2 <= count {
@@ -832,9 +811,10 @@ pub(super) fn extract_face(bytes: &[u8], face: usize) -> Option<Vec<u8>> {
     Some(font)
 }
 
-/// A short, stable name for a path. The extracted face is named by this and the font's
-/// version rather than by the font's own name, which can be any character a file name
-/// cannot hold.
+/// FNV-1a 64-bit hash of the Unicode-lowercased lossy path string (`0xcbf29ce484222325` offset
+/// basis, `0x100000001b3` prime, wrapping).
+/// WHY: stable, filename-safe token for an extracted face; a font's own name can carry characters a
+/// filename cannot.
 pub(super) fn path_hash(path: &Path) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -846,9 +826,9 @@ pub(super) fn path_hash(path: &Path) -> u64 {
     hash
 }
 
-/// A file's version in milliseconds since the epoch, for the name an extracted face is
-/// written under: a font edited in place is a different name, so the browser can never
-/// answer a hover with the face as it was.
+/// File mtime in milliseconds since `UNIX_EPOCH` (`0` when metadata or mtime is unreadable),
+/// used as the version token in an extracted face's filename so an edited font cannot reuse a
+/// cached face.
 pub(super) fn file_stamp(path: &Path) -> u64 {
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())

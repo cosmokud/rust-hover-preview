@@ -1,16 +1,17 @@
-//! The pictures that move inside a HEIF or AVIF container, decoded through the media
-//! engine's *decoder* rather than its player.
+//! Animated HEIF/AVIF containers (`avis` AVIF / `msf1` HEIF sequence brands), decoded through
+//! Media Foundation's `IMFSourceReader` decoder rather than its video player.
 //!
-//! An AVIF sequence (`avis` brand) and a HEIC/HEIF sequence (`mif1` sample group) are
-//! ISOBMFF containers, and this asks Windows for their frames one at a time as an
-//! `IMFSourceReader`, each sample pushed into the same `Vec<ImageFrame>` queue an animated
-//! GIF feeds — the drawing code must not know the difference, which is why the app's own
-//! video path is deliberately not used here. **Microsoft has never documented that Media
-//! Foundation can open either brand as a source, so `None` is the designed answer rather
-//! than a bug to be chased**: the caller falls back to the still path, which reads the same
-//! file through WIC. And the startup the media engine needs is not done here —
-//! `codecs::mf_started()` starts it once for the process, and asking it also puts the
-//! calling thread in an apartment, which is what every COM object below needs.
+//! Sequences are ISOBMFF containers; `decode_sequence` reads samples one at a time and returns
+//! them as a `Sequence`, which `src/ui/preview_window/animated.rs::load_animated_heif` wraps in
+//! `ImageFrame`s with `MediaType::AnimatedHeif` so the drawing code treats it like any other
+//! animation. The app's `video_player` playback path is deliberately not used.
+//!
+//! GOTCHA: Microsoft has never documented that Media Foundation opens either brand as a source,
+//! so `None` is the designed answer, not a bug to chase; the caller falls back to the still path
+//! (`src/ui/preview_window/load.rs::load_static_image` -> `src/readers/wic_image.rs`), which reads
+//! the same file through WIC. `src/formats/codecs.rs::mf_started` starts Media Foundation once per
+//! process and also puts the calling thread in a COM apartment, a precondition for every COM call
+//! below.
 
 use crate::formats::codecs;
 use crate::readers::video_player;
@@ -25,65 +26,61 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 
-/// What every frame of a sequence costs, all of them, before this gives up.
+/// Byte ceiling for the frames of one sequence (sum of `frame.len()`); over it `decode_sequence`
+/// returns `None`. UNIT: bytes, 64 MiB.
 ///
-/// A hover is not a video player: it holds its frames for as long as the pointer rests and
-/// then keeps them until the next preview takes their place, so an hours-long sequence
-/// decoded whole is a few gigabytes of this app's heap over one hover. The cap is what a
-/// preview is worth — tens of megabytes of frames is far past any moving picture a hover
-/// shows — and a file past it is answered with `None`, which is the still path, which is
-/// also the right preview for a file too long to animate anyway.
+/// WHY: a hover holds its frames while the pointer rests and until the next preview replaces
+/// them, so an hours-long sequence decoded whole would be gigabytes of heap. A file over the cap
+/// falls back to the still path, the right preview for a file too long to animate.
+/// GOTCHA: checked after adding each frame's bytes and before pushing it (`retained >
+/// RETAINED_BYTES`), so a returned sequence's total never exceeds the cap; only the failing
+/// frame is allocated transiently.
 const RETAINED_BYTES: usize = 64 * 1024 * 1024;
 
-/// How many frames a sequence may have, whatever their size.
+/// Frame-count ceiling (2048), independent of frame size.
 ///
-/// The byte ceiling above is what bounds ordinary files; this bounds the other kind, a
-/// sequence of frames one pixel across that would otherwise be read until the reader ran
-/// out of itself. Two thousand frames is more than any hover shows before it has finished
-/// opening.
+/// WHY: bounds tiny-frame sequences (e.g. 1 px wide) that the byte ceiling would not catch.
+/// CONTRACT: reaching it stops decoding and returns the frames read so far (truncated), not `None`.
 const MAX_FRAMES: usize = 2048;
 
-// The two ends of how long a frame is held, in milliseconds. The floor is the GIF and the
-// animated WebP paths' and for the same reason: a container that claims a zero-length or
-// sub-millisecond frame would otherwise spin the render loop at a rate a preview is never
-// meant to draw at. The ceiling is a hover's — a file whose timing says one frame lasts a
-// minute is not animating, it is a broken timestamp, and a real frame that is merely slow (a
-// slideshow's two seconds) is under it.
+// Frame hold bounds, milliseconds.
+// MIN: this module's own floor (~30 fps); GIF/APNG use
+// `src/ui/preview_window/media_types.rs::MIN_ANIMATION_FRAME_DELAY_MS` (16) and WebP uses
+// `webp_playback_fps` (`effective_frame_delay_ms`), never this constant. Zero/absurdly short
+// frame times would spin the render loop.
+// MAX: clamps broken or slow timestamps; a 2 s slideshow frame is clamped to 1000 ms.
 const MIN_FRAME_DELAY_MS: u32 = 33;
 const MAX_FRAME_DELAY_MS: u32 = 1000;
 
-/// A sequence decoded whole: its frames, and how long each is held.
+/// A sequence decoded whole: canvas size plus per-frame BGRA pixels and hold.
 ///
-/// The delay is beside the frame rather than in a list beside the list, because a delay
-/// index that does not line up with a frame index is a delay shown against the wrong
-/// picture, and the pairing is what the caller actually wants — one `ImageFrame` per entry.
+/// WHY tuple: the delay sits beside its frame so no index can pair a delay with the wrong
+/// picture; `load_animated_heif` makes one `ImageFrame` per entry.
 pub(crate) struct Sequence {
-    /// The size every frame is, which is the size the file's own track was asked for.
+    /// Frame size in pixels: what the reader settled on (`negotiated_size`: requested fitted size or
+    /// native fallback, read back from the reader).
     pub(crate) width: u32,
     pub(crate) height: u32,
-    /// The frames in presentation order: BGRA pixels, and the hold before the next frame.
+    /// `(bgra_pixels, hold_ms)` in stream order; hold is clamped to
+    /// `MIN_FRAME_DELAY_MS..=MAX_FRAME_DELAY_MS`.
     pub(crate) frames: Vec<(Vec<u8>, u32)>,
 }
 
-/// Decode the sequence into frames, or `None`.
+/// Decodes a HEIF/AVIF sequence into `Sequence`, or `None`.
 ///
-/// The picture's size is read from the track's own media type as part of the decode, so
-/// there is no separate measuring call here: a HEIF sequence this engine will not open has
-/// no size either, and a still HEIC — which has a size — is measured and read by
-/// `wic_image` rather than here.
+/// Size comes from the track's media type inside the decode, so there is no separate measure
+/// here: a sequence this engine will not open has no size either, and a still HEIC/AVIF goes
+/// through `src/ui/preview_window/load.rs::load_static_image` -> `src/readers/wic_image.rs`, not
+/// this module.
 ///
-/// `max_width`/`max_height` are the box the preview is laid out in: the decoder is asked
-/// for the picture at the size that fits inside it, so the engine does the scaling and a
-/// forty-megapixel sequence is not decoded whole to be shrunk afterwards. `cancel` is
-/// checked between samples, so a hover that moves on stops here rather than finishing a
-/// decode nobody is waiting for.
+/// `max_width`/`max_height` are the layout box: `fit_within` asks for a fitted size so the
+/// engine scales, and `negotiated_size` falls back to native if the decoder will not scale.
+/// `cancel` is checked on entry and between samples, so a hover that moved on stops early.
 ///
-/// `None` is every failure — a file that will not open, a track the engine cannot decode,
-/// a box of nothing, a picture past the byte ceiling — and it is also a file with fewer
-/// than two frames: a single-frame file is a *still*, and a still is drawn by the
-/// still path, which reads more formats and costs a fraction of this. Returning it as a
-/// one-frame sequence here would be a preview that cannot move, decoded by the slower of
-/// the two readers that can produce it.
+/// CONTRACT: `None` on setup failures (open, missing track, zero box, `!codecs::mf_started()`,
+/// failed size negotiation, short sample, `frame_bytes_within_budget`/`RETAINED_BYTES` exceeded)
+/// and on fewer than 2 decoded frames — a one-frame file is a still for the still path, which is
+/// cheaper and reads more formats. `MAX_FRAMES` truncates rather than returning `None`.
 pub(crate) fn decode_sequence(
     path: &Path,
     max_width: u32,
@@ -102,14 +99,12 @@ pub(crate) fn decode_sequence(
     let reader =
         unsafe { MFCreateSourceReaderFromByteStream(&byte_stream, Some(&attributes)) }.ok()?;
 
-    // The track's own media type: the size it says it has, and — for the timing below —
-    // the rate it says it runs at.
+    // Native media type: the track's own size, and its frame rate as the timing fallback.
     let native = unsafe { reader.GetNativeMediaType(first_video_stream(), 0) }.ok()?;
     let native_size = frame_size(&native)?;
     let fallback_delay_ms = frame_rate_ms(&native);
 
-    // The box the preview was planned at, and then whatever the engine actually agreed to
-    // produce — which is not always what was asked for.
+    // Fitted request first; `negotiated_size` reports what the reader actually produces.
     let wanted = fit_within(native_size, (max_width, max_height));
     let (width, height, force_opaque) = negotiated_size(&reader, native_size, wanted)?;
 
@@ -139,9 +134,8 @@ pub(crate) fn decode_sequence(
             )
         };
 
-        // The end of a stream is not a failure: the reader answers the last read with a
-        // success, no sample, and this flag, which is where the loop below is meant to
-        // stop rather than a `None` that is read as a decode that failed.
+        // GOTCHA: end of stream is a success HRESULT with no sample plus the ENDOFSTREAM flag,
+        // not an error; read errors are treated as end of stream too.
         if read.is_err() || stream_flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             break;
         }
@@ -150,9 +144,8 @@ pub(crate) fn decode_sequence(
             break;
         };
 
-        // A sample's own presentation time, in 100-nanosecond units, and the length of the
-        // sample itself. The sample's own time is preferred over the one the reader hands
-        // back beside it, and the reader's is the fallback for a sample that carries none.
+        // UNIT: 100-nanosecond presentation ticks. Prefer the sample's own time; the reader's
+        // timestamp is the fallback when the sample carries none (or reports 0).
         let time = match unsafe { sample.GetSampleTime() } {
             Ok(sample_time) if sample_time != 0 => sample_time,
             _ => timestamp,
@@ -161,10 +154,8 @@ pub(crate) fn decode_sequence(
 
         let mut frame = sample_pixels(&sample, width, bytes_per_frame)?;
 
-        // What came back is only usable if its alpha byte means something. `ARGB32` has a
-        // defined one; `RGB32` does not, and a frame whose alpha is undefined is a frame
-        // that may compose to nothing at all, so it is made opaque here rather than left
-        // to the drawing code to guess at.
+        // `force_opaque` is true only for `RGB32`, whose alpha byte is undefined; `ARGB32` alpha
+        // is straight, matching the app's frame format (see `set_output_type`).
         if force_opaque {
             video_player::force_opaque(&mut frame);
         }
@@ -183,7 +174,7 @@ pub(crate) fn decode_sequence(
         }
     }
 
-    // A still is not a sequence, and neither is a file that decoded nothing at all.
+    // Fewer than two frames is a still (or a file that decoded nothing): let the still path draw it.
     if pixels.len() < 2 {
         return None;
     }
@@ -198,25 +189,17 @@ pub(crate) fn decode_sequence(
     })
 }
 
-/// How long each frame is held, in milliseconds.
+/// Per-frame hold in milliseconds from sample presentation times/durations and a frame-rate
+/// fallback.
 ///
-/// Every time in this API is in **100-nanosecond units**, so a span is divided by 10,000
-/// to be milliseconds — dividing by 1,000 (as for microseconds) makes every animation
-/// run ten times too fast, and not dividing at all leaves a number that is meaningless to
-/// the caller. The presentation times are **absolute**, so a frame's hold is the
-/// *difference* to the next one, not the next one's own time: taking the times as
-/// durations makes the first frame instant and every frame after it longer than the file.
+/// UNIT: Media Foundation times are 100-nanosecond ticks; `span / 10_000` is ms (dividing by
+/// 1_000 yields microseconds read as ms -> every animation 10x too slow). Presentation times are
+/// absolute, so a frame's hold is the gap to the next frame's time, not that time itself.
 ///
-/// Three cases, in order of preference:
-///
-///  * a frame with a next one is held until that one's time arrives;
-///  * the last frame has no next one, so it is held for its own `MF_PT_DURATION`;
-///  * a span that comes out zero, negative, or absent — two samples with the same
-///    timestamp, a container that did not write the timing — falls back to the track's
-///    frame rate, and to the shared floor where the track did not say that either.
-///
-/// What comes out is clamped to the two bounds above, which are the render loop's and a
-/// hover's.
+/// Preference: (1) gap to the next presentation time; (2) last frame: its own sample duration
+/// (`IMFSample::GetSampleDuration`); (3) gap <= 0 or missing duration: `fallback_ms` (track frame
+/// rate) clamped to bounds, else `MIN_FRAME_DELAY_MS`. Result is clamped to
+/// `MIN_FRAME_DELAY_MS..=MAX_FRAME_DELAY_MS`.
 fn frame_delays_ms(times: &[i64], durations: &[i64], fallback_ms: Option<u32>) -> Vec<u32> {
     let fallback = fallback_ms
         .filter(|ms| *ms > 0)
@@ -232,15 +215,13 @@ fn frame_delays_ms(times: &[i64], durations: &[i64], fallback_ms: Option<u32>) -
                 None => durations.get(index).copied().unwrap_or(0),
             };
 
-            // A stream whose samples do not come out in order gives a negative span, and
-            // one that repeats a timestamp gives a zero. Neither is a length, so both take
-            // the fallback rather than dividing towards zero into another zero.
+            // Negative (out-of-order samples) or zero (repeated timestamp) gap is not a duration:
+            // both take the fallback rather than becoming another zero.
             if span <= 0 {
                 return fallback;
             }
 
-            // A span that overflows a `u32` of milliseconds is a file claiming a frame
-            // lasts over forty-nine days; the ceiling is what it is taken as.
+            // u32::MAX ms ~= 49.7 days; a span that overflows u32 ms is clamped to the ceiling.
             let milliseconds = u32::try_from(span / 10_000).unwrap_or(MAX_FRAME_DELAY_MS);
 
             milliseconds.clamp(MIN_FRAME_DELAY_MS, MAX_FRAME_DELAY_MS)
@@ -248,10 +229,8 @@ fn frame_delays_ms(times: &[i64], durations: &[i64], fallback_ms: Option<u32>) -
         .collect()
 }
 
-/// The track's frame rate as the hold of one frame, in milliseconds.
-///
-/// This is the fallback for a file whose samples carry no timing of their own — a
-/// constant-rate sequence written by a camera, where the rate is the only timing there is.
+/// Track frame rate (`MF_MT_FRAME_RATE`) as one frame's hold in ms; `None` if unset/invalid.
+/// Fallback for constant-rate sequences whose samples carry no timing of their own.
 fn frame_rate_ms(media_type: &IMFMediaType) -> Option<u32> {
     let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_RATE) }.ok()?;
 
@@ -260,17 +239,12 @@ fn frame_rate_ms(media_type: &IMFMediaType) -> Option<u32> {
     milliseconds_per_frame(numerator, denominator)
 }
 
-/// One frame's hold, in milliseconds, from a rate written as a fraction of frames a
-/// second.
+/// One frame's hold in ms from a rate `numerator / denominator` frames per second:
+/// `ms = denominator * 1000 / numerator` (the denominator argument is the dividend).
 ///
-/// A rate of `numerator / denominator` frames a second means one frame lasts
-/// `denominator / numerator` seconds, so the hold in milliseconds is
-/// `denominator * 1000 / numerator` — note which half is the numerator and which the
-/// denominator here, which is the opposite of the order the arguments are given in. A
-/// 30/1 rate is thirty-three milliseconds, and a 30000/1001 rate is the same to within a
-/// millisecond. Both halves are widened before the division, since a numerator of
-/// `u32::MAX` denominated into it is a rate no animation has and must not be the one that
-/// overflows.
+/// A 30/1 rate is 33 ms; 30000/1001 is also 33 ms. `u64` math keeps `denominator * 1000` from
+/// overflowing u32. CONTRACT: `None` if either part is 0, if the result exceeds `u32`, or if it
+/// truncates to 0 (rates above 1000 fps); callers fall back to `MIN_FRAME_DELAY_MS`.
 fn milliseconds_per_frame(numerator: u32, denominator: u32) -> Option<u32> {
     if numerator == 0 || denominator == 0 {
         return None;
@@ -281,9 +255,8 @@ fn milliseconds_per_frame(numerator: u32, denominator: u32) -> Option<u32> {
     u32::try_from(milliseconds).ok().filter(|ms| *ms > 0)
 }
 
-/// A media type's frame size, out of the packed `UINT64` `MF_MT_FRAME_SIZE` is: the high
-/// half is the width and the low one the height, which is the reverse of the way a
-/// `(u32, u32)` reads (see `video_player::unpack_pair`).
+/// Frame size from the packed `UINT64` `MF_MT_FRAME_SIZE`: high 32 bits = width, low 32 bits =
+/// height (see `src/readers/video_player/frame_copy.rs::unpack_pair`). `None` if either is 0.
 fn frame_size(media_type: &IMFMediaType) -> Option<(u32, u32)> {
     let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()?;
     let (width, height) = video_player::unpack_pair(packed);
@@ -291,13 +264,9 @@ fn frame_size(media_type: &IMFMediaType) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
-/// The largest shape of the picture that fits inside the box, at the picture's own ratio.
-///
-/// A sequence is never scaled *up*: a box larger than the picture is the pinned-window
-/// case, which the drawing side already handles for every other format, and asking a
-/// decoder for more pixels than the file has costs a frame that is blurrier than the one
-/// it replaced. Both halves are taken in `u64` so a shape that overflows a `u32` cannot
-/// wrap into a size that looks small enough to keep.
+/// Largest size fitting `bounds` at `size`'s aspect ratio; never scales up (a box larger than
+/// the picture returns the picture's own size).
+/// UNIT: `u64` intermediates avoid overflow; each returned dimension is >= 1.
 fn fit_within(size: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
     let (source_width, source_height) = (u64::from(size.0), u64::from(size.1));
     let (max_width, max_height) = (u64::from(bounds.0), u64::from(bounds.1));
@@ -320,20 +289,14 @@ fn fit_within(size: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
     )
 }
 
-/// The size the reader ended up producing, and whether its frames' alpha has to be
-/// forced.
+/// Sets the output type (fitted `wanted` first, native second) and reads back what the reader
+/// actually produces: `(width, height, force_opaque)`.
 ///
-/// The wanted size is asked for first and the track's own size is the second try: a
-/// decoder that will not scale generally says so, and taking what it will give is better
-/// than answering a hover with no preview at all when the caller had asked for a smaller
-/// picture than the file has. What came back is read from the reader rather than assumed,
-/// because a video processor is entitled to hand back something else — a stride it chose,
-/// an interlaced picture, a size rounded to a macroblock — and a frame copied at the
-/// wrong shape is a frame of garbage rather than a wrong preview.
-///
-/// The third value is what the copy above then depends on, and it is read here rather
-/// than remembered from the ask: the ask is a preference the reader may decline, so which
-/// of the two formats the frames are actually in is only knowable from what it settled on.
+/// `force_opaque` is true iff the negotiated subtype is `MFVideoFormat_RGB32` (undefined alpha;
+/// caller forces it opaque); false for `MFVideoFormat_ARGB32` (straight alpha).
+/// GOTCHA: read back via `GetCurrentMediaType` instead of assuming the request took: a video
+/// processor may return a different size than requested (cropping, interlacing, macroblock
+/// rounding), and copying at the asked shape would produce garbage.
 fn negotiated_size(
     reader: &IMFSourceReader,
     native: (u32, u32),
@@ -351,21 +314,17 @@ fn negotiated_size(
     Some((size.0, size.1, subtype == MFVideoFormat_RGB32))
 }
 
-/// Ask the reader for decoded frames at `size`, in the format the preview is composed in.
+/// Tries `MFVideoFormat_ARGB32` then `MFVideoFormat_RGB32` for decoded frames at `size`.
 ///
-/// The video processing attribute is what makes this answer at all: without it the reader
-/// is asked whether the *decoder* delivers RGB32, which no HEVC or AV1 decoder does, and
-/// every sequence on the machine would be answered with no.
+/// WHY video processing: `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` (set in `reader_attributes`)
+/// lets the reader convert decoder output to RGB; without it the reader would ask whether the
+/// decoder itself delivers RGB32, which no HEVC/AV1 decoder does, so every sequence would fail.
 fn set_output_type(reader: &IMFSourceReader, size: (u32, u32)) -> bool {
-    // `ARGB32` first, for the alpha: it is the one of the two whose alpha byte is defined,
-    // and a frame composed over a backdrop with an undefined alpha composes to nothing.
-    // **Its alpha is straight, not premultiplied** — a media type says which it is with
-    // `MF_MT_ALPHA_MODE`, and where that attribute is absent the mode is
-    // `DXGI_ALPHA_MODE_STRAIGHT` for every format that carries an alpha channel, `ARGB32` named
-    // among them, and this one is asked for with neither the attribute nor a premultiplying
-    // source: the copy below is handed over as it comes, which is the straight BGRA a frame of
-    // this app holds (see `blend_pixel_over`). `RGB32` is kept as the second try for the decoder
-    // that will only give that one, and its alpha byte is the one with no meaning at all.
+    // ARGB32 first: its alpha byte is defined and straight, not premultiplied — `MF_MT_ALPHA_MODE`
+    // defaults to `DXGI_ALPHA_MODE_STRAIGHT` when absent, this request sets neither the attribute
+    // nor a premultiplying source, and the frame is copied as-is into the app's straight BGRA
+    // format (see `src/ui/preview_window/pixels.rs::blend_pixel_over`). RGB32 is the fallback for
+    // decoders that only output it; its alpha byte is undefined.
     [MFVideoFormat_ARGB32, MFVideoFormat_RGB32]
         .into_iter()
         .any(|subtype| {
@@ -381,10 +340,9 @@ fn set_output_type(reader: &IMFSourceReader, size: (u32, u32)) -> bool {
                 .is_err()
                 || unsafe { frames.SetUINT32(&MF_MT_SAMPLE_SIZE, size.0.saturating_mul(4)) }
                     .is_err()
-                // A square pixel is asked for explicitly: without it the processor may
-                // carry the container's own aspect ratio into a picture that is then
-                // stretched, since the frames are copied at the size above and nowhere
-                // else is the ratio applied.
+                // Square pixels (1/1) explicitly: otherwise the processor may carry the
+                // container's aspect ratio into frames copied at `size` with no other ratio
+                // applied.
                 || unsafe {
                     frames.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)
                 }
@@ -396,13 +354,10 @@ fn set_output_type(reader: &IMFSourceReader, size: (u32, u32)) -> bool {
         })
 }
 
-/// The attributes a reader for a hover is made with.
-///
-/// The two are both about not holding on to the file: video processing is what turns what
-/// the decoder hands back into something composable, and disconnecting the media source
-/// on shutdown is what lets the reader let go of the byte stream — and the file handle
-/// under it — the moment this module drops the reader, rather than when the process ends.
-/// A hover that walks a folder of sequences would otherwise hold every one of them open.
+/// Reader attributes for a hover: video processing on (decoder output -> composable RGB) and
+/// source disconnect on shutdown, so dropping the reader releases the byte stream and its file
+/// handle instead of holding every hovered sequence open until process exit. `None` on any COM
+/// failure.
 fn reader_attributes() -> Option<IMFAttributes> {
     let mut attributes: Option<IMFAttributes> = None;
     if unsafe { MFCreateAttributes(&mut attributes, 2) }.is_err() {
@@ -422,20 +377,17 @@ fn reader_attributes() -> Option<IMFAttributes> {
     Some(attributes)
 }
 
-/// One sample's pixels, copied out row by row and the sample let go of.
+/// Copies one sample's pixels into a tightly packed buffer of `bytes_per_frame` bytes
+/// (`width * height * 4`), or `None` if the locked buffer is shorter.
 ///
-/// The sample is turned into a single contiguous buffer first, because a sample may hold
-/// several and only the first `bytes_per_frame` of the first would be the picture. It is
-/// then copied *a row at a time* rather than as one block, because a media buffer's row
-/// is not required to be exactly `width * 4` bytes: a decoder that pads each row out to a
-/// multiple of 16 hands back a buffer that is longer than the picture, and copying it as
-/// one block shifts every row after the first by the padding and comes out as a picture
-/// sheared diagonally.
-///
-/// The buffer is unlocked before this returns whatever happens, including on the paths
-/// that return `None` — a locked media buffer belongs to the reader's pool and does not
-/// come back, so a leak here is a decoder that stops handing out frames after a few
-/// hundred.
+/// `ConvertToContiguousBuffer` first: a sample may hold several media buffers, and only the
+/// concatenated form is the picture.
+/// GOTCHA: stride is assumed to be exactly `width * 4` (rows sliced at `row * row_bytes`); a
+/// decoder that pads rows would shear the copy. Any bytes past `bytes_per_frame` are ignored.
+/// INVARIANT: `width > 0` (caller gets it from `negotiated_size`/`frame_size`); `row_bytes` is
+/// the divisor below and must be non-zero.
+/// The buffer is unlocked on every path after a successful lock — a leaked lock starves the
+/// reader's buffer pool, so the decoder stops handing out frames after a few hundred.
 fn sample_pixels(sample: &IMFSample, width: u32, bytes_per_frame: usize) -> Option<Vec<u8>> {
     let row_bytes = (width as usize).checked_mul(4)?;
     let buffer: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }.ok()?;
@@ -448,20 +400,18 @@ fn sample_pixels(sample: &IMFSample, width: u32, bytes_per_frame: usize) -> Opti
 
     let mut pixels = Vec::new();
 
-    // A buffer that is not the whole picture is a decode that came out short, and a short
-    // frame handed to the queue is a frame drawn from whatever followed it. Nothing is
-    // worth guessing at here, so a buffer that cannot fill the frame is no frame at all.
+    // A buffer shorter than the whole picture is a short decode: refuse rather than draw a
+    // frame made of whatever follows it.
     if !data.is_null() && (length as usize) >= bytes_per_frame {
-        // SAFETY: `data` is the pointer the buffer just locked, it is not null, and it is
-        // known to describe at least `length` bytes of a live frame. The lock is released by
-        // `UnlockBuffer` on the path out, below.
+        // SAFETY: `data`/`length` come from a successful `Lock` on this live buffer; `data` is
+        // non-null and valid for `length` bytes while locked. `buffer.Unlock()` below runs after
+        // the last use of `available`.
         let available = unsafe { std::slice::from_raw_parts(data, length as usize) };
 
         pixels.reserve(bytes_per_frame);
         for row in 0..(bytes_per_frame / row_bytes) {
             let start = row * row_bytes;
-            // Unreachable while the buffer is known to be the whole frame, but the slice is
-            // indexed rather than sliced so that a reader cannot have it both ways.
+            // Defensive get(): unreachable while `length >= bytes_per_frame` and `width > 0`.
             let Some(row_pixels) = available.get(start..start + row_bytes) else {
                 break;
             };
@@ -476,7 +426,7 @@ fn sample_pixels(sample: &IMFSample, width: u32, bytes_per_frame: usize) -> Opti
     (pixels.len() == bytes_per_frame).then_some(pixels)
 }
 
-/// The stream a video is asked for, which is the first one the container has.
+/// `MF_SOURCE_READER_FIRST_VIDEO_STREAM` (-4 sentinel) as the `u32` the reader APIs expect.
 fn first_video_stream() -> u32 {
     MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32
 }
@@ -485,34 +435,32 @@ fn first_video_stream() -> u32 {
 mod tests {
     use super::*;
 
-    /// The folder every fixture here is written into, named after the module so a folder
-    /// of failed tests is recognisable next to the others.
+    /// Shared temp fixture folder for this module's tests.
     fn folder() -> std::path::PathBuf {
         let folder = std::env::temp_dir().join("rust-hover-preview-heif-sequence-tests");
         std::fs::create_dir_all(&folder).expect("a test folder");
         folder
     }
 
-    /// A file of `bytes` written under `name`, returned by path.
+    /// Writes `bytes` to `name` under `folder()` and returns the path.
     fn write(name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let path = folder().join(name);
         std::fs::write(&path, bytes).expect("a written file");
         path
     }
 
-    /// What nothing at all decodes to: a file that is not a picture, and a file that is
-    /// not there. There is no real sequence fixture here, and that is deliberate: **a fixture
-    /// that decodes on the machine that made it is a fixture that says nothing about any other
-    /// machine**, since whether Windows opens a `mif1` or `avis` sequence at all is a property
-    /// of that machine's Media Foundation rather than of this code.
+    /// Non-sequences decode to `None`: random bytes and a missing path.
+    ///
+    /// WHY no real sequence fixture: whether Media Foundation opens a `msf1`/`avis` sequence is a
+    /// property of the machine's MF/codec packages, not of this code; a fixture that decodes on one
+    /// machine says nothing about another.
     #[test]
     fn a_file_that_is_not_a_sequence_is_answered_with_nothing() {
         let not_a_container = write("not-a-container.avif", &[0x8f; 512]);
         let missing = folder().join("missing.avif");
 
         let cancel = AtomicBool::new(false);
-        // `is_none` rather than an equality: what a caller checks is whether there is a
-        // sequence, and there is nothing about a `Sequence` worth comparing.
+        // `is_none` rather than equality: `Sequence` has no PartialEq.
         assert!(
             decode_sequence(&missing, 256, 256, &cancel).is_none(),
             "a file that is not there is not a sequence"
@@ -523,28 +471,27 @@ mod tests {
         );
     }
 
-    /// A container that starts correctly and then says nothing sensible — a real `ftyp` box,
-    /// even the `avis` brand a sequence declares, and no track behind it, which is the shape of
-    /// input most likely to reach this module in the wild. Every one of these is `None`.
+    /// Containers with a valid-looking header and no usable track answer `None`: an `avif`
+    /// `ftyp` box cut short (declares 24 bytes, has 20) and an `mif1` `ftyp` followed by a
+    /// header-only `mdat` box.
     #[test]
     fn a_container_that_stops_after_its_header_is_answered_with_nothing() {
         let mut truncated_ftyp = Vec::new();
         truncated_ftyp.extend_from_slice(&[0x00, 0x00, 0x00, 0x18]); // box size
         truncated_ftyp.extend_from_slice(b"ftyp");
-        truncated_ftyp.extend_from_slice(b"avif"); // major brand, truncated
+        truncated_ftyp.extend_from_slice(b"avif"); // major brand
         truncated_ftyp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // minor version
-        truncated_ftyp.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]); // claimed box size
+        truncated_ftyp.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]); // claimed next box size
 
         let truncated = write("truncated.avif", &truncated_ftyp);
 
-        // Structurally shaped, semantically empty: a declared `mif1` item whose payload is
-        // shorter than its own header.
+        // Structurally shaped, semantically empty: `mif1` ftyp + an mdat box header with no payload.
         let mut empty_item = Vec::new();
         empty_item.extend_from_slice(&[0x00, 0x00, 0x00, 0x10]); // box size
         empty_item.extend_from_slice(b"ftyp");
         empty_item.extend_from_slice(b"mif1");
         empty_item.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-        empty_item.extend_from_slice(&[0x00, 0x00, 0x00, 0x08]); // an item box
+        empty_item.extend_from_slice(&[0x00, 0x00, 0x00, 0x08]); // mdat box size (header only)
         empty_item.extend_from_slice(b"mdat");
 
         let itemless = write("itemless.heif", &empty_item);
@@ -555,7 +502,7 @@ mod tests {
         }
     }
 
-    /// A box of nothing at all is refused before anything is opened.
+    /// Zero width or height is refused before the file is opened.
     #[test]
     fn a_box_of_nothing_is_refused() {
         let path = write("refused.avif", &[0u8; 32]);
@@ -565,8 +512,7 @@ mod tests {
         assert!(decode_sequence(&path, 256, 0, &cancel).is_none());
     }
 
-    /// A cancel that is already set stops the decode before the file is opened at all,
-    /// which is what a hover that has already moved on needs.
+    /// An already-set cancel stops the decode before the file is opened.
     #[test]
     fn a_cancelled_hover_decodes_nothing() {
         let path = write("cancelled.avif", &[0u8; 64]);
@@ -574,16 +520,12 @@ mod tests {
         assert!(decode_sequence(&path, 256, 256, &AtomicBool::new(true)).is_none());
     }
 
-    /// A frame's hold is the gap to the *next* frame, not the next frame's own time, and
-    /// the last frame is held for its own duration.
-    ///
-    /// The times are the absolute presentation times in hundred-nanosecond units that
-    /// Media Foundation hands over, so a file shown at ten frames a second carries times
-    /// 0, 1,000,000, 2,000,000 … and every one of them is a moment, not a length.
+    /// Hold is the gap to the next *absolute* presentation time; the last frame uses its own
+    /// duration. UNIT: Media Foundation times are 100-nanosecond ticks (1,000,000 ticks = 100 ms).
     #[test]
     fn delays_are_the_gaps_between_presentation_times() {
-        // Ten frames a second, expressed as absolute timestamps, with the last frame
-        // declaring its own length rather than having a next one to measure to.
+        // 10 fps as absolute timestamps (0, 1e6, 2e6 ticks); only the last sample has a duration
+        // (500,000 ticks = 50 ms).
         let times = [0i64, 1_000_000, 2_000_000];
         let durations = [0i64, 0, 500_000];
 
@@ -594,12 +536,11 @@ mod tests {
         );
     }
 
-    /// Timing that says nothing falls back to the frame rate, and to the floor where even
-    /// that is nothing — a sequence of identical timestamps must not spin the render loop.
+    /// Zero/absent timing falls back to the track frame rate (`Some(40)`), else
+    /// `MIN_FRAME_DELAY_MS`; identical timestamps must never yield a zero hold that spins the loop.
     #[test]
     fn timing_that_says_nothing_falls_back_to_the_frame_rate() {
-        // Every sample at the same instant, which is what a container with no per-sample
-        // timing produces.
+        // Every sample at timestamp 0 with no duration: every span is <= 0 -> fallback.
         let times = [0i64, 0, 0];
         let durations = [0i64, 0, 0];
 
@@ -615,16 +556,12 @@ mod tests {
         );
     }
 
-    /// A frame rate packed the way `MF_MT_FRAME_RATE` is packed: 30/1 and 30000/1001.
-    ///
-    /// The unpacking is tested through `milliseconds_per_frame`, the half of
-    /// `frame_rate_ms` that does the arithmetic — asking a real media type for this would
-    /// make the test a test of whether the machine has a codec, which is the one thing
-    /// this module cannot promise.
+    /// `milliseconds_per_frame` (called by `frame_rate_ms` after `unpack_pair`) for 30/1,
+    /// 30000/1001, and zero parts. Tested directly: building a real `IMFMediaType` would depend
+    /// on the machine's codecs.
     #[test]
     fn a_frame_rate_is_read_out_of_the_packed_rational() {
-        // A whole number of frames a second, and the fraction one that a film is written
-        // at. The second is the case that catches a reader dividing by the wrong half.
+        // Integer fps and film's 30000/1001; the latter catches inverting numerator/denominator.
         assert_eq!(milliseconds_per_frame(30, 1), Some(33));
         assert_eq!(
             milliseconds_per_frame(30_000, 1_001),

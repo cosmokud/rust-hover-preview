@@ -1,29 +1,23 @@
-//! Project containers, read for the picture they hold of the whole document.
+//! Project containers (Krita `.kra`, OpenRaster `.ora`, Procreate and similar zip
+//! containers) read for the picture of the whole document they already hold.
 //!
-//! A Krita document, an OpenRaster one and a Procreate one are zip containers that keep a
-//! picture of the finished work beside the layers it is built from: Krita writes the
-//! flattened document as `mergedimage.png` and a small preview as `preview.png`,
-//! OpenRaster writes the same flattened document as `mergedimage.png` and a file-manager
-//! thumbnail under `Thumbnails/`, and a Procreate document keeps the thumbnail a file
-//! manager shows on iPad under `QuickLook/`. So the preview here is not drawn and not
-//! composited: it is the picture the application itself saved, read out of the container
-//! and shown.
+//! A preview is neither drawn nor composited: `PREVIEW_MEMBERS` names the flattened
+//! document or file-manager thumbnail the application saved, and the first name present
+//! is decoded. Krita/OpenRaster write `mergedimage.png`; OpenRaster's thumbnail is
+//! `Thumbnails/thumbnail.png`; Procreate's is `QuickLook/Thumbnail.png`; generic fallback
+//! names cover containers without a format-defined path.
 //!
-//! What that picture is worth differs from container to container and is worth being
-//! plain about. Some of them hold the *document*: a merged image is the flattened
-//! picture at the size the work was made at, so a preview of one is the document itself
-//! at the size the display has room for. The others hold a thumbnail: a few hundred
-//! pixels the application wrote for a file manager, which is a preview that tells a user
-//! which file this is and no more — and one of those is a small picture laid out at the
-//! share of the display every other design preview is laid out at, so a thumbnail at
-//! `Fit to Screen` is a thumbnail enlarged. That is why the document is preferred by name
-//! wherever a container holds both, and why a container that holds only a thumbnail is
-//! still read: a small picture of the right drawing beats no picture at all.
+//! ORDER: a container holding both prefers the flattened document by name
+//! (`PREVIEW_MEMBERS` order), never by zip entry order. A container holding only a
+//! thumbnail is still read: the thumbnail is small and `load_design_preview` lays previews
+//! out at the design scale, so `Fit to Screen` enlarges it (XREF:
+//! `src/ui/preview_window/load.rs::load_design_preview`,
+//! `src/ui/preview_window/pixels.rs::scale_dimensions`).
 //!
-//! A container none of those names answers for is a file this app has no reader for,
-//! and its answer is no preview, like any other format that is not read here. Nothing
-//! is unpacked to disk: a member is inflated into memory under the decode budget and
-//! decoded from there.
+//! CONTRACT: a container with none of the `PREVIEW_MEMBERS` names (or an unreadable zip,
+//! or a member that fails to decode) returns `None` (no preview). Nothing is unpacked to
+//! disk: `decode` inflates one member into memory under `decode_budget_bytes()`;
+//! `probe_dimensions` inflates at most `DIMENSION_PROBE_BYTES`.
 
 use crate::config::config::{decode_budget_bytes, image_decode_limits};
 use once_cell::sync::Lazy;
@@ -34,45 +28,40 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 use zip::ZipArchive;
 
-/// The names a container keeps the picture of the whole document under, in the order
-/// they are worth reading: the flattened document first, since it is the size the
-/// work was made at, and the previews an application writes for a file manager after
-/// it, since one of those is a thumbnail rather than the document.
+/// Preview member names in preference order, highest worth first.
 ///
-/// The names are the ones the formats themselves fix — Krita's and OpenRaster's
-/// `mergedimage.png`, OpenRaster's `Thumbnails/thumbnail.png`, a Procreate document's
-/// `QuickLook/Thumbnail.png`, and the two bitmaps a CorelDRAW document writes beside
-/// itself under `metadata/thumbnails/` — and the rest are the same picture written by
-/// applications that keep a container of their own. Whichever of them a file holds is
-/// the one read, and the comparison is by name whatever case it is written in, since
-/// a container is written by an application rather than by this app.
-///
-/// A picture of the whole document comes before the names a container may keep a picture
-/// under without saying what it is: the flattened document a project keeps is the document
-/// itself, and what is left is the picture the application wrote for a file manager.
+/// ORDER: `mergedimage.png` (flattened document at document resolution) wins over every
+/// thumbnail, whatever the zip entry order (`preview_member` asks names in this order,
+/// not the archive's). Then format-fixed thumbnails (`Thumbnails/thumbnail.png`,
+/// `QuickLook/Thumbnail.png`), then generic fallback names (`previews/preview.png`,
+/// `thumbnail.png`, `preview.png`).
+/// CONTRACT: compared ASCII case-insensitively (`eq_ignore_ascii_case`); zip member paths
+/// use `/`.
 const PREVIEW_MEMBERS: &[&str] = &[
-    // The flattened document, at the size the work was made at.
+    // Flattened document at document resolution.
     "mergedimage.png",
-    // The picture the application wrote for a file manager.
+    // Application-written file-manager thumbnails (format-fixed names).
     "Thumbnails/thumbnail.png",
     "QuickLook/Thumbnail.png",
-    // And the names a container may keep a preview under without saying which it is.
+    // Generic fallback names.
     "previews/preview.png",
     "thumbnail.png",
     "preview.png",
 ];
 
-/// How much of a member is read to find out the size of the picture it holds. A PNG
-/// says its size in its first few bytes and a JPEG a little way in, so what is read
-/// is a header's worth of the member rather than the member.
+/// Member bytes inflated to read a picture's size from its header (`probe_dimensions`).
+/// UNIT: bytes (1 MiB). PNG/BMP state the size in their first bytes, JPEG a little
+/// further in; bounding the read keeps a huge member from being inflated just to measure
+/// it.
 const DIMENSION_PROBE_BYTES: u64 = 1 << 20;
 
-/// Entries the size cache holds before it is emptied.
+/// LRU capacity of `DIMENSIONS` (entries); `src/cache.rs::BoundedCache` evicts the
+/// least-recently-used entry on overflow.
 const DIMENSION_CACHE_MAX_ENTRIES: usize = 512;
 
-/// What a size is only valid for: the container, and the version of it the size was
-/// read from. A project saved again is another document — a file saved with another
-/// layer shown is the case that matters — and its preview is another picture.
+/// Cache key: path + file version (`modified`, `len`). A re-saved container is another
+/// document with another preview, so it must not hit the old size. On `metadata` failure
+/// `modified` is `None` and `len` is 0 (path alone still keys the entry).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct DimensionKey {
     path: PathBuf,
@@ -80,23 +69,25 @@ struct DimensionKey {
     len: u64,
 }
 
-/// A picture's size, keyed by the container and its version. `None` records a file
-/// with no preview member in it, so a container this reader has no answer for is not
-/// opened again on every hover.
+/// Size cache keyed by `DimensionKey`; `None` memoizes "no preview member / unreadable
+/// container" so a container this reader has no answer for is not re-opened every hover.
 type DimensionCache = crate::cache::BoundedCache<DimensionKey, Option<(u32, u32)>>;
 
+/// Lazy LRU cache of measured container sizes; cleared by `clear_dimensions` on away flush.
 static DIMENSIONS: Lazy<Mutex<DimensionCache>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(DIMENSION_CACHE_MAX_ENTRIES)));
 
-/// Give the held sizes back, which is what the away timer asks for (see `app::away_flush`): the
-/// next container is opened and read again.
+/// Drop every held size; called by the away flush
+/// (`src/app/away_flush.rs::flush_the_caches`) so the next hover re-opens and re-measures
+/// each container.
 pub(crate) fn clear_dimensions() {
     if let Ok(mut cache) = DIMENSIONS.lock() {
         cache.clear();
     }
 }
 
-/// The size of the picture `path` holds a preview of.
+/// Size `(width, height)` of the picture `path` holds a preview of, read from the member
+/// header (`probe_dimensions`) and cached per `DimensionKey` (including `None`).
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let key = dimension_key(path);
     if let Ok(mut cache) = DIMENSIONS.lock() {
@@ -111,8 +102,11 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     dimensions
 }
 
-/// The picture `path` holds, decoded into `width` by `height` and handed back as BGRA,
-/// top down, the way every frame in this app is composed.
+/// Decode `path`'s preview member into a `width` × `height` BGRA frame, top-down, 4
+/// bytes/pixel (`src/ui/preview_window/picture_resize.rs::resize_picture_to_bgra`).
+/// CONTRACT: `width == 0 || height == 0` -> `None`; member bytes decoded under
+/// `image_decode_limits()` (`max_alloc = decode_budget_bytes()`); any zip/read/decode
+/// failure -> `None`.
 pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
@@ -133,7 +127,8 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     ))
 }
 
-/// The size the picture is stored at, read from the picture's own header.
+/// Picture size from the member's own header (`image::ImageReader::into_dimensions`),
+/// without decoding pixels. Reads at most `DIMENSION_PROBE_BYTES` inflated header bytes.
 fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
     let mut archive = ZipArchive::new(File::open(path).ok()?).ok()?;
     let index = preview_member(&mut archive)?;
@@ -150,14 +145,15 @@ fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
     reader.into_dimensions().ok()
 }
 
-/// The member a container's preview is read from: the name of the greatest worth that
-/// this container holds.
+/// Index of the highest-priority preview member present in `archive`, per
+/// `PREVIEW_MEMBERS` order; `None` when none of those names is present.
 ///
-/// The names are asked in their own order rather than the container's, because the
-/// order a container writes its members in is its own business: an OpenRaster file
-/// that holds its thumbnail before its merged image — which is what writing the names
-/// alphabetically comes to — is a document whose preview would otherwise be the
-/// thumbnail rather than the document.
+/// ORDER: names are asked in `PREVIEW_MEMBERS` order, not archive order — an OpenRaster
+/// zip written alphabetically lists `Thumbnails/...` before `mergedimage.png`, and name
+/// order keeps the flattened document the one decoded.
+/// GOTCHA: `by_index_raw` reads only the central-directory name (no decompression); match
+/// is ASCII case-insensitive; for duplicate names the first archive index for a candidate
+/// wins.
 fn preview_member(archive: &mut ZipArchive<File>) -> Option<usize> {
     let count = archive.len();
 
@@ -177,9 +173,11 @@ fn preview_member(archive: &mut ZipArchive<File>) -> Option<usize> {
     None
 }
 
-/// A member's bytes, read under the decode budget the rest of this app reads files
-/// under: what a member declares is what it may ask for, and a member that declares
-/// more than a hover may hold is one that is not read at all.
+/// Inflate one member into memory, capped by `decode_budget_bytes()`.
+/// CONTRACT: declared `entry.size() > budget` -> `None` without inflating; actual
+/// inflated bytes are read via `take(budget + 1)` and re-checked `<= budget` (a zip
+/// header can understate the true size), so an oversized or dishonest member yields `None`
+/// after at most `budget + 1` bytes.
 fn member_bytes(archive: &mut ZipArchive<File>, index: usize) -> Option<Vec<u8>> {
     let entry = archive.by_index(index).ok()?;
     let budget = decode_budget_bytes();
@@ -194,9 +192,8 @@ fn member_bytes(archive: &mut ZipArchive<File>, index: usize) -> Option<Vec<u8>>
     (bytes.len() as u64 <= budget).then_some(bytes)
 }
 
-/// The container and the version of it a size is read from, read the way every other
-/// held value in this app is: what a file is, is its name as it is now, what it
-/// weighed, and when it was last written.
+/// Build the `DimensionKey` for `path`: path + `std::fs::metadata` version (`modified`,
+/// `len`); metadata failure gives `modified=None`, `len=0`.
 fn dimension_key(path: &Path) -> DimensionKey {
     let metadata = std::fs::metadata(path).ok();
 
@@ -209,8 +206,7 @@ fn dimension_key(path: &Path) -> DimensionKey {
     }
 }
 
-/// Record a size that has been read, so a container's table of contents is not walked
-/// again for every hover.
+/// Store a probed size (including `None`) under `key`; ignores a poisoned mutex.
 fn remember_dimensions(key: DimensionKey, dimensions: Option<(u32, u32)>) {
     if let Ok(mut cache) = DIMENSIONS.lock() {
         cache.insert(key, dimensions);
@@ -223,8 +219,8 @@ mod tests {
     use image::ImageEncoder;
     use std::io::Write;
 
-    /// A container holding the members named, in the order they are named, stored rather
-    /// than deflated: what these fixtures are asked is which member is chosen.
+    /// Write a stored (uncompressed) zip at `path` with `members` in the given order;
+    /// stored, not deflated, so fixtures exercise member selection only.
     fn write_container(path: &Path, members: &[(&str, Vec<u8>)]) {
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
@@ -252,9 +248,8 @@ mod tests {
         bytes
     }
 
-    /// The names are asked in the order they are worth reading rather than in the order the
-    /// container happens to write them in, and that order puts a flattened document ahead of
-    /// every thumbnail a container may hold beside it.
+    /// `PREVIEW_MEMBERS` order overrides zip entry order: `mergedimage.png` wins even when
+    /// another preview member is written first.
     #[test]
     fn reads_the_document_rather_than_the_thumbnail() {
         let path = std::env::temp_dir().join("rust-hover-preview-container-order");
@@ -276,9 +271,8 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// A container holding nothing but the thumbnail its application wrote for a file
-    /// manager is read for that: a small picture of the right drawing is a preview where
-    /// none at all would otherwise be.
+    /// A container holding only `QuickLook/Thumbnail.png` still reports its size (a
+    /// thumbnail beats no preview at all).
     #[test]
     fn reads_the_thumbnail_when_it_is_all_the_container_holds() {
         let path = std::env::temp_dir().join("rust-hover-preview-container-thumbnail");

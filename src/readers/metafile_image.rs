@@ -1,28 +1,18 @@
-//! Windows metafiles, played by the drawing layer the system already has.
+//! WMF/EMF metafile preview: GDI `PlayEnhMetaFile` replays the records into this app's own
+//! DIB surface; no decoder is carried.
 //!
-//! A `.wmf` and an `.emf` are not pictures: they are lists of drawing records, and what
-//! turns one into pixels is a device context that plays them back. Windows ships that
-//! player, so nothing is rasterized on this side and no decoder is carried for the
-//! format: `PlayEnhMetaFile` draws the records into any device context, and a memory
-//! context holding one of this app's own DIB sections is one. The drawing is therefore
-//! replayed at the size the preview is shown at, which is what makes a metafile sharp at
-//! any size the display has rather than only at its own.
+//! Records are data handed to the OS drawing layer, not code: `PlayEnhMetaFile` draws them
+//! into a memory DC holding a top-down 32-bit DIB section (`Surface`), mapped into the
+//! preview's target `RECT`. The replay is therefore at the preview's box, never at a canvas
+//! size the file names.
 //!
-//! This is also how the metafile an encapsulated PostScript file carries is drawn: a
-//! Windows `.eps` keeps one in place of a picture, and what it keeps is the same records
-//! (see `eps_image`), handed here as bytes rather than as a file.
+//! INVARIANT: a metafile carries no alpha. Each frame is played twice, over black (0x00)
+//! and over white (0xff); `recover` derives coverage from the difference and un-mixes the
+//! colour from the white-page play, yielding straight-alpha BGRA for the preview compositor.
 //!
-//! Two plays are made for every frame, over a black page and over a white one, because a
-//! metafile says nothing about what it did not paint: what the two plays agree on is what
-//! the drawing put there, and what they differ by is how much of the page it left alone.
-//! That is what recovers the coverage a device context never writes — the drawing layer
-//! has no alpha to give — and it is what lets a preview of a drawing stand on whatever
-//! the tray says is behind it, exactly as a picture's transparency does.
-//!
-//! The records of a metafile are data this app hands to the drawing layer rather than
-//! code it runs, and the box they are played into is the one the layout planned, which is
-//! what keeps a file from asking for a canvas of its own choosing: a drawing is drawn at
-//! the size of the preview and never at the size it names.
+//! An `.eps` keeps an embedded metafile preview of the same records;
+//! `src/readers/eps_image.rs` hands those bytes to `records_dimensions`/`draw_records`
+//! rather than to a file path.
 
 use crate::config::config::read_within_budget;
 use std::path::Path;
@@ -36,20 +26,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::DataExchange::{SetWinMetaFileBits, METAFILEPICT};
 
-/// What a placeable metafile opens with: the key, the drawing's bounds in twips, and how
-/// many twips its writer counted to the inch. It is the only place an old-style `.wmf`
-/// says how large its drawing is — the metafile records themselves say nothing about the
-/// page they are on — and a file that was written without it is measured by the drawing
-/// layer instead, which works the bounds out from the records.
+/// `METAHEADER`/placeable (Aldus) header key at byte offset 0 of an old-style WMF.
+/// GOTCHA: the placeable header is the only size declaration a `.wmf` carries; without it
+/// `measure` falls back to `Drawing::bounds` (bounds computed by the drawing layer).
 const PLACEABLE_KEY: u32 = 0x9AC6_CDD7;
+/// UNIT: bytes; full placeable header length (key, bbox, twips-per-inch, checksum).
 const PLACEABLE_BYTES: usize = 22;
+/// UNIT: twips per inch assumed when the placeable header's `inch` field is 0.
 const DEFAULT_TWIPS: u32 = 1440;
-/// The inches a DIP is, which is what a preview is measured in.
+/// UNIT: DIPs per inch (96); preview sizes and every dimension in this module are in DIPs.
 const DIP_DPI: u32 = 96;
-/// What an enhanced metafile opens with, which is the same window on both ends of it.
+/// UNIT: bytes; minimum length `is_enhanced` requires (88 = `ENHMETAHEADER` through
+/// `szlMillimeters`) before reading `iType` (offset 0) and `dSignature` (offset 40).
 const ENHANCED_HEADER: usize = 88;
 
-/// Whether the file is named as one of Windows' two metafiles.
+/// Whether `path` has a `.wmf` or `.emf` extension, ASCII case-insensitive.
 pub fn is_metafile_name(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -57,16 +48,16 @@ pub fn is_metafile_name(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The size of a drawing that is already in memory, which is where an `.eps` keeps one.
+/// Drawing size in DIPs of metafile records already in memory (where an `.eps` keeps them).
+/// XREF: `src/readers/eps_image.rs::dimensions`.
 pub fn records_dimensions(records: &[u8]) -> Option<(u32, u32)> {
     measure(records)
 }
 
-/// Whether those bytes open as one of the two metafiles.
+/// Whether unlabelled `records` (e.g. an EPS preview) open as a WMF or EMF metafile.
 ///
-/// A preview inside a container or a comment block carries no label saying which of the
-/// two kinds it is, so the picture itself is asked: an enhanced metafile says so twice
-/// over, and the older form opens with the header every one of them begins with.
+/// CONTRACT: true for an enhanced metafile (`is_enhanced`), a placeable WMF header
+/// (`Placeable::read`), or a bare WMF `METAHEADER` shape below.
 pub fn is_metafile_records(records: &[u8]) -> bool {
     if is_enhanced(records) {
         return true;
@@ -75,27 +66,29 @@ pub fn is_metafile_records(records: &[u8]) -> bool {
         return true;
     }
 
-    // A type of zero or one and a header of nine words, which is what a picture will not
-    // begin with whatever it is a picture of.
+    // CONTRACT: WMF `METAHEADER`: `mtType` 0 or 1 in bytes 0..2 and `mtHeaderSize` 9 words
+    // (`0x0009`) in bytes 2..4; an image format other than WMF does not start this way.
     matches!(records.get(..4), Some([0 | 1, 0x00, 0x09, 0x00]))
 }
 
-/// The size the drawing asks to be shown at.
+/// Drawing size in DIPs from the file bytes: placeable header first, else EMF bounds.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let bytes = read_within_budget(path)?;
 
     measure(&bytes)
 }
 
-/// The drawing played into a frame of this box, as BGRA with the coverage the plays
-/// recover.
+/// Decode the drawing into a `width` x `height` frame: straight-alpha BGRA, top-down, `width *
+/// height * 4` bytes, alpha = coverage recovered by the two plays (`recover`).
+/// CONTRACT: `None` for a zero dimension, over the decode budget, or an unopenable metafile.
 pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     let bytes = read_within_budget(path)?;
 
     draw_records(&bytes, width, height)
 }
 
-/// The same for a drawing that is already in memory, which is where an `.eps` keeps one.
+/// Decode metafile records already in memory (an `.eps` preview) into a `width` x `height`
+/// frame; same contract as `decode`.
 pub fn draw_records(records: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
@@ -107,7 +100,10 @@ pub fn draw_records(records: &[u8], width: u32, height: u32) -> Option<Vec<u8>> 
     drawing.play(width, height)
 }
 
-/// Peak allocation for `play`: 2 DIB sections (dark + light) + 1 output BGRA `Vec<u8>` = 12 B/px.
+/// Budget check for `draw_records`: peak allocation for `play` is 2 DIB sections (dark +
+/// light) + 1 output BGRA `Vec<u8>` = 12 B/px.
+/// UNIT: bytes; returns the checked byte count, or `None` when it exceeds `budget` (or does not
+/// fit `usize`).
 fn metafile_frame_within_budget(width: u32, height: u32, budget: u64) -> Option<usize> {
     let bytes = u64::from(width)
         .checked_mul(u64::from(height))?
@@ -115,8 +111,9 @@ fn metafile_frame_within_budget(width: u32, height: u32, budget: u64) -> Option<
     (bytes <= budget).then_some(usize::try_from(bytes).ok()?)
 }
 
-/// The size of the drawing those bytes hold: what its writer declared, where it declared
-/// it, and otherwise what the drawing layer worked out from the records.
+/// Drawing size in DIPs from metafile bytes: placeable header (`Placeable::size`) when
+/// present; otherwise open via `Drawing` and read `ENHMETAHEADER::rclBounds`
+/// (`Drawing::bounds`).
 fn measure(records: &[u8]) -> Option<(u32, u32)> {
     if let Some(placeable) = Placeable::read(records) {
         return Some(placeable.size());
@@ -126,8 +123,8 @@ fn measure(records: &[u8]) -> Option<(u32, u32)> {
     drawing.bounds()
 }
 
-/// What a placeable metafile declares before its records begin: the drawing's bounds in
-/// the writer's own units, and how many of them it counted to the inch.
+/// Decoded placeable WMF header: drawing bounds in the writer's own units, and units per inch
+/// (`twips`; `DEFAULT_TWIPS` when the header's `inch` field is 0).
 #[derive(Clone, Copy)]
 struct Placeable {
     width: i32,
@@ -152,7 +149,7 @@ impl Placeable {
         })
     }
 
-    /// The same bounds in the DIPs a preview is measured in.
+    /// Bounds converted to DIPs: `units * DIP_DPI / twips`, integer truncation, minimum 1.
     fn size(&self) -> (u32, u32) {
         let to_pixels =
             |units: i32| (units as i64 * DIP_DPI as i64 / self.twips.max(1) as i64).max(1) as u32;
@@ -161,13 +158,12 @@ impl Placeable {
     }
 }
 
-/// One drawing, opened from the bytes a file or a container handed over.
+/// An opened drawing handle (`HENHMETAFILE`), owned until dropped.
 ///
-/// A `.wmf` is not what the drawing layer plays: the enhanced form is, and Windows
-/// converts one into the other, which is also what works the bounds out for an old file
-/// that never declared them. A placeable header is stripped first, because only the
-/// records behind it are a metafile, and what it declared is passed along as the mapping
-/// the drawing is to be read with — the header's own answer to how much paper it wants.
+/// `open` wraps enhanced bytes with `SetEnhMetaFileBits`; old-style WMF is converted to EMF
+/// by `SetWinMetaFileBits`, which also computes bounds when no placeable header declared
+/// them. A placeable header is stripped before conversion; its declared bounds are passed as
+/// the `METAFILEPICT` mapping (`MM_ANISOTROPIC`).
 struct Drawing {
     handle: HENHMETAFILE,
 }
@@ -179,10 +175,8 @@ impl Drawing {
         let handle = if is_enhanced(records) {
             unsafe { SetEnhMetaFileBits(records) }
         } else {
-            // What the header declared is passed along as the mapping the drawing is to
-            // be read with — the writer's own answer to how much paper it wants — and
-            // only the records behind it are handed over, because a metafile is what
-            // follows the header rather than what includes it.
+            // GOTCHA: only the bytes after the 22-byte placeable header are metafile bits;
+            // the header's bbox becomes the METAFILEPICT extents (writer units, anisotropic).
             let mapping = placeable.map(|placeable| METAFILEPICT {
                 mm: MM_ANISOTROPIC.0,
                 xExt: placeable.width,
@@ -204,8 +198,9 @@ impl Drawing {
         Some(Self { handle })
     }
 
-    /// The drawing's own bounds in the units its reference device used, which is what the
-    /// layer reports for a file that declared nothing.
+    /// Bounds from `ENHMETAHEADER::rclBounds`; used when no placeable header was read.
+    /// UNIT: `rclBounds` is inclusive right/bottom in reference-device units;
+    /// `bounds_from_rect` adds +1 per axis. `None` when `GetEnhMetaFileHeader` returns 0.
     fn bounds(&self) -> Option<(u32, u32)> {
         let mut header = ENHMETAHEADER::default();
         let size = unsafe {
@@ -228,8 +223,7 @@ impl Drawing {
         )
     }
 
-    /// The drawing played twice, once over black and once over white, and the frames
-    /// compared for what it painted.
+    /// Play the drawing into two washed surfaces (0x00 black, 0xff white) and run `recover`.
     fn play(&self, width: u32, height: u32) -> Option<Vec<u8>> {
         let dark = Surface::create(width, height, 0x00)?;
         let light = Surface::create(width, height, 0xff)?;
@@ -243,17 +237,16 @@ impl Drawing {
 
 impl Drop for Drawing {
     fn drop(&mut self) {
+        // SAFETY: `handle` is a live `HENHMETAFILE` from `open` (null rejected), deleted once here.
         unsafe {
             let _ = DeleteEnhMetaFile(self.handle);
         }
     }
 }
 
-/// Whether those bytes are an enhanced metafile rather than an old-style one.
-///
-/// The two places one says so are the record it opens with — a header and nothing else —
-/// and the signature it spells out inside that header, which is the bytes of the word
-/// `EMF` behind a space.
+/// Whether `records` are an enhanced metafile (EMF).
+/// CONTRACT: length >= `ENHANCED_HEADER`, record type `iType == 1` (`EMR_HEADER`) at offset 0,
+/// and `dSignature` at offset 40 == `" EMF"` (`0x464D_4520`, little-endian).
 fn is_enhanced(records: &[u8]) -> bool {
     if records.len() < ENHANCED_HEADER {
         return false;
@@ -271,14 +264,14 @@ fn is_enhanced(records: &[u8]) -> bool {
     word(0) == 1 && word(40) == 0x464D_4520
 }
 
-/// The colours the two plays agree on and the coverage they differ by.
+/// Recover a straight-alpha BGRA frame from the black-page (`dark`) and white-page (`light`)
+/// plays.
 ///
-/// A pixel the drawing painted is the same colour over either page, so the two plays agree
-/// there and the pixel is opaque. A pixel it left alone is the page itself, so the two
-/// plays are a whole page apart — and what lies between them is how much of the page the
-/// drawing covered, which is the alpha a device context never had to give. The colour is
-/// then the one the white page was painted with, taken back out of the page it was mixed
-/// with.
+/// INVARIANT: per channel coverage is `255 - (light - dark)`; `alpha` is the mean of the
+/// three channels. Fully painted pixels match in both plays (`alpha` 255); unpainted pixels
+/// differ by the whole page (`alpha` 0). Colour is un-mixed from the white play:
+/// `(light - (255 - alpha)) * 255 / alpha` (0 when `alpha == 0`).
+/// CONTRACT: both inputs are same-size BGRA slices; output is `dark.len()` bytes.
 fn recover(dark: &[u8], light: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(dark.len());
 
@@ -308,8 +301,10 @@ fn recover(dark: &[u8], light: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// A page of the drawing layer's making: a memory context with a top-down 32-bit DIB
-/// section selected, whose bits are the frame it is drawn into.
+/// One play surface: a memory DC with a top-down 32-bit `BI_RGB` DIB section selected.
+/// UNIT: DIB memory is BGRA (B,G,R,X); `biHeight = -height` makes it top-down; `bits` points
+/// to `width * height * 4` bytes owned by the DIB, valid until `Drop` deletes it.
+/// INVARIANT: `bits` is non-null (checked in `create`).
 struct Surface {
     dc: windows::Win32::Graphics::Gdi::HDC,
     bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
@@ -320,8 +315,7 @@ struct Surface {
 }
 
 impl Surface {
-    /// A page of this size, washed in one value before anything is drawn on it: black and
-    /// white are the two the coverage is read from.
+    /// Create a `width` x `height` surface washed to `wash` (0x00 black, 0xff white).
     fn create(width: u32, height: u32, wash: u8) -> Option<Self> {
         let dc = unsafe { CreateCompatibleDC(None) };
         if dc.0.is_null() {
@@ -374,9 +368,10 @@ impl Surface {
         Some(surface)
     }
 
-    /// The page before anything is drawn on it, with the alpha a frame is read as.
+    /// Fill every pixel with `[value, value, value, 0xff]` (BGRA).
     fn wash(&self, value: u8) {
         let count = self.width as usize * self.height as usize;
+        // SAFETY: `bits` is non-null and owns `width * height * 4` bytes (Surface INVARIANT).
         let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, count * 4) };
 
         for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -384,8 +379,9 @@ impl Surface {
         }
     }
 
-    /// The records played onto the page, at the size of the page: what is drawn is the
-    /// whole of the drawing inside this box rather than a corner of it.
+    /// Play `drawing` onto the whole surface.
+    /// GOTCHA: `SetBkMode(TRANSPARENT)` stops text/hatch background fills; the target `RECT`
+    /// `[0, 0, width, height]` maps the whole drawing into this box, not a corner of it.
     fn play(&self, drawing: HENHMETAFILE) {
         let target = RECT {
             left: 0,
@@ -400,14 +396,19 @@ impl Surface {
         }
     }
 
+    /// View the surface's raw pixels: `width * height * 4` bytes, top-down B,G,R,X.
     fn pixels(&self) -> &[u8] {
         let count = self.width as usize * self.height as usize;
 
+        // SAFETY: `bits` is non-null and owns `width * height * 4` bytes (Surface INVARIANT).
         unsafe { std::slice::from_raw_parts(self.bits, count * 4) }
     }
 }
 
-/// Checked EMF bounds calculation in `i64` to prevent `i32` overflow on malformed headers.
+/// EMF `rclBounds` (inclusive right/bottom) to `(width, height)`.
+/// UNIT: `+1` because `rclBounds` is inclusive (Win32 `RECT` is exclusive); `i64`
+/// intermediates prevent `i32` overflow on malformed `i32::MIN..=i32::MAX` bounds; rejects
+/// non-positive sizes and values exceeding `u32`.
 fn bounds_from_rect(left: i32, top: i32, right: i32, bottom: i32) -> Option<(u32, u32)> {
     let width = i64::from(right) - i64::from(left) + 1;
     let height = i64::from(bottom) - i64::from(top) + 1;
@@ -420,6 +421,9 @@ fn bounds_from_rect(left: i32, top: i32, right: i32, bottom: i32) -> Option<(u32
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        // ORDER: restore the previous bitmap before deleting the DIB and the DC; a bitmap
+        // selected into a DC cannot be deleted (`DeleteObject` fails).
+        // SAFETY: handles came from `create`/`SelectObject` on this DC and are released once.
         unsafe {
             let _ = SelectObject(self.dc, self.previous);
             let _ = DeleteObject(self.bitmap);
@@ -436,16 +440,16 @@ mod tests {
     fn emf_bounds_reject_i32_overflow_and_inverted_rects() {
         assert_eq!(bounds_from_rect(0, 0, 99, 49), Some((100, 50)));
         assert_eq!(bounds_from_rect(10, 10, 9, 20), None);
-        // i32::MAX - i32::MIN + 1 == 2^32, which exceeds u32::MAX and would overflow i32.
+        // UNIT: i32::MAX - i32::MIN + 1 == 2^32 > u32::MAX; overflows i32 if not widened.
         assert_eq!(bounds_from_rect(i32::MIN, 0, i32::MAX, 10), None);
         assert_eq!(bounds_from_rect(0, i32::MIN, 10, i32::MAX), None);
     }
 
     #[test]
     fn metafile_budget_accounts_for_3x_peak_allocation() {
-        // 10x10x12 = 1200 bytes (2 DIBs + 1 Vec<u8>)
+        // UNIT: 10 * 10 * 12 = 1200 bytes (2 DIBs + 1 output Vec<u8>).
         assert_eq!(metafile_frame_within_budget(10, 10, 1200), Some(1200));
-        // 10x10x4 = 400 would pass 1x check, but must fail 3x peak budget of 1199
+        // UNIT: 10 * 10 * 4 = 400 passes a 1x check but exceeds the 3x peak budget 1199.
         assert_eq!(metafile_frame_within_budget(10, 10, 1199), None);
         assert_eq!(
             metafile_frame_within_budget(u32::MAX, u32::MAX, u64::MAX),

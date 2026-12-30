@@ -1,30 +1,26 @@
-//! Encapsulated PostScript, read for the picture the file carries of itself.
+//! Encapsulated PostScript (`.eps`) preview extraction: reads only the preview embedded in the
+//! file, never interprets PostScript.
 //!
-//! An `.eps` is a PostScript program, and this app has no PostScript interpreter: nothing
-//! here parses, evaluates or runs any of it. What is read is the preview a writer leaves
-//! inside the file on purpose — for on-screen display, which is the whole reason the
-//! format carries one — and there are two shapes it comes in.
+//! Two shapes, tried in order by `preview`:
+//! - DOS EPS binary container (`container_preview`): starts with `WINDOWS_SIGNATURE`; the 30-byte
+//!   header (`WINDOWS_HEADER`) holds little-endian u32 offset/length pairs for the PostScript
+//!   program (4/8), a WMF metafile preview (12/16) and a TIFF preview (20/24), plus a 2-byte
+//!   checksum at 28. The metafile section is preferred over TIFF; either may be absent.
+//! - Comment block (`comment_preview`): hex lines after `%BeginPreview` (also matches the DSC
+//!   spelling `%%BeginPreview`) up to `%EndPreview` or a non-hex line.
 //!
-//! A Windows file is a container: it opens with a signature no PostScript file does, and
-//! behind it a header naming where the program starts and how long it is, and where two
-//! previews of it may be — a Windows metafile and a TIFF, either of which may be missing.
-//! A Mac file keeps its preview in the comment block the format already has, between
-//! `%BeginPreview` and `%EndPreview`, written out as hexadecimal.
+//! Preview kind (`preview_kind`): metafile records
+//! (`src/readers/metafile_image.rs::is_metafile_records`, replayed at any target size) take
+//! precedence over a TIFF picture
+//! (`II*\0` / `MM\0*`), which goes to the `image` crate (`picture_frame`) or, for one shape it
+//! rejects, to `Palette` (`palette_frame`).
 //!
-//! What either of them holds is a picture of one of two kinds: a metafile, which the
-//! drawing layer replays and which is therefore sharp at any size the preview is shown at
-//! (`metafile_image`), or a picture, decoded by the decoder every other picture in this app
-//! is decoded by. Both are preferred in that order where a file carries both, because a
-//! metafile is the drawing rather than a picture of it.
+//! GOTCHA: the TIFF shape decoded here rather than by `image` is an 8-bit palette index
+//! (photometric 3) with an optional second 8-bit alpha sample, uncompressed or PackBits; the
+//! `image` decoder rejects palette TIFFs that carry an alpha sample.
 //!
-//! One shape of picture is read here rather than by that decoder: a colour table with an
-//! alpha sample beside its index is what a document written from Photoshop carries, and it
-//! is a shape the decoder turns down whole — so the table is looked up and the alpha kept
-//! on this side, and every other shape of picture is the decoder's business as it was.
-//!
-//! A file with neither is a program and nothing else, which is what a plotting tool, a
-//! typesetting tool, a converter or a newer Illustrator writes: those are answered with
-//! no preview, like any other file this app has no reader for.
+//! A file with neither preview section (plain PostScript from plotting/typesetting tools,
+//! converters, newer Illustrator) yields `None`, like any format without a reader.
 
 use crate::config::config::{decode_budget_bytes, frame_bytes_within_budget, image_decode_limits};
 use crate::readers::metafile_image;
@@ -35,21 +31,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// What a Windows container opens with, which nothing else in the format begins with.
+/// DOS EPS binary header magic; plain PostScript files never start with it.
 const WINDOWS_SIGNATURE: [u8; 4] = [0xC5, 0xD0, 0xD3, 0xC6];
-/// Its header: the signature, three pairs of offsets and lengths — the program, a
-/// metafile preview, a TIFF preview — and a checksum.
+/// DOS EPS header size and field layout (offsets in bytes; offsets/lengths are little-endian u32):
+/// magic 0..4, PostScript 4..12, WMF preview 12..20, TIFF preview 20..28, checksum 28..30.
 const WINDOWS_HEADER: usize = 30;
-/// How far into a file its comment block is looked through. The block sits at the top of
-/// the program, so what is scanned is the head of the file rather than the file.
+/// Max bytes read from the file head to find and parse a `%BeginPreview` comment block (1 MiB).
+/// UNIT: bytes; the block sits at the top of the PostScript program.
 const COMMENT_PROBE_BYTES: usize = 1 << 20;
+/// DSC preview-block markers; `PREVIEW_BEGIN` is searched as a substring (so `%%BeginPreview`
+/// matches) and `PREVIEW_END` is matched after one optional `%` is stripped.
 const PREVIEW_BEGIN: &[u8] = b"%BeginPreview";
 const PREVIEW_END: &[u8] = b"%EndPreview";
 
-/// Entries the size cache holds before it is emptied.
+/// Capacity of `DIMENSIONS`; `BoundedCache::insert` evicts the LRU entry when full.
 const DIMENSION_CACHE_MAX_ENTRIES: usize = 512;
 
-/// What a size is only valid for: the file, and the version of it the size was read from.
+/// Cache key for a measured preview size: path, mtime and byte length (a rewrite changes it).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct DimensionKey {
     path: PathBuf,
@@ -57,23 +55,23 @@ struct DimensionKey {
     len: u64,
 }
 
-/// A preview's size, keyed by the file and its version. `None` records a file with no
-/// preview in it, so a program that carries none is not looked through again on every
-/// hover.
+/// Preview sizes memoized by `DimensionKey`; `None` caches "no preview" so a preview-less `.eps` is
+/// not re-probed on every hover.
 type DimensionCache = crate::cache::BoundedCache<DimensionKey, Option<(u32, u32)>>;
 
 static DIMENSIONS: Lazy<Mutex<DimensionCache>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(DIMENSION_CACHE_MAX_ENTRIES)));
 
-/// Give the held sizes back, which is what the away timer asks for (see `app::away_flush`): the
-/// next program is looked through again.
+/// Clear the size cache; called by the away flush (`src/app/away_flush.rs::flush_the_caches`).
+/// Next hover re-probes the file.
 pub(crate) fn clear_dimensions() {
     if let Ok(mut cache) = DIMENSIONS.lock() {
         cache.clear();
     }
 }
 
-/// The size of the picture `path` carries a preview of.
+/// Size `(width, height)` the preview embedded in `path` declares, from cache or probed fresh.
+/// CONTRACT: both hits and `None` (no preview) are memoized in `DIMENSIONS` under `dimension_key`.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let key = dimension_key(path);
     if let Ok(mut cache) = DIMENSIONS.lock() {
@@ -88,8 +86,9 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     dimensions
 }
 
-/// The preview `path` carries, drawn into `width` by `height` and handed back as BGRA,
-/// top down, the way every frame in this app is composed.
+/// Draw the embedded preview of `path` into `width` x `height`, returned as top-down BGRA
+/// (4 bytes/pixel: B, G, R, A).
+/// CONTRACT: `None` if either dimension is 0, no preview is present, or decode/resample fails.
 pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
@@ -100,7 +99,8 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     draw(&preview, width, height)
 }
 
-/// The size the preview is of.
+/// Uncached size measurement: metafile record bounds (`metafile_image::records_dimensions`) or the
+/// picture header (`picture_dimensions`).
 fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
     let preview = preview(path)?;
 
@@ -110,24 +110,21 @@ fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
     }
 }
 
-/// The preview a file carries, whichever of the two shapes it is in and whichever of the
-/// two kinds it holds.
-///
-/// The file is read for what it declares rather than whole: a Windows container says where
-/// its previews are and how long each is, so what is read is the header and then the one
-/// preview, and a file that is not a container at all is given up on after its first four
-/// bytes — which is what keeps a hover onto a `.wmf` from reading a file this reader has
-/// nothing to say about.
+/// Embedded preview of `path`: `container_preview` (metafile section, then TIFF) or, failing that,
+/// `comment_preview` (hex block).
+/// CONTRACT: container path reads the 30-byte DOS header plus one section; the comment path reads at
+/// most `COMMENT_PROBE_BYTES` from the file head.
 fn preview(path: &Path) -> Option<Preview> {
     container_preview(path).or_else(|| comment_preview(path))
 }
 
-/// What the Windows container behind the signature names, if it names a preview at all.
-///
-/// The offsets and lengths are the file's own claim about itself, so each one is measured
-/// against the file's length and against the budget before it is used: a header that
-/// points past the end of the file, or that claims more bytes than a hover may hold, is
-/// answered with no preview rather than with a read of whatever happens to lie there.
+/// Windows container preview: WMF metafile section (offset field 12, length field 16) first, then
+/// TIFF section (offset 20, length 24); `None` if the signature does not match or no valid section
+/// is named.
+/// CONTRACT: each offset/length is validated before use: `size != 0`, `size <= decode_budget_bytes()`,
+/// `at + size <= file length` (checked add); a header pointing past EOF or over budget yields no
+/// preview, never a read at that offset. A present-but-invalid metafile section falls through to
+/// the TIFF section.
 fn container_preview(path: &Path) -> Option<Preview> {
     let mut file = File::open(path).ok()?;
     let mut header = [0u8; WINDOWS_HEADER];
@@ -162,13 +159,11 @@ fn container_preview(path: &Path) -> Option<Preview> {
     section(20, 24).map(Preview::Picture)
 }
 
-/// The preview the comment block carries, which is the hexadecimal one a Mac writer
-/// leaves there.
-///
-/// The lines after `%BeginPreview` are hex digits behind a comment marker — except the
-/// last of them, which is written without one often enough that a reader has to allow for
-/// it: what ends the block is the marker that closes it, or a line that is not hex at
-/// all, whichever comes first.
+/// Hex comment-block preview (Mac writer): skip the `%BeginPreview:` header line, then collect hex
+/// lines until one starts with `%EndPreview` or is not all ASCII hex digits.
+/// CONTRACT: an optional leading `%` and trailing `\r` are stripped from each line, blank lines
+/// are skipped, an odd trailing hex digit is ignored (`as_chunks::<2>`). Returns `None` if no
+/// `%BeginPreview` is in the probed head or `preview_kind` does not recognize the bytes.
 fn comment_preview(path: &Path) -> Option<Preview> {
     let mut head = Vec::new();
     File::open(path)
@@ -180,10 +175,8 @@ fn comment_preview(path: &Path) -> Option<Preview> {
     let head = &head[..];
     let start = find(head, PREVIEW_BEGIN)? + PREVIEW_BEGIN.len();
 
-    // The digits behind the marker are the picture's shape — a width, a height, the bits a
-    // pixel takes, and the lines of hex that follow — but what is read here is the picture
-    // itself rather than the shape written down for it, so the line is stepped over and
-    // the hex behind it taken.
+    // The `%BeginPreview:` header line carries the preview's claimed width/height/bits/line count;
+    // it is stepped over and only the hex payload after it is used.
     let mut lines = head[start..].split(|byte| *byte == b'\n');
     lines.next()?;
 
@@ -214,8 +207,8 @@ fn comment_preview(path: &Path) -> Option<Preview> {
     preview_kind(picture)
 }
 
-/// Which of the two kinds those bytes are, by what they open with: a preview is not
-/// labelled by the format, so the picture itself is asked.
+/// Classify raw preview bytes: metafile records (`metafile_image::is_metafile_records`) first, else
+/// a TIFF (`II*\0` or `MM\0*`); anything else -> `None` (the format carries no kind label).
 fn preview_kind(picture: Vec<u8>) -> Option<Preview> {
     if metafile_image::is_metafile_records(&picture) {
         return Some(Preview::Metafile(picture));
@@ -230,22 +223,20 @@ fn preview_kind(picture: Vec<u8>) -> Option<Preview> {
     is_tiff.then_some(Preview::Picture(picture))
 }
 
-/// The preview drawn into the box, whichever kind it is.
+/// Draw a preview into `width` x `height` (BGRA top-down): metafile records via
+/// `metafile_image::draw_records`, else `picture_frame` then `palette_frame`.
 fn draw(preview: &Preview, width: u32, height: u32) -> Option<Vec<u8>> {
     match preview {
         Preview::Metafile(records) => metafile_image::draw_records(records, width, height),
-        // The decoder has the first word on a picture, and the palette reader the second:
-        // a colour table with an alpha sample beside its index is a shape the decoder
-        // turns down whole, and it is one an EPS carries often enough to be read here.
+        // Decoder first; `palette_frame` only when it rejects the picture (palette + alpha TIFF).
         Preview::Picture(picture) => {
             picture_frame(picture, width, height).or_else(|| palette_frame(picture, width, height))
         }
     }
 }
 
-/// A picture decoded from memory and resampled into the box, which is what every preview
-/// made of a picture is: the same decoder, the same budget and the same frame the
-/// container previews are made in.
+/// Decode `bytes` with the `image` crate (`with_guessed_format`, `image_decode_limits()`) and
+/// resample to `width` x `height` through `frame_from`.
 fn picture_frame(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -256,18 +247,17 @@ fn picture_frame(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     frame_from(picture.to_rgba8(), width, height)
 }
 
-/// The picture a palette preview holds, read here because the decoder every other picture
-/// goes through will not read this shape at all — an eight-bit index into a colour table,
-/// with a sample of alpha beside it, is what a document written from Photoshop carries.
+/// Palette-TIFF path (`Palette::read` -> `Palette::picture` -> `frame_from`) for the shape the
+/// `image` decoder rejects: an 8-bit palette index with optional extra 8-bit alpha sample.
 fn palette_frame(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let palette = Palette::read(bytes)?;
 
     frame_from(palette.picture(bytes)?, width, height)
 }
 
-/// A picture in memory, resampled into the box and handed back as the frame this app
-/// composes in — the one ending every picture a preview carries goes through, whether the
-/// decoder read it or the palette reader did.
+/// Common tail for every picture preview: resize through
+/// `src/ui/preview_window/picture_resize.rs::resize_rgba_image` when the size differs, then RGBA ->
+/// BGRA in place (`src/ui/preview_window/pixels.rs::rgba_to_bgra_in_place`). Returns top-down BGRA.
 fn frame_from(picture: image::RgbaImage, width: u32, height: u32) -> Option<Vec<u8>> {
     let (source_width, source_height) = picture.dimensions();
     let mut pixels = if source_width != width || source_height != height {
@@ -279,44 +269,46 @@ fn frame_from(picture: image::RgbaImage, width: u32, height: u32) -> Option<Vec<
     Some(pixels)
 }
 
-/// The size a picture's own header declares.
+/// Picture dimensions from its header via `image::ImageReader::into_dimensions`; falls back to
+/// `Palette::read` for palette+alpha TIFFs the decoder cannot measure.
 fn picture_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
 
-    // A palette picture with an alpha sample is one the decoder cannot measure either, so
-    // what its own directory says is what is answered for it.
+    // Palette+alpha TIFF: the `image` decoder cannot measure it either; answer from its TIFF
+    // directory (`Palette::read`).
     reader
         .into_dimensions()
         .ok()
         .or_else(|| Palette::read(bytes).map(|palette| (palette.width, palette.height)))
 }
 
-/// The colour table a palette preview holds, and what the directory beside it says about
-/// the picture that indexes it.
+/// Palette-indexed TIFF preview: parsed directory fields plus the 8-bit colour table.
 ///
-/// A preview is not written by the reader that will show it: it is a picture a document's
-/// writer made to be shown small, and the shapes one comes in are few. What is read here
-/// is the one shape the decoder will not take — eight bits an index into a colour table,
-/// with eight bits of alpha beside it where the writer kept one, in strips — and everything
-/// else about it is refused, so a preview this reader does not understand is a file with
-/// no preview rather than a guess at one.
+/// CONTRACT (`Palette::read`): `II`/`MM` TIFF magic, version 42; photometric 3 (palette); all bits
+/// 8; samples 1..=2 (index + optional alpha); planar 1; predictor 1 (absent counts as 1);
+/// compression 1 (none) or 32773 (PackBits); `ExtraSamples` (338) present when samples == 2;
+/// `ColorMap` (320) exactly 768 entries;
+/// strips non-empty and within bounds. Anything else -> `None` (refuse, never guess).
 struct Palette {
     width: u32,
     height: u32,
-    /// The bytes a pixel takes: the index, and the alpha beside it where there is one.
+    /// Bytes per pixel: 1 (palette index) or 2 (index + alpha).
     samples: usize,
-    /// Whether the colour is premultiplied by that alpha, which is what a writer marking
-    /// the sample as associated means.
+    /// True when `ExtraSamples[0] == 1` (associated/premultiplied); `picture` un-premultiplies via
+    /// `back_out`.
     associated: bool,
+    /// TIFF Compression tag (259): `1` = none, `32773` = PackBits.
     compression: u32,
+    /// TIFF strips as `(offset, length)` pairs (tags 273/279).
     strips: Vec<(usize, usize)>,
-    /// The table, as the three hundred entries of eight bits a colour is looked up in.
+    /// 768 bytes: three runs of 256 8-bit entries (R at 0..256, G at 256..512, B at 512..768),
+    /// from the TIFF `ColorMap` u16 entries `>> 8`.
     table: Vec<u8>,
 }
 
-/// The two ways a directory writes the numbers in it.
+/// Byte order of the TIFF directory: `II` = little-endian, `MM` = big-endian.
 #[derive(Clone, Copy)]
 enum Order {
     Little,
@@ -344,8 +336,9 @@ impl Order {
     }
 }
 
-/// One directory entry's values, as the numbers they are: what fits inside the entry sits
-/// in it, and what does not is read from where the entry says it is.
+/// Decode `count` values of `size` bytes (`2` or `4`) from one 12-byte TIFF directory entry:
+/// values taking at most 4 bytes are inline at `entry + 8..entry + 12`; otherwise `entry + 8` is a
+/// u32 file offset to the values. `None` on out-of-bounds.
 fn entry_values(
     order: Order,
     bytes: &[u8],
@@ -373,8 +366,10 @@ fn entry_values(
 }
 
 impl Palette {
-    /// Read the directory, or refuse: every field this reader depends on has to be there
-    /// and has to say what a preview of this shape says.
+    /// Parse and validate the TIFF directory; `None` unless every field matches the contract on
+    /// `Palette`. Tags read: 256 width, 257 height, 258 bits, 259 compression, 262 photometric, 273
+    /// strip offsets, 277 samples, 279 strip lengths, 284 planar, 317 predictor, 320 color map, 338
+    /// extra samples; unknown tags and kinds other than 1/3/4 are skipped.
     fn read(bytes: &[u8]) -> Option<Self> {
         let order = match bytes.get(..2)? {
             b"II" => Order::Little,
@@ -436,14 +431,12 @@ impl Palette {
         if width == 0 || height == 0 || !(1..=2).contains(&samples) {
             return None;
         }
-        // A colour table is what makes this shape this shape, and an eight-bit index is
-        // what the table is looked up by.
+        // PhotometricInterpretation (262) must be 3 (palette-indexed).
         if photometric != Some(3) {
             return None;
         }
-        // A directory writes one depth for every sample where they are all the same depth,
-        // which is what a preview of this shape does, and a list has to describe every
-        // sample it names.
+        // BitsPerSample (258): every listed value must be 8; a multi-entry list must cover every
+        // sample (`bits.len() == 1` applies one depth to all samples).
         if bits.is_empty()
             || (bits.len() > 1 && bits.len() < samples)
             || bits.iter().any(|bits| *bits != 8)
@@ -457,8 +450,8 @@ impl Palette {
         if compression != 1 && compression != 32773 {
             return None;
         }
-        // The second sample is the alpha beside the index, and a sample the directory does
-        // not name as one is not read: what it holds has to be said rather than assumed.
+        // ExtraSamples (338) must be present when samples == 2; only value 1 (associated alpha)
+        // sets `associated`, anything else is treated as unassociated.
         if samples == 2 && extra.is_empty() {
             return None;
         }
@@ -487,16 +480,19 @@ impl Palette {
             associated: matches!(extra.first(), Some(1)),
             compression,
             strips,
-            // A table is written in sixteen bits a colour, and read here as the eight a
-            // frame is composed in.
+            // TIFF ColorMap entries are 16-bit (R run, G run, B run); keep the high byte.
             table: table.iter().map(|value| (value >> 8) as u8).collect(),
         })
     }
 
-    /// The picture the table indexes, assembled from the strips the directory names.
+    /// Assemble RGBA pixels from the strips: concatenate (or PackBits-expand) strips, read each
+    /// pixel's index and optional alpha, look up R/G/B at `idx`, `256+idx`, `512+idx`, and
+    /// un-premultiply when `associated`.
+    /// CONTRACT: `frame_bytes_within_budget(width, height, 4)` is checked before allocating; `None`
+    /// on budget reject, short data, or unsupported compression.
     fn picture(&self, bytes: &[u8]) -> Option<image::RgbaImage> {
-        // The canvas this builds is asked of the budget the rest of the app reads under
-        // before a byte of it is allocated, the way every other reader asks it.
+        // Budget-check the RGBA canvas (`width * height * 4`) before allocating, like every other
+        // reader.
         frame_bytes_within_budget(self.width, self.height, 4)?;
 
         let pixels = (self.width as usize).checked_mul(self.height as usize)?;
@@ -520,9 +516,7 @@ impl Palette {
 
         for index in 0..pixels {
             let at = index * self.samples;
-            // A table is written a colour at a time rather than a pixel at a time: every
-            // red in the table, then every green, then every blue — so the three that make
-            // one colour are a table's length apart from each other.
+            // ColorMap runs are channel-major: R at 0, G at +256, B at +512.
             let entry = data[at] as usize;
             let (mut red, mut green, mut blue) = (
                 self.table[entry],
@@ -531,9 +525,8 @@ impl Palette {
             );
             let alpha = if self.samples > 1 { data[at + 1] } else { 255 };
 
-            // An associated alpha is a colour already multiplied by it, and what a frame is
-            // composited from is the colour itself — while a pixel that is not there at all
-            // has no colour of its own to give back.
+            // Associated alpha is premultiplied: un-premultiply via `back_out`, with alpha == 0
+            // forced to RGB 0 instead of dividing by zero.
             if self.associated && alpha != 255 {
                 if alpha == 0 {
                     red = 0;
@@ -556,14 +549,16 @@ impl Palette {
     }
 }
 
-/// A colour taken back out of the alpha it was multiplied by.
+/// Un-premultiply one 8-bit colour channel: `min(255, colour * 255 / alpha)`.
+/// CONTRACT: `alpha != 0` (`picture` handles alpha == 0 before calling).
 fn back_out(colour: u8, alpha: u8) -> u8 {
     (colour as u32 * 255 / alpha as u32).min(255) as u8
 }
 
-/// A strip of PackBits, which is the one compression a preview of this shape is written
-/// with besides none at all: a count byte saying what the bytes behind it are, as it is in
-/// every PackBits row, over the whole strip rather than one row at a time.
+/// PackBits-decode one TIFF strip into `out` (compression 32773).
+/// CONTRACT: signed count byte: `0..=127` copies `count + 1` literal bytes; `-127..=-1` repeats the
+/// next byte `1 - count` times; `-128` is a no-op. Applied over the whole strip, not per row.
+/// `None` if a run is truncated.
 fn unpack_packbits(packed: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let mut at = 0;
     while at < packed.len() {
@@ -593,24 +588,23 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-/// Where a marker appears in those bytes.
+/// Byte offset of the first occurrence of `marker` in `bytes`.
 fn find(bytes: &[u8], marker: &[u8]) -> Option<usize> {
     bytes
         .windows(marker.len())
         .position(|window| window == marker)
 }
 
-/// The two kinds a preview comes in.
+/// Raw preview payload, classified by kind.
 enum Preview {
-    /// Drawing records, replayed by the drawing layer.
+    /// WMF/EMF drawing records, replayed by GDI (`src/readers/metafile_image.rs`).
     Metafile(Vec<u8>),
-    /// A picture, decoded by the decoder.
+    /// TIFF picture bytes, decoded by `image` or `Palette`.
     Picture(Vec<u8>),
 }
 
-/// The file and the version of it a size is read from, read the way every other held
-/// value in this app is: what a file is, is its name as it is now, what it weighed, and
-/// when it was last written.
+/// Build the cache key from the file's current path, mtime and length (missing metadata ->
+/// `None`/0).
 fn dimension_key(path: &Path) -> DimensionKey {
     let metadata = std::fs::metadata(path).ok();
 
@@ -623,8 +617,7 @@ fn dimension_key(path: &Path) -> DimensionKey {
     }
 }
 
-/// Record a size that has been read, so a program whose comment block has been looked
-/// through once is not looked through again for every hover.
+/// Insert a freshly probed size (including `None`) into `DIMENSIONS`; lock failure drops the write.
 fn remember_dimensions(key: DimensionKey, dimensions: Option<(u32, u32)>) {
     if let Ok(mut cache) = DIMENSIONS.lock() {
         cache.insert(key, dimensions);

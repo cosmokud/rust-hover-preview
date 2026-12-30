@@ -1,67 +1,54 @@
-//! JPEG XL, decoded by `jxl-oxide`: the reader for a machine whose Windows has no codec
-//! for one.
+//! Animated JPEG XL, decoded by `jxl-oxide`; still `.jxl` pictures go through `wic_image`, not
+//! this module.
 //!
-//! The codec Windows has for JPEG XL is not one Windows ships — it is the **JPEG XL
-//! Image Extension**, a Store package Windows 11 comes with and a Windows 10 machine
-//! usually has to be given — so the codec is still asked first (see `wic_image`) and what
-//! reaches this module is the `.jxl` it has no answer for. `jxl-oxide` answers that, and is
-//! a better fit than the codec would have been anyway: a JPEG XL file is not a picture, it
-//! is a sequence of frames in time, and a codec that reads one of them as a still has thrown
-//! away half of what the file is.
+//! `src/formats/head.rs::facts` classifies `.jxl` by signature (`begins_like_jxl`) and by the
+//! codestream image header's animation flag (`is_animated`). `Plays(Jxl)` routes to
+//! `src/ui/preview_window/animated.rs::load_animated_jxl`, which calls `animation` once for
+//! timing/size and then `Animation::keyframe` per keyframe. Still `.jxl` goes through
+//! `PictureCodec` -> `src/readers/wic_image.rs` (Windows JPEG XL Image Extension); no Windows
+//! codec is involved in the animated path.
 //!
-//! Whether a file is one picture or a sequence is not written anywhere a byte pattern can be
-//! read — the flag is in the codestream's own image header, behind whatever container boxes
-//! the file carries — so a `.jxl` whose name says nothing has to be opened before it can be
-//! said what it is. The size is in the same header, so both are answered from the first
-//! sixty-four kilobytes rather than from all of it; only the pixels need the whole codestream,
-//! and only the pixels are read under a hover's budget.
+//! The animation flag lives in the codestream image header, behind any container boxes, not in a
+//! byte pattern; `is_animated` feeds the file's opening (`HEADER_BYTES`) to a fresh `jxl-oxide`
+//! decoder. Only `animation` reads the whole file, under `read_within_budget`.
 //!
-//! The one thing in here that is not obvious from the signatures, and the one a future
-//! reader will get wrong, is the timing. **A frame's duration is in ticks, not in
-//! milliseconds** (see `ticks_to_ms`).
+//! GOTCHA: a frame's duration is in ticks, not milliseconds (see `ticks_to_ms`).
 
 use crate::config::config::{decode_budget_bytes, frame_bytes_within_budget, read_within_budget};
 use jxl_oxide::{AllocTracker, InitializeResult, JxlImage, NullCms, PixelFormat, Render};
 use std::io::Read;
 use std::path::Path;
 
-/// How much of a file is read to answer the two questions its header answers.
-///
-/// A container puts a signature, a box header and however much metadata the encoder
-/// chose to embed in front of the codestream, so this is generous rather than tight; it
-/// is still a fraction of a file, and a file whose header lies further back than this is
-/// answered with no preview rather than by reading all of it to find out.
+/// Maximum bytes read from a file's opening by `read_head`/`open_header`.
+/// UNIT: bytes, 64 KiB. A container may put metadata/boxes before the codestream; a header
+/// needing more than this answers `is_animated` false rather than reading the file in full.
 const HEADER_BYTES: u64 = 64 * 1024;
 
-/// The two bytes a bare codestream begins with, which are also the first two bits of the
-/// image header's own signature — the header is what says a file is a JPEG XL at all.
+/// Bare-codestream magic: 2 bytes `FF 0A` (the JPEG XL codestream/image-header signature).
 const CODESTREAM_SIGNATURE: [u8; 2] = [0xff, 0x0a];
 
-/// The twelve bytes a container begins with: a box header of size twelve, the box type
-/// `JXL `, and the signature that follows it.
+/// 12-byte `JXL ` container signature box: big-endian size 12, type `JXL `, payload `0D 0A 87 0A`.
 const CONTAINER_SIGNATURE: [u8; 12] = [
     0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', 0x20, 0x0d, 0x0a, 0x87, 0x0a,
 ];
 
-/// Whether the file's own header says it is a sequence in time rather than one picture.
+/// True iff the codestream image header carries an animation header (`metadata.animation`).
 ///
-/// This is what the head probe asks before anything else about a `.jxl`, and it is the
-/// cheapest real decoder there is: the flag is inside the codestream, so it is read by
-/// feeding the opening of the file to a decoder that has not been told anything about it.
-/// A file that is not a JPEG XL, one that is not there, and one whose header is past what
-/// the opening is read are all the same answer: it is not one of these.
+/// Called by `src/formats/head.rs::facts` after `begins_like_jxl`; cheapest real decoder check:
+/// feeds up to `HEADER_BYTES` to a fresh decoder without decoding pixels. Missing file, non-JXL
+/// bytes, or a header extending past the head all answer `false` (`open_header` -> `None`).
 pub(crate) fn is_animated(path: &Path) -> bool {
     open_header(path).is_some_and(|image| image.image_header().metadata.animation.is_some())
 }
 
-/// A file's own sequence, opened once: the timing and the size the animated reader is told, and the
-/// decoder every keyframe of it is rendered from.
+/// One decoded animated JXL: the single `JxlImage` every keyframe is rendered from, plus timing
+/// and canvas size read once in `animation`.
 ///
-/// **It is one decoder for the whole sequence because every frame used to open the file again.** A
-/// decode that read and parsed the codestream once per keyframe read the file's own bytes once per
-/// frame, which for a sequence of a hundred frames is the file read a hundred times over for a
-/// header that says the same thing every time. The decoder keeps the frames it renders, so a walk
-/// over the keyframes in order renders each of them once and hands it over before the next.
+/// WHY one decoder: reopening, reading and parsing the codestream per keyframe read the whole file
+/// once per frame for a header that repeats; one `JxlImage` parses it once and `keyframe(index)`
+/// renders from it (`JxlImage::render_frame`).
+/// INVARIANT: `delays_ms.len() == image.num_loaded_keyframes()` (>= 2, checked in `animation`);
+/// `width`/`height` are the file's own canvas size, never 0.
 pub(crate) struct Animation {
     image: JxlImage,
     delays_ms: Vec<u32>,
@@ -70,49 +57,49 @@ pub(crate) struct Animation {
 }
 
 impl Animation {
-    /// How many keyframes the picture is shown in, in the order it plays.
+    /// Number of keyframes in play order (`delays_ms.len()`).
     pub(crate) fn keyframes(&self) -> usize {
         self.delays_ms.len()
     }
 
-    /// Each keyframe's own hold, in milliseconds, in the order they play.
+    /// Each keyframe's hold in milliseconds, in play order. May be 0 when the file gave no hold;
+    /// `src/ui/preview_window/animated.rs::load_animated_jxl` floors it to
+    /// `MIN_ANIMATION_FRAME_DELAY_MS`.
     pub(crate) fn delays_ms(&self) -> &[u32] {
         &self.delays_ms
     }
 
-    /// The size every keyframe of the sequence is decoded at, which is the file's own.
+    /// Canvas size every keyframe is decoded at (the file's own).
     pub(crate) fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    /// One keyframe, full canvas, in the order a frame of this app is composed in: BGRA,
-    /// top-down, four bytes to the pixel (see `rgba_to_bgra` in `preview_window`).
+    /// One keyframe, full canvas, BGRA four bytes per pixel
+    /// (see `src/ui/preview_window/pixels.rs::rgba_to_bgra`).
     ///
-    /// `index` counts keyframes, not frames — a JPEG XL animation may hold frames between them
-    /// that are only ever blended into the one after — and a keyframe past the last one is
-    /// answered with nothing.
+    /// `index` counts keyframes, not frames: between keyframes a JXL animation may hold frames
+    /// (reference-only, LF, zero-duration) that are only blended into the next keyframe. Past the
+    /// last keyframe -> `None`.
     pub(crate) fn keyframe(&self, index: usize) -> Option<Vec<u8>> {
-        // The budget every other reader is handed before it allocates, asked of the frame the
-        // file would be decoded into: this app composes in four bytes to the pixel.
+        // Hover decode budget checked against the 4-bytes-per-pixel BGRA canvas before rendering.
         frame_bytes_within_budget(self.width, self.height, 4)?;
 
         compose(&self.image, &self.image.render_frame(index).ok()?)
     }
 }
 
-/// The number of keyframes in the file, each keyframe's delay in **milliseconds**, and the
-/// size every frame of it is decoded at — opened once, for a reader that renders all of them.
+/// Opens `path` once and returns its `Animation` (timing, canvas size, one `JxlImage`), or `None`.
 ///
-/// `None` is a file that is not one, one whose header carries no animation, and one holding a
-/// single keyframe — one answer, and the cue to fall back to the still path.
+/// Reads the whole file via `read_within_budget` and decodes it with `open` (budget-limited
+/// `AllocTracker`). `None` when: unreadable/over budget, decode fails, `!image.is_loading_done()`
+/// (timing incomplete), no animation header, zero canvas size, or fewer than 2 loaded keyframes
+/// (the cue to fall back to the still path).
 pub(crate) fn animation(path: &Path) -> Option<Animation> {
     let bytes = read_within_budget(path)?;
     let image = open(&bytes)?;
 
-    // A file whose frames are not all loaded is one whose timing is not all known: the
-    // delays below are the whole of what the engine is told, so a sequence that stops
-    // halfway is a sequence this app does not play at all rather than one played at the
-    // wrong speed after its last frame.
+    // is_loading_done() is false when keyframes or frames are missing; a partially loaded
+    // sequence has incomplete timing and is refused rather than played at the wrong speed.
     if !image.is_loading_done() {
         return None;
     }
@@ -127,9 +114,9 @@ pub(crate) fn animation(path: &Path) -> Option<Animation> {
 
     let mut delays = Vec::with_capacity(keyframes);
     for index in 0..keyframes {
-        // A frame with no duration of its own is one the format says is shown with the
-        // frame after it rather than on its own; the delay is passed on as it is read,
-        // because zero is what it means.
+        // Zero-duration non-last frames are not keyframes (jxl-oxide `FrameHeader::is_keyframe`);
+        // a 0 hold left here (last frame) passes through unchanged — the caller floors it to
+        // `MIN_ANIMATION_FRAME_DELAY_MS`.
         let ticks = image.frame_header(index)?.duration;
         delays.push(ticks_to_ms(
             ticks,
@@ -146,23 +133,15 @@ pub(crate) fn animation(path: &Path) -> Option<Animation> {
     })
 }
 
-/// A frame's duration, in ticks, as the milliseconds the animation engine is given.
+/// Converts a frame duration in ticks to the milliseconds the animation engine is given.
 ///
-/// **The conversion, which is the one thing in this module a future reader will get
-/// wrong: a duration is in ticks, not in milliseconds.** The animation header gives a
-/// ticks-per-second as a fraction, and a frame's duration counts ticks of it, so a
-/// millisecond is `ticks * denominator * 1000 / numerator` — a file at the usual
-/// thousand ticks a second converts a hundred ticks to a hundred milliseconds, and a
-/// file at one tick a second converts one tick to a second.
+/// GOTCHA: a duration is in ticks, not milliseconds. The animation header's `tps_numerator /
+/// tps_denominator` is ticks per second, so `ms = ticks * denominator * 1000 / numerator`
+/// (1000 ticks/s: 100 ticks -> 100 ms; 1 tick/s: 1 tick -> 1000 ms).
 ///
-/// The arithmetic is done in 128 bits rather than 64, and it has to be: `ticks` and
-/// `denominator` are both `u32` and both are whatever the file says they are, and
-/// `u32::MAX * u32::MAX * 1000` is about three orders of magnitude past what 64 bits
-/// carry. Widening to 64 is not enough — a file claiming the largest tick and the
-/// coarsest timebase at once would wrap into a delay of a fraction of a millisecond in a
-/// release build, and panic outright in a debug one. The result is held to what the
-/// engine's own `u32` can carry. A still has no animation header at all and so no
-/// timebase, which is why the numerator is asked about before it divides by it.
+/// WHY u128: `u32::MAX * u32::MAX * 1000` is ~1000x past u64::MAX and would wrap in release or
+/// panic in debug. Result clamps to `u32::MAX`.
+/// CONTRACT: numerator == 0 (no timebase), ticks == 0, or denominator == 0 -> 0.
 fn ticks_to_ms(ticks: u32, numerator: u32, denominator: u32) -> u32 {
     if numerator == 0 {
         return 0;
@@ -173,20 +152,18 @@ fn ticks_to_ms(ticks: u32, numerator: u32, denominator: u32) -> u32 {
     milliseconds.min(u128::from(u32::MAX)) as u32
 }
 
-/// A file's own size, which is the size the layout is placed at and the size the budget
-/// is asked of. A shape with no pixels in it is a file this app does not preview.
+/// Canvas size from the decoded header; `None` if either dimension is 0 (not previewed).
 fn size(image: &JxlImage) -> Option<(u32, u32)> {
     let (width, height) = (image.width(), image.height());
 
     (width > 0 && height > 0).then_some((width, height))
 }
 
-/// The opening of a file, when its first bytes say it is a JPEG XL at all.
+/// Reads up to `HEADER_BYTES` from the opening of `path`; `Some(bytes)` only if the prefix matches
+/// `CODESTREAM_SIGNATURE` or `CONTAINER_SIGNATURE`.
 ///
-/// The two ways a file begins are read before any of it is, so a `.png` the codec
-/// declined costs a few kilobytes rather than a whole decode. What is read beyond the
-/// signature is bounded rather than whole: a file's whole bytes are read under the
-/// budget only by the two calls that need the frames.
+/// WHY bounded: a non-JXL file reaching `is_animated` costs at most 64 KiB, never a whole read;
+/// whole-file reads happen only in `animation` (`read_within_budget`).
 fn read_head(path: &Path) -> Option<Vec<u8>> {
     let mut head = Vec::new();
     std::fs::File::open(path)
@@ -198,28 +175,21 @@ fn read_head(path: &Path) -> Option<Vec<u8>> {
     begins_like_jxl(&head).then_some(head)
 }
 
-/// Whether the opening bytes given are those of a JPEG XL, in either of the two forms it
-/// arrives in — a naked codestream, or a container wrapping one.
+/// True if `front` starts with either JPEG XL signature: 2-byte bare codestream `FF 0A` or the
+/// 12-byte `JXL ` container box.
 ///
-/// This is the whole of the cheap question, and it is asked *before* the file is opened
-/// for anything else. It has to be, because the head probe asks whether a file is a
-/// sequence for a great many files that are not JPEG XL at all: a PDF, a ZIP, a JPEG, an
-/// executable. Reading sixty-four kilobytes off each of those to discover they do not
-/// begin `FF 0A` is a cost this app's hover path cannot pay on every file it is handed.
-///
-/// The twelve-byte container signature is the longest of the two, so that is what this
-/// asks for; a two-byte codestream signature is decided by the same read.
+/// Cheap pre-filter called by `src/formats/head.rs::facts` on bytes already in hand, before
+/// opening the file: PDF/ZIP/JPEG/executable files must not each cost a 64 KiB read to learn they
+/// are not `FF 0A`.
 pub(crate) fn begins_like_jxl(front: &[u8]) -> bool {
     front.starts_with(&CODESTREAM_SIGNATURE) || front.starts_with(&CONTAINER_SIGNATURE)
 }
 
-/// The file's header, read from the opening of the file and no further.
+/// Parses just the image header from up to `HEADER_BYTES` of the file; `None` if not a JXL,
+/// unreadable, malformed, or the header needs bytes past the head.
 ///
-/// This is what a file's size and a file's being a sequence are both answered from, and
-/// it is deliberately not the whole file: the whole codestream is read by the one call
-/// that needs frames (see `animation`). The decoder is fed what there is until it has the header or
-/// has run out of file to read — a header that needs more than this is a file answered
-/// with no preview, not a file read in full to find out.
+/// Feeds bytes to an uninitialized `JxlImage` until `try_init` yields `Initialized`; used by
+/// `is_animated`. Size is not answered here — `animation` gets it from its whole-file decode.
 fn open_header(path: &Path) -> Option<JxlImage> {
     let bytes = read_head(path)?;
     let mut uninitialized = JxlImage::builder().build_uninit();
@@ -234,10 +204,8 @@ fn open_header(path: &Path) -> Option<JxlImage> {
             InitializeResult::NeedMoreData(next) => {
                 uninitialized = next;
 
-                // A decoder that has taken every byte there is and still wants more wants
-                // a file this reader will not read further for — and one that is taking
-                // none of the bytes it is given is not going to take them next time
-                // either, so both are a file with no header in it.
+                // consumed == 0 (decoder rejects the bytes) or head exhausted while still
+                // needing more: no complete header within HEADER_BYTES.
                 if consumed == 0 || fed >= bytes.len() {
                     return None;
                 }
@@ -246,12 +214,10 @@ fn open_header(path: &Path) -> Option<JxlImage> {
     }
 }
 
-/// A whole file's bytes decoded into a decoder.
-///
-/// The caller has read the bytes under the budget a hover may ask for; the decoder is
-/// handed that same budget as an allocation limit of its own, so a header that claims an
-/// enormous shape is refused inside the decode rather than by an allocation this side
-/// made on the header's word.
+/// Decodes whole-file `bytes` into a `JxlImage` with `decode_budget_bytes()` as its allocation
+/// limit (`AllocTracker::with_limit`), so an oversized claimed shape is refused inside jxl-oxide.
+/// Caller already read `bytes` under `read_within_budget`; `None` if the budget does not fit
+/// `usize` or the decode fails.
 fn open(bytes: &[u8]) -> Option<JxlImage> {
     let budget = usize::try_from(decode_budget_bytes()).ok()?;
 
@@ -260,30 +226,25 @@ fn open(bytes: &[u8]) -> Option<JxlImage> {
         .read(bytes)
         .ok()?;
 
-    // No colour management system is in the binary, and `NullCms` is how that is said to
-    // the decoder: a file whose colour is only reachable through an ICC transform is
-    // answered with no preview rather than with a picture in the wrong colour. The colour
-    // work the decoder does itself — XYB, the transfer functions, the tone map — goes
-    // through no CMS and is unaffected.
+    // No CMS in the binary: `NullCms` fails any ICC transform request (`CmsNotAvailable`), so a
+    // file needing one renders as `None` rather than wrong colours. jxl-oxide's own colour math
+    // (XYB, transfer functions, tone mapping) does not use the CMS.
     image.set_cms(NullCms);
 
     Some(image)
 }
 
-/// One rendered frame, composed the way a frame of this app is composed.
+/// Composes one rendered keyframe into BGRA (4 bytes/px) or `None` on unsupported format/short
+/// stream.
 ///
-/// The samples come out of the stream rather than out of a frame buffer because the
-/// stream is the one that has the file's orientation applied and the one that has already
-/// chosen which of the file's channels are colour, black and alpha; a frame buffer holds
-/// every extra channel a JPEG XL file can carry, spot colours and depth among them, which
-/// a preview has no use for.
+/// WHY `Render::stream` over `Render::image_all_channels`: both apply orientation, but `stream`
+/// yields only colour + optional black/alpha and folds spot colours into RGB, while
+/// `image_all_channels` carries every extra channel (spot colour, depth, extra alpha).
 fn compose(image: &JxlImage, render: &Render) -> Option<Vec<u8>> {
     let format = image.pixel_format();
 
-    // A CMYK picture's colour is only reachable through a transform the decoder has to
-    // be handed a colour management system for, and this binary has none (see `open`), so
-    // one is answered with no preview rather than with a picture whose channels have been
-    // read as though they were red, green and blue.
+    // Cmyk/Cmyka colour needs an ICC CMS (none in this binary, see `open`): refuse rather than
+    // read the black channel as blue.
     if format.has_black() {
         return None;
     }
@@ -291,6 +252,7 @@ fn compose(image: &JxlImage, render: &Render) -> Option<Vec<u8>> {
     let mut stream = render.stream();
 
     let (width, height, channels) = (stream.width(), stream.height(), stream.channels());
+    // Stream's channel count must match what the pixel format promises (e.g. alpha present).
     if width == 0 || height == 0 || channels != format.channels() as u32 {
         return None;
     }
@@ -311,14 +273,12 @@ fn compose(image: &JxlImage, render: &Render) -> Option<Vec<u8>> {
         let texel = match format {
             PixelFormat::Gray => [sample[0], sample[0], sample[0], 255],
             PixelFormat::Graya => [sample[0], sample[0], sample[0], sample[1]],
-            // The colour channels are in red, green, blue order, which is the reverse of
-            // the order a frame of this app is composed in; the alpha is where it is.
+            // Rgb/Rgba samples are R,G,B[,A]; app frames are B,G,R,A.
             PixelFormat::Rgb | PixelFormat::Rgba => {
                 let alpha = if format.has_alpha() { sample[3] } else { 255 };
                 [sample[2], sample[1], sample[0], alpha]
             }
-            // Refused above, and named here so that a file of this kind reaching this line
-            // is a mistake rather than an unhandled case.
+            // Unreachable after the has_black check; kept so the match stays exhaustive without panic!.
             PixelFormat::Cmyk | PixelFormat::Cmyka => return None,
         };
 
@@ -332,14 +292,10 @@ fn compose(image: &JxlImage, render: &Render) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    /// A folder of files that are not JPEG XLs, each named as though it were one.
+    /// Shared temp folder for this module's tests (`rust-hover-preview-jxl-tests`).
     ///
-    /// A valid codestream cannot be hand-authored — a few bits of image header, then a
-    /// frame header, then entropy-coded data whose meaning depends on both — so the
-    /// end-to-end cases a real fixture would cover come from a real encoder (`cjxl`), and
-    /// what is tested here is everything that has to hold for a file that is *not* one:
-    /// that this reader answers with nothing rather than with a guess, and never with a
-    /// panic.
+    /// WHY only negative fixtures: a valid codestream needs a real encoder (`cjxl`); what is
+    /// tested here is the contract for non-JXL inputs — answer nothing, never guess, never panic.
     fn folder() -> std::path::PathBuf {
         let folder = std::env::temp_dir().join("rust-hover-preview-jxl-tests");
         std::fs::create_dir_all(&folder).expect("a test folder");
@@ -358,16 +314,14 @@ mod tests {
         )
         .expect("a written file");
 
-        // Every byte value in turn, which is what a file of no particular kind looks like
-        // and what neither signature is a prefix of.
+        // Every byte value once (0..=255): matches neither signature prefix.
         let noise = folder.join("noise.jxl");
         std::fs::write(&noise, (0u8..=255).cycle().take(4096).collect::<Vec<u8>>())
             .expect("a written file");
 
         for path in [&png_named_jxl, &noise, &folder.join("missing.jxl")] {
             assert!(!is_animated(path), "{path:?}");
-            // And a sequence is the only way to a frame, so a file that is not one has no
-            // keyframe to answer with either.
+            // A non-sequence has no keyframe to answer with either.
             assert!(animation(path).is_none(), "{path:?}");
         }
     }
@@ -376,9 +330,8 @@ mod tests {
     fn a_container_that_ends_before_its_codestream_is_nothing() {
         let folder = folder();
 
-        // A container whose `jxlc` box declares sixty-four bytes of codestream and
-        // carries none of them: the signature is there, the header is not, and the header
-        // is the whole of what this reader reads a `.jxl` for.
+        // Container signature + a `jxlc` box declaring 64 bytes of codestream with zero payload:
+        // the signature is there, the image header is missing.
         let mut bytes = CONTAINER_SIGNATURE.to_vec();
         bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x40, b'j', b'x', b'l', b'c']);
         let truncated = folder.join("truncated-container.jxl");
@@ -392,10 +345,8 @@ mod tests {
     fn a_codestream_that_stops_after_its_header_plays_nothing() {
         let folder = folder();
 
-        // A bare codestream, cut off just after where its image header is. What is
-        // asserted is what a file like this must never be: a sequence in time, or a frame
-        // out of it. Its header may or may not be one a decoder accepts — the header is a
-        // few bits long — so the size is not asked about.
+        // Bare codestream magic + 24 zero bytes: its header may be invalid or incomplete, so
+        // only `is_animated`/`animation` are asserted (never a sequence or a frame).
         let mut bytes = CODESTREAM_SIGNATURE.to_vec();
         bytes.extend_from_slice(&[0u8; 24]);
         let truncated = folder.join("truncated-codestream.jxl");
@@ -405,30 +356,24 @@ mod tests {
         assert!(animation(&truncated).is_none());
     }
 
-    /// The conversion a future reader will get wrong if this module does not say so
-    /// clearly, checked against the two timebases a file is written with in practice.
+    /// `ticks_to_ms` at 1000/100/1 ticks per second, zero numerator, and the u32 clamp.
     #[test]
     fn ticks_become_the_milliseconds_they_are() {
-        // A thousand ticks a second, the usual timebase: a hundred ticks is a tenth of a
-        // second, and it is the number a millisecond answer has to be, not the ticks.
+        // 1000 ticks/s (the usual timebase): the tick count equals the millisecond count.
         assert_eq!(ticks_to_ms(100, 1000, 1), 100);
         assert_eq!(ticks_to_ms(1, 1000, 1), 1);
         assert_eq!(ticks_to_ms(1500, 1000, 1), 1500);
 
-        // A frame's duration is a *timecode* rather than a length, which is the other way
-        // a file may be written: a frame starting at 250 ticks past the second is shown
-        // for half a second, not for 250 of them.
+        // 100 ticks/s: 500 ticks = 5000 ms (`500 * 1 * 1000 / 100`).
         assert_eq!(ticks_to_ms(500, 100, 1), 5000);
 
-        // One tick a second, and the whole of a second for one tick.
+        // 1 tick/s: one tick = 1000 ms.
         assert_eq!(ticks_to_ms(1, 1, 1), 1000);
 
-        // A still has no timebase at all, and a file that claims one of zero is not
-        // divided by it.
+        // numerator == 0 (no timebase): returns 0, never divides by zero.
         assert_eq!(ticks_to_ms(100, 0, 1), 0);
 
-        // A file with a very short tick and a long frame is held to what the engine can
-        // carry rather than wrapping into a delay of no time at all.
+        // u32::MAX ticks at 1 tick/s overflows u32 ms; clamped to u32::MAX.
         assert_eq!(ticks_to_ms(u32::MAX, 1, 1), u32::MAX);
     }
 }

@@ -1,35 +1,21 @@
-//! Photoshop documents, read for the whole picture the file keeps at its end.
+//! Photoshop documents (`.psd` / `.psb`), read for the merged picture in the file's last
+//! section without parsing layers.
 //!
-//! A `.psd` is a layered document, and every layer in it is work this app does not
-//! do: the pixels, the blend mode, the mask, the clipping, the groups and the effects
-//! are all the application's business. It does not have to do any of it, because the
-//! format writes the *merged* picture — the whole document as Photoshop shows it when
-//! the file is opened — into the last section of the file. So a preview is read by
-//! walking past the layers rather than through them: the colour mode section, the
-//! image resources section and the layer and mask section are each read for their own
-//! length and stepped over, and what is decoded is the one planar picture left.
+//! The format ends with the flattened composite ("merged image") as Photoshop shows it.
+//! `decode` steps over the colour mode, image resources and layer/mask sections by their
+//! declared lengths, then reads the planar merged picture; layers, masks, blend modes and
+//! effects are never parsed or composited.
 //!
-//! Three things about that picture are what this module is shaped by.
+//! INVARIANT: no full-size document is held. `Reducer` box-averages each channel straight
+//! into the `width` × `height` preview box, one source row at a time (plus, for RLE, the
+//! per-row `counts` table bounded by `decode_budget_bytes()`). Channels are averaged
+//! independently with no alpha premultiplication (straight alpha), matching
+//! `src/ui/preview_window/picture_resize.rs::resample_triangle`.
 //!
-//! It is written at the document's own size, and a layered document can be enormous —
-//! thirty thousand pixels to a side is an ordinary thing for a `.psb` to be — so it is
-//! decoded straight into the box the layout planned rather than at the size it is and
-//! scaled afterwards. Every channel is averaged into that box on the way past, one
-//! row of the document at a time, so what a hover holds is the preview itself and a
-//! row of the source rather than a picture nobody could hold.
-//!
-//! Its alpha is unassociated, which is to say the colour of a pixel whose alpha is
-//! zero is whatever the layer stack left there and means nothing. Each channel is
-//! averaged on its own here, exactly as the picture path averages a PNG, so a target
-//! pixel that is partly transparent carries the average of the colours it was made
-//! of — the same reading of straight alpha every other picture in this app gets.
-//!
-//! And it may not be there at all: a document saved with `Maximize Compatibility` off
-//! has no merged picture in it, and the answer for one is no preview rather than the
-//! layers underneath, because compositing them is the whole of what was skipped. That
-//! is also the answer for a colour space this reader does not bring into screen
-//! values — Lab and multichannel — and for a file whose own header does not add up: a
-//! file this app has no reader for shows nothing, like any other.
+//! CONTRACT: no merged picture (`Maximize Compatibility` off) -> `None`; same for
+//! unsupported colour modes (Multichannel, Lab, unknown), bad header, unsupported
+//! depth/compression, or a row past the budget. A file this app has no reader for shows
+//! nothing.
 
 use crate::config::config::{decode_budget_bytes, frame_bytes_within_budget};
 use flate2::read::ZlibDecoder;
@@ -37,19 +23,20 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// What every Photoshop document opens with, and how long the header behind it is.
+/// File signature at bytes `0..4`.
 const SIGNATURE: &[u8; 4] = b"8BPS";
+/// Header length in bytes: signature (4), version (2), reserved (6), channels (2),
+/// height (4), width (4), depth (2), colour mode (2); integers are big-endian.
 const HEADER_BYTES: usize = 26;
-/// The most channels a document may hold: Photoshop's own ceiling, and the bound the
-/// row table of a packed picture is read under.
+/// Photoshop's ceiling on `header.channels` (56); bounds the RLE row-count table before
+/// the budget check.
 const MAX_CHANNELS: u16 = 56;
-/// The longest side a `.psb` may have. A `.psd`'s own ceiling is 30,000; the larger
-/// one is what the smaller format was replaced by, and a shape past it is not a
-/// document whichever of the two it claims to be.
+/// Largest side accepted for either version: PSB's 300,000 (PSD's own ceiling is
+/// 30,000, but `header_from` applies this single bound to both).
 const MAX_DIMENSION: u32 = 300_000;
 
-/// Whether `path` is named as one of Photoshop's documents, whatever case the name is
-/// written in.
+/// `true` when `path`'s extension is `.psd` or `.psb` (ASCII case-insensitive); name
+/// only, no read.
 pub fn is_psd_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -57,10 +44,10 @@ pub fn is_psd_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The size of the document `path` holds, read from its header alone.
-///
-/// A file this reader would refuse is refused here as well, so what the layout places
-/// and what the render draws cannot disagree about whether there is a picture at all.
+/// Document size `(width, height)` from the 26-byte header alone.
+/// Validates the same header + colour-mode gate as `decode` (`header_from` + `colour_of`);
+/// `decode` additionally rejects unsupported depth/compression, a row past the budget, or
+/// missing/undecodable merged data, so `Some` here does not guarantee `decode` succeeds.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let header = read_header(path)?;
     colour_of(header.color_mode)?;
@@ -68,14 +55,17 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     Some((header.width, header.height))
 }
 
-/// The merged picture `path` holds, decoded into `width` by `height` and handed back
-/// as BGRA, top down, the way every frame in this app is composed.
+/// Merged picture `path` holds, box-averaged into `width` × `height` BGRA, top-down,
+/// 4 bytes/pixel.
+/// CONTRACT: `width == 0 || height == 0` -> `None`; target frame must pass
+/// `frame_bytes_within_budget(width, height, 4)`; source row and RLE row-count table must
+/// each fit `decode_budget_bytes()`; missing/undecodable merged data -> `None`.
 pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
     }
 
-    // The one canvas this reader asks for: a document's own picture is never held
+    // The one canvas this reader allocates: the document's own picture is never held
     // whole, so the budget is asked of the preview rather than of the file.
     frame_bytes_within_budget(width, height, 4)?;
 
@@ -85,8 +75,8 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     let header = header_from(&header_bytes)?;
     let colour = colour_of(header.color_mode)?;
 
-    // The colour mode section: the palette an indexed document's samples are indices
-    // into, and a length to step over for every other mode.
+    // Colour mode section: palette for `Colour::Indexed` (`read_palette`), else skipped
+    // by its declared length.
     let section = read_length(&mut file, 4)?;
     let palette = match colour {
         Colour::Indexed => Some(read_palette(&mut file, section)?),
@@ -96,11 +86,9 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
         }
     };
 
-    // The image resources — the colour profile, the thumbnail, the name of the tool
-    // that wrote the file — and then the layers, masks, blend modes and effects, which
-    // are what this reader is here to walk past. Both are stepped over by the length
-    // they declare rather than parsed: the length a writer declares is what its own
-    // reader will walk, and a section that is padded still ends where it says it does.
+    // Image resources (colour profile, thumbnail, writer name) then layer/mask info
+    // (layers, masks, blend modes, effects) are stepped over by their declared lengths,
+    // never parsed; layer section length is 4 bytes in PSD, 8 in PSB (`header.large`).
     let resources = read_length(&mut file, 4)?;
     seek_over(&mut file, resources)?;
     let layers = read_length(&mut file, if header.large { 8 } else { 4 })?;
@@ -114,16 +102,16 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
         32 => 4,
         _ => return None,
     };
-    // A bitmap document is one bit a pixel packed into whole bytes, so its row is an
-    // eighth of a picture's; every other depth is whole samples.
+    // UNIT: depth 1 packs 1 bit/pixel MSB-first -> `width.div_ceil(8)` row bytes; every
+    // other depth stores `width * bytes_per_sample` (1 for 8-bit, 2 for 16-bit, 4 for 32).
     let row_bytes = if header.depth == 1 {
         header.width.div_ceil(8) as usize
     } else {
         header.width as usize * bytes_per_sample
     };
 
-    // A row is read whole into memory whatever happens, so a document whose own width
-    // is past the budget is one this hover may not ask for.
+    // A source row is read whole into memory, so a row past `decode_budget_bytes()` (or
+    // zero width) is refused here.
     if row_bytes == 0 || row_bytes as u64 > decode_budget_bytes() {
         return None;
     }
@@ -135,19 +123,17 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
         row_bytes,
     };
 
-    // A packed picture writes the length of every row of every channel ahead of the
-    // rows themselves, which is what makes a row findable without unpacking the rows
-    // before it. The table is read whole — it is the only part of the picture whose
-    // size the header alone decides — and is walked in step with the rows.
+    // RLE: per-row packed lengths for all `header.channels * height` rows (channel-major)
+    // sit ahead of the data; read whole (`read_counts`, budget-checked) and walked in
+    // step with the rows.
     let counts = match compression {
         Compression::Rle => read_counts(&mut file, header.channels, header.height, header.large)?,
         _ => Vec::new(),
     };
 
-    // A zipped picture is one stream holding every channel's rows rather than a table
-    // of their lengths, so the stream itself is what finds the next row: what comes out
-    // of it is the next row of the channel being read, whichever channel that is, and
-    // nothing has to be sought to.
+    // ZIP: one zlib stream over every channel's rows in order; reopen the file at the
+    // current offset (`stream_position` accounts for `file`'s read buffer) and read rows
+    // sequentially from the decoder, no row seeks.
     let stream = match compression {
         Compression::Zip { .. } => {
             let mut body = BufReader::new(File::open(path).ok()?);
@@ -166,10 +152,10 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
         stream,
     };
 
-    // The channels of the colour, and then the transparency past them if the document
-    // holds one: the first channel after the colour ones is the document's own alpha,
-    // and any further channel — a spot colour, a second mask — is not read at all,
-    // since the preview is the document and not the inks it was made with.
+    // Colour channels then optional alpha: the first channel past the colour ones is the
+    // document's own transparency (PSD channel order); any further channel (spot colour,
+    // extra mask) is not read. Extra channels' rows/counts remain in the file but are never
+    // consumed, since wanted channels come first in channel-major order.
     let colour_channels = match colour {
         Colour::Rgb => 3,
         Colour::Cmyk => 4,
@@ -196,18 +182,21 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     compose(colour, has_alpha, &planes, width, height)
 }
 
-/// The document's own header, read and checked.
+/// Parsed 26-byte PSD/PSB header (big-endian; offsets in `header_from`).
 struct Header {
-    /// Version 2, the large document format: the same picture with wider lengths
-    /// around it.
+    /// Version 2 (PSB): 8-byte section lengths; version 1 (PSD): 4-byte.
     large: bool,
+    /// Total channels including alpha/extra, `1..=MAX_CHANNELS`.
     channels: u16,
     width: u32,
     height: u32,
+    /// Bits per sample; 1/8/16/32 only are accepted (`decode`).
     depth: u16,
+    /// Photoshop colour mode code, decoded by `colour_of`.
     color_mode: u16,
 }
 
+/// Read and validate only the 26-byte header of `path`.
 fn read_header(path: &Path) -> Option<Header> {
     let mut bytes = [0u8; HEADER_BYTES];
     File::open(path).ok()?.read_exact(&mut bytes).ok()?;
@@ -215,7 +204,8 @@ fn read_header(path: &Path) -> Option<Header> {
     header_from(&bytes)
 }
 
-/// The header those bytes hold, checked.
+/// Parse `bytes` as a header: `8BPS` signature, version 1/2, channels `1..=56`,
+/// width/height `1..=300_000` (`MAX_DIMENSION` for both versions); anything else -> `None`.
 fn header_from(bytes: &[u8]) -> Option<Header> {
     if bytes.len() < HEADER_BYTES || &bytes[0..4] != SIGNATURE {
         return None;
@@ -246,22 +236,24 @@ fn header_from(bytes: &[u8]) -> Option<Header> {
     sane.then_some(header)
 }
 
-/// What a document's channels mean, which decides how many of them are colour and how
-/// their samples become screen values.
+/// Colour mode of the document, from the header's `color_mode` code.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Colour {
-    /// One bit a pixel, one channel, white where the bit is set.
+    /// Mode 0: 1 bit/pixel, 1 channel; bit set -> 255 (`row_samples`).
     Bitmap,
-    /// One channel of grey. A duotone document is read as one too: its own curve is
-    /// what makes it a colour picture, and the grey it is built on is what is shown
-    /// here rather than nothing at all.
+    /// Modes 1 (Grayscale) and 8 (Duotone): 1 grey channel; a duotone's curve is ignored
+    /// and the underlying grey channel shown.
     Gray,
-    /// One channel of indices into the palette the colour mode section holds.
+    /// Mode 2: 1 channel of indices into the palette in the colour mode section.
     Indexed,
+    /// Mode 3: 3 channels (R, G, B) plus optional alpha.
     Rgb,
+    /// Mode 4: 4 channels (C, M, Y, K) plus optional alpha.
     Cmyk,
 }
 
+/// Map PSD header colour-mode code -> `Colour`: 0/1/2/3/4/8 accepted; 7 (Multichannel),
+/// 9 (Lab) and unknown codes -> `None` (no preview).
 fn colour_of(mode: u16) -> Option<Colour> {
     match mode {
         0 => Some(Colour::Bitmap),
@@ -275,22 +267,23 @@ fn colour_of(mode: u16) -> Option<Colour> {
     }
 }
 
-/// How the picture at the end of the file is packed.
+/// How the merged picture's rows are packed (header compression code): `Raw` = code 0,
+/// uncompressed rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compression {
     Raw,
-    /// PackBits, one row at a time, with the length of every row written ahead of the
-    /// rows in the table this reader holds.
+    /// Code 1: PackBits per row, with the per-row packed lengths in a separate table
+    /// (`read_counts`) held up front.
     Rle,
-    /// One zlib stream holding every channel's rows in order — the channels one after
-    /// another, each in scan-line order — read as the rows themselves rather than
-    /// sought into. The predicted form writes a row as the difference between it and
-    /// the row before it, which is unwound as it is read.
+    /// Codes 2/3: one zlib stream over every channel's rows in order (channel-major,
+    /// scan-line order within each channel). `predicted` (code 3) stores each sample as
+    /// the delta from the previous sample in the same row (`unwind_prediction`).
     Zip {
         predicted: bool,
     },
 }
 
+/// Map header compression code 0..=3 -> `Compression`; other codes -> `None`.
 fn compression_of(value: u16) -> Option<Compression> {
     match value {
         0 => Some(Compression::Raw),
@@ -301,7 +294,8 @@ fn compression_of(value: u16) -> Option<Compression> {
     }
 }
 
-/// The shape of one channel's row, and the sample behind it.
+/// Source row geometry: `row_bytes` = `width.div_ceil(8)` for depth 1, else
+/// `width * bytes_per_sample` (1 for 8-bit, 2 for 16-bit, 4 for 32-bit); pixels/bytes.
 struct Shape {
     width: u32,
     height: u32,
@@ -309,19 +303,24 @@ struct Shape {
     row_bytes: usize,
 }
 
-/// The rows of the file's picture, read one at a time in the order the file writes
-/// them: every row of a channel, then the next channel's.
+/// Sequential row reader over the merged picture: channel-major (every row of channel 0,
+/// then channel 1, ...), one row per `next_row` call.
 struct Picture {
     compression: Compression,
+    /// RLE: packed length of every row of every channel, channel-major (`read_counts`);
+    /// consumed in order by `counts_index` (only the first `wanted` channels are read).
     counts: Vec<u32>,
     counts_index: usize,
     file: BufReader<File>,
-    /// The one stream a zipped picture is read from, which is the whole of its rows.
+    /// ZIP: zlib stream positioned at the first row; `None` for Raw/RLE.
     stream: Option<ZlibDecoder<BufReader<File>>>,
 }
 
 impl Picture {
-    /// The next row of the channel being read, unpacked into `row`.
+    /// Read and unpack the next row into `row`.
+    /// CONTRACT: Raw reads `row_bytes`; RLE checks `count <= row_bytes + row_bytes / 128 + 2`
+    /// before allocating `packed`; ZIP reads `row_bytes` from `stream` and unwinds prediction.
+    /// Short/oversized/malformed data -> `None`.
     fn next_row(&mut self, shape: &Shape, row: &mut Vec<u8>) -> Option<()> {
         match self.compression {
             Compression::Raw => {
@@ -333,9 +332,9 @@ impl Picture {
                 let count = *self.counts.get(self.counts_index)? as usize;
                 self.counts_index += 1;
 
-                // How long a row may be packed to, from the row itself and the runs a
-                // PackBits row can grow by. A length past it is not a row, and the
-                // bound is what keeps a claim in the table from being an allocation.
+                // PackBits worst-case packed length for `row_bytes` output: literal runs
+                // of up to 128 bytes cost 1 header byte per 128 (`row_bytes / 128`) plus
+                // one header byte; `+2` slack. Rejects a corrupt count before allocating.
                 if count > shape.row_bytes + shape.row_bytes / 128 + 2 {
                     return None;
                 }
@@ -359,18 +358,13 @@ impl Picture {
     }
 }
 
-/// Undo the difference a predicted row is stored as.
-///
-/// A row is written as what each sample is worth more than the sample before it, so
-/// what is read back is those added up again — one row of one channel at a time, a
-/// channel's rows being what a row is here. An eight-bit sample is a byte and a
-/// sixteen-bit one is a big-endian pair, added as the pair it is rather than byte by
-/// byte, because what carries between them is part of the sample. A thirty-two-bit row
-/// is the one that is not stored in its own order: its samples have their four bytes
-/// gathered together before the difference is applied — all of the first, then all of
-/// the second — so what is unwound here is the difference first and the gathering
-/// after it. A one-bit document is not predicted at all: its rows are packed bits, and
-/// a bit cannot be added to.
+/// Undo the row delta of `Compression::Zip { predicted: true }`.
+/// 8-bit: byte prefix sum (`row[i] += row[i-1]`). 16-bit: big-endian u16 prefix sum over
+/// samples (`wrapping_add`), carries stay inside the pair. 32-bit: rows are stored planar
+/// (all byte 0 of every sample, then byte 1, ...); prefix-sum the stored byte stream, then
+/// `gather_samples` interleaves the 4 bytes of each sample (big-endian f32 for
+/// `row_samples`).
+/// CONTRACT: depth 1 or other -> `None` (packed bits cannot carry a sample delta).
 fn unwind_prediction(row: &mut [u8], shape: &Shape) -> Option<()> {
     match shape.depth {
         8 => {
@@ -398,9 +392,8 @@ fn unwind_prediction(row: &mut [u8], shape: &Shape) -> Option<()> {
     Some(())
 }
 
-/// Put a thirty-two-bit row back into its samples: the four bytes of every sample are
-/// written together, of all of them in turn, which is the order the difference above
-/// is applied in.
+/// Convert a planar 32-bit row to interleaved samples: input `byte * width + sample`,
+/// output `sample * 4 + byte`. CONTRACT: `width > 0` and `row.len() == width * 4`, else `None`.
 fn gather_samples(row: &mut [u8], width: usize) -> Option<()> {
     if width == 0 || row.len() != width * 4 {
         return None;
@@ -416,10 +409,10 @@ fn gather_samples(row: &mut [u8], width: usize) -> Option<()> {
     Some(())
 }
 
-/// One row of PackBits, which is how a packed picture writes it: a count that says
-/// what the bytes behind it are — `0..=127` meaning the `count + 1` bytes that follow
-/// are the row as it is, `-127..=-1` meaning the byte behind it is written `1 - count`
-/// times, and `-128` meaning nothing at all — until the row is the length it is.
+/// Unpack one PackBits row into `row` (exactly `row_bytes` output bytes).
+/// CONTRACT: control byte >= 0 -> copy next `count + 1` literal bytes; control in
+/// `-127..=-1` -> repeat next byte `1 - count` times; `-128` -> no-op. Stops at `row_bytes`;
+/// a run that overshoots or a short input -> `None`.
 fn unpack_row(packed: &[u8], row: &mut Vec<u8>, row_bytes: usize) -> Option<()> {
     row.clear();
     row.reserve(row_bytes);
@@ -440,14 +433,14 @@ fn unpack_row(packed: &[u8], row: &mut Vec<u8>, row_bytes: usize) -> Option<()> 
         }
     }
 
-    // A run that took the row past its own length is a row that does not add up, and
-    // the frame that would have been made of it is not drawn.
+    // A run that took the row past its own length is a corrupt row; the frame is not drawn.
     (row.len() == row_bytes).then_some(())
 }
 
-/// One channel's row as one value per pixel, which is what every depth is reduced to
-/// before it is averaged: eight bits a sample, and what a wider sample holds beyond
-/// those bits dropped.
+/// Convert one channel row to one 8-bit value per pixel (`shape.width` samples).
+/// UNIT: depth 1 = MSB-first bit (`0x80 >> (i % 8)`) -> 0 or 255; 8 = raw byte; 16 = high
+/// byte of a big-endian pair (low byte dropped); 32 = big-endian f32 clamped `0.0..=1.0`,
+/// `* 255.0`, rounded. Short row -> `None`.
 fn row_samples(row: &[u8], shape: &Shape, samples: &mut Vec<u8>) -> Option<()> {
     let width = shape.width as usize;
     samples.clear();
@@ -493,22 +486,22 @@ fn row_samples(row: &[u8], shape: &Shape, samples: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// What one channel's samples are: one component of the document's colour, or the
-/// palette an index into the picture is looked up in.
+/// What one channel's samples mean.
 ///
-/// Which component a colour channel is does not have to be said here, because the
-/// channels are read in the order the file writes them and the plane a channel leaves
-/// behind is the plane its colour is read back from: the colour's own channels first,
-/// and the transparency in the one past them, in every mode this reader reads; see
-/// `compose`.
+/// INVARIANT: channels are read in file order and planes keep that order — colour
+/// components first, then optional alpha in the channel past `colour_channels`. `compose`
+/// reads planes positionally (Rgb: 3, Cmyk: 4, Gray/Bitmap: 1, Indexed: 3 from palette
+/// expansion) and alpha as `planes.last()` iff `has_alpha`.
 #[derive(Clone)]
 enum Meaning {
     Component,
+    /// Palette index -> RGB triple; yielded as 3 component planes (`components = 3`).
     Palette(Box<[u8; 768]>),
 }
 
-/// What the channel of a document of `colour_channels` colour channels carries, the
-/// first channel past its colour ones being its transparency.
+/// `Meaning` for `channel` (`0..wanted`): channel `== colour_channels` is alpha
+/// (`Component`); otherwise colour-dependent — `Indexed` requires `palette` (missing ->
+/// `None`), every other mode is `Component`.
 fn meaning_of(
     colour: Colour,
     channel: usize,
@@ -528,21 +521,21 @@ fn meaning_of(
     }
 }
 
-/// The document's rows averaged into the box the preview is shown in.
+/// Box-filter reducer: source divided into target spans; each target pixel is the average
+/// of the source block that maps to it.
 ///
-/// The source is divided into the target rather than sampled from it: every source
-/// row and every source column belongs to exactly one target row and one target
-/// column, and a target pixel is the average of the block that maps to it. That is
-/// what makes a preview the whole of a document at a smaller size rather than a
-/// scattering of its pixels, and it is the same box filter the picture path's own
-/// resample is.
+/// `spans` partitions source indices when `source >= target` and repeats single-index
+/// spans when `target > source` (enlargement -> nearest-source copy). This is a box
+/// filter, NOT the Triangle filter of
+/// `src/ui/preview_window/picture_resize.rs::resample_triangle`; like it, channels are
+/// averaged independently (straight alpha, no premultiplication).
 struct Reducer {
+    /// Target preview size in pixels (nonzero; `decode` rejects zero).
     target_width: usize,
     target_height: usize,
-    /// The source columns each target column is the average of, as a start and a
-    /// length.
+    /// Per target column: `(start source column, span length)`.
     columns: Vec<(usize, usize)>,
-    /// The source rows each target row is the average of, the same way.
+    /// Per target row: `(start source row, span length)`.
     rows: Vec<(usize, usize)>,
 }
 
@@ -556,17 +549,16 @@ impl Reducer {
         }
     }
 
-    /// Reduce one channel into `components` planes of eight bits each.
+    /// Reduce one channel into `components` 8-bit planes (`target_width` × `target_height`).
     ///
-    /// What is held while it runs is the planes themselves — the size of the preview
-    /// rather than the size of the document — and one row group of sums beside them,
-    /// so a channel of any size costs the same as the picture it is reduced into.
+    /// Memory: target-sized `planes`, `sums` (`target_width * components` u64) and one
+    /// source row (`row`/`samples`/`held`) — never the full document.
     ///
-    /// The source is walked once whatever the target is, and that is what makes a
-    /// document smaller than its box work. An enlarged preview has more target rows than
-    /// the source has rows, so most of its target rows cover no source row of their own:
-    /// what one of those is made of is the source row already in hand, which is the same
-    /// rows the columns of an enlargement are averaged from.
+    /// ORDER: source rows are read once in file order. Each target row consumes rows while
+    /// `consumed < start + rows`; when target height > source height consecutive target rows
+    /// share a start (`spans` repeats), so `taken == 0` averages `held` (the last row read)
+    /// instead of reading another row. Target pixel = sum / (`taken` rows × column span),
+    /// clamped to 255.
     fn reduce(
         &self,
         picture: &mut Picture,
@@ -620,8 +612,12 @@ impl Reducer {
     }
 }
 
-/// The source indices each target index is the average of: a start and a length, with
-/// every source index in exactly one target's span.
+/// Map each target index to its source span `(start, length)`.
+/// CONTRACT: `length >= 1`; `start = min(index * source / target, source - 1)`,
+/// `end = min(max((index + 1) * source / target, start + 1), source)` (integer floor).
+/// `source >= target` -> disjoint spans partitioning `0..source`; `target > source` ->
+/// repeated one-element spans (enlargement); every source index is covered in both cases.
+/// `source`/`target` clamped to >= 1.
 fn spans(source: u32, target: u32) -> Vec<(usize, usize)> {
     let source = source.max(1) as usize;
     let target = target.max(1) as usize;
@@ -635,7 +631,10 @@ fn spans(source: u32, target: u32) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Add one source row's samples into the sums of the target columns they belong to.
+/// Add one source row's samples into target-column sums (u64). `Component`: sum the
+/// samples of each column span. `Palette`: look up each index's RGB triple
+/// (`palette[index * 3 .. +3]`) and sum into 3 sum lanes — indices themselves are never
+/// averaged (the average of two indices is a meaningless palette entry).
 fn accumulate(samples: &[u8], columns: &[(usize, usize)], meaning: &Meaning, sums: &mut [u64]) {
     match meaning {
         Meaning::Component => {
@@ -647,9 +646,8 @@ fn accumulate(samples: &[u8], columns: &[(usize, usize)], meaning: &Meaning, sum
                 sums[column] += total;
             }
         }
-        // An index is not a colour, so an indexed document is averaged as the colours
-        // its palette holds rather than as the indices themselves: the average of two
-        // indices is a third entry of the palette, and says nothing about the picture.
+        // Indices are averaged as their palette RGB colours, never as indices (the average
+        // of two indices is a meaningless palette entry).
         Meaning::Palette(palette) => {
             for (column, (start, length)) in columns.iter().enumerate() {
                 for sample in &samples[*start..*start + *length] {
@@ -663,8 +661,11 @@ fn accumulate(samples: &[u8], columns: &[(usize, usize)], meaning: &Meaning, sum
     }
 }
 
-/// The reduced planes as the frame this app composes in: BGRA, top down, with the
-/// colour's own channels brought into screen values here.
+/// Compose reduced planes into a BGRA frame, top-down, 4 bytes/pixel.
+/// INVARIANT: `planes` = colour planes then alpha at `planes.last()` iff `has_alpha`
+/// (`decode` pushes `colour_channels + has_alpha` channels). Rgb/Indexed: planes 0,1,2 ->
+/// R,G,B; Gray/Bitmap: plane 0 -> grey; Cmyk: planes 0,1,2,3 = C,M,Y,K ->
+/// `(255 - c) * (255 - k) / 255` per channel (no ICC/profile conversion).
 fn compose(
     colour: Colour,
     has_alpha: bool,
@@ -686,9 +687,7 @@ fn compose(
                 let grey = *planes.first()?.get(index)?;
                 (grey, grey, grey)
             }
-            // A separated picture is four inks rather than three colours, and the inks
-            // it is written as are the light each of them takes away. What is left of
-            // the light is what is drawn, which is what a print's own proof shows.
+            // CMYK: c,m,y,k are 0..=255 ink coverage; screen value = (255 - ink) * (255 - k) / 255.
             Colour::Cmyk => {
                 let black = 255 - *planes.get(3)?.get(index)? as u32;
                 (
@@ -711,9 +710,8 @@ fn compose(
     Some(frame)
 }
 
-/// The palette an indexed document's samples are indices into, read from the colour
-/// mode section — which is what that section holds for this mode, and is stepped over
-/// for every other.
+/// Read the indexed-mode palette from the colour mode section: 768 bytes = 256 RGB
+/// triples. A shorter section zero-pads the rest; extra bytes are skipped (`seek_over`).
 fn read_palette(file: &mut BufReader<File>, length: u64) -> Option<[u8; 768]> {
     let mut palette = [0u8; 768];
     let take = length.min(768) as usize;
@@ -723,8 +721,9 @@ fn read_palette(file: &mut BufReader<File>, length: u64) -> Option<[u8; 768]> {
     Some(palette)
 }
 
-/// The packed length of every row of every channel, which a packed picture keeps ahead
-/// of its rows.
+/// Read the RLE row-length table: `channels * height` big-endian entries (`u16` per entry
+/// in PSD, `u32` in PSB), channel-major. CONTRACT: rejects `total > decode_budget_bytes()`
+/// before allocating; short read -> `None`.
 fn read_counts(
     file: &mut BufReader<File>,
     channels: u16,
@@ -757,8 +756,7 @@ fn read_counts(
     })
 }
 
-/// One of the file's length-prefixed sections, in the width a document of this
-/// version writes its prefixes in.
+/// Read a 4-byte (PSD) or 8-byte (PSB) big-endian section length; other widths -> `None`.
 fn read_length(file: &mut BufReader<File>, bytes: usize) -> Option<u64> {
     match bytes {
         4 => Some(read_u32(file)? as u64),
@@ -785,8 +783,9 @@ fn read_u32(file: &mut BufReader<File>) -> Option<u32> {
     Some(u32::from_be_bytes(buffer))
 }
 
-/// Step over a section by its own length: a length past what a file could hold is a
-/// length that belongs to nothing, and is refused rather than sought to.
+/// Skip `length` bytes forward from the current position. Rejects only `length > i64::MAX`;
+/// GOTCHA: seeking past EOF succeeds on a file — a lying section length surfaces at the
+/// next read, not here.
 fn seek_over(file: &mut BufReader<File>, length: u64) -> Option<()> {
     if length > i64::MAX as u64 {
         return None;
@@ -801,9 +800,8 @@ fn seek_over(file: &mut BufReader<File>, length: u64) -> Option<()> {
 mod tests {
     use super::*;
 
-    /// A document of the simplest shape there is — three eight-bit channels, written raw,
-    /// with no colour mode section, no image resources and no layers — so that what is
-    /// left in the file is the picture and nothing else.
+    /// Write a minimal raw-compression PSD: `planes.len()` 8-bit channels, 8-bit RGB,
+    /// empty colour-mode/resources/layer sections, then the raw channel planes.
     fn write_document(path: &Path, width: u32, height: u32, planes: &[&[u8]]) {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(SIGNATURE);
@@ -829,9 +827,9 @@ mod tests {
         std::env::temp_dir().join(name)
     }
 
-    /// A document smaller than the box it is drawn in is enlarged rather than refused:
-    /// what a target row covers where there are more target rows than source rows is the
-    /// source row it falls in, so the source is still read exactly once.
+    /// A document smaller than the box is enlarged, not refused: each target pixel copies
+    /// the source pixel `floor(i * source / target)` it falls in, and the source is read
+    /// once.
     #[test]
     fn enlarges_a_document_into_a_box_bigger_than_it() {
         let path = temp_path("rust-hover-preview-psd-smaller.psd");
@@ -855,8 +853,8 @@ mod tests {
         }
     }
 
-    /// A document larger than its box is averaged into it as it always was: every source
-    /// row belongs to one target row, so the walk of the source is the same one.
+    /// A document larger than its box is box-averaged: each 2×2 source block becomes one
+    /// target pixel (source rows partitioned across target rows, read once).
     #[test]
     fn averages_a_document_into_a_box_smaller_than_it() {
         let path = temp_path("rust-hover-preview-psd-larger.psd");
