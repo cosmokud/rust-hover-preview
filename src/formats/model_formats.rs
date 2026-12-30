@@ -1,64 +1,52 @@
-//! What a model's own head says about the model its name promises.
+//! Model content claims: whether a file's head (and, for DXF, body) matches the format its
+//! `[f3d]` name promises.
 //!
-//! A name in `[f3d]` used to be the whole of the claim: a `.bin` was a point cloud because it was
-//! called one, and a file that was not went to the viewer anyway, which spent a launch and a black
-//! window finding out (see `f3d_render`). What is asked instead is the front of the file — the one
-//! window every other table of this app is answered from (see `head`) — and a file that fails the
-//! question is not a model at all: the route answers with no kind, so nothing is drawn and nothing
-//! is started, which is the answer a name outside every list already had.
+//! Claim path: `src/formats/routing.rs::claim_models`/`claim_libre` call [`claims_content`]; false
+//! yields no `Models` kind, so no f3d launch (`src/formats/f3d_render.rs`). Head bytes come from
+//! `src/formats/head.rs::of`/`of_with_facts`; names absent from `MODEL_FORMATS` (user-added) are
+//! trusted.
 //!
-//! Most of the names have a magic, and it is the format's own rather than a guess: `LASF` opens a
-//! LAS, `BPF!` a BPF, `CSD` an Optech cloud, the dated version word of its header a TerraScan BIN,
-//! `Ogawa` an Alembic, `# vtk DataFile` a legacy VTK, `PXR-USDC` a crate USD, `Kaydara FBX Binary`
-//! a binary FBX, and
-//! `ISO-10303-21;` is the header of every STEP document there is.
-//! Four families are declared by the *box* the file arrives in rather than by the format: a
-//! `.3mf`, a `.fcstd`, a `.slpk` and a `.usdz` are zips, a `.nc`, a `.vtkhdf` and an `.abc` may be
-//! HDF5, and each is accepted on the box alone, because what is inside it is a question its own
-//! reader asks afterwards.
+//! Matchers: raw magic prefixes (`ZIP_MAGICS`, `hdf5`, `gzip`, TerraScan words, `las`, `bpf`,
+//! `optech`, `quake_model`, `three_ds`, binary `fbx`/`gltf`, `usdc`, `openvdb`, `ply`, `nrrd`, binary
+//! `stl`); container boxes accepted without inspection (`3mf`/`fcstd`/`slpk`/`usdz` zip;
+//! `cdf`/`nc`/`ncdf`/`ex2`/`exo` CDF/HDF5; `abc` Ogawa/HDF5; `vtkhdf` HDF5/XML-VTK; `spz` gzip;
+//! XML-or-zip `amf`/`ifc`; `usd` accepts usda/usdc/zip); `text_head` (prefix up to first control/invalid
+//! byte, so binary payload behind a header still matches: legacy VTK, XML VTK, GML, BRep,
+//! MetaImage, Radiance); `text_start` (whole-window `as_text` + BOM/whitespace trim: `solid`,
+//! `#usda`, `#VRML`, `ISO-10303-21;`, `OFF` token, numeric PTS count); whole-window `as_text`
+//! (`fbx` text `FBX`, `glTF` `"asset"`, COLLADA, AMF/IFC XML branches, IGES byte 72 `S`, any-text
+//! PTX, OBJ statement tokens).
 //!
-//! The rest are text whose first line names them — `solid`, `ply`, `OFF`, `NRRD`, `#VRML`,
-//! `#?RADIANCE`, the section letter an IGES writes in column 73, an OBJ statement at the start of a
-//! line — and the check is as strong as such a check can be, which is to say it tells a model
-//! from a document and does not pretend to read the document. A header is read as far as the file
-//! stays text: a `.vtk`, a `.vtp`, a `.brep`, a `.mha` and a `.pic` are a line naming the format in
-//! front of a payload that is not text at all, and the payload is no reason to refuse the header. A `.pic` is worth naming here: f3d's
-//! reader for it is the Radiance HDR one rather than the Softimage PIC the extension also stands
-//! for, so `#?RADIANCE` is what its head is asked for.
+//! GOTCHA: `.pic` maps to f3d's Radiance HDR reader (not Softimage PIC), so it checks `#?RADIANCE`.
 //!
-//! Four names declare nothing in their front at all — `sbet`, a trajectory of binary records;
-//! `qi`, the QFIT cloud whose header holds nothing this side can check; `splat`, whose
-//! files are either PLY or a bare run of gaussian records; and `xbf`, an OpenCASCADE cache — so
-//! nothing is read of a file of one of those names and the name is the whole of the claim: the
-//! viewer is started, and it is the one that answers, exactly as it was before this module
-//! existed.
+//! Four names have `None` matcher (front declares nothing checkable): `sbet`, `qi`, `splat`, `xbf`;
+//! `claims_content` returns true before reading a head, leaving the verdict to f3d.
 //!
-//! Two answers are deliberately the loose ones. **A name a user adds to `[f3d]` themselves is not
-//! in the table and is trusted**: nothing here knows the format it stands for, so nothing here can
-//! refuse it. And where the engine's own check is stricter than this one — 4.0.1 asks a `.step`
-//! for a `FILE_SCHEMA`, a `.glb` for a length that agrees with the file, a `.splat` for PLY — this
-//! is the weaker half on purpose: a preview refused is a preview lost, while a launch the viewer
-//! turns down is the one it already paid.
+//! Loose by design: user-added `[f3d]` names are trusted; unreadable fronts (cloud placeholder,
+//! missing file) are trusted except DXF (`!is_a_dxf`); where f3d 4.0.1 is stricter (STEP
+//! `FILE_SCHEMA`, GLB length, `.splat` PLY) this check is deliberately weaker so a preview is not
+//! refused when f3d would open the file.
 //!
-//! A front that cannot be read at all — a file on a cloud volume, a file that has just gone — is
-//! trusted too, for the same reason: what the viewer says about it is the answer, and it is the
-//! one it gave before.
-//!
-//! **One name is asked of its body rather than of its front.** A DXF is a drawing, and the viewer
-//! reads only the 3D half of the format — the meshes — while the render engine beside it imports the
-//! 2D sheet whole; the two are told apart by which entities the file holds, which the front says
-//! nothing about (see `dxf`). It is also the one name of this list a second kind can draw, so what
-//! the routing does with a file of it is asked of both readers (see `routing::claim_models`).
+//! Body check: `dxf` is the only name whose body is scanned
+//! (`src/formats/model_formats/dxf.rs::is_3d`: group-code pairs for `3DFACE` or 3D/mesh/polyface
+//! `POLYLINE`); f3d draws the 3D half and the render engine imports the 2D sheet, so routing asks
+//! both readers (`src/formats/routing.rs::claim_libre`, `::claim_models`).
 
 use crate::formats::head::{self, Facts};
 use std::path::Path;
 
 mod dxf;
 
-/// Whether the front of `path` is the model its own name says it is.
+/// Whether the file head (and DXF body) is the model the extension promises.
 ///
-/// A file whose name carries no extension, or one the table does not know, answers true: the list
-/// that named it is the user's own, and this module has no format to hold it to.
+/// True when extension is missing/unknown in `MODEL_FORMATS`, when the row's matcher is `None`
+/// (four frontless names), when the head is unreadable and the name is not `dxf`, or when the
+/// matcher accepts. False when a known matcher rejects; DXF also requires
+/// `src/formats/model_formats/dxf.rs::is_3d(path)`.
+///
+/// `facts` is the hover's already-read directory entry (`src/formats/head.rs::Facts`), used for
+/// `src/formats/head.rs::of_with_facts` and full file length; `None` falls back to
+/// `src/formats/head.rs::of(path)` and `fs::metadata(path).len()` (`0` if metadata fails).
 pub(crate) fn claims_content(path: &Path, facts: Option<&Facts>) -> bool {
     let Some(extension) = extension_of(path) else {
         return true;
@@ -66,8 +54,7 @@ pub(crate) fn claims_content(path: &Path, facts: Option<&Facts>) -> bool {
     let Some((_, matches)) = MODEL_FORMATS.iter().find(|(name, _)| *name == extension) else {
         return true;
     };
-    // Answered before a head is read: nothing in the front of a format that declares nothing could
-    // say whether the file is that format, so no file is opened on the four names' account.
+    // Frontless rows return before any file is opened: no head can confirm or refuse them.
     let Some(matches) = matches else {
         return true;
     };
@@ -76,14 +63,13 @@ pub(crate) fn claims_content(path: &Path, facts: Option<&Facts>) -> bool {
         Some(facts) => head::of_with_facts(path, facts),
         None => head::of(path),
     };
-    // A front that cannot be read at all is trusted, since what the viewer says about it is the
-    // answer — except a drawing's, whose question is its body rather than its front: a file that is
-    // not there holds no geometry, and the render engine has the sheet.
+    // Unreadable head (missing/cloud placeholder): trust the name (f3d answers), except DXF whose
+    // body is the question and a nonexistent file has no geometry -> let the render engine claim it.
     let Some(head) = head else {
         return !is_a_dxf(path);
     };
-    // Asked of the entry the walk has already read where there is one, and of the file only where
-    // there is none: two of the matchers need a length, and nothing else does.
+    // Length comes from `Facts` when the caller has it, else one `fs::metadata`; only `stl` reads
+    // its `len` argument (binary triangle count), all other matchers ignore it.
     let len = facts.map_or_else(
         || std::fs::metadata(path).map_or(0, |metadata| metadata.len()),
         Facts::len,
@@ -93,36 +79,38 @@ pub(crate) fn claims_content(path: &Path, facts: Option<&Facts>) -> bool {
         return false;
     }
 
-    // A DXF's front says the file is one and nothing about whether it is a three-dimensional one,
-    // which is the only half of the format the viewer draws: its body is scanned for the entities
-    // the importer reads (see `dxf`). Answering the front is the table's — a matcher is handed a
-    // window — and the body is asked beside it.
+    // DXF front accepts only the ASCII SECTION opening; 3D-ness comes from a body scan
+    // (`src/formats/model_formats/dxf.rs::is_3d`) because a matcher sees only the head window.
     extension != "dxf" || dxf::is_3d(path)
 }
 
-/// Whether `path` is a DXF, which is the one name of the model list a second kind can draw as well:
-/// the render engine imports the 2D sheet the viewer draws nothing of (see `dxf` and
-/// `routing::claim_libre`).
+/// Whether `path`'s lowercased extension is `dxf` — the one model-list name a second kind can
+/// draw (render engine imports the 2D sheet; f3d draws only 3D geometry; see
+/// `src/formats/model_formats/dxf.rs::is_3d`). Used by `claims_content` for unreadable heads and
+/// by `src/formats/routing.rs::claim_models` to require f3d installed.
 pub(crate) fn is_a_dxf(path: &Path) -> bool {
     extension_of(path).is_some_and(|extension| extension == "dxf")
 }
 
-/// The lowercased extension `path` carries, with no dot in front of it.
+/// Lowercased final extension of `path` without its dot; `None` if absent or non-UTF-8.
 fn extension_of(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase)
 }
 
-/// Whether the front of a file, and the length of it, are the model a name promises.
+/// Whether `front` (head window bytes; may be a settled short front) and full file `len` bytes
+/// match a format. `len` is `src/formats/head.rs::Facts::len()` or `fs::metadata` length (`0` if
+/// missing); only `stl` reads it.
 type Matcher = fn(&[u8], u64) -> bool;
 
-/// What each model name's front has to say, by the extension the name carries.
+/// What each model extension's head must say; `None` = frontless (trusted by name).
 ///
-/// The table is the whole of the promise: a name in `[f3d]` and not here is a name a user added,
-/// and is trusted. Two names may share one matcher, and often do — a `.stp`, a `.p21`, a `.210`
-/// and a `.step` are one format — and the test below holds the rows and
-/// `DEFAULT_F3D_EXTENSIONS` to each other in both directions.
+/// The table is the whole promise: a `[f3d]` name absent here is user-added and trusted. Multiple
+/// names can share one matcher (`210`/`p21`/`step`/`stp`/`stpnc`, etc.). The test
+/// `tests::the_table_says_a_matcher_for_every_name_the_list_carries_and_no_other` holds this table
+/// and `src/formats/lists/built_ins.rs::DEFAULT_F3D_EXTENSIONS` to each other both ways (and no
+/// duplicate rows).
 const MODEL_FORMATS: &[(&str, Option<Matcher>)] = &[
     ("210", Some(step)),
     ("3ds", Some(three_ds)),
@@ -135,8 +123,8 @@ const MODEL_FORMATS: &[(&str, Option<Matcher>)] = &[
     ("cdf", Some(netcdf_or_hdf5)),
     ("csd", Some(optech)),
     ("dae", Some(collada)),
-    // The front of a drawing, which is the section code every ASCII one opens with; what makes it
-    // a model is asked of its body afterwards (see `is_a_dxf`).
+    // ASCII DXF front is `0\r\nSECTION`/`0\nSECTION` after optional BOM and <= `DXF_CODE_PAD`
+    // padding; 3D-ness is decided from the body later (`dxf::is_3d`), not `is_a_dxf` (extension only).
     ("dxf", Some(ascii_dxf)),
     ("ex2", Some(netcdf_or_hdf5)),
     ("exo", Some(netcdf_or_hdf5)),
@@ -191,10 +179,8 @@ const MODEL_FORMATS: &[(&str, Option<Matcher>)] = &[
     ("xbf", None),
 ];
 
-/// The front of a text file, where it reads as text at all.
-///
-/// A window that ends inside a character is text nonetheless, so only a sequence that is wrong in
-/// the middle of itself refuses the file: half an em dash at the end of the probe is not a binary.
+/// Whole `front` as valid text with no control chars except whitespace; a truncated trailing
+/// UTF-8 sequence is accepted as its valid prefix (probe cut mid-character is still text).
 fn as_text(front: &[u8]) -> Option<&str> {
     let text = match std::str::from_utf8(front) {
         Ok(text) => text,
@@ -209,17 +195,17 @@ fn as_text(front: &[u8]) -> Option<&str> {
         .then_some(text)
 }
 
-/// The same, with any byte-order mark and leading whitespace taken off the front.
+/// `as_text` result with all leading BOMs (`U+FEFF`) and whitespace trimmed; `None` if the whole
+/// window is not text (binary payload behind a header disqualifies it; use `text_head`).
 fn text_start(front: &[u8]) -> Option<&str> {
     let text = as_text(front)?;
 
     Some(text.trim_start_matches('\u{feff}').trim_start())
 }
 
-/// The text a front opens with, up to the first byte that is not text, taken off any byte-order
-/// mark and leading whitespace. A header in front of a payload — a VTK's arrays, a BRep's curves,
-/// a Radiance picture's pixels — is still the format's own header, and `as_text` would refuse it
-/// for the bytes behind it. An empty prefix is no text at all.
+/// Leading text prefix of `front`: valid UTF-8 prefix up to first invalid byte, cut at first
+/// control non-whitespace char, BOM/leading whitespace trimmed; empty -> `None`. Lets a text header
+/// match when binary payload bytes follow it (unlike `as_text`/`text_start`).
 fn text_head(front: &[u8]) -> Option<&str> {
     let text = match std::str::from_utf8(front) {
         Ok(text) => text,
@@ -234,23 +220,22 @@ fn text_head(front: &[u8]) -> Option<&str> {
     (!head.is_empty()).then_some(head)
 }
 
-/// The three signatures a zip opens with: a local file, a central directory, a spanned archive.
+/// Zip signatures: local file header `PK\x03\x04`, EOCD/empty archive `PK\x05\x06`, spanned
+/// archive marker `PK\x07\x08`.
 const ZIP_MAGICS: [&[u8]; 3] = [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"];
 
 fn zip(front: &[u8], _len: u64) -> bool {
     ZIP_MAGICS.iter().any(|magic| front.starts_with(magic))
 }
 
-/// The columns a drawing's first group code may be written in ahead of the code itself: verbatim
-/// DXF right-justifies every code in three, so a file written by the application opens `  0`.
+/// Max leading spaces/tabs stripped before the first DXF group code. Verbatim DXF right-justifies
+/// group codes in three columns (opens `  0`); deeper indentation is rejected (see `ascii_dxf`).
 const DXF_CODE_PAD: usize = 4;
 
-/// An AutoCAD interchange drawing in the ASCII spelling the viewer's importer reads, whatever
-/// spacing in front of its first group code. The binary one opens with a sentinel of its own, and
-/// is the render engine's alone.
-///
-/// This is the same question `content_type::matchers::is_dxf` asks, and it asks it here rather than
-/// spelling it a second time: a front this accepts is a drawing on both roads to the file.
+/// ASCII DXF front: optional UTF-8 BOM, up to `DXF_CODE_PAD` spaces/tabs, then `0\r\nSECTION` or
+/// `0\nSECTION`. Binary DXF sentinel `AutoCAD Binary DXF` is not accepted here (render engine's).
+/// `src/formats/content_type/matchers.rs::is_dxf` delegates its ASCII branch here; its binary
+/// branch is separate, so a front accepted here is a drawing on both roads.
 pub(crate) fn ascii_dxf(front: &[u8], _len: u64) -> bool {
     let front = front.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(front);
     let pad = front
@@ -263,30 +248,29 @@ pub(crate) fn ascii_dxf(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"0\r\nSECTION") || front.starts_with(b"0\nSECTION")
 }
 
-/// The eight bytes every HDF5 file opens with.
+/// HDF5 8-byte magic `89 48 44 46 0d 0a 1a 0a`.
 fn hdf5(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"\x89HDF\r\n\x1a\n")
 }
 
-/// NetCDF classic in either version, or the HDF5 its fourth version is written in.
+/// NetCDF classic/64-bit-offset magics `CDF\x01`/`CDF\x02`, or HDF5 (NetCDF-4).
 fn netcdf_or_hdf5(front: &[u8], len: u64) -> bool {
     hdf5(front, len) || front.starts_with(b"CDF\x01") || front.starts_with(b"CDF\x02")
 }
 
-/// Alembic's own serialisation, or the HDF5 one it also offers.
+/// Alembic Ogawa prefix `Ogawa`, or HDF5.
 fn ogawa_or_hdf5(front: &[u8], len: u64) -> bool {
     front.starts_with(b"Ogawa") || hdf5(front, len)
 }
 
-/// A gzip stream, which is how a VRML and a compressed gaussian splat both arrive.
+/// Gzip magic `1F 8B`; accepted for `spz` and as `vrml` fallback.
 fn gzip(front: &[u8], _len: u64) -> bool {
     front.starts_with(&[0x1F, 0x8B])
 }
 
-/// The two words PDAL's TerraScan reader checks of the header it parses: a dated `HdrVersion`
-/// (`TERRASOLID_Format_1`/`_2` of the reader's own struct, at offset 4) and the `RecogVal` 970401
-/// that names the format (offset 8). `HdrSize` before them is not checked because the reader does
-/// not check it.
+/// PDAL TerraScan BIN header words (LE u32, needs >= 12 bytes): `HdrVersion`
+/// (`TERRASOLID_Format_1`/`_2`) at offset 4 in {20010712, 20020715}, and `RecogVal` 970401 at
+/// offset 8; `HdrSize` at 0 ignored because the reader does not check it.
 fn terrasolid(front: &[u8], _len: u64) -> bool {
     const TERRASOLID_VERSIONS: [u32; 2] = [20_010_712, 20_020_715];
     if front.len() < 12 {
@@ -298,143 +282,144 @@ fn terrasolid(front: &[u8], _len: u64) -> bool {
     TERRASOLID_VERSIONS.contains(&word(4)) && word(8) == 970_401
 }
 
-/// The four characters every LAS and LAZ opens with, compressed or not.
+/// LAS/LAZ magic `LASF` (LAZ keeps the same prefix).
 fn las(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"LASF")
 }
 
-/// The BPF point cloud's own four characters.
+/// BPF point-cloud magic `BPF!`.
 fn bpf(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"BPF!")
 }
 
-/// PDAL's Optech reader checks this signature and reads the header behind it.
+/// PDAL Optech cloud magic `CSD` (header follows).
 fn optech(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"CSD")
 }
 
-/// The three identifiers Quake and Half-Life models open with: two meshes and a studio model.
+/// Quake/Half-Life magics: `IDPO`/`IDP2` alias models, `IDST` studio model.
 const QUAKE_MAGICS: [&[u8]; 3] = [b"IDPO", b"IDP2", b"IDST"];
 
 fn quake_model(front: &[u8], _len: u64) -> bool {
     QUAKE_MAGICS.iter().any(|magic| front.starts_with(magic))
 }
 
-/// A 3D Studio file opens with its first chunk, whose id is `0x4D4D`.
+/// 3D Studio first chunk id `0x4D4D` (only first two bytes `4D 4D` checked).
 fn three_ds(front: &[u8], _len: u64) -> bool {
     front.starts_with(&[0x4D, 0x4D])
 }
 
-/// Binary FBX names itself, and a text FBX mentions itself in the comment it opens with.
+/// Binary FBX prefix `Kaydara FBX Binary`, or `as_text` full window contains `FBX` (not
+/// restricted to a comment).
 fn fbx(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"Kaydara FBX Binary")
         || as_text(front).is_some_and(|text| text.contains("FBX"))
 }
 
-/// A binary glTF's four-byte magic, which the version and the length follow.
+/// GLB magic `glTF` (version/length not checked here).
 fn gltf_binary(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"glTF")
 }
 
-/// A `.gltf` is JSON, and `"asset"` is the one member every one of them carries.
+/// `as_text` window contains `"asset"` substring (no JSON parse).
 fn gltf_json(front: &[u8], _len: u64) -> bool {
     as_text(front).is_some_and(|text| text.contains("\"asset\""))
 }
 
-/// A crate USD names itself, and a text USD opens with the `#usda` of its first line.
+/// Binary ("crate") USD magic `PXR-USDC`.
 fn usdc(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"PXR-USDC")
 }
 
+/// Text USD starts `#usda` after BOM/whitespace (`text_start`).
 fn usda(front: &[u8], _len: u64) -> bool {
     text_start(front).is_some_and(|text| text.starts_with("#usda"))
 }
 
-/// A `.usd` may be either of them, and it may be the zip a `.usdz` is as well.
+/// `.usd` accepts usda, usdc, or zip (`usdz` container).
 fn usd(front: &[u8], len: u64) -> bool {
     usda(front, len) || usdc(front, len) || zip(front, len)
 }
 
-/// A VRML document opens with the line that names its version, and a gzipped one with the stream.
+/// Text starts `#VRML` (`text_start`), or gzip magic (payload not verified).
 fn vrml(front: &[u8], len: u64) -> bool {
     text_start(front).is_some_and(|text| text.starts_with("#VRML")) || gzip(front, len)
 }
 
-/// A legacy VTK opens with the line that names the format and its version.
+/// `# vtk DataFile` prefix in `text_head` (legacy VTK).
 fn vtk_legacy(front: &[u8], _len: u64) -> bool {
     text_head(front).is_some_and(|text| text.starts_with("# vtk DataFile"))
 }
 
-/// The XML VTK family declares its root element after the declaration it may or may not carry.
+/// `text_head` contains `<VTKFile` (XML VTK family; no XML parse).
 fn xml_vtk(front: &[u8], _len: u64) -> bool {
     text_head(front).is_some_and(|text| text.contains("<VTKFile"))
 }
 
-/// A `.vtkhdf` is the XML family's HDF5 spelling.
+/// `.vtkhdf`: HDF5 or XML VTK (`<VTKFile`).
 fn hdf5_or_xml_vtk(front: &[u8], len: u64) -> bool {
     hdf5(front, len) || xml_vtk(front, len)
 }
 
-/// NRRD writes its version into the magic, and a detached header carries the same one.
+/// `NRRD` magic prefix (version digits not checked).
 fn nrrd(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"NRRD")
 }
 
-/// A MetaImage header is a list of `key = value` lines, and these two are in every one of them.
+/// MetaImage: `text_head` contains `ObjectType` or `NDims` (either key; `key = value` header).
 fn meta_image(front: &[u8], _len: u64) -> bool {
     text_head(front).is_some_and(|text| text.contains("ObjectType") || text.contains("NDims"))
 }
 
-/// OpenVDB's magic: a space, the letters every file of the family has, and four zero bytes.
+/// OpenVDB magic `20 42 44 56 00 00 00 00` (space + `BDV` + four zero bytes).
 fn openvdb(front: &[u8], _len: u64) -> bool {
     front.starts_with(&[0x20, b'B', b'D', b'V', 0, 0, 0, 0])
 }
 
-/// A COLLADA document is XML whose root element is the format's name.
+/// `as_text` window contains `<COLLADA` (full text window; no XML parse).
 fn collada(front: &[u8], _len: u64) -> bool {
     as_text(front).is_some_and(|text| text.contains("<COLLADA"))
 }
 
-/// CityGML is the same shape, and a `gml` element is what its documents are made of — named either
-/// by an element or by the namespace its root declares, since the first `<gml:` of a CityGML may
-/// sit past the head window behind the comment and the root's own attributes.
+/// `text_head` contains `<gml` or `opengis.net/gml` (namespace fallback when `<gml:` sits past
+/// the text-head prefix behind comments/attributes).
 fn gml(front: &[u8], _len: u64) -> bool {
     text_head(front).is_some_and(|text| text.contains("<gml") || text.contains("opengis.net/gml"))
 }
 
-/// An AMF document is XML whose root is `<amf`, and a zip is what a compressed one arrives in.
+/// `as_text` window contains `<amf`, or zip magic (compressed AMF).
 fn amf_or_zip(front: &[u8], len: u64) -> bool {
     as_text(front).is_some_and(|text| text.contains("<amf")) || zip(front, len)
 }
 
-/// A STEP document opens with the header of its own serialisation, and an IFC is one of those.
+/// `text_start` starts `ISO-10303-21;` (STEP exchange header).
 fn step(front: &[u8], _len: u64) -> bool {
     text_start(front).is_some_and(|text| text.starts_with("ISO-10303-21;"))
 }
 
-/// An IFC may also be the XML spelling, or the zip an IfcZIP is.
+/// `step`, or `as_text` contains `<ifc` (XML), or zip (IfcZIP).
 fn ifc(front: &[u8], len: u64) -> bool {
     step(front, len) || as_text(front).is_some_and(|text| text.contains("<ifc")) || zip(front, len)
 }
 
-/// IGES is written in fixed columns, and the section letter of a record is the seventy-third.
+/// Fixed-column IGES: `as_text` whole window must pass, and 0-based byte 72 (column 73) is `S`.
 fn iges(front: &[u8], _len: u64) -> bool {
     as_text(front).is_some() && front.get(72) == Some(&b'S')
 }
 
-/// A BRep is OpenCASCADE's own dump, which names itself on the first line it writes.
+/// `text_head` contains `DBRep_DrawableShape` or `CASCADE Topology`.
 fn brep(front: &[u8], _len: u64) -> bool {
     text_head(front).is_some_and(|text| {
         text.contains("DBRep_DrawableShape") || text.contains("CASCADE Topology")
     })
 }
 
-/// A Radiance picture opens by naming the format in its first line.
+/// `text_head` starts `#?RADIANCE` (f3d reads `.pic` as Radiance HDR, not Softimage PIC).
 fn radiance(front: &[u8], _len: u64) -> bool {
     text_head(front).is_some_and(|text| text.starts_with("#?RADIANCE"))
 }
 
-/// An object file's own name is the first word, which a compressed or a negated spelling extends.
+/// `text_start` first whitespace token ends with `OFF` (OFF/COFF/NOFF/STOFF; arbitrary prefix accepted).
 fn object_file(front: &[u8], _len: u64) -> bool {
     text_start(front).is_some_and(|text| {
         text.split_ascii_whitespace()
@@ -443,7 +428,8 @@ fn object_file(front: &[u8], _len: u64) -> bool {
     })
 }
 
-/// The statements a Wavefront OBJ is made of, each of them at the start of a line.
+/// Wavefront OBJ statement tokens; `wavefront` requires whole-window `as_text` and matches any
+/// line's first whitespace token after optional leading whitespace.
 const OBJ_STATEMENTS: [&str; 10] = ["v", "vn", "vt", "f", "l", "p", "o", "g", "usemtl", "mtllib"];
 
 fn wavefront(front: &[u8], _len: u64) -> bool {
@@ -456,12 +442,12 @@ fn wavefront(front: &[u8], _len: u64) -> bool {
     })
 }
 
-/// A PLY opens with its own three letters and the line ending the file uses.
+/// `ply\n` or `ply\r\n` prefix (line ending matches the file).
 fn ply(front: &[u8], _len: u64) -> bool {
     front.starts_with(b"ply\n") || front.starts_with(b"ply\r\n")
 }
 
-/// A PTS cloud is a count on the first line and its points behind it.
+/// `text_start` first whitespace token parses as `u64` (point count); remaining points not checked.
 fn pts(front: &[u8], _len: u64) -> bool {
     text_start(front).is_some_and(|text| {
         text.split_ascii_whitespace()
@@ -470,15 +456,15 @@ fn pts(front: &[u8], _len: u64) -> bool {
     })
 }
 
-/// A PTX cloud's header is text and PDAL holds it to nothing beyond that.
+/// Any whole window passing `as_text` (no magic/header check; PDAL holds PTX header to text only).
 fn ptx(front: &[u8], _len: u64) -> bool {
     as_text(front).is_some()
 }
 
-/// A triangle mesh is text that begins `solid`, or the binary form whose declared count fits the
-/// file: eighty header bytes, a triangle count, and fifty bytes a triangle. A count that fits is
-/// taken even where bytes follow the last triangle, because some pipelines leave them there and a
-/// preview refused is a preview lost; a count the file has no room for is not a mesh at all.
+/// ASCII STL starts `solid` (`text_start`), or binary STL needs `front.len() >= 84` and
+/// `len >= 84 + 50 * triangle_count` (80-byte header, LE u32 count at offset 80, 50 bytes/triangle).
+/// `len` is full file length, not `front.len()`; trailing bytes after the last triangle are allowed
+/// (some pipelines leave them), while a count with no room in the file is rejected.
 fn stl(front: &[u8], len: u64) -> bool {
     if text_start(front).is_some_and(|text| text.starts_with("solid")) {
         return true;
@@ -499,13 +485,13 @@ mod tests {
     use super::*;
     use crate::formats::lists::DEFAULT_F3D_EXTENSIONS;
 
-    /// The names the built-in `[f3d]` list carries.
+    /// Built-in `[f3d]` list names (`DEFAULT_F3D_EXTENSIONS` split on `,`).
     fn names() -> Vec<&'static str> {
         DEFAULT_F3D_EXTENSIONS.split(',').collect()
     }
 
-    /// The matcher a name is held to. The four names that declare nothing in their front have none,
-    /// and are asked through `claims_content` instead.
+    /// Lookup `MODEL_FORMATS` row matcher; panics if row missing or matcher `None` (the four
+    /// frontless names are tested through `claims_content` instead).
     fn matcher(name: &str) -> Matcher {
         MODEL_FORMATS
             .iter()
@@ -515,15 +501,15 @@ mod tests {
             .expect("the name asked of declares a front of its own")
     }
 
-    /// Four kilobytes of junk no model format's front can be: every byte value once, sixteen
-    /// times, so it is binary, no magic begins it, and the triangle count its offset 80 is read at
-    /// does not fit in it.
+    /// 4096-byte junk no model front accepts: 16 repetitions of 0x00..=0xFF (binary, starts no
+    /// magic, LE u32 at offset 80 too large for the file length as an STL triangle count).
     fn junk() -> Vec<u8> {
         (0..4096).map(|index| (index % 256) as u8).collect()
     }
 
-    /// What a file of a name opens with, and a head that is not one — checked through the table, so
-    /// a name that is added to it without a matcher fails here rather than in a hover.
+    /// Each listed format's real header is accepted by its matcher and `junk` is rejected;
+    /// table/list completeness is checked by
+    /// `the_table_says_a_matcher_for_every_name_the_list_carries_and_no_other`.
     #[test]
     fn every_family_of_model_is_claimed_by_its_own_head_and_nothing_else_is() {
         let heads: [(&str, &[u8]); 22] = [
@@ -565,7 +551,7 @@ mod tests {
             );
         }
 
-        // The text families that are one line of a document rather than a magic of their own.
+        // Text-front families (line/prefix based, not magic).
         for (name, head) in [
             ("stl", "solid cube\nendsolid cube\n"),
             ("ply", "ply\nformat ascii 1.0\n"),
@@ -595,7 +581,7 @@ mod tests {
             );
         }
 
-        // An IGES is the one format whose signature is a column rather than a string.
+        // IGES signature is a column (0-based byte 72 = `S`) rather than a string.
         let mut record = vec![b' '; 72];
         record.extend_from_slice(b"S      1\n");
         assert!(matcher("iges")(&record, record.len() as u64));
@@ -603,9 +589,9 @@ mod tests {
         assert!(!matcher("iges")(&junk(), 4096));
     }
 
-    /// A header in front of a payload is still the header its format declares: the arrays, the
-    /// curves and the pixels behind it are not text, and a window that carries them is refused by
-    /// `as_text` alone.
+    /// `text_head` accepts a text header in front of a binary payload (arrays, curves, pixels):
+    /// payload bytes after the prefix are not text but do not refuse the header; `as_text` alone
+    /// would reject the window.
     #[test]
     fn a_text_header_over_a_binary_payload_is_still_the_format_it_names() {
         let heads: [(&str, &[u8]); 6] = [
@@ -636,16 +622,15 @@ mod tests {
             );
         }
 
-        // An empty prefix is no text at all, so a picture of one of these names is not a header.
+        // `text_head` returns None on an empty prefix: PNG bytes under `vtk` have no header to match.
         assert!(
             !matcher("vtk")(b"\x89PNG\r\n\x1a\n\x00\x01", 8),
             "a file that opens with bytes that are not text has no header to read"
         );
     }
 
-    /// The names whose format declares nothing in its front: no head is read of one, so its name is
-    /// the whole of the claim and the viewer is started — a text file, junk, and a path with nothing
-    /// at it alike.
+    /// Frontless names (`qi`/`sbet`/`splat`/`xbf`): `claims_content` returns true without reading
+    /// a head, for text, junk, and nonexistent paths alike.
     #[test]
     fn the_names_whose_format_declares_nothing_are_claimed_by_their_name_alone() {
         let folder = std::env::temp_dir().join("rust-hover-preview-model-formats-frontless");
@@ -666,7 +651,7 @@ mod tests {
                 "and so is a binary file of that name"
             );
 
-            // No head is asked for, so a path with nothing at it is answered all the same.
+            // No head read: nonexistent path still answered true.
             assert!(
                 claims_content(&folder.join(format!("no-such-cloud.{name}")), None),
                 "a name that declares nothing is answered without reading anything"
@@ -676,9 +661,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// The count rule the binary spelling of a triangle mesh is held to: the count has to fit the
-    /// file rather than agree with it to the byte, since bytes after the last triangle are still
-    /// the mesh it declares.
+    /// Binary STL: count fits `len >= 84 + 50 * count`; trailing bytes after the last triangle
+    /// allowed, a count with no room rejected.
     #[test]
     fn a_binary_mesh_is_a_count_that_fits_the_file() {
         let mut mesh = vec![0u8; 80];
@@ -705,9 +689,10 @@ mod tests {
         );
     }
 
-    /// The file the report was about: a `.bin` whose bytes are not a point cloud, and the two
-    /// fronts that are. A picture of that name is not a model either — it is still routed by
-    /// `content_type` as the picture it is, which is a different question asked before this one.
+    /// `.bin` is claimed only when PDAL TerraScan header words match (LE u32: `HdrVersion` at 4
+    /// in {20010712, 20020715}, `RecogVal` 970401 at 8); junk, misplaced/zero words, and a PNG
+    /// under `.bin` are rejected (`src/formats/content_type/probe.rs::of` classifies the picture
+    /// separately).
     #[test]
     fn a_bin_is_a_model_only_where_pdal_finds_its_identifier() {
         let folder = std::env::temp_dir().join("rust-hover-preview-model-formats-bin");
@@ -720,7 +705,7 @@ mod tests {
             "a `.bin` of junk is not a model, so the viewer is never started for it"
         );
 
-        // The header of a real file: 56 bytes, version 20020715, identifier 970401.
+        // Real header: HdrSize 56, version 20020715, identifier 970401.
         let mut head = b"8\x00\x00\x00\xeb\x7d\x31\x01\xa1\xce\x0e\x00".to_vec();
         head.extend_from_slice(&[0; 64]);
         let cloud = folder.join("cloud.bin");
@@ -730,8 +715,8 @@ mod tests {
             "the two words PDAL's reader checks are what a TerraScan BIN opens with"
         );
 
-        // The identifier where the old check looked for it, and a version word there that is not
-        // one of the two dated ones: the reader asks both, so this is not the format.
+        // RecogVal at offset 0 (not 8) and zero at offset 4: rejected; matcher requires both
+        // words at offsets 4 and 8.
         let mut misplaced = 970_401u32.to_le_bytes().to_vec();
         misplaced.extend_from_slice(&[0; 64]);
         assert!(
@@ -757,8 +742,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// A name the user added to `[f3d]` themselves is trusted, because nothing here knows the
-    /// format it stands for; a mesh is claimed, and a file that is neither has no kind.
+    /// User-added `[f3d]` name -> trusted (`claims_content` true on junk); a valid mesh ->
+    /// claimed; junk under `.stl` -> false.
     #[test]
     fn a_name_of_the_users_own_is_trusted_and_a_mesh_is_claimed_by_its_own_head() {
         let folder = std::env::temp_dir().join("rust-hover-preview-model-formats-names");
@@ -788,9 +773,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// A drawing is the one name whose body is asked as well as its front: the viewer imports the
-    /// 3D half of the format and nothing of the 2D sheet, so the geometry the file holds is what
-    /// the claim is answered by (see `dxf`).
+    /// DXF asks body as well as front: `src/formats/model_formats/dxf.rs::is_3d` accepts
+    /// `3DFACE`/3D `POLYLINE` entities;
+    /// 2D sheets and unreadable/binary DXF are rejected (`src/formats/model_formats/dxf.rs::is_3d`).
     #[test]
     fn a_drawing_is_a_model_only_where_it_holds_geometry_the_viewer_reads() {
         let folder = std::env::temp_dir().join("rust-hover-preview-model-formats-dxf");
@@ -818,9 +803,8 @@ mod tests {
             "a drawing holding a face is the model the name promises"
         );
 
-        // Verbatim DXF writes its group codes right-justified in three columns, so a drawing the
-        // application saved opens `  0\r\nSECTION`: the padding is the file's own formatting, and
-        // what is behind it is the same drawing.
+        // Verbatim DXF right-justifies codes in three columns (`  0\r\nSECTION`); padding is
+        // formatting, the drawing behind it is the same.
         let padded_mesh = folder.join("a-padded-mesh.dxf");
         std::fs::write(
             &padded_mesh,
@@ -843,8 +827,8 @@ mod tests {
             "and a padded sheet is still the render engine's, as the unpadded one is"
         );
 
-        // A BOM is not a group code: the front steps over one, so the body is read from the code
-        // behind it and the drawing is answered as it would be without it.
+        // BOM is not a group code: `ascii_dxf` strips it, and `dxf::is_3d` also strips it before
+        // scanning, so the drawing is answered as without it.
         let bom_mesh = folder.join("a-bom-mesh.dxf");
         std::fs::write(
             &bom_mesh,
@@ -867,14 +851,15 @@ mod tests {
             "and a sheet behind one is the render engine's too"
         );
 
-        // A pad is the few columns a code is written in, not an indent of any depth.
+        // Padding is bounded (`DXF_CODE_PAD` = 4): 8 spaces is not a valid group-code column.
         assert!(
             !matcher("dxf")(b"        0\r\nSECTION", 0),
             "a front indented past the columns a code is written in is no drawing"
         );
 
-        // The binary spelling has the front `is_dxf` names and no head the importer can read:
-        // the claim is the front's first, and the body's after it.
+        // Binary DXF sentinel is recognized by `src/formats/content_type/matchers.rs::is_dxf` but
+        // rejected by `ascii_dxf` (model claim), leaving it to the render engine
+        // (`src/formats/routing.rs::claim_libre`).
         let binary = folder.join("a-binary.dxf");
         std::fs::write(
             &binary,
@@ -886,7 +871,7 @@ mod tests {
             "a drawing written as binary is one the viewer cannot open"
         );
 
-        // And a name that is not a drawing is still its own front's answer alone.
+        // Non-DXF name: front answer alone, no body scan.
         let mesh_of_another_name = folder.join("mesh.stl");
         std::fs::write(&mesh_of_another_name, b"solid cube\nendsolid cube\n").expect("a mesh");
         assert!(claims_content(&mesh_of_another_name, None));
@@ -894,9 +879,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// The rows and the built-in list are held to each other in both directions: a name added to
-    /// the list without a matcher fails here, and so does a matcher left behind by a name that was
-    /// taken out of it.
+    /// Table and built-in list match both ways (every name has a row, every row has a name) and
+    /// no duplicate rows (`MODEL_FORMATS.len() == names.len()`).
     #[test]
     fn the_table_says_a_matcher_for_every_name_the_list_carries_and_no_other() {
         let names = names();

@@ -1,29 +1,23 @@
-//! What a picture says about itself beside its pixels: EXIF, IPTC, XMP, C2PA, an ICC
-//! profile and the camera maker's own notes.
+//! Read picture metadata (EXIF, IPTC, XMP, C2PA/JUMBF, ICC, MakerNotes) from a file's front
+//! window; the app's one metadata reader.
 //!
-//! This is the app's one metadata reader. It is asked by the picture path, which needs
-//! two of these to draw a file the way its author meant it (the orientation the camera
-//! wrote, and the colour space it was developed in), and by the details card, which shows
-//! the rest. Nothing here decodes a picture: every parser walks a container this app already
-//! reads (a JPEG's segment chain, a TIFF's IFDs, a PNG's chunks, a WebP's RIFF chunks, an
-//! ISO BMFF box tree) and stops at the first malformed length rather than trusting one.
+//! Callers: `src/ui/preview_window/load.rs::{load_static_image, load_raw_preview}` apply
+//! orientation/ICC; `src/ui/preview_window/dimensions.rs::picture_dimensions` uses orientation;
+//! `src/ui/details_card.rs::details_text` shows `FileFacts` + `Metadata::details`;
+//! `src/ui/preview_window/pin_info.rs::{capture_verbose, capture_extended}` reads `CompactFacts`.
 //!
-//! **Bounded reads.** Only the front of the file is read, [`MAX_METADATA_BYTES`] of it,
-//! because metadata that matters is written near the front by every camera and every
-//! editor, and a camera raw may be hundreds of megabytes. An offset past that window is an
-//! absent value, not a read.
+//! CONTRACT: nothing decodes pixels; parsers walk containers (JPEG segment chain, TIFF IFDs, PNG
+//! chunks, WebP RIFF chunks, ISO BMFF boxes, `FUJIFILM` scan) and stop at first malformed length;
+//! `scan_for_embedded` then fills still-missing families from raw signatures. Only orientation
+//! (EXIF/XMP; `orient_bgra`/`oriented_size`) and ICC (to sRGB by `src/readers/wic_image.rs::to_srgb`)
+//! are applied to pixels; exposure compensation and XMP develop settings are never applied (baked
+//! into rendered pictures, or raw developer recipes; applying twice is wrong).
 //!
-//! **The settings are the user's.** Which families are read for display and applied to the
-//! pixels is [`Settings`], copied from the configuration; the parser always fills what it
-//! can, and [`Metadata::details`] and [`Metadata::orientation`] decide what that means
-//! under the settings in force. EXIF is on by default because orientation lives there.
-//!
-//! **What can be applied to pixels is a short list, and it is a list of facts about the
-//! pixels rather than of edits to them**: an orientation tells a viewer how the stored
-//! samples are to be turned, and an embedded ICC profile tells it what the numbers mean.
-//! Exposure compensation and XMP develop settings are deliberately not applied: they are
-//! already baked into the rendered picture (a JPEG) or are the raw developer's recipe for
-//! one (a raw), and applying them twice is a wrong picture rather than a more faithful one.
+//! CONTRACT: `front` reads only [`MAX_METADATA_BYTES`] (2 MiB) from offset 0; absolute offsets
+//! past that window are absent values, never I/O reads (camera raws can be hundreds of MB; see
+//! `parse_png` for unchecked in-chunk slices). Parsers fill every family found regardless of [`Settings`]; settings only
+//! gate [`Metadata::details`], [`Metadata::orientation`], [`Metadata::icc_profile`] and
+//! `MetadataKind::enabled`. EXIF defaults on (`Settings::default`) because orientation lives there.
 
 use once_cell::sync::Lazy;
 use std::collections::HashSet;
@@ -32,14 +26,11 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// How much of the front of a file is read for metadata.
+/// Read limit of the front window; UNIT: bytes from file offset 0 (2 MiB), longer files stop here.
 pub(crate) const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
 
-/// Which metadata families the configuration has switched on.
-///
-/// It is a copy of six settings rather than a lock held while parsing, so a hover parses
-/// against one answer and a tray click cannot change the meaning of a read that is
-/// already under way.
+/// Copy of the six `AppConfig::metadata_*` switches, snapshotted so one parse runs against one
+/// answer and a concurrent tray toggle cannot change an in-flight read; parsers ignore it, consumers gate on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub(crate) exif: bool,
@@ -51,7 +42,7 @@ pub(crate) struct Settings {
 }
 
 impl Default for Settings {
-    /// The shipped answer: EXIF alone, which is orientation and the camera's basic facts.
+    /// Shipped defaults: EXIF on, other five off (matches `src/config/config/defaults.rs::DEFAULT_METADATA_*`).
     fn default() -> Self {
         Self {
             exif: true,
@@ -65,8 +56,8 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// The settings one configuration snapshot holds, which is what a menu draws its
-    /// checkmarks from and what a hover applies.
+    /// Copy the six `metadata_*` flags from an `AppConfig` snapshot; XREF:
+    /// `src/ui/preview_window/event_loop.rs::reload_config_under` diffs `pixel_key` across reload.
     pub(crate) fn of(config: &crate::config::config::AppConfig) -> Self {
         Self {
             exif: config.metadata_exif,
@@ -78,7 +69,7 @@ impl Settings {
         }
     }
 
-    /// The settings the configuration holds now.
+    /// Snapshot from `crate::CONFIG` under its mutex; poisoned lock -> `Self::default()`.
     pub(crate) fn current() -> Self {
         let Ok(config) = crate::CONFIG.lock() else {
             return Self::default();
@@ -86,25 +77,22 @@ impl Settings {
         Self::of(&config)
     }
 
-    /// The part of the settings that changes the pixels, as a small key.
-    ///
-    /// The image cache is keyed on the file and the size asked for; two toggles can give
-    /// the same file two different pictures at the same size, so the key has to carry
-    /// which ones were in force. Only the families that can turn or colour the picture
-    /// are in it: an IPTC caption is not a pixel.
+    /// Packed key of pixel-affecting switches: UNIT: bit 0 = `exif`, bit 1 = `xmp` (orientation),
+    /// bit 2 = `icc` (colour); stored in `src/ui/preview_window/image_cache.rs::ImageCacheKey::metadata`
+    /// so a toggle misses the stale frame; IPTC, C2PA, MakerNotes excluded (never change pixels).
     pub(crate) fn pixel_key(self) -> u8 {
         (self.exif as u8) | ((self.xmp as u8) << 1) | ((self.icc as u8) << 2)
     }
 }
 
-/// One metadata family as the details card shows it: a heading and its rows.
+/// Details-card section: heading plus `(name, value)` rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Section {
     pub(crate) title: &'static str,
     pub(crate) rows: Vec<(String, String)>,
 }
 
-/// Everything this reader found in one file.
+/// All metadata families found in one file's front window; each `None` when absent.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Metadata {
     pub(crate) exif: Option<Exif>,
@@ -115,46 +103,47 @@ pub(crate) struct Metadata {
     pub(crate) maker_notes: Option<MakerNotes>,
 }
 
-/// The EXIF block: the orientation, which is applied, and the facts, which are shown.
+/// EXIF block: `orientation` is applied to pixels; `rows` are display facts (Make/Model/Exposure/...).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Exif {
     pub(crate) orientation: Option<u16>,
     pub(crate) rows: Vec<(String, String)>,
 }
 
-/// The IPTC-IIM block, which is editorial rather than technical.
+/// IPTC-IIM editorial rows (By-line, Caption, ...); never applied to pixels.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Iptc {
     pub(crate) rows: Vec<(String, String)>,
 }
 
-/// The XMP packet, whose orientation is the EXIF's second witness.
+/// XMP packet: mapped property rows and `tiff:Orientation` parsed as u16; orientation is the fallback when EXIF is off/absent.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Xmp {
     pub(crate) orientation: Option<u16>,
     pub(crate) rows: Vec<(String, String)>,
 }
 
-/// A C2PA/JUMBF provenance box: noticed and measured, never called verified.
+/// C2PA/JUMBF provenance box: presence + size measured, never signature-verified.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct C2pa {
     pub(crate) rows: Vec<(String, String)>,
 }
 
-/// An embedded ICC profile and what its own header and description say it is.
+/// Embedded ICC profile (trimmed to its declared length) plus header/description rows.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Icc {
     pub(crate) bytes: Vec<u8>,
     pub(crate) rows: Vec<(String, String)>,
 }
 
-/// The camera maker's proprietary block inside EXIF.
+/// MakerNote summary: only `Maker` and `Bytes` rows, no tag decoding; also filled from CR3 `CMT2`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MakerNotes {
     pub(crate) rows: Vec<(String, String)>,
 }
 
-/// Where a value sits in the front window, the way a TIFF tag points at one.
+/// Bounds-checked view over the front window (`front` bytes); all offsets are absolute from file
+/// start and every read returns `None` past the window end.
 struct Window<'a> {
     data: &'a [u8],
 }
@@ -184,12 +173,11 @@ impl<'a> Window<'a> {
     }
 }
 
-/// Read the metadata of one file.
-///
-/// The front of the file is read once and every container parser works on that window.
-/// A file that cannot be opened, or that is shorter than its own header claims, answers
-/// with nothing rather than an error: metadata is a bonus, never a reason to refuse a
-/// preview.
+/// Read all metadata from one file's front window; never errors.
+/// ORDER: `front` reads bytes once; detection tries JPEG, TIFF (`II`/`MM`), PNG, WebP, ISO BMFF
+/// (`ftyp` at 4..8), `FUJIFILM`, then `scan_for_embedded`. CONTRACT: `front == None` (missing,
+/// unreadable, shrunk file) -> empty `Metadata`; malformed lengths stop only that parser; records
+/// `compact_facts_of` into `COMPACT_FACTS` under the file's `head::Key` if the mutex is healthy.
 pub(crate) fn read(path: &Path) -> Metadata {
     let Some((data, key)) = front(path) else {
         return Metadata::default();
@@ -208,18 +196,17 @@ pub(crate) fn read(path: &Path) -> Metadata {
     } else if data.get(4..8) == Some(b"ftyp") {
         parse_bmff(&data, 0, data.len(), 0, &mut metadata);
     } else if data.starts_with(b"FUJIFILM") {
-        // A RAF is a Fuji directory with a JPEG preview somewhere after it; the scan
-        // below finds the Exif segment inside that, which is what Explorer reads too.
+        // RAF embeds a JPEG; `scan_for_embedded` finds its Exif. Redundant with the unconditional
+        // call below (fill-only-missing keeps the scan idempotent).
         scan_for_embedded(&data, &mut metadata);
     }
 
-    // Whatever the container did not explain, an embedded segment may: a RAF's Exif, a
-    // PSD's IRB, a file whose container this reader does not know at all.
+    // Fill families the container parser did not produce (RAF Exif, PSD IRB, unknown container);
+    // only `None` fields are touched, so a parsed family is never overwritten.
     scan_for_embedded(&data, &mut metadata);
 
-    // The compact form a caption's verbose facts read is kept beside the parse that was already
-    // made — one pass over the front, so asking for it later is a lookup rather than a second
-    // read of the file.
+    // Memoize compact caption facts from this same parse under the file's `head::Key`; a later
+    // `compact_facts` call is a lock + lookup instead of a second file read.
     if let Ok(mut memo) = COMPACT_FACTS.lock() {
         memo.insert(key, compact_facts_of(&metadata, &data));
     }
@@ -227,8 +214,8 @@ pub(crate) fn read(path: &Path) -> Metadata {
     metadata
 }
 
-/// The front of the file, bounded by [`MAX_METADATA_BYTES`], with the version it was read at
-/// beside it — the key the compact facts are held under.
+/// Read the first [`MAX_METADATA_BYTES`] of `path` and its `head::Key` (path + mtime + len).
+/// CONTRACT: `None` if open/metadata/`read_exact` fails (missing or shrunk file); key indexes `COMPACT_FACTS`.
 fn front(path: &Path) -> Option<(Vec<u8>, crate::formats::head::Key)> {
     let mut file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
@@ -239,7 +226,7 @@ fn front(path: &Path) -> Option<(Vec<u8>, crate::formats::head::Key)> {
     Some((data, key))
 }
 
-/// One metadata family a file carries, as the extended hover verbosity names its rows.
+/// Metadata family tag for `CompactFacts::extended` rows and `More Verbose` hover lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetadataKind {
     Exif,
@@ -251,7 +238,7 @@ pub(crate) enum MetadataKind {
 }
 
 impl MetadataKind {
-    /// Whether the configuration's `Metadata` switch for this family is on.
+    /// Whether `settings` enables this family's switch (filters `CompactFacts::extended` at display).
     pub(crate) fn enabled(self, settings: &Settings) -> bool {
         match self {
             Self::Exif => settings.exif,
@@ -263,7 +250,7 @@ impl MetadataKind {
         }
     }
 
-    /// The family's heading, for a caption line that names where a fact came from.
+    /// Short row prefix (`EXIF`, `IPTC`, `XMP`, `C2PA`, `ICC`, `MakerNotes`) used as `"{label} {name}: {value}"`.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Exif => "EXIF",
@@ -276,39 +263,37 @@ impl MetadataKind {
     }
 }
 
-/// What a caption's verbose facts need about a file, in the compact form they are shown in: a
-/// one-line EXIF summary and a picture's bit depth and pixel format, plus the rows the
-/// `More Verbose` hover verbosity lists for the families the file carries.
+/// Caption/hover facts cached per file version in `COMPACT_FACTS`.
+/// CONTRACT: `exif` = `exif_summary`; `pixel_format` = `src/formats/image_format.rs::pixel_format` of the same
+/// front; `extended` = all-family rows for `More Verbose` (`HoverInfoMode::ExtremelyDetailed`), filtered by `MetadataKind::enabled`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompactFacts {
     pub(crate) exif: Option<String>,
     pub(crate) pixel_format: Option<String>,
-    /// Name/value rows of every metadata family found, capped so a camera's hundreds of tags do
-    /// not become a caption nobody can read.
+    /// Trimmed non-empty `(kind, name, value)` rows in section order EXIF, IPTC, XMP, C2PA, ICC, MakerNotes.
     pub(crate) extended: Vec<(MetadataKind, String, String)>,
 }
 
-/// Entries the compact facts hold before the cache is emptied: what a folder of pins is walked
-/// through, and small enough that every entry is a few short strings.
+/// LRU capacity of `COMPACT_FACTS` (`src/cache.rs::BoundedCache`): 256 entries; full cache evicts the
+/// least-recently-used entry (never flushes; `clear_compact_facts` empties it).
 const COMPACT_FACTS_MAX_ENTRIES: usize = 256;
 
 static COMPACT_FACTS: Lazy<
     Mutex<crate::cache::BoundedCache<crate::formats::head::Key, CompactFacts>>,
 > = Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(COMPACT_FACTS_MAX_ENTRIES)));
 
-/// Give the compact facts held for captions back, which is what the away timer asks for (see
-/// `app::away_flush`): the next caption reads its file again.
+/// Clear held compact facts (called by `src/app/away_flush.rs::flush_the_caches`); next
+/// `compact_facts` re-reads the file. Poisoned lock ignored.
 pub(crate) fn clear_compact_facts() {
     if let Ok(mut memo) = COMPACT_FACTS.lock() {
         memo.clear();
     }
 }
 
-/// The compact facts about the file at `path`, read once per version of it: the parse
-/// [`read`] makes fills the memo, and a miss does that parse here.
-///
-/// It is asked at a pin's take-up for the caption's verbose mode, off the paint of the strip: a
-/// hit is a lock and a lookup, and a miss is the same bounded read the preview's own load makes.
+/// Compact facts for `path`, memoized per `head::Key` (path + mtime + len).
+/// CONTRACT: hit = lock + LRU lookup + clone; miss = `read(path)` (fills the memo under its own
+/// key) then second lookup (empty if file missing/unreadable, version raced or lock poisoned).
+/// XREF: `src/ui/preview_window/pin_info.rs::{capture_verbose, capture_extended}` (and `refresh_pin_info`).
 pub(crate) fn compact_facts(path: &Path) -> CompactFacts {
     let key = crate::formats::head::key(path);
     if let Some(held) = COMPACT_FACTS
@@ -328,6 +313,8 @@ pub(crate) fn compact_facts(path: &Path) -> CompactFacts {
         .unwrap_or_default()
 }
 
+/// Build compact caption facts from parsed `Metadata` + the same front. UNIT: `extended` caps at
+/// 64 rows total and 120 chars/value; trimmed, empty pairs dropped; family order EXIF, IPTC, XMP, C2PA, ICC, MakerNotes.
 fn compact_facts_of(metadata: &Metadata, front: &[u8]) -> CompactFacts {
     let mut extended = Vec::new();
     let mut add = |kind: MetadataKind, rows: &[(String, String)]| {
@@ -369,9 +356,8 @@ fn compact_facts_of(metadata: &Metadata, front: &[u8]) -> CompactFacts {
     }
 }
 
-/// A camera's own facts as one short line: what a person reads to tell one photograph from
-/// another, in the order a person says them — the camera, the lens, the focal length, the
-/// aperture, the shutter and the ISO. Whatever the file does not carry is left out.
+/// One-line EXIF summary: `Make Model` (only `Model` if it starts with `Make`, ASCII case-insensitive),
+/// then optional `Lens`, `Focal Length`, `Aperture`, `Exposure`, `ISO <v>`, joined ` · `; blanks omitted.
 fn exif_summary(exif: &Exif) -> Option<String> {
     let row = |name: &str| {
         exif.rows
@@ -416,12 +402,12 @@ fn exif_summary(exif: &Exif) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-// ---------------------------------------------------------------------------
-// Containers
-// ---------------------------------------------------------------------------
-
-/// Walk a JPEG's segment chain: Exif and XMP in APP1, the ICC profile in APP2, the
-/// Photoshop resources in APP13 and the C2PA box in APP11.
+/// Walk a JPEG segment chain: APP1 (`0xE1`) Exif (`Exif\0\0`, TIFF +6) and XMP
+/// (`http://ns.adobe.com/xap/1.0/\0`, payload +29); APP2 (`0xE2`) ICC chunks (segment bytes 12
+/// sequence / 13 count / 14.. payload, concatenated sorted by sequence when no ICC yet; gaps/dups
+/// unchecked); APP13 (`0xED`) `Photoshop 3.0\0` IRB +14; APP11 (`0xEB`, `JP`) C2PA.
+/// GOTCHA: no `0xFF` fill-byte skip (padded marker misparses/aborts; embedded scan fallback); bad
+/// length (<2/past window) or `D8`/`D9`/`DA` stops the walk.
 fn parse_jpeg(data: &[u8], metadata: &mut Metadata) {
     let mut offset = 2usize;
     let mut icc_chunks: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -431,8 +417,7 @@ fn parse_jpeg(data: &[u8], metadata: &mut Metadata) {
             break;
         }
         let marker = data[offset + 1];
-        // Stand-alone markers, and the start of the compressed data, where a segment
-        // walk ends.
+        // ORDER: stop at SOI (D8), EOI (D9) or SOS (DA, start of compressed data).
         if marker == 0xD8 || marker == 0xD9 || marker == 0xDA {
             break;
         }
@@ -472,7 +457,11 @@ fn parse_jpeg(data: &[u8], metadata: &mut Metadata) {
     }
 }
 
-/// Walk a TIFF (or a TIFF-shaped raw: ORF, CR2, DNG, NEF, ARW, PEF, ...) IFD by IFD.
+/// Walk a TIFF or TIFF-shaped raw (ORF, CR2, DNG, NEF, ARW, PEF, ...) IFD by IFD; UNIT: 12-byte
+/// entries (tag u16, kind u16, count u32, inline value at +8 if <=4 bytes else u32 offset;
+/// `type_size` = bytes/element); `pending` is LIFO, `seen` + 16-IFD cap guard cycles.
+/// GOTCHA: RW2 (`IIU\0`, magic `0x0055`) passes `src/formats/content_type/matchers.rs::is_raw_tiff_variant`
+/// but not the magic match below, so its TIFF parse is skipped (embedded Exif scan still runs).
 fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
     let little = data.starts_with(b"II");
     let window = Window { data };
@@ -480,8 +469,7 @@ fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
         return;
     };
 
-    // 42 is the TIFF everybody knows; ORF and CR2 write a maker's own magic where the
-    // standard has its number, and the IFD offset is still the fourth field.
+    // 42 = TIFF; 0x4F52/0x5352 = ORF (`IIRO`/`MMOR`/`IIRS`); 0x4352 also accepted; IFD offset is u32 at byte 4.
     let first = match magic {
         42 | 0x4F52 | 0x4352 | 0x5352 => window.u32(4, little),
         _ => None,
@@ -515,8 +503,7 @@ fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
                 break;
             };
             let size = type_size(kind).saturating_mul(items as usize);
-            // Four bytes or fewer live in the entry itself; more are at the offset it
-            // carries. Both are inside the window or absent.
+            // UNIT: values <=4 bytes inline at entry+8; larger at u32 offset entry+8; past window -> None.
             let value_at = if size <= 4 {
                 entry + 8
             } else {
@@ -528,19 +515,19 @@ fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
             let value = window.slice(value_at, size);
 
             match tag {
-                // The pointers to the two IFDs that are not linked from the header.
+                // Exif IFD (`0x8769`) and GPS IFD (`0x8825`) pointers; pushed onto `pending`.
                 0x8769 | 0x8825 => {
                     if let Some(offset) = value.and_then(|v| first_u32(v, kind, little)) {
                         pending.push(offset as usize);
                     }
                 }
-                // Orientation: the first one written wins, and it is usually IFD0's.
+                // INVARIANT: first valid 0x0112 wins (`orientation` only set while `None`); usually IFD0's.
                 0x0112 => {
                     if orientation.is_none() {
                         orientation = value.and_then(|v| first_u16(v, kind, little));
                     }
                 }
-                // The metadata blocks that live as TIFF tags.
+                // Embedded metadata TIFF tags: 0x02BC XMP, 0x83BB IPTC, 0x8649 IRB, 0x8773 ICC, 0x927C MakerNotes.
                 0x02BC => {
                     if let Some(value) = value {
                         parse_xmp(value, metadata);
@@ -566,7 +553,7 @@ fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
                         take_maker_notes(value, &exif_rows, metadata);
                     }
                 }
-                // The Exif IFD's own facts.
+                // EXIF IFD facts (flat match across all walked IFDs) -> exif_rows: Exposure, Aperture, ISO, Taken, bias, focal, flash, colour, 35mm, lens.
                 0x829A => push_rational(&mut exif_rows, "Exposure", value, kind, little, ""),
                 0x829D => push_rational(&mut exif_rows, "Aperture", value, kind, little, "f/"),
                 0x8827 => push_value(&mut exif_rows, "ISO", value, kind, little),
@@ -579,14 +566,14 @@ fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
                 0xA001 => push_value(&mut exif_rows, "Color Space", value, kind, little),
                 0xA405 => push_value(&mut exif_rows, "Focal Length (35 mm)", value, kind, little),
                 0xA434 => push_text(&mut exif_rows, "Lens", value),
-                // IFD0's.
+                // IFD0 facts -> exif_rows: Make, Model, Software, Modified, Artist, Copyright.
                 0x010F => push_text(&mut exif_rows, "Make", value),
                 0x0110 => push_text(&mut exif_rows, "Model", value),
                 0x0131 => push_text(&mut exif_rows, "Software", value),
                 0x0132 => push_text(&mut exif_rows, "Modified", value),
                 0x013B => push_text(&mut exif_rows, "Artist", value),
                 0x8298 => push_text(&mut exif_rows, "Copyright", value),
-                // GPS IFD's.
+                // GPS IFD facts -> gps_rows: Latitude/Longitude Ref + DMS, Altitude.
                 0x0001 => push_text(&mut gps_rows, "Latitude Ref", value),
                 0x0002 => push_dms(&mut gps_rows, "Latitude", value, kind, little),
                 0x0003 => push_text(&mut gps_rows, "Longitude Ref", value),
@@ -596,7 +583,7 @@ fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
             }
         }
 
-        // The next IFD in the chain: IFD1 is usually the camera's thumbnail.
+        // Next IFD pointer follows the entries at ifd+2+count*12; IFD1 is usually the thumbnail.
         if let Some(next) = window.u32(ifd + 2 + count as usize * 12, little) {
             if next != 0 {
                 pending.push(next as usize);
@@ -604,6 +591,7 @@ fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
         }
     }
 
+    // CONTRACT: first parse wins per field (existing orientation/rows kept); GPS rows appended after EXIF rows.
     exif_rows.extend(gps_rows);
     if orientation.is_some() || !exif_rows.is_empty() {
         let existing = metadata.exif.get_or_insert_with(Exif::default);
@@ -616,8 +604,10 @@ fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
     }
 }
 
-/// Walk a PNG's chunks: `eXIf` for EXIF, `iCCP` for the ICC profile, `iTXt`/`tEXt` for
-/// XMP, and `caBX` for a C2PA box.
+/// Walk PNG chunks: `eXIf` -> `parse_tiff`; `iCCP` -> zlib-inflated ICC; `iTXt`/`tEXt` keyword
+/// `XML:com.adobe.xmp` -> `parse_xmp`; `caBX` -> `parse_c2pa`. No CRC check; chunk past window stops.
+/// GOTCHA: unchecked slices `&chunk[nul + 2..]` (`iCCP`, panics if NUL last byte) and
+/// `&chunk[nul + 3..]` (`iTXt`, panics if <2 bytes follow NUL); compression flag/method unvalidated.
 fn parse_png(data: &[u8], metadata: &mut Metadata) {
     let mut offset = 8usize;
     while offset + 12 <= data.len() {
@@ -634,7 +624,7 @@ fn parse_png(data: &[u8], metadata: &mut Metadata) {
         match kind {
             b"eXIf" => parse_tiff(chunk, metadata),
             b"iCCP" => {
-                // The profile is named, then NUL, then a zlib stream.
+                // UNIT: iCCP = name, NUL, compression-method byte, zlib stream; method unchecked, inflate failure ignored.
                 if let Some(nul) = chunk.iter().position(|&b| b == 0) {
                     if let Some(profile) = inflate(&chunk[nul + 2..]) {
                         take_icc(&profile, metadata);
@@ -645,8 +635,8 @@ fn parse_png(data: &[u8], metadata: &mut Metadata) {
                 if let Some(nul) = chunk.iter().position(|&b| b == 0) {
                     let keyword = &chunk[..nul];
                     if keyword == b"XML:com.adobe.xmp" {
-                        // iTXt: keyword NUL compression flag, method, language NUL,
-                        // translated NUL, then the text.
+                        // UNIT: iTXt = keyword NUL, flag, method, language NUL, translated NUL, text;
+                        // code skips 2 NULs in `chunk[nul + 3..]`; compressed text not inflated.
                         let text = if kind == b"iTXt" {
                             let rest = &chunk[nul + 3..];
                             rest.iter()
@@ -670,7 +660,8 @@ fn parse_png(data: &[u8], metadata: &mut Metadata) {
     }
 }
 
-/// Walk a WebP's RIFF chunks: EXIF, XMP and the ICC profile each have one.
+/// Walk WebP RIFF chunks (`EXIF`, `XMP `, `ICCP`; odd lengths padded 1 byte): `EXIF` strips an
+/// optional `Exif\0\0` prefix then `parse_tiff`; `XMP ` -> `parse_xmp`; `ICCP` -> `take_icc`; past window stops.
 fn parse_webp(data: &[u8], metadata: &mut Metadata) {
     let mut offset = 12usize;
     while offset + 8 <= data.len() {
@@ -695,11 +686,12 @@ fn parse_webp(data: &[u8], metadata: &mut Metadata) {
     }
 }
 
-/// Walk an ISO base media file's boxes (CR3, HEIF, AVIF, MP4).
-///
-/// Only the boxes that can carry metadata are looked at: Canon's `CMT` boxes (a TIFF,
-/// its maker notes, XMP and GPS) in a CR3, and any `uuid` box, whose payload may be one.
-/// The walk is depth- and count-bounded, because a box tree is a file's own claim.
+/// Walk ISO BMFF boxes (CR3, HEIF, AVIF, MP4) for metadata.
+/// CONTRACT: `CMT1`/`CMT4` -> `parse_tiff` (IFD0 / GPS), `CMT2` -> synthetic `MakerNotes` (`Maker`
+/// from EXIF rows + `Bytes` payload len), `CMT3` -> `parse_xmp`, `caBX` -> `parse_c2pa`; containers
+/// `moov`/`trak`/`mdia`/`minf`/`stbl`/`meta` recurse (`meta` skips 4-byte version/flags); `uuid`
+/// skips 16-byte user type then recurses. UNIT: 32-bit size/type at 0/+4; size 1 -> 64-bit largesize
+/// (header 16), size 0 -> to parent end. Caps: depth 8, 256 boxes/level; bad size stops that level.
 fn parse_bmff(data: &[u8], start: usize, end: usize, depth: usize, metadata: &mut Metadata) {
     if depth > 8 {
         return;
@@ -756,15 +748,14 @@ fn parse_bmff(data: &[u8], start: usize, end: usize, depth: usize, metadata: &mu
             b"CMT4" => parse_tiff(&data[body..body_end], metadata),
             b"caBX" => parse_c2pa(&data[body..body_end], metadata),
             b"uuid" => {
-                // 16 bytes of user type, then whatever the writer put there.
+                // UNIT: 16-byte UUID user type, then nested boxes; recurse only if bytes remain.
                 let inner = body + 16;
                 if inner < body_end {
                     parse_bmff(data, inner, body_end, depth + 1, metadata);
                 }
             }
             b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"meta" => {
-                // `meta` is a full box: four bytes of version and flags before its
-                // children. The others are plain containers.
+                // `meta` is a full box (4-byte version/flags before children); other listed containers are plain boxes.
                 let inner = if kind == b"meta" { body + 4 } else { body };
                 parse_bmff(data, inner, body_end, depth + 1, metadata);
             }
@@ -775,11 +766,10 @@ fn parse_bmff(data: &[u8], start: usize, end: usize, depth: usize, metadata: &mu
     }
 }
 
-/// Find metadata segments wherever they were embedded: a RAF's JPEG, a PSD's
-/// resources, a container this reader does not know.
-///
-/// It is the last resort and it only fills what is still missing, so a well-formed
-/// container is never re-read because its bytes happen to contain a signature.
+/// Last-resort raw-signature scan of the front window for embedded metadata (RAF JPEG, PSD IRB,
+/// unknown containers). CONTRACT: only fills fields still `None`; first `find` match per signature,
+/// parses the rest of the window from there. Embedded ICC treats first `ICC_PROFILE\0` as single-
+/// chunk profile at +14 (index+count skipped); chunk reassembly is only in `parse_jpeg`.
 fn scan_for_embedded(data: &[u8], metadata: &mut Metadata) {
     if metadata.exif.is_none() {
         if let Some(at) = find(data, b"Exif\0\0") {
@@ -799,7 +789,7 @@ fn scan_for_embedded(data: &[u8], metadata: &mut Metadata) {
     if metadata.icc.is_none() {
         if let Some(at) = find(data, b"ICC_PROFILE\0") {
             if data.len() > at + 14 {
-                // The chunk's own index and count, then its share of the profile.
+                // Embedded ICC: skip chunk index (12) and count (13) bytes; assume single chunk.
                 take_icc(&data[at + 14..], metadata);
             }
         }
@@ -809,12 +799,8 @@ fn scan_for_embedded(data: &[u8], metadata: &mut Metadata) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The metadata blocks themselves
-// ---------------------------------------------------------------------------
-
-/// Walk a Photoshop resource block ("8BIM" records), which is where a JPEG keeps IPTC,
-/// XMP and sometimes an ICC profile.
+/// Walk Photoshop resource blocks (`8BIM`, u16 id, padded Pascal name, u32 size, padded payload):
+/// ids 0x0404 IPTC, 0x040F ICC, 0x0424 XMP; bad bounds stop the walk.
 fn parse_irb(data: &[u8], metadata: &mut Metadata) {
     let mut offset = 0usize;
     while offset + 12 <= data.len() {
@@ -825,7 +811,7 @@ fn parse_irb(data: &[u8], metadata: &mut Metadata) {
             break;
         };
         let name_length = data[offset + 6] as usize;
-        // A Pascal string: the length byte, the name, then pad to an even offset.
+        // UNIT: Pascal name at offset+6 = length byte + bytes, total padded to even.
         let size_at = (offset + 6 + 1 + name_length + 1) & !1;
         let Some(size) = be32(data, size_at).map(|v| v as usize) else {
             break;
@@ -846,7 +832,9 @@ fn parse_irb(data: &[u8], metadata: &mut Metadata) {
     }
 }
 
-/// Read IPTC-IIM: the "editorial" block, a sequence of 0x1C-record-dataset entries.
+/// Parse IPTC-IIM (`0x1C`, record, dataset, u16 BE length, value); non-`0x1C` bytes skipped one at
+/// a time to resync; only record 2's mapped datasets become rows; empty values dropped; keywords
+/// may repeat. CONTRACT: first non-empty IPTC block wins across calls.
 fn take_iptc(data: &[u8], metadata: &mut Metadata) {
     let mut rows: Vec<(String, String)> = Vec::new();
     let mut offset = 0usize;
@@ -863,8 +851,7 @@ fn take_iptc(data: &[u8], metadata: &mut Metadata) {
         };
         let mut header = 5usize;
 
-        // A length whose top bit is set is extended: the low bits are how many bytes
-        // the real length is written in.
+        // UNIT: length top bit -> low 15 bits = byte count of big-endian extended length; count > 4 or past window stops.
         if length & 0x8000 != 0 {
             let count = length & 0x7FFF;
             if count > 4 || offset + 5 + count > data.len() {
@@ -907,7 +894,7 @@ fn take_iptc(data: &[u8], metadata: &mut Metadata) {
         if let Some(name) = name {
             let text = String::from_utf8_lossy(value).trim().to_string();
             if !text.is_empty() {
-                // Keywords repeat, so the same name is allowed more than once.
+                // CONTRACT: repeated datasets append duplicate names (e.g. Keyword).
                 rows.push((name.to_string(), text));
             }
         }
@@ -924,7 +911,10 @@ fn take_iptc(data: &[u8], metadata: &mut Metadata) {
     }
 }
 
-/// Read an XMP packet: the RDF properties that a user or another program can see.
+/// Parse an XMP packet (UTF-8 XML, `roxmltree`) into mapped property rows; `tiff:Orientation` sets
+/// `Xmp::orientation` (u16, not a row). Malformed UTF-8/XML or no mapped values -> no-op.
+/// Within a packet the last `tiff:Orientation` wins (unparseable -> `None`); across blocks the first
+/// `Some` orientation and first non-empty rows are kept separately.
 fn parse_xmp(data: &[u8], metadata: &mut Metadata) {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
@@ -937,10 +927,9 @@ fn parse_xmp(data: &[u8], metadata: &mut Metadata) {
     let mut rows: Vec<(String, String)> = Vec::new();
     let mut orientation = None;
 
-    // XMP writes a property as an attribute when it is a simple value and as a child
-    // element when it is a list, so both shapes are read through one door. A
-    // `rdf:Description` is the element that holds the attributes; a list property is the
-    // element whose children are `rdf:Seq`/`Bag`/`Alt`, and its items are joined.
+    // Properties are namespaced attributes on any element or child elements. A list property (child
+    // `rdf:Seq`/`Bag`/`Alt`) records `element_text` (joined `li`); a leaf element records trimmed own
+    // text; `li` nodes are skipped (already consumed by list parent).
     let mut record = |namespace: &str, name: &str, value: String| {
         if value.is_empty() {
             return;
@@ -1020,7 +1009,7 @@ fn parse_xmp(data: &[u8], metadata: &mut Metadata) {
 
         let name = node.tag_name().name();
         if name == "li" {
-            continue; // Its list property already read it.
+            continue; // Already consumed by the list property's `element_text`.
         }
         let has_element_children = node.children().any(|child| child.is_element());
         let is_list = node.children().any(|child| {
@@ -1054,12 +1043,11 @@ fn parse_xmp(data: &[u8], metadata: &mut Metadata) {
     }
 }
 
-/// Notice a C2PA/JUMBF box and measure it.
-///
-/// What is claimed here is only what the bytes show: a JUMBF superbox and its size.
-/// Verifying a manifest means checking a signature against a certificate chain and
-/// hashing the asset exactly as the manifest says, which is a job of its own; calling
-/// an unverified box "authentic" would be worse than saying nothing.
+/// Record a C2PA/JUMBF box's presence and size; never verifies anything.
+/// CONTRACT: first call wins; rows `Manifest` = `C2PA / JUMBF present`, `Size` = `<length> bytes`
+/// (be32 4 bytes before first `jumb`, 0 if absent), `Verified` = `no (signature not checked)`,
+/// optional `Assertions` = sorted deduped labels. Signature verification (certificate chain +
+/// asset hash) is out of scope; an unverified box is never called authentic.
 fn parse_c2pa(data: &[u8], metadata: &mut Metadata) {
     if metadata.c2pa.is_some() {
         return;
@@ -1067,7 +1055,7 @@ fn parse_c2pa(data: &[u8], metadata: &mut Metadata) {
     let Some(at) = find(data, b"jumb") else {
         return;
     };
-    // The box's own length field is the four bytes before its type.
+    // UNIT: JUMBF box length is the be32 immediately before its `jumb` type; not validated.
     let length = at
         .checked_sub(4)
         .and_then(|start| be32(data, start))
@@ -1083,8 +1071,7 @@ fn parse_c2pa(data: &[u8], metadata: &mut Metadata) {
         ),
     ];
 
-    // Assertion labels are plain strings inside the box; showing a few names what the
-    // manifest is about without pretending to have validated it.
+    // Labels: first `find` occurrence per needle only, kept if after `at`, not bounded to box length; sorted/deduped.
     let mut labels: Vec<String> = Vec::new();
     for needle in [
         &b"c2pa.actions"[..],
@@ -1114,13 +1101,15 @@ fn parse_c2pa(data: &[u8], metadata: &mut Metadata) {
     metadata.c2pa = Some(C2pa { rows });
 }
 
-/// Take an ICC profile and read its own header and description.
+/// Take the first ICC profile and read header/description rows.
+/// CONTRACT: rejects `< 132` bytes; trims to declared be32(0) length (`min(len)`) and rejects if
+/// trimmed `< 132`; `Icc::bytes` is the trimmed profile. UNIT: version bytes 8 / high nibble of 9,
+/// class 12..16, colour space 16..20, tag count be32(128), entries at 132 stride 12.
 fn take_icc(profile: &[u8], metadata: &mut Metadata) {
     if metadata.icc.is_some() || profile.len() < 132 {
         return;
     }
-    // The header says how long the profile is; a chunk shorter than that is a
-    // truncated profile rather than a profile of another length.
+    // UNIT: declared length = be32(0); clamp to available payload (short chunk = truncated, not different length).
     let declared = be32(profile, 0).unwrap_or(profile.len() as u32) as usize;
     let length = declared.min(profile.len());
     if length < 132 {
@@ -1155,7 +1144,10 @@ fn take_icc(profile: &[u8], metadata: &mut Metadata) {
     });
 }
 
-/// The profile's `desc`/`mluc` description tag.
+/// Read the first `desc`/`mluc` description tag (first 64 tag-table entries). UNIT: `desc` u32
+/// ASCII length at +8, text at +12 (NUL-truncated); `mluc` record count at +8, record size at +12
+/// (>=12), first record length at +20 and offset at +24 from tag start, UTF-16BE (odd byte dropped).
+/// GOTCHA: malformed entry aborts lookup via `?` (`None`); only `records == 0`/`record_size < 12` continues.
 fn icc_description(profile: &[u8]) -> Option<String> {
     let count = be32(profile, 128)? as usize;
     for index in 0..count.min(64) {
@@ -1167,15 +1159,15 @@ fn icc_description(profile: &[u8]) -> Option<String> {
 
         match signature {
             b"desc" => {
-                // type 'desc', reserved, ASCII length, then the text.
+                // UNIT: type `desc`, reserved, be32 ASCII length at +8, text at +12.
                 let length = be32(tag, 8)? as usize;
                 let text = tag.get(12..12 + length)?;
                 let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
                 return Some(String::from_utf8_lossy(&text[..end]).trim().to_string());
             }
             b"mluc" => {
-                // type 'mluc', reserved, record count, record size, then records of
-                // language, country, length and offset (UTF-16BE).
+                // UNIT: `mluc` count at +8, size at +12, then records (lang 2, country 2, len 4,
+                // offset 4) UTF-16BE; only first record read (length +20, offset +24 from tag start).
                 let records = be32(tag, 8)? as usize;
                 let record_size = be32(tag, 12)? as usize;
                 if records == 0 || record_size < 12 {
@@ -1198,7 +1190,10 @@ fn icc_description(profile: &[u8]) -> Option<String> {
     None
 }
 
-/// Record the maker's proprietary block: who wrote it and how big it is.
+/// Record a MakerNote summary: only `Maker` (the `Make` row in `exif_rows` at call time, else empty)
+/// and `Bytes` = `data.len()`; tags not decoded. ORDER: `IFD0` is fully processed before the Exif
+/// IFD pointer is popped (standard layout puts `0x927C` there), so `Make` is present; CR3 `CMT2`
+/// builds the same rows from `metadata.exif.rows` in `parse_bmff`. CONTRACT: first MakerNotes wins.
 fn take_maker_notes(data: &[u8], exif_rows: &[(String, String)], metadata: &mut Metadata) {
     if metadata.maker_notes.is_some() {
         return;
@@ -1216,17 +1211,11 @@ fn take_maker_notes(data: &[u8], exif_rows: &[(String, String)], metadata: &mut 
     });
 }
 
-// ---------------------------------------------------------------------------
-// What the settings make of it
-// ---------------------------------------------------------------------------
-
 impl Metadata {
-    /// The EXIF orientation to draw the picture at, as 1..=8.
-    ///
-    /// EXIF's is the one a camera writes; XMP's is the one an editor updates. The first
-    /// enabled family that has an answer is the answer, and a value outside 1..=8 is the
-    /// same as none: a viewer that guessed at a made-up orientation would draw a picture
-    /// wrongly rather than plainly.
+    /// EXIF/XMP orientation to draw at, in `1..=8` (1 = no turn).
+    /// ORDER: `exif.orientation` (`settings.exif`) is tried before `xmp.orientation` (`settings.xmp`);
+    /// `.or` picks the first `Some` before range validation. CONTRACT: chosen value filtered to
+    /// `1..=8`, else 1 — an out-of-range EXIF value shadows a valid XMP value (no fallback).
     pub(crate) fn orientation(&self, settings: &Settings) -> u8 {
         let from_exif = settings
             .exif
@@ -1244,7 +1233,7 @@ impl Metadata {
             .unwrap_or(1)
     }
 
-    /// The ICC profile to colour the picture by, when that family is enabled.
+    /// Embedded ICC bytes when `settings.icc`; callers convert to sRGB via `src/readers/wic_image.rs::to_srgb`.
     pub(crate) fn icc_profile(&self, settings: &Settings) -> Option<&[u8]> {
         if !settings.icc {
             return None;
@@ -1252,7 +1241,8 @@ impl Metadata {
         self.icc.as_ref().map(|icc| icc.bytes.as_slice())
     }
 
-    /// The sections the details card shows, one per enabled family that was found.
+    /// Details-card sections for enabled families: ORDER EXIF, IPTC, XMP, C2PA, ICC (titled `ICC Profile`),
+    /// MakerNotes; EXIF/IPTC/XMP only when rows non-empty; C2PA/ICC/MakerNotes whenever present.
     pub(crate) fn details(&self, settings: &Settings) -> Vec<Section> {
         let mut sections = Vec::new();
 
@@ -1315,12 +1305,7 @@ impl Metadata {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Orientation
-// ---------------------------------------------------------------------------
-
-/// The size a picture of `width` by `height` is drawn at once an EXIF orientation has
-/// been applied: the two are swapped for the four that turn it a quarter.
+/// Drawn `(width, height)` after EXIF orientation: swaps for `5..=8`, unchanged for `0..=4`, `>8` or identity.
 pub(crate) fn oriented_size(width: u32, height: u32, orientation: u8) -> (u32, u32) {
     if (5..=8).contains(&orientation) {
         (height, width)
@@ -1329,11 +1314,10 @@ pub(crate) fn oriented_size(width: u32, height: u32, orientation: u8) -> (u32, u
     }
 }
 
-/// Apply an EXIF orientation to a BGRA frame, returning the pixels and their new size.
-///
-/// Every orientation is a rearrangement of the same samples: a mirror, a turn, or a
-/// mirror and a turn. What the numbers mean is the EXIF table's own; 1 is the identity,
-/// and anything outside 1..=8 is treated as it is.
+/// Apply EXIF orientation to a BGRA frame -> `(pixels, width, height)`.
+/// UNIT: BGRA 4 bytes/px; `source` should be exactly `width * height * 4` bytes (shorter panics on
+/// copy; longer leaves trailing output zero); output len = `source.len()`. CONTRACT: `orientation <= 1`,
+/// `> 8`, or zero dimension -> unchanged; `1..=8` applies EXIF mapping; dims swap for `5..=8`.
 pub(crate) fn orient_bgra(
     source: Vec<u8>,
     width: u32,
@@ -1354,7 +1338,7 @@ pub(crate) fn orient_bgra(
 
     for y in 0..height {
         for x in 0..width {
-            // Where a source pixel goes in the drawn picture, per the EXIF table.
+            // UNIT: dest (dx, dy); 2 mirror-H, 3 rot180, 4 mirror-V, 5 transpose, 6 rot90 CW, 7 transverse, 8 rot90 CCW.
             let (dx, dy) = match orientation {
                 2 => (width - 1 - x, y),
                 3 => (width - 1 - x, height - 1 - y),
@@ -1373,8 +1357,9 @@ pub(crate) fn orient_bgra(
     (out, out_width, out_height)
 }
 
-/// Whether a BGRA frame is entirely black, which is how a raw codec says "I could not"
-/// while still handing back a frame.
+/// Whether a BGRA frame is entirely black: non-empty and every pixel's B/G/R bytes are 0.
+/// CONTRACT: alpha and trailing <4 bytes ignored; empty -> false. Used by
+/// `src/ui/preview_window/load.rs::picture_from_codec` to reject all-black raw decodes (`src/formats/codecs.rs::is_raw_extension`).
 pub(crate) fn is_black(pixels: &[u8]) -> bool {
     !pixels.is_empty()
         && pixels
@@ -1383,10 +1368,6 @@ pub(crate) fn is_black(pixels: &[u8]) -> bool {
             .iter()
             .all(|pixel| pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0)
 }
-
-// ---------------------------------------------------------------------------
-// Small readers
-// ---------------------------------------------------------------------------
 
 fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || data.len() < needle.len() {
@@ -1418,7 +1399,7 @@ fn le32(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-/// The size of one TIFF field of a given type.
+/// Size in bytes of one TIFF field element for a type id; unknown type -> 1.
 fn type_size(kind: u16) -> usize {
     match kind {
         1 | 2 | 6 | 7 => 1,
@@ -1492,7 +1473,7 @@ fn push_rational(
         return;
     };
     let window = Window { data: value };
-    // A SRATIONAL is a signed pair, which is what an exposure bias below zero is.
+    // UNIT: kinds 5 (unsigned u32 RATIONAL) / 10 (SRATIONAL i32 pair); other kinds and zero denominators ignored.
     let (numerator, denominator) = match kind {
         5 => (
             window.u32(0, little).map(i64::from),
@@ -1511,8 +1492,8 @@ fn push_rational(
         return;
     }
     let number = numerator as f64 / denominator as f64;
-    // An aperture reads as a prefix (f/2.8) and everything else as a unit after the
-    // number (1/250, 35 mm, +0.3 EV).
+    // Suffix ending `/` is a prefix (`f/` -> `f/2.8`); suffix containing `EV` uses `{number:+.1}`;
+    // else n>=1 -> `{number:.1}{suffix}`, 0<n<1 -> `1/{:.0}{suffix}`, n<=0 -> `0{suffix}`.
     let text = if let Some(prefix) = suffix.strip_suffix('/') {
         format!("{prefix}/{number:.1}")
     } else if suffix.contains("EV") {
@@ -1527,6 +1508,9 @@ fn push_rational(
     rows.push((name.to_string(), text));
 }
 
+/// Format GPS DMS rational triple as decimal degrees (6 decimals).
+/// UNIT: kind 5 only; pairs at bytes 0/8/16 (deg, min, sec); degree numerator at 0 used directly
+/// (degree denominator at 4 ignored); zero min/sec denominators or other kinds ignored.
 fn push_dms(
     rows: &mut Vec<(String, String)>,
     name: &str,
@@ -1561,8 +1545,7 @@ fn push_dms(
     rows.push((name.to_string(), format!("{total:.6}")));
 }
 
-/// The text of an XMP property, whether it is written as an attribute, as simple
-/// content, or as an RDF list of `li` items.
+/// XMP property text: `resource` attribute (any namespace, untrimmed) else joined trimmed `li` texts else own trimmed text.
 fn element_text(node: roxmltree::Node<'_, '_>) -> String {
     if let Some(value) = node
         .attributes()
@@ -1586,7 +1569,8 @@ fn element_text(node: roxmltree::Node<'_, '_>) -> String {
     node.text().unwrap_or("").trim().to_string()
 }
 
-/// Inflate a zlib stream (a PNG's compressed ICC profile).
+/// Inflate a zlib stream (PNG `iCCP`); decoder error -> `None`.
+/// GOTCHA: output uncapped — a crafted `iCCP` can inflate far past the 2 MiB front window.
 fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     let mut decoder = flate2::read::ZlibDecoder::new(data);
     let mut out = Vec::new();
@@ -1594,12 +1578,9 @@ fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-// ---------------------------------------------------------------------------
-// The details card's own facts, from the file
-// ---------------------------------------------------------------------------
-
-/// The general facts about a file the details card shows above its metadata: name,
-/// folder, size, date, kind and, for a picture, the size of its picture.
+/// General file facts shown above metadata: rows `Name`, `Folder`, `Size` (`human_bytes`),
+/// `Modified` (`human_time`), `Type` (uppercase extension or `none`), plus `Resolution` via
+/// `with_picture_size`; `Size`/`Modified` omitted if `metadata`/`modified()` fails.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FileFacts {
     pub(crate) rows: Vec<(String, String)>,
@@ -1638,8 +1619,7 @@ impl FileFacts {
         Self { rows }
     }
 
-    /// Add the picture's own size, which is the one fact about an image a file list
-    /// cannot show.
+    /// Append `Resolution` = `"{width} × {height}"` when `size` is `Some`; consumes and returns self.
     pub(crate) fn with_picture_size(mut self, size: Option<(u32, u32)>) -> Self {
         if let Some((width, height)) = size {
             self.rows
@@ -1649,6 +1629,7 @@ impl FileFacts {
     }
 }
 
+/// Format bytes in 1024-based units: integer `B` below 1024, else one decimal `KB`/`MB`/`GB` (units cap at `GB`).
 pub(crate) fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
@@ -1664,8 +1645,7 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// The calendar date a file's own clock names, in the one spelling the details card's clock
-/// uses (`YYYY-MM-DD`, UTC) without the time of day a caption's strip has no room for.
+/// UTC date `YYYY-MM-DD` for a file timestamp; empty before Unix epoch. Used by `src/ui/preview_window/pin_info.rs`.
 pub(crate) fn human_date(time: std::time::SystemTime) -> String {
     let Ok(since) = time.duration_since(std::time::UNIX_EPOCH) else {
         return String::new();
@@ -1676,9 +1656,7 @@ pub(crate) fn human_date(time: std::time::SystemTime) -> String {
 }
 
 fn human_time(time: std::time::SystemTime) -> String {
-    // A file's own clock is the machine's local time; the card is for a person, so the
-    // raw seconds since 1970 are turned by the same arithmetic the rest of the app uses
-    // for a date it cannot ask Windows to format.
+    // GOTCHA: UTC (`YYYY-MM-DD HH:MM UTC`), not local time, via `civil_from_days`; seconds truncated, pre-epoch -> `""`.
     let Ok(since) = time.duration_since(std::time::UNIX_EPOCH) else {
         return String::new();
     };
@@ -1693,7 +1671,7 @@ fn human_time(time: std::time::SystemTime) -> String {
     )
 }
 
-/// Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+/// Signed days since 1970-01-01 -> proleptic Gregorian `(year, month 1..=12, day 1..=31)` (Howard Hinnant).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

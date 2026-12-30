@@ -1,24 +1,28 @@
 use std::path::Path;
 
-/// Whether `path` is recognized as a secret, credential, or sensitive file.
+/// Whether `path` names a secret, credential, or sensitive file (ASCII case-insensitive).
 ///
-/// Matches the sensitive file reference rules from cc-safety-net:
-/// - Sensitive file names (.env, .npmrc, .pypirc, .netrc, .git-credentials, id_rsa, id_ed25519, id_ecdsa, credentials)
-/// - Sensitive file name patterns (.env.*, extensionless *_(rsa|dsa|ed25519|ecdsa))
-/// - Key file name variants (id_rsa-*, id_rsa_*, id_rsa.bak, id_rsa.key, credentials.pem, etc.)
-/// - Sensitive file extensions (.pem, .key, .ovpn, .p12, .kdbx, etc.)
-/// - Sensitive home folders & coding agent credentials (~/.ssh, ~/.aws, ~/.docker/config.json, ~/.gemini, etc.)
+/// CONTRACT: rule table adapted from cc-safety-net; true for:
+/// - exact basenames `.env`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `credentials`;
+/// - any `.env.*` not exempted;
+/// - dotless basenames ending `_rsa`, `_dsa`, `_ed25519`, `_ecdsa` (`id_dsa` needs no exact entry);
+/// - `id_rsa`/`id_dsa`/`id_ed25519`/`id_ecdsa`/`credentials` variants with `-*`, `_*`, or one exact dot suffix (`.bak`, `.backup`, `.copy`, `.disabled`, `.key`, `.old`, `.orig`, `.pem`, `.save`, `.tmp`);
+/// - extension in `SENSITIVE_EXTENSIONS` or `key`/`keypair`/`keystore`/`keyring`/`kdb`/`kdbx`;
+/// - normalized path under `.ssh`, `.aws`, `.gcp`, `.config/gcloud` (interior or trailing folder), `.config/gh/hosts.yml`, `.kube/config<backup>`, `.docker/config.json<backup>`, a `CODING_CLI_CREDENTIAL_PATHS` suffix, or a path with `.cursor/projects/` segment ending `mcp-auth.json`.
 ///
-/// Exempts template env files (.env.example, .env.sample, .env.template, .env.tpl, .env.defaults)
-/// and public key files (*.pub).
+/// ORDER: exemptions run before match rules: `.pub` whose stem passes `is_key_stem` (id-key stem, optional `-`/`_` tail), `.env.defaults`, and `.env.*` ending `.example`/`.sample`/`.template`/`.tpl` or starting `.env.example.`/`.env.sample.`.
+///
+/// GOTCHA: non-UTF-8 file name returns false; extension checks use `Path::extension()` (last dot), not the lowercased file name; path rules lowercase lossily, normalize `\` to `/`, and prepend `/`; only `.kube/config` and `.docker/config.json` accept `BACKUP_SUFFIXES`.
+///
+/// XREF: gated by `text_dont_preview_secrets` in `src/formats/routing.rs::{named_as, claim_text}` and again in the Text arm of `src/ui/preview_window/load_dispatch.rs`.
 pub(crate) fn is_secret_file(path: &Path) -> bool {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     let file_name_lower = file_name.to_ascii_lowercase();
 
-    // 1. Check exemptions first:
-    // Public keys (*.pub for key prefixes)
+    // ORDER: exemptions precede all match rules; a `.pub` is exempt only for an `is_key_stem` stem,
+    // which keeps `id_rsa-work.pub` from matching the `-` variant arm below.
     if file_name_lower.ends_with(".pub") {
         let stem = &file_name_lower[..file_name_lower.len() - 4];
         if is_key_stem(stem) {
@@ -26,7 +30,7 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
         }
     }
 
-    // .env exemptions
+    // `.env` exemptions: exact `.env.defaults`, template suffixes, or `.env.example.`/`.env.sample.` prefix.
     if file_name_lower == ".env.defaults" {
         return false;
     }
@@ -45,7 +49,6 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
         }
     }
 
-    // 2. Sensitive exact basenames
     const SENSITIVE_BASENAMES: &[&str] = &[
         ".env",
         ".npmrc",
@@ -61,13 +64,12 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
         return true;
     }
 
-    // 3. Sensitive file name patterns
-    // .env.* (already checked exemptions above)
+    // Only reached after the `.env` exemption block above.
     if file_name_lower.starts_with(".env.") {
         return true;
     }
 
-    // Extensionless SSH key-like basenames: *_(rsa|dsa|ed25519|ecdsa)
+    // Dotless only: any extension skips the suffix arm.
     if !file_name_lower.contains('.') {
         const SSH_KEY_SUFFIXES: &[&str] = &["_rsa", "_dsa", "_ed25519", "_ecdsa"];
         if SSH_KEY_SUFFIXES
@@ -78,15 +80,13 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
         }
     }
 
-    // 4. Key file name variants for prefixes: id_rsa, id_dsa, id_ed25519, id_ecdsa, credentials
+    // Prefix variants: `-`/`_` tail or one exact dot suffix.
     const KEY_PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ed25519", "id_ecdsa", "credentials"];
     for prefix in KEY_PREFIXES {
         if let Some(rest) = file_name_lower.strip_prefix(prefix) {
-            // id_rsa-* or id_rsa_*
             if rest.starts_with('-') || rest.starts_with('_') {
                 return true;
             }
-            // id_rsa.<suffix>
             const DOT_SUFFIXES: &[&str] = &[
                 ".bak",
                 ".backup",
@@ -105,7 +105,7 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
         }
     }
 
-    // 5. Sensitive file extensions
+    // Extension arms: literal list plus pattern groups.
     let extension = path
         .extension()
         .and_then(|e| e.to_str())
@@ -138,7 +138,6 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
             return true;
         }
 
-        // Sensitive extension patterns
         if ext == "key" || ext == "keypair" {
             return true;
         }
@@ -150,7 +149,8 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
         }
     }
 
-    // 6. Sensitive home folders & coding agent credentials in path
+    // Path rules: normalized `/` with leading `/`; `.ssh`/`.aws`/`.gcp`/`.config/gcloud` match
+    // interior or trailing folder; others are suffixes (Cursor project auth also needs `.cursor/projects/`).
     let normalized = format!(
         "/{}",
         path.to_string_lossy()
@@ -159,7 +159,6 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
             .replace('\\', "/")
     );
 
-    // Any path inside .ssh, .aws, or .gcp folders
     if normalized.contains("/.ssh/") || normalized.ends_with("/.ssh") {
         return true;
     }
@@ -170,7 +169,6 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
         return true;
     }
 
-    // Home config folders & backup variants
     if normalized.contains("/.config/gcloud/") || normalized.ends_with("/.config/gcloud") {
         return true;
     }
@@ -178,7 +176,7 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
         return true;
     }
 
-    // ~/.kube/config (+ variants)
+    // `BACKUP_SUFFIXES` applies only to `.kube/config` and `.docker/config.json`.
     const BACKUP_SUFFIXES: &[&str] = &[
         "",
         ".bak",
@@ -201,7 +199,7 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
         }
     }
 
-    // 7. Coding agent credentials
+    // Coding-agent credentials: exact suffixes; Cursor project auth is the one contains+ends pair.
     const CODING_CLI_CREDENTIAL_PATHS: &[&str] = &[
         "/.claude/.credentials.json",
         "/.codex/auth.json",
@@ -241,7 +239,6 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
     {
         return true;
     }
-    // Cursor project mcp-auth.json
     if normalized.contains("/.cursor/projects/") && normalized.ends_with("/mcp-auth.json") {
         return true;
     }
@@ -249,6 +246,9 @@ pub(crate) fn is_secret_file(path: &Path) -> bool {
     false
 }
 
+/// Whether `stem` (lowercased `.pub` filename minus `.pub`) is an id-key stem:
+/// `id_rsa`/`id_dsa`/`id_ed25519`/`id_ecdsa`, exact or followed by `-`/`_` and a tail.
+/// WHY: `id_rsa-work.pub` would otherwise match the key-prefix `-` variant arm.
 fn is_key_stem(stem: &str) -> bool {
     const KEY_PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ed25519", "id_ecdsa"];
     KEY_PREFIXES.iter().any(|prefix| {
@@ -282,7 +282,7 @@ mod tests {
         assert!(is_secret_file(Path::new(".env.production")));
         assert!(is_secret_file(Path::new(".env.staging.secrets")));
 
-        // Exemptions:
+        // `.env` template exemptions.
         assert!(!is_secret_file(Path::new(".env.example")));
         assert!(!is_secret_file(Path::new(".env.sample")));
         assert!(!is_secret_file(Path::new(".env.template")));
@@ -300,11 +300,11 @@ mod tests {
         assert!(is_secret_file(Path::new("server_ecdsa")));
         assert!(is_secret_file(Path::new("legacy_dsa")));
 
-        // With extension, not extensionless key:
+        // Extension present: the dotless suffix arm does not fire.
         assert!(!is_secret_file(Path::new("my_rsa.txt")));
         assert!(!is_secret_file(Path::new("report_ed25519.pdf")));
 
-        // Public keys exempt:
+        // `.pub` exempt only for id-key stems (`is_key_stem`), including `id_rsa-work.pub`.
         assert!(!is_secret_file(Path::new("id_rsa.pub")));
         assert!(!is_secret_file(Path::new("id_ed25519.pub")));
         assert!(!is_secret_file(Path::new("id_ecdsa.pub")));

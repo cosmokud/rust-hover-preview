@@ -1,145 +1,133 @@
-//! Which reader of this app's own draws a file: the native half of a route.
+//! Per-kind/per-file native job table: which of this app's own readers draws a file.
 //!
-//! A kind says what a file *is* and is answered by `routing`; a job says what of this app's
-//! reads it. The two are separate because one kind can be drawn by several readers and a
-//! reader's job is not the kind's business: a picture is an entry of the crate this app links
-//! where the crate carries the format, the codec Windows has where it does not, and a texture
-//! reader of this app's own behind both — and all three are the `Images` kind.
+//! `src/formats/routing.rs::{kind_of, resolve}` decide what a file is; `job_for` narrows a settled kind to the
+//! native reader or browser handoff that does the work. `PreviewType::Images` is the multi-reader
+//! case: `NativeJob::Picture` (`image` crate), `NativeJob::PictureCodec` (embedded raw preview,
+//! then WIC codec, then `src/readers/dds_image.rs`/`src/readers/webp_image.rs`; see
+//! `src/ui/preview_window/load.rs::picture_from_codec`),
+//! and the `Animated*` jobs chosen from the file head.
 //!
-//! Every job here is code, not a crate. The `zip` crate backs three of them — an archive a
-//! user hovered, the plate of a comic, and the picture a design container keeps of itself —
-//! and the `image` crate backs the pictures and, behind the animated readers, the frames of a
-//! `.gif`. What a job names is the work, so the question "what reads a `.cbz`" has one answer
-//! rather than one per crate it happens to reach.
+//! Crates/readers behind jobs (a job names the work, not a crate):
+//! - `image` crate: `Picture`, comic plate/project picture decode, APNG frames;
+//! - WIC + in-app decoders: `PictureCodec`; `gif` crate: `AnimatedGif`; libwebp: `AnimatedWebp`;
+//! - Windows Media Foundation: `AnimatedHeif`, `VideoMediaFoundation`; audio playback picks
+//!   Media Foundation or `ffplay` through `src/ui/preview_window/audio_engine.rs::playing_player`;
+//! - `jxl-oxide`: `AnimatedJxl`; `zip`: `ArchiveZip`, zip comic plates, `Project` members;
+//! - `unrar`: `ArchiveRar`, rar comic plates; `sevenz_rust2`/`tar`: 7z/tar listings.
 //!
-//! What is deliberately *not* here is equally worth saying. A job is chosen by the name and by
-//! the bytes where the bytes settle it — a zip and a tarball are told apart by their magic
-//! before their names are read, and a `.png` that turns out to hold more than one frame is the
-//! animated reader's — but a job never decides *whether* a file is previewed, and no gate is
-//! asked here. That is the kind's question, and it is asked before this one (see
-//! `routing::kind_of`).
+//! ORDER: bytes beat name where bytes settle it (`src/readers/archive_listing.rs::kind_of` magic
+//! probe first, `picture_job` head first). A job never decides whether a file is previewed and
+//! never asks a gate; the kind claim/gate ran earlier (`src/formats/routing.rs::kind_of`, `::resolve`).
 //!
-//! The engine kinds have no job: a document, a book an engine converts, an archive an engine
-//! lists and a picture an engine develops are not read by anything here, and the reader of
-//! those is named by `routing::chain` rather than by this table.
+//! Engine kinds (`Peazip`, `Calibre`, `Document`, `Libre`, `Models`, `Magick`) return `None`;
+//! their reader is named by `src/formats/routing.rs::chain`, not this table.
 
 use crate::config::config::{AppConfig, PreviewType};
 use crate::readers::{archive_listing, metafile_image, psd_image, wic_image};
 use std::path::Path;
 
-/// What of this app's own reads a file.
+/// Which native reader/handoff draws a file; a job names the work, not a crate.
 ///
-/// Most of these are a reader module; two are a transform every picture of a kind goes through
-/// rather than a reader (`tone_map`, which is why it is not here); and two are a pair of steps
-/// rather than a choice — see [`NativeJob::SvgDocument`] and [`NativeJob::FontSpecimen`].
+/// `SvgDocument` and `FontSpecimen` are two-step handoffs (measure/probe here, render in
+/// WebView2); `tone_map` is a pixel transform rather than a job and is not listed here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeJob {
-    /// The `image` crate's decoders, at the one limit every picture is decoded under.
+    /// `image` crate decoders for formats it carries, bounded by `image_decode_limits()`.
     Picture,
-    /// The codec Windows has for a format the `image` crate does not carry — an AVIF, a HEIC,
-    /// a JPEG XL, a still WebP — with this app's own readers behind it: the texture reader,
-    /// which reads what the codec refuses, and libwebp, which is what a machine without the
-    /// WebP codec falls back to (see `wic_image`, `dds_image`, `webp_image`).
+    /// Codec-path names (`src/readers/wic_image.rs::CODEC_EXTENSIONS`): `load_static_image` tries
+    /// embedded raw preview first (`src/readers/raw_preview.rs::developed_preview`), then
+    /// `src/ui/preview_window/load.rs::picture_from_codec` (WIC codec, then
+    /// `src/readers/dds_image.rs`, then `src/readers/webp_image.rs`); covers camera raw,
+    /// AVIF/HEIC/JXL/WebP/DDS/ICO/CUR and other codec-path names, while `image` crate formats go
+    /// to `Picture`.
     PictureCodec,
-    /// An animated GIF, streamed frame by frame into the shared queue every animation is
-    /// played through. A file of the name that does not move is the still picture behind it.
+    /// Animated GIF: streamed frame by frame through the shared animation queue; a one-frame
+    /// file falls back to the still `Picture` path.
     AnimatedGif,
-    /// The same for an animated PNG, which is a PNG whose frames the `image` crate reads.
+    /// Animated PNG (APNG, `acTL` chunk): same streaming path; frames decoded by `image`'s PNG
+    /// decoder.
     AnimatedApng,
-    /// And for an animated WebP, which is libwebp's rather than the codec's.
+    /// Animated WebP: decoded by libwebp (`webp_animation`), not the WIC codec.
     AnimatedWebp,
-    /// An AVIF or HEIF image sequence, which is the ISO base media family read by the media
-    /// engine Windows has — the only decoder in this graph that codes AV1 or HEVC, and
-    /// either of those may be missing from a machine (see `heif_sequence`).
+    /// AVIF/HEIF sequence (ISO-BMFF `avis`/`msf1` brands): Windows Media Foundation source reader
+    /// decodes frames; AV1/HEVC decoder packages may be missing, `None` falls back to still WIC
+    /// path (`src/readers/heif_sequence.rs`).
     AnimatedHeif,
-    /// An animated JPEG XL, which `jxl-oxide` reads for this app, with no codec of Windows
-    /// asked about it (see `jxl_image`).
+    /// Animated JPEG XL: decoded by `jxl-oxide` (`src/readers/jxl_image.rs`); no Windows codec
+    /// involved.
     AnimatedJxl,
-    /// A Photoshop document, read for the merged picture it keeps past its layers.
+    /// Photoshop document (`.psd`/`.psb`): decoded for its merged composite past layers
+    /// (`src/readers/psd_image.rs`).
     Psd,
-    /// A design container — a Krita or OpenRaster project, a Procreate document — read for the
-    /// picture the format keeps of the whole document, with the encapsulated PostScript reader
-    /// behind it for the drawings that are a container of one.
+    /// Design container (Krita/OpenRaster/Procreate/other zip design formats): reads embedded
+    /// merged image/thumbnail; loader (`src/ui/preview_window/load.rs::load_design_preview`) falls
+    /// back to `src/readers/eps_image.rs` for `.ai`/PostScript drawings (`src/readers/project_image.rs`).
     Project,
-    /// An encapsulated PostScript file, read for the preview it carries: an EPS holds a
-    /// metafile or a TIFF of itself and is not interpreted here.
+    /// Encapsulated PostScript (Vector EPS spellings; direct-kind test also passes `.ai`): reads
+    /// embedded metafile/TIFF preview without interpreting PostScript; `None` if none
+    /// (`src/readers/eps_image.rs`). `.ai` normally routes as Design and reaches `eps_image`
+    /// through `load_design_preview` fallback.
     Eps,
-    /// A Windows metafile, replayed by the drawing layer rather than decoded.
+    /// Windows metafile (`.wmf`/`.emf`): replayed by the system drawing layer at target box
+    /// (`src/readers/metafile_image.rs`).
     Metafile,
-    /// A PDF, drawn a page at a time by the engine Windows has.
+    /// PDF: page rendered by the Windows PDF engine (`src/readers/pdf_preview.rs`).
     Pdf,
-    /// A comic: the first plate read out of the container it is published in.
+    /// Comic: first plate read out of `.cbz`/`.cbr`/`.cbc` container (`src/readers/comic_preview.rs`).
     Comic,
-    /// A listing of a zip, which is also what a comic's plate and a project's picture are read
-    /// out of — the container, not the preview.
+    /// Zip listing only (container, not preview) via `zip` (`src/readers/archive_listing.rs::read_zip`).
     ArchiveZip,
-    /// A listing of a 7z.
+    /// 7z listing via `sevenz_rust2` (`src/readers/archive_listing.rs::read_sevenz`).
     ArchiveSevenZ,
-    /// A listing of a rar, read by the UnRAR sources the app links.
+    /// RAR listing via `unrar` (`src/readers/archive_listing.rs::read_rar`).
     ArchiveRar,
-    /// A listing of a tar.
+    /// tar listing via `tar` (`src/readers/archive_listing.rs::read_tar`).
     ArchiveTar,
-    /// A listing of a gzip stream of a tar, and of the `tgz` spelling of the same file.
+    /// gzip-compressed tar listing (`tgz` or `.tar.gz`), inflated bounded by `MAX_INFLATED_BYTES`
+    /// (`src/readers/archive_listing.rs::read_targz`).
     ArchiveTarGz,
-    /// The text reader: the document decoded, a window of it styled on demand and painted,
-    /// with the theme and the Markdown mode the configuration names.
+    /// Text page: decoded, styled on demand, painted with configured theme and Markdown mode
+    /// (`src/ui/preview_window/load.rs::load_text_preview`).
     Text,
-    /// An SVG document, which is measured here and drawn by the browser engine — both steps,
-    /// and the second is what makes the first worth doing, so this is one job and not two.
+    /// SVG document: measured here, drawn by WebView2 (two steps, one job;
+    /// `src/readers/svg_preview.rs`, `src/engines/webview_preview.rs`).
     SvgDocument,
-    /// A font specimen: the two tables a specimen is described by are read here, and the
-    /// glyphs are the browser engine's — the same two steps as an SVG document's.
+    /// Font specimen: two font tables parsed here (`cmap`, `name`), glyphs drawn by WebView2
+    /// (`src/readers/font_preview.rs`).
     FontSpecimen,
-    /// A video played by the media engine Windows has, in this app's own window.
+    /// Video played by Windows Media Foundation in this app's own window.
     VideoMediaFoundation,
-    /// A sound played by the media engine Windows has, with nothing on screen: what comes
-    /// out of it is heard rather than drawn, and what the hover shows is the card painted
-    /// from the same track the player was started for (see `audio_preview`).
-    ///
-    /// It is a job of its own rather than a mode of the one above because the two answer
-    /// differently in every way that matters to the loader: a video has a frame to await and
-    /// a shape to draw it at, and a sound has neither.
+    /// Sound: painted as the audio card (`src/ui/preview_window/audio_engine.rs::load_audio_card`);
+    /// actual player (Media Foundation vs `ffplay`) is `playing_player` over
+    /// `src/readers/audio_track.rs::Track::player` (normalize+gain forces `ffplay`). Own job
+    /// because the loader waits for a frame/shape for video but not for sound.
     AudioMediaFoundation,
 }
 
-/// What reads a file of `kind`, or nothing where this app has no reader for it.
+/// Native job that reads `path` as `kind`, or `None` when no native reader handles `kind`.
 ///
-/// The kind is handed in rather than worked out here: it is the answer to a different
-/// question — whether a file is previewed at all, and as what — and it has already been given
-/// by the time a route is resolved (see `routing::kind_of`). What this narrows is which of
-/// this app's readers does the work, and the container formats are the reason it takes the
-/// file rather than the name: a zip and a tarball are told apart by their own bytes, so a
-/// renamed one is still listed by the reader that can open it.
+/// CONTRACT: `kind` is already settled by `src/formats/routing.rs::kind_of`/`resolve`; this only
+/// selects the native reader or browser handoff. No kind gate or preview yes/no decision here.
 ///
-/// The configuration is handed in as well, and nothing here takes that lock again: the hook
-/// asks its questions with the configuration already held, and a question that went and read
-/// it a second time would be a lock taken twice on one thread (see
-/// `explorer_hook::is_media_file`).
+/// ORDER: bytes beat name where they settle a result: `archive_job` uses
+/// `src/readers/archive_listing.rs::kind_of` (magic then extension), `picture_job` uses the file
+/// head, `page_job` delegates to `src/formats/routing.rs::page_of` (PDF page spelling or `.ai`
+/// header on disk), `drawing_job` to `src/formats/routing.rs::drawing_of` (name only);
+/// `design_job` uses `src/readers/psd_image.rs::is_psd_file`.
 ///
-/// A picture is the one job here the name does not settle, so it is the one that reads the
-/// file: the front of it, through `head`, where the still `.gif` and the moving one are told
-/// apart by their own frame blocks and a `.png` holding more than one frame is the animated
-/// reader's. Nothing is decoded to answer it and nothing past the head is read.
+/// INVARIANT: callers such as `src/ui/preview_window/hover_facts.rs::HoverFacts::read` call
+/// this with the `CONFIG` lock held; pass `config` into callees and never lock `CONFIG` here.
 ///
-/// There is no setting behind any of this and no gate: what a file's own bytes say is asked
-/// always, which is also what the content tier does before this one (see `content_type::of`).
-/// A file whose head could not be read — one that is not there — is answered by the still choice
-/// below, the same way it was when the name was the whole of the answer.
-///
-/// The entry is handed in rather than read here, for the same reason `content_type::Probe`
-/// exists: a hover asks what a file is from the layout, the loader and the renderer's own
-/// request side, and each of them read the file's directory entry for itself. The only job that
-/// reads anything at all is a book's, and what it reads is what an `.ai` keeps at an offset
-/// (see `routing::page_of`). `None` is the form for a caller with no hover facts of its own.
+/// `facts` is the hover's already-read directory entry (`src/formats/head.rs::Facts`): only
+/// `page_job` -> `src/formats/routing.rs::page_of` consumes it (`needs_download` for a cloud
+/// `.ai`); `None` is valid. GOTCHA: job selection can still open the file (archive probe,
+/// picture head, `.ai` offset).
 pub fn job_for(
     path: &Path,
     kind: PreviewType,
     config: &AppConfig,
     facts: Option<&crate::formats::head::Facts>,
 ) -> Option<NativeJob> {
-    // A drawing's half is the router's own answer for the same reason a book's is, and it is
-    // the name's to give rather than the bytes': the browser draws a document and the drawing
-    // layer replays a metafile, which is no engine window at all.
     match kind {
         PreviewType::Images => Some(picture_job(path)),
         PreviewType::Design => Some(design_job(path)),
@@ -149,14 +137,13 @@ pub fn job_for(
         PreviewType::Text => Some(NativeJob::Text),
         PreviewType::Fonts => Some(NativeJob::FontSpecimen),
         PreviewType::Videos => Some(NativeJob::VideoMediaFoundation),
-        // A sound has no reader of this app's own, so the job names the engine that plays it
-        // rather than a decoder: which of the two engines plays a file is the probe's answer
-        // and is read from the track (see `audio_track`).
+        // Sound: job names the native path; actual player is `playing_player` over
+        // `src/readers/audio_track.rs::Track::player`; card painted by
+        // `src/ui/preview_window/audio_engine.rs::load_audio_card`.
         PreviewType::Audio => Some(NativeJob::AudioMediaFoundation),
 
-        // The kinds an engine draws, and the one kind that is a reader's own but has its job
-        // asked where the engine is: a picture an image converter develops is a PNG of the
-        // engine's, so there is nothing here for it to be.
+        // Engine-drawn kinds have no native job; reader comes from `src/formats/routing.rs::chain`. `Magick`
+        // output is an engine-developed PNG, not read by a native job here.
         PreviewType::Peazip
         | PreviewType::Calibre
         | PreviewType::Document
@@ -166,22 +153,20 @@ pub fn job_for(
     }
 }
 
-/// A picture: the crate's decoder where it carries the format, the codec Windows has where it
-/// does not, and the animated reader first of all where the file's own bytes say it moves.
+/// Picture job: animated reader when the file head says it plays, else `PictureCodec` when
+/// `src/readers/wic_image.rs::is_codec_file(path)`, else `Picture`.
 ///
-/// This is the one job in this table that the name cannot settle. A `.gif`, a `.webp` and a
-/// `.png` each cover a still file and a moving one, and what tells them apart is the file's own
-/// structure — its frame blocks, its `ANIM` chunk, its `acTL` chunk — which `head` reads out of
-/// the front of the file without decoding any of it (see `head::PictureNature`).
+/// ORDER: `src/formats/head.rs::picture_nature(path)` runs first;
+/// `src/formats/head.rs::PictureForm::Plays(family)` maps Gif/Webp/Apng/Heif/Jxl to the matching
+/// `Animated*`. `Still`, `Unplayable`, `Paged`, or an unreadable head fall through to the
+/// codec-extension check, so one-frame GIF/WebP/APNG, still AVIF/HEIC/JXL, and missing/cloud
+/// files take the still path (`PictureCodec` if the name matches codec extensions, else `Picture`).
 ///
-/// A file whose own bytes say *still* is the still job, which is what a `.gif` with one frame in
-/// it is: the animated reader is not asked about it at all, and the frame it used to decode and
-/// throw away before the still path drew the same picture is not decoded. A file whose head
-/// could not be read — one that is not there, one whose content is still in the cloud — is the
-/// still job too, which is the path that would have failed to read it in any case.
+/// Evidence read from headers: GIF frame blocks, PNG `acTL`, WebP `ANIM`, ISO-BMFF
+/// `avis`/`msf1` brands, JXL codestream header. No pixels decoded; header walks may seek past
+/// the head window (`src/formats/head.rs::facts`).
 ///
-/// It is asked of the file and of nothing else — which reader draws a picture is not a list's
-/// answer — so a caller takes no configuration for it and holds no lock while it reads the head.
+/// Takes no `AppConfig` and locks nothing: which reader draws a picture is not a list's answer.
 pub fn picture_job(path: &Path) -> NativeJob {
     use crate::formats::head::{PictureFamily, PictureForm};
 
@@ -203,8 +188,9 @@ pub fn picture_job(path: &Path) -> NativeJob {
     NativeJob::Picture
 }
 
-/// A design document: the merged picture a Photoshop document keeps, or the picture a project
-/// container keeps of the whole document.
+/// Design job: `.psd`/`.psb` -> `Psd`; every other Design name -> `Project` (name-only check;
+/// loader then tries `src/readers/project_image.rs::decode` and falls back to
+/// `src/readers/eps_image.rs::decode`).
 fn design_job(path: &Path) -> NativeJob {
     if psd_image::is_psd_file(path) {
         return NativeJob::Psd;
@@ -213,13 +199,13 @@ fn design_job(path: &Path) -> NativeJob {
     NativeJob::Project
 }
 
-/// A drawing: the browser engine's where the document is an SVG, the drawing layer's where it
-/// is a metafile, and the encapsulated PostScript reader's for the rest.
+/// Vector job from name alone: `src/formats/routing.rs::drawing_of` == `Svg` -> `SvgDocument`;
+/// else `src/readers/metafile_image.rs::is_metafile_name` -> `Metafile`; else `Eps` (EPS spellings;
+/// the direct-kind test also passes `.ai`, which normally routes as Design).
 ///
-/// Which half of the kind a file is is the router's own answer, for the same reason a book's
-/// is: the image list asks the same name the same way to reach this kind, and a name the two
-/// answered differently about is a metafile the browser engine was handed and a window that
-/// never filled (see `routing::drawing_of`).
+/// WHY router's answer: the image list can still name `.svg`, and
+/// `src/formats/routing.rs::claim_images` reaches `Vector` via the same `drawing_of`; a metafile
+/// answered as SVG would be handed to the browser engine and never filled.
 fn drawing_job(path: &Path) -> NativeJob {
     if crate::formats::routing::drawing_of(path) == crate::formats::routing::Drawing::Svg {
         return NativeJob::SvgDocument;
@@ -232,13 +218,13 @@ fn drawing_job(path: &Path) -> NativeJob {
     NativeJob::Eps
 }
 
-/// A page of the `Ebook` kind: a comic where the container is one, and a PDF otherwise.
+/// Ebook job: delegates to `src/formats/routing.rs::page_of(path, config, facts)` -> `Pdf` or `Comic`.
 ///
-/// Which of the two a file is is the router's own answer rather than one worked out here, and
-/// that is what this table is for: a `.cbz` and a `book.pdf` are one kind, so the file was read
-/// twice for the one question — once to reach the kind and once to pick the reader — and the
-/// second read was a read of the file, on a name three spellings of which make a page and a
-/// fourth of which is an Illustrator document carrying one (see `routing::page_of`).
+/// WHY: `.cbz` and `book.pdf` share `PreviewType::Ebook`; the router already settled page vs
+/// comic to reach the kind, so repeating that read here would open the file twice. `Pdf` iff
+/// name is in `[ebook]` with spelling `pdf`/`pdfa`/`epdf`, or `.ai` whose PDF header is present
+/// and not cloud-remote (`src/readers/pdf_preview.rs::is_pdf_file_in_of`,
+/// `src/formats/ebook_formats.rs::page_spelling`); everything else in the kind is `Comic`.
 fn page_job(
     path: &Path,
     config: &AppConfig,
@@ -250,9 +236,8 @@ fn page_job(
     }
 }
 
-/// A container, in the reader the container itself names: its magic first and its spelling
-/// after it, which is the answer the listing reader gives and the one this table borrows
-/// rather than keeping a second copy of (see `archive_listing::kind_of`).
+/// Archive job: `src/readers/archive_listing.rs::kind_of(path)` (magic probe first, extension/name fallback)
+/// mapped to `Archive*`; `None` if no container kind. Listing only, no extraction.
 fn archive_job(path: &Path) -> Option<NativeJob> {
     let kind = archive_listing::kind_of(path)?;
 
@@ -276,9 +261,10 @@ mod tests {
         job_for(&PathBuf::from(name), kind, &AppConfig::default(), None)
     }
 
-    /// A picture is the crate where the crate carries the format and the codec where it does
-    /// not. The three names that *can* move are not decided here: whether one of them moves is
-    /// its own bytes' answer rather than its name's, and that is the test below.
+    /// `image` crate names -> `Picture`; `src/readers/wic_image.rs::is_codec_file` names -> `PictureCodec`.
+    /// Moving names (gif/png/webp/avif/heic/jxl) are decided by bytes in
+    /// `a_picture_job_is_what_the_bytes_say_rather_than_what_the_name_says`; these paths do not
+    /// exist so the head returns nothing and the codec extension check decides.
     #[test]
     fn a_picture_is_the_decoder_that_carries_the_format() {
         for (name, job) in [
@@ -288,8 +274,7 @@ mod tests {
             ("texture.dds", NativeJob::PictureCodec),
             ("shot.heic", NativeJob::PictureCodec),
             ("picture.avif", NativeJob::PictureCodec),
-            // A `.png` is a picture unless its own `acTL` chunk says otherwise, and a path
-            // with no file behind it has no chunk to say it with.
+            // Missing file: `picture_nature` returns None, so `page.png` is still `Picture`.
             ("page.png", NativeJob::Picture),
             ("clip.gif", NativeJob::Picture),
         ] {
@@ -301,9 +286,9 @@ mod tests {
         }
     }
 
-    /// A container is opened by the reader its own bytes name, which is where a renamed one is
-    /// still listed as what it is — and the dotted `tar.gz` is claimed by the end of the name
-    /// rather than by the last extension, which is the one spelling no extension list holds.
+    /// Container kind via `src/readers/archive_listing.rs::kind_of`: magic probe first, extension/name fallback
+    /// (nonexistent test paths hit the fallback: `xpi` -> Zip, `tgz` and dotted `.tar.gz` ->
+    /// TarGz); `notes.txt` -> `None`.
     #[test]
     fn a_container_is_read_by_the_reader_its_own_bytes_name() {
         for (name, job) in [
@@ -329,13 +314,8 @@ mod tests {
         );
     }
 
-    /// A page is the PDF reader's or the comic reader's, and the name is what settles which:
-    /// a comic is the half of the book list that is not a page.
-    ///
-    /// It is asserted against the router's own answer rather than against the names here,
-    /// because that is what the table reads: a file whose half the router settled one way and
-    /// this table another is a page drawn by the comic reader, or the reverse, and nothing
-    /// above either would notice.
+    /// `Ebook` splits into `Pdf` vs `Comic`; `page_job` must equal `src/formats/routing.rs::page_of` for every
+    /// name, since a disagreement would render a comic as PDF or vice versa.
     #[test]
     fn a_page_is_the_pdf_reader_or_the_comic_one() {
         let config = AppConfig::default();
@@ -366,8 +346,8 @@ mod tests {
         }
     }
 
-    /// A drawing is the browser engine's, the drawing layer's or the PostScript reader's, and
-    /// a document is the merged picture of itself.
+    /// Vector names -> `SvgDocument`/`Metafile`/`Eps` via `drawing_job` (test passes `artwork.ai`
+    /// through Vector directly); Design names -> `Psd` for `.psd`/`.psb`, else `Project`.
     #[test]
     fn a_drawing_and_a_document_reach_the_reader_that_replays_them() {
         for (name, job) in [
@@ -398,8 +378,9 @@ mod tests {
         }
     }
 
-    /// The kinds an engine draws have no job here, which is what keeps an engine from being
-    /// reached twice: the reader of one is named by the chain rather than by this table.
+    /// Engine-drawn kinds (`Peazip`, `Calibre`, `Document`, `Libre`, `Magick`) return `None`;
+    /// `Models` does too in `job_for`. Their reader comes from `src/formats/routing.rs::chain`,
+    /// keeping an engine from being reached twice.
     #[test]
     fn the_engine_kinds_have_no_native_job() {
         for kind in [
@@ -417,14 +398,10 @@ mod tests {
         }
     }
 
-    /// The seam: what the router answers for a name is a kind, and every kind with a reader of
-    /// this app's own has a job behind it — which is the whole route for a file, in one test.
-    ///
-    /// The last three rows are the ones this table cannot answer on its own, and they are the
-    /// reason the seam is worth a test rather than a comment: the archive half is settled by
-    /// the container's magic, the picture half by the bytes past the front, and the page half
-    /// by the router's own. A name reaching a kind whose job was worked out somewhere else is
-    /// exactly what this asserts does not happen.
+    /// Seam test: `src/formats/routing.rs::kind_of` -> `job_for` returns `Some` for one name per
+    /// native kind. Bare relative test names rely on absent files, so `kind_of` uses name/content
+    /// fallbacks and `job_for` must still select a job (`sources.tar.gz` -> TarGz by dotted name,
+    /// missing `clip.gif` -> Picture, `chapter.cbz`/`book.pdf` -> Comic/Pdf via router).
     #[test]
     fn every_name_that_reaches_a_native_kind_reaches_a_job() {
         let config = AppConfig::default();
@@ -453,13 +430,10 @@ mod tests {
         }
     }
 
-    /// A picture's job is its own bytes' answer rather than its name's, which is the whole
-    /// point of this table reading the head. A `.gif` with one frame in it is the still job, so
-    /// the animated reader is never asked about one and the frame it used to decode on the way
-    /// to finding that out is not decoded at all; a file whose name says *document* but whose
-    /// bytes are an animation is the animated reader's, with no setting to switch it on; and a
-    /// `.png` whose bytes are a container is still the picture job here, because what a
-    /// container *is* is the kind's question and it is asked before this one.
+    /// Bytes beat name in `picture_job`: one-frame GIF -> `Picture` (animated reader never
+    /// asked); moving GIF bytes under `.docx` -> `AnimatedGif` (no gate here); APNG (`acTL`) ->
+    /// `AnimatedApng`; ZIP bytes under `.png` stay `Picture` because kind/content routing runs
+    /// before this table.
     #[test]
     fn a_picture_job_is_what_the_bytes_say_rather_than_what_the_name_says() {
         use crate::formats::head::tests as sample;

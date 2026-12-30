@@ -1,8 +1,9 @@
-//! Which files are Office documents.
+//! Office document families and page-engine resolution: family/ProgID mapping (`OfficeApp`,
+//! `app_for`), container probing (`container_kind`), and which engine draws a document's page
+//! (`OfficeEngine::for_document`, `page_engine`).
 //!
-//! The list of names this answers for is a row of `crate::formats::lists` — the one table
-//! every kind's list is a row of, and the one place a list is written down, the built-in
-//! entries and the older lists this app shipped and then changed included.
+//! XREF: `[office]` row `src/formats/lists/list_store.rs::OFFICE` (defaults
+//! `src/formats/lists/built_ins.rs::DEFAULT_OFFICE_EXTENSIONS`; `before: &[]`, `repaired: false`).
 
 use crate::config::config::{AppConfig, OfficeEngine, OfficeFallback, DEFAULT_OFFICE_ENGINE};
 use crate::CONFIG;
@@ -10,24 +11,24 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-/// The bytes a container is recognized by: an OOXML package is a zip, so it starts
-/// with the local header of its first part, and a legacy document is an OLE
-/// compound file with its own signature.
+/// Container probe length in bytes and the two header signatures `container_kind` compares.
+/// UNIT: `OOXML_MAGIC` is the 4-byte zip local-file-header prefix (`PK\x03\x04`) compared
+/// against the first 4 bytes read; `OLE_MAGIC` is the full 8-byte OLE compound-file signature.
 const CONTAINER_PROBE_BYTES: usize = 8;
 const OOXML_MAGIC: [u8; 4] = [b'P', b'K', 0x03, 0x04];
 const OLE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
-/// How a document is put together, as its own header says.
+/// Container layout reported by a document's own header (`container_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeContainer {
-    /// A zip package holding the OOXML parts.
+    /// Zip package holding OOXML parts.
     Ooxml,
-    /// An OLE compound file: Word 97-2003, Excel 97-2003 and PowerPoint 97-2003.
+    /// OLE compound file: Word/Excel/PowerPoint 97-2003.
     Ole,
 }
 
-/// The application that renders a page for a document of this family, when the
-/// render tier is asked for one.
+/// Owning Office application for a document family: COM render tier
+/// (`src/engines/office_render`) and family-based install checks (`app_installed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeApp {
     Word,
@@ -36,7 +37,9 @@ pub enum OfficeApp {
 }
 
 impl OfficeApp {
-    /// The automation ProgID the engine is created from.
+    /// COM automation ProgID: `Object::create` activates it
+    /// (`src/engines/office_render/com.rs::Object::create`);
+    /// `src/formats/codecs.rs::prog_id_installed` registry-checks it via `CLSIDFromProgID`.
     pub fn prog_id(self) -> &'static str {
         match self {
             Self::Word => "Word.Application",
@@ -45,8 +48,9 @@ impl OfficeApp {
         }
     }
 
-    /// The name the application's processes run under, which is how the engine
-    /// tells the instance it started from one the user already had open.
+    /// Process image name (case-insensitive) used by `src/engines/office_render/engines.rs`
+    /// (`Engine::create`, `end_owned_office`) to snapshot running processes, attribute only
+    /// instances this app started, and end those without touching a user's already-open Office.
     pub fn image_name(self) -> &'static str {
         match self {
             Self::Word => "WINWORD.EXE",
@@ -56,12 +60,14 @@ impl OfficeApp {
     }
 }
 
-/// Which application renders a document with this name, by the family its
-/// extension belongs to.
+/// Office application owning `path`'s family, matched by extension prefix: `doc`/`dot` -> Word,
+/// `xls`/`xlt` -> Excel, `ppt`/`pps`/`pot` -> PowerPoint; `None` otherwise.
 ///
-/// The families are matched on their prefixes rather than on the built-in list, so
-/// an extension a user added — `docx2`, say — still finds its engine, and a format
-/// no engine claims is answered with no preview at all.
+/// Prefix matching (not `[office]` list membership) means a user-added name such as `docx2`
+/// still finds its engine. GOTCHA: reads `Path::extension()` directly, so a single-dot dotfile
+/// (`.docx`) gives `None` here, unlike `src/formats/text_formats.rs::lookup_extension`; the
+/// `OFFICE` list claim
+/// plus `for_document` decide whether such a name is previewed at all.
 pub fn app_for(path: &Path) -> Option<OfficeApp> {
     let extension = path.extension()?.to_str()?.to_lowercase();
 
@@ -79,27 +85,23 @@ pub fn app_for(path: &Path) -> Option<OfficeApp> {
     None
 }
 
-/// Whether the application that draws this document's pages is installed on this machine.
+/// Whether the Office application owning `path`'s family is registered on this machine.
 ///
-/// It is the same test the render tier makes before it drives one — the family's ProgID,
-/// which is a registry read rather than a process (see `codecs`) — and it is what decides
-/// where a page comes from: an Office document whose application is here is drawn by it,
-/// while one whose application is missing has no engine of its own to ask, and its page is
-/// drawn by the render engine beside it instead (see `libre_formats::engine_page_kind`).
-///
-/// A name no family claims is answered with no, since there is nothing that could be
-/// started for it: a document of that shape is one the render engine draws or one nobody
-/// does.
+/// CONTRACT: `app_for(path)` -> `src/formats/codecs.rs::prog_id_installed(prog_id)`
+/// (`CLSIDFromProgID` registry read, no process started); `None` family -> false. Used by
+/// `src/formats/routing/readers.rs::can_answer` (`Reader::Office`), `available_for`, and the
+/// `for_document` final fallback;
+/// `src/formats/libre_formats.rs::engine_page_kind` goes through `page_engine`.
 pub fn app_installed(path: &Path) -> bool {
     app_for(path).is_some_and(|app| crate::formats::codecs::prog_id_installed(app.prog_id()))
 }
 
 /// Whether any of the three Office applications is registered on this machine.
 ///
-/// The question `app_installed` asks of one document's family, asked of the machine instead:
-/// there is no document yet where this is asked — a setting being put right at a start, a tray
-/// row being greyed — and Microsoft Office as a choice is the three applications together, any
-/// one of which being here is what makes the row a choice at all.
+/// Machine-wide counterpart of `app_installed` for callers with no document:
+/// `OfficeEngine::installed_in(MicrosoftOffice)` (choice reset, tray row grey-out) treats
+/// Microsoft Office as the three applications together — any one registered makes the choice
+/// available.
 pub(crate) fn any_app_installed() -> bool {
     [OfficeApp::Word, OfficeApp::Excel, OfficeApp::PowerPoint]
         .iter()
@@ -107,21 +109,21 @@ pub(crate) fn any_app_installed() -> bool {
 }
 
 impl OfficeEngine {
-    /// Which engine is asked for this document's page under `config` and `engine`, or `None`
-    /// for a name the Office list does not claim, which is nobody's to draw.
+    /// Engine asked for `path`'s page under `config`, `engine` and `fallback`; `None` when
+    /// `config` excludes `path` or `[office]` does not claim it.
     ///
-    /// The render engine is the answer where the tray has chosen it for every Office
-    /// document, and where an engine is installed to be asked; without one there is nothing
-    /// to ask, so the choice falls back to the application rather than to a preview that
-    /// would wait for an engine that is not here. Everywhere else the application that owns
-    /// the format is the answer where it is installed, and the render engine is the fallback
-    /// for a family this machine has no application for.
+    /// ORDER: walk `engine_chain(engine, fallback)` (an `ArtCraft` candidate expands per
+    /// document via `artcraft_member`); the first candidate where `reads(path)` and
+    /// `available_for(config, path)` both hold wins.
+    /// CONTRACT: a claimed, non-excluded name always gets `Some` — when the whole chain misses,
+    /// returns `MicrosoftOffice` if `app_installed(path)` else `LibreOffice` unconditionally
+    /// (even if LibreOffice is not installed).
     ///
-    /// The choice and the configuration are passed in rather than read here so that the
-    /// question can be asked of a file under any of them — the way `PreviewType::enabled_in`
-    /// is — and so that what is answered does not depend on when it is asked; see
-    /// `page_engine` for the answer the app goes by, and `engines_in_effect` for the choice
-    /// it hands in.
+    /// Takes `config`, `engine` and `fallback` rather than reading them so callers can ask under
+    /// any configuration (`PreviewType::enabled_in` pattern) and the answer is timing-independent:
+    /// `page_engine` passes the latched `office_engine_in_effect`/`office_fallback_in_effect`
+    /// (`src/config/config/engines_in_effect.rs`); `src/formats/routing/readers.rs::can_answer`
+    /// passes `config.office_engine`/`config.office_fallback` directly.
     pub fn for_document(
         config: &AppConfig,
         engine: OfficeEngine,
@@ -132,15 +134,12 @@ impl OfficeEngine {
             return None;
         }
 
-        // The chosen engine first, then what is behind it: an engine that does not read this
-        // document at all is skipped for the next one, and one that is not installed is
-        // skipped for the same reason. What a document the whole chain cannot read gets is
-        // the answer this had before there was a chain: the application where it is here,
-        // and LibreOffice otherwise.
+        // ORDER: chosen engine first, then the fallback chain; a candidate is skipped when it
+        // does not read this document's format or is not installed. A full miss falls through
+        // to the unconditional MicrosoftOffice/LibreOffice fallback below.
         for candidate in engine_chain(engine, fallback) {
-            // **ArtCraft is a choice, not a converter**: the candidate it stands for is the
-            // trio member for this document's family, and it is that member which is asked
-            // and keyed by — a page is never keyed `artcraft` (see `artcraft_member`).
+            // ArtCraft is a choice, never a converter or cache key: expand it to the trio member
+            // for this document's family; a family no member claims is skipped.
             let candidate = match candidate {
                 Self::ArtCraft => match artcraft_member(path) {
                     Some(member) => member,
@@ -161,9 +160,13 @@ impl OfficeEngine {
         })
     }
 
-    /// Whether this engine's importer reads this document at all. It is a question about the
-    /// format, not about the machine: an engine that does not know a workbook is not asked for
-    /// one, whatever it is installed to draw.
+    /// Whether this engine's importer reads `path`'s format at all (format question, not
+    /// machine availability).
+    ///
+    /// `MicrosoftOffice` -> the Word/Excel/PowerPoint families (`app_for`); `LibreOffice` -> true;
+    /// `OnlyOffice` -> `onlyoffice_reads`; `WordCraft`/`GridCraft`/`DeckCraft` -> their single
+    /// family; `ArtCraft` -> true (never consulted per document: `for_document` expands it
+    /// first).
     fn reads(self, path: &Path) -> bool {
         match self {
             Self::MicrosoftOffice => app_for(path).is_some(),
@@ -181,14 +184,18 @@ impl OfficeEngine {
         }
     }
 
-    /// Whether there is an installation of this engine to ask for this document.
+    /// Whether this engine has an installation to ask for `path` under `config`.
+    ///
+    /// ORDER: may be called under the `CONFIG` lock (`page_engine`); every arm uses a
+    /// non-locking check (`src/engines/libreoffice_render.rs::available_in`,
+    /// `src/engines/cli_office_render.rs::available_in`, `app_installed`), never a locking
+    /// `available()` or `program()` (would re-lock `CONFIG` on the same thread and deadlock; see
+    /// `installed_in` and the held-lock test).
     fn available_for(self, config: &AppConfig, path: &Path) -> bool {
         match self {
             Self::MicrosoftOffice => app_installed(path),
-            // Asked of the configuration already in hand, never of the lock behind it: this
-            // walk runs under that lock (`page_engine`), and `available` would take it again
-            // on the same thread — a deadlock reached only once the walk gets past an engine
-            // that is not here, which is what uninstalling the chosen one did.
+            // `available_in(config)`, never `src/engines/libreoffice_render.rs::available()`: this
+            // walk runs under `CONFIG` and a second lock on the same thread deadlocks.
             Self::LibreOffice => crate::engines::libreoffice_render::available_in(config),
             Self::OnlyOffice | Self::WordCraft | Self::GridCraft | Self::DeckCraft => {
                 crate::engines::cli_office_render::available_in(config, self)
@@ -200,18 +207,17 @@ impl OfficeEngine {
         }
     }
 
-    /// Whether this engine is installed on this machine under `config`, no document asked.
+    /// Whether this engine is installed under `config`, no document involved.
     ///
-    /// [`available_for`](Self::available_for) asks it of one document — Microsoft Office
-    /// there is the one application that owns the document's family — and this asks it of
-    /// the choice itself, for the two places that have no document: a start (or a reload)
-    /// putting a choice naming a missing engine back to one that is here (see
-    /// [`reset_unavailable_choices`]), and the tray row for the engine being greyed where
-    /// there is nothing to choose. Microsoft Office there is any of the three applications
-    /// (see [`any_app_installed`]).
+    /// `MicrosoftOffice` -> `any_app_installed()` (any of the three apps); `LibreOffice` ->
+    /// `src/engines/libreoffice_render.rs::available_in`; CLI engines ->
+    /// `src/engines/cli_office_render.rs::available_in`;
+    /// `ArtCraft` -> any of `WordCraft`/`GridCraft`/`DeckCraft`.
     ///
-    /// Asked of the configuration in hand and never of the lock behind it, for the reason
-    /// `available_for` gives: a reload runs under that lock.
+    /// Used where there is no document: `reset_unavailable_choices` at `load` and every
+    /// `reload_from_disk` (`src/config/config/settings_io.rs::reset_engine_choices`), and tray
+    /// grey-out (`src/shell/tray/submenus.rs`). Never locks `CONFIG` (callers may hold it);
+    /// compare `available_for`, which asks per document.
     pub fn installed_in(self, config: &AppConfig) -> bool {
         match self {
             Self::MicrosoftOffice => any_app_installed(),
@@ -228,7 +234,8 @@ impl OfficeEngine {
         }
     }
 
-    /// Whether this engine is installed on this machine here and now.
+    /// Whether this engine is installed under the live configuration: locks `CONFIG` once
+    /// (poisoned lock -> `false`). Callers holding `&AppConfig` must use `installed_in`.
     pub fn installed(self) -> bool {
         CONFIG
             .lock()
@@ -237,27 +244,23 @@ impl OfficeEngine {
     }
 }
 
-/// Put the Office choices back to engines this machine has, in `config`.
+/// Put Office choices naming engines this machine lacks back to installed ones, in `config`.
 ///
-/// A choice naming an engine that is not here — WordCraft set as the engine and then
-/// uninstalled is the case that asked for this — is answered with the first engine that is
-/// here, in the order `Best` prefers them (Microsoft Office, LibreOffice, ONLYOFFICE,
-/// ArtCraft), and with the default where none is: a choice has to name something, and the
-/// default is the row the tray greys where even it is not here. A named fallback naming a
-/// missing engine goes back to `Best`, which is the walk of what is here.
+/// ORDER: a stored `WordCraft` engine choice is migrated to `ArtCraft` first (the trio choice);
+/// then a chosen engine not `installed_in(config)` becomes the first installed of
+/// `[MicrosoftOffice, LibreOffice, OnlyOffice, ArtCraft]` (`Best` order with the trio collapsed),
+/// or `DEFAULT_OFFICE_ENGINE` (`MicrosoftOffice`) when none is; then a named fallback not
+/// installed becomes `OfficeFallback::Best`.
 ///
-/// Asked at a start and at every reload of `config.ini`, the way the video choice is put
-/// back to `Best` there (see `VideoEngine::installed`), so the setting itself — not only
-/// the walk that skips a missing engine per document — stops naming a program that is not
-/// on the machine. At a start the put-right value is what the file is written back with;
-/// a reload writes nothing, as every repair a reload makes writes nothing.
-///
-/// It asks only of the configuration handed in — registry reads and `is_file` checks, no
-/// lock of its own — because a reload runs with the configuration's lock held.
+/// Runs from `src/config/config/settings_io.rs::reset_engine_choices` on `load` and every
+/// `reload_from_disk` (not per hover). `load` writes the corrected value back when `differs`
+/// sees it; `reload_from_disk` writes nothing. Never locks `CONFIG` (reload holds it) — only
+/// `installed_in`/registry/`is_file` checks. XREF:
+/// `src/config/config/setting_types.rs::VideoEngine::installed_in` is the analogous video reset.
 pub(crate) fn reset_unavailable_choices(config: &mut AppConfig) {
-    // A choice naming WordCraft alone is the trio choice now: WordCraft keeps working as
-    // the member a word-processing document is asked of, and the tray's one ArtCraft row
-    // is where the choice is made and shown.
+    // Migration: a stored WordCraft engine choice is the ArtCraft trio choice; WordCraft stays
+    // the Word-family member `for_document` asks, and the tray exposes the trio as one ArtCraft
+    // popup (`src/shell/tray/submenus.rs::append_artcraft_menu`).
     if config.office_engine == OfficeEngine::WordCraft {
         config.office_engine = OfficeEngine::ArtCraft;
     }
@@ -283,11 +286,12 @@ pub(crate) fn reset_unavailable_choices(config: &mut AppConfig) {
     }
 }
 
-/// The engines tried for one document, in order: the chosen one, then the fallback's.
+/// Candidate engines in order: the chosen one, then the fallback's, deduped preserving first
+/// occurrence.
 ///
-/// `Best` is the app's own order of preference, and every engine in it is a candidate the
-/// availability check below may then skip. A named fallback is that one engine and nothing
-/// else. The chosen engine is never listed twice.
+/// `Best` appends `[MicrosoftOffice, LibreOffice, OnlyOffice, WordCraft, GridCraft, DeckCraft]`;
+/// a named fallback appends only its `OfficeFallback::engine()` (`ArtCraft` included, expanded
+/// later per document in `for_document`); the chosen engine is never listed twice.
 fn engine_chain(engine: OfficeEngine, fallback: OfficeFallback) -> Vec<OfficeEngine> {
     let mut chain = vec![engine];
 
@@ -315,10 +319,10 @@ fn engine_chain(engine: OfficeEngine, fallback: OfficeFallback) -> Vec<OfficeEng
     })
 }
 
-/// The ArtCraft trio member for a document's family: its word processor for a Word
-/// document, its spreadsheet for a workbook, its presentation app for a deck, and nothing
-/// for a name no family claims. The choice `ArtCraft` is expanded to this member wherever
-/// a document is asked of it (see `for_document`).
+/// ArtCraft trio member for `path`'s family: `WordCraft` for Word, `GridCraft` for Excel,
+/// `DeckCraft` for PowerPoint, `None` for a name no family claims.
+///
+/// XREF: `for_document` (expands `ArtCraft` candidates), `available_for`, `installed_in`.
 fn artcraft_member(path: &Path) -> Option<OfficeEngine> {
     match app_for(path) {
         Some(OfficeApp::Word) => Some(OfficeEngine::WordCraft),
@@ -328,10 +332,13 @@ fn artcraft_member(path: &Path) -> Option<OfficeEngine> {
     }
 }
 
-/// The Office names ONLYOFFICE's Document Builder reads, as its own supported-formats table
-/// lists them: the word-processing, spreadsheet and presentation families it converts, and no
-/// others. A name it does not read is left to the engine behind it rather than converted into a
-/// refusal.
+/// Whether ONLYOFFICE Document Builder's supported-formats table lists `path`'s extension: an
+/// explicit allowlist of Word/Excel/PowerPoint core names and some templates, ODF spellings,
+/// `rtf`, `txt`, `html`, `htm`, `csv` (not every family name, e.g. no `docm`/`xlsm`/`pptm`).
+///
+/// GOTCHA: compares lowercased `Path::extension()` directly (not `lookup_extension`), so a
+/// single-dot dotfile gives `false`. A name not listed here is skipped in the chain rather
+/// than turned into a refusal.
 fn onlyoffice_reads(path: &Path) -> bool {
     let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
         return false;
@@ -364,22 +371,21 @@ fn onlyoffice_reads(path: &Path) -> bool {
     )
 }
 
-/// Which engine this document's page is asked of here and now: the tray's
-/// `Engine → Select Engine → Office` choice and the machine it is made on, read
-/// together.
+/// Engine that owns `path`'s page here and now: latched tray choice plus machine availability.
 ///
-/// It is one question with one answer, asked by every side that needs one — the request side
-/// before it asks an engine for a page, the side that reads a page back, and the render
-/// engine's own `imports` — so that a page one side asks for is a page the other side draws,
-/// and a document is never drawn by both engines at once. What a caller does with an answer
-/// it does not like is nothing: where the render engine is the engine, a page it has not
-/// drawn yet is the wait a hover is in, not a reason to ask the application as well.
+/// Reads `office_engine_in_effect`/`office_fallback_in_effect`
+/// (`src/config/config/engines_in_effect.rs`), latched when a preview is built: a tray row moved
+/// while a document is up applies to the next document, not the one on screen. Locks `CONFIG`
+/// and calls `OfficeEngine::for_document` under it.
 ///
-/// **The choice is the one the document on screen was drawn by, not the tray's of now** (see
-/// `engines_in_effect`): a row moved while a document is up is one the next document is
-/// drawn by, and asking the engine that has just been left behind for a page the engine now
-/// chosen has already drawn is a page nobody can read — the page in hand is keyed by the
-/// engine that drew it (see `document_cache`).
+/// One question for every side so request and load agree and a document is never drawn by both
+/// engines: request side `src/ui/preview_window/engine_render.rs::{office_render_is_due,
+/// external_engine_for_kind}`, loader `src/readers/office_preview.rs::{engine_page, usable_page}`
+/// and `src/ui/preview_window/load.rs::load_engine_page_for_office`, pin viewer
+/// `src/engines/pdf_viewer.rs::{viewer_pdf_for, whole_conversion_engine_for}`, render-engine
+/// classification `src/formats/libre_formats.rs::engine_page_kind`. A caller that dislikes the
+/// answer must wait rather than ask the other engine; pages are keyed by the engine that drew
+/// them (`src/engines/document_cache.rs::key`).
 pub fn page_engine(path: &Path) -> Option<OfficeEngine> {
     let engine = crate::config::config::office_engine_in_effect();
     let fallback = crate::config::config::office_fallback_in_effect();
@@ -390,15 +396,15 @@ pub fn page_engine(path: &Path) -> Option<OfficeEngine> {
         .and_then(|config| OfficeEngine::for_document(&config, engine, fallback, path))
 }
 
-/// The box a document's page is measured by when nothing else can measure it, by
-/// the shape that family's pages have: a Word page is a portrait sheet, a workbook's
-/// first printed page is usually a landscape one, and a slide is a slide.
+/// Fallback page dimensions for `path`'s family when no rendered page can be measured:
+/// Word/unknown `(794, 1123)` portrait A4 at 96 dpi, Excel `(1123, 794)` landscape,
+/// PowerPoint `(1280, 720)`.
 ///
-/// What a render is asked for is the room the preview may take rather than this, so
-/// that a slide is exported at the width the display can show (see
-/// `preview_window::request_office_render`). This is the answer for a document whose
-/// page cannot be read — a file whose export was cut short, say — where a page-shaped
-/// box still says more than a spinner's own.
+/// UNIT: pixels. Only a fallback: `src/ui/preview_window/load.rs::load_office_preview` uses it
+/// when `src/readers/office_preview.rs::measure` has no page, and
+/// `src/ui/preview_window/event_loop.rs` when `PendingLoad::room` is absent; a render is asked
+/// for the display room instead
+/// (`src/ui/preview_window/engine_render.rs::request_office_render`).
 pub fn default_page_size(path: &Path) -> (u32, u32) {
     match app_for(path) {
         Some(OfficeApp::Excel) => (1123, 794),
@@ -407,12 +413,14 @@ pub fn default_page_size(path: &Path) -> (u32, u32) {
     }
 }
 
-/// The container the file's own header reports, or `None` for a file that is
-/// neither — a text file wearing a document's name, say.
+/// Container type from the file's own first bytes (`CONTAINER_PROBE_BYTES`), or `None` when
+/// the header is neither zip-OOXML nor OLE.
 ///
-/// The render tier asks this before a path is handed to Office: what a document is
-/// called is the hover gate's question and what it *is* is the engine's, but a file
-/// that is not a document at all is not worth an Office start.
+/// ORDER: reads 8 bytes; OOXML matches the first 4 (`PK\x03\x04`), OLE compares all 8. Used by
+/// the Office render tier before starting Office
+/// (`src/engines/office_render/worker.rs::{render_request, render_whole_request}`) and by hover
+/// condensing (`src/engines/office_condense/mod.rs::prepare_for_hover`) to refuse a non-document
+/// wearing a document's name.
 pub fn container_kind(path: &Path) -> Option<OfficeContainer> {
     let mut file = File::open(path).ok()?;
     let mut probe = [0u8; CONTAINER_PROBE_BYTES];
@@ -456,8 +464,8 @@ mod tests {
 
     #[test]
     fn reads_the_container_from_the_file_itself() {
-        // A folder of this module's own: the tests run beside each other, and one
-        // of them clearing its fixtures must not take another's with it.
+        // Own subfolder under the shared temp root: tests run in parallel and one test's
+        // `remove_dir_all` must not take another's fixtures.
         let folder = std::env::temp_dir()
             .join("rust-hover-preview-office-tests")
             .join("containers");
@@ -478,16 +486,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// Which engine a document is asked of is the setting's answer first and the machine's
-    /// second: the render engine where the tray has chosen it and it is installed to be
-    /// asked, and otherwise the application that owns the format where it is here, with the
-    /// render engine as the fallback for a family this machine has no application for.
+    /// Asserts `for_document` picks: default config (`MicrosoftOffice`, `Best`) ->
+    /// `MicrosoftOffice` if `app_installed` else `LibreOffice`; `LibreOffice` chosen ->
+    /// `LibreOffice` if `src/engines/libreoffice_render.rs::available()` else the default answer;
+    /// an unclaimed name -> `None`.
     ///
-    /// The machine's own answers are what the expectations are written from — whether an
-    /// application or the render engine is installed is not something a test can decide — but
-    /// the rule is one of this app's, and it is what this asserts. The configuration and the
-    /// choice are both built here rather than taken from the app's own, so that what a
-    /// developer's `config.ini` holds cannot decide what this test expects.
+    /// Machine-dependent expectations (`app_installed`,
+    /// `src/engines/libreoffice_render.rs::available`) are computed at run time; config and
+    /// choice are built locally so a developer's `config.ini` cannot decide them. GOTCHA: the
+    /// default-answer assertion assumes no CLI-only engine is installed without an Office app or
+    /// LibreOffice — `Best`'s walk would return that engine before the final fallback.
     #[test]
     fn asks_the_engine_the_setting_names_where_it_is_installed() {
         let folder = std::env::temp_dir()
@@ -559,9 +567,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// The ArtCraft choice asks the trio member for the document's family, and never the
-    /// choice itself: a page is keyed by the member that drew it. Each answer is written
-    /// from this machine's own installations, like the choice test above.
+    /// `ArtCraft` as the chosen engine expands to the family member (`WordCraft`/`GridCraft`/
+    /// `DeckCraft`) and never returns `Some(ArtCraft)`; when
+    /// `src/engines/cli_office_render.rs::available(member)` holds, the member is the answer even
+    /// if an Office app is installed. Machine-dependent, computed at run time.
     #[test]
     fn the_artcraft_choice_asks_the_member_for_the_family() {
         let folder = std::env::temp_dir()
@@ -604,11 +613,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// The ArtCraft fallback asks the trio member for the document's family, behind
-    /// whatever engine stands first: a workbook whose own application is not here falls
-    /// back to GridCraft and a deck to DeckCraft, where the WordCraft-only fallback this
-    /// replaced asked nothing of either family at all. Each answer is written from this
-    /// machine's own installations, like the choice test above.
+    /// `ArtCraft` as the named fallback expands to the family member behind `MicrosoftOffice`:
+    /// with the owning app absent and the member available the member is returned (never
+    /// `Some(ArtCraft)`); with the app installed, `MicrosoftOffice` wins first. Machine-dependent
+    /// expectations, computed at run time.
     #[test]
     fn the_artcraft_fallback_asks_the_member_for_the_family() {
         let folder = std::env::temp_dir()
@@ -652,19 +660,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// Asking which engine draws a document while the configuration's lock is already held —
-    /// the way [`page_engine`] asks it — answers rather than deadlocking on that lock.
+    /// `for_document` and `reset_unavailable_choices` answer while the caller already holds
+    /// `CONFIG` (as `page_engine` and `reload_from_disk` do) instead of deadlocking on the
+    /// non-reentrant mutex.
     ///
-    /// The chain is walked under the lock, and an engine whose availability is asked by
-    /// reading the configuration again (`libreoffice_render::available`, against the
-    /// `available_in` the command-line engines answer with) takes a lock its caller already
-    /// holds: a non-reentrant mutex, so the thread stops there for good, holding the lock
-    /// every other question of the configuration waits on behind it. WordCraft installed
-    /// hid it — the chain stopped at the first engine asked — and uninstalling it (or
-    /// naming LibreOffice outright) is what put the walk on the engine behind it.
+    /// Regression: `available_for`/`installed_in` must use the non-locking `*_in(config)` helpers
+    /// (`src/engines/libreoffice_render.rs::available_in`,
+    /// `src/engines/cli_office_render.rs::available_in`), never the locking `available()` or
+    /// `program()`. With WordCraft installed the walk stopped at it and hid the bug;
+    /// uninstalling it or naming LibreOffice put the walk on LibreOffice.
     ///
-    /// The ask runs on a thread of its own under a timeout so a deadlock is a failed test
-    /// rather than a test binary stopped for good.
+    /// Runs on a worker thread with a 10 s timeout so a deadlock fails the test rather than
+    /// hanging the binary; the main thread holds `CONFIG` until the tuple arrives.
     #[test]
     fn asking_for_an_engine_under_the_held_lock_answers_rather_than_deadlocks() {
         let folder = std::env::temp_dir()
@@ -674,8 +681,8 @@ mod tests {
         let document = folder.join("report.docx");
         std::fs::write(&document, b"PK\x03\x04\x00\x00\x00\x00").expect("a written document");
 
-        // LibreOffice named outright: the first engine in the chain is the one whose
-        // availability used to be read back through the lock, on any machine.
+        // LibreOffice chosen outright: first candidate whose availability previously re-locked
+        // `CONFIG`, on any machine.
         let config = AppConfig::default();
         let expected = OfficeEngine::for_document(
             &config,
@@ -684,9 +691,8 @@ mod tests {
             &document,
         );
 
-        // The choice being put right under the same held lock, which is where a reload puts
-        // it: WordCraft named as the choice and ArtCraft as the fallback, as a machine that
-        // uninstalled it holds them.
+        // Expected reset computed unlocked: stored `WordCraft` engine choice + `ArtCraft`
+        // fallback, as a machine that uninstalled WordCraft holds them.
         let mut expected_reset = AppConfig {
             office_engine: OfficeEngine::WordCraft,
             office_fallback: OfficeFallback::ArtCraft,
@@ -737,13 +743,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// A choice naming an engine this machine has not got is put back to one it has, and a
-    /// choice naming one it has is left where it is.
+    /// `reset_unavailable_choices`: an engine choice not `installed_in` becomes the first
+    /// installed of `[MicrosoftOffice, LibreOffice, OnlyOffice, ArtCraft]` else
+    /// `DEFAULT_OFFICE_ENGINE`; an installed choice stays; a named fallback not installed becomes
+    /// `Best`.
     ///
-    /// The expectations are written from this machine's own answers — which engines are
-    /// installed here is not something a test can decide — but the rule is one of this app's,
-    /// and it is what this asserts: the first engine in `Best`'s order that is installed, or
-    /// the default where none is, and `Best` for a fallback naming a missing engine.
+    /// Expectations come from this machine's `installed_in`; `named()` maps the trio members to
+    /// `OfficeFallback::ArtCraft`. GOTCHA: `WordCraft` is not in `engines` here because a stored
+    /// `WordCraft` engine choice is migrated to `ArtCraft` before the availability check.
     #[test]
     fn a_choice_naming_a_missing_engine_is_put_back_to_one_that_is_here() {
         fn named(engine: OfficeEngine) -> OfficeFallback {
@@ -766,8 +773,8 @@ mod tests {
             OfficeEngine::GridCraft,
             OfficeEngine::DeckCraft,
         ];
-        // The order a missing choice is put back by (see `reset_unavailable_choices`):
-        // the trio there is the one choice, however many of its programs are here.
+        // Mirrors `reset_unavailable_choices`'s preferred order: `Best` with the trio collapsed
+        // to `ArtCraft`, however many of its programs are installed.
         let preferred = [
             OfficeEngine::MicrosoftOffice,
             OfficeEngine::LibreOffice,
@@ -810,7 +817,8 @@ mod tests {
         }
     }
 
-    /// The chain is the choice first, then the fallback's engines, with no engine asked twice.
+    /// `engine_chain`: chosen engine first, then `Best` order or the named fallback's engine,
+    /// with no engine listed twice. `ArtCraft` stays unexpanded here (expanded in `for_document`).
     #[test]
     fn the_chain_is_the_choice_then_the_fallback() {
         assert_eq!(
@@ -846,9 +854,9 @@ mod tests {
         );
     }
 
-    /// An engine is asked only about the formats its importer reads: WordCraft is a word
-    /// processor, ONLYOFFICE converts the three Office families, and LibreOffice reads the
-    /// whole list.
+    /// `reads`: `WordCraft` Word family only, `GridCraft` Excel only, `DeckCraft` PowerPoint only,
+    /// `OnlyOffice` `onlyoffice_reads` names, `LibreOffice` any name, `MicrosoftOffice`
+    /// Word/Excel/PowerPoint families (`app_for`).
     #[test]
     fn an_engine_is_asked_about_the_formats_it_reads() {
         assert!(OfficeEngine::WordCraft.reads(Path::new("report.docx")));

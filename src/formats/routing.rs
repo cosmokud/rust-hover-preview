@@ -1,37 +1,25 @@
-//! Which kind claims a file, and who draws it: the one place the order is written down.
+//! Single source of truth for file kind ownership, claim order, and who draws a file.
 //!
-//! A file's kind is asked in one order and one order only — a video, then a page, then the
-//! boxes and the documents and the drawings, the text, the fonts and last the pictures — and
-//! this module is that order. Every side that has to know what a file is asks it here: the
-//! hook that raises a hover, the loader that fills it, the layout that places it, and the
-//! content tier that has to turn a format's own names back into a kind (see
-//! `content_type::kind_claiming`). Four chains used to answer this question separately, and
-//! two of them had already drifted apart; the point of the table is that they cannot.
+//! INVARIANT: [`CLAIMS`] is the one claim order every kind question asks — video, audio, ebook,
+//! archives, peazip, calibre, document, libre, magick, design, vector, text, fonts, models,
+//! images. A name-level tie resolves to the earlier kind here. Callers: hook, loader,
+//! layout (`src/ui/preview_window/dimensions.rs`), pin navigation, and `content_type` (turning
+//! signature names back into a kind via [`kind_of_content_name`] ->
+//! `src/formats/content_type/probe.rs::kind_claiming`).
 //!
-//! Two questions are asked of it, and they differ in one place. [`kind_of`] is asked of a
-//! file: the video list's two names that are also a text list's are settled by the file's own
-//! content, which is a read. [`kind_of_name`] is asked of a name the content has already
-//! answered with — the form `content_type` asks, where the file is a signature's own name and
-//! has never been opened — and there is nothing left to read (see [`Asked`]).
+//! Two questions differ in one place: [`kind_of`]/[`kind_of_with_facts`] ask about a real file
+//! (`Asked::File`: `ts`/`mts` settled by reading MPEG-TS bytes); [`kind_of_name`] and
+//! [`kind_of_content_name`] ask the name only (`Asked::Name`) because content already answered
+//! (see [`Asked`]).
 //!
-//! What is *not* here is a second answer to the same question. "Who draws this file?" was
-//! asked twelve ways across five modules — the router's claim table, the reader chain, the
-//! in-app job, six backdrop functions, and a predicate per kind in the window that composes the
-//! preview — and a kind left out of one of them was a preview drawn at the wrong scale, which is
-//! the failure this module's existence is for. [`resolve`] answers the whole of it in one place
-//! as a [`Route`], and every caller that wanted more than the kind reads fields off that
-//! instead of reaching for a predicate of its own. Which readers could answer is deliberately
-//! still a separate question: it is about the machine and the run rather than about the file,
-//! and it costs a registry lookup per engine.
+//! [`resolve`] returns the full [`Route`] in one call (named kind, content override, book half,
+//! drawing half, [`DrawnBy`]) so no caller re-derives per-kind predicates and drifts. Reader
+//! availability/order is deliberately separate: it depends on the machine and run, not the file
+//! (`src/formats/routing/readers.rs::readers_for`).
 //!
-//! Which names each list holds is not written here either: it is `config.ini`'s, it is the user's
-//! to edit, and it is a row of [`crate::formats::lists`] — one table every kind's list is a row
-//! of, keyed by the section the file writes it under. Every claim below reads its list as that
-//! row rather than as a field of the configuration, which is what makes the table the one owner of
-//! a list rather than one of two places it is written down: a kind's names are the row's, and what
-//! this module owns is the *order* the rows are asked in and what each kind is drawn by — see
-//! [`chain`]. A name that sits in two lists is settled by that order rather than by the name,
-//! which is why the order has one author.
+//! Lists live in `config.ini` as rows of [`crate::formats::lists`]
+//! (`src/formats/lists/list_store.rs::LISTS`); this module owns only claim order and what each
+//! kind is drawn by ([`chain`]).
 
 use crate::config::config::{AppConfig, PreviewType, TransparentBackground};
 use crate::formats::{
@@ -46,32 +34,26 @@ mod readers;
 
 pub use readers::{readers_for, Reader};
 
-/// What a claim is asked of: the file, or a name the content has already answered with.
+/// What a claim is asked of: a real file (content probe allowed) or an already-answered name.
 ///
-/// The difference is worth a type because it is the difference between reading a file and not
-/// reading it, and it exists for exactly one pair of names. A `.ts` is a transport stream in
-/// one list and TypeScript in another, and which of the two it is, is the file's own content:
-/// asked of a file, that content is read; asked of a name the content already spoke for, it is
-/// not asked again (see `video_formats::claims_any_video_name`).
+/// GOTCHA: load-bearing only for `ts`/`mts`, shared by the video and text lists. `Asked::File`
+/// settles them by reading MPEG-TS packets (`File::open`); `Asked::Name` matches by name alone
+/// (`video_formats::claims_any_video_name`). `content_type` uses `Asked::Name` through
+/// `kind_of_content_name` because it has already classified the bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Asked {
-    /// The file itself, whose content has not been read.
+    /// Real path; `ts`/`mts` are probed from file bytes (`video_formats::matches_any_video_list`).
     File,
-    /// A name, where the caller already holds the content's own answer.
+    /// Name only; caller already holds the content answer (no video `File::open`).
     Name,
 }
 
-/// What a pin's own previous/next buttons count as the same kind of file as the one it is
-/// showing.
+/// The category a pin's Previous/Next walk treats as the same kind as the anchor file.
 ///
-/// A [`PreviewType`] is a claim, and claims are per reader: an SVG document is a drawing
-/// while the image list still names it, a camera raw is a picture the converter develops, and
-/// a `.docx` is a document whether Word or LibreOffice draws it. The buttons the pin carries
-/// are not asking what would draw a file, though — they are asking whether a file in the
-/// folder is worth stepping onto from the one on screen, and a folder of artwork should step
-/// from a `.psd` to a `.svg` rather than past it. So the kinds are folded into the eight
-/// things a user would call them (see [`nav_category`]), which is also what the
-/// `Pin Mode → Nav File Types → Category` switch means.
+/// Folds per-reader [`PreviewType`] claims into user-facing groups: a folder of artwork steps
+/// `psd -> svg`, camera raws count as images, a `.docx` is a document whichever engine draws it.
+/// Used by `src/ui/preview_window/pin_navigation.rs`; `PinNavFileTypes::Category` ("Same
+/// Category" under `Pin Mode -> Navigation -> Image/Video/Audio/Others`) compares these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavCategory {
     Images,
@@ -84,16 +66,12 @@ pub enum NavCategory {
     Design,
 }
 
-/// The category a kind belongs to, which is what one line of that fold is worth.
+/// Maps a [`PreviewType`] to its [`NavCategory`].
 ///
-/// Exhaustive rather than answered with a default: a kind this app grows has to be told
-/// where it goes, and the place that says so is the one that will not compile until it has
-/// been said. Two groups are decisions rather than accidents. The pictures take the drawings
-/// that are pictures in every sense but the list they are named in — a converter's camera
-/// raw is a picture to a user, and this app already shares one switch with the pictures
-/// (see `PreviewType::enabled_in`). The documents take the ebook, the Office and the render
-/// engine's kinds together, and the archives the listing engine's with the ones read here:
-/// both are what the file is, whichever program opened it.
+/// CONTRACT: exhaustive (no default) so a new kind cannot compile without a category. Engine
+/// halves share their base kind's group: `Magick -> Images` (also shares
+/// `image_preview_enabled`), `Ebook|Calibre|Document|Libre -> Documents`,
+/// `Archives|Peazip -> Archives`; `Design|Vector|Models -> Design`.
 pub fn nav_category(kind: PreviewType) -> NavCategory {
     match kind {
         PreviewType::Images | PreviewType::Magick => NavCategory::Images,
@@ -109,43 +87,35 @@ pub fn nav_category(kind: PreviewType) -> NavCategory {
     }
 }
 
-/// One kind's claim on a file: a question about one file, with the version of that file already
-/// read where reading it is what the question needs.
+/// One claim in [`CLAIMS`]: returns the [`PreviewType`] that claims the path, if any.
 ///
-/// The answer is the kind rather than a yes or a no because one list answers with a kind of its
-/// own: a drawing is not a picture, and the image list is asked last of all — so a name that list
-/// still holds and does not own is answered with the kind it belongs to (see [`claim_images`]).
+/// Returns a kind rather than bool because [`claim_images`] can redirect an `svg`/`svgz` name
+/// still held by a hand-edited `[image]` list to `PreviewType::Vector`.
 ///
-/// The entry is `None` for a question about a name alone, which never touches the disk: the
-/// caller has already read the file, and the read that would settle the name is the one that was
-/// made. It is a parameter rather than something each claim works out for itself so that one entry
-/// read serves all fifteen (see [`claims`]), and it is the whole of what two of the fifteen need
-/// it for: the probe's answer is held under the version of the file it was read at, and whether an
-/// `.ai`'s content is on this machine is a question about its entry.
+/// `entry` is the hover's single `head::Facts` read (`None` for `Asked::Name`). Claims using
+/// it: `claim_video`/`claim_audio` (probe verdict key), `claim_ebook` -> `page_of`
+/// (`needs_download` for cloud `.ai`), `claim_libre`/`claim_models`
+/// (`model_formats::claims_content`). See [`claims`].
 ///
-/// Every claim is a function rather than a row of data, and the reason is that ten of the fifteen
-/// are a row's own answer and four are not: a video's two names the text lists share are the
-/// file's bytes, a sound is a container a probe found a sound in, a book is a page the PDF reader
-/// draws, and a picture is a drawing when the name is one. A table of `kind` plus `list` plus a
-/// flag for each of those four would be fifteen arms of data and a dispatch over a five-armed
-/// enum, which is more machinery than fifteen one-line functions whose prose says what each is
-/// for. The one fact they all share — which row names which kind — is not in them at all: it is
-/// [`named_as`], one exhaustive match, because that is the question eleven of the fourteen used to
-/// be asked of a list of their own inside a module apiece.
+/// Every claim is a function rather than table data because several are not a bare list lookup
+/// (video bytes, audio probe, ebook page half, text secret/extensionless rules, DXF/model
+/// content, SVG redirect). Which list row names which kind lives only in [`named_as`].
 type Claim =
     fn(&Path, &AppConfig, Asked, Option<&crate::formats::head::Facts>) -> Option<PreviewType>;
 
-/// The kinds, in the one order they are asked in.
+/// Claim order, asked top to bottom by [`claims`].
 ///
-/// The order is the one the hook has always used, which is the order the renderer's chain
-/// already agreed with. Two of them are load-bearing rather than arbitrary:
+/// ORDER (load-bearing):
+/// - `claim_video` first: only content settles `ts`/`mts` shared with the text lists; an
+///   MPEG-TS file is `Videos`, anything else falls through to the text claim.
+/// - `claim_audio` next: accepts a container whose audio-only probe verdict `claim_video`
+///   declined; also wins shared `mpc` over `claim_magick`.
+/// - `claim_archives` before `claim_peazip`, `claim_document` before `claim_libre`, and
+///   `claim_ebook` before the rest: shared names resolve to the earlier kind.
+/// - `claim_models` before `claim_images`; `claim_images` is last and redirects an `svg`/`svgz`
+///   name still in `[image]` to `Vector` (see [`claim_images`]).
 ///
-/// * **A video is asked first**, because only its content settles the names it shares with the
-///   text lists: a `.ts` carrying MPEG-TS packets is a video however the gates stand, and one
-///   that does not is the TypeScript source the text lists claim (see [`claim_video`]).
-/// * **The pictures are asked last**, because a name can reach them by being a picture's and
-///   by being something else's — a `.dds` is a texture, an `svg` a hand-edited image list
-///   still names is a drawing — and the kinds that can answer for one are asked before it.
+/// Ties not settled here are normally resolved earlier by `content_type::probe::GUARDS`.
 const CLAIMS: &[Claim] = &[
     claim_video,
     claim_audio,
@@ -164,115 +134,113 @@ const CLAIMS: &[Claim] = &[
     claim_images,
 ];
 
-/// Everything one file's route is, answered once.
+/// One file's full route, built once by [`resolve`] so every caller reads the same answers.
 ///
-/// A file's route is one question asked twelve ways. Which kind claims it is the router's answer
-/// ([`kind_of`]); what its own bytes say it is, which outranks that answer where they disagree,
-/// is `content_type`'s; which reader draws it is [`chain`] narrowed to this machine; what of this
-/// app's own reads it is `native_formats`'s job; and which of the three the browser draws is
-/// [`DrawnBy`]'s. Each of those was reached from a different module, and a kind left out of one
-/// of them was a preview drawn at the wrong scale — which is the defect this struct is for.
+/// Collects `content` (`content_type::answer`), `named` (`kind_of_with_facts`), `page` (asked
+/// only when `named == Some(Ebook)`, else `Comic`), `drawing` (`drawing_of` by name), and
+/// `drawn_by` ([`DrawnBy`]). Callers read fields instead of re-deriving per-kind predicates
+/// (a missing kind used to mean a preview drawn at the wrong scale).
 ///
-/// It is a record rather than a thirteenth function: every field is an answer something already
-/// had, and what it buys is that a caller asks once and reads fields. Adding a kind is one arm of
-/// the match that builds it, in the one file that owns the order, rather than an edit in six
-/// predicates that each worked it out for themselves.
-///
-/// It is [`resolve`] that builds one, and it is deliberately the whole of what this module offers:
-/// a caller that wants the kind alone is served by [`kind_of`], which is a lookup in the table
-/// rather than the construction of everything above it, because most callers want one field and
-/// the fields that cost something — an engine's availability, a reader's job — are not free to
-/// ask.
+/// GOTCHA: `resolve` does NOT check gates (`enabled_in`) or engine availability; `drawn_by` is
+/// a claim classification, and `readers_for` resolves machine availability separately. A caller
+/// wanting only the kind should call [`kind_of`]/[`kind_of_with_facts`] instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route {
-    /// What the file's own bytes say it is, or nothing where they had no opinion.
+    /// `content_type::answer(probe, config)`: `Unknown` = no opinion (name decides), `Foreign` =
+    /// bytes name no previewable kind.
     pub content: crate::formats::content_type::Content,
-    /// The kind the file's name's lists claim, or nothing where no list does.
+    /// The kind `config`'s name lists claim via [`kind_of_with_facts`], or `None` if excluded or
+    /// unclaimed.
     pub named: Option<PreviewType>,
-    /// Which half of the `Ebook` kind the file is, of the book list's names.
+    /// Book half from [`page_of`] (only when `named == Some(Ebook)`) or `Comic` otherwise.
     pub page: Page,
-    /// Which half of the `Vector` kind the file is, of its name.
+    /// Vector half from [`drawing_of`]: `Svg` for `svg`/`svgz`, else `Replayed`.
     pub drawing: Drawing,
-    /// Who draws it — the three the browser draws, a media engine, or the kind's own reader.
+    /// `WebView` (Svg/FontSpecimen/Html), `MediaEngine` (Videos), `Card`
+    /// (Archives/Peazip/Text/Audio), `Native(job)` (Images/Design/Vector-replayed/Ebook), or
+    /// `Nothing` (engine kinds `Document|Libre|Calibre|Magick|Models`, or no effective kind:
+    /// `Content::Foreign`, or `Content::Unknown` with `named == None`).
     pub drawn_by: DrawnBy,
 }
 
-/// Who draws a file, in the one exhaustive answer.
+/// Who draws a file, in one exhaustive per-kind answer (see [`drawn_by_of`]).
 ///
-/// The question was eleven predicates, six of them about the backdrop a preview is composited
-/// over and one of them a hit-test on a rectangle (see [`Backdrop`]). What is left is the one
-/// thing they were all reaching for: which of this app's own hands the file to.
-///
-/// The engine kinds are not in it, and that is deliberate rather than a gap: a document, a book an
-/// engine converts, an archive an engine lists and a picture an engine develops are drawn by
-/// whatever the engine's window is, and which engine is a question about the machine and the
-/// run rather than about the file (`readers_for`). What is here is what this file is *handed*,
-/// which is what the preview window composes, lays out and shows a wait for.
+/// CONTRACT: engine-drawn kinds `Document|Libre|Calibre|Magick|Models` map to `Nothing`: their
+/// reader is chosen from machine state by `src/formats/routing/readers.rs::readers_for`, not a
+/// `NativeJob`. `Peazip`'s engine listing maps to `Card` (listing painted in this app's box).
+/// GOTCHA: gates (`enabled_in`) and install checks are NOT asked here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawnBy {
-    /// A reader of this app's own draws it into this app's window.
+    /// A reader of this app's own draws it in this app's window. `NativeJob` is the coarse route
+    /// hint (`drawn_by_of` uses Picture/Project/Metafile/Pdf/Comic); exact job comes from
+    /// `src/formats/native_formats.rs::job_for`.
     Native(NativeJob),
-    /// The media engine Windows has plays a video in a window of its own.
+    /// A video: player chosen in `src/ui/preview_window/video_hw.rs::VideoRoute` — media engine
+    /// draws into this app's own window; `Ffplay`/`Mpv` use a window of their own.
     MediaEngine,
-    /// A card is painted rather than drawn: a sound's facts, a listing, a page of text.
+    /// Painted into the layout's box: an archive listing (native or PeaZip), a page of text, or
+    /// a sound's card.
     Card,
-    /// The browser engine's window is the preview — an SVG document, a font specimen, a page
+    /// The browser engine's window is the preview — an SVG document, a font specimen, or a page
     /// of HTML (see [`WebPage`]).
     WebView(WebPage),
-    /// Nothing draws it: no kind claims it, or the kind's gate is off.
+    /// No `NativeJob`: either no effective kind (`Content::Foreign`, or `Content::Unknown` with
+    /// `named == None`), or the kind is engine-drawn (`Document`, `Libre`, `Calibre`, `Magick`,
+    /// `Models`). Not a gate result.
     Nothing,
 }
 
-/// The three things the browser engine draws, which is all `DrawnBy::WebView` can be.
+/// The browser-engine-drawn kinds; `DrawnBy::WebView` carries exactly one of these.
 ///
-/// They are one field rather than three booleans because a file is at most one of them, and the
-/// loader asks the question by matching on a kind rather than by consulting three predicates in
-/// an order it had to remember.
+/// CONTRACT: at most one per file; `drawn_by_of` matches on the kind instead of three booleans
+/// in a caller-remembered order. `svg_preview::is_svg_file` and `text_formats::is_html_extension`
+/// decide `Svg`/`Html` by name; `FontSpecimen` is the `Fonts` kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebPage {
-    /// An SVG document, drawn by the engine at whatever box the layout came out with.
+    /// SVG document (`svg`/`svgz`), drawn by the engine at the box `svg_preview::measure` gives.
     Svg,
-    /// A font specimen: the two tables are read by this app and the glyphs are the engine's.
+    /// Font specimen: this app reads the `cmap`/`name` tables (`src/readers/font_preview.rs`),
+    /// the engine draws the glyphs.
     FontSpecimen,
-    /// A page of HTML, which the engine lays out rather than this side painting.
+    /// HTML page (`html`/`htm`), laid out by the engine rather than painted here.
     Html,
 }
 
-/// The backdrop a preview of a file is composited over, and the six tray settings that decide it.
+/// Backdrop a preview is composited over; each variant maps to one tray `*_background` setting
+/// in [`backdrop_value`].
 ///
-/// The six `current_*_background` functions each took the configuration's lock to read one scalar
-/// and were asked from two places, so the same picture's backdrop was read twice and a kind's
-/// was asked of a predicate that had to remember which three names the engine draws. It is one
-/// exhaustive match over the kind here instead, and the paint asks it of the answer it already
-/// has.
+/// GOTCHA: `Dds` is never returned by [`backdrop_of`] — `src/ui/preview_window/pin_model.rs::preview_background`
+/// maps `MediaType::Dds` to it for pinned previews, and `engine_render::current_background`
+/// keeps its default for the poisoned-lock fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backdrop {
-    /// A picture's, which is also the one every kind that is none of the others below keeps.
+    /// Picture backdrop; also the fallback every kind not named below keeps.
     Image,
-    /// A specimen's, which is a page of its own.
+    /// Font specimen backdrop: a page of its own (default white).
     Font,
-    /// A texture's: a `.dds`'s alpha is as often a mask or an unfilled channel as transparency.
+    /// Texture backdrop: `.dds` alpha is often a mask or unfilled channel, not transparency
+    /// (default white; only `Black`/`White` are offered).
     Dds,
-    /// A design document's, which is the document's own rather than a photograph's.
+    /// Design document backdrop (transparency is the document's own).
     Design,
-    /// A drawing's: what stands behind the marks is this app's, except where the engine brings
-    /// its own page.
+    /// Drawing backdrop (SVG, metafile, EPS); WebView2 takes only a colour, so the wrapper page
+    /// paints the squares (`src/engines/webview_preview/pages.rs::frame_page`).
     Vector,
-    /// A page of HTML's, which is a page the engine brings rather than a transparency.
+    /// HTML page backdrop: a page the engine brings (default white).
     Html,
 }
 
-/// The backdrop a preview of `kind` is composited over, out of the six the tray keeps apart.
+/// Backdrop for a file of `kind`, with `web` overriding by name for the browser's three.
 ///
-/// It is exhaustive rather than answered with a default, and the reason it is worth a type is
-/// that it was six functions before it: a kind added to this app had to be added to six places
-/// to be drawn over the right thing, and nothing said so. The kinds that share a backdrop do so
-/// because a user turns off one thing — a picture and a picture a converter developed, a drawing
-/// and a drawing the engine drew (see [`nav_category`] for the fold the pin's own buttons walk by).
+/// CONTRACT: exhaustive over `PreviewType` (no default) so a new kind must choose a backdrop.
+/// `web` wins first; then kind: `Images|Magick|Models -> Image`, `Fonts -> Font`, `Design ->
+/// Design`, `Vector -> Vector`, every other kind (`Videos|Audio|Ebook|Archives|Peazip|Calibre|
+/// Document|Libre|Text`) -> `Image`. GOTCHA: never returns `Backdrop::Dds` (see [`Backdrop`]).
 pub fn backdrop_of(kind: PreviewType, web: Option<WebPage>) -> Backdrop {
-    // The browser's three first, because they are the three that are asked about by name rather
-    // than by kind: a font file and a page of HTML are both text-or-drawing by kind, and what
-    // stands behind either is the engine's page rather than this app's transparency.
+    // ORDER: `web` first. `engine_render::engine_background` passes `PreviewType::Vector` for
+    // every engine-drawn file and relies on `web` to pick `Font`/`Html`/`Vector`; an HTML file's
+    // kind is `Text` and an `svg` still in a hand-edited `[image]` is `Images` (both would
+    // otherwise fall to `Backdrop::Image`).
     match web {
         Some(WebPage::FontSpecimen) => return Backdrop::Font,
         Some(WebPage::Html) => return Backdrop::Html,
@@ -285,9 +253,9 @@ pub fn backdrop_of(kind: PreviewType, web: Option<WebPage>) -> Backdrop {
         PreviewType::Fonts => Backdrop::Font,
         PreviewType::Design => Backdrop::Design,
         PreviewType::Vector => Backdrop::Vector,
-        // The rest are pages and cards rather than bitmaps: what is on screen for a document is
-        // the engine's own window over its own backdrop, and for a text page or a listing or a
-        // sound's card it is painted with a background this side never composites through.
+        // GOTCHA: engine pages, PDF/comic pages, text frames, listings and audio cards all use
+        // `Backdrop::Image` (`image_background`) — see `DEFAULT_IMAGE_BACKGROUND` contract in
+        // `src/config/config/setting_types.rs`.
         PreviewType::Videos
         | PreviewType::Audio
         | PreviewType::Ebook
@@ -300,7 +268,8 @@ pub fn backdrop_of(kind: PreviewType, web: Option<WebPage>) -> Backdrop {
     }
 }
 
-/// The backdrop of one of the kinds above, as the configuration has it.
+/// Reads the `*_background` field `backdrop` names from `config` (no lock; caller supplies
+/// config). Includes `Dds` although [`backdrop_of`] never returns it.
 pub fn backdrop_value(backdrop: Backdrop, config: &AppConfig) -> TransparentBackground {
     match backdrop {
         Backdrop::Image => config.image_background,
@@ -312,23 +281,21 @@ pub fn backdrop_value(backdrop: Backdrop, config: &AppConfig) -> TransparentBack
     }
 }
 
-/// Everything one file's route is, asked once and answered once.
+/// Builds one file's full [`Route`] from the already-read `probe` and `config`.
 ///
-/// It is [`kind_of`] and the four questions beside it, read together so that a caller who wants
-/// the whole of a route pays for the parts it has not been asked for once rather than each of
-/// them finding the file for itself — and so that the twelve answers cannot drift apart, because
-/// there is one place they are written down.
+/// `probe` is handed in so callers read the directory entry once (`Probe::facts` supplies the
+/// single `head::Facts`; see `src/formats/content_type/probe.rs::Probe`).
 ///
-/// The entry is a parameter rather than something read here, for the same reason `content_type`
-/// takes one: a hover reads a file's directory entry once for a dozen questions and hands it
-/// down, and every one of those questions used to read it for itself.
+/// INVARIANT: do not call with the global `CONFIG` lock held — `kind_of_with_facts` with
+/// `Asked::File` can `File::open` a `.ts`/`.mts` for the MPEG-TS probe
+/// (`src/formats/video_formats.rs::matches_any_video_list_in`).
 pub fn resolve(
     path: &Path,
     config: &AppConfig,
     probe: &crate::formats::content_type::Probe,
 ) -> Route {
-    // The user's exclusion list is asked before every other answer: a file it names has no
-    // route at all, whatever kind their bytes or their name would have given it.
+    // ORDER: `config.excludes(path)` before everything. An excluded file gets content Foreign,
+    // named None, page Comic, drawn_by Nothing; `drawing` is still computed from the name.
     if config.excludes(path) {
         return Route {
             content: crate::formats::content_type::Content::Foreign,
@@ -359,17 +326,14 @@ pub fn resolve(
     }
 }
 
-/// Who draws a file, from what it is and what it is called.
+/// Derives [`DrawnBy`] from `content`, `named`, `page`, `drawing` and `path`; no disk I/O.
 ///
-/// It is one match because that is the shape of the question: a file is drawn one way or another,
-/// and a kind this function does not mention has no answer. The five terms are the five ways a
-/// preview reaches a screen — a reader of this app's own, the media engine, a card this side
-/// paints, the browser's own window, or nothing at all — and each is asked of the two answers
-/// above it rather than worked out from the file a second time.
+/// ORDER: (1) `web` closure — `named` checked first, then `Content::Kind`; if it finds one of
+/// the browser's three, return `WebView`. (2) Effective kind: `Content::Kind(k)` wins over
+/// `named`; `Foreign` -> none; `Unknown` -> `named`. (3) Kind maps to its arm below.
 ///
-/// The name is asked for three of them and the bytes for two, which is the same order the loader
-/// asks in: what the file's own bytes say outranks what its name says (a `.docx` whose bytes are
-/// an MP4 is a video), and a file whose bytes said nothing is its name's.
+/// GOTCHA: `web` gives `named` priority over `content`, while the plain kind step gives bytes
+/// priority over name (`named` only used for `Content::Unknown`).
 fn drawn_by_of(
     content: crate::formats::content_type::Content,
     named: Option<PreviewType>,
@@ -379,17 +343,16 @@ fn drawn_by_of(
 ) -> DrawnBy {
     use crate::formats::content_type::Content;
 
-    // The browser's three are asked of both answers, because a drawing is a document by name and
-    // a specimen is a specimen whatever a file's bytes are: the browser draws an SVG document,
-    // a font file and a page of HTML, and nothing else this app previews is handed to it.
+    // ORDER: `named` first, then `content`. A named `Vector`/`Svg`, `Fonts`, or `Text`+HTML
+    // extension keeps the browser even when bytes say another kind; a file whose bytes name
+    // one of the three (and whose name does not) still goes to the browser.
     let web = |named: Option<PreviewType>, content: Content| match named {
         Some(PreviewType::Vector) if drawing == Drawing::Svg => Some(WebPage::Svg),
         Some(PreviewType::Fonts) => Some(WebPage::FontSpecimen),
         Some(PreviewType::Text) if crate::formats::text_formats::is_html_extension(path) => {
             Some(WebPage::Html)
         }
-        // A file the bytes named as one of the three is one of them whatever it is called, and a
-        // file the bytes named as something else is not one of them however it is named.
+        // Bytes name one of the three but `named` did not: still the browser's.
         _ => match content {
             Content::Kind(PreviewType::Vector) if drawing == Drawing::Svg => Some(WebPage::Svg),
             Content::Kind(PreviewType::Fonts) => Some(WebPage::FontSpecimen),
@@ -407,9 +370,8 @@ fn drawn_by_of(
         return DrawnBy::WebView(web);
     }
 
-    // And then the kind, where the answer is what this app's own reader is. A video is the one
-    // that is not: it is played by the media engine in a window of its own, which is why a video
-    // preview is a wait rather than a frame (see `video_player`).
+    // After web: effective kind. Bytes outrank the name; `Unknown` falls back to `named`.
+    // `Videos` maps to `MediaEngine` (external player window, see `video_hw`).
     let kind = match content {
         Content::Kind(kind) => Some(kind),
         Content::Foreign => None,
@@ -418,9 +380,9 @@ fn drawn_by_of(
 
     match kind {
         Some(PreviewType::Videos) => DrawnBy::MediaEngine,
-        // The four that are painted into the box the layout planned rather than scaled within
-        // it: a listing, a page of text, and a sound's card. A font is not one of them — a
-        // specimen is a page of its own size, laid out like a page.
+        // Card kinds: painted into the box the layout planned, not scaled within it — archive
+        // listings (`Archives`, and `Peazip`'s engine listing), `Text`, `Audio`'s card. A font
+        // specimen is not a card (own page size, laid out like a page).
         Some(PreviewType::Archives)
         | Some(PreviewType::Peazip)
         | Some(PreviewType::Text)
@@ -429,19 +391,20 @@ fn drawn_by_of(
         Some(PreviewType::Design) => DrawnBy::Native(NativeJob::Project),
         Some(PreviewType::Vector) => match drawing {
             Drawing::Svg => DrawnBy::WebView(WebPage::Svg),
+            // GOTCHA: route hint only; `native_formats::drawing_job` picks Metafile vs Eps.
             Drawing::Replayed => DrawnBy::Native(NativeJob::Metafile),
         },
         Some(PreviewType::Ebook) => DrawnBy::Native(match page {
             Page::Pdf => NativeJob::Pdf,
             Page::Comic => NativeJob::Comic,
         }),
-        // A specimen is reached here only as itself — a file whose bytes are a font's and whose
-        // name is not, which the browser still draws.
+        // Unreachable fallback: `named == Fonts` or `Content::Kind(Fonts)` already returned
+        // `WebView(FontSpecimen)` through `web`; kept for exhaustiveness.
         Some(PreviewType::Fonts) => DrawnBy::WebView(WebPage::FontSpecimen),
-        // The four halves of a kind an engine draws and the one kind it is the whole reader of,
-        // and nothing at all: their answer is the engine's own window, which is not a kind of
-        // reader of this app's own, and a file no list claims is the picture the loader's own chain
-        // ends at.
+        // Engine-drawn kinds (four engine halves sharing a base gate: `Document`, `Libre`,
+        // `Calibre`, `Magick`; plus `Models`, whose only reader is f3d) and unclaimed `None`:
+        // no `NativeJob` (reader chosen by `readers_for`); for `None` the loader falls back to
+        // the picture path (`src/ui/preview_window/load_dispatch.rs::load_media_of_kind`).
         Some(PreviewType::Calibre)
         | Some(PreviewType::Document)
         | Some(PreviewType::Libre)
@@ -451,17 +414,15 @@ fn drawn_by_of(
     }
 }
 
-/// The kind that claims `path`, or nothing where no list does.
+/// The kind claiming `path` (`CLAIMS` order), or `None` if excluded or unclaimed.
 ///
-/// This is the question a hover asks: the file's own content is not in hand, so the two names
-/// the video list shares with the text lists are settled by reading the file (see [`Asked`]).
-/// The caller must not be holding the configuration itself — nothing here takes that lock
-/// again, and every reader that would is handed the configuration instead.
+/// CONTRACT: checks `config.excludes(path)` first. Uses `Asked::File`, so `ts`/`mts` are
+/// settled by `File::open` (`video_formats::matches_any_video_list`). INVARIANT: do not call
+/// with the global `CONFIG` lock held (see `video_formats::matches_any_video_list_in`); this
+/// function itself never locks `CONFIG`.
 ///
-/// A caller that has read the file's own entry already — a hover, which reads it for half a
-/// dozen questions of its own — asks [`kind_of_with_facts`] instead, and pays no second
-/// `fs::metadata` for the same file. A caller that wants the whole of a file's route asks
-/// [`resolve`], which is this question and the four beside it read together.
+/// A caller holding `head::Facts` uses [`kind_of_with_facts`] (no second `fs::metadata`).
+/// Callers wanting the full route use [`resolve`].
 pub fn kind_of(path: &Path, config: &AppConfig) -> Option<PreviewType> {
     if config.excludes(path) {
         return None;
@@ -469,19 +430,15 @@ pub fn kind_of(path: &Path, config: &AppConfig) -> Option<PreviewType> {
     claims(path, config, Asked::File, None)
 }
 
-/// The custom preview that claims `path`, where the user made one: the one answer that outranks
-/// every list below it — except the user's own `excluded_extensions`, which outranks even this.
+/// First enabled usable custom preset claiming `path`, or `None`.
 ///
-/// A preset is the user naming a program for an extension, and it takes precedence over every
-/// kind this app ships — `[archive]`, `[audio]`, `[magick]`, `[ffmpeg]` and the rest — because a
-/// name in a preset is a name the user has said how to preview. Two presets naming one extension
-/// are settled by where they sit in the list: the top one wins. The claim is the extension alone
-/// and never the file's bytes: nothing here opens the file, so the hook may ask it. An extension
-/// the global exclusion list names is claimed by no preset either (see `preset_for`).
-///
-/// It is asked before [`kind_of`] by every side that decides what a file is (see
-/// `custom_preview`), and it is a plain read of the configuration handed in rather than a lock,
-/// so a hook callback may ask it too.
+/// CONTRACT: `None` when `custom_preview_enabled` is false or `config.excludes(path)` matches
+/// (global exclusions outrank presets), else first preset in `custom_preset_order` (top wins
+/// shared extensions) where `enabled && is_usable() && claims(path)`. Claim is extension-only
+/// (`CustomPreset::claims`), no file bytes read and no `CONFIG` lock; safe for hook callbacks.
+/// XREF: `src/config/config/custom_presets.rs::preset_for` (aliased `custom_preset_for` in
+/// `src/config/config.rs`). Asked before [`kind_of`] everywhere (`custom_preview` roads,
+/// `src/shell/explorer_hook/probe_trace.rs::is_media_file_with_facts`).
 pub fn custom_preset_for<'a>(
     path: &Path,
     config: &'a AppConfig,
@@ -489,10 +446,10 @@ pub fn custom_preset_for<'a>(
     crate::config::config::custom_preset_for(config, path)
 }
 
-/// The custom preset that claims `path` and the full path of the program that draws it,
-/// resolved through `resolve`: the one rule `show`, `open_fully`, `a_preset_claims` and
-/// `is_custom_preview` all ask, so a preset whose program does not resolve claims nothing on
-/// every road.
+/// Preset claiming `path` plus its resolved program path: [`custom_preset_for`] +
+/// [`resolve_a_custom_presets_program`]. Same rule as
+/// `src/ui/preview_window/custom_preview.rs::the_preset_that_draws` and [`is_custom_preview`];
+/// a preset whose program does not resolve claims nothing.
 pub fn custom_preset_that_draws(
     path: &Path,
     config: &AppConfig,
@@ -502,9 +459,10 @@ pub fn custom_preset_that_draws(
     resolve_a_custom_presets_program(preset, resolve)
 }
 
-/// A custom preset already claimed, with the full path of its program resolved through
-/// `resolve` (see `custom_preset_that_draws`). Kept apart so a caller that snapshots the preset
-/// under the configuration's lock can release it before resolving the program.
+/// Resolves `preset.exe_path()` through `resolve`; `Some((preset, exe))` or `None`.
+/// Split from [`custom_preset_that_draws`] so callers that snapshot the preset under `CONFIG`
+/// can drop the guard before resolving the program (see
+/// `src/ui/preview_window/custom_preview.rs::the_preset_that_draws`).
 pub fn resolve_a_custom_presets_program(
     preset: crate::config::config::CustomPreset,
     resolve: impl FnOnce(&str) -> Option<String>,
@@ -513,9 +471,12 @@ pub fn resolve_a_custom_presets_program(
     Some((preset, exe))
 }
 
-/// Whether a custom preview is what a file is: the question the hook, the loader, the layout and
-/// the pin each ask before they ask anything else about it. A preset whose program does not
-/// resolve on this machine claims nothing, matching `show` and the cold press roads.
+/// Whether a custom preset claims `path` AND its program resolves on this machine.
+///
+/// Same rule as `custom_preview::show`/`open_fully`/`a_preset_claims` and the hook's cached
+/// `HookSession::is_custom_preview`. Callers: `src/shell/explorer_hook/probe_trace.rs`,
+/// `src/ui/preview_window/event_loop.rs` (Refresh hides a custom preview whose preset stopped
+/// resolving). Does not check `PreviewType` gates.
 pub fn is_custom_preview(path: &Path, config: &AppConfig) -> bool {
     custom_preset_that_draws(
         path,
@@ -525,13 +486,11 @@ pub fn is_custom_preview(path: &Path, config: &AppConfig) -> bool {
     .is_some()
 }
 
-/// The same question, of a file whose directory entry the caller has already read.
+/// [`kind_of`] with the caller's already-read `head::Facts` (one `fs::metadata` per hover
+/// instead of one per question; see `src/formats/content_type/probe.rs::Probe`).
 ///
-/// It is [`kind_of`] with the one thing it would have read for itself handed in, and it exists
-/// because that thing is an `fs::metadata` on the thread that pumps this window's messages: a
-/// hover reads the entry once for the layout, the loader and the eleven predicates that all ask
-/// what a file is, and each of them was reading it again for itself (see
-/// [`crate::formats::content_type::Probe`]).
+/// CONTRACT: same excludes check and `Asked::File` video probe (`ts`/`mts` still `File::open`);
+/// `facts: None` falls back to `head::Facts::read(path)` inside `claims`.
 pub fn kind_of_with_facts(
     path: &Path,
     config: &AppConfig,
@@ -543,12 +502,14 @@ pub fn kind_of_with_facts(
     claims(path, config, Asked::File, facts)
 }
 
-/// The kind a name belongs to, where the file's content has already answered for it.
+/// Kind for `path` asked by name only (`Asked::Name`, no video content probe); checks
+/// `config.excludes(path)` first.
 ///
-/// It is the form `content_type` asks in: what it holds is a list of names a signature
-/// answered with — a Matroska file's `mkv` and `webm` — and those names have to be turned back
-/// into a kind. A name asked this way is asked of the lists alone, because the read that would
-/// settle it has already been made on the file it came from.
+/// Used where content already answered or opening the file is forbidden (e.g.
+/// `src/ui/preview_window/pin_drop.rs::the_pin_can_show`, walk scans, `content_type` tests).
+/// NOT the form `content_type` asks: it calls [`kind_of_content_name`] (no exclusion check).
+/// GOTCHA: `Asked::Name` still reaches `audio_formats::probed_audio_only(path)` (one
+/// `fs::metadata` via `head::key`) through `claim_video`/`claim_audio`.
 pub fn kind_of_name(path: &Path, config: &AppConfig) -> Option<PreviewType> {
     if config.excludes(path) {
         return None;
@@ -556,46 +517,40 @@ pub fn kind_of_name(path: &Path, config: &AppConfig) -> Option<PreviewType> {
     claims(path, config, Asked::Name, None)
 }
 
-/// The kind a name the file's own bytes answered with belongs to, asked without the user's
-/// exclusion list.
+/// Kind for a signature name (`Asked::Name`) with NO `config.excludes` check.
 ///
-/// `content_type` asks this of a synthetic `content.<signature-name>` path: the exclusion list
-/// names the extensions of files the user pointed at, not the formats a file's bytes turn out
-/// to hold — a `.bin` whose bytes are a PNG is not a `.png` the user excluded. Every caller
-/// holding a real path asks [`kind_of_name`] instead.
+/// `content_type` (`src/formats/content_type/probe.rs::kind_claiming`) asks this on synthetic
+/// `content.<name>` paths: user exclusions target real user files, not content-format names (a
+/// `.bin` whose bytes are a PNG is not an excluded `.png`). Real paths use [`kind_of_name`].
 pub(crate) fn kind_of_content_name(path: &Path, config: &AppConfig) -> Option<PreviewType> {
     claims(path, config, Asked::Name, None)
 }
 
-/// Whether `kind`'s own list claims `path` — the question asked of one kind rather than of the
-/// order, which is what the eleven `is_<kind>_file` functions each answered for themselves.
+/// Whether `kind`'s own list row claims `path` (excludes checked first), independent of the
+/// claim order and of gates.
 ///
-/// The difference from [`kind_of`] is the whole of it: this asks one row, so a name two rows hold
-/// is both kinds' here and only the earlier one's there. A layout that measures each kind in turn
-/// needs that — a `.cdr` is a drawing to this app's own reader and a page to the render engine,
-/// and both measurements are wanted — while the loader, which wants one answer, asks
+/// CONTRACT: differs from [`kind_of`] in asking one row, so a name two rows hold is true for
+/// both kinds here (`dxf` is true for `Libre` and `Models`; `dif` for `Videos` and `Libre`;
+/// `mpc` for `Audio` and `Magick`; `vhd` for `Peazip` and `Text`). Layout measures several kinds
+/// per file through [`previewed_as`] and wants both; the loader wants one answer and calls
 /// [`kind_of`].
 ///
-/// It is exhaustive over the kinds rather than answered with a default, for the reason
-/// [`nav_category`] is: a kind this app grows has to be told which rows are its own, and the one
-/// place that says so is the one that will not compile until it has.
+/// Exhaustive over `PreviewType` (no default) so a new kind must name its row.
 ///
-/// **The video kind is the one that reads the file.** Its two rows share `ts` and `mts` with the
-/// text lists, so a name either of them carries is settled by whether the file holds MPEG-TS
-/// packets — a `File::open` — and a caller that is holding the configuration's lock must not ask
-/// this of a video. Every other kind's row is a comparison in memory.
+/// GOTCHA: `Videos` calls `video_formats::matches_any_video_list`, which does `File::open` on
+/// `ts`/`mts` (MPEG-TS probe). A caller holding the `CONFIG` lock must not ask `Videos` here;
+/// every other row is in-memory.
 pub fn named_as(path: &Path, config: &AppConfig, kind: PreviewType) -> bool {
     if config.excludes(path) {
         return false;
     }
 
     match kind {
-        // The two video lists together, because which of them carries a name is which engine
-        // plays it and not what the file is (see `video_formats::matches_any_video_list`).
+        // Both video rows (`[video]` + `[ffmpeg]`): row membership selects the engine, not the
+        // kind. GOTCHA: `matches_any_video_list` opens `ts`/`mts` (see doc above).
         PreviewType::Videos => video_formats::matches_any_video_list(path, config),
-        // The text kind's two rows: an extension, or a whole name for a repository file that has
-        // none — which is what `matches_text_lists` used to be, before the two rows became the
-        // only place either list is read from. Also extensionless files when configured.
+        // `TEXT` extensions + `NAMES` whole names; secret files blocked by
+        // `text_dont_preview_secrets`, extensionless allowed by `text_show_extensionless`.
         PreviewType::Text => {
             !(config.text_dont_preview_secrets
                 && crate::formats::secret_files::is_secret_file(path))
@@ -615,25 +570,21 @@ pub fn named_as(path: &Path, config: &AppConfig, kind: PreviewType) -> bool {
         PreviewType::Design => lists::DESIGN.claims(path, config),
         PreviewType::Vector => lists::VECTOR.claims(path, config),
         PreviewType::Fonts => lists::FONT.claims(path, config),
-        // The names an installed f3d reads and no other list has already claimed — `dxf` aside,
-        // which is the one name two kinds can draw and is settled by what the file holds rather
-        // than by the name (see `claim_libre`).
+        // `F3D` row only (no install/content check here). Default list is f3d readers minus
+        // names other default lists claim; shared `dxf` is split by content in `claim_libre` /
+        // `claim_models`.
         PreviewType::Models => lists::F3D.claims(path, config),
         PreviewType::Images => lists::IMAGE.claims(path, config),
     }
 }
 
-/// Whether a preview of `path` may be shown as `kind`: its own list claims it, and the tray has
-/// that kind switched on.
+/// `named_as(path, config, kind) && kind.enabled_in(config)`: list membership AND tray gate.
 ///
-/// It is the question the fourteen `is_<kind>_preview` predicates each asked of a list of their
-/// own and a switch of their own, and the two halves of it are one question because a kind turned
-/// off leaves its list exactly as it is and turning it back on restores it — which is what a
-/// user's own edit to a list and the tray's own switch are: two switches over one kind.
-///
-/// The configuration is a parameter rather than read here, for the reason it is one everywhere
-/// else in this layer: a caller that has it in hand pays no lock, and one that has not must not
-/// hold the one it takes across the video kind's read (see [`named_as`]).
+/// CONTRACT: engine halves share their base gate (`PreviewType::enabled_in`: `Magick ->
+/// image_preview_enabled`, `Calibre -> ebook_preview_enabled`, `Peazip ->
+/// archive_preview_enabled`, `Libre -> document_preview_enabled`, `Models ->
+/// f3d_preview_enabled`). GOTCHA: `Videos` inherits `named_as`'s `File::open` on `ts`/`mts`;
+/// do not call under the `CONFIG` lock.
 pub fn previewed_as(path: &Path, config: &AppConfig, kind: PreviewType) -> bool {
     named_as(path, config, kind) && kind.enabled_in(config)
 }
@@ -644,15 +595,14 @@ fn claims(
     asked: Asked,
     entry: Option<&crate::formats::head::Facts>,
 ) -> Option<PreviewType> {
-    // One reading of the directory entry for the whole walk, because the video claim below
-    // needs the version of the file to look the probe's answer up. Every claim that reads
-    // anything else reads it from `config`, and the one claim that opens the file is settled
-    // by `asked` rather than here.
+    // ORDER: one `Facts::read` for the whole walk (skipped for `Asked::Name`); passed to
+    // claim_video/claim_audio (probe key), claim_ebook -> page_of (needs_download),
+    // claim_libre/claim_models (claims_content). `asked` alone decides whether `claim_video`
+    // opens `ts`/`mts` (`matches_any_video_list` vs `claims_any_video_name`).
     //
-    // `Asked::Name` is a question about a name and never touches the disk at all: the caller
-    // has already read the file, and the read that would settle the name is the one that was
-    // made. Asking for the entry anyway cost a `fs::metadata` on a synthetic path, which is a
-    // metadata call for a file that is not there.
+    // GOTCHA: `Asked::Name` passes `entry = None`, but claim_video/claim_audio still call
+    // `audio_formats::probed_audio_only(path)`, which rebuilds `head::key(path)` via
+    // `fs::metadata` (one metadata call per name tried by `kind_claiming`).
     let read;
     let entry = match asked {
         Asked::File => match entry {
@@ -662,9 +612,8 @@ fn claims(
                 read.as_ref()
             }
         },
-        // A file that is not there has no version to key the probe's answer by, and the two
-        // claims that ask it fall back to asking of the name — which is the same miss a file
-        // that is not there gets either way.
+        // `Asked::Name`: no entry. Probe claims fall back to `probed_audio_only(path)`; a
+        // missing file keys as mtime None/len 0 and is never in the map, like any unprobed file.
         Asked::Name => None,
     };
 
@@ -673,22 +622,24 @@ fn claims(
         .find_map(|claim| claim(path, config, asked, entry))
 }
 
-/// A video: the configured list's names, and the two of them it shares with the text lists
-/// settled by the file rather than by the name where the file is the thing being asked about.
+/// `Videos`: either video row (`[video]` + `[ffmpeg]`) claims the path, UNLESS the audio-only
+/// probe verdict recorded for this file version says its streams hold sound and no picture.
 ///
-/// The one thing that takes a video away from this claim is the probe: a container of a name
-/// this list carries — an `.mp4`, an `.mka`, an `.ogg` — whose own streams turned out to hold
-/// a sound and no picture is not a video at all, and the sound claim below is where it is
-/// answered instead (see `audio_formats::probed_audio_only`).
+/// ORDER: probe verdict is checked before list membership; a declined container (e.g. an `.mp4`
+/// with no video stream) reaches `claim_audio` next. `Asked::File` settles `ts`/`mts` by
+/// `File::open` (`video_formats::matches_any_video_list`); `Asked::Name` matches names only
+/// (`video_formats::claims_any_video_name`). Verdict recorded by
+/// `src/ui/preview_window/video_probe.rs` after `audio_track::ask` finds a playable sound;
+/// XREF `src/formats/audio_formats.rs::{probed_audio_only, probed_audio_only_in}`.
 fn claim_video(
     path: &Path,
     config: &AppConfig,
     asked: Asked,
     entry: Option<&crate::formats::head::Facts>,
 ) -> Option<PreviewType> {
-    // Asked of the key the walk already has, and of the path only where there is none. The
-    // probe's answer is a set in memory, so the entry that keys it is the only thing the
-    // question needs from the disk, and the walk has read it once for all fifteen claims.
+    // Entry-keyed memory lookup (`probed_audio_only_in`, no I/O); fall back to
+    // `probed_audio_only(path)` (one `fs::metadata` via `head::key`) only when no entry was
+    // handed in (`Asked::Name` or a caller passing `None`).
     let probed = match entry.map(crate::formats::head::Facts::key) {
         Some(key) => audio_formats::probed_audio_only_in(key),
         None => audio_formats::probed_audio_only(path),
@@ -705,13 +656,13 @@ fn claim_video(
     claimed.then_some(PreviewType::Videos)
 }
 
-/// A sound: a name the `[audio]` list carries, or a container of a name another list carries
-/// that a probe found a sound in and no picture — see `audio_formats` for the list and for the
-/// verdict, and `audio_track` for the probe that reaches it.
+/// `Audio`: the `[audio]` list names the path, OR the audio-only probe verdict is recorded for
+/// its version — a container of a video-list name whose streams hold sound and no picture
+/// (see `audio_formats::probed_audio_only`; recorded in `src/ui/preview_window/video_probe.rs`
+/// after `src/readers/audio_track.rs::ask` finds a playable sound).
 ///
-/// It is asked beside the video claim rather than after the kinds below it, because the two
-/// are the pair that share containers: what a `.mka` is, is whichever of the two its streams
-/// say it is, and nothing else in the table has an opinion about one.
+/// ORDER: second, beside `claim_video`: accepts exactly what `claim_video` declined from the
+/// same verdict. Also wins shared `mpc` over `claim_magick` (Audio asked first).
 fn claim_audio(
     path: &Path,
     config: &AppConfig,
@@ -719,8 +670,7 @@ fn claim_audio(
     entry: Option<&crate::formats::head::Facts>,
 ) -> Option<PreviewType> {
     let named = lists::AUDIO.claims(path, config);
-    // Of the key the walk already has where there is one: this is the second of the two claims
-    // that asks the probe's answer, and the entry it was keyed by was read once for both.
+    // Same entry-keyed probe lookup as `claim_video`.
     let probed = match entry.map(crate::formats::head::Facts::key) {
         Some(key) => audio_formats::probed_audio_only_in(key),
         None => audio_formats::probed_audio_only(path),
@@ -729,38 +679,32 @@ fn claim_audio(
     (named || probed).then_some(PreviewType::Audio)
 }
 
-/// Which half of the `Ebook` kind a file is: a page the PDF engine reads, or a comic, which
-/// is the first plate out of the container it is published in.
+/// Which half of `PreviewType::Ebook` a file is: PDF page vs comic container.
 ///
-/// The two are one kind because what they are shown as is one thing — a page — and what a user
-/// turns off for either is books, which is what makes them one switch and one kind. The reader
-/// that draws one is not the same for the two, so the half has to be settled by somebody: this
-/// is that somebody, because the loader used to ask the same question a second time for itself
-/// and the answer cost a read of the file (see `native_formats::page_job`).
+/// Both halves share the `ebook_preview_enabled` gate and are one kind; the reader differs
+/// (`NativeJob::Pdf` vs `NativeJob::Comic`, `src/formats/native_formats.rs::page_job`), so
+/// [`page_of`] settles the half once for route and loader.
 ///
-/// The names are asked of the row in hand rather than of the gate that reads it, since the caller
-/// holds the configuration already. Three names make a page outright and an Illustrator document
-/// carrying a PDF inside it makes one of its own bytes, which is the only half here that is not
-/// the name's to answer (see `pdf_preview::is_pdf_file_in_of`).
+/// Page shapes: an `[ebook]` name with a PDF spelling (`pdf`/`pdfa`/`epdf`, see
+/// `src/formats/ebook_formats.rs::page_spelling`) or an `*.ai` whose bytes carry a PDF header
+/// (`src/readers/pdf_preview.rs::is_pdf_file_in_of`); every other `[ebook]` name is a comic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    /// A page: a PDF, or a document of another name carrying one, which the PDF engine reads.
+    /// PDF page (or `.ai` with a PDF header), drawn by the Windows PDF engine.
     Pdf,
-    /// A comic, which is the container read for its first plate rather than for the book.
+    /// Comic container: first plate decoded (`src/readers/comic_preview.rs`).
     Comic,
 }
 
-/// The half of the `Ebook` kind `path` is, of the list in hand.
+/// `Page::Pdf` when `lists::EBOOK` claims `path` AND its extension is a PDF page spelling
+/// (`pdf`/`pdfa`/`epdf`, `ebook_formats::page_spelling`), or when `path` is `*.ai` whose bytes
+/// carry a PDF header; otherwise `Page::Comic`.
 ///
-/// A file whose own name the book list does not carry is not a book of either half, so this is
-/// asked of the page's own question and answered as the comic for everything else rather than
-/// as nothing: which of the two a file is cannot be asked without knowing it is one of them.
-///
-/// The entry is `None` where the caller has none, and that is the only question here that
-/// touches the disk at all: an `.ai` is a page by what it keeps at an offset, and whether its
-/// content is on this machine is a question about the directory entry rather than about the
-/// name — which is `pdf_preview`'s own fix generalised to the walk that asks it (see
-/// [`pdf_preview::is_pdf_file_in_of`]).
+/// CONTRACT: returns `Comic` for any non-book too — callers must know the file is `Ebook`
+/// (`resolve` only calls this when `named == Some(Ebook)`). `entry: Some(facts)` passes
+/// `facts.needs_download()` so a cloud `.ai` placeholder is NOT opened; `None` calls
+/// `pdf_preview::is_pdf_file_in`, which reads cloud state itself. A local `.ai` still opens
+/// the file for `has_pdf_header` (`PDF_HEADER` check in `pdf_preview::is_pdf_file_in_of`).
 pub fn page_of(
     path: &Path,
     config: &AppConfig,
@@ -779,13 +723,12 @@ pub fn page_of(
     }
 }
 
-/// The same question of a file with no entry in hand, which is the form a caller with no hover
-/// facts of its own asks.
-/// A page this app draws itself: a PDF, and a comic, which is the other half of the same kind.
+/// `Ebook` (page this app draws itself): `lists::EBOOK` claims the path, OR [`page_of`] says
+/// `Page::Pdf`.
 ///
-/// Which of the two a file is is [`page_of`]'s answer rather than this entry's, because the
-/// reader that draws the one is not the reader that draws the other and the loader asks for a
-/// job rather than a kind.
+/// GOTCHA: the second clause is how an `.ai` carrying a PDF header (normally `[design]`) is
+/// claimed here before `claim_design`; see `DEFAULT_DESIGN_EXTENSIONS` in
+/// `src/formats/lists/built_ins.rs`. Half is `page_of`'s answer for route/loader.
 fn claim_ebook(
     path: &Path,
     config: &AppConfig,
@@ -797,7 +740,8 @@ fn claim_ebook(
     (page_of(path, config, entry) == Page::Pdf || book).then_some(PreviewType::Ebook)
 }
 
-/// An archive this app reads itself, which is a listing rather than an engine's work.
+/// `Archives`: `lists::ARCHIVE` claims the path (compound entries like `tar.gz` via
+/// `archive_formats::claims_in`); painted listing, no engine.
 fn claim_archives(
     path: &Path,
     config: &AppConfig,
@@ -809,9 +753,9 @@ fn claim_archives(
         .then_some(PreviewType::Archives)
 }
 
-/// An archive a listing engine reads, asked beside the archive list above it: a name in that
-/// list is read by this app itself, and one in this list is read by an engine. A name in both
-/// is the archive list's, since that list is asked first.
+/// `Peazip`: `lists::PEAZIP` claims the path (archive an engine lists).
+/// ORDER: after `claim_archives`, so a name both rows claim (`gz` vs archive's `tar.gz`) is
+/// `Archives`'.
 fn claim_peazip(
     path: &Path,
     config: &AppConfig,
@@ -823,7 +767,8 @@ fn claim_peazip(
         .then_some(PreviewType::Peazip)
 }
 
-/// A book a conversion engine reads: a name no reader here opens, and no list above claims.
+/// `Calibre`: `lists::CALIBRE` claims the path — book names no in-app reader opens and no
+/// earlier list claims by default.
 fn claim_calibre(
     path: &Path,
     config: &AppConfig,
@@ -835,9 +780,9 @@ fn claim_calibre(
         .then_some(PreviewType::Calibre)
 }
 
-/// A document shown as a page: the names the application that owns the format draws, and the
-/// names a render engine draws because no application of that family is installed. Which of
-/// the two draws a file is the machine's answer rather than the list's (see [`chain`]).
+/// `Document`: `lists::OFFICE` claims the path. Reader is chosen per file/machine by
+/// `OfficeEngine::for_document(config, config.office_engine, config.office_fallback, path)` —
+/// user settings first, then installed availability; see [`chain`].
 fn claim_document(
     path: &Path,
     config: &AppConfig,
@@ -849,17 +794,17 @@ fn claim_document(
         .then_some(PreviewType::Document)
 }
 
-/// A document only a render engine draws, asked after the Office list because a name can sit
-/// in both: what such a file keeps of itself is a thumbnail, and a thumbnail is not a preview.
+/// `Libre`: `lists::LIBRE` claims the path (documents only a render engine draws).
 ///
-/// **A DXF of 3D geometry is the one file this entry turns down**, because it is the one name its
-/// list shares with another kind's: the viewer reads the meshes of a drawing and draws nothing of
-/// the 2D sheet, and the render engine is the other way round. Which of the two a file is, is what
-/// it holds (see `model_formats::dxf`), so a drawing of a mesh is left to [`claim_models`] and a
-/// drafting sheet is claimed here. It is only left where that claim can actually draw it — the
-/// engine installed, the name still in its list, and the tray's `3D` gate open — because a file
-/// turned down here and claimed by nothing is a sheet nothing shows. A name the caller has only a
-/// name for is the render engine's, since the body that settles it is not read (see [`Asked`]).
+/// ORDER: after `claim_document` (shared name -> `Document`) and before `claim_design`,
+/// `claim_magick`, `claim_vector`. Default overlaps: `dif` (also `[ffmpeg]`; content guard
+/// `spreadsheet_or_dv_stream` settles DV vs spreadsheet) and `dxf` (also `[f3d]`, below).
+///
+/// CONTRACT (DXF): declines (`None`) only when `claim_models` can actually claim the file —
+/// `Asked::File`, `[f3d]` claims the name, f3d installed (`f3d_render::available_in`), the
+/// `3D` gate open (`PreviewType::Models.enabled_in`), and `model_formats::claims_content`
+/// reads it as a 3D model (`model_formats::dxf::is_3d`). Any false keeps it `Libre` (2D
+/// sheet, or no viewer installed); `Asked::Name` always answers `Libre` (body not read).
 fn claim_libre(
     path: &Path,
     config: &AppConfig,
@@ -870,9 +815,9 @@ fn claim_libre(
         return None;
     }
 
-    // The tray's own `3D` gate is the fourth term, which no other claim asks: a drawing the gate
-    // has switched off is still a sheet the render engine can draw, and the viewer's half of it is
-    // a preview nobody asked for.
+    // ORDER: `the_viewers` must mirror every condition `claim_models` needs for a DXF —
+    // especially the `3D` gate (`Models.enabled_in`), since `claim_models`'s own guard only
+    // checks f3d availability. If any term is false, keep the file `Libre`.
     let the_viewers = asked == Asked::File
         && lists::F3D.claims(path, config)
         && f3d_render::available_in(config)
@@ -882,8 +827,10 @@ fn claim_libre(
     (!the_viewers).then_some(PreviewType::Libre)
 }
 
-/// A picture an image converter develops — a camera raw above all — asked before the design
-/// list, which it is a neighbour of rather than a member of.
+/// `Magick`: `lists::MAGICK` claims the path — ImageMagick-only formats (`dcm`, `dcx`, `xcf`,
+/// `dpx`, raw dumps, ...) no in-app reader opens. Camera raws are `[image]` names where
+/// ImageMagick is the fallback reader (`chain(Images)`), NOT this claim.
+/// ORDER: before `claim_design`; `mpc` shared with `[audio]` is won by `claim_audio` first.
 fn claim_magick(
     path: &Path,
     config: &AppConfig,
@@ -895,8 +842,10 @@ fn claim_magick(
         .then_some(PreviewType::Magick)
 }
 
-/// A design document: a kind of its own, whose preview is made of the picture the file keeps
-/// of itself rather than of a decoder its name names.
+/// `Design`: `lists::DESIGN` claims the path (`ai` without a PDF header, `psd`/`psb`,
+/// `kra`/`ora`/`procreate`, `fig`/`sketch`/`xd`). Preview prefers an engine-rendered page if
+/// one exists, else the in-file merged/thumbnail picture (`native_formats::design_job` ->
+/// `psd_image` / `project_image` / `eps_image`).
 fn claim_design(
     path: &Path,
     config: &AppConfig,
@@ -908,7 +857,8 @@ fn claim_design(
         .then_some(PreviewType::Design)
 }
 
-/// A drawing: a metafile, an encapsulated PostScript file, or an SVG document.
+/// `Vector`: `lists::VECTOR` claims the path (SVG, Windows metafiles, EPS spellings).
+/// Half (`Svg` vs `Replayed`) is decided later by [`drawing_of`] name check.
 fn claim_vector(
     path: &Path,
     config: &AppConfig,
@@ -920,9 +870,11 @@ fn claim_vector(
         .then_some(PreviewType::Vector)
 }
 
-/// Text: the extension lists and the names list, which is what makes a `makefile` a text file
-/// and what the dot-file rule is for (see `text_formats::lookup_extension`). Also extensionless
-/// files when `text_show_extensionless` is enabled.
+/// `Text`: not a secret (`text_dont_preview_secrets` + `secret_files::is_secret_file` checked
+/// first), and `lists::TEXT` extensions OR `lists::NAMES` whole names (e.g. `makefile`) OR
+/// extensionless when `text_show_extensionless`. Lookup rules:
+/// `src/formats/text_formats.rs::lookup_extension` (a dotfile like `.gitignore` reads as
+/// extension `gitignore`) and `lookup_name` (leading dots stripped).
 fn claim_text(
     path: &Path,
     config: &AppConfig,
@@ -938,8 +890,9 @@ fn claim_text(
     .then_some(PreviewType::Text)
 }
 
-/// A font, asked ahead of the image list that would have turned a `.ttf` down: what draws one
-/// is the browser engine rather than a decoder.
+/// `Fonts`: `lists::FONT` claims the path (`otf,ttc,ttf,woff,woff2` by default) — the browser
+/// engine draws a specimen. ORDER: before `claim_images`, so a font name a user adds to
+/// `[image]` still routes here instead of to a picture decoder.
 fn claim_fonts(
     path: &Path,
     config: &AppConfig,
@@ -951,32 +904,25 @@ fn claim_fonts(
         .then_some(PreviewType::Fonts)
 }
 
-/// Which half of the `Vector` kind a file is: an SVG document the browser engine draws, or a
-/// Windows metafile or an encapsulated PostScript file the drawing layer replays.
+/// Which half of `PreviewType::Vector` a file is, decided by name only ([`drawing_of`]).
 ///
-/// The two are one kind because a drawing is a drawing whichever way it is drawn, and which of
-/// the two is settled by the name in both directions: an `svg` a hand-edited image list still
-/// names is a drawing rather than the picture its name says (see [`claim_images`]), and a
-/// metafile is the drawing layer's rather than the browser engine's whatever engine is
-/// installed (see `native_formats::drawing_job`). Both of those used to ask the name for
-/// themselves, which is one question with two owners and a drift nobody would see — a
-/// metafile answered as an SVG document is a window the browser never fills.
+/// `Svg` (`svg`/`svgz`): WebView2 draws it. `Replayed` (`emf`/`wmf`/EPS spellings): GDI
+/// replay; `src/formats/native_formats.rs::drawing_job` picks `Metafile` vs `Eps`. Shared by
+/// route, loader and [`claim_images`] so a hand-edited `[image]` `svg` still routes `Vector`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drawing {
-    /// An SVG document, including the gzipped spelling of the same document, which is drawn by
-    /// the browser engine in a window of its own.
+    /// SVG document (including gzipped `svgz`), drawn by WebView2 in its own window.
     Svg,
-    /// A metafile or an encapsulated PostScript file, replayed by the drawing layer into a
-    /// frame this app composites itself.
+    /// Windows metafile or encapsulated PostScript file, replayed by the GDI drawing layer into
+    /// a frame this app composites.
     Replayed,
 }
 
-/// The half of the `Vector` kind `path` is, which is its name and nothing else.
-///
-/// The name is the whole of it, and deliberately so: an `svg` that is not a document is a
-/// drawing the browser refuses rather than a metafile, and the renderer has the last word on
-/// whether a document is a document at all (see `svg_preview::is_svg_file`). Reading the front
-/// of the file here would settle the wrong half of the wrong question.
+/// `Drawing::Svg` iff `svg_preview::is_svg_file(path)` (extension `svg`/`svgz`, case-
+/// insensitive); every other `Vector` name is `Replayed`. Name-only by design: engine
+/// availability is `webview_preview::draws(path)`, and the renderer has the last word on
+/// whether the bytes are a valid document (see `src/readers/svg_preview.rs` module doc); a
+/// non-document `.svg` is a drawing the browser refuses, never a metafile.
 pub fn drawing_of(path: &Path) -> Drawing {
     if svg_preview::is_svg_file(path) {
         Drawing::Svg
@@ -985,26 +931,22 @@ pub fn drawing_of(path: &Path) -> Drawing {
     }
 }
 
-/// A model: a name an installed f3d reads that no other list has claimed, and a file whose own
-/// front is the model that name promises.
+/// `Models`: `lists::F3D` claims the path, the file front passes
+/// `model_formats::claims_content`, and a DXF additionally requires an installed f3d.
 ///
-/// **The name is asked first and the file is asked after it**, because the two answer different
-/// things: the list says a `.bin` is a point cloud, and the front of the file says whether it is
-/// one at all. A file that fails the second question is not a model — a kindless answer, which
-/// starts nothing and shows nothing, rather than a launch of the viewer that could only fail (see
-/// `model_formats` and `f3d_render`). It is not asked of a name the content has already spoken
-/// for: there is no file read there, and `content_type` has settled what the bytes are.
+/// ORDER: name first, content second (`Asked::File` only): the list says a `.bin` is a point
+/// cloud, `claims_content` says whether the bytes are a model at all. A file that fails is
+/// unclaimed — nothing shown or launched (`model_formats`, `f3d_render`). `Asked::Name` skips
+/// the content check (no bytes read; `content_type` already classified).
 ///
-/// It is asked before the pictures for the reason the pictures are asked last: the image list is
-/// the master bucket for pictures, and a name in two of them would be drawn as whichever was
-/// asked first. What the subtraction in `DEFAULT_F3D_EXTENSIONS` leaves behind is a name no image
-/// list holds, so this entry and that one cannot both claim a file.
+/// Default `DEFAULT_F3D_EXTENSIONS` is f3d's reader list minus names other default lists claim,
+/// so it does not overlap default `[image]`; this claim sits before `claim_images` for
+/// user-edited overlaps.
 ///
-/// **`dxf` is the one name a second kind also claims**, and the one place this entry is asked what
-/// the machine has: the viewer draws the 3D half of a drawing and the render engine the 2D sheet,
-/// so a file of the name is [`claim_libre`]'s until that entry has turned it down — which it does
-/// only where this viewer is installed. Asked with no engine here, the claim answers nothing, and
-/// the file stays the drawing it was.
+/// GOTCHA (shared `dxf`): `claim_libre` runs earlier and declines only when it expects this
+/// claim to succeed; this claim's own DXF guard returns `None` when f3d is not installed, so a
+/// DXF that reached here without a viewer stays unclaimed (normally `claim_libre` already
+/// answered `Libre`).
 fn claim_models(
     path: &Path,
     config: &AppConfig,
@@ -1017,9 +959,8 @@ fn claim_models(
     if asked == Asked::File && !model_formats::claims_content(path, entry) {
         return None;
     }
-    // A drawing is the one name here a second kind can draw as well — the render engine imports
-    // the sheet the viewer has no reader for — so it is claimed only where that viewer is here to
-    // draw it (see `claim_libre`, which is where the sheet is answered instead).
+    // GOTCHA: mirror of `claim_libre`'s `the_viewers`; no `3D` gate check needed here because
+    // `claim_libre` already claims a gated-off DXF as `Libre`.
     if asked == Asked::File && model_formats::is_a_dxf(path) && !f3d_render::available_in(config) {
         return None;
     }
@@ -1027,14 +968,11 @@ fn claim_models(
     Some(PreviewType::Models)
 }
 
-/// A picture — and the one entry that can answer with a kind that is not its own.
+/// `Images` (last claim), with one redirect: an `[image]` name that [`drawing_of`] calls `Svg`
+/// (`svg`/`svgz` still listed in a hand-edited `[image]`) answers `Vector`, not `Images`.
 ///
-/// A drawing is not a picture, and the image list is where the drawings of that kind were until
-/// they were given a kind of their own: an `svg` a hand-edited image list still names is
-/// answered as the drawing it is rather than as the picture its name says. It is asked inside
-/// this entry rather than as an entry of its own so that the order the other kinds are asked in
-/// is not disturbed by it — which is the one thing that decides which of the two halves of a
-/// drawing a name in this list is, so it is [`drawing_of`]'s answer and not a second reading.
+/// Kept inside this claim rather than as a separate entry so the last position and earlier kinds
+/// are untouched; uses `drawing_of(path)` (same answer loader/route use).
 fn claim_images(
     path: &Path,
     config: &AppConfig,
@@ -1052,29 +990,28 @@ fn claim_images(
     })
 }
 
-/// Who draws a file of one kind, in the order they are asked.
+/// Reader preference order per kind (declaration only; no machine/file checks here).
 ///
-/// It is the readers a kind has rather than the reader it has, because a kind can be drawn by
-/// more than one: a document is the application that owns its format where one is installed
-/// and an installed render engine where none is, and which of the two is the machine's answer
-/// rather than the user's (`office_formats::page_engine`). Most chains are one long today —
-/// what writing them down buys is that the second reader a kind will grow is a line here
-/// instead of an edit in six chains.
+/// Narrowed to installed, non-refused readers by
+/// `src/formats/routing/readers.rs::readers_for`. Order is preference: `Images` prefers
+/// `Native` then `ImageMagick`; `Document` prefers `Office` then `LibreOffice`; `Design`
+/// prefers a LibreOffice page then the in-file picture (`Native`).
 ///
-/// What resolves a chain is [`readers_for`] beside it: whether a reader is installed and
-/// whether it has refused this file are questions about the machine and the run, and they are
-/// asked where those answers are kept. This is the declaration; that is the resolution.
+/// GOTCHA: the Office/LibreOffice pick is per document via
+/// `OfficeEngine::for_document(config, config.office_engine, config.office_fallback, path)`:
+/// `office_engine`/`office_fallback` are user settings; installed availability is the
+/// machine's answer. Not a fixed "app if installed else engine".
 pub fn chain(kind: PreviewType) -> &'static [Reader] {
     match kind {
-        // A video is played by FFmpeg where it is installed and by the engine Windows has
-        // where it is not, which is one answer per file rather than per hover (see `codecs`).
+        // Videos: FFmpeg's player preferred over the Windows media engine (`Reader::Native` =
+        // `NativeJob::VideoMediaFoundation`). Actual pick is per file/machine — mpv, Hybrid
+        // size rule, explicit choice + fallback — in
+        // `src/ui/preview_window/video_hw.rs::{resolve_video_engine, video_route}`.
         PreviewType::Videos => &[Reader::Ffmpeg, Reader::Native],
 
-        // A sound is the other way round, and deliberately: the engine Windows has plays it
-        // inside this app's own process — nothing to start, nothing to supervise, and the
-        // position it reports is the position the card draws — while FFmpeg's player is the
-        // answer for the formats that engine has no decoder for. Which of the two a file is
-        // is the probe's own answer rather than this chain's (see `audio_track`).
+        // Audio: prefers the Windows media engine in-process (`Reader::Native` =
+        // `NativeJob::AudioMediaFoundation`) then ffplay. Actual player per file is the probe's
+        // `Track.player` (`src/readers/audio_track.rs::Player`), not this order.
         PreviewType::Audio => &[Reader::Native, Reader::Ffmpeg],
 
         PreviewType::Ebook => &[Reader::Native],
@@ -1082,33 +1019,31 @@ pub fn chain(kind: PreviewType) -> &'static [Reader] {
         PreviewType::Peazip => &[Reader::PeaZip],
         PreviewType::Calibre => &[Reader::Calibre],
 
-        // The application the format belongs to first, and the render engine where it is not
-        // installed — the fallback the page tier has always had.
+        // Office app first, render engine behind it. Per-document pick honours user settings
+        // `office_engine`/`office_fallback` (can choose a CLI engine/LibreOffice first); see
+        // `OfficeEngine::for_document` and `src/formats/routing/readers.rs::can_answer`.
         PreviewType::Document => &[Reader::Office, Reader::LibreOffice],
 
         PreviewType::Libre => &[Reader::LibreOffice],
         PreviewType::Magick => &[Reader::ImageMagick],
 
-        // A model is the one kind with a single reader that is an engine: there is no decoder for
-        // a scene, so what draws one is the installed f3d or nothing at all (see `f3d_render`).
+        // Models: single engine reader — installed f3d or nothing (`f3d_render`).
         PreviewType::Models => &[Reader::F3d],
 
-        // A design document is read for the picture its own format keeps of the whole thing,
-        // and a page an engine has already drawn of one is preferred to that thumbnail.
+        // Design: an already-rendered LibreOffice page is preferred, else the in-file picture
+        // (`native_formats::design_job`; see `load.rs::load_design_preview`).
         PreviewType::Design => &[Reader::LibreOffice, Reader::Native],
 
-        // An SVG document is drawn by the browser engine and a metafile or an encapsulated
-        // PostScript file by the drawing layer; the name settles which of the two.
+        // Vector: WebView2 for `Svg`, drawing layer for `Replayed`; the name settles which
+        // (`drawing_of`; loader checks `HoverFacts::svg_document`).
         PreviewType::Vector => &[Reader::WebView2, Reader::Native],
 
         PreviewType::Text => &[Reader::Native],
         PreviewType::Fonts => &[Reader::WebView2],
 
-        // A picture is the readers of this app's first — the ones built in and the codec Windows
-        // has — and the installed image converter behind them, for the pictures those answer
-        // nothing for: a name whose codec package the machine has not been given, which is what a
-        // `.heic`, a `.jxl` or a camera raw is on a machine without the extension for it (see
-        // `wic_image` and `magick_formats`).
+        // Images: in-app/WIC decoders first, installed ImageMagick behind them for pictures they
+        // cannot answer — e.g. `.heic`/`.jxl`/camera raw without the Windows codec extension
+        // (see `src/readers/wic_image.rs`, `src/formats/magick_formats.rs`).
         PreviewType::Images => &[Reader::Native, Reader::ImageMagick],
     }
 }

@@ -1,42 +1,41 @@
-//! Whether a DXF holds geometry the viewer can draw, which is the whole of what the model claim
-//! asks of a drawing.
+//! Whether a DXF holds geometry f3d can draw: the body half of the model claim for `.dxf`
+//! (`src/formats/model_formats.rs::claims_content`: `src/formats/model_formats.rs::ascii_dxf` front
+//! match AND `is_3d`); also the discriminator between f3d and the render engine
+//! (`src/formats/routing.rs::{claim_models, claim_libre}`).
 //!
-//! f3d reads a DXF through Assimp's importer rather than through a reader of its own: the ASCII
-//! spelling only, and only the entities that carry a mesh — a `3DFACE`, and a `POLYLINE` whose flag
-//! word says it is a 3D one, a mesh or a polyface. Everything else a drafting sheet is made of
-//! (`LWPOLYLINE`, `ARC`, `CIRCLE`, `TEXT`/`MTEXT`, `DIMENSION`, `HATCH`, `SPLINE`, `ELLIPSE`, a 2D
-//! `POLYLINE`, and the ACIS solids — `3DSOLID`, `BODY`, `REGION`, `SURFACE` — which the importer
-//! cannot read at all) draws nothing there, while the render engine beside it imports the whole
-//! sheet as a drawing. So the two are told apart by what the file holds rather than by what it is
-//! called, and this is that question asked of the group codes rather than of the text: a `TEXT`
-//! whose own string reads `3DFACE` is a label on a drawing, and a search of the bytes would take it
-//! for an entity.
+//! GOTCHA: f3d reads DXF through Assimp's importer, ASCII only, and only meshes: a `3DFACE`, or a
+//! `POLYLINE` whose group-70 flags include 8 (3D polyline), 16 (3D mesh) or 64 (polyface mesh).
+//! `LWPOLYLINE`, `ARC`, `CIRCLE`, `TEXT`/`MTEXT`, `DIMENSION`, `HATCH`, `SPLINE`, `ELLIPSE`, 2D
+//! `POLYLINE`, and ACIS solids (`3DSOLID`, `BODY`, `REGION`, `SURFACE`, unreadable by the importer)
+//! draw nothing in f3d while the render engine imports the whole sheet, so the file's contents —
+//! not its name — decide the route.
 //!
-//! The scan is bounded twice over, by a byte count and by a pair count, because it is asked on the
-//! thread that pumps a hover's window and the sections in front of `ENTITIES` can be megabytes. A
-//! file whose bound is reached with no such entity in it is the render engine's, which is the
-//! answer a drafting sheet — by far the common case — should pay for anyway.
+//! CONTRACT: scans group-code pairs, never raw text (a `TEXT` value or layer name spelled
+//! `3DFACE` is not an entity). Bounded on the routing path (`src/formats/model_formats.rs::claims_content`):
+//! reads at most `SCAN_BYTES` (256 KiB) and parses at most `SCAN_PAIRS` (20,000) pairs; hitting
+//! either bound with no 3D entity returns `false` (render engine's sheet), as do missing/unreadable
+//! files, binary DXF and malformed group codes.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-/// How much of a drawing is read before the answer is the render engine's.
+/// Byte cap of the front read; UNIT: bytes from file offset 0 (`File::take`), 256 KiB.
 const SCAN_BYTES: u64 = 256 * 1024;
 
-/// How many group-code pairs are parsed, which bounds a file of one enormous section a second way.
+/// Pair cap of the scan loop; UNIT: group-code pairs parsed (20,000), second bound on huge sections.
 const SCAN_PAIRS: usize = 20_000;
 
-/// The group-code 70 bits that make a `POLYLINE` one f3d imports: 3D polyline, 3D mesh, polyface
-/// mesh. A 2D `POLYLINE` — the flags of a drafting sheet, and of every filled outline — draws
-/// nothing in the viewer.
+/// Group-70 bits that make a `POLYLINE` one f3d imports: 8 (3D polyline), 16 (3D mesh), 64
+/// (polyface mesh). A 2D `POLYLINE` (flags without these bits) draws nothing in the viewer.
 const POLYLINE_FLAGS_3D: u32 = 8 | 16 | 64;
 
-/// Whether the drawing at `path` holds one of the entities the viewer imports.
+/// Whether the DXF at `path` holds geometry f3d's Assimp importer draws (a `3DFACE`, or a
+/// `POLYLINE` with a 3D/mesh/polyface group-70 flag).
 ///
-/// A file that is not there, one written in the binary spelling — whose sentinel sits where the
-/// first group code would be — and one whose bound is reached first are all answered false, which
-/// is the render engine drawing the sheet.
+/// CONTRACT: `false` for missing/unreadable/empty file, non-numeric first line (binary DXF
+/// `AutoCAD Binary DXF` sentinel), malformed/non-UTF-8 line, no matching entity, or either bound
+/// reached first — all route to the render engine.
 pub(crate) fn is_3d(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
@@ -47,13 +46,13 @@ pub(crate) fn is_3d(path: &Path) -> bool {
     }
     let mut line = Vec::new();
 
-    // What a group code of 0 names is an entity or a structural marker, and only two of the file's
-    // sections hold geometry that is drawn: the drawing's own entities, and the blocks an `INSERT`
-    // places, which is where a repeated solid is written.
+    // ORDER: group 0 starts entities/structural markers; only `ENTITIES` and `BLOCKS` (repeated
+    // solids live in blocks) are scanned; `ENDSEC`/`EOF` clear the active-section flag.
     let mut in_a_scanned_section = false;
-    // The pair after a `SECTION` marker names the section, which is a group code of 2.
+    // ORDER: section = code-2 value after `SECTION`; any code 0 resets `after_a_section`; only
+    // `BLOCKS`/`ENTITIES` arm entity checks.
     let mut after_a_section = false;
-    // A `POLYLINE` is settled by its own flag word, which follows it in the same entity.
+    // ORDER: group-0 value `POLYLINE` arms `inside_a_polyline`; next code-70 pair decides and disarms.
     let mut inside_a_polyline = false;
 
     for _ in 0..SCAN_PAIRS {
@@ -79,7 +78,7 @@ pub(crate) fn is_3d(path: &Path) -> bool {
                 in_a_scanned_section = value == "BLOCKS" || value == "ENTITIES";
             }
             70 if inside_a_polyline => {
-                // One flag word per polyline, so a `70` of the entity after it is not this one's.
+                // ORDER: one 70 per polyline; disarm so a later entity's 70 is not read as this one's.
                 inside_a_polyline = false;
 
                 if value
@@ -96,10 +95,11 @@ pub(crate) fn is_3d(path: &Path) -> bool {
     false
 }
 
-/// Steps over a UTF-8 BOM in front of the first group code, which is not one — the front accepts a
-/// drawing that opens with it (`ascii_dxf`), and left in place the first line parses as no code at
-/// all, so a 3D drawing would be answered as a sheet. Once, at the window's start: no later line can
-/// hold a BOM.
+/// Consume a leading UTF-8 BOM so the first line is a group code.
+///
+/// GOTCHA: `src/formats/model_formats.rs::ascii_dxf` accepts a BOM-prefixed front, but a BOM left
+/// in place makes the first line parse as no code and a 3D drawing answer as a sheet. Only at the
+/// window start (no later line can hold a BOM); `None` on `fill_buf` error.
 fn strip_bom(reader: &mut impl BufRead) -> Option<()> {
     const BOM: &[u8] = b"\xEF\xBB\xBF";
 
@@ -111,16 +111,16 @@ fn strip_bom(reader: &mut impl BufRead) -> Option<()> {
     Some(())
 }
 
-/// The next group code, or nothing at the end of the window: a line that is not a number is not a
-/// drawing's group code, which is what the binary spelling opens with instead of one.
+/// Next group code: trimmed line parsed as `i32`, or `None` at EOF/read error/non-UTF-8/non-numeric
+/// line (the binary DXF sentinel opens with one).
 fn next_code(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Option<i32> {
     read_line(reader, line)?;
 
     std::str::from_utf8(line).ok()?.trim().parse().ok()
 }
 
-/// The value the group code above it belongs to, which is text of any shape — an empty one
-/// included — and is never read as a code itself.
+/// Next value line trimmed as UTF-8 (`None` at EOF/read error/non-UTF-8); may be empty and is never
+/// parsed as a code.
 fn next_value<'a>(reader: &mut impl BufRead, line: &'a mut Vec<u8>) -> Option<&'a str> {
     read_line(reader, line)?;
 
@@ -139,8 +139,7 @@ fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Option<()> {
 mod tests {
     use super::*;
 
-    /// A drawing of one entity list, in the sections a real file carries in front of it: the
-    /// header, the tables, and then whatever the caller wrote.
+    /// A drawing of one entity list after the header/tables sections a real file carries.
     fn drawing(entities: &str) -> String {
         format!(
             "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n\
@@ -189,8 +188,8 @@ mod tests {
             );
         }
 
-        // A 2D polyline is the outline every drafting sheet is drawn with, and the viewer draws
-        // nothing of it: the entity the model claim is asked about is not the name of one.
+        // 2D POLYLINE (no 8/16/64 flag bit) is a sheet outline: f3d draws nothing and the model
+        // claim must reject it.
         assert!(
             !is_3d_of(
                 "flat.dxf",
@@ -200,9 +199,8 @@ mod tests {
         );
     }
 
-    /// **The scan reads group-code pairs and never the text of the file**, which is the whole
-    /// reason it exists: a drawing whose label, layer or block name is spelled `3DFACE` is a
-    /// drawing of a sheet, and a search of the bytes would hand it to a viewer that draws nothing.
+    /// CONTRACT: the scan reads group-code pairs, never raw text — a layer name or `TEXT` content
+    /// spelled `3DFACE` is a 2D sheet; a byte search would misroute it to f3d.
     #[test]
     fn a_name_inside_a_value_is_not_an_entity() {
         assert!(
@@ -210,8 +208,8 @@ mod tests {
                 "labelled.dxf",
                 &drawing(&section(
                     "ENTITIES",
-                    // The `1` and `2` group codes carry strings, and both of these read
-                    // `3DFACE`: a text entity's own content, and a layer's name.
+                    // The `1` (TEXT content) and `8` (layer name) group codes carry `3DFACE`
+                    // strings; the `90`/`70` pairs are LWPOLYLINE vertex count and flags.
                     "0\nTEXT\n8\n3DFACE\n10\n0\n1\n3DFACE\n\
                      0\nLWPOLYLINE\n8\n3DFACE\n90\n2\n70\n0\n"
                 ))
@@ -220,9 +218,8 @@ mod tests {
         );
     }
 
-    /// The geometry the viewer cannot draw: the modern 2D entities, and the ACIS solids, which are
-    /// a separate kernel's bodies rather than a mesh. Each of them is a sheet the render engine
-    /// imports whole.
+    /// Geometry the viewer cannot draw: modern 2D entities and ACIS solids (a separate kernel's
+    /// bodies, not meshes); each is a sheet the render engine imports whole.
     #[test]
     fn the_entities_the_viewer_has_no_reader_for_are_not_its() {
         assert!(
@@ -244,8 +241,8 @@ mod tests {
             "a drafting sheet of 2D entities and an ACIS body is the render engine's"
         );
 
-        // A `SPLINE` and a `3DSOLID` carry a flag word of 8 and one of 1: neither is a polyline,
-        // and the two are why the flag word is only read inside one.
+        // `SPLINE` (70=8) and `BODY` (70=64) carry flags that would match `POLYLINE_FLAGS_3D` if the
+        // 70 were read outside a POLYLINE; only a POLYLINE's flag word is inspected.
         assert!(
             !is_3d_of(
                 "acis.dxf",
@@ -255,9 +252,8 @@ mod tests {
         );
     }
 
-    /// Both of the sections a solid is written in are scanned: a block is where a repeated one
-    /// lives, and a drawing whose only 3D geometry is a block the sheet has not placed is still a
-    /// file the viewer can draw.
+    /// Both scanned sections matter: blocks are where repeated solids live, so a drawing whose only
+    /// 3D geometry is an unplaced block is still f3d's.
     #[test]
     fn the_geometry_a_block_holds_is_the_viewers_too() {
         assert!(
@@ -272,14 +268,13 @@ mod tests {
         );
     }
 
-    /// The bound, both ways: a marker past it is the render engine's answer, and the binary
-    /// spelling — whose sentinel sits where the first group code would be — is one the viewer
-    /// cannot read at all.
+    /// Byte bound and binary spelling: a `3DFACE` past `SCAN_BYTES` is not seen -> false; binary DXF
+    /// (`AutoCAD Binary DXF` sentinel where the first code would be) -> false.
     #[test]
     fn a_drawing_past_the_bound_and_one_written_as_binary_are_the_render_engines() {
         let mut late = drawing(&section("ENTITIES", "0\nLWPOLYLINE\n90\n4\n"));
-        // Padded with entities in a section of its own, so the cap is what stops the scan rather
-        // than the end of the file.
+        // Padding: 16,384 TEXT entities (32,768 pairs / 256 KiB) in their own ENTITIES section; both
+        // SCAN_PAIRS (hit first at 20k) and SCAN_BYTES exclude the later 3DFACE while the file goes on.
         let padding = "0\nTEXT\n1\nfiller\n".repeat(SCAN_BYTES as usize / 16);
         late.push_str(&section("ENTITIES", &padding));
         late.push_str(&section("ENTITIES", "0\n3DFACE\n8\n0\n"));
@@ -297,10 +292,8 @@ mod tests {
         );
     }
 
-    /// **A drawing is written with its group codes right-justified**, so the scanner is handed
-    /// `  0` in front of every one of them: what it reads is the code a line names rather than the
-    /// column it starts in, which is why the padding in front of a front is the front's question
-    /// alone (see `ascii_dxf`).
+    /// DXF writers right-justify group codes (`  0`); `next_code`/`next_value` trim each line, so
+    /// indentation is irrelevant. The front matcher's pad acceptance is `src/formats/model_formats.rs::ascii_dxf`.
     #[test]
     fn a_code_written_in_the_columns_a_drawing_is_written_with_is_still_a_code() {
         assert!(
@@ -320,8 +313,8 @@ mod tests {
         );
     }
 
-    /// **A BOM is not a group code**: the front steps over one (`ascii_dxf`), so the scan reads the
-    /// code behind it, and what the drawing holds is the same answer it would be without it.
+    /// UTF-8 BOM before the first code is stripped by `strip_bom` (mirroring
+    /// `src/formats/model_formats.rs::ascii_dxf`); answer matches the BOM-less drawing.
     #[test]
     fn a_drawing_that_opens_with_a_bom_is_read_from_the_code_behind_it() {
         assert!(
@@ -341,8 +334,8 @@ mod tests {
         );
     }
 
-    /// A file that is not there, an empty one, and one whose first line is not a group code are
-    /// all answered false: nothing is opened on their account twice.
+    /// Missing file, empty file, and one truncated after `0`, `SECTION`, `2` (no section-name value)
+    /// all answer false without error or retry.
     #[test]
     fn nothing_to_read_is_not_geometry() {
         assert!(!is_3d(Path::new("no-such-drawing.dxf")));
