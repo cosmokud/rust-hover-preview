@@ -1,53 +1,37 @@
-//! What a taskbar button's hover shows of the pin itself.
+//! What a taskbar button's hover shows of the pin.
 //!
-//! The hover of a window is a live picture of that window: the Shell takes what the Desktop Window
-//! Manager composed for it and draws it small. That is why a playing player's hover is the film and
-//! a minimized one's is the last frame it showed — nothing the player does, and nothing this app can
-//! do either, unless there is a window of the pin's to be a picture of.
+//! The Shell draws a window's hover from its live DWM composition; a minimized window's is the last
+//! frame it cached on the way down. Neither shows the pin unless a window of the pin's wears the button
+//! or the button's stand-in is given the pin through a DWM thumbnail (`DwmRegisterThumbnail`):
+//! CONTRACT: the stand-in mirrors one window of the pin's, so the hover is the picture the Shell would
+//! draw had the pin itself worn the button, and a film moves without this app drawing a frame.
 //!
-//! There is one. The stand-in the taskbar button belongs to is given the pin's own content by a DWM
-//! thumbnail — the Shell drawing one window inside another (`DwmRegisterThumbnail`) — so a pin's
-//! hover is the picture the Shell would have drawn had the pin itself been the window in the
-//! taskbar, and a film inside it moves without this app drawing a frame.
+//! Which window is mirrored is `mirror_source`'s answer: a kind whose picture lives in another window
+//! (`MediaType::draws_in_a_window_of_its_own`) mirrors only that one — `webview_preview::showing_hwnd`
+//! for engine kinds, `VIDEO_HWND` otherwise (player, f3d model) — else the first visible of
+//! `[VIDEO_HWND, webview_preview::showing_hwnd, PREVIEW_HWND]`. On own-window pins the pin's window is
+//! chrome around those siblings (`pin_lifecycle::place_pinned_siblings`). An audio pin is pictured by
+//! the pin's own window, where its card is drawn; the hover's three transport buttons
+//! (`pin_taskbar_buttons`) sit beside that picture and do not replace it.
 //!
-//! Which window is asked first, because it is not always the preview window: a film FFmpeg plays and
-//! a document the engine draws have windows of their own standing in the pin's band, and the preview
-//! window is a hole there with a caption and a bar around it (see `place_pinned_siblings`).
+//! INVARIANT: a mirror is registered once per (source handle, source process, client box) triple and
+//! left alone until one of the three changes (`PinMirror::already_shows`, `sync_pin_mirror`): a moving
+//! mirror costs three comparisons a tick and no Shell calls.
 //!
-//! A mirror is registered once per source and left alone. What is asked of the Shell again is asked
-//! when the source, its process or the box changes — a pin swapped to another file, a window resized,
-//! a player relaunched into the very number of the window it replaced — and the answer is a window,
-//! a process and a box, so a mirror costs this app three comparisons a tick.
+//! GOTCHA: a minimized button's hover is not a mirror — the thumbnail is composed over the stand-in
+//! only while it is up and dies with the window. The stand-in is made with `DWMWA_HAS_ICONIC_BITMAP`
+//! (`pin_taskbar::supply_the_stills_of_this_window`) and its iconic still is answered from
+//! `PIN_PICTURE` (a capture taken before the pin's windows leave the screen, or from `CURRENT_MEDIA`;
+//! see `take_the_pin_picture`, `answer_the_thumbnail_request`). Without one the Shell uses the icon.
 //!
-//! A sound is pictured by the pin's own window, which is where its card is drawn: the peek of a
-//! sound is its card, the way the peek of a picture is the picture. The three buttons beside it are
-//! what a sound put away has to *offer*; they are not a reason for its hover to hold nothing (see
-//! `mirror_source` and `pin_taskbar_buttons`).
+//! The other windows that wear a button (a film host, or the pin's own window on non-film kinds) are
+//! pictured by themselves through `capture_window_pixels`
+//! (`pin_film_host::keep_the_pins_picture_for_the_taskbar`), never the desktop DC; the caller names the
+//! window.
 //!
-//! shortcut: the pin's own window is a layered one, and what the Shell composes for a layered window
-//! as a thumbnail source is not something this app can ask without a screen to look at. If a picture,
-//! a page or a card turns out to be a hover with nothing in it, the fallback is to draw the pin's
-//! own surface into the stand-in instead of mirroring it — the surface is already a DIB this app
-//! owns (see `DibSurface::bitmap` and `render_layered_preview`), so no mirror is needed for it.
-//!
-//! **And a hover of a *minimized* window is not a mirror at all.** What the Shell holds of a window
-//! that has gone down is a still of the window's own rows — the last thing the app drew — and a mirror
-//! this app registered *into* the stand-in is no part of those rows: it is composed over them while
-//! the window is up, and it goes with the window's going down. The stand-in therefore *supplies* that
-//! still itself: it is made wearing `DWMWA_HAS_ICONIC_BITMAP` (see `pin_taskbar`), and when the Shell
-//! asks for the thumbnail of a button that is down, the pin's own picture is handed over — a picture
-//! taken off the desktop while the pin's windows were still on the screen (see `take_the_picture_of`,
-//! `answer_the_thumbnail_request`). What the Shell holds otherwise is its own default for a window
-//! with nothing of its own: the window's icon, stretched into whatever box the stand-in was sized to,
-//! which is what a put-away pin's hover showed for every kind of pin.
-//!
-//! **The other windows that wear a button are the ones a pin stands in of its own** — a film's host, and
-//! the pin's own window on every kind that is not a film — and they are pictured by *themselves*: the film
-//! in a host is a thumbnail the Shell composes over its client and no part of its own rows, so the picture
-//! the button holds is taken of the host as the desktop shows it, film and chrome together (see
-//! `pin_film_host::keep_the_pins_picture_for_the_taskbar`). Which window a picture is taken of is
-//! therefore the caller's to name — the stand-in is pictured by the window the pin's picture is really
-//! in, and a window that wears the button by itself.
+//! shortcut: the preview window is layered, and a layered window's composition cannot be asked without
+//! reading the screen. If a hover ever comes up empty, draw the pin's own layered DIB into the stand-in
+//! instead (`surfaces::layered_surface_pixels`, `src/ui/preview_window/paint.rs::render_layered_preview`).
 
 use super::*;
 
@@ -61,52 +45,40 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{SetBrushOrgEx, SetStretchBltMode, StretchBlt, HALFTONE};
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow, IsWindowVisible};
 
-/// How large a mirrored pin may be on its longest side.
-///
-/// The Shell draws a hover at its own size whatever the window holds, so this is the ceiling on what
-/// a hover costs in pixels: a display at 100% draws a thumbnail a few hundred pixels wide, one at
-/// 300% wants three times that, and 640 covers the last of them with room for a pin that is not a
-/// widescreen picture.
+/// UNIT: pixels, longest side (`mirror_size`). WHY: the Shell draws a hover at its own size whatever
+/// the source holds; 640 covers 300%-scale thumbnails and non-widescreen pins.
 const PIN_MIRROR_MAX_PIXELS: i32 = 640;
 
-/// The largest box a stored pin picture is kept inside: 1920 by 1080.
+/// Largest stored pin-picture box: 1920x1080. UNIT: pixels.
 ///
-/// `WM_DWMSENDICONICTHUMBNAIL` names the Shell's own bound when it asks for a still, and
-/// `DwmSetIconicLivePreviewBitmap` requires a bitmap no larger than the window's client area; the
-/// answer path already fits the stored picture to each ask (`thumbnail_size`). Capping the stored
-/// copy at a 1080p box leaves those asks the resolution a taskbar preview draws at — a display at
-/// 300% scaling draws one a few hundred pixels wide — while never keeping a 4K pin's ~33 MB frame
-/// between a collapse and the next pin. A picture already inside the box is kept pixel for pixel.
+/// `WM_DWMSENDICONICTHUMBNAIL` asks carry the Shell's own bound and `DwmSetIconicLivePreviewBitmap`
+/// needs at most the client area; `thumbnail_size` fits each ask. WHY: taskbar previews draw a few
+/// hundred pixels wide (even at 300%), while a 4K pin's ~33 MB frame must not be kept between
+/// collapse and the next pin. A picture inside the box is kept pixel for pixel.
 const PIN_PICTURE_MAX_WIDTH: i32 = 1920;
 const PIN_PICTURE_MAX_HEIGHT: i32 = 1080;
 
-/// The stand-in's mirror: the window the Shell is drawing into it, the size its own window was left
-/// at, and the registration the Shell answered with.
-///
-/// The three travel together — a new source is a new registration, and a new size is a new box for
-/// the picture to be drawn in — so they are one value rather than three flags that could disagree.
+/// The stand-in's mirror: source window, source process, client box and DWM registration handle.
+/// INVARIANT: kept as one value (new source = new registration, new box = resized stand-in); the
+/// fields must never disagree.
 static PIN_MIRROR: Mutex<PinMirror> = Mutex::new(PinMirror::NOTHING);
 
-/// What the stand-in is showing, which is `NOTHING` for a stand-in with no pin in it.
+/// What the stand-in is showing; `PinMirror::NOTHING` while nothing is mirrored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PinMirror {
-    /// The source window as the number of its handle, or zero while nothing is mirrored.
+    /// Source window handle as `isize`, or 0 while nothing is mirrored.
     source: isize,
-    /// The process the source window belongs to, which is what tells a window that has been made
-    /// again from the one this registration was taken with: a handle is a slot the system hands out
-    /// again, and a player ended and begun inside one tick can be given the very number of the window
-    /// it replaced (see `window_process`).
+    /// Owning process of `source`. GOTCHA: HWNDs are reused — a player relaunched within one tick can
+    /// get the same handle; the pid tells the new window from the registered one (`window_process`).
     source_process: u32,
-    /// The size the stand-in's *client area* was left at, which is the box the picture goes in.
+    /// Wanted stand-in client size (`mirror_size` output) the destination is measured in.
     client: (i32, i32),
-    /// What the Shell answered with when it took the registration, or zero.
+    /// `DwmRegisterThumbnail` handle, or 0.
     thumbnail: isize,
 }
 
 impl PinMirror {
-    /// A mirror of nothing: no source, no registration, and the square the stand-in is created in —
-    /// which is the square it keeps until there is a picture to put in it, since a picture once
-    /// taken is never given up for a box with nothing in it (see `sync_pin_mirror`).
+    /// Nothing mirrored: no source, no registration, and the 1x1 square the stand-in is created in.
     const NOTHING: Self = Self {
         source: 0,
         source_process: 0,
@@ -114,49 +86,35 @@ impl PinMirror {
         thumbnail: 0,
     };
 
-    /// Whether this is already that window, of that process, in that box, which is the whole of what
-    /// the Shell has been told — so the whole of what deciding to ask it again costs.
+    /// True iff the mirror already records this (source, process, client box): the per-tick check.
     fn already_shows(&self, source: isize, source_process: u32, client: (i32, i32)) -> bool {
         self.source == source && self.source_process == source_process && self.client == client
     }
 }
 
-/// Give the stand-in the pin's own picture again, if anything about it has changed.
+/// Sync the stand-in's DWM mirror with the pin's source; called each preview-loop tick
+/// (`src/ui/preview_window/event_loop.rs`) and by `keep_the_pin_for_the_taskbar` before collapse.
+/// CONTRACT: Shell calls happen only when `PinMirror::already_shows` is false (three comparisons a
+/// tick otherwise).
 ///
-/// Called on every tick of the preview loop, and answered with a window, its process and the size of
-/// its client area: nothing is asked of the Shell unless one of them is not what it was told, which
-/// is what makes a moving mirror cost this app nothing per frame.
-///
-/// **A picture once taken is the picture to hold.** The window the pin is drawn by is off the screen
-/// on roads of its own — a display or DPI change takes the preview down before the hover it came from
-/// is replayed, a player is ended and begun again, a media is swapped for another — and settling a
-/// mirror for a window that is not there takes down the registration the picture stands in *and*
-/// re-sizes the stand-in for a box with nothing in it: what the stand-in holds after that is its own
-/// surface, which this app has never painted, so its hover is whatever the Shell's surface for that
-/// window last had rather than the pin. What that costs is not only the hover of the moment: the
-/// frame a put-away pin's button holds is taken off *that* surface when the stand-in goes down, so a
-/// collapse in the middle of one of those roads is a button whose peek is empty for the rest of the
-/// run. So a picture already taken is left standing until another can be taken in its place — which
-/// for a pin put away is the same rule at its narrowest, since every window the pin's picture could
-/// be taken from is off the screen by then (see `keep_the_pin_for_the_taskbar`, `mirror_source`).
+/// INVARIANT: no visible source (`mirror_source` -> `None`) or no client area leaves the existing
+/// mirror, registration and box untouched — a picture once taken is the picture to hold. WHY: settling
+/// against a gone window would unregister and resize the stand-in to 1x1, so a collapse on those roads
+/// (display/DPI change, relaunch, swap) would minimize a 1x1 stand-in with no box for the stored still.
 pub(super) fn sync_pin_mirror(kind: Option<MediaType>) {
     let Some(hwnd) = pin_taskbar::showing_taskbar_window() else {
         return;
     };
 
-    // Nothing of the pin's is on the screen to be pictured, so what the stand-in holds is the picture
-    // to hold: it is left exactly as it stands, in the box it stands in.
+    // No pin window on screen to picture: leave the mirror and its box untouched.
     let Some(source) = mirror_source(kind) else {
         return;
     };
 
-    // Safety: the window came out of `mirror_source`, which settles `IsWindow` on the handle it
-    // answers with, and what is asked of it is the process it belongs to: a question about a window
-    // rather than a change to it.
+    // SAFETY: `mirror_source` returned a window that passed `IsWindow`/`IsWindowVisible`; reads its pid.
     let process = unsafe { window_process(source) };
 
-    // Safety: the same window, asked for the size of its client area: a measurement rather than a
-    // change, and nothing at all for a window that has gone.
+    // SAFETY: read-only `GetClientRect`; `None` when gone keeps the picture already taken.
     let Some(area) = (unsafe { client_size(source) }) else {
         return;
     };
@@ -170,16 +128,13 @@ pub(super) fn sync_pin_mirror(kind: Option<MediaType>) {
         return;
     }
 
-    // Safety: the destination is this app's own stand-in window, the source is a window this app is
-    // showing the pin in, and the registration taken before this one is this module's own.
+    // SAFETY: `hwnd` is the stand-in, `source` a live pin window, `mirror` is `PIN_MIRROR`'s guarded state.
     unsafe { settle_mirror(hwnd, &mut mirror, source, process, client) };
 }
 
-/// Take the mirror down: there is no pin left whose button could be hovered.
-///
-/// It is the stand-in going away that asks for this, and not the pin: a registration left behind a
-/// hidden window is a registration the Shell is still drawing, and one of those per pin is a leak of
-/// the Shell's own resources.
+/// Take the mirror down when the stand-in hides or is destroyed (`pin_taskbar::hide_pin_taskbar`,
+/// `close_pin_taskbar`). WHY: a registration behind a hidden window is still drawn by the Shell and
+/// leaks Shell resources per pin; unregister and reset happen in one lock hold.
 pub(super) fn stop_pin_mirror() {
     let Ok(mut mirror) = PIN_MIRROR.lock() else {
         return;
@@ -189,18 +144,15 @@ pub(super) fn stop_pin_mirror() {
         return;
     }
 
-    // Safety: the number is the registration this module was answered with and has held since, and
-    // it is taken down once and put out of the state in the same move.
+    // SAFETY: this module's own live registration, cleared in the same lock hold.
     let _ = unsafe { DwmUnregisterThumbnail(mirror.thumbnail) };
     *mirror = PinMirror::NOTHING;
 }
 
-/// Keep the pin in its taskbar button: take the picture the button is to hold *before* the windows it
-/// is a picture of are taken off the screen.
-///
-/// The whole of this function is where it is called from, which is the collapse into the taskbar
-/// before the pin's windows go (see `collapse_pin_to`): a picture of a window that has been taken off
-/// the screen is a picture of nothing, so it is taken while there is still one to take.
+/// Keep the pin in its taskbar button: capture the still before the pin's windows leave the screen.
+/// ORDER: `pin_taskbar::show_pin_taskbar_mirroring` -> `sync_pin_mirror` -> `take_the_pin_picture` ->
+/// `DwmFlush`. Sole production caller: `pin_bubble::collapse_pin_to_at` (`PinMinimizeTo::Taskbar`,
+/// before `hide_pinned_windows`): an off-screen window captures nothing.
 pub(super) unsafe fn keep_the_pin_for_the_taskbar() {
     pin_taskbar::show_pin_taskbar_mirroring();
     sync_pin_mirror(current_media_type());
@@ -208,14 +160,17 @@ pub(super) unsafe fn keep_the_pin_for_the_taskbar() {
     let _ = DwmFlush();
 }
 
-/// Capture the preview's picture before hiding windows on collapse into bubble,
-/// so a subsequent `bubble_to_taskbar()` preserves the preview's real aspect & content.
+/// Capture `PIN_PICTURE` before hiding windows on a collapse into the bubble, so a later
+/// `pin_bubble::bubble_to_taskbar` has the pin's real aspect and content to fit the stand-in to.
 pub(super) fn capture_pin_picture_before_collapse() {
     take_the_pin_picture();
 }
 
-/// Fit the stand-in window to the previously captured `PIN_PICTURE`'s aspect ratio
-/// when transitioning bubble -> taskbar, never capturing or adopting the bubble HWND.
+/// Bubble -> taskbar: resize the stand-in's client area to the stored `PIN_PICTURE`'s aspect
+/// (`mirror_size`) and mark iconic stills out of date so the Shell re-asks.
+/// CONTRACT: never captures or adopts the bubble HWND (`pin_bubble::bubble_to_taskbar` hides it first;
+/// `mirror_source` refuses a showing bubble). No stored picture -> box untouched. Records the box in
+/// `PIN_MIRROR.client`; creates the stand-in if absent (`pin_taskbar::pin_taskbar_window`).
 pub(super) unsafe fn prepare_stand_in_for_taskbar_from_bubble() {
     let size = PIN_PICTURE
         .lock()
@@ -234,9 +189,12 @@ pub(super) unsafe fn prepare_stand_in_for_taskbar_from_bubble() {
     the_stills_are_out_of_date(hwnd);
 }
 
-/// Invalidate or refresh `PIN_PICTURE` and notify DWM when the pinned file or size changes
-/// (especially while collapsed in bubble or minimized to taskbar) so stale wrong-aspect stills
-/// from a previous file are never shown.
+/// Re-sync `PIN_PICTURE` with the standing pin's media and tell DWM the stills are out of date.
+/// CONTRACT: called after a media install into `CURRENT_MEDIA`
+/// (`src/ui/preview_window/pin_install.rs::install_pinned_media`). Collapsed
+/// (`pin_model::pin_is_collapsed`) -> rebuild from `current_media_pin_picture`; otherwise clear it (a
+/// live pin's hover comes from the mirror). Invalidates iconic bitmaps on the showing stand-in, film
+/// host and real pin window (`the_stills_are_out_of_date`).
 pub(super) fn invalidate_or_refresh_pin_picture() {
     let refreshed = if pin_is_collapsed() {
         current_media_pin_picture()
@@ -259,41 +217,31 @@ pub(super) fn invalidate_or_refresh_pin_picture() {
     }
 }
 
-/// The picture the button holds of a pin that is put away: what the Shell's still of that button is
-/// made of.
-///
-/// It is a picture of this app's own rather than a mirror, because the Shell draws the hover of a
-/// window that is *down* from the bitmap the app hands it rather than from the window's composition —
-/// and a mirror is composed over the stand-in rather than in it (see this module's header).
+/// The still a put-away pin's taskbar button holds, handed to the Shell by
+/// `answer_the_thumbnail_request` and `answer_a_live_preview_ask`. WHY not a mirror: the Shell draws a
+/// down window's hover from the app's bitmap, and a DWM thumbnail is only composed over the stand-in
+/// (see this module's header).
 struct PinPicture {
-    /// The picture, as the desktop was showing it (see `screen_pixels`).
+    /// BGRA pixels, top-down, `width * height * 4` bytes; `thumbnail_bitmap` forces alpha 255.
     pixels: Vec<u8>,
     width: u32,
     height: u32,
 }
 
-/// The one picture the button holds: taken where a pin is put away, and handed to the Shell when it
-/// asks what the button of a window that is down looks like.
-///
-/// Behind a lock rather than a thread-local because the two ends of it are not the same thread by
-/// construction: one is the collapse, and the other is a message from the Shell's own clock.
+/// The one stored still handed to the Shell on every iconic ask (`answer_the_thumbnail_request`).
+/// Behind a `Mutex` (not a thread-local): the store (collapse, media install) and the Shell's ask are
+/// different call paths and the Shell asks at a time of its own choosing.
 static PIN_PICTURE: Mutex<Option<PinPicture>> = Mutex::new(None);
 
-/// Take the pin's picture, while there is still a window of the pin's on the screen to take it of.
+/// Capture the pin's still into `PIN_PICTURE` while a pin window is still on screen, if there is one.
 ///
-/// **This is what the hover of a put-away pin needs and never had.** What the Shell holds of a window
-/// that has gone down is its own default for a window with nothing of its own — the window's icon,
-/// stretched into the box the stand-in was sized to — because a stand-in whose only content is a
-/// mirror of another window has no still of its own: the mirror is composed over it while it is up and
-/// goes with the window's going down. The picture taken here is what the Shell is handed instead,
-/// every time it asks (see `answer_the_thumbnail_request`).
-///
-/// It is taken of the same window the mirror is of, and at the same moment: while a pin is being put
-/// away and its own windows are still on the screen to be read (see `keep_the_pin_for_the_taskbar`). A
-/// window of the pin's that is not drawn where it stands — a player on its way out, a preview a
-/// display change has taken down, a window the Shell has minimized — is no picture at all, and the
-/// picture already taken is the one to hold, which is the rule the mirror itself keeps (see
-/// `sync_pin_mirror`).
+/// CONTRACT: with a visible source (`mirror_source`), captures it through `take_the_picture_of`
+/// (per-window `PrintWindow`, in-memory surface or `CURRENT_MEDIA`; never the desktop DC), a failed
+/// capture keeping the stored picture; with no visible source, stores `current_media_pin_picture()`
+/// when in-process media has a frame (works hidden/collapsed), else returns. Invalidates the showing
+/// stand-in's iconic bitmaps. Callers: `keep_the_pin_for_the_taskbar`,
+/// `capture_pin_picture_before_collapse`. WHY: a down window's iconic still is the app's bitmap, not
+/// the stand-in's composition (a mirror dies with the window); the Shell's fallback is the window icon.
 fn take_the_pin_picture() {
     if let Some(source) = mirror_source(current_media_type()) {
         take_the_picture_of(source);
@@ -305,9 +253,7 @@ fn take_the_pin_picture() {
         return;
     }
 
-    // The Shell keeps the bitmap it was last handed, and it does not know that this one is of another
-    // file: it is told that its stills are out of date, and it asks for this one the next time a button
-    // of this window is looked at.
+    // Tell the Shell its cached still is stale so it re-asks the next time the button is looked at.
     let Some(hwnd) = pin_taskbar::showing_taskbar_window() else {
         return;
     };
@@ -315,8 +261,9 @@ fn take_the_pin_picture() {
     the_stills_are_out_of_date(hwnd);
 }
 
-/// Bring a captured picture inside the 1080p box, keeping its shape, or answer nothing for a
-/// buffer with no picture in it.
+/// Fit captured BGRA pixels inside the 1920x1080 `PIN_PICTURE` box, aspect preserved
+/// (`thumbnail_size`); `None` for zero dimensions or a buffer shorter than `width * height * 4`.
+/// CONTRACT: truncates a longer buffer; a picture inside the box is kept unchanged. UNIT: `w * h * 4`.
 fn pin_picture_within_the_shells_box(
     mut pixels: Vec<u8>,
     width: u32,
@@ -346,6 +293,7 @@ fn pin_picture_within_the_shells_box(
     })
 }
 
+/// Fit `pixels` into the `PIN_PICTURE` box and store them; no-op for an unusable frame.
 fn store_pin_picture(pixels: Vec<u8>, width: u32, height: u32) {
     let Some(picture) = pin_picture_within_the_shells_box(pixels, width, height) else {
         return;
@@ -355,7 +303,7 @@ fn store_pin_picture(pixels: Vec<u8>, width: u32, height: u32) {
     }
 }
 
-/// True if BGRA buffer has any non-black RGB pixel (guards against blank D3D/PrintWindow frames).
+/// True iff any BGRA pixel has non-zero R, G or B; guards against blank D3D/PrintWindow frames.
 fn pixels_are_non_black(pixels: &[u8]) -> bool {
     pixels
         .as_chunks::<4>()
@@ -364,15 +312,13 @@ fn pixels_are_non_black(pixels: &[u8]) -> bool {
         .any(|px| (px[0] | px[1] | px[2]) != 0)
 }
 
-/// The taskbar picture a still of `CURRENT_MEDIA` makes, resampled straight from an opaque frame's
-/// own BGRA bytes.
-///
-/// An opaque frame's composition is a copy of its pixels (see `compose_preview_pixels_into`), so
-/// the full-size copy `current_media_pixels` made is skipped and the picture is written directly
-/// into the 1920×1080 box — the collapse of a 24 MP 100% pin used to compose a 91.6 MB copy and
-/// then hand it to `image::imageops::resize`'s ~99 MB float intermediate beside the frame. A frame
-/// with transparency still composes its backdrop at full size first, since that blend has to
-/// happen before the scale.
+/// The still `CURRENT_MEDIA`'s frame makes, resampled straight into the 1920x1080 box from an opaque
+/// frame's BGRA bytes (`resize_bgra_pixels`). CONTRACT: `None` for `Video`, `EngineSvg`, `EngineFont`,
+/// `Model`, `Loading`, full-mode `Pdf` (`the_pinned_document_is_full`) and zero/short frames.
+/// WHY the fast path: `compose_preview_pixels_into` copies an opaque frame verbatim, so the full-size
+/// copy is skipped; a transparent frame still composes its backdrop first (`current_media_pixels`).
+/// The skipped path cost two extra frame-sized buffers on a 24 MP pin (copy + `image::imageops::resize`
+/// float intermediate).
 fn current_media_pin_picture() -> Option<PinPicture> {
     let guard = CURRENT_MEDIA.lock().ok()?;
     let media = guard.as_ref()?;
@@ -420,8 +366,9 @@ fn current_media_pin_picture() -> Option<PinPicture> {
     pin_picture_within_the_shells_box(pixels, width, height)
 }
 
-/// Read BGRA pixels directly from `CURRENT_MEDIA` for in-process rendered media kinds.
-/// Never touches the desktop DC; works even when the preview window is hidden/collapsed.
+/// Composite `CURRENT_MEDIA`'s in-process frame over `preview_background` into opaque BGRA; never
+/// touches the screen DC, so it works while hidden or collapsed. CONTRACT: `None` for the kinds
+/// `current_media_pin_picture` excludes and zero/short frames; alpha forced 255. UNIT: `w * h * 4`.
 fn current_media_pixels() -> Option<(Vec<u8>, u32, u32)> {
     let guard = CURRENT_MEDIA.lock().ok()?;
     let media = guard.as_ref()?;
@@ -463,9 +410,15 @@ fn current_media_pixels() -> Option<(Vec<u8>, u32, u32)> {
     Some((out, width, height))
 }
 
-/// Capture `source` per-window / in-memory without ever calling `GetDC(NULL)`.
+/// Capture `source` per-window or from this app's own memory; never calls `GetDC(NULL)` (the desktop
+/// DC), so overlapping windows are never captured. ORDER: film host -> adopted player/model source
+/// (`the_source_window`), host, `current_media_pixels`; own preview/real pin window -> engine page
+/// then `PrintWindow(source)` for engine/full-PDF kinds, else layered surface -> `current_media_pixels`
+/// -> `PrintWindow` (blank accepted only with no prior `PIN_PICTURE`); other HWND -> `PrintWindow`,
+/// blank rejected. UNIT: BGRA `w*h*4` bytes (alpha forced to 255 in `thumbnail_bitmap` /
+/// `current_media_pixels`).
 fn capture_window_pixels(source: HWND) -> Option<(Vec<u8>, u32, u32)> {
-    // 1. Film host: capture the actual player/model HWND offscreen (not the black host backdrop).
+    // 1. Film host: capture the adopted player/model window, not the black host backdrop.
     if pin_film_host::film_host() == Some(source) {
         if let Some(player) = pin_film_thumbnail::the_source_window() {
             if let Some((pixels, w, h)) = surfaces::print_window_pixels(player) {
@@ -474,7 +427,7 @@ fn capture_window_pixels(source: HWND) -> Option<(Vec<u8>, u32, u32)> {
                 }
             }
         }
-        // Fallback: host itself (e.g. painted cover or solid fill in tests), still ignoring desktop.
+        // Fallback: the host itself (e.g. a painted cover or solid fill in tests), still no desktop DC.
         if let Some((pixels, w, h)) = surfaces::print_window_pixels(source) {
             if pixels_are_non_black(&pixels) {
                 return Some((pixels, w, h));
@@ -486,7 +439,7 @@ fn capture_window_pixels(source: HWND) -> Option<(Vec<u8>, u32, u32)> {
     let is_own_preview = source.0 as isize == PREVIEW_HWND.load(Ordering::SeqCst)
         || pin_real_window::real_pin_window() == Some(source);
 
-    // 2. Own preview/pin window: prefer our own in-memory surface / media buffer over PrintWindow.
+    // 2. Own preview/pin window: prefer the in-memory layered surface or media buffer over PrintWindow.
     if is_own_preview {
         let kind = current_media_type();
         let is_engine_or_full_pdf = kind.is_some_and(|k| {
@@ -514,6 +467,7 @@ fn capture_window_pixels(source: HWND) -> Option<(Vec<u8>, u32, u32)> {
             return Some(media);
         }
         if let Some((pixels, w, h)) = surfaces::print_window_pixels(source) {
+            // Blank PrintWindow is accepted only while no picture is stored, so re-capture never stores black.
             let has_prior = PIN_PICTURE.lock().ok().is_some_and(|p| p.is_some());
             if pixels_are_non_black(&pixels) || !has_prior {
                 return Some((pixels, w, h));
@@ -522,7 +476,7 @@ fn capture_window_pixels(source: HWND) -> Option<(Vec<u8>, u32, u32)> {
         return None;
     }
 
-    // 3. Standalone player / WebView2 / other HWND: offscreen PrintWindow only, reject blank frames.
+    // 3. Any other HWND (standalone player, WebView2): offscreen PrintWindow only; reject blank frames.
     let (pixels, w, h) = surfaces::print_window_pixels(source)?;
     if pixels_are_non_black(&pixels) {
         Some((pixels, w, h))
@@ -531,10 +485,10 @@ fn capture_window_pixels(source: HWND) -> Option<(Vec<u8>, u32, u32)> {
     }
 }
 
-/// Take the picture `source` is showing, to be handed to the Shell as the still of a taskbar button.
-///
-/// Captures directly from our own in-memory surface/media or per-window `PrintWindow(PW_RENDERFULLCONTENT)`;
-/// never reads the composited desktop DC (`GetDC(NULL)`), so overlapping windows can never be captured.
+/// Capture the picture `source` is showing into `PIN_PICTURE`, to hand to the Shell as a taskbar
+/// button's still. CONTRACT: reads this app's in-memory surface/media or per-window `PrintWindow`
+/// (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`), never the desktop DC (`GetDC(NULL)`), so overlapping
+/// windows never appear. No-op when `capture_window_pixels` finds nothing.
 pub(super) fn take_the_picture_of(source: HWND) {
     let Some((pixels, width, height)) = capture_window_pixels(source) else {
         return;
@@ -550,41 +504,34 @@ pub(super) fn iconic_bitmaps_invalidated() -> u32 {
     ICONIC_BITMAPS_INVALIDATED.load(Ordering::SeqCst)
 }
 
-/// Tell the Shell that the stills of `button` are out of date, so that it asks for the picture this app
-/// holds the next time that button is looked at.
-///
-/// Safety: `button` is a window of this app's that supplies its own stills (see
-/// `pin_taskbar::supply_the_stills_of_this_window`).
+/// Tell the Shell that `button`'s iconic stills are stale (`DwmInvalidateIconicBitmaps`) so it re-asks
+/// this app's picture when the button is next looked at. SAFETY: `button` is this app's window that
+/// supplies its own stills (`pin_taskbar::supply_the_stills_of_this_window`).
 pub(super) fn the_stills_are_out_of_date(button: HWND) {
     #[cfg(test)]
     ICONIC_BITMAPS_INVALIDATED.fetch_add(1, Ordering::SeqCst);
-    // Safety: the window is this app's own, and what is asked of it is a renewal of its own stills
-    // rather than a change to what it is showing.
+    // SAFETY: the window is this app's own; the call only renews its stills.
     let _ = unsafe { DwmInvalidateIconicBitmaps(button) };
 }
 
-/// Give the picture up: there is no pin left whose button could hold it.
-///
-/// It is the button going that asks for this and not the pin: a window made again for the next pin is
-/// a button the picture of the pin before it must not be handed for (see `close_pin_taskbar`,
-/// `pin_taskbar_window`).
+/// Drop the stored still (`PIN_PICTURE`). Called when the button goes away
+/// (`pin_taskbar::close_pin_taskbar`), the pin ends (`pin_lifecycle` hide-pin teardown), the film host
+/// is torn down (`pin_film_host::take_down_the_pin_film_host`), and when a pin comes back live
+/// (`pin_film_host::bring_the_film_back`, `pin_bubble` restore) so a live hover is not frozen to it.
 pub(super) fn forget_the_pin_picture() {
     if let Ok(mut picture) = PIN_PICTURE.lock() {
         *picture = None;
     }
 }
 
-/// Answer the Shell's ask for the still of a button that is down, with the pin's own picture.
-///
-/// The Shell asks only while it is showing an *iconic* representation of the window — which is every
-/// moment a pin is put away into the taskbar, and the one moment a film host that owns the pin's chrome
-/// is minimized — and it asks because the window told it there would be a bitmap to be had (see
-/// `pin_taskbar::supply_the_stills_of_this_window`). The box it asked in is `requested`: a bitmap past
-/// either side of it is refused outright, and a bitmap it is never given leaves the button with the
-/// Shell's own default, which is the window's icon (see `take_the_picture_of`).
-///
-/// Safety: the window is one of this app's own that supplies its own stills, asked from its own window
-/// procedure.
+/// Answer `WM_DWMSENDICONICTHUMBNAIL` for a down button with `PIN_PICTURE` fitted into `requested`.
+/// CONTRACT: the Shell asks only while showing an iconic representation (pin put away into the
+/// taskbar; minimized film host or own-window pin) because `pin_taskbar::
+/// supply_the_stills_of_this_window` set `DWMWA_HAS_ICONIC_BITMAP`. No picture, or a size/bitmap that
+/// cannot be made, means no `DwmSetIconicThumbnail` call and the button keeps the Shell's default window
+/// icon. `thumbnail_size` never exceeds either side of `requested`. SAFETY: `hwnd` is this app's
+/// window supplying its own stills, called from its window procedure; `requested` is `(width, height)`
+/// pixels from `answer_a_thumbnail_ask`.
 pub(super) unsafe fn answer_the_thumbnail_request(hwnd: HWND, requested: (i32, i32)) {
     let Ok(picture) = PIN_PICTURE.lock() else {
         return;
@@ -600,37 +547,30 @@ pub(super) unsafe fn answer_the_thumbnail_request(hwnd: HWND, requested: (i32, i
         return;
     };
 
-    // Safety: the bitmap is this call's own, made for this ask, and the window is the one the ask
-    // arrived at. The Shell copies what it is given, so the bitmap goes with this call's own surface
-    // rather than being kept (see `DibSurface`).
+    // SAFETY: `bitmap` is this call's own `DibSurface` bitmap, `hwnd` the ask's window; the Shell copies
+    // the pixels, so it is dropped with this call's surface rather than kept (`DibSurface`).
     if unsafe { DwmSetIconicThumbnail(hwnd, bitmap.bitmap(), 0) }.is_ok() {
         #[cfg(test)]
         THUMBNAILS_HANDED_OVER.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-/// How many thumbnails this run has handed to the Shell: **what it drew with them is the Shell's**, so
-/// this is the half of a still's road a test can see — was the ask answered with a picture at all (see
-/// `answer_the_thumbnail_request`).
+/// Count of thumbnails handed to the Shell this run: what the Shell draws with them is not
+/// observable, so tests assert this half of the still road (see `answer_the_thumbnail_request`).
 #[cfg(test)]
 static THUMBNAILS_HANDED_OVER: AtomicU32 = AtomicU32::new(0);
 
-/// The thumbnails this run has handed to the Shell (see `THUMBNAILS_HANDED_OVER`).
+/// Test reader for `THUMBNAILS_HANDED_OVER`.
 #[cfg(test)]
 pub(super) fn thumbnails_handed_over() -> u32 {
     THUMBNAILS_HANDED_OVER.load(Ordering::SeqCst)
 }
 
-/// The Shell's ask for the still of a button that is down, read out of the `WM_DWMSENDICONICTHUMBNAIL`
-/// it arrived in and answered with the picture this app holds.
-///
-/// It is one function rather than a line in each window procedure, because there are two windows of
-/// this app's a pin can be put away as — the stand-in and the film host that owns its chrome — and the
-/// message means the same thing to both: the high word of `lparam` is the widest thumbnail the Shell
-/// will take and the low word is the tallest (see `answer_the_thumbnail_request`).
-///
-/// Safety: `hwnd` is a window of this app's that supplies its own stills, asked from its own window
-/// procedure.
+/// Decode `WM_DWMSENDICONICTHUMBNAIL`'s `lparam` and answer with `PIN_PICTURE`: high word = widest
+/// thumbnail the Shell takes, low word = tallest. One helper because three window classes answer it
+/// alike: the stand-in (`pin_taskbar_proc`), the film host (`pin_film_host` proc) and the preview /
+/// real pin window (`window_proc`). SAFETY: `hwnd` is this app's window supplying its own stills,
+/// called from its window procedure.
 pub(super) unsafe fn answer_a_thumbnail_ask(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let asked = lparam.0 as u32;
     let requested = ((asked >> 16) as i32, (asked & 0xFFFF) as i32);
@@ -638,8 +578,9 @@ pub(super) unsafe fn answer_a_thumbnail_ask(hwnd: HWND, lparam: LPARAM) -> LRESU
     LRESULT(0)
 }
 
-/// Answer `WM_DWMSENDICONICLIVEPREVIEWBITMAP` (Aero Peek on iconic taskbar button)
-/// with the same aspect-preserving `PIN_PICTURE` so Explorer never stretches or shows stale content.
+/// Answer `WM_DWMSENDICONICLIVEPREVIEWBITMAP` (live preview / Aero Peek on an iconic button) with
+/// `PIN_PICTURE` fitted to the client area (own size if unavailable or <= 1 px). SAFETY: `hwnd` is
+/// this app's window supplying its own stills, called from its window procedure.
 pub(super) unsafe fn answer_a_live_preview_ask(hwnd: HWND) -> LRESULT {
     let Ok(picture) = PIN_PICTURE.lock() else {
         return LRESULT(0);
@@ -662,7 +603,7 @@ pub(super) unsafe fn answer_a_live_preview_ask(hwnd: HWND) -> LRESULT {
     LRESULT(0)
 }
 
-/// What the button holds, for a test asking which picture a put-away pin's button is showing.
+/// Test reader: `PIN_PICTURE` as `(pixels, width, height)`.
 #[cfg(test)]
 pub(super) fn the_pin_picture() -> Option<(Vec<u8>, u32, u32)> {
     let picture = PIN_PICTURE.lock().ok()?;
@@ -670,12 +611,9 @@ pub(super) fn the_pin_picture() -> Option<(Vec<u8>, u32, u32)> {
     Some((picture.pixels.clone(), picture.width, picture.height))
 }
 
-/// The box a thumbnail is made in: the picture's own shape, brought inside the box the Shell asked
-/// for and never past it.
-///
-/// A picture already smaller than the ask is handed over at its own size, since the Shell draws what
-/// it is given into the room it has. Nothing is ever made larger: the Shell refuses a thumbnail with a
-/// dimension past the box it asked in.
+/// Aspect-preserving thumbnail size for `picture` inside `requested`; never upscales or exceeds either
+/// requested side. CONTRACT: `None` when a requested side <= 0; picture sides clamp to >= 1; rounds to
+/// nearest and clamps to `1..=requested`. A smaller picture keeps its own size. UNIT: pixels.
 fn thumbnail_size(requested: (i32, i32), picture: (u32, u32)) -> Option<(u32, u32)> {
     let (asked_width, asked_height) = requested;
     if asked_width <= 0 || asked_height <= 0 {
@@ -694,27 +632,23 @@ fn thumbnail_size(requested: (i32, i32), picture: (u32, u32)) -> Option<(u32, u3
     Some((out_w, out_h))
 }
 
-/// The bitmap a picture is handed over in: the picture scaled into `width` x `height`, opaque
-/// everywhere.
-///
-/// What the Shell is handed is a bitmap of this app's own making, which the Shell copies, so it goes
-/// with this call's own surface rather than being kept (see `DibSurface`).
+/// The opaque bitmap handed to the Shell: `picture` scaled into `width` x `height`.
+/// INVARIANT: `picture.pixels` is exactly `picture.width * picture.height * 4` BGRA bytes (the raw
+/// copy trusts it). CONTRACT: `None` on surface creation or `StretchBlt` failure; the `DibSurface` is
+/// this call's own and the Shell copies it (`src/text/text_paint.rs::DibSurface::bitmap`).
 fn thumbnail_bitmap(picture: &PinPicture, width: u32, height: u32) -> Option<DibSurface> {
     let source = DibSurface::create(picture.width, picture.height)?;
 
-    // Safety: the surface was made by this call, of the picture's own size, and nothing else has a
-    // pointer to what is behind it.
+    // SAFETY: the surface is this call's, at the picture's exact size; nothing aliases its bits.
     unsafe {
         std::ptr::copy_nonoverlapping(picture.pixels.as_ptr(), source.bits(), picture.pixels.len());
     }
 
     let target = DibSurface::create(width, height)?;
-    // Safety: both surfaces were made by this call, and what is asked of the device contexts is a
-    // scaling copy between them.
+    // SAFETY: both surfaces are this call's; a scaling copy between their device contexts.
     unsafe {
-        // GDI's own filtering rather than a nearest-neighbour copy: a picture taken of a display's
-        // worth of pixels is brought down to a box a few hundred wide, and a hover is read at a
-        // glance. The brush origin travels with the mode: halftone measures the destination from it.
+        // GDI HALFTONE filtering: a display-sized picture is scaled to a few hundred pixels and read at
+        // a glance; the brush origin must travel with the mode (HALFTONE measures destination from it).
         let _ = SetStretchBltMode(target.dc, HALFTONE);
         let _ = SetBrushOrgEx(target.dc, 0, 0, None);
         if !StretchBlt(
@@ -735,9 +669,8 @@ fn thumbnail_bitmap(picture: &PinPicture, width: u32, height: u32) -> Option<Dib
             return None;
         }
 
-        // GDI writes colour and not alpha, and what the Shell composites is premultiplied: a peek of a
-        // window is opaque everywhere, which is what a picture read off the desktop is (see
-        // `screen_pixels`).
+        // GDI writes colour without alpha and the Shell composites premultiplied: a hover peek must
+        // be opaque everywhere. Capture sources may leave alpha unset (`capture_window_pixels`).
         let rows =
             std::slice::from_raw_parts_mut(target.bits(), width as usize * height as usize * 4);
         for pixel in rows.as_chunks_mut::<4>().0 {
@@ -748,16 +681,10 @@ fn thumbnail_bitmap(picture: &PinPicture, width: u32, height: u32) -> Option<Dib
     Some(target)
 }
 
-/// Where a window's client area stands on the screen, or nothing for a window with no area to be a
-/// picture of.
-///
-/// The *client* area rather than the window's own rect, because that is what the mirror is of: what a
-/// player's window wears around the picture is not the pin (see `settle_mirror`). A window the Shell
-/// has minimized answers with no area at all, which is the answer that keeps the picture already
-/// taken — a minimized window is not drawn where it stands, so nothing read off the desk there would
-/// be the pin.
-/// The same area for a caller outside this module's mirror, which is the relaunch measurement that
-/// reads the pin off the desktop (see `still_probe`).
+/// Screen-space `RECT` of `hwnd`'s client area, or `None` when it has no area (`GetClientRect` fails or
+/// a side <= 0, as a minimized window). The client area, not the window rect, is what a mirror draws
+/// (`fSourceClientAreaOnly`, `settle_mirror`); no area keeps the stored picture (`sync_pin_mirror`).
+/// XREF: `still_probe::start` uses this to sample the pin host's box on the desk.
 pub(super) unsafe fn client_area_on_the_screen(hwnd: HWND) -> Option<RECT> {
     let mut area = RECT::default();
     GetClientRect(hwnd, &mut area).ok()?;
@@ -782,14 +709,9 @@ pub(super) unsafe fn client_area_on_the_screen(hwnd: HWND) -> Option<RECT> {
     })
 }
 
-/// Register the mirror of a window in the stand-in's client area, taking down the registration this
-/// window wore before it.
-///
-/// Every road out leaves the state saying what the stand-in was left showing, including the roads
-/// where the Shell refused: a registration that was not given is a hover with the desktop showing
-/// through it, and that is what it was before this module existed rather than a state to retry from.
-/// Compute an aspect-preserving destination rect inside `client_area` for `source_size`,
-/// centered when `client_area` has a different aspect (prevents DWM stretching into square/1x1 rects).
+/// Aspect-preserving destination rect for `source_size` inside `client_area`, centred when aspects
+/// differ; `None` when either side <= 0. UNIT: pixels in `client_area` coords. WHY: DWM stretches the
+/// source into the destination, so an off-aspect or off-centre rect distorts the hover.
 fn mirror_destination_rect(client_area: RECT, source_size: (i32, i32)) -> Option<RECT> {
     let avail_w = client_area.right - client_area.left;
     let avail_h = client_area.bottom - client_area.top;
@@ -811,6 +733,14 @@ fn mirror_destination_rect(client_area: RECT, source_size: (i32, i32)) -> Option
     })
 }
 
+/// Register `source` as the stand-in's DWM thumbnail, replacing any prior registration.
+/// ORDER: drop old registration and reset -> `fit_mirror_window` (destination is measured in the
+/// resized client area) -> `mirror_destination_rect` -> `DwmRegisterThumbnail` ->
+/// `DwmUpdateThumbnailProperties` (dest, visible, opacity 255, source client area only).
+/// CONTRACT: `DwmRegisterThumbnail` failure stores `PinMirror { source: 0, source_process: 0, client,
+/// thumbnail: 0 }`; update failure unregisters the new thumbnail and leaves `PinMirror::NOTHING`. Both
+/// leave `already_shows` false, so the next `sync_pin_mirror` retries. SAFETY: `hwnd` is this app's
+/// stand-in, `source` a window this app shows the pin in, `mirror` is `PIN_MIRROR`'s guarded state.
 unsafe fn settle_mirror(
     hwnd: HWND,
     mirror: &mut PinMirror,
@@ -823,9 +753,7 @@ unsafe fn settle_mirror(
     }
     *mirror = PinMirror::NOTHING;
 
-    // The window is the box the picture is drawn in, so it is moved before the picture is asked for:
-    // the destination is the client area as it stands, and a box measured before a move is the box
-    // the picture would have been drawn in a size ago.
+    // ORDER: resize the stand-in before measuring; the destination lives in the new client area.
     fit_mirror_window(hwnd, client);
 
     let mut area = RECT::default();
@@ -852,8 +780,8 @@ unsafe fn settle_mirror(
         rcSource: RECT::default(),
         opacity: 255,
         fVisible: true.into(),
-        // A player's window is a frame around a picture, and the picture is its client area: what is
-        // mirrored is what is being played rather than what the window is wearing.
+        // A player's window is a frame around its picture; the picture is its client area, so mirror
+        // the client area and not the window chrome.
         fSourceClientAreaOnly: true.into(),
     };
 
@@ -870,21 +798,17 @@ unsafe fn settle_mirror(
     };
 }
 
-/// Move the stand-in so that its *client area* is the size the picture needs, off every display.
-///
-/// The client area and not the window, because the destination of a thumbnail is measured in that
-/// area: what the stand-in wears around it is measured here rather than assumed from its style, and
-/// the arithmetic leaves the client area the source's own shape for a borderless window — which is
-/// what the stand-in is (see `pin_taskbar::stand_in_style`).
+/// Move the stand-in off every display (`pin_taskbar::TASKBAR_OFFSCREEN`) so its *client area* is
+/// `client` pixels. GOTCHA: a thumbnail destination is measured in the client area, not the window
+/// rect; the frame is measured live (`GetWindowRect - GetClientRect`, clamped >= 0) rather than derived
+/// from `pin_taskbar::stand_in_style`, leaving the client the source's exact shape.
 unsafe fn fit_mirror_window(hwnd: HWND, client: (i32, i32)) {
     let mut window = RECT::default();
     let mut area = RECT::default();
     let _ = GetWindowRect(hwnd, &mut window);
     let _ = GetClientRect(hwnd, &mut area);
 
-    // What the window wears around its client area, as it stands: measured rather than worked out
-    // from the style, which is the same answer for less code. A window that answers nothing is a
-    // window with nothing around it, which is the frame of a window that has gone.
+    // Measured frame around the client area; a gone window reports nothing, leaving frame (0, 0).
     let frame = (
         (window.right - window.left - (area.right - area.left)).max(0),
         (window.bottom - window.top - (area.bottom - area.top)).max(0),
@@ -900,10 +824,14 @@ unsafe fn fit_mirror_window(hwnd: HWND, client: (i32, i32)) {
     );
 }
 
-/// The window the pin's picture is in, or nothing where the pin has none to take.
-///
-/// Never selects the collapse bubble HWND: a bubble is square (or taller with its menu),
-/// so selecting it would overwrite the preview's real aspect ratio and picture.
+/// The window the pin's picture is in, or `None` when none is on screen to mirror.
+/// ORDER: refuses every source while a bubble shows (`pin_is_collapsed` &&
+/// `pin_bubble::showing_bubble_window().is_some()`: a bubble is square/menu-tall and would overwrite the
+/// pin's aspect and still). If the kind draws in a window of its own (`draws_in_a_window_of_its_own`,
+/// path from `pinned_media_owner`), asks only that one: `webview_preview::showing_hwnd` for engine
+/// kinds, `VIDEO_HWND` otherwise. Else the first visible of
+/// `[VIDEO_HWND, webview_preview::showing_hwnd, PREVIEW_HWND]`. `None` when none passes `on_the_screen`;
+/// callers keep their existing mirror on `None`.
 pub(super) fn mirror_source(kind: Option<MediaType>) -> Option<HWND> {
     if pin_is_collapsed() && pin_bubble::showing_bubble_window().is_some() {
         return None;
@@ -925,25 +853,21 @@ pub(super) fn mirror_source(kind: Option<MediaType>) -> Option<HWND> {
         .find_map(|window| on_the_screen(HWND(window as *mut _)))
 }
 
-/// A window the Shell is drawing, or nothing where it is not one: a handle that is no window at all
-/// — a player that has ended, a handle this app has not cleared yet — and a window that has been
-/// hidden both compose nothing, and both are answers here rather than handles to be mirrored.
+/// `Some(hwnd)` iff it is a real visible window (`IsWindow && IsWindowVisible`); a stale handle (a
+/// player that ended, a number this app has not cleared yet) and a hidden window both compose
+/// nothing, so both answer `None` rather than a handle to mirror.
 fn on_the_screen(hwnd: HWND) -> Option<HWND> {
     if hwnd.is_invalid() {
         return None;
     }
 
-    // Safety: the handle is one this app holds — its own window, its player's, or the engine's — and
-    // both questions are about the window rather than changes to it.
+    // SAFETY: this app's own handle (window, player or engine); both calls only query it.
     unsafe { (IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()).then_some(hwnd) }
 }
 
-/// The size the stand-in's client area is wanted at for a source's own size: the source's shape,
-/// brought down to `PIN_MIRROR_MAX_PIXELS` on its longest side.
-///
-/// The shape is kept exactly rather than the picture being given a box of this app's own choosing,
-/// because what the Shell draws is the source stretched into the box it is given: a box of another
-/// shape is a picture of another shape.
+/// Stand-in client size for a source client of `client`: same aspect, longest side capped at
+/// `PIN_MIRROR_MAX_PIXELS` (rounded to nearest, sides >= 1). UNIT: pixels. WHY exact aspect: the Shell
+/// stretches the source into the box given, so another shape draws another shape.
 fn mirror_size(client: (i32, i32)) -> (i32, i32) {
     let (width, height) = client;
     let (width, height) = (width.max(1), height.max(1));
@@ -959,24 +883,21 @@ fn mirror_size(client: (i32, i32)) -> (i32, i32) {
     )
 }
 
-/// A window's client area, or nothing for a window that has gone.
+/// Client size `(width, height)` of `hwnd` via `GetClientRect`, or `None` when the call fails (a gone
+/// window). UNIT: pixels. CONTRACT: zero/negative sides returned as-is; callers filter
+/// (`client_area_on_the_screen`) or clamp (`mirror_size`).
 unsafe fn client_size(hwnd: HWND) -> Option<(i32, i32)> {
     let mut client = RECT::default();
     GetClientRect(hwnd, &mut client).ok()?;
     Some((client.right - client.left, client.bottom - client.top))
 }
 
-/// The process a window belongs to, which is half of what says *which* window a mirror is of.
-///
-/// A handle on its own is not that answer: a handle is a slot the system hands out again, so a player
-/// that was ended and begun inside one tick — a walk stepping onto another film, a seek, a relaunch —
-/// can be given the very number of the window it replaced, at the very box that window stood at. A
-/// mirror compared by handle and box alone is then left registered to a window that is gone, and the
-/// Shell draws nothing into the stand-in for it (see `PinMirror::already_shows`).
+/// Owning process id of `hwnd` (`GetWindowThreadProcessId`, 0 on failure); half a mirror's identity.
+/// WHY: HWNDs are reused — a player ended and relaunched in one tick (walk step, seek, relaunch) can
+/// get the same handle and box, leaving a mirror on a dead window with nothing drawn (`already_shows`).
 unsafe fn window_process(hwnd: HWND) -> u32 {
     let mut process: u32 = 0;
-    // Safety: the handle is a window `on_the_screen` has already settled `IsWindow` on, and what is
-    // asked of it is the process it belongs to: a question about the window, not a change to it.
+    // SAFETY: the handle passed `IsWindow` in `on_the_screen`; this only reads its process id.
     let _ = GetWindowThreadProcessId(hwnd, Some(&mut process));
     process
 }

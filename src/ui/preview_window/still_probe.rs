@@ -1,28 +1,27 @@
-//! **What the pin is actually showing while a relaunch has no source of its own drawing in it**,
-//! read off the desktop rather than off this app's own bookkeeping.
+//! What the pin actually shows while a relaunch has no source of its own drawing in it, sampled off
+//! the composed desktop rather than from this app's bookkeeping.
 //!
-//! A seek's release takes the frame out of the source's own window, paints the pin's host, flushes,
-//! lets the registration go and ends the outgoing player at once (see
-//! `pin_film_thumbnail::stand_the_still`). **Whether that still is what the pin then shows is not a
-//! question this app can answer about itself** — a DWM thumbnail cannot outlive the drawing of its
-//! source, so a picture of this app's own is what replaces it — and the pin's own box is sampled as
-//! composed on the desk instead: a percentage of lit points, twenty times a second, from the release to
-//! a moment past the swap.
+//! On a relaunch's release (`pin_playback::relaunch_pinned_player` ->
+//! `pin_film_thumbnail::stand_the_outgoing_picture_from_its_dc`, `FreezeRoad::Dc` default) the frame is
+//! copied from the source window's own DC, painted as the host's cover, flushed, then the registration
+//! is dropped and the outgoing player ended (`stand_the_still`). Whether that still really covers the
+//! pin is not internally observable — a DWM thumbnail cannot outlive its source's drawing — so the
+//! pin's box is sampled on the desk: percentage of lit grid points at 20 Hz (`SAMPLE_EVERY`), from the
+//! release to `AFTER_SWAP` past the swap.
 //!
-//! **Every measurement ends with one result line**, whatever end it reaches: the swap, a newer
-//! relaunch, the pin going, or the bound.
+//! CONTRACT: every measurement writes exactly one `still probe result ...` line, whatever the end:
+//! the swap (`note_swapped`), a newer relaunch (`start`), the pin going (`forget`) or `THE_BOUND`;
+//! `start` with no host/box writes an `unavailable` line plus that `result` line (`announce_unmeasured`).
 //!
-//! The same sample convicted the `hide` road: measured on glass, a hidden source's thumbnail went
-//! black **18 to 71 ms** after the hide and stayed black until the swap — gaps of 415, 500, 520, 555
-//! and 700 ms across five seeks. No road that freezes the outgoing player can work, and the numbers
-//! are in `ARCHITECTURE.md` with the road that replaced it (see `pin_playback::FreezeRoad`).
+//! The same sampler ruled out the deleted `hide` road (hiding the outgoing player to freeze it): on
+//! glass a hidden source's thumbnail went black 18-71 ms after the hide and stayed black until the
+//! swap — gaps of 415, 500, 520, 555 and 700 ms across five seeks (`ARCHITECTURE.md`,
+//! `pin_playback::FreezeRoad`).
 //!
-//! The read is `surfaces::screen_pixels`, the same `BitBlt` off the screen a pin's taskbar picture is
-//! taken with — an ask for a window's last presented frame answers a layered or D3D window with black,
-//! which would measure the sampler rather than the pin.
-//!
-//! The gate is `RHP_PIN_TRACE`, because a probe that runs is a screen read twenty times a second: a
-//! run without it spawns no thread and reads nothing.
+//! Read via `surfaces::screen_pixels` (desktop `BitBlt` via `GetDC(NULL)`): asking a window for its
+//! last presented frame answers black for a layered/D3D window, measuring the sampler not the pin.
+//! Taskbar captures use the opposite route (`pin_taskbar_mirror::capture_window_pixels` never reads
+//! the desktop DC). Gate: `RHP_PIN_TRACE` (`pin_trace::asked`, cached); unset -> `start` does nothing.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -32,68 +31,59 @@ use windows::Win32::Foundation::{HWND, RECT};
 
 use super::pin_trace::{asked, note_pin_trace};
 
-/// How often the pin is read off the desk: a gap of 400-700 ms is what a relaunch costs, so twenty
-/// samples a second resolves both ends of it and the black inside it.
+/// Sampling period: 20 Hz (resolves a 400-700 ms relaunch gap and its black).
 const SAMPLE_EVERY: Duration = Duration::from_millis(50);
 
-/// How long the pin is watched past the swap, so a picture that only arrives with the swap is seen
+/// How long sampling continues past the swap, so a picture that only arrives with the swap is seen
 /// arriving rather than assumed.
 const AFTER_SWAP: Duration = Duration::from_millis(300);
 
-/// The bound on a probe that never sees a swap at all (a relaunch that died): the player-start bound
-/// with room over it, so a thread is never left reading the screen for a pin that has gone.
+/// Bound on a probe that never sees a swap (a relaunch that died): `VIDEO_START_WAIT_SECS` (10 s,
+/// `video_playback::VIDEO_START_WAIT_SECS`) plus margin, so the thread never reads on forever.
 const THE_BOUND: Duration = Duration::from_secs(12);
 
-/// The points a percentage is counted over, on each side of the grid — the grid a captured frame is
-/// gated on as well, so the pin and the still it is covered by are measured the same way.
+/// Grid side used to count lit percentage on both the pin sample and the captured-frame gate
+/// (`pin_film_thumbnail::the_frames_lit_share`), so pin and still are measured identically.
 pub(super) const GRID: u32 = 16;
 
 /// One relaunch's measurement.
 struct Probe {
-    /// The player the pin was showing when the measurement began: the one a still is painted from and
-    /// a hide took off the screen, whose end is what `outgoing=` reads.
+    /// Outgoing player pid; `outgoing=` reads `engine_processes::is_running(pid)` on it.
     pid: u32,
-    /// The host the pin's box is drawn through, as a handle number: what `z=` asks the registration
-    /// for, since the window actually drawn is the Shell's to answer and the record is this app's.
+    /// Host window handle (`isize`) the pin is drawn through; `z=` asks
+    /// `pin_film_thumbnail::the_standing_source_process` which process its registration draws.
     host: isize,
-    /// The pin's own box on the desk, read while it was still a box.
+    /// Screen-space `RECT` of the pin host's client area, captured in `start` while it had an area.
     area: RECT,
-    /// The moment the measurement began — the release that owes the cover, or the hide — so every
-    /// `t=+<N>ms` is counted from it.
+    /// Moment the measurement began (the release), zero point of every `t=+<N>ms`.
     started: Instant,
-    /// The moment the still was painted, or `None` while none has been: **the gap that counts is from
-    /// here**, because before it the pin is the outgoing player's own picture (see `note_painted`).
+    /// Moment the still was painted (`note_painted`), or `None`; the measured gap runs from here to
+    /// the swap, since before it the pin shows the outgoing player's own picture.
     painted_at: Option<Instant>,
-    /// The first sample that found nothing lit between the paint and the swap, or `None` where the
-    /// pin never went black after the cover went up.
+    /// First sample time (ms since `started`) where `the_pin_is_lit` was 0 during the covered gap
+    /// (painted, not yet swapped), or `None` if the pin never went black under the cover.
     black_at: Option<u128>,
-    /// The first sample that found **the outgoing source's own client** black, or `None` where the
-    /// player drew its own picture all the way to the swap — the field that tells a player that
-    /// stopped drawing from a picture the compositor stopped drawing (see `the_source_reading`).
+    /// First sample time (ms since `started`) the outgoing source's own client read black (`Some(false)`
+    /// from `pin_film_thumbnail::the_sources_picture_is_lit`), counted from the release; `None` if it
+    /// stayed lit/unreadable. Separates a player that stopped drawing from a compositor that did.
     src_first_black_at: Option<u128>,
-    /// The last percentage the outgoing source was read at, which is what `src_lit_at_swap` is taken
-    /// from at the moment the picture changes hands (see `note_swapped`).
+    /// Last readable source reading as percent (`0` or `100`), copied to `src_lit_at_swap` at swap.
     last_src: Option<u32>,
-    /// What the outgoing source was read at when the picture changed hands.
+    /// `last_src` at the moment the picture changed hands, or `None` (unreadable at swap or no swap).
     src_lit_at_swap: Option<u32>,
-    /// The moment the picture changed hands, or `None` while the swap is still owed (see
-    /// `note_swapped`).
+    /// Moment the picture changed hands (`note_swapped`), or `None` until then.
     swapped_at: Option<Instant>,
-    /// Whether the result has been written, so one measurement is one `still probe result` line
-    /// however many of the ends it reaches (see `announce`).
+    /// Whether `announce` already wrote the result line, so one measurement yields one result line.
     result: bool,
 }
 
 impl Probe {
-    /// **One result line, and one only**: the answer the measurement exists for.
-    ///
-    /// `painted=yes` is the road proven — a still of this app's was painted and no sample inside the
-    /// gap found the pin black — and `painted=no` is what it was instead: a `black_at=` inside the gap
-    /// is a pin that went black, and no still painted at all is a relaunch on the `off` road.
-    ///
-    /// A measurement that is given up before its swap — a newer relaunch, the pin going, the bound —
-    /// writes `note` first and then the same line, so a run is never left with a probe that said
-    /// nothing at all.
+    /// Write the single `still probe result` line, once (`self.result`).
+    /// CONTRACT: `painted=yes` (road proven) iff a still was painted and no covered-gap sample read the
+    /// pin black (`painted_at` is `Some`, `black_at` `None`); otherwise `painted=no` — black under the
+    /// cover, or nothing painted (`Off` road, rejected `Dc` capture, or unmeasured). A caller passing
+    /// `Some(note)` (`start`'s newer relaunch, `forget`) writes `still probe ended without a swap: <note>`
+    /// first; `run`'s bound path passes `None`.
     fn announce(&mut self, note: Option<&str>) {
         if self.result {
             return;
@@ -102,9 +92,6 @@ impl Probe {
         if let Some(note) = note {
             note_pin_trace!("still probe ended without a swap: {note}");
         }
-        // **`painted=yes` is the road proven**: a still of this app's went up and no sample between it
-        // and the swap found the pin black. `no` is a pin that went black under the cover, or a relaunch
-        // that painted nothing — a frame that came back too dark to be a picture.
         let painted = match self.painted_at {
             Some(_) if self.black_at.is_none() => "yes",
             _ => "no",
@@ -127,35 +114,33 @@ impl Probe {
     }
 }
 
-/// The relaunch being measured, or nothing between relaunches: one at a time, because a pin has one
-/// film on screen and a second seek restarts the measurement rather than stacking one on another.
+/// The relaunch being measured, or `None` between relaunches: one at a time; a second seek announces
+/// the older probe and replaces this record (`start`).
 static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
 
-/// Whether the sampling thread is up, so one probe is one thread however many relaunches it spans.
+/// Whether the sampling thread is up: one thread serves all relaunches it spans (`start` spawns only
+/// when `swap(true)` finds it false; see `the_measurement_is_over`).
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-/// Begin measuring a relaunch: the player the pin was showing.
-///
-/// It is begun at the **release**, on the way to the capture, so the paint that follows and the swap
-/// that ends it are one relaunch's. The gap that counts is the stretch from the paint to the swap
-/// (see `note_painted`).
-///
-/// Nothing is measured without `RHP_PIN_TRACE`, and nothing is measured for a pin with no host to be
-/// read from — a measurement with no box to sample has nothing to answer.
+/// Begin measuring a relaunch for outgoing player `pid`; called at the release in
+/// `pin_film_thumbnail::stand_the_outgoing_picture_from_its_dc`, before the frame capture.
+/// CONTRACT: gated on `pin_trace::asked()` (`RHP_PIN_TRACE`). Writes `note_the_covering_registration`
+/// first, then needs `pin_film_host::film_host` and a non-empty box from
+/// `pin_taskbar_mirror::client_area_on_the_screen`; either missing -> `announce_unmeasured`. Any older
+/// probe is announced (`a newer relaunch is the one measured`) and replaced. Spawns the thread only
+/// when `RUNNING` flips false -> true. The counted gap is paint -> swap (`note_painted`).
 pub(super) fn start(pid: u32) {
     if !asked() {
         return;
     }
-    // **What the pin's box is drawn through as this app believes it**, written at the release beside
-    // the measurement it is read against: a run can then tell a registration that stood from one this
-    // app thought stood (see `pin_film_thumbnail::note_the_covering_registration`).
+    // Record what this app believes the pin's box is drawn through (`pin_film_thumbnail::
+    // note_the_covering_registration`) so a run can compare it with the Shell's answer.
     super::pin_film_thumbnail::note_the_covering_registration();
     let Some(host) = super::pin_film_host::film_host() else {
         announce_unmeasured(pid, "the pin has no host to be read from");
         return;
     };
-    // Safety: the host is this app's own window, and what is asked of it is where its client stands
-    // on the screen.
+    // SAFETY: the host is this app's own window; `client_area_on_the_screen` only reads its client box.
     let Some(area) = (unsafe { super::pin_taskbar_mirror::client_area_on_the_screen(host) }) else {
         announce_unmeasured(pid, "the pin's box is not on the screen");
         return;
@@ -164,8 +149,7 @@ pub(super) fn start(pid: u32) {
     let Ok(mut held) = PROBE.lock() else {
         return;
     };
-    // **A newer relaunch does not swallow the older one's answer**: what the last one measured is
-    // written out in full before the record is replaced.
+    // A newer relaunch does not swallow the older one's answer: announce it before replacing.
     if let Some(mut older) = held.take() {
         older.announce(Some("a newer relaunch is the one measured"));
     }
@@ -190,9 +174,8 @@ pub(super) fn start(pid: u32) {
     std::thread::spawn(run);
 }
 
-/// A measurement that has nothing to measure still answers, **once and with the line every other end
-/// writes**: a run is never left with a relaunch whose measurement said nothing at all (see
-/// `announce`).
+/// A measurement with nothing to measure still answers: an `unavailable` line naming `pid` and `why`,
+/// then the same `still probe result painted=no ...` line every other end writes (`announce`).
 fn announce_unmeasured(pid: u32, why: &str) {
     note_pin_trace!("still probe unavailable pid {pid}: {why}");
     note_pin_trace!(
@@ -200,9 +183,8 @@ fn announce_unmeasured(pid: u32, why: &str) {
     );
 }
 
-/// The still this measurement was waiting on has been painted: **the gap the probe answers for begins
-/// here**, since before it the pin is the outgoing player's own picture and after it a still of this
-/// app's own (see `pin_film_thumbnail::stand_the_still`).
+/// The still was painted (`pin_film_thumbnail::stand_the_still`): the measured gap starts here (before
+/// it the pin is the outgoing player's picture). No-op with no probe or if already painted.
 pub(super) fn note_painted() {
     let Ok(mut held) = PROBE.lock() else {
         return;
@@ -216,8 +198,9 @@ pub(super) fn note_painted() {
     probe.painted_at = Some(Instant::now());
 }
 
-/// The picture has changed hands, so the gap is over: the result is written once, here, and the
-/// sampling goes on for a moment past it so the picture arriving is seen arriving.
+/// The picture changed hands (`pin_film_thumbnail::hand_the_picture_over`): write the result once
+/// here (`announce`); sampling continues `AFTER_SWAP` to see the new picture arrive. No-op with no
+/// probe or if already swapped.
 pub(super) fn note_swapped() {
     let Ok(mut held) = PROBE.lock() else {
         return;
@@ -229,16 +212,16 @@ pub(super) fn note_swapped() {
         return;
     }
     probe.swapped_at = Some(Instant::now());
-    // **The last reading taken of the outgoing source before the picture changed hands** is what the
-    // swap is answered with: the samples after it are the replacement's (see `the_source_reading`).
+    // Snapshot the outgoing source's last reading before the swap; after the replacement is adopted
+    // `the_sources_picture_is_lit(pid)` answers `None` (`the_source_reading`).
     probe.src_lit_at_swap = probe.last_src;
     probe.announce(None);
 }
 
-/// Give the measurement up — a newer relaunch, or the pin going — and write what it had.
-///
-/// **A probe is never left with no answer**: what would otherwise be a thread reading the desktop for
-/// a pin that has gone is one result line with the reason beside it.
+/// Give the measurement up with `why` (the pin going; sole caller
+/// `pin_film_thumbnail::forget_the_thumbnail_because`), writing `why` and the result if none yet
+/// (`announce`). CONTRACT: a probe is never left unanswered; the thread sees the empty slot and exits
+/// (`the_measurement_is_over`).
 pub(super) fn forget(why: &str) {
     let Ok(mut held) = PROBE.lock() else {
         return;
@@ -248,11 +231,11 @@ pub(super) fn forget(why: &str) {
     }
 }
 
-/// One sample: the player whose source is being measured, the host it is drawn in, the box on the desk
-/// the pin's band stands at, and the three moments a sample is timed by.
+/// One sample's snapshot `(pid, host, area, started, painted_at, swapped_at)`.
 type Step = (u32, isize, RECT, Instant, Option<Instant>, Option<Instant>);
 
-/// One sample's record, copied out under the lock so the pixels are read without it held.
+/// Snapshot the current probe's fields under the lock, or `None` with no probe held, so pixels are
+/// read without the lock.
 fn the_step() -> Option<Step> {
     let held = PROBE.lock().ok()?;
     let probe = held.as_ref()?;
@@ -266,19 +249,23 @@ fn the_step() -> Option<Step> {
     ))
 }
 
-/// Whether there is nothing left to measure, and the flag says so.
-///
-/// **The flag is cleared before the probe is looked at, and a measurement that arrived in the gap is
-/// taken up rather than left without a thread**: `start` spawns only when it finds the flag down, so a
-/// start that found it up just as this thread was finishing would otherwise leave a probe nobody
-/// samples. Answers `true` where this thread is done, and `false` where it owns the newer probe.
+/// Clear `RUNNING` and answer whether this thread is done: `true` when no probe waits, `false` when it
+/// re-claims `RUNNING` to sample a probe that arrived in the gap.
+/// ORDER: `RUNNING` is stored `false` *before* `PROBE` is checked. WHY: `start` stores the probe then
+/// spawns only if `RUNNING.swap(true)` is `false`; clearing the flag after seeing an empty slot would let
+/// a start in between find it up, spawn no thread, and leave a probe unsampled. `swap(true)` returning
+/// `false` re-claims ownership of that probe.
 fn the_measurement_is_over() -> bool {
     RUNNING.store(false, Ordering::Release);
     let waiting = PROBE.lock().ok().is_some_and(|held| held.is_some());
     !(waiting && !RUNNING.swap(true, Ordering::AcqRel))
 }
 
-/// The sampling thread: one line a sample, and the pin read off the desk rather than asked of itself.
+/// Sampling thread loop: one `still probe t=+<N>ms ...` line per sample, the pin read off the composed
+/// desktop (`the_pin_is_lit`) and the outgoing source's client beside it. CONTRACT: sets `black_at` only
+/// inside the covered gap (painted, not swapped), `src_first_black_at` from the release whenever the
+/// source reads black, `last_src` on every readable sample. Exits when no probe is left and
+/// `the_measurement_is_over` says done; else samples until `AFTER_SWAP` after swap or `THE_BOUND`.
 fn run() {
     loop {
         let Some((pid, host, area, started, painted_at, swapped_at)) = the_step() else {
@@ -289,23 +276,21 @@ fn run() {
         };
         let t = started.elapsed().as_millis();
         let lit = the_pin_is_lit(area);
-        // **The outgoing window's own client is read beside the pin's box**, because the pin going
-        // black cannot say which of the two stopped: a source still lit under a black pin is a
-        // picture the compositor stopped drawing, and a source read black with it is a player that
-        // stopped drawing (see `pin_film_thumbnail::the_sources_window_facts`).
+        // Read the outgoing source's client beside the pin box: a black pin cannot say which side
+        // stopped — lit source = compositor stopped drawing, black source = player stopped drawing
+        // (`the_source_reading`; `facts` = vis/layered/topmost, `pin_film_thumbnail::the_sources_window_facts`).
         let source = super::pin_film_thumbnail::the_sources_picture_is_lit(pid);
         let facts = super::pin_film_thumbnail::the_sources_window_facts(pid);
-        // **Whose window the box is drawn through, as the record answers it**: the outgoing player is
-        // `pid` and any other is `other`, which is a registration re-pointed rather than one gone.
+        // `z` = process the standing registration in `host` draws per this app's record: `pid` (the
+        // outgoing player), `other` (re-pointed), `none` (`pin_film_thumbnail::the_standing_source_process`).
         let drawn = super::pin_film_thumbnail::the_standing_source_process(HWND(host as *mut _));
         let z = match drawn {
             Some(drawn) if drawn == pid => "pid",
             Some(_) => "other",
             None => "none",
         };
-        // **Both facts are this app's own to answer honestly**: whether the player that was on screen
-        // is still running, and whether a registration is still standing in the host. A road that
-        // claims a still is proven must be read with `outgoing=ended thumb=unregistered`.
+        // This app's own honest facts: outgoing player process running? DWM registration standing? A
+        // proven-still run reads `outgoing=ended thumb=unregistered`.
         let outgoing = if super::engine_processes::is_running(pid) {
             "alive"
         } else {
@@ -340,15 +325,13 @@ fn run() {
                 RUNNING.store(false, Ordering::Release);
                 return;
             };
-            // **Only the covered gap counts as the gap**: the samples before the paint are the
-            // outgoing player's own picture and the ones after the swap are the replacement's, and a
-            // film that opens on black is not a pin that went black (see `note_painted`).
+            // Only the covered gap counts for `black_at`: before paint = outgoing picture, after swap =
+            // replacement; a film opening on black is not a pin going black (`note_painted`).
             let covered = probe.painted_at.is_some() && probe.swapped_at.is_none();
             if covered && probe.black_at.is_none() && lit == 0 {
                 probe.black_at = Some(t);
             }
-            // **The source's own reading is kept from the release**, not only inside the covered gap:
-            // where it first went black is the whole of the answer this field exists for.
+            // Source readings count from the release, not only the covered gap (first black is the answer).
             if probe.src_first_black_at.is_none() && source == Some(false) {
                 probe.src_first_black_at = Some(t);
             }
@@ -376,17 +359,12 @@ fn run() {
     }
 }
 
-/// The percentage of a grid inside the pin's own box that is lit, read off the desktop as it is
-/// composed.
-///
-/// The grid sits in the middle of the box rather than across all of it, because the pin's chrome — the
-/// caption's strip and the transport bar — is drawn into the band's edges, and a lit bar over a black
-/// film would read as a picture that is still there.
-///
-/// shortcut: a film that is black at every sampled point — a fade, black leader, a dark scene — reads
-/// as `0%` exactly like a black hole, so a run is read against a bright film, which is what the run
-/// book asks for. Upgrade it by comparing the samples rather than counting lit pixels, if a road ever
-/// needs to be measured against a dark one.
+/// Percentage (integer floor, 0..=100) of `GRID`x`GRID` points across the middle half of `area` lit on
+/// the composed desktop (`surfaces::screen_pixels`); 0 on a failed/empty screen read. UNIT: percent.
+/// WHY the middle half: the pin's chrome (caption strip, transport bar) sits along the band's edges, so
+/// a lit bar over a black film would read as a picture.
+/// shortcut: a genuinely black film (fade, black leader, dark scene) reads `0%` like a black hole; runs
+/// must use a bright film (run book). Upgrade to comparing samples for a dark-film road.
 fn the_pin_is_lit(area: RECT) -> u32 {
     let Some((pixels, width, height)) = super::surfaces::screen_pixels(area) else {
         return 0;
@@ -408,13 +386,12 @@ fn the_pin_is_lit(area: RECT) -> u32 {
             }
         }
     }
-    // A point is lit or it is not; the count is over the grid, so this is the percentage of it.
+    // Every sample point is lit or not; count over the full grid = percentage.
     lit * 100 / (GRID * GRID)
 }
 
-/// The outgoing source's own client as one field: the percentage a reading is worth, and which
-/// reading it was — because a window that answered nothing and a window that answered black are two
-/// different facts, and a run must never read one as the other.
+/// Format a source reading `<pct>%|<state>`: `100%|ok` (`Some(true)`), `0%|black` (`Some(false)`),
+/// `-|none` (`None`; never reported as black).
 fn the_source_reading(lit: Option<bool>) -> &'static str {
     match lit {
         Some(true) => "100%|ok",
@@ -423,7 +400,7 @@ fn the_source_reading(lit: Option<bool>) -> &'static str {
     }
 }
 
-/// One window fact as a field: `1` or `0` where there was a window to ask, `-` where there was none.
+/// Format one window fact (`vis`/`layered`/`topmost`): `1`/`0` (`Some(bool)`), `-` (`None`).
 fn a_flag(asked: Option<bool>) -> &'static str {
     match asked {
         Some(true) => "1",
@@ -454,10 +431,9 @@ mod tests {
         }
     }
 
-    /// **The result is written once, and it is the whole of the road's claim**: a still painted and a
-    /// pin never read black is `painted=yes black_at=never` with the gap measured from the paint, one
-    /// black sample inside the gap is `painted=no black_at=+Nms`, and a second end arriving after the
-    /// first writes nothing.
+    /// One result line per measurement: painted + never black -> `painted=yes black_at=never`; a black
+    /// sample in the gap -> `painted=no black_at=+Nms`; a second end writes nothing; a given-up probe
+    /// writes the reason line then the result.
     #[test]
     fn the_still_probe_answers_once_and_says_what_it_saw() {
         // The trace buffer is process-wide, so the tests that read it go one at a time.
@@ -513,14 +489,12 @@ mod tests {
         super::super::pin_trace::clear_noted();
     }
 
-    /// **The one field this measurement was extended for**: a pin read black says nothing about why,
-    /// so the outgoing source's own client is written beside it — and the difference between a source
-    /// that stayed lit (`100%|ok`, a picture the compositor stopped drawing) and one that went black
-    /// with the pin (`0%|black`, a player that stopped drawing) is the whole of what it is read for. A
-    /// window that answered nothing is `-|none`, and is never counted as a black one.
+    /// The source's own client is reported beside the pin: `100%|ok` (lit source under black pin =
+    /// compositor stopped drawing) vs `0%|black` (player stopped drawing) vs `-|none` (no answer, never
+    /// black). `src_first_black_at` = first black reading; `src_lit_at_swap` = last reading at swap.
     #[test]
     fn the_source_is_read_beside_the_pin_and_says_which_of_the_two_went_black() {
-        // The same one-at-a-time as above: both tests announce into the one trace buffer.
+        // Both tests announce into the one process-wide trace buffer, so they run one at a time.
         let _room = the_room_to_itself();
 
         assert_eq!(the_source_reading(Some(true)), "100%|ok");
@@ -532,8 +506,7 @@ mod tests {
             "a fact no window answered is not a zero"
         );
 
-        // The first black reading of the source is where it is counted, and the last reading before
-        // the swap is what the picture changed hands on.
+        // First black reading of the source, and its last reading before the swap.
         super::super::pin_trace::clear_noted();
         let mut probe = a_probe(true);
         probe.src_first_black_at = Some(72);

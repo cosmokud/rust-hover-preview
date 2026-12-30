@@ -1,14 +1,15 @@
-//! Turning a decoded picture into the pixels a window is painted with: the header-sniffing
-//! decodes, the tone-mapped read of a high-dynamic-range file, and the compose, scale and blend a
-//! frame goes through on its way into a band.
+//! Pixel pipeline for previews and pins: header-sniffed image decode and dimensions, float/HDR
+//! tone mapping, RGBA->BGRA conversion, backdrop compose/blend, preview scaling, and the shared
+//! GIF canvas (compositing + disposal).
 
 use super::*;
 
-/// Decode an image by sniffing its magic bytes rather than by the name it is written under.
+/// Decode `path` with the `image` crate, format guessed from magic bytes rather than from the
+/// file extension, under the shared decode budget (`image_decode_limits`: `max_alloc =`
+/// `decode_budget_bytes`).
 ///
-/// A picture is decoded by its header always: a `.dat` holding a PNG is a picture, and a
-/// `.png` holding a container is a container — which is the kind's question, and it has been
-/// asked by the time anything here is reached.
+/// Caller `load.rs::load_static_image` reaches this only for files routed as pictures, so content
+/// (not name) decides the decoder. `None` on open, sniff, or decode failure.
 pub(super) fn decode_image_with_header_check(path: &PathBuf) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::open(path)
         .ok()?
@@ -19,19 +20,15 @@ pub(super) fn decode_image_with_header_check(path: &PathBuf) -> Option<image::Dy
     reader.decode().ok()
 }
 
-/// Read image dimensions by sniffing magic bytes instead of trusting the extension.
+/// Source size `(width, height)` from the file header, extension ignored except for camera raws.
 ///
-/// A format the `image` crate has no reader for at all is a file it cannot answer for
-/// rather than a file that is not a picture, so the codec Windows has is asked before
-/// the answer is no: what a hover onto a `.heic`, or onto a still `.webp`, is measured
-/// from is its own frame; see `wic_image`.
-///
-/// A camera raw is the one kind where the header is asked last. Its TIFF directory often
-/// opens with the thumbnail the camera keeps for a file manager - an `.ERF` names a
-/// 160x120 strip in its first directory and the 3040x2024 reading in the second - so a
-/// layout placed from the header is a preview the size of a thumbnail while the codec
-/// develops the whole frame. What the codec reports is the size the raw is drawn at, and
-/// the picture the file keeps of itself is the answer where no codec is installed.
+/// ORDER: non-raw -> `image` header sniff (`with_guessed_format` -> `into_dimensions`), then
+/// `codec_dimensions` (`wic_image`, `dds_image`, `webp_image`). Raw
+/// (`src/formats/codecs.rs::is_raw_extension`) -> `codec_dimensions` first, then
+/// `src/readers/raw_preview.rs::dimensions` (largest embedded preview), and the header only as a
+/// last resort: a raw TIFF's first IFD is often a thumbnail strip before the full-size directory,
+/// so header-first would lay out a thumbnail-shaped preview. What the Windows codec reports is
+/// the size the raw is developed at.
 pub(super) fn image_dimensions_with_header_check(path: &Path) -> Option<(u32, u32)> {
     let from_header = image::ImageReader::open(path)
         .ok()
@@ -49,30 +46,24 @@ pub(super) fn image_dimensions_with_header_check(path: &Path) -> Option<(u32, u3
     from_header.or_else(|| codec_dimensions(path))
 }
 
-/// The size a picture of a format this app's own decoder does not read is measured
-/// from: the frame the codec Windows has for it reports, and — where that codec is the
-/// WebP one and the machine has none, which is what a Windows 10 machine usually is —
-/// libwebp's, which is in the binary; see `wic_image` and `webp_image`. A `.dds` of a
-/// format the codec does not read is measured by the decoder this app carries for the
-/// rest of that format; see `dds_image`.
+/// Size reported by the non-`image` decoders, tried in order:
+/// `src/readers/wic_image.rs::dimensions` (Windows WIC codec: HEIF/AVIF/JXL/etc., still WebP when
+/// the WebP extension is installed), `src/readers/dds_image.rs::dimensions` (app's DDS header
+/// reader), `src/readers/webp_image.rs::dimensions` (bundled libwebp, the usual Windows 10 fallback
+/// with no WebP codec). `None` when no reader answers.
 pub(super) fn codec_dimensions(path: &Path) -> Option<(u32, u32)> {
     wic_image::dimensions(path)
         .or_else(|| dds_image::dimensions(path))
         .or_else(|| webp_image::dimensions(path))
 }
 
-/// The eight-bit picture a picture whose samples are light is shown as.
+/// 8-bit RGBA for a float/light-valued picture (`ImageRgb32F` or `ImageRgba32F` only); `None` for
+/// every level-holding variant (PNG, JPEG, BMP, any 8/16-bit picture), so levels are never put
+/// through a transfer twice.
 ///
-/// `None` is every picture that holds levels already — a PNG, a JPEG, a BMP, and every
-/// other format this app's reader decodes — because a level put through a transfer
-/// function a second time is a washed-out picture rather than a corrected one.
-///
-/// What arrives as one of these is an `.exr` and a Radiance `.hdr`, which are the two
-/// float kinds the `image` crate has: three channels for a `.hdr` — and for the `.exr`
-/// that was written without an alpha — and four for the one that carries it. A
-/// single-channel file is the decoder's to widen, and it arrives as one of the two as
-/// well. What the curve does with them is `tone_map`'s; what is done here is the shape,
-/// and an alpha is not light and is not put through a curve.
+/// `Some` input comes from Radiance `.hdr` (3 channels) or `.exr` (3 channels, or 4 with alpha).
+/// RGB goes through `tone_map::ToneMap::current().encode` (exposure -> curve -> sRGB); alpha goes
+/// through `tone_mapped_alpha` with no curve. Output is RGBA8, `width * height * 4` bytes.
 pub(super) fn tone_mapped_image(img: &image::DynamicImage) -> Option<image::RgbaImage> {
     let (samples, channels, width, height) = match img {
         image::DynamicImage::ImageRgb32F(buffer) => (
@@ -109,10 +100,12 @@ pub(super) fn tone_mapped_image(img: &image::DynamicImage) -> Option<image::Rgba
     image::RgbaImage::from_raw(width, height, pixels)
 }
 
-/// An alpha as a level: brought into the range and scaled, with no curve applied — what
-/// the alpha of a float texture gets as well, and for the same reason: coverage is not
-/// light, and a picture composited over a backdrop with a curve put on its alpha is a
-/// picture that fades differently from every other one beside it.
+/// Coverage as an 8-bit level, no tone curve: non-finite -> `0`; else
+/// `(alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8`.
+///
+/// WHY no curve: coverage is not light; a transfer on alpha would make a translucent picture fade
+/// differently from its neighbours. Same float mapping as `src/readers/dds_image.rs::sample_alpha`
+/// (`narrow_float`).
 pub(super) fn tone_mapped_alpha(alpha: f32) -> u8 {
     if !alpha.is_finite() {
         return 0;
@@ -121,11 +114,11 @@ pub(super) fn tone_mapped_alpha(alpha: f32) -> u8 {
     (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-/// Convert RGBA pixels to BGRA for Windows GDI
+/// Copy an RGBA byte slice into a new BGRA buffer: `r`/`b` swapped per 4-byte pixel, trailing
+/// partial pixel copied unchanged (`rgba_to_bgra_in_place` on a fresh copy).
 ///
-/// Shared with the readers that hand back their own pixels rather than going through the
-/// `image` crate — a texture this app decodes itself, a codec's own frame — because a
-/// frame is composed in one order whatever produced it (see `dds_image`).
+/// Test/helper API: re-exported only under `#[cfg(test)]` at `src/ui/preview_window.rs`; production
+/// readers convert in place (`#[cfg_attr(not(test), allow(dead_code))]` covers non-test builds).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut bgra = rgba.to_vec();
@@ -133,15 +126,22 @@ pub(crate) fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     bgra
 }
 
-/// Swap the red and blue channels of an RGBA buffer in place, for a caller that owns the bytes
-/// and has no use for the RGBA copy after it: a 4K frame is one full allocation smaller at its
-/// peak than converting into a second buffer beside it.
+/// Swap red and blue of a straight-alpha RGBA-like buffer in place, one 4-byte pixel at a time
+/// (`as_chunks_mut::<4>`); a trailing 0..3-byte remainder and the alpha byte are untouched.
+///
+/// WHY in place: a 4K frame peaks one full frame allocation lower than converting into a second
+/// buffer; readers and animation decoders that own their bytes call this (`rgba_to_bgra` is the
+/// owning-copy form).
 pub(crate) fn rgba_to_bgra_in_place(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 }
 
+/// Checkerboard square colour `(r, g, b)` at `(x, y)`: 16 px squares, light `(224, 224, 224)`
+/// when `(x / 16 + y / 16)` is even, dark `(144, 144, 144)` otherwise.
+/// UNIT: `(x, y)` in the caller's pixel grid: frame coordinates in `compose_preview_row`, band
+/// coordinates in `media_data.rs::fill_backdrop_span` and `paint.rs::write_sampled_pixel`.
 pub(super) fn checkerboard_color(x: u32, y: u32) -> (u8, u8, u8) {
     if ((x / 16) + (y / 16)).is_multiple_of(2) {
         (224, 224, 224)
@@ -150,28 +150,22 @@ pub(super) fn checkerboard_color(x: u32, y: u32) -> (u8, u8, u8) {
     }
 }
 
-/// Compose `bgra` into `out` (BGRA, top-down) with `background` applied to the
-/// alpha channel, for a hover preview: the pixels the picture leaves empty are left empty, since
-/// the window is drawn under a pointer that is still working in the listing behind it (see
-/// `compose_preview_row`).
+/// Compose straight-alpha BGRA `bgra` into `out` (BGRA, top-down) over `background`, for the
+/// hover preview and taskbar still capture (the pinned band uses
+/// `src/ui/preview_window/paint.rs::compose_preview_pixels_into_band`, which passes
+/// `claim_the_empty = true`).
 ///
-/// Writes into the caller's buffer so a repaint can target the layered window's
-/// DIB directly, and walks it row by row so the per-pixel background position is
-/// a row/column counter instead of a division.
+/// CONTRACT: writes rows of `out[..expected]` (`expected = width * height * 4`); no-op when
+/// `width == 0` or `out.len() < expected`. If `opaque && usable >= expected` copies
+/// `bgra[..expected]` directly: at alpha 255 both the Transparent premultiply and the backdrop
+/// blends are identity, so the copy skips a division per channel (`ImageFrame::opaque`). Otherwise
+/// every whole row goes through `compose_preview_row(..., claim_the_empty = false)` with frame
+/// coordinates `(x, y)`: with `Transparent`, pixels of alpha 0 stay `[0, 0, 0, 0]` (click-through
+/// over the listing); with Black/White/Checkerboard the backdrop is opaque.
 ///
-/// `opaque` is the frame's own answer to whether every one of its pixels has an alpha of 255
-/// (see `ImageFrame`). Where it does, the frame *is* the composed surface and the whole of it
-/// is one copy: a pixel the backdrop cannot be seen through is the pixel the blend below would
-/// have written, in every backdrop kind, because both the premultiply a transparent backdrop
-/// asks for and the blend over an opaque one come to the pixel's own bytes where the alpha is
-/// 255. That is the difference between a copy and a division per channel per pixel, on every
-/// frame of a video or an animation drawn at the size of the display.
-///
-/// **A picture with transparency in it draws its backdrop, and a see-through one draws the pin**
-/// (see `compose_preview_row`): the pixels the picture leaves empty are given the least coverage a
-/// pixel can have, so a band this app paints is a band this app's window is hit-tested in, whatever
-/// stands behind it — and `fill_band_hit_testable`'s own claim is left to the rows and columns a
-/// picture is not drawn in at all (`fill_band_backdrop`).
+/// GOTCHA: a short source (`usable = bgra.len() / 4 * 4 < expected`) zero-fills only
+/// `out[usable..expected]`; rows past the source's last whole row are not composed, and the bytes
+/// of a partial row before `usable` keep whatever `out` held.
 pub(super) fn compose_preview_pixels_into(
     bgra: &[u8],
     width: u32,
@@ -186,7 +180,7 @@ pub(super) fn compose_preview_pixels_into(
         return;
     }
 
-    // A short source used to end up zero padded; keep that.
+    // Short source: zero-fill the missing tail (see the GOTCHA above).
     let usable = bgra.len() / 4 * 4;
     if usable < expected {
         out[usable..expected].fill(0);
@@ -207,15 +201,14 @@ pub(super) fn compose_preview_pixels_into(
     }
 }
 
-/// The same for a box of a frame rather than the whole of it: the box is where it sits in the
-/// frame, which is both what the checkerboard's squares are placed by and what the destination's
-/// rows are offset by.
+/// `compose_preview_pixels_into` for a `FrameBox` of a frame: `bgra` holds `area.bytes()` bytes of
+/// the frame's box, and `area` gives both the destination origin in `out` (`out_width` BGRA
+/// stride) and the frame coordinates used to place checkerboard squares.
 ///
-/// It is what the corner spinner is composed back through: what is drawn over a frame is drawn
-/// into a copy of the corner it sits in rather than into a copy of the frame, and the box is
-/// what that copy is (see `render_layered_preview_at`). A box carries what was drawn over the
-/// frame, so it is blended however opaque the frame under it was — it is a few thousand pixels
-/// either way.
+/// CONTRACT: no-op when `area.width == 0`, `area.height == 0`, or `bgra.len() < area.bytes()`.
+/// Rows are composed with `compose_preview_row(..., x_offset = area.left, y = frame row,
+/// claim_the_empty = false)`: the box is always blended, never the opaque fast path (it is a few
+/// thousand pixels). A destination row outside `out` returns early, keeping earlier rows.
 pub(super) fn compose_preview_block_into(
     bgra: &[u8],
     area: FrameBox,
@@ -242,7 +235,10 @@ pub(super) fn compose_preview_block_into(
     }
 }
 
-/// A box of a frame's pixels, copied out whole: the corner a spinner is drawn into.
+/// Copy a `FrameBox` out of `frame` (BGRA, `frame_width` stride) whole: `out` is cleared, resized
+/// to `area.bytes()` zeroed, then filled row by row. Used for the corner spinner box before
+/// overdraw (`paint.rs::render_layered_preview_at`).
+/// CONTRACT: a source row outside `frame` returns early, leaving the remaining `out` rows zeroed.
 pub(super) fn copy_frame_box_into(
     frame: &[u8],
     frame_width: u32,
@@ -264,15 +260,20 @@ pub(super) fn copy_frame_box_into(
     }
 }
 
-/// Compose one row of a frame into a row of the window's surface, over `background`.
+/// Compose one straight-alpha BGRA row `src_row` into `dst_row` over `background`.
 ///
-/// `claim_the_empty` is whether the pixels this row's picture leaves with no coverage are this
-/// window's to claim — which is not the same question as whether they are the picture's:
-/// a *pinned* window is a window whose whole band Windows hit-tests as its own, so a pixel the
-/// picture leaves empty is a pixel the press falls through to the listing behind it unless the
-/// pin claims the least coverage a pixel can have (see `claim_the_holes`). A hover preview is the
-/// opposite arrangement and passes `false`: it stands over a listing the user is working in, and
-/// the pixels it leaves empty are the ones a click must reach the file under it through.
+/// `claim_the_empty` only matters for `TransparentBackground::Transparent`. A pinned band passes
+/// `true` (`src/ui/preview_window/paint.rs::compose_preview_pixels_into_band`): alpha-0 pixels
+/// become `[1, 1, 1, 1]`, the least coverage that still hit-tests as the pin's band
+/// (`claim_the_holes`, `fill_band_hit_testable`), so presses do not fall through to the listing
+/// behind the pin. A hover preview passes `false` (`compose_preview_pixels_into`,
+/// `compose_preview_block_into`): alpha-0 pixels stay `[0, 0, 0, 0]`, so clicks reach the listing
+/// under the hover.
+///
+/// CONTRACT: `Transparent` premultiplies `b`/`g`/`r` by alpha (`(c * a + 127) / 255`) and keeps
+/// alpha; Black/White/Checkerboard blend over the opaque backdrop via `blend_pixel_over` (alpha
+/// 255). UNIT: `(x + x_offset, y)` is the pixel's frame coordinate for checkerboard squares
+/// (`x_offset` is 0 for a whole frame, `area.left` for a box).
 pub(super) fn compose_preview_row(
     src_row: &[u8],
     dst_row: &mut [u8],
@@ -294,16 +295,10 @@ pub(super) fn compose_preview_row(
                 let r = px[2] as u32;
                 let a = px[3] as u32;
 
-                // **A pixel the picture leaves empty is the pin's least claim rather than a
-                // hole**, which is the one thing a see-through backdrop may not write: a layered
-                // window is hit-tested by the shape of its pixels, so a band a picture is drawn
-                // over with nothing in it is a band Windows hands to whatever stands behind the
-                // pin — a title bar or a seek bar with no pixel under it answers nothing at all,
-                // and the hand falls through the very chrome it came for. Made of a pixel with no
-                // coverage in it and no other, and the smallest coverage there is: `backdrop
-                // * 254/255 + 1` is the backdrop the desktop already shows, a step away from the
-                // darkest end of it and never further than that one step (see
-                // `fill_band_hit_testable`).
+                // Claim empty pixels as [1, 1, 1, 1] (premultiplied BGRA, alpha 1/255): a layered
+                // window is hit-tested by pixel coverage, so a zero-alpha pixel drops presses
+                // through the pin's band. Over a backdrop this reads as `backdrop * 254/255 + 1`,
+                // one 8-bit step from the backdrop (`fill_band_hit_testable`).
                 if a == 0 && claim_the_empty {
                     *dst = [1, 1, 1, 1];
                     continue;
@@ -315,9 +310,8 @@ pub(super) fn compose_preview_row(
                 dst[3] = a as u8;
             }
         }
-        // The background is settled once per row rather than once per pixel: it
-        // cannot change inside the loop, and as a per-pixel match it cost a
-        // branch on every pixel of every animation frame.
+        // WHY arm-per-background: `background` is matched once per row call, not per pixel (a
+        // per-pixel match was a branch on every pixel of every animation frame).
         TransparentBackground::Black => {
             for (px, dst) in src_row
                 .as_chunks::<4>()
@@ -346,8 +340,8 @@ pub(super) fn compose_preview_row(
                 .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
                 .enumerate()
             {
-                // Squares are placed by where a pixel is in the *frame*, which for a box is
-                // not where it is in the box.
+                // Squares follow the frame coordinate, not the box/row-local index: `x_offset`
+                // maps a box column to its frame position.
                 let (r, g, b) = checkerboard_color(x as u32 + x_offset, y);
                 blend_pixel_over(px, dst, b as u32, g as u32, r as u32);
             }
@@ -355,7 +349,9 @@ pub(super) fn compose_preview_row(
     }
 }
 
-/// One pixel blended over an opaque background, written opaquely.
+/// One straight-alpha BGRA pixel blended over an opaque `bg_b`/`bg_g`/`bg_r` backdrop (BGRA
+/// order), rounded `(c * a + bg * (255 - a) + 127) / 255`; output alpha is always `255` and
+/// `dst`'s prior contents are ignored.
 #[inline]
 pub(super) fn blend_pixel_over(px: &[u8], dst: &mut [u8], bg_b: u32, bg_g: u32, bg_r: u32) {
     let a = px[3] as u32;
@@ -367,12 +363,15 @@ pub(super) fn blend_pixel_over(px: &[u8], dst: &mut [u8], bg_b: u32, bg_g: u32, 
     dst[3] = 255;
 }
 
-/// The scale a preview of `orig` size takes inside a room, for the scale the
-/// configuration asked for.
+/// Scale factor for a preview of `(orig_width, orig_height)` inside `(room_width, room_height)`
+/// under `preview_scale`: `min(target_scale.unwrap_or(fit), fit) * fit_share`, where
+/// `fit = min(room_width / orig_width, room_height / orig_height)`.
 ///
-/// One function answers it for every use — the size a preview is given, and the
-/// room the position modes choose between — so the scale the layout plans and the
-/// scale the renderer draws at cannot come apart.
+/// Single source for `scale_dimensions` and the position-mode trials in
+/// `src/ui/preview_window/layout.rs`, so the planned and drawn scales cannot drift.
+/// GOTCHA: `Percent(n)` is capped at `fit`, but `FitToScreenReduced(n)` multiplies the fit after
+/// the cap and can exceed the room when hand-edited above 100 (`n` sanitized to 1..=1000).
+/// UNIT: ratio (`1.0` = original pixel size).
 pub(super) fn scale_in_room(
     room_width: f32,
     room_height: f32,
@@ -382,10 +381,8 @@ pub(super) fn scale_in_room(
 ) -> f32 {
     let fit_scale = (room_width / orig_width).min(room_height / orig_height);
 
-    // A requested percentage is honored when it fits; anything larger than the
-    // available area falls back to the fit scale so nothing is ever clipped. A
-    // scale that is a reduction of the fit is a share *of* it, and is applied
-    // after it.
+    // Percent is capped at fit so it never clips; `fit_share` (`FitToScreenReduced`) multiplies
+    // the fit afterwards (may exceed 1.0 for a hand-edited >100 value).
     let scale = match preview_scale.target_scale() {
         Some(target_scale) => target_scale.min(fit_scale),
         None => fit_scale,
@@ -394,8 +391,11 @@ pub(super) fn scale_in_room(
     scale * preview_scale.fit_share()
 }
 
-/// Scale media dimensions to the requested preview scale while never exceeding
-/// `max_width`/`max_height`, so the preview always stays fully inside the screen.
+/// Scale `(orig_width, orig_height)` by `scale_in_room` for the given `(max_width, max_height)`
+/// room and round to integer pixels.
+///
+/// CONTRACT: each axis is `round(orig * scale)` clamped to `1..=max(axis).max(1)`, so the result
+/// never exceeds the room and is never zero. UNIT: integer pixels.
 pub(super) fn scale_dimensions(
     orig_width: u32,
     orig_height: u32,
@@ -411,8 +411,8 @@ pub(super) fn scale_dimensions(
         preview_scale,
     );
 
-    // Rounded so a fit scale lands on the exact available size, then clamped so
-    // float error can never push the preview past the screen edge.
+    // Rounded so a fit scale lands on the room edge, then clamped so float error cannot produce 0
+    // or push the preview past the screen edge.
     let new_width = (orig_width as f32 * scale)
         .round()
         .clamp(1.0, max_width.max(1) as f32) as u32;
@@ -423,8 +423,10 @@ pub(super) fn scale_dimensions(
     (new_width, new_height)
 }
 
-/// Animation frames stream continuously, so shrinking keeps the cheap nearest
-/// filter while enlarging uses a smoother filter to avoid blocky previews.
+/// Filter for resizing an animation frame to `(target_width, target_height)`: `Triangle` when
+/// either target axis enlarges the source, else `Nearest`.
+/// WHY: animation frames stream continuously, so shrinking takes the cheap filter and enlarging
+/// uses the smoother one to avoid blocky previews.
 pub(super) fn frame_resize_filter(
     orig_width: u32,
     orig_height: u32,
@@ -438,7 +440,13 @@ pub(super) fn frame_resize_filter(
     }
 }
 
-/// Decode a single GIF frame from canvas to an ImageFrame
+/// Turn one composited GIF canvas frame into a BGRA `ImageFrame` at `(target_width,
+/// target_height)` with `delay_ms`. `canvas` is RGBA, `gif_width * gif_height * 4` bytes.
+///
+/// CONTRACT: resizes with `frame_resize_filter` when the target differs from the canvas size,
+/// then swaps RGBA -> BGRA in place; returns `None` only when resizing and `canvas`'s length does
+/// not match `gif_width * gif_height * 4` (`RgbaImage::from_raw` fails). At equal size the copy
+/// is returned without a length check. `file_index` is 0; callers set it.
 pub(super) fn decode_gif_frame_to_image(
     canvas: &[u8],
     gif_width: u32,
@@ -470,8 +478,8 @@ pub(super) fn decode_gif_frame_to_image(
     ))
 }
 
-/// The rectangle of the canvas one frame covers, in the canvas's own pixels and clamped to it: a
-/// frame that lies partly past the edge paints the part that is on the canvas.
+/// Rectangle of a GIF canvas covered by one frame: `left`/`top`/`width`/`height` in canvas
+/// pixels, clamped to the canvas (a frame extending past the canvas paints only the inside part).
 #[derive(Clone, Copy)]
 struct GifRect {
     left: usize,
@@ -480,33 +488,29 @@ struct GifRect {
     height: usize,
 }
 
-/// A GIF's own canvas, which every frame of it is a patch of, and the disposal each frame asks of
-/// that canvas once it has been shown.
+/// GIF canvas shared by the player (`load_animated_gif`) and the pin index
+/// (`src/ui/preview_window/pin_index.rs::walk_animated_gif`), with per-frame disposal so both
+/// roads composite the file identically.
 ///
-/// **The disposal is what keeps a GIF from trailing.** A frame is a rectangle painted where its
-/// own descriptor puts it, and what the canvas does with that rectangle afterwards is the disposal
-/// method of the frame's control extension: `Keep` (and `Any`) leaves what it painted, `Background`
-/// takes the rectangle back to transparent, and `Previous` puts back what the rectangle held before
-/// the frame was painted on it. A canvas that ignored the disposal drew every frame over the last
-/// one for ever — a shape that moves leaving a smear of every place it has been, and a frame meant
-/// to stand alone standing in front of the one before it.
+/// INVARIANT: `pixels` is RGBA (4 bytes per pixel), transparent where nothing is painted; `saved`
+/// holds the rect under the last `DisposalMethod::Previous` frame.
 ///
-/// It is one canvas for both roads a GIF is read by — the player (`load_animated_gif`) and the
-/// pin's own index of the run (`pin_index::walk_animated_gif`) — because a play and a seek that
-/// composited the file differently would show two different pictures.
+/// GOTCHA: disposal is mandatory: `Keep`/`Any` leaves the frame's rect, `Background` clears it to
+/// transparent, `Previous` restores the saved rect; ignoring it trails every frame over the last.
 pub(super) struct GifCanvas {
     width: u32,
     height: u32,
-    /// The canvas itself: RGBA, four bytes to the pixel, transparent where nothing is painted.
+    /// The canvas itself: RGBA, 4 bytes per pixel, transparent where nothing is painted.
     pixels: Vec<u8>,
-    /// What the frame now on the canvas painted over, kept for `DisposalMethod::Previous`: the
-    /// rectangle the frame covers, in canvas order, as it was before the frame was painted.
+    /// Pre-frame backup of the frame's clamped rect for `DisposalMethod::Previous`, row-major
+    /// RGBA; filled by `composite` only when that frame asks `Previous` (stale bytes otherwise).
     saved: Vec<u8>,
 }
 
 impl GifCanvas {
-    /// A canvas of the file's own size, or nothing where that is past the budget a decode may ask
-    /// for: the canvas is the one allocation in a GIF's decode that the file itself chooses.
+    /// Canvas of the GIF's own size, or `None` when `width * height * 4` exceeds the live decode
+    /// budget (`src/config/config/defaults.rs::frame_bytes_within_budget`). Canvas starts
+    /// transparent.
     pub(super) fn new(width: u32, height: u32) -> Option<Self> {
         let bytes = frame_bytes_within_budget(width, height, 4)?;
 
@@ -518,13 +522,17 @@ impl GifCanvas {
         })
     }
 
-    /// The canvas as it stands: the picture a frame handed over now is scaled out of.
+    /// Current canvas RGBA (`width * height * 4` bytes), the source `decode_gif_frame_to_image`
+    /// scales from; valid until the next `composite`/`dispose`.
     pub(super) fn pixels(&self) -> &[u8] {
         &self.pixels
     }
 
-    /// Paint one frame onto the canvas, keeping what the canvas held under it where the frame asks
-    /// to have that put back afterwards (see `dispose`).
+    /// Paint `frame` onto the canvas at its clamped rect, copying only pixels with alpha != 0 (so
+    /// transparent pixels keep what is under them). For a well-formed buffer with
+    /// `frame.dispose == Previous`, first saves the canvas rect under the frame into `saved`.
+    /// CONTRACT: a `frame.buffer` shorter than `frame.width * frame.height * 4` paints nothing and
+    /// clears `saved`, so a following `Previous` dispose clears the rect to transparent.
     pub(super) fn composite(&mut self, frame: &gif::Frame) {
         let rect = self.rect_of(frame);
         if rect.width == 0 || rect.height == 0 {
@@ -533,10 +541,8 @@ impl GifCanvas {
 
         let frame_width = frame.width as usize;
         let frame_height = frame.height as usize;
-        // A buffer shorter than the frame's own rectangle is a frame no pixel can be read out of:
-        // nothing is painted rather than a picture sheared by however much is missing — and a frame
-        // that painted nothing has nothing to put back, so the canvas is taken to transparent rather
-        // than to another frame's picture (see `dispose`).
+        // Truncated frame buffer: paint nothing and clear `saved`; a later `Previous` dispose then
+        // falls back to transparent (`dispose`) rather than restoring another frame's picture.
         if frame.buffer.len() < frame_width * frame_height * 4 {
             self.saved.clear();
             return;
@@ -558,8 +564,8 @@ impl GifCanvas {
             let dst_row = ((rect.top + row) * self.width as usize + rect.left) * 4;
             for column in 0..rect.width {
                 let src = src_row + column * 4;
-                // A pixel with no coverage is not painted: what stands under it is the frame
-                // before's, which is the whole of what the transparent index means in a GIF.
+                // GIF transparent index (alpha 0) leaves the canvas pixel untouched, carrying
+                // forward what is under it (the previous frame's content).
                 if frame.buffer[src + 3] == 0 {
                     continue;
                 }
@@ -569,9 +575,9 @@ impl GifCanvas {
         }
     }
 
-    /// Do what the frame just handed over asks of the canvas: `Keep` and `Any` leave it as it is,
-    /// `Background` takes the frame's rectangle back to transparent, and `Previous` puts back the
-    /// canvas the frame was painted over.
+    /// Apply `frame.dispose` after the frame was shown: `Keep`/`Any` no-op, `Background` clears
+    /// the frame's clamped rect to transparent (0), `Previous` restores `saved` row by row; a row
+    /// missing from `saved` is cleared to transparent (`get(..)` is `None`).
     pub(super) fn dispose(&mut self, frame: &gif::Frame) {
         let rect = self.rect_of(frame);
         if rect.width == 0 || rect.height == 0 {
@@ -592,8 +598,8 @@ impl GifCanvas {
                     let start = ((rect.top + row) * self.width as usize + rect.left) * 4;
                     let from = row * row_bytes;
                     match self.saved.get(from..from + row_bytes) {
-                        // A canvas begins transparent, so a frame that saved nothing — the first
-                        // frame of a file that asks for its rectangle back — is put back to that.
+                        // A canvas starts transparent, so a frame that saved nothing (e.g. the
+                        // first frame asking for `Previous`) is restored to transparent.
                         Some(saved) => {
                             self.pixels[start..start + row_bytes].copy_from_slice(saved);
                         }
@@ -604,7 +610,8 @@ impl GifCanvas {
         }
     }
 
-    /// The part of the canvas `frame` covers, clamped to the canvas's own bounds.
+    /// Frame's clamped canvas rect; `left`/`top` clamp to canvas width/height and `width`/`height`
+    /// to the remaining extent (zero when the frame starts past the canvas).
     fn rect_of(&self, frame: &gif::Frame) -> GifRect {
         let (canvas_width, canvas_height) = (self.width as usize, self.height as usize);
         let left = (frame.left as usize).min(canvas_width);

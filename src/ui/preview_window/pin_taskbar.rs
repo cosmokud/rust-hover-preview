@@ -1,20 +1,17 @@
-//! The pin's taskbar stand-in: the window a pin leaves behind when it is put away into the
-//! taskbar rather than into the round bubble.
+//! Pin taskbar stand-in: the borderless top-level window (`RustHoverPreviewPinTaskbar`) that
+//! supplies a taskbar button for a pin painted in the shared preview window, while previews stay
+//! out of the taskbar and Alt+Tab (`WS_EX_TOOLWINDOW`).
 //!
-//! Every other window this app owns is a `WS_EX_TOOLWINDOW` popup, which is what keeps previews
-//! out of the taskbar and out of Alt+Tab — nothing of this app is expected to be a window the
-//! desktop lists. A user who asks for **Pin Mode → Minimize → To Taskbar** is asking for the
-//! opposite for one state: a pin put away should leave the app in the taskbar the way any other
-//! window that is minimized does, so it can be brought back from there.
+//! Own-window pins and film hosts wear their own taskbar button instead (`a_button_is_owed`
+//! returns false; `pin_real_window::real_pin_style`, `pin_film_host`). This window exists so
+//! `Pin Mode -> Minimize -> To Taskbar` never restyles the shared preview window: created on
+//! demand and reused (`pin_taskbar_window`), kept 1x1 at `TASKBAR_OFFSCREEN`. Two forms: on-screen
+//! pin -> un-minimized and DWM-mirrored (`show_pin_taskbar_mirroring`); put-away pin -> minimized
+//! with the app's still bitmap forced (`show_pin_taskbar`). The Shell's taskbar restore reaches
+//! this window and `pin_taskbar_proc` forwards it to the pin.
 //!
-//! Rather than mutate the shared preview window's extended style — which would risk the hover
-//! and pin surfaces leaking into the taskbar, the very thing previews are kept out of — this is
-//! a window of its own, created once and reused, exactly as the bubble is (see `pin_bubble`).
-//! It is a borderless top-level window with an app icon and a title, kept 1×1 and off the screen,
-//! and it is *shown minimized* rather than merely shown: the taskbar's own restore then reaches this
-//! window, which answers it by putting the pin back where it stood and taking itself away again. The
-//! borderless part is not a detail: the Shell draws the button's hover from the window itself, so
-//! whatever the window wears is drawn over the pin's own frame in it (see `stand_in_style`).
+//! GOTCHA: no frame/caption (`stand_in_style`): the Shell draws the taskbar hover from the window
+//! itself, so any frame is drawn over the pin's own picture.
 
 use super::*;
 
@@ -29,52 +26,51 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_QUERYOPEN, WM_SETICON,
     WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
-/// The class the taskbar stand-in is created from.
+/// Window class of the stand-in; registered with `pin_taskbar_proc` in
+/// `src/ui/preview_window/event_loop.rs::run_preview_window`.
 pub(super) const PIN_TASKBAR_CLASS: PCWSTR = w!("RustHoverPreviewPinTaskbar");
 
-/// The stand-in's window, or zero while it has never been shown.
+/// Stand-in HWND as `isize`, or `0` before creation / after `close_pin_taskbar`.
+/// GOTCHA: nonzero does not mean visible or alive (`showing_taskbar_window`, `pin_taskbar_window`).
 pub(super) static PIN_TASKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Whether this app is asking its own stand-in for a form right now.
+/// True only while `ask_the_stand_in` is inside `ShowWindow` for this app's own call.
 ///
-/// Windows asks an iconic window whether it may be opened — `WM_QUERYOPEN` — for the app's own
-/// `ShowWindow` calls as much as for the Shell's gesture on the taskbar button, and the two are
-/// told apart by nothing else: the same question arrives either way, from inside the call. What
-/// this flag is for is answering the first as "yes, come up" and the second as the pin's own
-/// restore (see `pin_taskbar_proc`).
+/// GOTCHA: `WM_QUERYOPEN` arrives for the app's own `ShowWindow` on an iconic window just as for
+/// the Shell's taskbar restore; `pin_taskbar_proc` answers `1` (allow open) while this is set and
+/// otherwise calls `handle_taskbar_restore`.
 static ASKING_THE_STAND_IN_UP: AtomicBool = AtomicBool::new(false);
 
-/// Ask the stand-in for a form, saying that anything arriving during the ask is this app's own.
+/// Show `hwnd` in `form` and flag any `WM_QUERYOPEN` inside `ShowWindow` as this app's own.
 ///
-/// A stand-in that is iconic is *not* shown by `ShowWindow` alone: the call asks the window whether
-/// it may open first, and an answer of "no" leaves it iconic — which is how the mirroring step got
-/// no picture to take (see `show_pin_taskbar_mirroring`).
+/// WHY: an iconic window asked to show is first sent `WM_QUERYOPEN`; answering `0` leaves it
+/// iconic, so mirroring would have no picture to take (see `show_pin_taskbar_mirroring`).
+/// SAFETY: `hwnd` is this app's own stand-in window.
 unsafe fn ask_the_stand_in(hwnd: HWND, form: SHOW_WINDOW_CMD) {
     ASKING_THE_STAND_IN_UP.store(true, Ordering::SeqCst);
     let _ = ShowWindow(hwnd, form);
     ASKING_THE_STAND_IN_UP.store(false, Ordering::SeqCst);
 }
 
-/// Where the stand-in is kept: far enough off every display that even a momentary un-minimize
-/// cannot put a window on screen. It is never meant to be seen — only its taskbar button is, and the
-/// picture the Shell mirrors into it (see `pin_taskbar_mirror`).
+/// Off-screen stand-in coordinate for both `x` and `y`: far enough off every display that even a
+/// momentary un-minimize cannot put a window on screen; only its taskbar button and mirrored
+/// picture are meant to be seen (see `pin_taskbar_mirror`).
+/// UNIT: virtual-screen desktop px (negative).
 pub(super) const TASKBAR_OFFSCREEN: i32 = -32000;
 
-/// The title the taskbar button carries while there is no file to name: the app's own name, which
-/// is what the button stands for until a pin has been read (see `pin_taskbar_title`).
+/// Default window title before a file is named: the app's own name.
+/// GOTCHA: same fallback literal is duplicated in `taskbar_title_for` and
+/// `pin_real_window::REAL_PIN_TITLE`.
 const TASKBAR_TITLE: PCWSTR = w!("Rust Preview");
 
-/// The name the stand-in's window carries: the pinned file's own name, so that the Shell's own
-/// label beside the hover says which file the button stands for rather than which app it belongs
-/// to. The app's own name while there is no file — a pin whose media is still being read, and a
-/// stand-in asked for by a road that has no pin of its own.
+/// Current taskbar-button title: UTF-16, NUL-terminated (`taskbar_title_for(pinned_path())`).
+/// Recomputed from pin state on every call, never cached.
 fn pin_taskbar_title() -> Vec<u16> {
     taskbar_title_for(pinned_path().as_deref())
 }
 
-/// The name a file gives the button, or the app's own name where there is no file to name: the
-/// file's own name rather than the path, which is what the Shell's label has room for, and what a
-/// hand reads it for.
+/// UTF-16, NUL-terminated button title for `path`: its file name only (lossy), never the folder;
+/// `None`, a path with no file name, or an empty name falls back to `Rust Preview`.
 fn taskbar_title_for(path: Option<&Path>) -> Vec<u16> {
     let name = path
         .and_then(|path| path.file_name())
@@ -85,43 +81,38 @@ fn taskbar_title_for(path: Option<&Path>) -> Vec<u16> {
     name.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Write the name the button is to say, and remember none of it: the title is asked for from the
-/// pin's own state every time it is written, so a file stepped onto while the stand-in is up is a
-/// file the button names after the step (see `refresh_pin_taskbar_title`).
+/// Write the current pin title (`pin_taskbar_title`) on `hwnd`; `SetWindowTextW` failure is ignored.
+/// Used for the stand-in (`show_pin_taskbar*`), the film host (`pin_film_host.rs`) and the pin's
+/// own window (`pin_lifecycle.rs`); no title is cached, so a file step is reflected on the next
+/// call (see `refresh_pin_taskbar_title`).
+/// SAFETY: `hwnd` is a window of this app's own.
 pub(super) unsafe fn set_pin_taskbar_title(hwnd: HWND) {
     let title = pin_taskbar_title();
     let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
 }
 
-/// Put the pinned file's own name on the stand-in's window again, for a pin whose file changed
-/// while the button was already up — a step of the walk, which is the one road that changes what a
-/// pin is showing without taking the stand-in down.
+/// Re-write the title on the visible stand-in, if any: covers a file step or update that changes
+/// the pinned file without tearing the stand-in down (`take_up_a_cold_pin`,
+/// `event_loop.rs` collapsed-pin file step).
 pub(super) fn refresh_pin_taskbar_title() {
     let Some(hwnd) = showing_taskbar_window() else {
         return;
     };
 
-    // Safety: the handle is this app's own stand-in window, and a title is a string of this app's
-    // own written onto it.
+    // SAFETY: `hwnd` came from `showing_taskbar_window`, this app's own stand-in window.
     unsafe { set_pin_taskbar_title(hwnd) };
 }
 
-/// Put the stand-in up: the app appears in the taskbar, off the screen, in whichever of its two forms
-/// the pin asks for.
+/// Show the stand-in in the form the pin asks for, or hide it when no button is owed.
 ///
-/// A pin that is *on the screen* is shown in it: the window is up and the Shell is composing it, which
-/// is the whole of what makes the hover a picture of the pin rather than a still frame of it. A pin
-/// that has been put away into the taskbar is the other form — the window is minimized, and the frame
-/// the Shell cached on the way down is the last frame it was showing (see `pin_taskbar_mirror`).
-///
-/// **And a button is shown only where one is owed.** Every road here is a road into a button for a pin
-/// that is there, but they are not all the same road: the setting's own toggle is one that cannot tell
-/// a pin put away into the taskbar from one put away into the round bubble, and the button it would
-/// show over the bubble is a button for a pin that is not in the taskbar and that holds no picture of
-/// one — every window of the pin's is off the screen. So the rule the tick reads a button back
-/// against is asked here too, and the stand-in goes down where none is owed rather than up (see
-/// `a_button_is_owed` and `keep_the_stand_in_up`).
-///
+/// CONTRACT: `!a_button_is_owed()` -> `hide_pin_taskbar()` and return (no pin, bubble-collapsed
+/// or own-window pins owe no stand-in; `event_loop.rs::apply_pin_topmost_change` is a road that
+/// cannot tell which collapse a pin had). Else ensures the window (`pin_taskbar_window`), writes the
+/// current title, then for a collapsed pin forces the app's own still
+/// (`the_buttons_still_is_the_apps_own(hwnd, true)`) and asks `minimized_form(hwnd)` through
+/// `ask_the_stand_in`; for an on-screen pin calls `show_pin_taskbar_mirroring()`.
+/// ORDER: title and forced-still flag are written before `ShowWindow`.
+/// SAFETY: Win32 window calls on this app's own stand-in.
 pub(super) unsafe fn show_pin_taskbar() {
     if !a_button_is_owed() {
         hide_pin_taskbar();
@@ -132,22 +123,14 @@ pub(super) unsafe fn show_pin_taskbar() {
         return;
     };
 
-    // The name is set every time the stand-in is shown, for the reason a preview is painted
-    // before it is revealed: a window that is already up is not asked again for the name it was
-    // shown with, and a handle kept across a Shell restart is not the window it was. What it names
-    // is the file the pin is of, so the Shell's own label beside the hover says which file the
-    // button stands for (see `pin_taskbar_title`).
+    // WHY set on every show: the title is recomputed from pin state (`pin_taskbar_title`), so a
+    // file step is picked up; assigned before the window is shown/minimized.
     set_pin_taskbar_title(hwnd);
 
     if pin_is_collapsed() {
-        // The pin is put away, so the button is all there is of it: what a hover shows of a window
-        // that has gone down is the frame the Shell cached on the way down, and the frame it caches
-        // is the one the window was last showing — so it is minimized here rather than hidden, and
-        // what it was last showing it keeps (see `pin_taskbar_mirror`).
-        //
-        // And the still of it is the app's own picture rather than whatever the Shell would compose
-        // itself, which for a window that is off every display is nothing (see
-        // `the_buttons_still_is_the_apps_own`).
+        // Put-away form: minimize (not hide) so the Shell caches the last frame the window showed
+        // for the hover (`pin_taskbar_mirror`), and force the app's own still because a window off
+        // every display has no composition of its own (`the_buttons_still_is_the_apps_own`).
         the_buttons_still_is_the_apps_own(hwnd, true);
         ask_the_stand_in(hwnd, minimized_form(hwnd));
         return;
@@ -156,22 +139,19 @@ pub(super) unsafe fn show_pin_taskbar() {
     show_pin_taskbar_mirroring();
 }
 
-/// Tell the Shell whether the stills of this window's taskbar button are the bitmap this app supplies,
-/// or the window's own composition.
+/// Tell DWM whether this window's taskbar stills come from the app's bitmap
+/// (`DWMWA_FORCE_ICONIC_REPRESENTATION`), not from the window's own composition.
 ///
-/// **It is the app's own only while the pin is put away.** A window the Shell is showing a button for
-/// is drawn from its own composition unless it is asked to be drawn from a bitmap instead, and for a
-/// put-away pin that composition is nothing at all — the stand-in is off every display, so its rows
-/// are whatever the Shell's surface for it last had, and a film host's rows are the black it is erased
-/// to behind a picture the Shell composes over it — while the bitmap is the pin (see
-/// `pin_taskbar_mirror`). A pin that is *on the screen* is the other way about: its hover is the live
-/// picture of the pin, and forcing the bitmap on it would freeze the film the user is watching in the
-/// button.
-///
-/// Asked of every window a pin can be put away as: the stand-in (see `show_pin_taskbar`), the film
-/// host that owns a pin's chrome on a film a player draws (see `pin_film_host`), and the window a pin
-/// that stands in its own — a picture, a page, a card — wears its button on (see
-/// `put_the_pins_window_in_the_taskbar`).
+/// CONTRACT: `true` only while the pin is put away (stand-in minimized/off-screen or film host
+/// minimized): the composition there is empty or stale (stand-in rows unpainted; film-host rows are
+/// the black erase behind the DWM thumbnail), while the bitmap is the pin picture
+/// (`pin_taskbar_mirror`). `false` for an on-screen pin: its hover is the live mirror, and forcing
+/// the bitmap would freeze it.
+/// Callers: stand-in (`show_pin_taskbar`, `show_pin_taskbar_mirroring`), film host and own pin
+/// window (`pin_film_host::keep_the_pins_picture_for_the_taskbar`, `bring_the_film_back`,
+/// `pin_bubble.rs::put_the_pins_window_in_the_taskbar`, `pin_lifecycle.rs::hide_pin_windows`,
+/// `pin_bubble.rs::restore_pin`).
+/// SAFETY: `hwnd` is a window of this app's; `DwmSetWindowAttribute` only writes the attribute.
 pub(super) unsafe fn the_buttons_still_is_the_apps_own(hwnd: HWND, the_apps_own: bool) {
     #[cfg(test)]
     if the_apps_own {
@@ -188,59 +168,54 @@ pub(super) unsafe fn the_buttons_still_is_the_apps_own(hwnd: HWND, the_apps_own:
     );
 }
 
-/// How many times this run has told the Shell that a button's still is the app's own.
+/// Test-only count of `the_buttons_still_is_the_apps_own(hwnd, true)` calls (`STILLS_FORCED`).
 ///
-/// **The attribute is write-only** — `DwmGetWindowAttribute` refuses `DWMWA_FORCE_ICONIC_REPRESENTATION`
-/// — so a test can see that the ask was made and not what it left behind (see
-/// `the_buttons_still_is_the_apps_own`).
+/// GOTCHA: `DWMWA_FORCE_ICONIC_REPRESENTATION` is write-only (`DwmGetWindowAttribute` refuses it),
+/// so tests observe this count, not the attribute state.
 #[cfg(test)]
 static STILLS_FORCED: AtomicU32 = AtomicU32::new(0);
 
-/// The asks this run has made for a button's still to be the app's own (see `STILLS_FORCED`).
+/// Test-only read of `STILLS_FORCED`.
 #[cfg(test)]
 pub(super) fn stills_forced() -> u32 {
     STILLS_FORCED.load(Ordering::SeqCst)
 }
 
-/// How many times this run has told the Shell that a button's still is the window's own again: the other
-/// half of a still's road, and the one a test can see a pin that is up again by (see
-/// `the_buttons_still_is_the_apps_own`).
+/// Test-only count of `the_buttons_still_is_the_apps_own(hwnd, false)` calls (stills given back to
+/// the window's own composition).
 #[cfg(test)]
 static STILLS_GIVEN_BACK: AtomicU32 = AtomicU32::new(0);
 
-/// The asks this run has made for a button's still to be its window's own (see `STILLS_GIVEN_BACK`).
+/// Test-only read of `STILLS_GIVEN_BACK`.
 #[cfg(test)]
 pub(super) fn stills_given_back() -> u32 {
     STILLS_GIVEN_BACK.load(Ordering::SeqCst)
 }
 
-/// Put the stand-in up in the form that shows the pin: off the screen, and *shown* — a window the
-/// Shell composes, because a window it is not composing has no picture in it to put in a hover.
+/// Show the stand-in in its on-screen form: off-screen, un-minimized, via `SW_SHOWNOACTIVATE` so
+/// the Shell composes it for a live hover mirror.
 ///
-/// The size comes with the picture rather than being set here: the box a mirror is drawn into is the
-/// source's own shape, and only the mirror knows what it is mirroring (see `pin_taskbar_mirror`).
+/// Writes the title, clears the forced still (`the_buttons_still_is_the_apps_own(hwnd, false)`),
+/// then asks `SW_SHOWNOACTIVATE` through `ask_the_stand_in`. Sizing is left to the mirror
+/// (`pin_taskbar_mirror::settle_mirror` -> `fit_mirror_window`).
+/// SAFETY: Win32 calls on this app's own stand-in.
 pub(super) unsafe fn show_pin_taskbar_mirroring() {
     let Some(hwnd) = pin_taskbar_window() else {
         return;
     };
 
     set_pin_taskbar_title(hwnd);
-    // A pin that is on the screen is mirrored rather than supplied: what its button's hover shows is
-    // the Shell's drawing of the pin as it is, moving with the film (see
-    // `the_buttons_still_is_the_apps_own`).
+    // On-screen pin: mirrored live rather than supplied from the app bitmap
+    // (`the_buttons_still_is_the_apps_own`).
     the_buttons_still_is_the_apps_own(hwnd, false);
     ask_the_stand_in(hwnd, SW_SHOWNOACTIVATE);
 }
 
-/// How a stand-in is taken down to its put-away form: minimized, whichever state of up it is in.
-///
-/// A window that is already up — one a pin on the screen was being shown in — is minimized rather
-/// than shown minimized, since a stand-in that is up is one the Shell is composing and the frame it
-/// caches is the one it was composing a moment ago. `SW_SHOWMINNOACTIVE` is the other half of that:
-/// it asks the Shell for a taskbar button *and* for the minimized state in one call, which is what a
-/// stand-in that has never been up needs.
+/// `SW_MINIMIZE` when the stand-in is visible (already up, e.g. mirroring an on-screen pin: the
+/// Shell caches its last composed frame), else `SW_SHOWMINNOACTIVE` (never shown: asks the Shell
+/// for a taskbar button and the minimized state in one call).
 fn minimized_form(hwnd: HWND) -> SHOW_WINDOW_CMD {
-    // Safety: asks a window whether it is up, which is a property rather than a change.
+    // SAFETY: `IsWindowVisible` only queries window state.
     if unsafe { IsWindowVisible(hwnd).as_bool() } {
         SW_MINIMIZE
     } else {
@@ -248,29 +223,29 @@ fn minimized_form(hwnd: HWND) -> SHOW_WINDOW_CMD {
     }
 }
 
-/// Take the stand-in down, if one is up.
+/// Hide the stand-in when `PIN_TASKBAR_HWND` is nonzero, stopping the DWM mirror first; the HWND
+/// stays in the slot for reuse (dead handles are recreated in `pin_taskbar_window`).
 pub(super) unsafe fn hide_pin_taskbar() {
     let hwnd = PIN_TASKBAR_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
         return;
     }
 
-    // Nothing of the pin is left for the button to be a picture of, so the Shell is told to stop
-    // drawing one: a registration behind a window nobody is showing is a registration that outlives
-    // the pin it was for (see `pin_taskbar_mirror`).
+    // Stop the mirror before hiding: a registration behind a hidden window would outlive the pin
+    // (`pin_taskbar_mirror::stop_pin_mirror`).
     pin_taskbar_mirror::stop_pin_mirror();
     let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
 }
 
-/// Bring the stand-in down for good, for the Shell's own Close on its button.
+/// Destroy the stand-in for good: stop its mirror, forget `PIN_PICTURE` and the media toolbar
+/// (`pin_taskbar_mirror::stop_pin_mirror`, `forget_the_pin_picture`,
+/// `pin_taskbar_buttons::forget_media_toolbar`), clear `PIN_TASKBAR_HWND`, then `DestroyWindow`.
 ///
-/// The Shell's Close is answered by ending the pin (see `pin_taskbar_proc`), and what this window
-/// owes beside that is to be *destroyed* rather than hidden. A hidden window keeps its button and
-/// its toolbar to itself, and a toolbar can neither be removed nor added a second time on the
-/// window it hangs on (see `pin_taskbar_buttons`): a closed button would come back wearing the
-/// marks of the pin that was closed and refuse the next pin's. So the window goes, with the marks
-/// it was drawn from, and the next pin makes another one — which is also what takes the button off
-/// the taskbar rather than leaving one for a window with nothing in it.
+/// Callers: Shell Close (`pin_taskbar_proc` WM_CLOSE/SC_CLOSE), `keep_the_stand_in_up` when no
+/// button is owed, `pin_taskbar_window` when the stored handle is dead. WHY destroy rather than
+/// hide: the taskbar toolbar is bound to this window (cannot be removed and re-added) and its state
+/// belongs to this window; the next pin creates a fresh window and toolbar.
+/// SAFETY: `DestroyWindow` on this app's own window; the slot is cleared before the call.
 pub(super) unsafe fn close_pin_taskbar() {
     let hwnd = PIN_TASKBAR_HWND.swap(0, Ordering::SeqCst);
     if hwnd == 0 {
@@ -283,22 +258,19 @@ pub(super) unsafe fn close_pin_taskbar() {
     let _ = DestroyWindow(HWND(hwnd as *mut _));
 }
 
-/// Whether the stand-in is up, in either of the two forms it has: the one a pin that is on the screen
-/// is shown in, and the put-away one a hover holds the last frame in.
+/// Whether the stand-in is visible (`showing_taskbar_window().is_some()`): true for the mirroring
+/// form and for the minimized put-away form (an iconic window is still `IsWindowVisible`).
 ///
-/// It is read before a restore does anything, because it is what tells the two places a pin can be put
-/// away into apart: a restore from the bubble places the window beside the bubble (see
-/// `placed_pin_box`), and a restore from the taskbar simply puts it back where it stood.
+/// Read by `pin_bubble.rs::restore_pin` before anything is hidden: `true` means the pin was put
+/// away into the taskbar (restore keeps its stored box); `false` means the bubble (restore may
+/// re-place through `placed_pin_box` when `PIN_BUBBLE_CARRIED` is set).
 pub(super) fn pin_taskbar_is_showing() -> bool {
     showing_taskbar_window().is_some()
 }
 
-/// The stand-in's window where it is up, or nothing where it is not — asked by a caller that has
-/// something to give the window rather than a question about the pin, such as the media buttons a
-/// taskbar hover draws (see `pin_taskbar_buttons`).
-///
-/// A window that has never been shown is not created here: what this answers is whether there is a
-/// taskbar button, and asking must not be the thing that puts one there.
+/// The stand-in's HWND if it exists and is visible (iconic counts as visible), else `None`.
+/// Never creates the window: asking must not put up a taskbar button. Callers hand the window
+/// chrome: title refresh, media-toolbar push, mirror sync (`pin_taskbar_mirror::sync_pin_mirror`).
 pub(super) fn showing_taskbar_window() -> Option<HWND> {
     let hwnd = PIN_TASKBAR_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
@@ -309,94 +281,82 @@ pub(super) fn showing_taskbar_window() -> Option<HWND> {
     unsafe { IsWindowVisible(hwnd).as_bool().then_some(hwnd) }
 }
 
-/// Take whichever stand-in a collapsed pin left — the round bubble, the taskbar button, or both
-/// (only ever one is up) — down together, so a restore and a take-down need not know which one it
-/// was.
+/// Hide the round bubble and, when `!a_button_is_owed()`, the taskbar stand-in too (which also
+/// stops the mirror). Shared by `pin_bubble.rs::restore_pin` and the `PinWindow` hide roads
+/// (`pin_lifecycle.rs::hide_pin_windows`, `hide_pin_bubble`).
 pub(super) fn hide_minimized_pin() {
     hide_pin_bubble();
-    // **The stand-in goes where no button is owed**, which is the rule every other road into and out
-    // of it asks (see `a_button_is_owed` and `show_pin_taskbar`). It used to be hidden exactly where
-    // the setting said a button *was* owed and left standing where it said none was, which is the
-    // button the user saw sometimes and not others — a stand-in under a pin with `Always On Top` on,
-    // and no button at all for a pin that should have had one.
+    // The stand-in goes where no button is owed - the same rule as `show_pin_taskbar` and
+    // `keep_the_stand_in_up` (`a_button_is_owed`): for an on-screen pin the stand-in is left up
+    // and re-formed later (`show_pinned_window` -> `show_pin_taskbar`); for a gone or own-window
+    // pin it is hidden here.
     if !a_button_is_owed() {
         unsafe { hide_pin_taskbar() };
     }
 }
 
-/// The two style words the stand-in is created with, so that the window is the app's own button in
-/// the taskbar and nothing else.
+/// Style pair for the stand-in: `(WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, WS_EX_APPWINDOW)`.
 ///
-/// **No caption, and that is what a hover is read for.** The Shell draws a window's hover from the
-/// window itself, frame and all, and this window's picture is the DWM thumbnail of the pin in its
-/// client area — so a caption is a native title bar drawn over the pin's own frame, which is what
-/// the hover showed before there was one (see `pin_taskbar_mirror`). A borderless popup's client
-/// area is the whole of it, so the hover is the pin and nothing of Windows around it.
-///
-/// `WS_SYSMENU` and `WS_MINIMIZEBOX` are kept for what the Shell reads them for rather than for
-/// what is drawn of them: a window with no system menu is given a taskbar button with no icon on it
-/// (see `app_icon`), and the buttons are what a minimize and a restore from the button's own menu
-/// arrive as (see `pin_taskbar_proc`). `WS_EX_APPWINDOW` is what asks for the button at all.
+/// GOTCHA: no caption: the Shell draws the taskbar hover from the window itself, frame included,
+/// so a caption is a native title bar drawn over the pin's picture (`pin_taskbar_mirror`); a
+/// borderless popup's client area is the whole window.
+/// WHY `WS_SYSMENU | WS_MINIMIZEBOX`: without a system menu the Shell gives the button no icon and
+/// sends no `SC_MINIMIZE`/`SC_RESTORE` from the button menu (same pair as
+/// `pin_real_window::real_pin_style` and the film host). `WS_EX_APPWINDOW` requests the button;
+/// no `WS_EX_TOOLWINDOW` (that bit keeps other app windows out of the taskbar).
 fn stand_in_style() -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
     (WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, WS_EX_APPWINDOW)
 }
 
-/// Whether the pin wants a taskbar button at all: on the screen, whatever `Pin Mode → Always On
-/// Top` says, or put away into the taskbar rather than into the round bubble. A collapsed pin
-/// whose bubble the Shell has minimized stands in the taskbar under that button too, so the
-/// minimized bubble is still found there (see `pin_bubble::bubble_is_minimized`).
+/// Whether the pin owes a taskbar button at all.
+///
+/// ORDER (first match wins): no pin -> false; collapsed into a Shell-minimized bubble -> true
+/// (stand-in carries the button so the minimized bubble stays reachable, see
+/// `pin_bubble::bubble_is_minimized`); own-window pin -> false (its own window/film host wears the
+/// button, `pin_real_window`); collapsed into the round bubble -> false
+/// (`pin_bubble::showing_bubble_window().is_some()`); otherwise true (on screen, regardless of
+/// `Pin Mode -> Always On Top`).
 fn a_button_is_owed() -> bool {
     if !pinned() {
         return false;
     }
 
-    // A bubble the Shell minimized with the desktop is a window the user looks for in the taskbar:
-    // the stand-in stands in for it, minimized, until the Shell restores it.
+    // A Shell-minimized bubble (Win+D / button minimize) is still looked for in the taskbar: the
+    // stand-in supplies its button, minimized, until the Shell restores the bubble.
     if pin_is_collapsed() && pin_bubble::bubble_is_minimized() {
         return true;
     }
 
-    // A pin standing in a window of its own holds a taskbar button of its own, named after its file
-    // and drawn by the Shell from the window itself — a stand-in beside it would be a second button for
-    // one pin, and a hover of a picture of a picture (see `pin_real_window`). Where that window is a
-    // film's host, the still the hover is drawn from is this app's own picture of the host rather than
-    // the host's rows (see `pin_film_host::keep_the_pins_picture_for_the_taskbar`).
+    // Own-window pin: its window (or film host) wears its own taskbar button, named after the
+    // file; a stand-in would be a second button for one pin and a hover picture of a picture.
+    // Film host stills come from `pin_film_host::keep_the_pins_picture_for_the_taskbar`.
     if pin_is_its_own_window() {
         return false;
     }
 
     if pin_is_collapsed() {
-        // Put away: into the taskbar, or into the round bubble. Only the taskbar's collapse leaves
-        // no bubble on the screen, and the bubble that is up is what the two are told apart by (see
-        // `collapse_pin_to`).
+        // Put away: taskbar collapse leaves no bubble window; a showing bubble means the round-bubble
+        // target (`collapse_pin_to`).
         return pin_bubble::showing_bubble_window().is_none();
     }
 
     true
 }
 
-/// Put the stand-in in the form the pin asks for, and make it where the Shell has taken it away.
+/// Tick reconcile for the stand-in: destroy a visible stand-in when no button is owed, create it
+/// when one is owed and none is showing, else repair its form (minimized iff `pin_is_collapsed()`).
 ///
-/// A stand-in is a window the Shell has a taskbar button for, and the Shell has gestures of its own
-/// on that button: a second click, `Win+M`, the button's own `Minimize`. Every one of them
-/// minimizes or restores *this* window rather than the pin, and none of the pin's own roads runs on
-/// that account — so the form is read back here, on the tick, which is the one thing that runs
-/// whether or not a gesture of the Shell's reached this app. What a stand-in left in the wrong form
-/// costs is the picture the Shell draws the button's hover from: a minimized window is not one the
-/// Shell is composing, so a pin that is on the screen under a minimized stand-in is a hover frozen
-/// on the frame it was put down with.
-///
-/// And it is the same read that brings a button the app has lost back: a handle to a window that is
-/// not there is not a window, so the ask below makes another one — which is the whole of what the
-/// user's "the button is gone until the app is restarted" was, and what a run must not be.
+/// Runs every preview-loop tick (`src/ui/preview_window/event_loop.rs::run_preview_window`)
+/// because the Shell's button gestures (second click, `Win+M`, button menu Minimize) act on the
+/// stand-in window, not the pin; a stand-in left in the wrong form freezes the hover on the frame
+/// it went down with, and a dead HWND leaves no button at all.
+/// CONTRACT: with a visible stand-in, returns early while `PREVIEW_HWND` is iconic (Shell
+/// minimized the pin with the desktop).
 pub(super) fn keep_the_stand_in_up() {
     if !a_button_is_owed() {
-        // **A pin that is gone owes no button**, and a stand-in left standing for one is a window of
-        // this app's in the Shell's list with nothing behind it: it goes down with the pin it was
-        // for. Asked here rather than only on the close road, because the close is one road out of a
-        // pin — the watchdog's end is another, and the Shell has gestures of its own — and this is the
-        // tick that runs after all of them (see `close_pin_taskbar`). The window is destroyed rather
-        // than kept hidden; the next pin that owes a button makes another one.
+        // No button owed: destroy any stand-in still showing for the dead/put-away pin (covers
+        // watchdog end and Shell gestures too, not only the close road); the next owed button
+        // creates a fresh window.
         if showing_taskbar_window().is_some() {
             unsafe { close_pin_taskbar() };
         }
@@ -405,47 +365,43 @@ pub(super) fn keep_the_stand_in_up() {
     }
 
     let Some(hwnd) = showing_taskbar_window() else {
-        // No button is up at all: the pin's own place asks for one, and the form of it is the one
-        // that place asks for (see `show_pin_taskbar`).
+        // No stand-in showing: show it in the form `show_pin_taskbar` derives from pin state.
         //
-        // Safety: the stand-in is this app's own window, made here where the handle the run holds
-        // is one to a window that has gone.
+        // SAFETY: `show_pin_taskbar` only touches this app's own stand-in window (recreating a
+        // dead handle through `pin_taskbar_window`).
         unsafe { show_pin_taskbar() };
         return;
     };
 
-    // A pin the Shell has minimized with the rest of the desktop is a pin whose button is to stay
-    // down with it: what is owed then is the frame the Shell cached for a minimized window, and not
-    // a button standing over a desktop nobody is working in.
+    // Preview window minimized with the desktop (Win+D / Show Desktop): leave the stand-in as it
+    // is (the Shell holds the minimized frame; do not re-show or re-form it).
     let preview = HWND(PREVIEW_HWND.load(Ordering::SeqCst) as *mut _);
     if !preview.is_invalid() && unsafe { IsIconic(preview).as_bool() } {
         return;
     }
 
-    // Safety: asks this app's own stand-in which form it is in, which is a property rather than a
-    // change to it.
+    // SAFETY: `IsIconic` only queries this app's own stand-in.
     let minimized = unsafe { IsIconic(hwnd).as_bool() };
     if minimized == pin_is_collapsed() {
         return;
     }
 
-    // Safety: the same window, asked for the form the pin's own place wants — minimized for a pin
-    // put away into the taskbar, up and mirroring for one on the screen.
+    // SAFETY: `show_pin_taskbar` only touches this app's own stand-in window.
     unsafe { show_pin_taskbar() };
 }
 
-/// The stand-in's window, created once for the run.
+/// The stand-in HWND: create it on first call, reuse it while `IsWindow`, recreate it after
+/// anything destroyed it (Shell Close/restart, whatever took the window).
 ///
-/// It is a borderless top-level window rather than a layered popup — nothing about it is drawn by
-/// this app; the picture in it is the Shell's own thumbnail — and it is deliberately *not*
-/// `WS_EX_TOOLWINDOW`: that bit is what keeps every other window of this app out of the taskbar,
-/// and this is the one window whose whole purpose is to be in it. `WS_EX_APPWINDOW` states that
-/// outright rather than leaving it to the ownerless-window rule (see `stand_in_style`).
+/// CONTRACT: the slot is updated only here and cleared by `close_pin_taskbar`; returns `None` if
+/// `CreateWindowExW` or `GetModuleHandleW` fails. A dead stored handle is released through
+/// `close_pin_taskbar()` first (mirror, picture, toolbar, slot) so the new window starts clean.
 ///
-/// **A window that has gone is made again rather than handed back.** The Shell closes a taskbar
-/// button's window from its own menu, a Shell that restarts takes the window with it, and a handle
-/// kept on a window that is not there is a run whose roads that show the stand-in all show nothing:
-/// no button, no hover, and nothing to ask about either until the app is restarted.
+/// Style: borderless top-level `WS_POPUP`, not layered (content is DWM's mirror thumbnail), no
+/// `WS_EX_TOOLWINDOW`, `WS_EX_APPWINDOW` for the taskbar button (see `stand_in_style`). Sets both
+/// `WM_SETICON` sizes from `crate::app::app_icon::app_icon()` and opts into iconic stills
+/// (`supply_the_stills_of_this_window()`); initial title is `TASKBAR_TITLE`.
+/// SAFETY: creates a window of this app's own class on the calling thread.
 pub(super) unsafe fn pin_taskbar_window() -> Option<HWND> {
     let existing = PIN_TASKBAR_HWND.load(Ordering::SeqCst);
     if existing != 0 {
@@ -454,11 +410,8 @@ pub(super) unsafe fn pin_taskbar_window() -> Option<HWND> {
             return Some(existing);
         }
 
-        // The window the slot holds has gone: a Shell that closed it from the button's own menu, a
-        // Shell that has restarted, or whatever took the thread that made it. It is let go of the
-        // way its own close lets go of it — marks, mirror and slot together — so that the window
-        // made below is a fresh one: a handle kept on a window that is not there is a run whose next
-        // pin has no button at all and nothing to ask about it.
+        // Stale handle: release it the way Close does (mirror, picture, toolbar, slot) so the
+        // window below is fresh (regression: a destroyed handle held for the run left no button).
         close_pin_taskbar();
     }
 
@@ -482,33 +435,30 @@ pub(super) unsafe fn pin_taskbar_window() -> Option<HWND> {
 
     PIN_TASKBAR_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
-    // The window's own icon, both sizes: the small one is what a taskbar button draws, and the
-    // large one what anything listing the window as a window draws.
+    // Both icon sizes: ICON_SMALL is what the taskbar button draws, ICON_BIG what window listings
+    // draw.
     let icon = unsafe { crate::app::app_icon::app_icon() };
     let icon = LPARAM(icon.0 as isize);
     let _ = unsafe { SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), icon) };
     let _ = unsafe { SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), icon) };
 
-    // And the Shell is told that this window will supply the still its button's hover is drawn of, so
-    // that a put-away pin's button holds the pin rather than the icon the Shell falls back on for a
-    // window with no still of its own (see `pin_taskbar_mirror`). It is set once, where the window is
-    // made: what the still *is* is answered when the Shell asks for it, since that is the only moment
-    // the app is asked to supply one, and whether the Shell is to use it at all is read from where the
-    // pin is (see `the_buttons_still_is_the_apps_own`).
+    // Opt in once at creation to supplying the taskbar iconic stills: what the still is gets
+    // answered on the Shell's ask in `pin_taskbar_proc`; whether the Shell uses it is
+    // `the_buttons_still_is_the_apps_own`.
     unsafe { supply_the_stills_of_this_window(hwnd) };
 
     Some(hwnd)
 }
 
-/// Tell the Shell that this window supplies the still its taskbar button's hover is drawn of.
+/// Set `DWMWA_HAS_ICONIC_BITMAP` on `hwnd` so the Shell asks this app for the taskbar button's
+/// iconic thumbnail/live preview instead of falling back to the window icon.
 ///
-/// **Every window of this app's that can wear a button is made wearing this**, because a window whose
-/// picture is not in its own rows has nothing the Shell could freeze for a hover: the stand-in beside a
-/// put-away pin is off every display and holds a mirror composed over it, and the film host that owns a
-/// pin's chrome holds a DWM thumbnail composed over its client (see `the_buttons_still_is_the_apps_own`,
-/// `pin_film_host::keep_the_pins_picture_for_the_taskbar`).
-///
-/// Safety: `hwnd` is a window of this app's own.
+/// Called once at creation by every window that can wear a taskbar button: the stand-in
+/// (`pin_taskbar_window`), the pin's own window (`pin_real_window.rs`), the film host
+/// (`pin_film_host.rs`), and the hover film host (`hover_film_host.rs`). The still comes from
+/// `pin_taskbar_mirror::answer_a_thumbnail_ask`/`answer_a_live_preview_ask`; the forced-still
+/// switch is `the_buttons_still_is_the_apps_own`.
+/// SAFETY: `hwnd` is a window of this app's own; `DwmSetWindowAttribute` only writes the attribute.
 pub(super) unsafe fn supply_the_stills_of_this_window(hwnd: HWND) {
     let supplies_its_own_still = BOOL(1);
     let _ = unsafe {
@@ -521,30 +471,30 @@ pub(super) unsafe fn supply_the_stills_of_this_window(hwnd: HWND) {
     };
 }
 
+/// Ask the pin back after a Shell taskbar restore/minimize gesture on the stand-in.
+///
+/// CONTRACT: collapsed pin -> queue `PinCommand::Restore` and leave the stand-in up, because
+/// `restore_pin` reads `pin_taskbar_is_showing()` (`from_taskbar`) before hiding anything and keeps
+/// the pin's stored box. On-screen pin -> `pinned_window()` (`real_pin_window` or `PREVIEW_HWND`,
+/// never the film host), `show_pinned_window` (paint + place at `band_place()`), `SetForegroundWindow`,
+/// `place_pinned_siblings`.
+/// SAFETY: operates on this app's own pin/stand-in windows.
 unsafe fn handle_taskbar_restore() {
-    // **Nothing is hidden before the pin is asked.** A restore from the taskbar puts the pin back
-    // where it stood, and which place that is is read from whether the stand-in is up
-    // (`pin_taskbar_is_showing`, in `restore_pin`) — so a stand-in taken down here would be the one
-    // fact the pin's own restore needs, and the pin would come back beside the pointer on the
-    // taskbar instead of where the user left it. The pin's restore takes the stand-in down itself
-    // where the setting says there is to be none (see `hide_minimized_pin`).
+    // ORDER: do not hide the stand-in before asking the pin: `restore_pin` reads
+    // `pin_taskbar_is_showing()` as `from_taskbar`; hiding it first would turn a taskbar restore
+    // into a bubble restore and re-place the window via `placed_pin_box`.
     if pin_is_collapsed() {
         ask_pin(PinCommand::Restore);
     } else {
-        // **The window asked for is the pin's own**, whichever window the Shell's button belongs to:
-        // a film's host carries the button and owns the pin's chrome, and what a press on it asks for
-        // is the pin rather than the window that draws the film. Asked of `PREVIEW_HWND` it was the
-        // hover's window that came forward, which is put down for the whole life of a pin that stands
-        // in one of its own (see `pinned_window`).
+        // The window asked for is `pinned_window()`: the own pin window when
+        // `pin_is_its_own_window()`, else `PREVIEW_HWND` - never the film host.
         let pin_hwnd = pinned_window();
         if !pin_hwnd.is_invalid() {
-            // A press on the pin's stand-in is the user asking for the pin, and it owes no band for
-            // it: the window the hand is in is the window Windows activates, and an activated window
-            // is already the one in front (see `band_place`). What it is owed is itself — a pin the
-            // Shell hid with the rest of the desktop is a window that is not on the screen, and a
-            // window that is not on the screen is put up by its paint and not by a raise: what a
-            // layered window shows between two paints is the surface it already holds, stretched
-            // into whatever box it is given (see `show_pinned_window`).
+            // `show_pinned_window` paints and places the pin (a hidden/minimized pin is put up by
+            // its paint: `UpdateLayeredWindow` swaps place, size and surface atomically, and
+            // between calls a layered window shows its old surface stretched, see
+            // `render_layered_preview_at`); `SetForegroundWindow` brings it to the front and
+            // `place_pinned_siblings` re-places sibling windows (engine page, PDF viewer, etc.).
             show_pinned_window(pin_hwnd);
             let _ = SetForegroundWindow(pin_hwnd);
             place_pinned_siblings();
@@ -552,14 +502,16 @@ unsafe fn handle_taskbar_restore() {
     }
 }
 
-/// The stand-in's own window procedure: the two things its taskbar button can be asked for, and
-/// nothing else, because it is a window with no surface and no content.
+/// Stand-in window procedure: forwards taskbar-button gestures and media-button clicks to the pin
+/// through `ask_pin`, and answers DWM's iconic still asks.
 ///
-/// A button click restores the window the Shell holds — this one — and that is the moment the pin
-/// is asked for instead, so the click is answered here rather than passed on: the window is
-/// hidden and the pin comes back where it stood. A close, from the button's own menu or from
-/// `Alt+F4`, ends the pin. Both are the same door the bubble's click and right-click use (see
-/// `pin_bubble_proc`), so there is still one path out of a pin whichever stand-in asked for it.
+/// CONTRACT: `WM_SYSCOMMAND` `SC_RESTORE`/`SC_MINIMIZE` -> `handle_taskbar_restore` (`wparam`
+/// masked with `0xFFF0`), `SC_CLOSE` and `WM_CLOSE` -> `close_pin_taskbar` + `ask_pin(Close)`;
+/// `WM_COMMAND` -> `pin_taskbar_buttons::pin_media_button_click` -> `ask_pin`;
+/// `WM_DWMSENDICONICTHUMBNAIL`/`WM_DWMSENDICONICLIVEPREVIEWBITMAP` -> `pin_taskbar_mirror`
+/// answers; `WM_QUERYOPEN`/`WM_ACTIVATE` handled per arm below. Everything else goes to
+/// `DefWindowProcW`.
+/// SAFETY: `hwnd` is this app's own stand-in window.
 pub(super) unsafe extern "system" fn pin_taskbar_proc(
     hwnd: HWND,
     msg: u32,
@@ -567,10 +519,9 @@ pub(super) unsafe extern "system" fn pin_taskbar_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        // A press in the hover's toolbar, which the Shell sends here because it is this window's own
-        // taskbar button the hover belongs to. What each button means is the pin's own command,
-        // queued for the loop the way a press on the caption is (see `pin_taskbar_buttons`): this
-        // procedure knows which number is which button and nothing about what a walk or a hold does.
+        // Taskbar hover toolbar button: the Shell sends WM_COMMAND to the window owning the
+        // button; decode id + THBN_CLICKED through `pin_media_button_click` and queue the pin
+        // command with `ask_pin` (same road as caption buttons); unknown ids hit DefWindowProcW.
         WM_COMMAND => {
             if let Some(command) = pin_media_button_click(wparam) {
                 ask_pin(command);
@@ -583,39 +534,32 @@ pub(super) unsafe extern "system" fn pin_taskbar_proc(
                 handle_taskbar_restore();
                 LRESULT(0)
             }
-            // The Shell's own `Minimize` on this window, which is its button's gesture rather than
-            // the pin's: what the user asked a button for is the pin, so it is asked for here rather
-            // than left to `DefWindowProcW`, which would minimize the app's button out from under the
-            // pin and leave the hover a picture of a minimized window (see `keep_the_stand_in_up`).
+            // Shell's Minimize on the button: treat as restore (ask the pin back) rather than let
+            // DefWindowProcW minimize the stand-in out from under an on-screen pin, which leaves
+            // the hover a picture of a minimized window (`keep_the_stand_in_up`).
             SC_MINIMIZE => {
                 handle_taskbar_restore();
                 LRESULT(0)
             }
             SC_CLOSE => {
-                // The Shell's Close, which is the pin's end and the button's own going: asking the
-                // pin to close is not enough, because what the Shell sent the ask to is this window
-                // (see `close_pin_taskbar`).
+                // Shell Close on the button: destroy the stand-in's state and ask the pin to close
+                // (asking the pin alone would leave this Shell-listed window standing).
                 close_pin_taskbar();
                 ask_pin(PinCommand::Close);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         },
-        // The Shell's ask for the still of a button that is down — its own thumbnail of the window it
-        // falls back on otherwise is the window's icon — answered with the pin's own picture (see
-        // `pin_taskbar_mirror`'s `answer_a_thumbnail_ask`).
+        // Shell's ask for an iconic button's still: answer with PIN_PICTURE
+        // (`pin_taskbar_mirror::answer_a_thumbnail_ask`); the live-preview ask below answers Aero
+        // Peek from the same picture (`answer_a_live_preview_ask`).
         WM_DWMSENDICONICTHUMBNAIL => pin_taskbar_mirror::answer_a_thumbnail_ask(hwnd, lparam),
         WM_DWMSENDICONICLIVEPREVIEWBITMAP => pin_taskbar_mirror::answer_a_live_preview_ask(hwnd),
-        // The Shell asks an iconized window whether it may be opened before it opens it; this one
-        // never may, because what it stands in for is not on the screen: the ask is answered by
-        // putting the pin back and taking the stand-in away, and the button is never brought up.
-        //
-        // **Except when this app is the one asking.** The question arrives for the mirroring step's
-        // own showing of a put-away stand-in as much as for the user's click, and answered as the
-        // click it asked the pin back out of the taskbar it had just been put into — which is what
-        // left every minimize after a restore doing nothing at all: the window stayed iconic and
-        // composed nothing, so the picture could not be taken, and the restore the query queued put
-        // the pin back on the screen (see `ASKING_THE_STAND_IN_UP`).
+        // Shell asks an iconic window whether it may be opened before restoring it. The stand-in
+        // never opens for the Shell: `handle_taskbar_restore` asks the pin back and the Shell gets
+        // 0. Exception: while `ask_the_stand_in` runs (app's own ShowWindow on an iconic stand-in),
+        // answer 1 so the window does open; answering 0 left it iconic and queued a pin restore
+        // that undid the collapse.
         WM_QUERYOPEN => {
             if ASKING_THE_STAND_IN_UP.load(Ordering::SeqCst) {
                 return LRESULT(1);
@@ -624,25 +568,19 @@ pub(super) unsafe extern "system" fn pin_taskbar_proc(
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            // A click on the taskbar button may activate a stand-in that is *up* rather than ask it
-            // to restore; the pin is asked for either way. A deactivation says nothing about the
-            // pin — and neither does an activation of a stand-in whose pin is put away.
-            //
-            // **A stand-in that is put away is brought back by the Shell's own restore and by
-            // nothing else.** What carries the user's click to a window that is down is the
-            // question an iconic window is sent before it may open (`WM_QUERYOPEN`) and the button's
-            // own `Restore` (`SC_RESTORE`); an activation of a put-away stand-in is otherwise this
-            // app's own doing — a collapse takes the pin's window off the screen, Windows hands the
-            // keyboard on to the next window, and the stand-in a click a moment before had activated
-            // is the one it picks — and read as that click it asked for the pin's restore behind the
-            // collapse that had just put the pin away (see `collapse_pin_to`).
+            // `WA_ACTIVE` (low word; `WA_CLICKACTIVE` is not matched) on a stand-in whose pin is
+            // not collapsed: the Shell activated an up stand-in instead of sending `SC_RESTORE`,
+            // so ask the pin back. `WA_INACTIVE`, and any activation while `pin_is_collapsed()`,
+            // do nothing: a collapse takes the pin's window off screen, Windows hands focus on,
+            // and the stand-in just clicked can be activated - reading that as a click restored
+            // the pin right behind the collapse (`collapse_pin_to`).
             if (wparam.0 & 0xFFFF) as u32 == WA_ACTIVE && !pin_is_collapsed() {
                 handle_taskbar_restore();
             }
             LRESULT(0)
         }
         WM_CLOSE => {
-            // The Shell's own Close on the button, and the same two things as `SC_CLOSE` above.
+            // Shell Close on the button (also Alt+F4): same two steps as `SC_CLOSE` above.
             close_pin_taskbar();
             ask_pin(PinCommand::Close);
             LRESULT(0)
@@ -655,7 +593,8 @@ pub(super) unsafe extern "system" fn pin_taskbar_proc(
 mod tests {
     use super::*;
 
-    /// The name as a hand reads it out of the field the Shell is given.
+    /// Read the NUL-terminated UTF-16 title from `taskbar_title_for` as a Rust `String`
+    /// (`from_utf16_lossy`, stopping at the first NUL).
     fn named(path: Option<&Path>) -> String {
         let units = taskbar_title_for(path);
         let end = units
@@ -665,9 +604,8 @@ mod tests {
         String::from_utf16_lossy(&units[..end])
     }
 
-    /// The button names the file the pin is of, and never the folder it came out of: what the
-    /// Shell's label has room for is the name, and a path on it would be the same name cut short
-    /// for the sake of where the file happens to live.
+    /// Button title is the file name only (never its folder) and falls back to `Rust Preview`
+    /// for `None`/empty paths; UTF-16 output ends with a NUL unit.
     #[test]
     fn the_button_names_the_file_the_pin_is_of() {
         assert_eq!(
