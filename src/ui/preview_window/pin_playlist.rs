@@ -1,182 +1,170 @@
-//! The playlist a pinned sound's card grows under it: the rows of the pin's own walk, the press
-//! that picks one, the drag that sets the band's height, the notch the wheel steps it by, and the
-//! names the band keeps travelling — the row the hand is on, the one it has picked and the one the
-//! pin is showing, each of which parks back at its resting place when the band lets it go.
+//! Playlist band under a pinned sound's card: rows of the pin's walk, press/pick, height drag,
+//! wheel notches, search pill, and row-name marquees (hovered, picked, showing, menu-named).
 //!
-//! The band is a session thing rather than a pin's: it is opened from the card's own menu, it is
-//! remembered as it was left — up or down, and how tall — so the next pin comes up with it, and
-//! nothing of it survives the run. What is the pin's is only the rows: the walk it is standing on,
-//! read afresh each tick and rebuilt only where that walk has moved, because building them reads
-//! every file's own facts and a paint may not pay for that (see `refresh_the_rows`).
+//! Session statics (`OPEN`, `HEIGHT`, `CEILING`, `DIRTY`, `PROBED`, `STEPPED`) outlive pins:
+//! opened from the card menu (`toggle`) or on take-up by `open_for_the_card` when
+//! `Always Open Playlist` is on. Rows are per-pin:
+//! `refresh_the_rows` reconciles each tick; `PinPlaylist::hold_the_walk` rebuilds rows only when the
+//! order moves or `PROBED` advances, because `pin_chrome::playlist_row` costs a probe lookup + stat
+//! per file and paint must not pay for it.
 //!
-//! The height is a number of pixels rather than a share of anything, remembered and clamped when it
-//! is set: the window's own box is asked for on paths that a low-level hook walks — a wheel notch
-//! landing on the band reads it — and a work area read there would be a desktop walk in a callback
-//! that may do nothing of the kind.
+//! UNIT/WHY: `HEIGHT`/`CEILING` are physical px clamped against the work area when stored (`toggle`;
+//! `drag` clamps against `CEILING`). Reads (`playlist_band_height`, `pin_playlist_band`,
+//! `pin_playlist_keep_alive_try`, published each tick for
+//! `src/shell/wheel_input.rs::wheel_hook_proc`) never call `work_area_at` (desktop walk).
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
 
-/// Whether the band is up, for the session: what the card's menu row turns over and what the next
-/// pin comes up with (see `pin_playlist_band`).
+/// Band-is-up session flag: flipped by `toggle`; read by `playlist_band_height`,
+/// `the_band_is_open`, `playlist_band_is_open`, `open_for_the_card`, `the_file_a_menu_named`,
+/// `pin_playlist_keep_alive_try`.
 static OPEN: AtomicBool = AtomicBool::new(false);
 
-/// How tall the band is, in the display's own pixels, as the hand last left it — clamped where it
-/// was set rather than where it is read (see the module documentation).
+/// Band height as last left (`toggle`/`drag`), physical px; 0 = never opened. Clamped where stored
+/// (`floor..=CEILING`), not on read (`playlist_band_height` returns `.max(0)`).
 static HEIGHT: AtomicI32 = AtomicI32::new(0);
 
-/// The most the band may ever be: nine tenths of the work area of the display it was opened on,
-/// kept beside the height so that a band remembered from a larger display is still clamped by the
-/// one it is standing on without walking the desktop to find out.
+/// Max band height, physical px: `snapped_playlist_height(work_area_height * MOST_OF_THE_DISPLAY)`
+/// (0.9) of the display the band was opened on, floored at `TWO_ROWS` (`toggle`); `drag` clamps
+/// against it so a height remembered from a larger display still fits without calling
+/// `work_area_at`.
 static CEILING: AtomicI32 = AtomicI32::new(0);
 
-/// Whether the band owes the tick a paint the tick has not given it yet: the band turned over, or a
-/// row's own facts landing from the prober below. One flag rather than a count, because a tick owes
-/// one paint however many things asked for it.
+/// Band owes the tick one paint (`the_box_has_moved`, each prober reading). Boolean, not a count:
+/// a tick owes one paint however many changes asked for it.
 ///
-/// It is a flag of the band's own rather than an ask of the card's because the band is painted from
-/// the pin's window whether or not the sound in it is playing: a card that is held is a card the
-/// loop repaints on nothing, and a band opened over one would be a band nothing drew.
+/// WHY separate from card dirty flags: the band is painted from the pin window even when the sound
+/// is held and the loop otherwise repaints nothing; `the_tick_is_owed_a_repaint` answers it even
+/// while closed so the window shrinks back.
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// How many files the prober has landed a reading for, which is what tells the tick that a row's
-/// facts have changed: the rows are rebuilt when this number moves and never otherwise (see
-/// `start_the_prober`).
+/// Count of prober readings landed (`start_the_prober`, monotonic). `refresh_the_rows` compares it
+/// with `PinPlaylist::probed`; rows rebuild when it advances or the order moves.
 static PROBED: AtomicU64 = AtomicU64::new(0);
 
-/// Which run of the prober the files of the current order are being read by: bumped when the order
-/// moves, so that a thread reading a folder the pin has left stops rather than reading on into a
-/// list nobody is looking at.
+/// Current prober run; bumped by each `start_the_prober` (order moved). A probe thread exits at its
+/// next path once `PROBE_RUN` no longer equals its captured run.
 #[cfg(not(test))]
 static PROBE_RUN: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the file the pin is next shown is one its walk stepped onto — a **Next**, a **Previous**
-/// or the file an end of file goes on to — rather than one a hand named.
+/// One-shot flag set by `the_camera_follows_the_walk`: the next shown file is the walk's own step
+/// (`pin_walk::take_pin_pick` sets it when the path is `step.at` and neither `pin_pick` nor
+/// `swap_requested` supplied it). Consumed by `refresh_the_rows` (`STEPPED.swap(false)`).
 ///
-/// **The two are a different question about the same tick.** A hand that picked a row is already
-/// looking at the band it picked it in, and the band stays scrolled where it was; a walk that stepped
-/// is a file the hand is hearing and a row it has to find, so the camera goes to that row (see
-/// `the_camera_follows_the_walk` and `park_the_showing_row`). Set only where the loop takes the pin's
-/// next file off the walk itself, and spent at the reconcile that puts it up (see `pin_walk::take_pin_pick`).
+/// CONTRACT: with it set and `the_camera_follows_a_seek()` true, a moved `showing` row parks
+/// centred only when out of sight (`the_showing_row_is_in_sight`); in sight leaves `scroll`
+/// untouched. Other showing moves (named file, setting off) take `keep_the_selection_in_sight`
+/// (minimal scroll only, never centre).
 static STEPPED: AtomicBool = AtomicBool::new(false);
 
-/// The band's own state: the rows it holds, where it has scrolled to, which row the hand is on and
-/// which it has picked, and the names the band is travelling.
+/// Band state behind its own `Mutex`. ORDER: lock order is `PIN_STATE` then `THE_PLAYLIST`, never
+/// reverse (tick holds `PIN_STATE` across `set_the_hover`; `the_band_of_the_pin` drops `PIN_STATE`
+/// before callers lock this; see `mark_the_row_a_menu_named`).
 static THE_PLAYLIST: Lazy<Mutex<PinPlaylist>> = Lazy::new(|| Mutex::new(PinPlaylist::default()));
 
-/// A name too long for its row, scrolled across it for as long as the band is travelling that row:
-/// how far it has moved, which way it is going and when the hold at either end runs out — the card's
-/// own marquee, in a row rather than in a header (see `audio_preview::NameScroll`).
+/// Per-row marquee state (`audio_preview::NameScroll`, same as the card's name/facts lines).
 #[derive(Debug, Clone, Copy)]
 struct Marquee {
-    /// The row whose name this is.
+    /// Row index into `PinPlaylist::rows`.
     row: usize,
-    /// The travel itself, held as the card holds its own: a name the band has let go of winds back to
-    /// its resting place rather than stopping where it stands (see `audio_preview::NameScroll`).
+    /// Travel state; released rows walk home to offset 0 instead of stopping
+    /// (`NameScroll::set_engaged`).
     scroll: audio_preview::NameScroll,
-    /// When this marquee was last advanced, which is the cadence the next step is counted in.
+    /// Last `advance` instant; cadence = `now - last` (`advance_the_marquees`).
     last: Instant,
 }
 
-/// The height's drag in flight, as the press that began it left it (see `press` and `drag`).
+/// Height drag in flight, as `press` captured it (see `press`, `drag`).
 #[derive(Clone, Copy)]
 struct PlaylistResize {
     edge: pin_chrome::PlaylistEdge,
-    /// The *screen* row the pointer was at when the drag began, which every move is measured from
-    /// rather than the move before it: a drag that accumulated its own rounding would creep, and one
-    /// measured in the window's own rows would chase a window the drag is itself moving.
+    /// Press row in screen px (`screen_y`); every move is measured from this fixed origin, not
+    /// incrementally (rounding would creep) and not in window coords (a top-edge drag moves the
+    /// window itself, so window coords would chase it).
     from: i32,
-    /// The band's height when the drag began.
+    /// Band height in px at the press.
     height: i32,
-    /// The card's box when the drag began, which a drag of the window's top edge carries with it.
+    /// Card `pin.content` at the press; a `Top` drag carries its top/bottom by `resize.height - height`.
     content: ScreenRegion,
 }
 
 struct PinPlaylist {
-    /// The rows in the order they are drawn, and the files they are the rows of — the two are one
-    /// list, so a press answered in rows is answered in files.
+    /// Rows in draw order, built from `order` (same index = same file; press positions map through
+    /// `rows`/`order` alike).
     rows: Vec<pin_chrome::PlaylistRow>,
+    /// File paths in draw order, parallel to `rows`.
     order: Vec<PathBuf>,
-    /// The walk's own order `order` was drawn from, and whether that walk shuffles: kept so that
-    /// the display order is worked out only when the walk moves, since it is a sort of every file
-    /// and this is asked once a tick (see `display_order`).
+    /// The walk's order `order` was derived from, plus `shuffle`: `refresh_the_rows` compares both
+    /// (with `path`/`probed`) to skip `hold_the_walk`; `display_order` only runs when they change.
     walk_order: Vec<PathBuf>,
+    /// Whether `walk_order` is a shuffled walk, so `order`/`rows` draw in natural-sorted order.
     shuffle: bool,
-    /// The positions into `rows` the search's query lets through: the drawing, the scroll, the
-    /// scrollbar and a press all count in these, while `showing`, `picked`, `hovered` and the
-    /// marquees stay the rows' own indices, which the filter never renumbers (see
-    /// `position_of_row` and `row_at_position`).
+    /// Row indices into `rows` passing the query, in draw order (`pin_chrome::playlist_shown`).
+    /// Positions index `shown` (`scroll`, `first`, scrollbar, press/step positions); `showing`,
+    /// `picked`, `hovered`, `named` and marquees stay row indices into `rows` (see
+    /// `position_of_row`, `row_at_position`).
     shown: Vec<usize>,
-    /// The search field at the band's bottom: the query, its caret and whether the keys are going to
-    /// it. It filters the rows by their own name, and nothing of a row's facts line or its length.
+    /// Search field (`text_find_field::Field`): query text/caret/selection; focus is
+    /// `search_focused`. Filters `rows` by `name` only (`pin_chrome::playlist_shown`: trimmed,
+    /// lowercased substring), never facts or clock.
     query: text_find_field::Field,
+    /// Whether the field holds the caret; changed only by press/key/focus/blur arms, never by
+    /// pointer movement (`set_the_hover`).
     search_focused: bool,
-    /// The file the pin was showing when the rows were last reconciled, and the row it is on: kept
-    /// so that a walk step moves the stripe without rebuilding every row's facts.
+    /// File the pin showed at the last `hold_the_walk`; fast-path key in `refresh_the_rows`.
     path: Option<PathBuf>,
+    /// Row index of `path` in `order` (accent stripe, one of the four marquee rows), or `None`
+    /// when absent; not cleared by a query filter (`refresh_the_shown` leaves it).
     showing: Option<usize>,
-    /// How many of the prober's readings the rows were last built from, which is the one number that
-    /// says a row's facts have changed without a row being asked (see `start_the_prober`).
+    /// `PROBED` value `rows` was last built from; `hold_the_walk` rebuilds when it differs.
     probed: u64,
-    /// Whole rows, never a row of a row: the band scrolls by rows because a row that is half shown
-    /// is a row whose two lines are half readable.
+    /// First visible position into `shown` (a position, not a row index); whole rows only, so a
+    /// row is never half shown. Clamped by callers (`keep_the_selection_in_sight`).
     scroll: usize,
+    /// Row index under the pointer (`set_the_hover`), or `None`.
     hovered: Option<usize>,
+    /// Row index the hand picked (press/arrows/`Home`/`End`); `play_the_pick` plays it; one of the
+    /// four marquee rows.
     picked: Option<usize>,
-    /// The row a right-click named while the window's own menu is up over the band, which is the row
-    /// the card's three hand-off rows are about while it is: it is washed a shade — half of a pick's
-    /// own lift — so that the file a press on `Open in Default App`, `Open With...` or `Open Path` is
-    /// about is a row the hand can see, and it is given up with the menu it was named by (see
-    /// `name_the_row_a_menu_is_over` and `pin_menu::open_pin_menu`).
-    ///
-    /// It is not the pick: a pick is the file a `Return` plays and one the arrows step, and a
-    /// right-click asks about a file rather than choosing it.
+    /// Row index a right-click named while the window menu is up (`name_the_row_a_menu_is_over`):
+    /// the file the card's three hand-off rows (`Open in Default App`, `Open With...`, `Open Path`)
+    /// act on (`the_file_a_menu_named`), washed `ROW_NAMED_WASH` (half `ROW_WASH`). Cleared with the
+    /// menu via `forget_the_row_a_menu_named` and on a naming miss; also cleared on an order move
+    /// (`hold_the_walk`) or when the query hides the row (`refresh_the_shown`). Not `picked`:
+    /// right-click asks about a file without choosing it.
     named: Option<usize>,
-    /// Whether the press the pointer is still holding is the band's, which is what the release that
-    /// follows it is answered by.
-    ///
-    /// A press on a band and a press on the card are the same window's, and only the one that took
-    /// the press may give the release up: an arm here that answered every release inside the band
-    /// would swallow the release of a drag the card began and leave the window carrying the pointer
-    /// for the rest of the run.
+    /// Whether the pointer's held press belongs to the band; `release` consumes it (`mem::take`).
+    /// Only the arm that took the press may answer its release: a band arm answering every release
+    /// in the band would swallow a card drag's release and leave capture held on the window.
     pressed: bool,
-    /// Whether a press in the field is being carried across it as a selection: the caret follows the
-    /// pointer while the anchor stays where the press put it, and the wash the band draws between the
-    /// two is the whole of what says a range is selected (see `press`, `drag` and `paint_search`).
+    /// Field selection drag in flight (`press` on the pill, `drag` extends via
+    /// `place_caret_changed(at, true)`); wash drawn between anchor and caret only while
+    /// `search_focused` (`pin_chrome::paint_search`).
     selecting: bool,
-    /// The height's drag in flight: which of the window's two edges is being pulled, the screen row
-    /// the pointer was at when it began, the height the band had, and the box the card stood in —
-    /// which is the one thing a drag of the top edge moves and a drag of the bottom one does not.
+    /// Height drag in flight (`press` on an edge strip; cleared by `release`/`the_capture_was_lost`).
     resizing: Option<PlaylistResize>,
-    /// The scrollbar's thumb being carried, as the share of it the press took hold of: the bar's own
-    /// drag rather than the band's, and the one thing a press on the track begins.
+    /// Scrollbar drag grab offset in px inside the thumb (`playlist_thumb_grab`: press offset on the
+    /// thumb, or thumb midpoint for a track press); cleared on release/capture loss.
     thumb: Option<i32>,
-    /// The names the band is travelling, one per row that is one of them — the row the hand is on,
-    /// the row it has picked and the row the pin is showing — because two of those can be in sight at
-    /// once. A name the band has let go of is kept here until it has wound home (see
-    /// `set_the_marquee`).
+    /// Active marquees, at most one per travelled row (`hovered`, `picked`, `showing`, `named`); a
+    /// released one stays until it winds home (`set_the_marquee`, `advance_the_marquees`).
     marquees: Vec<Marquee>,
-    /// Whether the pointer is at the field's own strip or within reach of it, which is one of the two
-    /// things that holds the field in sight and the only one that changes as a hand moves (see
-    /// `retarget_the_search`).
-    ///
-    /// **It is the field's own answer rather than the band's.** The field stands in the strip at the
-    /// band's bottom, which is the window's own bottom edge, so the gesture a hand makes for it lands a
-    /// few pixels short of the strip or beside it: the reach is what a hand arriving at the field is,
-    /// and a row of the list is only ever the pointer's inside the band's own rect (see
-    /// `set_the_hover`).
+    /// Pointer is in the pill's reach (`hover_at_the_band` `near`: client x in
+    /// `-reach..width + reach`, local y in `field_top - reach..height + reach`) or a press hit the
+    /// pill (`press`). Only animating term of `search_in_sight`; row hover still requires the band
+    /// rect (`set_the_hover`).
     pointer_in_reach: bool,
-    /// The caret's own blink, which is the one thing about the field that changes with nothing else
-    /// having happened: a field holding the caret is painted twice a blink, and one that is not holding
-    /// it paints none (see `advance_the_search`, and `CaretBlink`, which is the find bar's own).
+    /// Caret blink (`text_find_field::CaretBlink`, same type as the find bar's); advanced only while
+    /// `search_focused` (`advance_the_search_by`); restarted solid on edit/move/press/focus.
     blink: text_find_field::CaretBlink,
-    /// Whether the field is meant to be in sight, and how much of it is: the target is the pointer in
-    /// the band or reaching for it, the caret or a query hiding rows, and the slide is the share it
-    /// has travelled toward it — `1.0` whole, `0.0` parked under the window's own edge (see
-    /// `advance_the_search`).
+    /// Whether the field should be in sight: `pointer_in_reach`, `search_focused`, or a non-empty
+    /// trimmed query (`retarget_the_search`).
     search_in_sight: bool,
+    /// Slide share toward `search_in_sight`: `0.0` parked under the window's bottom edge..=`1.0`
+    /// whole; driven by `slide_the_search_by`, snapped to `1.0` whenever `retarget_the_search` holds.
     search_slide: f32,
-    /// When the slide was last advanced, which is the cadence the next step of it is counted in.
+    /// Last slide tick instant; `advance_the_search` derives cadence from it and stores `now`.
     search_last: Instant,
 }
 
@@ -202,10 +190,8 @@ impl Default for PinPlaylist {
             resizing: None,
             thumb: None,
             marquees: Vec::new(),
-            // **A band opens with its field parked.** The field is the pointer's and the caret's, and
-            // a band drawn for a hand that has not reached for it yet has neither: it slides in when
-            // the pointer comes at the band, which is the one gesture that asks for it (see
-            // `advance_the_search`).
+            // A band opens with its field parked (`search_in_sight` false, slide 0.0); pointer reach
+            // or focus/typing brings it in (`retarget_the_search`).
             pointer_in_reach: false,
             blink: text_find_field::CaretBlink::default(),
             search_in_sight: false,
@@ -216,13 +202,13 @@ impl Default for PinPlaylist {
 }
 
 impl PinPlaylist {
-    /// The rows the walk has moved to, and the row the pin is on: rebuilt only where the order is
-    /// not the one in hand or a reading has landed since, since every row of it is a file read.
+    /// Reconcile the band with the pin's walk/file/probe state; returns `(moved, showing_moved)`.
     ///
-    /// Answers whether the order itself moved, which is the one thing that starts the prober: a
-    /// walk step moves the pin's own file and leaves the list exactly as it was. And whether the row
-    /// the pin is showing moved, which is a name the band travels for and one it lets go of (see
-    /// `set_the_marquee`).
+    /// Rows rebuild only when the display order changed (`moved`) or `probed != self.probed`,
+    /// because `pin_chrome::playlist_row` costs a probe lookup + stat per row. `moved` clears
+    /// scroll/hovered/picked/named/pressed/selecting/marquees; `showing` moves stripe and marquee
+    /// travel without rebuilding rows. `moved` is what makes `refresh_the_rows` call
+    /// `start_the_prober`. Ends by recomputing `shown` (`refresh_the_shown(true)`).
     fn hold_the_walk(
         &mut self,
         walk_order: Vec<PathBuf>,
@@ -236,7 +222,7 @@ impl PinPlaylist {
         self.shuffle = shuffle;
         if moved {
             self.order = order;
-            // A list that is not the one a pick was made in is not a list a pick means anything in.
+            // A new order clears the old list's row/position state (`showing` recomputed below).
             self.scroll = 0;
             self.hovered = None;
             self.picked = None;
@@ -246,8 +232,8 @@ impl PinPlaylist {
             self.marquees.clear();
         }
 
-        // A row of a file nothing has read yet is a row of the extension and the room the file takes
-        // and nothing else, so the rows are built again as the prober's readings land.
+        // Unprobed rows carry extension + size only (`pin_chrome::playlist_row`); rebuild when
+        // `probed` moves as the prober's readings land.
         if moved || self.probed != probed {
             self.rows = self
                 .order
@@ -262,25 +248,20 @@ impl PinPlaylist {
         self.showing = showing;
         self.path = Some(path);
 
-        // The rows are new, so the positions the query lets through are new: a filter worked out over
-        // the list it replaced is a band drawn from rows nothing is holding any more. Nothing of what
-        // the hand has picked or the pin is showing survives a row that is no longer drawn.
+        // Positions are recomputed from the new rows: `refresh_the_shown` drops `hovered`/`picked`/
+        // `named`/marquees not in `shown` (keeping `scroll` clamped); `showing` stays a row index even
+        // if the query hides it.
         self.refresh_the_shown(true);
         (moved, showing_moved)
     }
 
-    /// The positions the query lets through, worked out afresh from the rows in hand, and everything
-    /// that names a row given up where that row is gone from them.
+    /// Recompute `shown` from `rows` + `query` (`pin_chrome::playlist_shown`; only caller of the
+    /// filter) and drop `hovered`/`picked`/`named`/marquees not in `shown`; `showing` is not
+    /// filtered.
     ///
-    /// **The one place the filter is applied**, and the one place that says what a filter costs the
-    /// scroll, by the reason it was applied rather than by counting the ways it could have been:
-    ///
-    /// - `keep_the_scroll` is a band whose *rows* moved — a facts line landing, or a pick that walked
-    ///   the pin onto the file under the hand. **The scroll stays where the hand left it**, clamped
-    ///   into a list that may be shorter than it was; a list that jumped home under a pick is a hand
-    ///   that pressed a row and lost the place it was reading (see `refresh_the_rows`).
-    /// - A query that moved is a list the hand has just asked a new question of, and the first
-    ///   position the query leaves is the one it is reading from.
+    /// Scroll: `keep_the_scroll` true (`hold_the_walk`) keeps `scroll` clamped to
+    /// `shown.len().saturating_sub(1)`; false (query edit, `toggle` open/close) resets `scroll` to 0
+    /// (first position the new query leaves).
     fn refresh_the_shown(&mut self, keep_the_scroll: bool) {
         self.shown = pin_chrome::playlist_shown(&self.rows, self.query.text());
 
@@ -298,13 +279,11 @@ impl PinPlaylist {
         };
     }
 
-    /// The slide moved on by one tick of `cadence`, answering whether it moved: a whole slide takes
-    /// `SEARCH_SLIDE_MS`, whatever its length, so the step is the share of it the cadence buys and a
-    /// slow tick is a long step rather than a tick that travels nothing.
-    ///
-    /// **The cadence is handed in rather than read from the clock here**, because the clock is the
-    /// preview loop's and a test's ticks are not a loop's: a slide measured by the wall is a slide no
-    /// test can assert an intermediate position of (see `advance_the_search`).
+    /// Advance `search_slide` one tick by `cadence`; answers whether it changed. CONTRACT: a full
+    /// `0.0..=1.0` traverse takes `SEARCH_SLIDE_MS` (200 ms) regardless of tick rate; when the step
+    /// covers the remaining distance it snaps exactly to the target (`0.0` or `1.0`), so a parked
+    /// field stops animating. Cadence is passed in (not read from a clock) so tests can assert
+    /// intermediate positions; `advance_the_search` supplies the loop cadence.
     fn slide_the_search_by(&mut self, cadence: std::time::Duration) -> bool {
         let step = cadence.as_secs_f32() / (SEARCH_SLIDE_MS as f32 / 1000.0).max(f32::EPSILON);
         let target = if self.search_in_sight { 1.0 } else { 0.0 };
@@ -317,19 +296,14 @@ impl PinPlaylist {
             before + distance.signum() * step
         };
 
-        // A slide that has come to rest asks for nothing more: the tick that lands it asks for the
-        // paint that draws it landed, and every tick after is a band of names repainted for a field
-        // already parked.
+        // At rest (slide == target) returns false so a parked field stops asking for repaints.
         before != self.search_slide
     }
 
-    /// **The field's own tick**: the slide carried on by `cadence`, and the caret's blink turned over
-    /// where its own interval has passed — the two things about the field that change with nothing else
-    /// having happened, and both of them the paint's.
-    ///
-    /// A field that is not holding the caret blinks nothing: its bar is not drawn at all, and a tick
-    /// asking for a paint every half blink for a caret nobody can see is a band redrawn for nothing (see
-    /// `CaretBlink`).
+    /// Field tick: `slide_the_search_by(cadence)` plus caret blink advance while `search_focused`
+    /// (`blink.advance(Instant::now(), text_find::caret_blink())`); true iff either changed.
+    /// Blink is gated on focus because an unfocused field draws no caret, so blinking it would
+    /// repaint for nothing (`CaretBlink`).
     fn advance_the_search_by(&mut self, cadence: std::time::Duration) -> bool {
         let slid = self.slide_the_search_by(cadence);
         let blinked = self.search_focused
@@ -340,10 +314,11 @@ impl PinPlaylist {
         slid || blinked
     }
 
-    /// **The row the hand picked and the row the pin is showing are rows the band draws**: the scroll
-    /// is moved — and never the pick — so that both are inside the rows that fit, and only then is it
-    /// clamped into the list. A pick a walk answered from off the bottom of the band is a pick the
-    /// hand made on a row it could see a moment ago, and scrolling it out of sight is losing it.
+    /// Scroll so `showing` then `picked` (row indices, in that order) are inside the `visible`-row
+    /// window (`scroll_that_shows`), then clamp `scroll` to
+    /// `playlist_scroll_max(shown.len(), visible)`. Never changes `picked`/`showing`; query-hidden
+    /// rows are skipped (`position_of_row`). WHY: a pick made off the bottom of the band must not
+    /// scroll out of sight.
     fn keep_the_selection_in_sight(&mut self, visible: usize) {
         for row in [self.showing, self.picked].into_iter().flatten() {
             if let Some(position) = self.position_of_row(row) {
@@ -356,15 +331,10 @@ impl PinPlaylist {
             .min(pin_chrome::playlist_scroll_max(self.shown.len(), visible));
     }
 
-    /// **Put the file the pin is showing in the middle of the band**, and on the nearer end of the
-    /// list where the middle of the band is not there to be had: a row in the first half has nothing
-    /// above it to be centred against and stays on the band's first row, and a row in the last half
-    /// stays on its last, because a list scrolled past its own ends is a band with the file on it
-    /// somewhere off the window.
-    ///
-    /// Whether the file the pin is showing is a row the band already draws, at the scroll it stands
-    /// at: a file a step landed on that is in sight is a file there is nothing to go looking for,
-    /// and the camera is left exactly where it is (see `STEPPED`).
+    /// Whether the showing row is already in the `visible`-row window at `self.scroll`: `true` when
+    /// `showing` is `None` or hidden by the query, else the position lies in
+    /// `scroll..scroll + visible.max(1)`. Lets a camera-followed walk step skip
+    /// `park_the_showing_row` (`STEPPED`).
     fn the_showing_row_is_in_sight(&self, visible: usize) -> bool {
         let Some(position) = self.showing.and_then(|row| self.position_of_row(row)) else {
             return true;
@@ -373,11 +343,9 @@ impl PinPlaylist {
         position >= self.scroll && position < self.scroll + visible.max(1)
     }
 
-    /// **This is where a band opens**, and it is what keeps a playlist the pin was taken up in the
-    /// middle of from being drawn from the top of the folder: the rows are the walk's, in walk order,
-    /// and the file the pin came up on can be any of them. **And it is where a band is put on every
-    /// file the pin steps onto** — a `Next` or a `Previous` moves the camera to the row it landed on
-    /// and changes nothing else about the band, which is still the same list of the same files.
+    /// Centre the showing row (`the_row_a_band_opens_on`); no-op when `showing` is `None` or hidden
+    /// by the query. Called on order move, band open, and a camera-followed walk step whose row is
+    /// out of sight (`refresh_the_rows`); other state is unchanged.
     fn park_the_showing_row(&mut self, visible: usize) {
         let Some(showing) = self.showing.and_then(|row| self.position_of_row(row)) else {
             return;
@@ -386,9 +354,10 @@ impl PinPlaylist {
         self.scroll = the_row_a_band_opens_on(self.shown.len(), showing, visible);
     }
 
-    /// The field's own edits, run in the one place so that the filter, the paints and the keys are all
-    /// told the same thing by the same change: the band is dirtied where the query moved, as it is for
-    /// every other move of its own (see `the_box_has_moved`).
+    /// Apply one field edit (`text_find_field::Field`): if the text changed, re-filter
+    /// (`refresh_the_shown(false)` resets scroll), re-target the slide, restart the blink solid
+    /// (`CaretBlink::restart`), and mark the band dirty (`the_box_has_moved`). No-op when text is
+    /// unchanged. Single place edits pass through so filter, paint and keys agree.
     fn edit_the_query(&mut self, edit: impl FnOnce(&mut text_find_field::Field)) {
         let before = self.query.text().to_string();
         edit(&mut self.query);
@@ -397,29 +366,26 @@ impl PinPlaylist {
         }
 
         self.refresh_the_shown(false);
-        // **A query is what keeps the field in sight**, so a keystroke that leaves one behind is a
-        // keystroke that holds the pill open — the target is asked again here because a hand typing
-        // into a field the pointer has left is a hand the pointer's own answer knows nothing about.
-        // The caret is drawn solid from the keystroke, which is what a hand typing is looking at (see
-        // `CaretBlink`).
+        // A non-empty query keeps the pill in sight whole (`retarget_the_search`): re-run it here
+        // because the pointer may have left while the hand kept typing. Blink restarts solid on any
+        // text change.
         self.retarget_the_search();
         self.blink.restart(Instant::now(), text_find::caret_blink());
         the_box_has_moved();
     }
 
-    /// Put the query back to nothing, which is the whole list again: what `Esc` over the field asks.
+    /// Clear the query (`edit_the_query`): whole list again, scroll 0. Callers: `Esc` in
+    /// `key_while_the_search_has_focus`; clear × in `press`.
     fn clear_the_query(&mut self) {
         self.edit_the_query(|query| query.clear());
     }
 
-    /// Let the field go, which is a press anywhere else on the pin and every key that leaves it: the
-    /// query stays, because it is what the band is filtered by, and the field's target is asked again
-    /// in the one place that decides it (see `retarget_the_search`).
-    ///
-    /// **The selection goes with the caret.** A wash is the field's while the field holds the caret,
-    /// and one left standing over a field the keys have left is a range nothing on the window acts on
-    /// — a backspace over it would delete the character before a caret rather than the range a hand
-    /// still sees washed (see `paint_search`).
+    /// Drop field focus (`search_focused`/`selecting` false) and collapse the selection onto the
+    /// caret (`place_caret(caret, false)`), keeping the query text; re-runs `retarget_the_search`.
+    /// Callers: `Esc`/`Enter` in `key_while_the_search_has_focus`, band `press` outside the pill,
+    /// `blur_the_search` (pin press outside the band or desktop press elsewhere). WHY collapse
+    /// selection: the wash is drawn only while focused (`pin_chrome::paint_search`), so a hidden
+    /// selection left alive would surprise a later Backspace.
     fn let_the_field_go(&mut self) {
         self.search_focused = false;
         self.selecting = false;
@@ -428,20 +394,19 @@ impl PinPlaylist {
         self.retarget_the_search();
     }
 
-    /// Where a row stands among the positions the query lets through, or nothing where it is one of
-    /// the rows the query hides.
+    /// Position of row index `row` in `shown`, or `None` when the query hides it.
     fn position_of_row(&self, row: usize) -> Option<usize> {
         self.shown.iter().position(|shown| *shown == row)
     }
 
-    /// The row a position of the drawn list is, or nothing where the list is shorter than that.
+    /// Row index at position `position` in `shown`, or `None` past the end.
     fn row_at_position(&self, position: usize) -> Option<usize> {
         self.shown.get(position).copied()
     }
 
-    /// The rows the band draws, which is the whole walk whatever the query is: a paint slices the
-    /// positions out of them rather than being handed a list that is not the walk's (see
-    /// `paint_the_band`).
+    /// Snapshot of the search pill for paint (`pin_chrome::PlaylistSearch`): query text, caret,
+    /// selection, caller-supplied `focused` (`paint_the_band` passes `search_focused`), blink `lit`,
+    /// and `slide`.
     fn the_search(&self, focused: bool) -> pin_chrome::PlaylistSearch<'_> {
         pin_chrome::PlaylistSearch {
             text: self.query.text(),
@@ -453,16 +418,12 @@ impl PinPlaylist {
         }
     }
 
-    /// **The one place the field's target is decided**, and the one place its slide is ever put
-    /// somewhere without travelling: it is in sight while the pointer is at the field's strip or
-    /// reaching for it, while it has the caret, and while its query is not empty — the query is what is
-    /// hiding rows, and a field a hand cannot see is a list it cannot explain.
+    /// Recompute `search_in_sight` and snap `search_slide` when held: held means
+    /// `search_focused` or a non-empty trimmed query; `search_in_sight` is
+    /// `pointer_in_reach || held`; held snaps `search_slide = 1.0` (whole, no animation).
     ///
-    /// A field with either of the last two is put in sight **whole** rather than sliding in: it is not
-    /// on its way anywhere, it is a field a hand is typing into, and a query that is filtering a list
-    /// cannot be typed into a pill that is still on its way up. The pointer's own answer is the only
-    /// one that animates, which is the whole of the parking the slide is for. Nothing is cleared to
-    /// hide it, and no query is dropped to park it.
+    /// Only `pointer_in_reach` animates via `slide_the_search_by`. A whitespace-only query counts
+    /// as empty; neither query nor text is cleared to park the pill (`pin_chrome::paint_search`).
     fn retarget_the_search(&mut self) {
         let held = self.search_focused || !self.query.text().trim().is_empty();
         self.search_in_sight = self.pointer_in_reach || held;
@@ -471,8 +432,9 @@ impl PinPlaylist {
         }
     }
 
-    /// Where the row a pick is on has to be for the band to be drawing it: a pick made on a row the
-    /// scroll no longer shows is a pick nothing on the screen says is the hand's.
+    /// Minimal `scroll` that puts `position` (into `shown`) inside the `visible`-row window
+    /// (`visible.max(1)`): `position`, `position + 1 - visible`, or unchanged `self.scroll`. Not
+    /// clamped to `playlist_scroll_max`; `keep_the_selection_in_sight` clamps after.
     fn scroll_that_shows(&self, position: usize, visible: usize) -> usize {
         let visible = visible.max(1);
         let scroll = self.scroll;
@@ -486,16 +448,12 @@ impl PinPlaylist {
         }
     }
 
-    /// The names the band's rows travel, set up when a row becomes one the band travels rather than
-    /// on every frame a name moves: what it costs is a measure of the name at the scale it is drawn
-    /// at.
-    ///
-    /// **Four rows a name travels for** — the one the hand is on, the one it has picked, the one the
-    /// pin is showing and the one the card's menu is standing over — so that a name too long for its
-    /// column is readable without the pointer being held over it. A row that stops being any of the
-    /// four is *let go of* rather than dropped where it stands: its name winds back to its resting
-    /// place first, which is the card's own rule for the line beside its name (see
-    /// `audio_preview::NameScroll::set_engaged`, and `advance_the_marquees`).
+    /// Sync `marquees` with the four travelled rows: `hovered`, `picked`, `showing`, `named`.
+    /// Existing marquees get `set_engaged` (released ones walk home via `advance_the_marquees`);
+    /// newly travelled rows get `pin_chrome::name_travel` (measured once) and a
+    /// `NameScroll::fitted` over `layout.name_right - layout.text_left`. A released marquee is
+    /// dropped only once `NameScroll::moves()` is false (`advance_the_marquees`); a query filter
+    /// drops hidden rows' marquees immediately (`refresh_the_shown`).
     fn set_the_marquee(&mut self, layout: &pin_chrome::PlaylistLayout, scale: f32) {
         let travelling = [self.hovered, self.picked, self.showing, self.named];
         let room = layout.name_right - layout.text_left;
@@ -521,17 +479,15 @@ impl PinPlaylist {
 
             self.marquees.push(Marquee {
                 row,
-                // The run's own width is its travel plus the room it is drawn in, which is the one
-                // subtraction `fitted` works a travel out of (see `audio_preview::NameScroll`).
+                // `fitted` derives travel = want - room, so pass the full run width (travel + room).
                 scroll: audio_preview::NameScroll::fitted(travel + room, room, advance),
                 last: now,
             });
         }
     }
 
-    /// The names the band is travelling as the paint reads them: which row, and how far its name has
-    /// been carried — nothing at all for a band with no marquee, and nothing for a row the query has
-    /// hidden, since a row the band does not draw is a name it has no reason to carry.
+    /// `(row_index, offset_px)` for marquee rows currently in `shown`, including released rows
+    /// still winding home (`PlaylistBand::scrolled`); empty with no marquee.
     fn scrolled(&self) -> Vec<(usize, i32)> {
         self.marquees
             .iter()
@@ -541,14 +497,12 @@ impl PinPlaylist {
     }
 }
 
-/// The order the band draws, from the walk's own: the walk's order where it steps linearly — the
-/// folder's own, whatever sort the view it was read in was under — and the same files in natural
-/// name order where it shuffles.
+/// Band draw order from the walk's order: unchanged when the walk steps linearly (folder order),
+/// natural-sorted by `pin_navigation::natural_cmp` (`file_name`, case-insensitive numeric-aware)
+/// when `shuffle`.
 ///
-/// **The shuffle is hidden here and nowhere else.** A shuffled walk's `order` is the permutation
-/// its next, previous and end of file step along, and it is not a list anybody can read: the band
-/// is a list the hand picks from, so it is drawn A-Z while that permutation is left exactly as the
-/// navigation holds it (see `pin_walk::PinStep::order`).
+/// Only the band unshuffles: `PinStep::order` stays the shuffled permutation `Next`/`Previous`/
+/// end-of-file step along, while the band lists the same files A-Z (`pin_walk::PinStep::order`).
 fn display_order(walk_order: &[PathBuf], shuffle: bool) -> Vec<PathBuf> {
     let mut order = walk_order.to_vec();
 
@@ -559,32 +513,27 @@ fn display_order(walk_order: &[PathBuf], shuffle: bool) -> Vec<PathBuf> {
     order
 }
 
-/// Where the camera of a band of `rows` rows stands when the file the pin is showing is at
-/// `showing` — the middle of the band, and the nearer end of the list where the middle of it is not
-/// there to be had, which is what a band opening and every step the walk takes both ask for: a row in the first half has nothing above it to be centred against, and one in
-/// the last half nothing below, and a list scrolled past either of them is a band of the background
-/// with the file on it somewhere off the window (see `PinPlaylist::park_the_showing_row`).
+/// Scroll position centring `showing` (position in `shown`) in a `visible`-row band of `rows`
+/// total positions: `showing.saturating_sub(visible / 2).min(playlist_scroll_max(rows, visible))`.
+/// Clamps at both ends (first half pins scroll 0; last half pins max). Used by
+/// `PinPlaylist::park_the_showing_row`.
 pub(super) fn the_row_a_band_opens_on(rows: usize, showing: usize, visible: usize) -> usize {
     showing
         .saturating_sub(visible / 2)
         .min(pin_chrome::playlist_scroll_max(rows, visible))
 }
 
-/// **The camera follows the walk's own steps.** The loop takes the pin's next file off its walk
-/// exactly where a press of the pin's own stepped it — a `Next`, a `Previous`, an end of file that
-/// continues — and never where the file was named by a hand or by the listing (see
-/// `pin_walk::take_pin_pick`). The band is put on the row of a file that arrived that way, and left
-/// where it stands for every other (see `STEPPED` and `park_the_showing_row`).
+/// Set `STEPPED`: the next shown file is the walk's own step (`pin_walk::take_pin_pick` calls this
+/// when not `awaiting`, the taken path equals the walk's `step.at`, and neither `pin_pick` nor
+/// `swap_requested` supplied it; a held pick rides the walk). Named/listing picks never set it.
+/// Consumed by `refresh_the_rows`.
 pub(super) fn the_camera_follows_the_walk() {
     STEPPED.store(true, Ordering::Release);
 }
 
-/// Whether a step is what the band's camera follows at all — `Audio → Pin Mode → Playlist →
-/// Camera Follows on Seek`, on where the app starts (see `DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS`);
-/// and the band itself is one the take-up opens where `Always Open Playlist` asks for it (see
-/// `open_for_the_card`).
-/// Read once per reconcile rather than cached: the row is a click away and the band it is about is
-/// the one already up, so the next step is the first thing it can be true of.
+/// `Preview Settings → Audio → Pin Mode → Playlist → Camera Follows on Seek` (default true,
+/// `DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS`). Read under `CONFIG` only when a reconcile consumed
+/// `STEPPED` (`refresh_the_rows` `&&` short-circuit); default on a poisoned lock.
 fn the_camera_follows_a_seek() -> bool {
     CONFIG
         .lock()
@@ -592,8 +541,9 @@ fn the_camera_follows_a_seek() -> bool {
         .unwrap_or(DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS)
 }
 
-/// Whether a sound taken up pinned is given the band at all — `Audio → Pin Mode → Playlist →
-/// Always Open Playlist`, off where the app starts (see `DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN`).
+/// `Preview Settings → Audio → Pin Mode → Playlist → Always Open Playlist` (default false,
+/// `DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN`): whether `open_for_the_card` opens the band on a
+/// sound pin take-up. Default on a poisoned `CONFIG` lock.
 fn the_band_is_asked_for() -> bool {
     CONFIG
         .lock()
@@ -601,15 +551,12 @@ fn the_band_is_asked_for() -> bool {
         .unwrap_or(DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN)
 }
 
-/// Open the band on the sound's card a pin has just come up on, where the setting asks for one.
-///
-/// **A take-up is the one place a band is opened with no press behind it**: the hand opened it on
-/// the last sound and every sound pinned after it comes up with one, which is what the row is for.
-/// Nothing is opened where the band is already up — that is the band the hand left, carrying its
-/// own height and scroll — and nothing is opened for a pin of another kind, which has no band to
-/// open (see `playlist_band_height`). The remaining height a band is opened at is the same one a
-/// press gives it: the height the hand last left, and the share of the display a band opens at
-/// where nothing has been left (see `toggle`, which is the opening itself).
+/// Open the band on a sound-card pin take-up when `Always Open Playlist` asks and no band is up
+/// (`the_band_is_asked_for` && `!the_band_is_open` && `pin_shows_an_audio_card`); otherwise no-op.
+/// An already-up band is the hand's (same height/scroll). Caller: `pin_window::install` under
+/// `PIN_STATE`; opens through `toggle` (height: `HEIGHT` or `DEFAULT_SHARE_OF_THE_DISPLAY` of the
+/// work area, snapped to rows and clamped between the `TWO_ROWS` floor and `MOST_OF_THE_DISPLAY`
+/// ceiling).
 pub(super) fn open_for_the_card(pin: &PinnedPreview) {
     if !the_band_is_asked_for() || the_band_is_open() || !pin_shows_an_audio_card(pin) {
         return;
@@ -618,12 +565,11 @@ pub(super) fn open_for_the_card(pin: &PinnedPreview) {
     toggle(pin);
 }
 
-/// The band this pin carries, as the row it begins at and how tall it is, or nothing where the pin
-/// is showing no sound's card or the band is down.
+/// Band geometry in window coords for `pin`: `Some((band_top_row, height_px))`, or `None` when
+/// `playlist_band_height(pin)` is 0 (band down or not a sound card).
 ///
-/// It is asked of the pin rather than of the state alone because a band is only ever a sound's
-/// card's: every other kind's window is measured without one, and a card's is measured with one
-/// exactly when this answers (see `PinnedPreview::window_box`).
+/// Asked of the pin because `PinnedPreview::window_box` adds `playlist_rows(pin)` under the same
+/// condition, so box and band cannot disagree.
 pub(super) fn pin_playlist_band(pin: &PinnedPreview) -> Option<(i32, i32)> {
     let height = playlist_band_height(pin);
     if height <= 0 {
@@ -638,22 +584,21 @@ pub(super) fn pin_playlist_band(pin: &PinnedPreview) -> Option<(i32, i32)> {
         pin.caption,
     );
 
-    // **The row the band begins at is the window's own**, and the box above is measured on the
-    // screen: the two are one subtraction. Without it every press in the band is answered against a
-    // screen row no window coordinate ever reaches — a band nothing can be clicked in, a row nothing
-    // can be picked on, and a region the wheel hook never finds the pointer in (see
-    // `pin_playlist_keep_alive_try`, which adds the window's own place back to it).
+    // UNIT: `pinned_window_box_of` returns the card's screen box (band excluded); `bottom - top` is
+    // the band's top row in window coords. Screen-origin `top` would put band rows out of window
+    // coordinates for presses/hover/hit-tests; `pin_playlist_keep_alive_try` adds
+    // `window_box().top` back for the wheel hook's screen region.
     Some((bottom - top, height))
 }
 
-/// The rows the band takes off the pin's media band, and none at all where the pin carries no band
-/// (see `pinned_band_rows`).
+/// Band height in window rows (`playlist_band_height(pin).max(0)`): added below the card by
+/// `PinnedPreview::window_box`, subtracted from the media band by `pinned_band_rows`.
 pub(super) fn playlist_rows(pin: &PinnedPreview) -> i32 {
     playlist_band_height(pin).max(0)
 }
 
-/// How tall the band this pin carries is, in the display's own pixels — nothing where it is down,
-/// or where the pin is showing anything but a sound's card.
+/// Band height in physical px: 0 when `OPEN` is false or `pin` is not an audio card, else
+/// `HEIGHT.load().max(0)`. Atomic only (no lock, no `work_area_at`).
 pub(super) fn playlist_band_height(pin: &PinnedPreview) -> i32 {
     if !OPEN.load(Ordering::Acquire) || !pin_shows_an_audio_card(pin) {
         return 0;
@@ -662,46 +607,47 @@ pub(super) fn playlist_band_height(pin: &PinnedPreview) -> i32 {
     HEIGHT.load(Ordering::Acquire).max(0)
 }
 
-/// Whether the band is up at all, which is the one question a tick with nothing pinned pays.
+/// `OPEN` load; the one band question a tick with nothing pinned pays (`the_tick_is_owed_a_repaint`
+/// early return).
 pub(super) fn the_band_is_open() -> bool {
     OPEN.load(Ordering::Acquire)
 }
 
-/// Whether the band is up, for the walk a press asks for: a sound's band is a list of the folder's
-/// sounds, so the walk is `Category` while it is (see `pin_navigation::nav_mode_for`).
-///
-/// Only the anchor gates it — the band is a sound's card's and nothing else's — so a film's or a
-/// page's walk is the same walk whatever this flag is left at.
+/// `OPEN` for `pin_navigation::nav_mode_for` (`pin_walk::answer_pin_job` -> `list_for`): only the
+/// `Audio` anchor switches to `PinNavFileTypes::Category` while open; Image/Video/other anchors
+/// ignore the flag.
 pub(super) fn playlist_band_is_open() -> bool {
     OPEN.load(Ordering::Acquire)
 }
 
-/// Turn the band over, from the card's own menu row, and settle the box that comes out of it: a
-/// band opened for the first time in a run takes the share of the display it stands on that a band
-/// opens at, and every opening after it takes the height the hand last left.
+/// Flip `OPEN` and settle the band box. Callers (both under `PIN_STATE`):
+/// `pin_menu::card_menu_press` (Playlist row) and `open_for_the_card` (take-up).
 ///
-/// The window is not moved here. Nothing of the pin's own box moves when a band opens — its top and
-/// its left are the card's — and the paint that follows the press is what gives the window its new
-/// height (see `render_layered_preview`).
+/// Opening: work area from `work_area_at(pin.content center)`; `floor` =
+/// `snapped(row_height * TWO_ROWS)`, `ceiling` = `snapped(room * MOST_OF_THE_DISPLAY).max(floor)`
+/// stored in `CEILING`; `HEIGHT` = snapped `remembered` (> 0) or
+/// `room * DEFAULT_SHARE_OF_THE_DISPLAY`, clamped `floor..=ceiling`; resets search state to parked
+/// and parks the showing row. Closing: clears search focus/selection/query and
+/// `refresh_the_shown(false)` (scroll 0); `HEIGHT`, `picked`, `hovered`, `named` persist. Neither
+/// moves nor draws the window here: the next `render_layered_preview` paints the new
+/// `PinnedPreview::window_box` height via `UpdateLayeredWindow`
+/// (`paint.rs::render_pinned_preview_at`).
 pub(super) fn toggle(pin: &PinnedPreview) {
     let open = !OPEN.load(Ordering::Acquire);
     OPEN.store(open, Ordering::Release);
-    // The window's own box moved with the flag, and it is the paint that follows that resizes it:
-    // a band put up is a surface the window has to be given, and a band taken away is one it has to
-    // be given back, so neither is left for whatever happens to repaint next (see `the_box_has_moved`).
+    // ORDER: `the_box_has_moved` sets `DIRTY` and wakes the loop before any return, so both opening
+    // and closing owe the repaint whose `UpdateLayeredWindow` applies the new window height.
     the_box_has_moved();
 
-    // The band is what narrows the walk behind a sound's card to the folder's sounds, and what
-    // gives the setting's own order back when it is put down, so the walk is asked again both ways
-    // (see `pin_walk::ask_the_walk_again`). Asked as a message rather than walked from here: this
-    // is the context menu's own press, and the pin's lock is held across it.
+    // The band narrows a sound's walk to the folder's sounds (`Category`) and restores the setting's
+    // order when put down, so ask the walk again (`PinWalkAgain` -> `ask_the_walk_again`) as a
+    // message: `PIN_STATE` is held here (menu/take-up caller) and the ask re-locks it.
     send_preview(PreviewMessage::PinWalkAgain);
 
     if !open {
-        // **A band put away is a list the next opening starts fresh.** The query a band was filtered
-        // by, the caret it held and the pick its own rows had are this opening's and not the next
-        // one's: a band reopened onto half a folder the hand was looking at last night is a list with
-        // rows nothing on the screen explains the absence of.
+        // Closing drops only search state (focus/selecting/query) and resets scroll via
+        // `refresh_the_shown(false)`; `HEIGHT`, `picked`/`hovered`/`named` and marquees persist
+        // until the walk order changes (`hold_the_walk` clears row state).
         if let Ok(mut playlist) = THE_PLAYLIST.lock() {
             playlist.search_focused = false;
             playlist.selecting = false;
@@ -717,9 +663,8 @@ pub(super) fn toggle(pin: &PinnedPreview) {
     );
     let room = (bounds.bottom - bounds.top).max(1);
     let scale = pin.dpi as f32 / 96.0;
-    // **A band stands at a whole number of rows.** Its bottom edge is the last row's bottom edge rather
-    // than a strip kept for the field or a row cut in half, so the height chosen here and the height a
-    // drag gives it are both snapped (see `pin_chrome::snapped_playlist_height`).
+    // UNIT: heights snap to whole rows (`pin_chrome::snapped_playlist_height`) so the band bottom
+    // is a row bottom; the search pill floats over the last rows instead of reserving a strip.
     let floor = pin_chrome::snapped_playlist_height(
         pin_chrome::playlist_row_height(scale) * TWO_ROWS,
         scale,
@@ -739,10 +684,9 @@ pub(super) fn toggle(pin: &PinnedPreview) {
     );
     CEILING.store(ceiling, Ordering::Release);
 
-    // **A band put up is a band whose field starts parked.** Whatever the band before it was left
-    // holding — a caret, a query, a pointer that is long gone — is not this band's, and a field put up
-    // part way in sight is a field the hand has to wait for. The pointer that is over the band now
-    // brings it in on the tick after this (see `retarget_the_search`).
+    // A band opens with the field parked: clear focus/selection/query/`pointer_in_reach`/slide and
+    // re-filter (`refresh_the_shown(false)` -> scroll 0). The pointer over the band re-arms
+    // `pointer_in_reach` on the next hover tick (`hover_at_the_band` -> `retarget_the_search`).
     if let Ok(mut playlist) = THE_PLAYLIST.lock() {
         playlist.search_focused = false;
         playlist.selecting = false;
@@ -753,9 +697,7 @@ pub(super) fn toggle(pin: &PinnedPreview) {
         playlist.search_last = Instant::now();
         playlist.refresh_the_shown(false);
 
-        // **And a band put up is a band on the file the pin is showing**, wherever the rows it
-        // already held were scrolled to: a list opened where the hand last left it is a list opened
-        // on a row the pin may be a folder away from (see `park_the_showing_row`).
+        // Open on the showing row wherever the previous scroll stood (`park_the_showing_row`).
         let (width, _) = pin.window_size();
         let visible = pin_chrome::playlist_layout(
             width,
@@ -769,22 +711,22 @@ pub(super) fn toggle(pin: &PinnedPreview) {
     }
 }
 
-/// Ask the tick for the paint the band's new height is owed.
-///
-/// Nothing of the window is moved here and nothing is drawn here: the band's own box is the pin's
-/// answer, and the paint that follows this is what gives the window its new height — including the
-/// shrinking one, which is a surface the window has to be given back as much as it was given the
-/// taller one.
+/// Mark the band dirty (`DIRTY`) and wake the preview loop (`wake_preview_loop`): one flag, one
+/// paint. Callers: `toggle`, `PinPlaylist::edit_the_query`, `step_the_pick_between`. No move or
+/// draw here; the next `render_layered_preview` applies the new `PinnedPreview::window_box` height
+/// (taller or shorter) via `UpdateLayeredWindow`.
 pub(super) fn the_box_has_moved() {
     DIRTY.store(true, Ordering::Release);
     wake_preview_loop();
 }
 
-/// What the band's own geometry is asked of: the window row it begins at, how tall it is, the
-/// window's own width, and the scale it is drawn at — or nothing where this pin carries no band.
+/// Band geometry in window coords for the current pin: `Some((top, height, width, scale))`, or
+/// `None` with no pin/band (`pin_playlist_band`). UNIT: physical px; `scale = dpi / 96.0`.
 ///
-/// The pin's lock is taken and let go of here rather than held across a caller's work, because
-/// every caller below then takes the playlist's own lock and the two are never asked together.
+/// ORDER: takes `PIN_STATE` and drops it before returning so callers may then lock
+/// `THE_PLAYLIST`; `PIN_STATE` -> `THE_PLAYLIST` is the only allowed nesting (tick holds
+/// `PIN_STATE` across `set_the_hover`); never call this while holding `THE_PLAYLIST` (deadlock; see
+/// `mark_the_row_a_menu_named`).
 fn the_band_of_the_pin() -> Option<(i32, i32, i32, f32)> {
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
@@ -794,22 +736,23 @@ fn the_band_of_the_pin() -> Option<(i32, i32, i32, f32)> {
     Some((top, height, width, pin.dpi as f32 / 96.0))
 }
 
-/// How many presses elsewhere this band has already read, so that the tick can tell a press that is
-/// news from the count it has been looking at all along (see
-/// `crate::app::seam::presses_elsewhere`).
+/// Last `crate::app::seam::presses_elsewhere()` count consumed by `the_tick_is_owed_a_repaint`; a
+/// newer count while `search_has_focus()` calls `blur_the_search`.
 static PRESSES_GREETED: AtomicU64 = AtomicU64::new(0);
 
-/// The tick's own work for the band, answering whether the window is owed a paint for it: the rows
-/// rebuilt where the pin's walk has moved, the notch the wheel left here, and the name a row is
-/// marooned with. One answer rather than three, because a tick owes one paint.
+/// Tick work for the band; returns whether the pinned window owes a repaint. Uses `|` not `||`:
+/// every poll runs and all changes collapse into one paint answer.
+///
+/// Closed band: drains `PIN_PLAYLIST_DELTA` and returns `DIRTY.swap(false)` (toggle-close shrink
+/// still owes its paint). Open band: `DIRTY` | `refresh_the_rows()` | `step_the_notches` for a
+/// non-zero delta | `blur_the_search` when `presses_elsewhere` advanced and `search_has_focus()` |
+/// `advance_the_marquees()` | `advance_the_search()`.
 pub(super) fn the_tick_is_owed_a_repaint() -> bool {
     if !the_band_is_open() {
-        // A notch counted for a band that has since gone away is a notch nothing is going to read.
+        // A notch for a now-closed band is read and discarded.
         let _ = crate::app::seam::take_pin_playlist_delta();
-        // A band taken down is still owed the paint that gives the window its rows back, so the flag
-        // is answered rather than thrown away: it is the one thing this side has to say about a band
-        // that is no longer there, and a window that shrank for nothing else never would (see
-        // `the_box_has_moved`).
+        // The close's `the_box_has_moved` set `DIRTY`; answer it so the next paint shrinks the window
+        // back to card-only rows.
         return DIRTY.swap(false, Ordering::AcqRel);
     }
 
@@ -820,12 +763,10 @@ pub(super) fn the_tick_is_owed_a_repaint() -> bool {
         owed |= step_the_notches(notches);
     }
 
-    // **A press somewhere else is a caret let go.** A pin takes no activation, so a click on another
-    // window is not something this one is sent: the hook counts those presses, and a field holding the
-    // caret lets it go on one — the hand has named something else, and a caret left blinking in a field
-    // nothing is coming back to is the field that never parks (see `blur_the_search`). The count is read
-    // every tick whether the field holds anything or not, so that a press made while it held nothing is
-    // not still news when the hand reaches for the field.
+    // A pin takes no activation, so presses on other windows never arrive as messages; the hook
+    // counts them (`seam::presses_elsewhere`). A press (not pointer motion) blurs a focused field
+    // (`blur_the_search` -> `let_the_field_go`). The count is consumed every tick even unfocused so
+    // an old press is not news when focus later arrives.
     let presses = crate::app::seam::presses_elsewhere();
     let seen = PRESSES_GREETED.swap(presses, Ordering::AcqRel);
     if presses != seen && search_has_focus() {
@@ -835,14 +776,16 @@ pub(super) fn the_tick_is_owed_a_repaint() -> bool {
     owed | advance_the_marquees() | advance_the_search()
 }
 
-/// The rows the band draws, rebuilt where the pin's walk is not the one they were built from.
+/// Reconcile `THE_PLAYLIST` with the pin's walk/path/`PROBED`; returns true iff a reconcile ran
+/// (state differed), false when unchanged, no pin, or a lock failed.
 ///
-/// The comparison is made against the walk's own list rather than against a copy of it: a folder of
-/// a thousand files is a thousand paths, and the tick asks this sixty times a second.
+/// Clones the walk order and compares `(walk_order, shuffle, path, probed)` under `PIN_STATE` then
+/// `THE_PLAYLIST`; on mismatch drops both, re-locks `THE_PLAYLIST`, runs `hold_the_walk` (and
+/// `start_the_prober` when the order moved), then parks/keeps scroll in sight and refreshes
+/// marquees when `showing` moved.
 ///
-/// **It must not be called with the pin's own lock held**, which is why the menu row that opens the
-/// band asks for it after the pin has been let go of rather than from inside `toggle`: what it
-/// reads first is the pin, and a pin asked twice on one thread blocks for ever.
+/// ORDER: must not be called with `PIN_STATE` held (it calls `pin_state()`); the menu row's caller
+/// `pin_menu::card_menu_press` calls it after `with_pin` drops the guard (`toggle` never calls it).
 pub(super) fn refresh_the_rows() -> bool {
     let probed = PROBED.load(Ordering::Acquire);
     let (walk_order, shuffle, path) = {
@@ -853,11 +796,8 @@ pub(super) fn refresh_the_rows() -> bool {
             return false;
         };
 
-        // A pin that holds no walk is a pin of one file, which is a band of one row. **A walk that
-        // shuffles is drawn in name order**: the shuffle is how the pin *steps* — its next, its
-        // previous and the file an end of file goes on to — and the band is a list the hand reads
-        // rather than one it follows, so the rows are A-Z while the walk's own order stays the
-        // hidden one the navigation reads (see `display_order`).
+        // No walk -> single file -> one row. A shuffled walk's `order` is the step permutation
+        // (`Next`/`Previous`/end); the band draws the same files in natural order (`display_order`).
         let walk = pinned.walk().filter(|walk| !walk.order.is_empty());
         let walk_order: Vec<PathBuf> = walk
             .map(|walk| walk.order.clone())
@@ -886,26 +826,13 @@ pub(super) fn refresh_the_rows() -> bool {
         start_the_prober();
     }
 
-    // **A band put on another file is a band whose camera goes with it.** The order moving — the band
-    // just opened, or the walk behind it did — and the pin stepping onto another file by its walk are
-    // both a file the hand is now hearing and a row it is looking for: the camera is put on that row,
-    // at the middle of the band and at the nearer end where the list runs out (see
-    // `park_the_showing_row`). **Only the camera**: the rows and the walk's own order are exactly what
-    // they were (see `display_order`).
-    //
-    // **A file a hand named is not one the camera follows.** A row pressed in the band, a pick the
-    // listing made, a file dropped on the pin: the hand is looking at the band it named the file in,
-    // and the rows a filter reworks under it — its facts landing — are read at the scroll it left, with
-    // only the rows that mean something brought back into sight (see `keep_the_selection_in_sight`).
-    //
-    // **And a step the camera follows is nothing to do where the row is in sight already**: a walk
-    // that lands on a row the band is drawing is a row the hand can read where it stands, so the
-    // scroll is left exactly where it is rather than sent down the list for the middle of a file
-    // that is on the screen (see `the_showing_row_is_in_sight`).
-    //
-    // **Whether a step moves the camera at all is a setting** — `Audio → Pin Mode → Playlist →
-    // Camera Follows on Seek`, on where the app starts: off, a step is the rows reconciling and the
-    // scroll left where the hand left it, which is the band a hand is reading rather than hearing.
+    // Scroll policy after reconcile:
+    // - `moved` (order changed / band just opened): centre the showing row.
+    // - `showing_moved && stepped` (`STEPPED` + Camera Follows on Seek): centre only if the showing
+    //   row is out of sight (`the_showing_row_is_in_sight`); in sight leaves scroll untouched.
+    // - Otherwise (hand/listing-named file, facts landing, setting off): `keep_the_selection_in_sight`
+    //   -- minimal scroll to keep showing/picked visible, never centre. `STEPPED` is consumed by the
+    //   swap even when the setting is off.
     let stepped = STEPPED.swap(false, Ordering::AcqRel) && the_camera_follows_a_seek();
     if let Some((_, height, width, scale)) = the_band_of_the_pin() {
         if let Ok(mut playlist) = THE_PLAYLIST.lock() {
@@ -924,10 +851,8 @@ pub(super) fn refresh_the_rows() -> bool {
         }
     }
 
-    // A pin that has walked to another file is a row whose name travels now, and the row it has
-    // walked off is a name let go of — set up here rather than left to the next move of a hand that
-    // may never come, since a highlighted row's name is one the band travels without one (see
-    // `set_the_marquee`).
+    // Showing moved: refresh marquees now so the new showing row starts travelling and the old one
+    // winds home, without waiting for a pointer move (`set_the_marquee`).
     if showing_moved {
         if let Some((_, height, width, scale)) = the_band_of_the_pin() {
             if let Ok(mut playlist) = THE_PLAYLIST.lock() {
@@ -941,12 +866,11 @@ pub(super) fn refresh_the_rows() -> bool {
     true
 }
 
-/// Read the facts of every row nothing has read yet, on a thread of its own: a probe opens the file
-/// through this machine's own codecs, which is not work a tick may pay for, and the rows are drawn
-/// without those facts until each one lands (see `PROBED`).
+/// Probe missing row facts on a background thread (`pin-playlist-probe`): `audio_track::ask` per
+/// path in a snapshot of `playlist.order`; each success bumps `PROBED`, sets `DIRTY`, wakes the
+/// loop. Rows draw without probed facts until then.
 ///
-/// The order the band was built from is the thread's whole list, and a list the pin has moved off is
-/// a thread that stops at its next file rather than reading a folder nobody is looking at any more.
+/// `PROBE_RUN` is bumped per run; the thread returns at its next path when superseded (order moved).
 #[cfg(not(test))]
 fn start_the_prober() {
     use crate::readers::audio_track;
@@ -965,11 +889,8 @@ fn start_the_prober() {
                     return;
                 }
 
-                // One ask per file per sweep, and a file nothing could be read from is left
-                // unanswered for the sweep after this one rather than retried here: a folder of
-                // files no probe can read must not become a thread reading them round. A row of a
-                // folder read in an earlier run is answered by the disk, with nothing started at
-                // all (see `audio_track::ask`).
+                // `audio_track::ask` answers run-memo/disk hits without probing; `None` = unreadable
+                // file, skipped this sweep (not retried in a loop; next sweep is the next order move).
                 if audio_track::ask(&path, || audio_engine::probe_audio_track_briefly(&path))
                     .is_none()
                 {
@@ -983,14 +904,13 @@ fn start_the_prober() {
         });
 }
 
-/// A suite has no folder and no codecs, and a reading landed over a fact a test has written down is
-/// a row no test put there: the prober is a machine's own business and is not asked for here (see
-/// `start_the_prober`).
+/// Test stub: no prober thread; tests supply row facts directly.
 #[cfg(test)]
 fn start_the_prober() {}
 
-/// The wheel's notches, stepped as whole rows and clamped to what the band can scroll to:
-/// answering whether the band moved.
+/// Step wheel delta `notches` by whole rows (`PLAYLIST_WHEEL_ROWS` per `WHEEL_DELTA`), clamped to
+/// `0..=playlist_scroll_max`; answers whether `scroll` changed. False with no band or poisoned lock.
+/// UNIT: `notches` is raw wheel delta (120 = one notch; positive = up = toward the first row).
 fn step_the_notches(notches: i32) -> bool {
     let Some((_, height, width, scale)) = the_band_of_the_pin() else {
         return false;
@@ -1002,8 +922,7 @@ fn step_the_notches(notches: i32) -> bool {
     let layout = pin_chrome::playlist_layout(width, height, scale, playlist.shown.len());
     let rows = (notches * pin_chrome::PLAYLIST_WHEEL_ROWS) / WHEEL_DELTA;
     let max = pin_chrome::playlist_scroll_max(playlist.shown.len(), layout.visible.max(0) as usize);
-    // A notch up is the list come back toward its first row, which is the wheel's own reading of
-    // the two everywhere else in the app.
+    // Positive delta scrolls toward the first row (`seam::take_pin_playlist_delta` contract).
     let scrolled = (playlist.scroll as i32 - rows).clamp(0, max as i32) as usize;
 
     let moved = scrolled != playlist.scroll;
@@ -1011,31 +930,34 @@ fn step_the_notches(notches: i32) -> bool {
     moved
 }
 
-/// The Up and Down arrows over a band that is up: the row the hand has picked stepped one row at a
-/// time inside it, held at both ends rather than wrapped, and the band scrolled to keep it in sight.
+/// `Up`/`Down` over an audio band: step `picked` by `direction` (±1) inside `shown`, clamped at
+/// both ends (no wrap), scrolling to keep it visible (`step_the_pick_between`). The highlight is
+/// the same `picked` a press writes.
 ///
-/// The highlight is the one a press writes, so a hand that picked a row and a hand that arrowed to it
-/// are on the same row. It answers whether the band took the key, which is what keeps the arrows off
-/// the walk of the pinned file wherever it did (see `pin_geometry::pin_command_request`).
+/// CONTRACT: true whenever the band is up (key consumed, never walks the pinned file); false only
+/// with no band (`pin_geometry::pin_command_request`).
 pub(super) fn step_the_pick(direction: i32) -> bool {
     step_the_pick_between(direction, false)
 }
 
-/// The band's two ends: the first row of the band in sight and its last, which is what `Home` and `End`
-/// ask a band that is up for — the same list a `Return` in it plays (see `pin_command_request`).
+/// `Home`/`End` (`PageTop`/`PageBottom`) over an audio band: jump `picked` to the first/last
+/// position of `shown` (`playlist_step_pick` with `to_the_end`), scrolling it into sight.
 ///
-/// Nothing where the band is down, which is what keeps a `Home` over a pinned picture and a `End` over
-/// a pinned film the walk's own.
+/// CONTRACT: false with no band so `pin_geometry::pin_command_request` falls through to
+/// `jump_pinned_file` (folder start/end); true with a band (key consumed).
 pub(super) fn jump_the_pick(to_the_end: bool) -> bool {
     step_the_pick_between(if to_the_end { 1 } else { -1 }, true)
 }
 
-/// The one road both the arrows and the two ends take: a row of the band picked, and the band scrolled
-/// to keep it in sight.
+/// Shared body of `step_the_pick` (`to_the_end == false`) and `jump_the_pick` (true):
+/// `pin_chrome::playlist_step_pick` works in positions of `shown`, so `picked`/`showing`/`scroll`
+/// are mapped there, then the landed position becomes a row index (`row_at_position`) for `picked`
+/// while `scroll` stays a position. Refreshes marquees and, when `(picked, scroll)` changed, calls
+/// `the_box_has_moved`.
 ///
-/// `to_the_end` is what the two differ by rather than a direction, because the first row and the last
-/// are reached from anywhere rather than stepped to from where the hand stands (see
-/// `pin_chrome::playlist_step_pick`).
+/// CONTRACT: false only with no band; true with a band even on an empty list or poisoned
+/// `THE_PLAYLIST` lock (key consumed). UNIT: `direction` is ±1; `to_the_end` picks last when
+/// `direction >= 0`, else first (`pin_chrome::playlist_step_pick`).
 fn step_the_pick_between(direction: i32, to_the_end: bool) -> bool {
     let Some((_, height, width, scale)) = the_band_of_the_pin() else {
         return false;
@@ -1045,8 +967,8 @@ fn step_the_pick_between(direction: i32, to_the_end: bool) -> bool {
     };
 
     let layout = pin_chrome::playlist_layout(width, height, scale, playlist.shown.len());
-    // The step is a step of the positions the query lets through, and the row it lands on is the row
-    // the pick is written in: a filter renumbers neither of the two.
+    // `playlist_step_pick` counts positions in `shown`; `picked` is stored as a row index, `scroll`
+    // stays a position; the query filter renumbers neither.
     let Some((position, scroll)) = pin_chrome::playlist_step_pick(
         playlist
             .picked
@@ -1072,22 +994,21 @@ fn step_the_pick_between(direction: i32, to_the_end: bool) -> bool {
     playlist.set_the_marquee(&layout, scale);
 
     if moved {
-        // A wash that moved is a paint the tick owes, asked for by the one flag every other move of
-        // the band asks it by (see `the_box_has_moved`).
+        // Only a changed `(picked, scroll)` owes a repaint (`the_box_has_moved` sets `DIRTY` + wakes).
         the_box_has_moved();
     }
     true
 }
 
-/// The file the band's highlight is on, shown in the window that drew it: what a `Return` in a pinned
-/// card asks for (see `PinCommand::PlayRow`).
+/// Show the picked row's file in the pinned window: the `PinCommand::PlayRow` (`Return`) handler
+/// (see `pin_geometry::pin_command_request`).
 ///
-/// It answers whether the band took the key, which is the whole of what keeps a `Return` in a window
-/// with no band up — or with a band holding no pick — a key that does nothing at all. It is the row
-/// the hand has *picked* and never the one it is merely on: a hover is where the pointer is, and the
-/// file to play is one the hand has named.
+/// CONTRACT: answers whether the band took the key — false with no band, no pick, or a pick outside
+/// `order`; `PlayRow` then falls through to `pin_walk::open_the_pinned_file` only where a plain
+/// `Return` is the open key (`pin_open_includes_plain_enter`), else no-op. Reads `picked` only, never
+/// `hovered`.
 pub(super) fn play_the_pick() -> bool {
-    // A band that is down is not a list the hand is in, whatever row it was left picked on.
+    // No band: the key is not the band's, whatever stale pick the state still holds.
     if the_band_of_the_pin().is_none() {
         return false;
     }
@@ -1099,9 +1020,8 @@ pub(super) fn play_the_pick() -> bool {
         Err(_) => None,
     };
 
-    // The lock is let go of before the pick is made, as it is for a double press on a row: showing a
-    // file is a message to the loop, and the loop's own tick is what reads these rows (see
-    // `show_pinned_file`).
+    // ORDER: `THE_PLAYLIST` is released before `show_pinned_file` (same as a double press on a row):
+    // showing a file sends `PreviewMessage::PinUpdate`, and the loop's own tick re-locks the playlist.
     let Some(path) = picked else {
         return false;
     };
@@ -1110,29 +1030,29 @@ pub(super) fn play_the_pick() -> bool {
     true
 }
 
-/// The band's own state, as a test reads it: the row the hand is on, the row it has picked, and the
-/// row standing first in sight.
+/// Test probe: `(hovered, picked, scroll)`; `hovered`/`picked` are row indices into `order`/`rows`,
+/// `scroll` is a position into `shown`.
 #[cfg(test)]
 pub(super) fn the_band_in_hand() -> Option<(Option<usize>, Option<usize>, usize)> {
     let playlist = THE_PLAYLIST.lock().ok()?;
     Some((playlist.hovered, playlist.picked, playlist.scroll))
 }
 
-/// The query the band's search field holds, as a test reads it.
+/// Test probe: `(query text, search_focused)` — the field's text and whether it holds the caret.
 #[cfg(test)]
 pub(super) fn the_query_in_hand() -> Option<(String, bool)> {
     let playlist = THE_PLAYLIST.lock().ok()?;
     Some((playlist.query.text().to_string(), playlist.search_focused))
 }
 
-/// The range of the query the field holds selected, as a test reads it.
+/// Test probe: selected query byte range `(start, end)`, or `None` when collapsed
+/// (`text_find_field::Field::selection`).
 #[cfg(test)]
 pub(super) fn the_selection_in_hand() -> Option<(usize, usize)> {
     THE_PLAYLIST.lock().ok()?.query.selection()
 }
 
-/// The rows the query lets through, as a test reads them: the row indices, in the order the band draws
-/// them.
+/// Test probe: `shown` — row indices the query lets through, in draw order.
 #[cfg(test)]
 pub(super) fn the_rows_in_sight() -> Vec<usize> {
     THE_PLAYLIST
@@ -1141,8 +1061,8 @@ pub(super) fn the_rows_in_sight() -> Vec<usize> {
         .unwrap_or_default()
 }
 
-/// Whether the band's search field holds the caret, which is what the hook is told once a tick (see
-/// `crate::app::seam::publish_playlist_search_up`).
+/// Whether the band's search field holds the caret; published once a tick to the hook
+/// (`crate::app::seam::publish_playlist_search_up`, from `src/ui/preview_window/event_loop.rs`).
 pub(super) fn search_has_focus() -> bool {
     THE_PLAYLIST
         .lock()
@@ -1150,28 +1070,26 @@ pub(super) fn search_has_focus() -> bool {
         .unwrap_or(false)
 }
 
-/// Let the search field go, which a press anywhere else on the pin asks for: the query stays, because
-/// it is what the band is filtered by — a hand that has gone to the transport bar has not asked for the
-/// list it can see to come back (see `pin_input::pinned_press_on`).
+/// Release the caret from the band's search field while keeping the query applied; answers whether
+/// the field was focused (the caller owes a repaint for it).
 ///
-/// **A press is the one thing that takes the caret away.** The pointer may wander off the field and off
-/// the pin entirely; a caret is ended by the hand naming something else, and this is where that answer is
-/// written. It answers whether the field was holding the caret at all, which is the repaint a tick that
-/// took the caret from a press elsewhere owes (see `the_tick_is_owed_a_repaint`).
+/// Callers: `pin_input::pinned_press_on` (a pin press the band did not take) and
+/// `the_tick_is_owed_a_repaint` (when `crate::app::seam::presses_elsewhere` moves). INVARIANT: only a
+/// press reaches here — a pointer leaving the field never drops the caret (`set_the_hover`).
 pub(super) fn blur_the_search() -> bool {
     let Ok(mut playlist) = THE_PLAYLIST.lock() else {
         return false;
     };
 
     let held = playlist.search_focused;
-    // **A caret let go is a field's target asked again**: with no pointer at the field and no query in
-    // it there is nothing holding it, so it starts its way out from here (see `retarget_the_search`).
+    // `let_the_field_go` clears focus/selection and re-runs `retarget_the_search`: with no pointer and no
+    // query left, the slide target turns false here.
     playlist.let_the_field_go();
 
     held
 }
 
-/// The band's own layout, as a test that has to name a column of the field reads it.
+/// Test helper: band layout for the current band geometry and `shown.len()`; `None` with no band.
 #[cfg(test)]
 fn the_field_layout() -> Option<pin_chrome::PlaylistLayout> {
     let (_, height, width, scale) = the_band_of_the_pin()?;
@@ -1183,8 +1101,9 @@ fn the_field_layout() -> Option<pin_chrome::PlaylistLayout> {
     Some(pin_chrome::playlist_layout(width, height, scale, rows))
 }
 
-/// The columns the field's query runs between, in the window's own columns: the two ends a press names
-/// a place in the query by (see `pin_chrome::search_index_at`).
+/// Test probe: query columns `(layout.search_text_left, layout.search_text_right)`; band x is window
+/// x (the band spans the full window width), and presses map x to a query index through
+/// `pin_chrome::search_index_at`.
 #[cfg(test)]
 pub(super) fn the_field_text_columns() -> Option<(i32, i32)> {
     let layout = the_field_layout()?;
@@ -1192,8 +1111,8 @@ pub(super) fn the_field_text_columns() -> Option<(i32, i32)> {
     Some((layout.search_text_left, layout.search_text_right))
 }
 
-/// The columns the field's clear button runs between, in the window's own columns: the × a test of the
-/// button presses (see `pin_chrome::search_close_holds`).
+/// Test probe: clear × mark columns `(layout.search_close_left, layout.search_close_right)`; its hit
+/// zone widens to `search_right` (`pin_chrome::search_close_holds`).
 #[cfg(test)]
 pub(super) fn the_clear_button_columns() -> Option<(i32, i32)> {
     let layout = the_field_layout()?;
@@ -1201,8 +1120,8 @@ pub(super) fn the_clear_button_columns() -> Option<(i32, i32)> {
     Some((layout.search_close_left, layout.search_close_right))
 }
 
-/// The field's own box, top and bottom, in the window's rows — the number a test keeps from changing
-/// under a query or a drag.
+/// Test probe: pill rows in window coordinates `(top + search_top, top + search_bottom)`; must not
+/// move under a query or a drag.
 #[cfg(test)]
 pub(super) fn the_field_rows() -> Option<(i32, i32)> {
     let (top, height, width, scale) = the_band_of_the_pin()?;
@@ -1215,16 +1134,17 @@ pub(super) fn the_field_rows() -> Option<(i32, i32)> {
     Some((top + layout.search_top, top + layout.search_bottom))
 }
 
-/// The field's slide and whether it is meant to be in sight, as a test reads them: the share of the
-/// pill that is on screen, and the target the tick is travelling toward.
+/// Test probe: `(search_slide, search_in_sight)` — slide share `0.0` (parked) ..= `1.0` (in sight
+/// whole), and whether the field is meant to be in sight at all.
 #[cfg(test)]
 pub(super) fn the_search_slide() -> Option<(f32, bool)> {
     let playlist = THE_PLAYLIST.lock().ok()?;
     Some((playlist.search_slide, playlist.search_in_sight))
 }
 
-/// Move the field's slide on by a tick of the band's own loop, which is what
-/// `the_tick_is_owed_a_repaint` asks of it, answering whether it moved.
+/// Test tick: `PinPlaylist::advance_the_search_by` over `millis` — advances the slide and, with the
+/// field focused, the caret blink; answers whether either changed. Same call the tick's
+/// `advance_the_search` makes with its measured cadence.
 #[cfg(test)]
 pub(super) fn slide_the_search_on(millis: u64) -> bool {
     let Ok(mut playlist) = THE_PLAYLIST.lock() else {
@@ -1234,11 +1154,12 @@ pub(super) fn slide_the_search_on(millis: u64) -> bool {
     playlist.advance_the_search_by(std::time::Duration::from_millis(millis))
 }
 
-/// Turn the caret's blink over, as a tick one blink interval later would: what a test that reads the
-/// two halves of it asks for, without waiting the half out.
+/// Test tick: force the caret blink phase over without waiting, by advancing to
+/// `Instant::now() + interval * n` on the n-th call; answers whether the lit phase changed
+/// (`CaretBlink::advance`).
 ///
-/// Each call is a blink further along than the one before it, which is what keeps a second call from
-/// landing on the instant the first one armed the next half to.
+/// GOTCHA: `n` grows by 1 per call because `advance` re-arms `due = now + interval`; reusing the same
+/// offset would miss the second `due`.
 #[cfg(test)]
 pub(super) fn turn_the_caret_over() -> bool {
     use std::sync::atomic::AtomicU32;
@@ -1256,7 +1177,7 @@ pub(super) fn turn_the_caret_over() -> bool {
     playlist.blink.advance(ahead, interval)
 }
 
-/// Whether the caret's blink is in the half it is drawn in, as a test reads it.
+/// Test probe: whether the caret blink is in its lit phase (`CaretBlink::lit`).
 #[cfg(test)]
 pub(super) fn the_caret_is_lit() -> bool {
     THE_PLAYLIST
@@ -1265,8 +1186,9 @@ pub(super) fn the_caret_is_lit() -> bool {
         .unwrap_or(false)
 }
 
-/// The pointer taken out of the band, which is what a tick that finds the cursor outside it asks: the
-/// band's own answer, taken through the one place a hover is written.
+/// Test hook: move the pointer off every row (`set_the_hover(..., None, false)`) — the state a tick
+/// reaches when the cursor is outside the window; answers whether the band changed, `false` with no
+/// band.
 #[cfg(test)]
 pub(super) fn the_pointer_has_left_the_band() -> bool {
     let Some((_, height, width, scale)) = the_band_of_the_pin() else {
@@ -1276,8 +1198,8 @@ pub(super) fn the_pointer_has_left_the_band() -> bool {
     set_the_hover((height, width, scale), None, false)
 }
 
-/// The wheel's notches, stepped on the band, which is what a wheel over a band asks of it: the answer
-/// is whether the band scrolled, and the ask is always the band's own.
+/// Test hook: feed `notches` to `step_the_notches`; answers whether the band was up to take them
+/// (`false` with no band), not whether the scroll position moved.
 #[cfg(test)]
 pub(super) fn step_the_notches_for_a_test(notches: i32) -> bool {
     if the_band_of_the_pin().is_none() {
@@ -1288,7 +1210,7 @@ pub(super) fn step_the_notches_for_a_test(notches: i32) -> bool {
     true
 }
 
-/// The rows a band draws, and which of the list's positions the hand is scrolled to.
+/// Test probe: `(shown.len(), scroll)` — drawn positions and first position in sight.
 #[cfg(test)]
 pub(super) fn the_rows_and_scroll() -> (usize, usize) {
     let playlist = match THE_PLAYLIST.lock() {
@@ -1299,26 +1221,31 @@ pub(super) fn the_rows_and_scroll() -> (usize, usize) {
     (playlist.shown.len(), playlist.scroll)
 }
 
-/// Type a character into the band's search field, which is the road `WM_CHAR` answers it down — the
-/// field's own edit, the filter run over it, and the band owed the paint it asks for.
+/// Feed one typed character into the band's search field: the road `WM_CHAR` takes in
+/// `src/ui/preview_window/window_proc.rs` while `search_has_focus`. `edit_the_query` re-filters
+/// (`refresh_the_shown(false)`), re-targets the slide, restarts the blink and marks the band dirty
+/// (`the_box_has_moved`); no-op if the query text is unchanged.
 pub(super) fn type_into_the_search(character: char) {
     if let Ok(mut playlist) = THE_PLAYLIST.lock() {
         playlist.edit_the_query(|query| query.insert(character));
     }
 }
 
-/// Answer one key of the field's own, when the field has the caret: `Backspace`, `Delete`, the two
-/// arrows, the two ends, and the two keys that leave it. It answers whether the field took the key,
-/// which is the whole of what keeps it off the pin's own key table — and a key it does not name is the
-/// pin's, so `↑`/`↓` over a field that has the caret still step the list under it.
+/// Answer one key for the band's search field while it holds the caret; returns whether the field
+/// took the key (false => the pin's own key table handles it, so `↑`/`↓` still step the list).
+///
+/// CONTRACT: `Esc` clears the query then leaves the field; `Enter` only leaves it (query stays
+/// applied). Otherwise `text_find::key_edit_with` must yield Backspace/Delete (word variants with
+/// Ctrl), `Move(..)` (←/→, Home/End, word variants), SelectAll (`Ctrl+A`) or Paste (`Ctrl+V`);
+/// everything else (`↑`/`↓` history, F3, `Ctrl+C/X/Z/Y`, ...) returns false for the pin.
 pub(super) fn key_while_the_search_has_focus(vk: i32) -> bool {
     if !search_has_focus() {
         return false;
     }
 
     let held = text_find::Modifiers::polled();
-    // `Esc` empties the query and `Enter` only leaves it: the two ways out of a field of a list that
-    // is being filtered under it, and the query outlives both of them.
+    // `Esc` clears the query then leaves the field; `Enter` leaves it with the query still applied —
+    // the two ways out of a field filtering a list under it.
     if vk == VK_ESCAPE.0 as i32 {
         if let Ok(mut playlist) = THE_PLAYLIST.lock() {
             playlist.clear_the_query();
@@ -1333,10 +1260,10 @@ pub(super) fn key_while_the_search_has_focus(vk: i32) -> bool {
         return true;
     }
 
-    // **The field's table is the find bar's**, asked of the same rule: two query fields on two surfaces
-    // of one app are one editor's widget, and a backspace that moved the caret one way in one and
-    // another way in the other is a field a hand has to learn twice. Everything the bar answers that a
-    // list's field has no use for — its history, its steps, its switches — is left to the pin.
+    // WHY shared key table: the band's field is the same editor widget as the find bar
+    // (`text_find::key_edit_with`), so Backspace/Delete/caret moves behave identically on both; edits
+    // a list's field has no use for (history, steps, switches) fall through to the pin by returning
+    // false.
     let Some(edit) = text_find::key_edit_with(vk, held) else {
         return false;
     };
@@ -1363,17 +1290,18 @@ pub(super) fn key_while_the_search_has_focus(vk: i32) -> bool {
         FindEdit::DeleteWordLeft => playlist.edit_the_query(|query| query.delete_word_left()),
         FindEdit::DeleteWordRight => playlist.edit_the_query(|query| query.delete_word_right()),
         FindEdit::SelectAll => playlist.query.select_all(),
-        // The clipboard's text as the field's `paste` tidies it, taken from the keyboard's own road:
-        // what a `WM_CHAR` cannot carry is a run of text, and a paste is the one run a query gets
-        // that no key typed (see `text_find_field::sanitize_pasted`).
+        // `Ctrl+V`: clipboard read via `text_selection::clipboard_text`, then `Field::paste` runs
+        // `text_find_field::sanitize_pasted` (one line, collapsed whitespace, `QUERY_LIMIT`); `WM_CHAR`
+        // cannot carry a run, and paste is the only multi-character input a query gets.
         FindEdit::Paste => {
             if let Some(pasted) = unsafe { text_selection::clipboard_text(HWND::default()) } {
                 playlist.edit_the_query(|query| query.paste(&pasted));
             }
         }
         FindEdit::Move(motion, extend) => {
-            // A caret move changes no query, so it is not the filter's and owes the band no paint — but it
-            // is a hand using the caret, so the bar is drawn solid from it (see `CaretBlink`).
+            // Caret move only: no query change, so no re-filter and no `the_box_has_moved` — the key's
+            // own caller repaints (this returns true), and restarting the blink keeps the caret solid
+            // from the move (`CaretBlink`).
             playlist.query.move_caret(motion, extend);
             playlist
                 .blink
@@ -1385,8 +1313,9 @@ pub(super) fn key_while_the_search_has_focus(vk: i32) -> bool {
     true
 }
 
-/// Focus the band's search field, which is what `Ctrl`+`F` over a pin with its band up asks: the caret
-/// goes to the end of the query that is there, where the next character typed lands.
+/// Focus the band's search field (`Ctrl`+`F` over a pin, `src/ui/preview_window/window_proc.rs`):
+/// caret to the end of the existing query, answers false with no band. The field is put in sight
+/// whole (`retarget_the_search` snaps the slide to 1.0) and the caret drawn solid from now.
 pub(super) fn focus_the_search() -> bool {
     // A band that is down has no field on screen to put a caret in.
     if the_band_of_the_pin().is_none() {
@@ -1397,9 +1326,8 @@ pub(super) fn focus_the_search() -> bool {
         return false;
     };
     playlist.search_focused = true;
-    // A field whose caret has just been asked for is a field in sight whole: `Ctrl`+`F` over a parked
-    // band is the hand asking for the pill, and it is there rather than being typed into unseen. The
-    // caret is drawn solid from here and blinks from there on (see `CaretBlink`).
+    // ORDER: `search_focused` is set before `retarget_the_search`, so `held` snaps `search_slide` to
+    // 1.0 (in sight whole, no slide-in); the blink restarts solid (`CaretBlink::restart`).
     playlist.retarget_the_search();
     playlist
         .blink
@@ -1410,8 +1338,7 @@ pub(super) fn focus_the_search() -> bool {
     true
 }
 
-/// The rows a name is travelling across, as the row and how far its name has been carried — nothing
-/// at all for a band with no marquee.
+/// Test probe: `scrolled()` — `(row, offset_px)` for marquee rows the query currently shows.
 #[cfg(test)]
 pub(super) fn the_marquees_in_hand() -> Vec<(usize, i32)> {
     let Ok(playlist) = THE_PLAYLIST.lock() else {
@@ -1420,13 +1347,11 @@ pub(super) fn the_marquees_in_hand() -> Vec<(usize, i32)> {
     playlist.scrolled()
 }
 
-/// Move the band's travelling names on by one tick, answering whether any of them moved: each rests
-/// at either end for `NAME_HOLD` and ping-pongs between them, which is the card's own rule for the
-/// name it draws (see `audio_preview::NameScroll`).
+/// Advance every band marquee by one tick; answers whether any offset moved.
 ///
-/// A name the band has let go of is not stopped where it stands: it travels straight back to its
-/// resting place and is given up there, so a row a hand has left is a name that parks rather than one
-/// that jumps home (see `set_the_marquee`).
+/// CONTRACT: engaged names hold `NAME_HOLD` at both ends and ping-pong `0..=travel`; released names
+/// walk straight home with holds ignored (`audio_preview::NameScroll::advance`, `set_engaged`). A
+/// marquee is dropped from `marquees` once `NameScroll::moves()` is false.
 fn advance_the_marquees() -> bool {
     let Ok(mut playlist) = THE_PLAYLIST.lock() else {
         return false;
@@ -1445,24 +1370,21 @@ fn advance_the_marquees() -> bool {
         marquee.last = now;
         moved |= marquee.scroll.offset() != before;
 
-        // A name that has come home and is one the band no longer travels is given up: what is left
-        // of it is the resting place it is drawn at anyway, and a marquee kept there would be a band
-        // repainted every tick for nothing (see `audio_preview::NameScroll::moves`).
+        // Drop a marquee at rest: `moves()` is false only when `travel == 0` or released with offset 0;
+        // keeping it would make the tick repaint for nothing (`audio_preview::NameScroll::moves`).
         marquee.scroll.moves()
     });
 
     moved
 }
 
-/// **The field's slide, by one tick.** The share of it that is in sight travels toward its target a
-/// tick at a time, so that a hand that reaches into the band sees a pill slide up out of the window's
-/// own bottom edge and a hand that leaves sees it park there again — never a field that blinks.
+/// One tick of the search field: advance the slide toward `search_in_sight` and, while focused, the
+/// caret blink; answers whether either changed (`PinPlaylist::advance_the_search_by`).
 ///
-/// The target is the pointer at the field's strip or reaching for it, the caret, and a query that is
-/// hiding rows (see `PinPlaylist::retarget_the_search`): a field that is filtering a list is a field the hand
-/// has to be able to read and edit, and one that is parked under a pointer that has gone is a field
-/// nothing is asking for. The ends are snapped to exactly, because a slide left a hair short of its
-/// end is a tick asking for a paint for the rest of the run.
+/// Target (`PinPlaylist::retarget_the_search`): pointer in reach, caret focus, or non-empty trimmed
+/// query; `search_in_sight == false` parks the pill under the window's bottom edge. Ends snap exactly
+/// (`slide_the_search_by`), so a parked field stops asking for repaints. Cadence is time since
+/// `search_last`, updated here.
 fn advance_the_search() -> bool {
     let Ok(mut playlist) = THE_PLAYLIST.lock() else {
         return false;
@@ -1475,11 +1397,10 @@ fn advance_the_search() -> bool {
     playlist.advance_the_search_by(cadence)
 }
 
-/// A pointer over the band, answering whether the band changed for it: which row the hand is on is
-/// the marquee's own answer, and a row a hand has come to is a name that starts moving.
+/// Pointer move over the band; answers whether hover or search state changed (repaint owed).
 ///
-/// `x` and `y` are the window's own columns and rows, which the band's begin some way down: a hand
-/// above the band is a hand on no row at all, and one on the card's own bar is not one either.
+/// UNIT: `x`/`y` are window client px; the band starts at `top` window rows down, so a point above the
+/// band (the card's bar) maps to no row. Returns false with no band.
 pub(super) unsafe fn hover(x: i32, y: i32) -> bool {
     let Some(band) = the_band_of_the_pin() else {
         return false;
@@ -1488,24 +1409,22 @@ pub(super) unsafe fn hover(x: i32, y: i32) -> bool {
     hover_at_the_band(band, Some((x, y)))
 }
 
-/// The band's answer to a pointer at a point of the window, or at no point at all — **the one place
-/// the band's own top is taken off the window's row**, so that a move the window is sent and a tick
-/// that reads the cursor off the screen cannot name two different rows of one band.
+/// The band's answer to a pointer at window client `(x, y)` or at no point; answers whether any hover
+/// or search state changed.
 ///
-/// It is handed the band's own geometry rather than asking the pin for it because the tick stands
-/// inside the pin's lock, which `the_band_of_the_pin` would block on (see `set_the_hover`).
+/// GOTCHA: this is the one place hover subtracts the band's `top` from the window row, so a window
+/// `hover` move and the tick's `pin_playlist_hover_refresh` (client coords) name the same row. WHY the
+/// geometry is passed in: the tick calls this under `PIN_STATE`, where `the_band_of_the_pin()` would
+/// re-lock it (see `set_the_hover`).
 fn hover_at_the_band(
     (top, height, width, scale): (i32, i32, i32, f32),
     at: Option<(i32, i32)>,
 ) -> bool {
-    // **A hand that is only near the field's strip is asking for the field.** What a hand reaches into is
-    // the field, and the field lives in the strip at the band's bottom — the last rows of the band and
-    // the window's own edge under them — so the reach is measured there and not around the band. A
-    // pointer on a row of the list is on the list and nothing else: a field that came up under every row
-    // a hand read is a field that covered the row it was reading (see `pin_chrome::search_strip_top`).
-    //
-    // The reach is the field's alone: `local` is the band's own rect, so a row, and the name a row
-    // travels, are only ever a pointer inside the band's.
+    // `near` = pointer in reach of the search pill: x within `playlist_reach` of the window's width
+    // and local y from `search_field_top(height, scale) - reach` down to `height + reach`; the pill
+    // floats over the band's bottom rows (`pin_chrome::search_field_top`,
+    // `pin_chrome::playlist_reach`). Only `near` asks for the field; rows still come only from inside
+    // the band's own box (below).
     let reach = pin_chrome::playlist_reach(scale);
     let field_top = pin_chrome::search_field_top(height, scale);
     let (local, near) = match at {
@@ -1516,8 +1435,8 @@ fn hover_at_the_band(
                 && local >= field_top - reach
                 && local < height + reach;
 
-            // A row is the pointer's only inside the band's own box, on both axes: the reach is what
-            // asks for the field, and it is never what a row is on.
+            // UNIT: row hit-test is the band rect only (x in 0..width, local in 0..height); the reach
+            // never picks a row.
             (
                 Some(local)
                     .filter(|local| (0..height).contains(local))
@@ -1531,19 +1450,15 @@ fn hover_at_the_band(
     set_the_hover((height, width, scale), local, near)
 }
 
-/// The row under the pointer the tick reads for itself, which is the one answer a move this window
-/// is never sent cannot give: a hand that has left the window sends no more moves, and a row left
-/// marqueed under a pointer that has gone is a name travelling for nobody (see
-/// `pin_audio_hover_refresh`, which is the same question asked of the card's own buttons).
+/// Tick poll of the band's hover row; answers whether hover or search state changed.
 ///
-/// **The row is the window's own**, read off the client rect the pointer is in rather than counted
-/// from the box the pin's content projects: a window rests on the screen and that box does not have
-/// to be where it rests, so the subtraction this used to do named a row the move never had — a row
-/// hand is on that the tick cleared again, marquee and all. What a window says about itself is
-/// DPI-exact, that arithmetic is not.
-///
-/// A pointer outside the window is on no row of it, and that is the whole of what clears the hover
-/// of a hand that has walked away; the picked row is not the hover and is not touched here.
+/// WHY: a departed pointer sends no more mouse moves, so the tick asks the cursor itself (the
+/// `event_loop` tick passes `pin_input::cursor_screen_point()` into `refresh_pin_chrome`; same reason
+/// as `pin_audio_hover_refresh`).
+/// GOTCHA: rows come from `pin_input::the_point_in_the_window` (live `GetClientRect` +
+/// `ScreenToClient`, DPI-exact), not arithmetic on the pin's projected content box; a point outside
+/// the window maps outside the band rect and clears `hovered`. `picked` is never touched.
+/// Returns false (no change) with no band, no cursor point, or a point that cannot be mapped.
 pub(super) fn pin_playlist_hover_refresh(
     pin: &PinnedPreview,
     hwnd: HWND,
@@ -1559,21 +1474,15 @@ pub(super) fn pin_playlist_hover_refresh(
     hover_at_the_band((top, height, width, pin.dpi as f32 / 96.0), Some((x, y)))
 }
 
-/// **The row a right-click named**, given a point on the screen while the window's own menu is up over
-/// the band: the row the card's `Open in Default App`, `Open With...` and `Open Path` rows are about
-/// from then until the menu goes, and the row the band washes a shade so that the file a hand has just
-/// asked about is the file it can see marked (see `PlaylistBand::named`).
+/// Name the band row under a right-click, for the window's own menu: the row the card's three hand-off
+/// rows (`Open in Default App`, `Open With...`, `Open Path`) act on while the menu is up, and the row
+/// washed half a pick's lift (see `pin_chrome::PlaylistBand::named`, `pin_menu::open_pin_menu`).
 ///
-/// `None` — for a press that landed on no row, off the band, or on the pad between two of them —
-/// names nothing, and the three rows go back to the file the pin is showing.
-///
-/// It is asked of the point the press landed rather than of the row the pointer is on, because the
-/// pointer is on the menu by the time this is asked: the panels are drawn in a window of their own
-/// over the card, and what the press was over is the one thing the menu cannot see from where it now
-/// stands.
-///
-/// Answers whether the wash moved, which is a paint the caller owes: a menu opened over a row is a
-/// band that has something new of its own to draw.
+/// UNIT: `cursor` is screen px — the press point, not the live pointer (the menu panel is already
+/// under the pointer; `pin_input::the_point_in_the_window` converts it to client coords).
+/// CONTRACT: no band, no point, or no row (band pad, field pill, hidden row) clears the name, so
+/// `the_file_a_menu_named` is `None` and `pin_menu::open_pinned_row` falls back to the pinned file.
+/// Answers whether `named` changed (repaint owed); `pin_menu::open_pin_menu` repaints unconditionally.
 pub(super) fn name_the_row_a_menu_is_over(hwnd: HWND, cursor: Option<(i32, i32)>) -> bool {
     let band = pin_state().and_then(|pinned| {
         let pin = pinned.pin()?;
@@ -1582,8 +1491,7 @@ pub(super) fn name_the_row_a_menu_is_over(hwnd: HWND, cursor: Option<(i32, i32)>
         Some((top, height, pin.dpi as f32 / 96.0))
     });
     let Some((top, height, scale)) = band else {
-        // A band that is down is a band with no row to name, and nothing is left marked for one: the
-        // wash is the menu's, and it goes with the menu.
+        // No band: forget any named row — the wash belongs to the menu and goes with it.
         return forget_the_row_a_menu_named();
     };
     let Some((x, y, width)) = cursor.and_then(|at| the_point_in_the_window(hwnd, at)) else {
@@ -1597,9 +1505,9 @@ pub(super) fn name_the_row_a_menu_is_over(hwnd: HWND, cursor: Option<(i32, i32)>
     mark_the_row_a_menu_named(Some(named))
 }
 
-/// The row a right-click at a point of the window named, which is the row under it and nothing else:
-/// the band's own pad, the field's pill and the rows a query has hidden are all rows no press names
-/// (see `pin_chrome::playlist_row_at` and `set_the_hover`, which reads a pointer the same way).
+/// Row under a right-click at window client `(x, y)`, or `None`: outside the band rect, on the search
+/// pill while `search_slide > 0.0`, on a row pad, or on a row the query hides. Row mapping matches
+/// `set_the_hover` (`pin_chrome::playlist_row_at` → `row_at_position`).
 fn named_row_at_the_band(
     (top, height, width, scale): (i32, i32, i32, f32),
     x: i32,
@@ -1611,8 +1519,8 @@ fn named_row_at_the_band(
     }
 
     let playlist = THE_PLAYLIST.lock().ok()?;
-    // The field floats over the last rows of the list, and a press on it is a press on the field: the
-    // menu the right-click asked for is not about a file at all (see `paint_search`).
+    // GOTCHA: the pill floats over the last rows (no reserved strip), so a right-click on it names no
+    // row — same rule as `press`; see `src/text/pin_chrome/playlist.rs::paint_search`.
     let layout = pin_chrome::playlist_layout(width, height, scale, playlist.shown.len());
     if playlist.search_slide > 0.0 && pin_chrome::search_field_holds(&layout, x, local) {
         return None;
@@ -1622,18 +1530,18 @@ fn named_row_at_the_band(
         .and_then(|position| playlist.row_at_position(position))
 }
 
-/// The row a right-click named, given up with the menu that named it, answering whether it came off:
-/// the semi-highlight is the panel's own mark on the band, and a panel that is gone leaves nothing
-/// behind it (see `pin_menu::close_pin_menu` and `take_pin_menu_dismiss`).
+/// Drop the row a right-click named when the menu goes; answers whether `named` changed (repaint
+/// owed). Called from `pin_menu`'s close/dismiss/hand-off exit paths and on a naming miss
+/// (`name_the_row_a_menu_is_over`).
 pub(super) fn forget_the_row_a_menu_named() -> bool {
     mark_the_row_a_menu_named(None)
 }
 
-/// The one place the row a right-click named is written, answering whether the wash moved.
+/// Write `named` in one place; answers whether it changed (repaint owed).
 fn mark_the_row_a_menu_named(named: Option<usize>) -> bool {
-    // The band's own geometry is asked for first and the playlist's lock taken after it, which is the
-    // order the tick reads the two in: a lock taken the other way round here is a band that can meet
-    // the pin's own tick head on (see `the_band_of_the_pin`).
+    // ORDER: `the_band_of_the_pin` (takes, then releases, `PIN_STATE`) before `THE_PLAYLIST.lock()`; the
+    // tick holds `PIN_STATE` while locking `THE_PLAYLIST` (`refresh_pin_chrome` → `set_the_hover`), so
+    // taking `THE_PLAYLIST` first and `PIN_STATE` under it would deadlock (see `the_band_of_the_pin`).
     let band = the_band_of_the_pin().map(|(_, height, width, scale)| (height, width, scale));
 
     let Ok(mut playlist) = THE_PLAYLIST.lock() else {
@@ -1644,9 +1552,8 @@ fn mark_the_row_a_menu_named(named: Option<usize>) -> bool {
     }
 
     playlist.named = named;
-    // The row's name is one the band travels now, and the row it has let go of is a name winding back
-    // to its resting place: the semi-highlighted row is a row the band carries a long name for, the
-    // way the row the hand is on is (see `set_the_marquee`).
+    // `named` is one of the four marquee rows (`set_the_marquee`), so re-run it: the newly named row's
+    // long name starts travelling, the old one winds back home.
     if let Some((height, width, scale)) = band {
         let layout = pin_chrome::playlist_layout(width, height, scale, playlist.shown.len());
         playlist.set_the_marquee(&layout, scale);
@@ -1655,12 +1562,11 @@ fn mark_the_row_a_menu_named(named: Option<usize>) -> bool {
     true
 }
 
-/// The file the card's three hand-off rows are about while the window's own menu is up: the row a
-/// right-click named, or nothing where it named no row, or where the band has since been put down or
-/// the row hidden by the search's query (see `name_the_row_a_menu_is_over`).
+/// File the card's three hand-off rows act on while the menu is up: `order[named]` if the band is open
+/// and `named` is still in `shown`; `None` otherwise (band down, no named row, or row filtered out).
 ///
-/// A pin with no such row answers with the file it is showing, which is the pin's own business rather
-/// than this one's (see `pin_menu::open_pinned_row`).
+/// CONTRACT: `None` => caller `pin_menu::open_pinned_row` falls back to `pinned_path()`; locks
+/// `THE_PLAYLIST` only.
 pub(super) fn the_file_a_menu_named() -> Option<PathBuf> {
     if !the_band_is_open() {
         return None;
@@ -1675,18 +1581,19 @@ pub(super) fn the_file_a_menu_named() -> Option<PathBuf> {
         .flatten()
 }
 
-/// The row a right-click named, as a test reads it.
+/// Test probe: `named` — the row a right-click named while the menu is up.
 #[cfg(test)]
 pub(super) fn the_row_a_menu_named() -> Option<usize> {
     THE_PLAYLIST.lock().ok()?.named
 }
 
-/// The band's hover, written in the one place: which row a band-local row of the window is on, and
-/// the marquee that comes with it, answering whether either changed.
+/// Write the band's hover from band-local row `local` (`None` = no row) plus `near` (pointer in reach
+/// of the search pill); answers whether hovered or search state changed (repaint owed).
 ///
-/// It is handed the band's own geometry rather than asking the pin for it because its two callers
-/// stand on either side of the pin's lock: a pointer's move arrives with the lock free, and the
-/// tick that reads the cursor for itself holds it.
+/// ORDER: `hovered` is written and `set_the_marquee` runs before `pointer_in_reach`/
+/// `retarget_the_search`; the return also compares `(search_in_sight, search_slide, search_focused)`
+/// before/after. WHY geometry is a parameter: the tick path reaches this while `PIN_STATE` is held
+/// (`pin_playlist_hover_refresh`), so it must not call `the_band_of_the_pin()`.
 fn set_the_hover(band: (i32, i32, f32), local: Option<i32>, near: bool) -> bool {
     let (height, width, scale) = band;
     let Ok(mut playlist) = THE_PLAYLIST.lock() else {
@@ -1694,8 +1601,8 @@ fn set_the_hover(band: (i32, i32, f32), local: Option<i32>, near: bool) -> bool 
     };
 
     let layout = pin_chrome::playlist_layout(width, height, scale, playlist.shown.len());
-    // A hover is a position of the drawn list, and the row the hand is on is the row that position
-    // names: the marquees and the stripe are rows, the scroll and the pointer are positions.
+    // UNIT: `local` is a position in `shown`; `hovered` is the row index `shown[position]`
+    // (`row_at_position`) — marquees/stripes are rows, scroll/pointer are positions.
     let hovered = local.and_then(|y| {
         pin_chrome::playlist_row_at(&layout, playlist.scroll, playlist.shown.len(), y)
             .and_then(|position| playlist.row_at_position(position))
@@ -1705,22 +1612,13 @@ fn set_the_hover(band: (i32, i32, f32), local: Option<i32>, near: bool) -> bool 
     playlist.hovered = hovered;
     playlist.set_the_marquee(&layout, scale);
 
-    // **A pointer at the field's own rows, or one only reaching for them, is a hand asking for the
-    // field.** The rows are asked for the hand's row rather than for its engagement: the pads above and
-    // below a list are the band's too, and a field that stayed parked under a hand that is at its rows is
-    // a field the hand cannot reach — the engagement is the field's rows and the reach around them, and
-    // the row is the marquee's answer alone (see `hover_at_the_band`).
+    // `near` (field rows + reach, from `hover_at_the_band`) drives `pointer_in_reach` and hence
+    // `retarget_the_search`; `hovered` comes only from a row inside the band rect, so a pad or the
+    // reach never hovers a row.
     //
-    // **And the field is never taken away from a hand that has named it.** A field with the caret or one
-    // filtering the list is in sight whole rather than mid-slide, whatever the pointer does: it is the
-    // only thing on the band that explains rows missing, and the only way to put them back (see
-    // `PinPlaylist::retarget_the_search`).
-    //
-    // **Neither is the caret taken away by a pointer that has gone.** A field the hand has pressed holds
-    // the caret until a press takes it elsewhere: a pointer that walks away from it is a pointer the hand
-    // is free to move, and a field that let its caret go because the mouse wandered is a field the hand
-    // has to press again to type the next character (see `blur_the_search`, which is a press's own
-    // answer).
+    // INVARIANT: this never changes `search_focused` — a pointer leaving does not drop the caret
+    // (`blur_the_search` is press-only). A focused field or non-empty trimmed query is pinned in sight
+    // whole because `retarget_the_search` snaps `search_slide = 1.0` when held.
     let was = (
         playlist.search_in_sight,
         playlist.search_slide,
@@ -1737,33 +1635,36 @@ fn set_the_hover(band: (i32, i32, f32), local: Option<i32>, near: bool) -> bool 
         ) != was
 }
 
-/// A press on the band, answering whether the press was the band's: either of the window's two
-/// edges takes the pointer and drags the band's height, and a press on a row picks it — never carries
-/// the window, which is what a press anywhere else on a sound's card does.
+/// Press on the band; answers whether the band took the press — true for an edge strip, the field
+/// pill, the scrollbar track, a row, or the band's pad; false with no band, above the band, or on
+/// the card's own window buttons.
 ///
-/// A press that is the second of a pair shows the file that row is, the way a press on a row of the
-/// listing behind the pin shows one, and without the configuration gate the hook's own picks are
-/// behind: the hand is already inside this app's own window and has named the file itself.
+/// - Edge strip (`pin_chrome::playlist_edge_at`, unless `the_edge_is_the_cards`): `SetCapture`,
+///   `pressed`, `resizing` with the screen row, current `HEIGHT` and card `content`; picks no row.
+/// - Field pill (`search_slide > 0.0` && `search_field_holds`): focuses the field, sets
+///   `pointer_in_reach`, restarts the blink, re-targets; clear × empties the query; double-click
+///   selects the word (`text_find_field::Field::select_word`; a repeat on that word selects the whole
+///   query); otherwise places the caret and starts a selection drag (`SetCapture`, `pressed`,
+///   `selecting`).
+/// - Otherwise `let_the_field_go` (query kept), then scrollbar track (`pin_chrome::playlist_thumb_grab`,
+///   `SetCapture`, `pressed`, `thumb`), else the row under the point: pick it, `pressed`, refresh
+///   marquees; a double-click also returns the row's file for `show_pinned_file`.
 ///
-/// **It is asked before anything the card owns** — its buttons, its bar, its walk — because the band
-/// is the pin's own rows and none of it is the card's: a band answered by the card's arms is a band a
-/// press picks nothing in and a double press swaps nothing with (see `pinned_press_on`).
-/// **A press in the search field is a press in a text field**, and the second of a pair takes the word
-/// it landed on rather than the character under the pointer — and a second pair on that word takes the
-/// whole of the query, which is the line an editor widens it to (see `text_find_field::Field::
-/// select_word`). The rest of the field's own gestures are the selection drag (`drag`) and the × that
-/// puts the query back to nothing.
+/// CONTRACT: a double-click on a row shows that file like a listing pick, bypassing
+/// `pin_update_enabled` (`show_pinned_file`); a press on the band never drags the window (card presses
+/// do). ORDER: `pin_input::pinned_press_on` asks the band after the frame-edge, volume/fps popup and
+/// menu arms, and before the caption band, transport bar, card controls and card pan; answered later,
+/// a band press would become a card press picking nothing.
 pub(super) unsafe fn press(hwnd: HWND, x: i32, y: i32, double_click: bool) -> bool {
     let Some((top, height, width, scale)) = the_band_of_the_pin() else {
         return false;
     };
 
-    // The band's two edges are the window's two edges, and a press on one is the height being
-    // dragged rather than a row being picked: the card is never resized, and the band is the only
-    // thing a pinned sound's window has to be resized by (see `PlaylistEdge`).
+    // Edge strips are the window's first/last `EDGE_PIXELS` rows (`pin_chrome::PlaylistEdge`); a press
+    // there starts a height drag, never a row pick — the card is fixed, only the band resizes.
     if let Some(edge) = pin_chrome::playlist_edge_at(top, height, scale, y) {
-        // Except where the card's own window buttons stand: they are four buttons in the window's
-        // first rows, and a border drawn over them would be a border that eats the close button.
+        // GOTCHA: the card's four window buttons live in the window's first rows, so the top edge is
+        // skipped there (`the_edge_is_the_cards`) and cannot swallow the close button.
         if !the_edge_is_the_cards(edge, x, y) {
             let _ = SetCapture(hwnd);
             let content = pin_state()
@@ -1793,17 +1694,14 @@ pub(super) unsafe fn press(hwnd: HWND, x: i32, y: i32, double_click: bool) -> bo
         };
         let layout = pin_chrome::playlist_layout(width, height, scale, playlist.shown.len());
 
-        // **The field takes a press only where it is drawn.** The pill floats over the last rows of the
-        // list rather than a strip being kept from them, so the rows under it are rows a hand can press
-        // until the pill is there: a press on the pill is the caret's and the keys' and picks nothing, and
-        // one on a row of the list is that row's (see `paint_search`).
+        // GOTCHA: the pill floats over the last rows (no reserved strip), so it takes presses only
+        // while `search_slide > 0.0` and the point is inside it; rows under it stay pressable while it
+        // is parked (`src/text/pin_chrome/playlist.rs::paint_search`).
         let reached_for_the_field =
             playlist.search_slide > 0.0 && pin_chrome::search_field_holds(&layout, x, local);
         if reached_for_the_field {
-            // **The caret is what holds the field open**, so it is written before the paint that follows:
-            // a field focused is a field in sight whole whatever the pointer then does (see
-            // `retarget_the_search`). It is drawn solid from the press that put it there, and blinks from
-            // there on (see `CaretBlink`).
+            // ORDER: `search_focused`/`pointer_in_reach` before `retarget_the_search` (held => slide
+            // snaps to 1.0); blink restarts solid from the press (`CaretBlink::restart`).
             playlist.search_focused = true;
             playlist.pointer_in_reach = true;
             playlist
@@ -1812,26 +1710,22 @@ pub(super) unsafe fn press(hwnd: HWND, x: i32, y: i32, double_click: bool) -> bo
             playlist.retarget_the_search();
 
             if pin_chrome::search_close_holds(&layout, x, local) {
-                // **The clear button asks for nothing in the field rather than for the field to go**: the
-                // query is put back to nothing and the caret stays where the hand is holding it, so a
-                // field cleared under a pointer is a field still on screen — the list comes back, and the
-                // field the hand is on does not park itself out from under it (see `retarget_the_search`).
+                // Clear ×: empties the query but keeps `search_focused`; the field stays focused and in
+                // sight (`retarget_the_search`) and the list returns (`refresh_the_shown`).
                 playlist.clear_the_query();
                 playlist.retarget_the_search();
             } else {
                 let at = pin_chrome::search_index_at(&layout, playlist.query.text(), x, scale);
                 if double_click {
-                    // **A second press takes the word it landed on**, and a second pair on the word already
-                    // taken takes the whole of the query — the line an editor widens a word to, and a query
-                    // is one line (see `text_find_field::Field::select_word`). Nothing is carried from it:
-                    // a word is picked whole, and the pointer that picked it has nothing left to drag.
+                    // Double-click: `Field::select_word` takes the word at `at`, or `select_all` if
+                    // that word is already the selection; no capture/`selecting` armed.
                     playlist.query.select_word(at);
                     playlist
                         .blink
                         .restart(Instant::now(), text_find::caret_blink());
                 } else {
-                    // The press places the caret and takes the pointer, and the drag that follows carries the
-                    // caret away from the anchor this press leaves — the two ends of a selection (see `drag`).
+                    // Single press: place caret (anchor = caret), capture the pointer, arm
+                    // `pressed`/`selecting`; `drag` extends the selection from this anchor.
                     playlist.query.place_caret(at, false);
                     let _ = SetCapture(hwnd);
                     playlist.pressed = true;
@@ -1840,22 +1734,15 @@ pub(super) unsafe fn press(hwnd: HWND, x: i32, y: i32, double_click: bool) -> bo
             }
             None
         } else {
-            // A press anywhere else on the band is the hand leaving the field, and the query it typed
-            // stays: it is what the band is filtered by until `Esc` or the next press on the field.
-            // Whether that lets the pill park is the target's own answer, not this one's: a query that
-            // is still hiding rows keeps it in sight (see `retarget_the_search`).
-            //
-            // **A press on a row asks for no field.** The reach is the strip's own and this press is not
-            // in it: a band whose field came up under every row the hand pressed is a field that covered
-            // the row it pressed, so the reach is left as the pointer's own answer had it — which is the
-            // tick's to read again on the next frame either way (see `hover_at_the_band`).
+            // Press elsewhere on the band leaves the field but keeps the query
+            // (`let_the_field_go`); the pill parks only if `retarget_the_search` says nothing holds
+            // it (non-empty query keeps it in sight). `pointer_in_reach` is not forced here — the
+            // tick's `hover_at_the_band` recomputes it from the cursor.
             playlist.let_the_field_go();
 
-            // **The scrollbar, before the rows it stands beside.** The bar is a mark on the window's own
-            // right edge and a press on it carries the list rather than picking the row it happens to be
-            // level with — and a press that is not on the thumb takes hold of the middle of it, which is
-            // the one gesture a bar answers by jumping to where the hand landed (see
-            // `pin_chrome::playlist_thumb_grab`).
+            // ORDER: scrollbar track before rows — a press on the bar scrolls, never picks the row
+            // under it; a press off the thumb grabs its midpoint so the thumb jumps to the pointer
+            // (`pin_chrome::playlist_thumb_grab`, `pin_chrome::playlist_scroll_at`).
             if pin_chrome::playlist_track_holds(&layout, x, local) {
                 let grab = pin_chrome::playlist_thumb_grab(
                     &layout,
@@ -1863,8 +1750,7 @@ pub(super) unsafe fn press(hwnd: HWND, x: i32, y: i32, double_click: bool) -> bo
                     playlist.shown.len(),
                     local,
                 );
-                // The pointer is taken for the bar, as it is for the band's own edge: a hand carrying the
-                // thumb out of the window would otherwise stop being followed the moment it left it.
+                // SetCapture so a thumb drag is followed outside the window (same as the edge drag).
                 let _ = SetCapture(hwnd);
                 playlist.pressed = true;
                 playlist.thumb = Some(grab);
@@ -1878,8 +1764,8 @@ pub(super) unsafe fn press(hwnd: HWND, x: i32, y: i32, double_click: bool) -> bo
                     playlist.shown.len(),
                     local,
                 ) else {
-                    // The pad between two rows and the room below the last of them are the band's own: a
-                    // press there picks nothing and is still not a press the card answers.
+                    // Band pad (between rows / below the last row): consume the press, pick nothing —
+                    // the card must not answer it.
                     return true;
                 };
                 let Some(index) = playlist.row_at_position(position) else {
@@ -1905,14 +1791,21 @@ pub(super) unsafe fn press(hwnd: HWND, x: i32, y: i32, double_click: bool) -> bo
     true
 }
 
-/// The pointer's own move with something of the band's in flight, answering whether the move was the
-/// band's: the thumb of its scrollbar being carried, or one of its two edges being pulled.
+/// Pointer move while a band gesture is in flight; answers whether the move was the band's.
 ///
-/// **Every travel is measured from where the drag began and on the screen**, which is the whole of
-/// what keeps a pull of the window's top edge from shaking: that edge moves the window, so the window
-/// coordinate of a pointer that has not moved changes with it, and a drag measured in one is a drag
-/// that chases itself a pixel at a time. The screen is what both edges are measured against, and a
-/// drag of the bottom one is the same arithmetic because its window does not move at all.
+/// Three gestures, in order:
+/// - `selecting`: field selection drag — caret follows client `x` (`pin_chrome::search_index_at`,
+///   extend=true), blink restarts when it moved, repaint on change.
+/// - `thumb`: scrollbar drag — `y - top - grab` mapped by `pin_chrome::playlist_scroll_at`, repaint
+///   on change.
+/// - `resizing`: band height — `travel = screen_y(hwnd) - resize.from`, Bottom `resize.height +
+///   travel`, Top `resize.height - travel`, clamped `floor..=CEILING.max(floor)`, snapped to whole
+///   rows; Top also shifts `pin.content` top/bottom by `resize.height - height` and moves the window
+///   (`SetWindowPos`) before repaint.
+///
+/// UNIT: height travel is screen px from the press origin because a top-edge drag moves the window
+/// itself, so a window-coordinate drag would chase itself; selection/thumb drags use window coords.
+/// Returns false with no band or no gesture in flight.
 pub(super) unsafe fn drag(hwnd: HWND, x: i32, y: i32) -> bool {
     let (resize, thumb, selecting) = match THE_PLAYLIST.lock() {
         Ok(playlist) => (playlist.resizing, playlist.thumb, playlist.selecting),
@@ -1924,12 +1817,9 @@ pub(super) unsafe fn drag(hwnd: HWND, x: i32, y: i32) -> bool {
     };
 
     if selecting {
-        // **A press carried across the field selects rather than places.** The anchor is where the press
-        // left it and the caret follows the pointer, so the two ends carry the wash between them, and
-        // every other key of the field's own then acts on the range (see `paint_search` and
-        // `text_find_field::Field`). A hand that has left the field's box is still selecting: the press
-        // took the pointer, and a range that stopped growing at the pill's edge is a range a hand has to
-        // finish inside a box it can see.
+        // Selection drag: anchor stays at the press point, caret follows the pointer (`extend =
+        // true`), so the wash spans the two ends; keys then act on `Field::selection`. x is not
+        // clamped to the pill — the drag keeps extending outside the box while capture holds.
         let Ok(mut playlist) = THE_PLAYLIST.lock() else {
             return true;
         };
@@ -1937,8 +1827,7 @@ pub(super) unsafe fn drag(hwnd: HWND, x: i32, y: i32) -> bool {
         let at = pin_chrome::search_index_at(&layout, playlist.query.text(), x, scale);
         let moved = playlist.query.place_caret_changed(at, true);
         if moved {
-            // The hand is using the caret, so the bar is drawn solid from the move and blinks on from
-            // there (see `CaretBlink`, which is the field's own clock).
+            // Restart blink so the bar draws solid from the move (`CaretBlink::restart`).
             playlist
                 .blink
                 .restart(Instant::now(), text_find::caret_blink());
@@ -1983,9 +1872,8 @@ pub(super) unsafe fn drag(hwnd: HWND, x: i32, y: i32) -> bool {
         pin_chrome::PlaylistEdge::Top => resize.height - travel,
     }
     .clamp(floor, ceiling);
-    // **A drag lands on whole rows**, so that the band's bottom edge is a row's bottom edge whatever
-    // the hand did with it: a band dragged to an arbitrary height is a band whose list ends in a row cut
-    // in half (see `pin_chrome::snapped_playlist_height`).
+    // Snap the dragged height to whole rows (+ pad) so the list never ends in a half row; floor and
+    // ceiling are already snapped, re-clamp after snapping (`pin_chrome::snapped_playlist_height`).
     let height = pin_chrome::snapped_playlist_height(height, scale).clamp(floor, ceiling);
 
     if height == HEIGHT.load(Ordering::Acquire) {
@@ -1993,11 +1881,9 @@ pub(super) unsafe fn drag(hwnd: HWND, x: i32, y: i32) -> bool {
     }
     HEIGHT.store(height, Ordering::Release);
 
-    // **The top edge is the bottom edge's own drag and a window moved under it.** The band grows by
-    // exactly the rows the bottom edge would have given it, and the window is then carried up by them
-    // so that the card goes with it and the window's own bottom stays where it is — which is the
-    // illusion the hand is asking for, and why the card is never given a size of its own (see
-    // `PlaylistEdge`).
+    // Top edge: same height math as Bottom, then shift `pin.content` top and bottom by
+    // `carried = resize.height - height` so the card keeps its height and moves with the window top;
+    // the window's own bottom stays fixed (see `pin_chrome::PlaylistEdge`).
     if matches!(resize.edge, pin_chrome::PlaylistEdge::Top) {
         let carried = resize.height - height;
         with_pin(|pin| {
@@ -2009,10 +1895,9 @@ pub(super) unsafe fn drag(hwnd: HWND, x: i32, y: i32) -> bool {
             );
         });
 
-        // The window is moved before it is painted, and only for the top edge: the paint is placed at
-        // the window's own rectangle, and a top edge pulled up is a rectangle whose place has moved as
-        // well as its size — while a bottom edge is the same place and a size the paint commits on its
-        // own, which is how every other box of a pin's is committed (see
+        // ORDER: `SetWindowPos` before paint — `render_layered_preview` reads `GetWindowRect(hwnd)`, so
+        // a moved top-left must be in place first; a bottom-edge drag keeps the place and only changes
+        // the size, which the paint's own `UpdateLayeredWindow` commits (see
         // `render_pinned_preview_at`).
         if let Some((window, width, height)) = pinned_window_box() {
             let _ = SetWindowPos(
@@ -2031,12 +1916,15 @@ pub(super) unsafe fn drag(hwnd: HWND, x: i32, y: i32) -> bool {
     true
 }
 
-/// The pointer's place down the screen, which is what a drag of the window's own top edge is measured
-/// by (see `drag`).
+/// Screen y of window client point `(x, y)` (`client_to_screen`): the fixed drag origin for the band
+/// edges. UNIT: screen px (see `drag`).
 fn screen_y(hwnd: HWND, x: i32, y: i32) -> i32 {
     client_to_screen(hwnd, x, y).1
 }
 
+/// Band resize edge at window client `(x, y)` for the pin-drag cursor check
+/// (`src/ui/preview_window/pin_drag.rs`: `IDC_SIZENS` over the band), or `None` with no band, no edge,
+/// or on the card's own window buttons (`the_edge_is_the_cards`).
 pub(super) fn edge_at(x: i32, y: i32) -> Option<pin_chrome::PlaylistEdge> {
     let (top, height, _, scale) = the_band_of_the_pin()?;
     let edge = pin_chrome::playlist_edge_at(top, height, scale, y)?;
@@ -2044,12 +1932,10 @@ pub(super) fn edge_at(x: i32, y: i32) -> Option<pin_chrome::PlaylistEdge> {
     (!the_edge_is_the_cards(edge, x, y)).then_some(edge)
 }
 
-/// Whether the pointer on one of the band's edges is really on something the card owns there: the
-/// four window buttons a pinned sound's card carries in the window's own first rows.
-///
-/// The band's top edge is the window's, and the card's buttons are in it. A border that answered for
-/// them would be a border that ate the close button, so the buttons keep the rows they stand on and
-/// the edge begins where they end (see `pin_audio_window_buttons_at`).
+/// Whether the band edge at `(x, y)` is claimed by the card instead: only `Top` (the window's first
+/// rows) can collide, where `src/ui/preview_window/pin_lifecycle.rs::pin_audio_window_buttons_at`
+/// answers the card's four window buttons (AlwaysOnTop, Detach, Minimize, Close). Buttons win so the
+/// top edge strip cannot swallow the close button.
 fn the_edge_is_the_cards(edge: pin_chrome::PlaylistEdge, x: i32, y: i32) -> bool {
     if !matches!(edge, pin_chrome::PlaylistEdge::Top) {
         return false;
@@ -2064,19 +1950,20 @@ fn the_edge_is_the_cards(edge: pin_chrome::PlaylistEdge, x: i32, y: i32) -> bool
         .unwrap_or(false)
 }
 
-/// The release of a press the band took, answering whether it was the band's: a drag of the height
-/// is over and the pointer given back, and a press on a row is over with nothing left to do.
+/// Release of a press the band took; answers whether it was the band's. Always clears `pressed`,
+/// `thumb`, `selecting` and `resizing`; with `pressed` false returns false without releasing capture
+/// or repainting.
 ///
-/// The pointer is given back only where a press took it, which is the rule every arm of a release
-/// on a pinned window keeps: a release that let go of a capture it never took would run
-/// `pin_capture_lost` before the arm that owns one had read what its press armed.
+/// CONTRACT: `ReleaseCapture` + repaint only when a height drag, thumb drag or selection was in
+/// flight; a row press just clears `pressed` (the press already repainted). GOTCHA: releasing a capture
+/// the band never took re-enters `WM_CAPTURECHANGED` → `pin_drag::pin_capture_lost` and would clear
+/// another arm's armed state before it read it — hence the `pressed` gate every pinned-window release
+/// arm keeps.
 pub(super) unsafe fn release(hwnd: HWND) -> bool {
     let (pressed, dragging, thumb, selecting) = match THE_PLAYLIST.lock() {
         Ok(mut playlist) => {
-            // The press is spent here rather than left standing, and it is the whole of what keeps
-            // the band's arm from swallowing the releases that follow it: a flag left set is the
-            // release of every drag and every caption button the card begins afterwards, taken for
-            // a press the band answered, and a window left carrying the pointer for the run.
+            // INVARIANT: `pressed` is consumed (`mem::take`), never left set; left set, it would
+            // swallow later releases (card drags, caption buttons) and leave a capture held.
             let pressed = std::mem::take(&mut playlist.pressed);
             let thumb = playlist.thumb.take();
             let selecting = std::mem::take(&mut playlist.selecting);
@@ -2088,8 +1975,8 @@ pub(super) unsafe fn release(hwnd: HWND) -> bool {
         return false;
     }
 
-    // The pointer is given back for every drag the band can begin — the height's, the bar's and the
-    // field's selection — all of which take it for as long as the hand is on them.
+    // Every band gesture that took capture (`resizing`, `thumb`, `selecting`) gives it back here; a
+    // row press took none.
     if dragging.is_some() || thumb.is_some() || selecting {
         let _ = ReleaseCapture();
         render_layered_preview(hwnd);
@@ -2098,8 +1985,9 @@ pub(super) unsafe fn release(hwnd: HWND) -> bool {
     true
 }
 
-/// The capture taken for a drag of the height has gone elsewhere, which is the drag ended: nothing
-/// is left holding a pointer that is no longer this window's.
+/// `WM_CAPTURECHANGED` settle for the band (called by `pin_drag::pin_capture_lost`): clears `pressed`,
+/// `selecting`, `resizing` and `thumb` — no gesture is left armed on a pointer the window no longer
+/// captures.
 pub(super) fn the_capture_was_lost() {
     if let Ok(mut playlist) = THE_PLAYLIST.lock() {
         playlist.pressed = false;
@@ -2109,9 +1997,11 @@ pub(super) fn the_capture_was_lost() {
     }
 }
 
-/// The band's own box on the screen, for the wheel hook to answer a notch against — asked without
-/// blocking a hook that every mouse message on the desktop is waiting on (see
-/// `pin_zoom_keep_alive_try`, whose rules this one follows).
+/// Screen box `(left, top, right, bottom)` of the open playlist band, published to
+/// `crate::app::seam::PIN_PLAYLIST_BAND` each preview tick for `src/shell/wheel_input.rs::wheel_hook_proc`
+/// (a notch over it steps rows instead of zooming). GOTCHA: uses `pin_window::pin_state_try` (the
+/// hook road may not block on `PIN_STATE`), same rule as `pin_model::pin_zoom_keep_alive_try`; `None`
+/// when the band is down or no pin stands.
 pub(crate) fn pin_playlist_keep_alive_try() -> Option<(i32, i32, i32, i32)> {
     if !the_band_is_open() {
         return None;
@@ -2125,13 +2015,15 @@ pub(crate) fn pin_playlist_keep_alive_try() -> Option<(i32, i32, i32, i32)> {
     Some((left, window_top + top, right, window_top + top + height))
 }
 
-/// The band's pixels, painted into the surface the paint keeps for it and carried onto the
-/// window's own rows.
+/// Paint the playlist band into the bottom `paint.playlist` window rows of `out`: renders into the
+/// reused band-sized `surface` (`PLAYLIST_SURFACE`, `src/ui/preview_window/paint.rs`) through
+/// `pin_chrome::paint_playlist`, then row-copies `width * 4` bytes per row to
+/// `out[(band_top + row) * stride..]`.
 ///
-/// The band is opaque — the theme's page at full alpha — and that is not a matter of taste: a
-/// layered window is hit-tested by the shape of its pixels, so a band left see-through is a band a
-/// press falls through to the listing behind the pin, and a row a hand is not on is a window the
-/// user cannot click.
+/// INVARIANT: the band must be opaque (theme page, alpha 255): a layered window is hit-tested by its
+/// pixel alpha, so a transparent band pixel lets a press fall through to the listing behind the pin.
+/// Returns early when `paint.playlist <= 0`, `width <= 0`, `paint.playlist > height`, no
+/// `ChromePalette::current()`, or a poisoned `THE_PLAYLIST` lock.
 pub(super) unsafe fn paint_the_band(
     out: &mut [u8],
     surface: &DibSurface,
@@ -2151,23 +2043,20 @@ pub(super) unsafe fn paint_the_band(
     let band_top = height - paint.playlist;
     let scale = paint.dpi as f32 / 96.0;
 
-    // The playlist's own lock is held for the paint rather than a copy of its rows taken: the band
-    // is drawn from the rows themselves, and a band of ten names is not worth ten allocations on
-    // every frame of a marquee.
+    // WHY lock held for the paint: painting straight from the rows avoids cloning them every marquee
+    // frame; reads `rows`, `shown`, `showing`, `picked`, `named`, `scroll` and `scrolled()` directly.
     let Ok(playlist) = THE_PLAYLIST.lock() else {
         return;
     };
-    // The layout and the scroll are counted in the positions the query lets through, while every row
-    // the band draws is asked for by its own index: the filter hides rows and renumbers nothing.
+    // UNIT: `layout`/`scroll`/`first`/`total` count positions in `shown`, while `rows`/`showing`/
+    // `picked`/`named`/`scrolled` are row indices into `rows` (`row_at_position` maps).
     let layout = pin_chrome::playlist_layout(width, paint.playlist, scale, playlist.shown.len());
     let first = playlist.scroll.min(playlist.shown.len());
     let search = playlist.the_search(playlist.search_focused);
-    // A query that hides every row is the band saying so rather than an empty room: an empty walk
-    // says nothing at all, because there is nothing there to have been hidden.
+    // `NO_MATCHES` only when rows exist but `shown` is empty; a genuinely empty walk draws no note.
     let note = (playlist.shown.is_empty() && !playlist.rows.is_empty()).then_some(NO_MATCHES);
-    // The names travelling, as the rows and how far each has been carried: the paint is handed them
-    // beside the rows rather than told which row the hand is on, because a row the band has let go of
-    // is still on its way back to its resting place (see `set_the_marquee`).
+    // `scrolled()` = `(row, offset_px)` for visible marquee rows, including released rows still winding
+    // home; paint gets offsets, not the hover/pick rows (`set_the_marquee`).
     let scrolled = playlist.scrolled();
     let band = pin_chrome::PlaylistBand {
         layout,
@@ -2186,8 +2075,7 @@ pub(super) unsafe fn paint_the_band(
     pin_chrome::paint_playlist(surface, &palette, &band, scale);
     drop(playlist);
 
-    // What a band is carried across as is its rows and nothing else: it is painted opaque, so there
-    // is nothing under it left to composite through and a copy is the whole of it.
+    // Band is opaque, so a straight row copy is the whole composite (no blending under it).
     let source = std::slice::from_raw_parts(
         surface.bits(),
         surface.width as usize * surface.height as usize * 4,
@@ -2205,26 +2093,29 @@ pub(super) unsafe fn paint_the_band(
     }
 }
 
-/// How long the band's search field takes to slide all the way in or out, in milliseconds: a fifth of
-/// a second, which is long enough to read as travel and short enough that a hand reaching into the
-/// band is not kept waiting for the field it reached for.
+/// Full travel time of the search field slide, either direction. UNIT: ms (`200` = 1/5 s);
+/// `PinPlaylist::slide_the_search_by` turns a tick cadence into a share of this.
 const SEARCH_SLIDE_MS: u64 = 200;
 
-/// What the band says where a query has hidden every row, in the muted ink a facts line is drawn in.
+/// Note drawn at the first row when `shown` is empty but `rows` is not (the query hid everything), in
+/// the muted facts style (`paint_playlist`).
 const NO_MATCHES: &str = "No names match";
 
-/// The share of the display a band opens at when nothing is remembered, and the most it may ever
-/// be: a band is for reading a folder's worth of names, and a band that has taken the whole screen
-/// has taken the window.
+/// Fraction of the work-area height a band opens at when `HEIGHT` holds no remembered value (> 0).
+/// UNIT: fraction of `work_area_at(...)` height (`toggle`); snapped to rows before `HEIGHT` is set.
 const DEFAULT_SHARE_OF_THE_DISPLAY: f32 = 0.6;
+/// Upper bound on a band's height as a fraction of the work-area height: `toggle`'s ceiling (snapped,
+/// floored at the `TWO_ROWS` minimum, stored in `CEILING`) and `drag`'s clamp.
 const MOST_OF_THE_DISPLAY: f32 = 0.9;
 
-/// The shortest a band may be dragged: two rows, because a band of one is a row a hand cannot
-/// scroll to the next one of.
+/// Minimum band height in rows: floor is `snapped_playlist_height(row_height * TWO_ROWS, scale)` in
+/// `toggle`/`drag`; one row would leave no second row to scroll to.
 const TWO_ROWS: i32 = 2;
 
-/// Give back the rows and the band state a pin's playlist held, which is what closing a pin and
-/// the away flush do (see `end_pin_beside_the_state` and `app::away_flush`).
+/// Reset `THE_PLAYLIST` to `PinPlaylist::default()` (rows, order, filter, scroll, hover/pick/named,
+/// marquees, search slide); called by `pin_lifecycle::end_pin_beside_the_state` and
+/// `src/ui/preview_window.rs::clear_idle_caches` (away flush via `src/app/away_flush.rs::flush_the_caches`).
+/// Does not touch the session statics `OPEN`/`HEIGHT`/`CEILING`/`DIRTY`/`PROBED`/`STEPPED`.
 pub(crate) fn clear_playlist() {
     if let Ok(mut playlist) = THE_PLAYLIST.lock() {
         *playlist = PinPlaylist::default();

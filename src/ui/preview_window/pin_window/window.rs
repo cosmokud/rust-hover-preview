@@ -1,125 +1,142 @@
-//! What a road out of a pin is allowed to ask of a window, and the window that remembers being asked.
+//! `PinWindow` seam for pin teardown/drag actions and its `#[cfg(test)]` recorder.
 //!
-//! The seam and its one adapter, which is why neither is the pin's lifecycle: what a road may
-//! ask of the window is the value (`PinExit` picks the list, `end_pin` in the parent runs it),
-//! and `RecordedPinWindow` is the window that answers instead of acting, so a road can be read
-//! back whole. The lifecycle and the state it acts on stay in the parent.
+//! Two adapters: `RecordedPinWindow` (tests; records calls, touches no OS state) and
+//! `Win32PinWindow` (`src/ui/preview_window/pin_lifecycle.rs`; production, loop thread). Lifecycle
+//! and state stay in the parent `src/ui/preview_window/pin_window.rs`: `Reason::exit` picks
+//! `PinExit`, `end_pin` runs the window calls, returning `PinHide` to the caller.
 
 #[cfg(test)]
 use std::sync::Mutex;
 
 use super::ScreenRegion;
 
-/// What a road out of a pin is allowed to ask of a window.
+/// One window operation (or Windows-required pair) a road out of a pin may ask for.
 ///
-/// Each method is one Win32 operation, or the pair Windows requires to happen together, and
-/// none of them is a policy: *which* of them a road asks for, and in what order, is the
-/// decision this seam exists to make testable. A handle is `isize` for the reason
-/// `NOACTIVATE_WAKE` is one — a handle is a raw pointer and these cross threads — and zero
-/// is no window, which is what `HWND(0)`, a failed `GetCapture` and `SetFocus(None)` each
-/// already mean.
+/// Each method is a thin Win32 query/operation (or slot read); sequencing and policy stay in the
+/// caller so tests can assert the call order through `RecordedPinWindow`.
+///
+/// UNIT: handles are `isize` raw pointers (same reason as `NOACTIVATE_WAKE` in
+/// `src/ui/preview_window/ffplay_window.rs`: `HANDLE` is not `Sync` across threads); `0` means no
+/// window (matches `HWND(0)`, a failed `GetCapture`, and `SetFocus(None)`).
 pub(crate) trait PinWindow {
-    /// The window a pin is drawn in, or zero where there is none.
+    /// HWND of the window the pin is drawn in (`pin_lifecycle::pinned_window`), or `0` when none.
     fn hwnd(&self) -> isize;
 
-    /// The window in front on the desktop, or zero where it has none.
+    /// Desktop foreground HWND (`GetForegroundWindow`), or `0` when there is none.
     ///
-    /// Asked of the window rather than read by the road for the reason `pointer` is: whether the
-    /// foreground is one of ours is not a fact about the pin's own handle, and a road that had to
-    /// look it up itself could not be read back on a machine with no desktop. It is asked where a
-    /// pin that held no keyboard comes down (see `end_pin`).
+    /// Queried through the seam so `end_pin`'s keyboard-less path is testable without a desktop:
+    /// `src/ui/preview_window/pin_window.rs::give_back_a_foreground_that_is_ours` is the only
+    /// reader (called from `end_pin` when `PinEnded::keyboard` is `None`).
     ///
-    /// Read and not recorded, unlike the rest of this list: it is the desktop's answer about a
-    /// window that is not the pin's, so it says nothing about what the road chose to do.
+    /// CONTRACT: read-only query, not recorded in `RecordedPinWindow::calls`; the recorder
+    /// returns its `front` field.
     fn foreground(&self) -> isize;
 
-    /// Where the pointer is, in screen coordinates.
+    /// Current pointer position in screen coordinates, or `None` if `GetCursorPos` fails.
     ///
-    /// Read rather than taken from a mouse message, and that is the whole of why: a window being
-    /// resized moves its own origin out from under the coordinates a message would have carried,
-    /// so the delta a message reports is measured in a frame the window has itself moved. A drag
-    /// asks the pointer where it is instead, which is a question with one answer however late the
-    /// message that should have carried it arrives.
+    /// WHY live query, not mouse-message coordinates: during a resize the window's own origin
+    /// moves, so message deltas are measured in a frame the window has itself moved.
+    /// `begin_pin_drag` reads this before installing the drag or taking capture.
+    ///
+    /// UNIT: screen px `(x, y)`.
     fn pointer(&self) -> Option<(i32, i32)>;
 
-    /// The box the window is standing at on the screen, or nothing where it has none.
+    /// Live window rect (`GetWindowRect`) as `ScreenRegion` `(left, top, right, bottom)`, or
+    /// `None` if the rect cannot be read.
     ///
-    /// The screen's own box and not the one the pin remembers: a window the hand has carried
-    /// since it was maximized is no longer standing where the maximize left it, and a resize
-    /// begun from the remembered box is begun from the screen's top border rather than from where
-    /// the hand left the window — which is the window snapping back the moment an edge is pulled
-    /// (see `apply_pin_drag`).
+    /// WHY live rect, not `PinnedPreview::window_box`: a window dragged/maximized since the pin
+    /// recorded its box would start a resize from the old origin and snap back when an edge is
+    /// pulled (`begin_pin_drag` stores it as `PinDrag::window`; `apply_pin_drag` moves from it).
+    ///
+    /// UNIT: screen px.
     fn window_box(&self, hwnd: isize) -> Option<ScreenRegion>;
 
-    /// Take the pointer for this window, so every message about it arrives here.
+    /// `SetCapture(hwnd)`: route mouse input to this window until released/lost.
+    ///
+    /// GOTCHA: capture is per-thread; `begin_pin_drag` calls this only after installing `PinDrag`
+    /// on the loop thread that receives `WM_CAPTURECHANGED`. Return value ignored.
     fn capture(&self, hwnd: isize);
 
-    /// Let go of the pointer, if this window is the one holding it.
+    /// Release pointer capture only if `GetCapture() == hwnd`
+    /// (`pin_geometry::release_pin_capture`); no-op for any other window.
     fn release_capture(&self, hwnd: isize);
 
-    /// Make this window one that can be focused, or one that cannot.
+    /// Set/clear `WS_EX_NOACTIVATE` on `hwnd` (`pin_model::pin_set_focusable`); dead handle is a
+    /// no-op.
     fn set_focusable(&self, hwnd: isize, focusable: bool);
 
-    /// Put the keyboard on a window, or take it off every window where `hwnd` is zero.
+    /// `SetFocus(hwnd)`; `0` drops this thread's focus (`hand_keyboard_back` calls `set_focus(0)`
+    /// before restoring the style). Refusal returns null and is ignored.
     fn set_focus(&self, hwnd: isize);
 
-    /// Bring a window to the front, so a keyboard handed back lands where it came from.
+    /// `SetForegroundWindow(hwnd)`; refusal is ignored (foreground lock). Callers:
+    /// `pin_model::pin_take_focus` (pin) and `pin_window::hand_keyboard_back` /
+    /// `give_back_a_foreground_that_is_ours` (hand-back target).
     fn set_foreground(&self, hwnd: isize);
 
-    /// Take down the pinned window and everything of somebody else's standing in it.
+    /// Hide pin windows, popups, band siblings (player/film host/webview), taskbar stand-in and
+    /// bubble; clear taskbar still/picture (`Win32PinWindow::hide_pin_windows`:
+    /// `hide_pinned_windows` + `hide_pin_taskbar` + `hide_minimized_pin` +
+    /// `forget_the_pin_picture`).
     ///
-    /// The player's window belongs to the engine and the browser's to the browser, so this
-    /// is more than one `ShowWindow` and is named for what it is rather than for the first
-    /// call in it.
+    /// Caller: watchdog fallback in `src/ui/preview_window/tick.rs` when the loop has stopped
+    /// (`PinHide::OnItsOwnThread`); the loop road returns `PinHide::WithTheTakeDown` and its
+    /// later hide handles the windows.
+    ///
+    /// GOTCHA: the watchdog spawns a thread for this; never call it on the dead loop thread.
     fn hide_pin_windows(&self);
 
-    /// Take down the round bubble a collapsed pin leaves standing for it.
+    /// Hide the round bubble and taskbar stand-in (`hide_minimized_pin`), then destroy the
+    /// stand-in (`close_pin_taskbar`).
     ///
-    /// A window of this app's own, and the one thing a take-down owes that the ordinary
-    /// take-down does not do: the loop's own hide brings the pin's windows down as part of the
-    /// ordinary message, and a bubble is not the pin's window and is not in that message.
+    /// WHY separate from `hide_pin_windows`: a collapsed pin's bubble is not part of the
+    /// ordinary hover take-down, so `end_pin`'s `PinExit::Loop` arm calls this explicitly.
     fn hide_pin_bubble(&self);
 
-    /// Show (creating if needed) the round bubble at `anchor`.
+    /// Show (creating on first use) the round bubble centred on `anchor` (normally the pin's
+    /// minimize box); `pin_bubble::show_pin_bubble`.
     fn show_pin_bubble(&self, anchor: ScreenRegion);
 
-    /// Destroy the round bubble HWND and clear its state on teardown/shutdown.
+    /// Destroy live and retired bubble HWNDs and clear bubble state
+    /// (`pin_bubble::destroy_pin_bubble`; its bool result is ignored through the seam).
     fn destroy_pin_bubble(&self);
 
-    /// Install or update the pin surface at `box_` during install or media swap.
+    /// Install/update the pin surface at `box_` during install or media swap.
+    ///
+    /// CONTRACT: `Win32PinWindow` ignores `box_` and calls `show_pinned_window` on its current
+    /// `hwnd`; `RecordedPinWindow` records `PinWindowCall::InstallPinSurface(box_)`. Caller:
+    /// `pin_install::install_pin_surface_on` (test seam).
     #[allow(dead_code)]
     fn install_pin_surface(&self, box_: ScreenRegion);
 
-    /// Paint the pin's own window as it stands.
+    /// Repaint the pin window as it stands (`render_layered_preview(hwnd)`; no-op on invalid
+    /// handle).
     ///
-    /// Named rather than being folded into `hide_pin_windows` because it is the one operation
-    /// here that has a caller on a road *into* a window as well as out of one: a drag that has
-    /// just been let go of has to be drawn at where the hand left it, and the drawing is GDI on
-    /// a handle that has to be a real window. Left outside the seam, a test could only exercise
-    /// a drag's end by naming a handle it did not have — which is a repaint of somebody else's
-    /// memory rather than a test.
+    /// Caller: `pin_drag::finish_pin_drag` after releasing capture, so the window draws at the
+    /// box the hand left it at. On the seam so a drag test can assert the repaint without a
+    /// real HWND.
     fn repaint(&self);
 
-    /// Leave a message for the loop to answer, rather than making it answer now.
+    /// `PostMessageW(hwnd, message, 0, 0)`: queue a message without waiting for the loop.
+    ///
+    /// Caller: `end_pin`'s watchdog arm posts `WM_PIN_RELEASE_POINTER`; a dead/`0` `hwnd`
+    /// returns FALSE and is ignored.
     fn post(&self, hwnd: isize, message: u32);
 }
 
-/// One thing a road out of a pin was seen to do, in the order it did it.
+/// One recorded `PinWindow` call, in execution order.
 ///
-/// Recorded rather than returned so a test can assert the whole of a road's list with the
-/// order inside it, which is where the roads differ and where a hand-written copy drifts
-/// first: the pointer is let go *before* the state goes down, because `ReleaseCapture`
-/// delivers `WM_CAPTURECHANGED` back into the window procedure this same thread is running,
-/// and a window procedure that finds the pin already gone has nothing to release a drag for.
+/// WHY ordered list: roads differ by order, notably capture release before state teardown —
+/// `ReleaseCapture` synchronously delivers `WM_CAPTURECHANGED` back into this thread's window
+/// procedure, which looks the pin up to end a drag (`pin_window::end_pin`).
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PinWindowCall {
-    /// Where the pointer is, and the refusal where the machine would not say.
+    /// `pointer()` answer: `Some((x, y))` screen px, or `None` on refusal.
     Pointer(Option<(i32, i32)>),
-    /// Where the window stands, and the refusal where it has no box to stand at.
+    /// `window_box(hwnd)` answer: `Some(ScreenRegion)`, or `None` on refusal.
     WindowBox(Option<ScreenRegion>),
-    /// The pointer taken for this window, which is every mouse message on the desktop arriving
-    /// here from that moment on.
+    /// `capture(hwnd)`: `SetCapture` asked for this window.
     Capture,
     ReleaseCapture,
     SetFocusable {
@@ -127,67 +144,63 @@ pub(crate) enum PinWindowCall {
     },
     SetFocus,
     SetForeground,
-    /// The pinned window and everything of somebody else's standing in it taken off the
-    /// screen. Recorded rather than done inside the teardown, because the thread that can run
-    /// it is the caller's to choose and the two callers choose differently.
+    /// `hide_pin_windows()`: pin windows/popups/band siblings/taskbar stand-in/bubble hidden.
+    ///
+    /// Recorded, not run inside `end_pin`, because the watchdog road runs the hide on its own
+    /// spawned thread (`src/ui/preview_window/tick.rs`), not on the dead loop thread.
     HidePinWindows,
-    /// The round bubble a collapsed pin left standing for it, taken down with the take-down.
+    /// `hide_pin_bubble()`: bubble + taskbar stand-in hidden on `end_pin`'s loop road.
     HidePinBubble,
-    /// The round bubble shown (and created if not yet alive) at the given anchor box.
+    /// `show_pin_bubble(anchor)`: bubble shown/created at `anchor`.
     ShowPinBubble(ScreenRegion),
-    /// The round bubble HWND destroyed on teardown/shutdown.
+    /// `destroy_pin_bubble()`: bubble HWNDs destroyed and bubble state cleared.
     DestroyPinBubble,
-    /// Pin surface installed or updated at the given box during install/swap.
+    /// `install_pin_surface(box_)`: pin surface installed/updated at `box_`.
     InstallPinSurface(ScreenRegion),
-    /// The pin's own window drawn as it stands, which is what a drag's end owes after letting
-    /// go of the pointer: the window is where the hand left it and the screen has to be told.
+    /// `repaint()`: pin window drawn at its current box (drag end, after release).
     Repaint,
     Post(u32),
 }
 
-/// A window that records what it was asked to do instead of doing it, so a road out of a
-/// pin can be read back.
+/// Test adapter for `PinWindow`: records each call (`calls`) instead of calling Win32 and
+/// answers configured `hwnd`/pointer/box/foreground values.
 ///
-/// The second adapter, and the reason this is a seam rather than a signature. With a window
-/// that remembers, each road is a list that can be asserted whole on a machine with no
-/// display and no pin in it. It also *answers*: a recorder can be told there is no window at
-/// all, so the branch that only fires where the handle is missing — the one a live desktop
-/// almost never takes, and the one where a teardown that assumes a window has nothing to let
-/// go of — is reachable at all.
+/// CONTRACT: `new(0)` models no window, exercising `hwnd == 0` branches a live desktop rarely
+/// hits; `calls` is append-only in call order; poisoned mutexes drop records and return empty
+/// vectors rather than panic.
 #[cfg(test)]
 pub(crate) struct RecordedPinWindow {
     hwnd: isize,
-    /// Where the pointer is, for a drag measured off it.
+    /// `pointer()` answer; `None` models a refused `GetCursorPos` (drag bails before capture).
     pointer: Option<(i32, i32)>,
-    /// Where the window stands, for a drag begun from the screen's own box rather than the pin's.
+    /// `window_box()` answer; `None` models a refused `GetWindowRect` (drag bails before capture).
     box_: Option<ScreenRegion>,
     calls: Mutex<Vec<PinWindowCall>>,
-    /// The windows the keyboard was handed to, in the order it was handed over, which the call list
-    /// above cannot say: `PinWindowCall::SetForeground` is one item whatever it was asked with, and
-    /// what a hand-back owes is a window that can still take it (see `hand_keyboard_back`).
+    /// Targets of `set_foreground` in call order. Separate from `calls` because
+    /// `PinWindowCall::SetForeground` carries no handle; `handed_the_keyboard_to` reads it.
+    /// (Also collects `pin_take_focus`'s foreground call on the pin itself.)
     foreground: Mutex<Vec<isize>>,
-    /// The window this recorder says is in front on the desktop (see `PinWindow::foreground`), which
-    /// is a fact a test process cannot stage: it cannot make a window of its own the foreground.
+    /// Value `foreground()` returns; defaults `0`. Set via `with_the_window_in_front` because a
+    /// test cannot reliably make its own window the desktop foreground.
     front: isize,
-    /// Headless bubble HWND lifecycle tracking (created, destroyed, currently alive).
+    /// Bubble HWND transition counts `(created, destroyed, alive)`; see `bubble_lifecycle()`.
     bubble_lifecycle: Mutex<(u32, u32, bool)>,
 }
 
 #[cfg(test)]
 impl RecordedPinWindow {
-    /// A recorder standing in for a window that is there, or for one that is not.
+    /// Recorder for handle `hwnd` (`0` = no window); pointer/box `None`, front `0`.
     pub(crate) fn new(hwnd: isize) -> Self {
         Self::with(hwnd, None, None)
     }
 
-    /// A recorder for a window the pointer is on and that stands at a box of its own.
+    /// Recorder with explicit `pointer()`/`window_box()` answers.
     ///
-    /// Both halves are given rather than invented because they are the two things a drag is
-    /// measured against, and a recorder that made them up would be testing a drag against a
-    /// pointer this test invented rather than the one it says it is standing at. `None` for
-    /// either is a real answer a real desktop gives — `GetCursorPos` and `GetWindowRect` are both
-    /// refusable — and it is the answer that leaves a window holding the pointer with nothing
-    /// that will ever let go of it.
+    /// CONTRACT: `None` models a refused `GetCursorPos`/`GetWindowRect`; `begin_pin_drag` reads
+    /// both before installing the drag or taking capture, so pointer `None` records only
+    /// `Pointer(None)`, box `None` records `Pointer(Some(..))` then `WindowBox(None)`, and neither
+    /// records `Capture` (test:
+    /// `src/ui/preview_window/tests/pin_keys.rs::a_press_that_cannot_be_measured_takes_nothing_at_all`).
     pub(crate) fn with(
         hwnd: isize,
         pointer: Option<(i32, i32)>,
@@ -204,7 +217,8 @@ impl RecordedPinWindow {
         }
     }
 
-    /// Bubble HWND lifecycle counts: `(created, destroyed, currently_alive)`.
+    /// Bubble transitions `(created, destroyed, alive)`: increments only on dead->alive
+    /// (`show_pin_bubble`) and alive->dead (`destroy_pin_bubble`); same-state calls are idempotent.
     pub(crate) fn bubble_lifecycle(&self) -> (u32, u32, bool) {
         self.bubble_lifecycle
             .lock()
@@ -212,16 +226,17 @@ impl RecordedPinWindow {
             .unwrap_or((0, 0, false))
     }
 
-    /// The recorder, standing for a desktop whose window in front is `front`.
+    /// Set the value `foreground()` returns (`front`; `0` = none).
     ///
-    /// A builder rather than a fourth argument, because the front is asked of two roads only: the
-    /// close that held no keyboard, and nothing else (see `foreground`).
+    /// Only `PinWindow::foreground` reads it; `end_pin`'s keyboard-less arm asks it via
+    /// `give_back_a_foreground_that_is_ours` (test:
+    /// `src/ui/preview_window/pin_window/tests.rs::the_keyboard_is_never_handed_to_a_window_that_is_gone_or_one_of_ours`).
     pub(crate) fn with_the_window_in_front(mut self, front: isize) -> Self {
         self.front = front;
         self
     }
 
-    /// Everything the road did, in the order it did it.
+    /// Clone of recorded calls in order; empty if the lock is poisoned.
     pub(crate) fn calls(&self) -> Vec<PinWindowCall> {
         self.calls
             .lock()
@@ -229,7 +244,7 @@ impl RecordedPinWindow {
             .unwrap_or_default()
     }
 
-    /// The windows the keyboard was handed to (see `foreground`).
+    /// Clone of `set_foreground` targets in order (`foreground` field); empty if lock poisoned.
     pub(crate) fn handed_the_keyboard_to(&self) -> Vec<isize> {
         self.foreground
             .lock()

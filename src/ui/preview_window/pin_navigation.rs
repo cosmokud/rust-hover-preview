@@ -1,16 +1,18 @@
-//! The list a pinned window's own previous/next buttons step through, and the order it is in.
+//! Pin Previous/Next walk list: folder scan cache, view-order sorting, step arithmetic.
 //!
-//! A pin that is up is a window of its own, and two of its caption buttons are a way through
-//! the folder it was taken up in, in the order the listing is showing them. The one thing this
-//! is expensive about is the folder a pin sits in — a folder of a thousand files is a folder
-//! this app must not open a thousand of.
+//! CONTRACT: a walk scans one folder with `std::fs::read_dir` and claims kinds via
+//! `routing::kind_of_name` + `routing::readers_for` + `PreviewType::enabled_in`, not
+//! `routing::kind_of` (opens `ts`/`mts` via `video_formats::matches_any_video_list`) and not
+//! `is_media_file_with_facts` (`src/shell/explorer_hook/probe_trace.rs`; reads content and locks
+//! `CONFIG`). GOTCHA: `kind_of_name` is not I/O-free — `claim_video`/`claim_audio` call
+//! `audio_formats::probed_audio_only` (`fs::metadata` via `head::key`) and `claim_ebook` ->
+//! `page_of` -> `pdf_preview::is_pdf_file_in` stats for cloud state and opens a local `.ai` for
+//! `has_pdf_header`. `DirEntry::file_type`/`metadata` read cached `WIN32_FIND_DATA` with no open;
+//! `facts` are read only for `SortKey::DateModified | SortKey::Size`.
 //!
-//! A scan is one flat `read_dir` filtered by name alone (`routing::kind_of` plus
-//! `routing::readers_for`): not `is_media_file_with_facts`, which opens each file, and not
-//! `metadata()`, which hydrates a OneDrive placeholder — a thousand downloads on a large
-//! folder. The map holds each entry's *kind* beside its path so switching `All` to `Category`
-//! re-filters in hand rather than reading the folder again, and it is capped at
-//! `FOLDER_LIMIT`: a pin in a folder not in the map reads it again, which is the cost of the cap.
+//! `FOLDERS` caches each folder's filtered, sorted `NavEntry` list; `NavEntry::kind` lets
+//! `All`/`Category` re-filter in hand without rescanning. Capped at `FOLDER_LIMIT` (arbitrary
+//! eviction; an evicted folder rescans on next walk).
 
 use crate::app::seam::{view_sort_of, SortKey, ViewSort};
 use crate::config::config::{AppConfig, PinNavFileTypes, PreviewType};
@@ -23,20 +25,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// Every folder a pin has been asked to walk, and the files in each that a pin could be
-/// shown. One scan each, and a scan is a name list rather than a read of the files.
+/// Folder path -> filtered, view-ordered walk entries; one scan per entry, bounded by
+/// `FOLDER_LIMIT`. Lock poisoning skips cache read/write and scans uncached (`entries_for`).
 static FOLDERS: Lazy<Mutex<HashMap<PathBuf, Vec<NavEntry>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// How many folders are kept. A pin walks one folder at a time, so this is generous for
-/// what the app does and small enough that a machine swept across a whole drive does not
-/// grow the map by a folder per window.
+/// Maximum cached folder scans; eviction picks an arbitrary `HashMap` key (not LRU).
+///
+/// UNIT: folder count.
 const FOLDER_LIMIT: usize = 32;
 
-/// One file of the walk: where it is, what kind claimed it, and — only where the order needs
-/// them — the two facts of the file itself the order is read from. A name-ordered walk never
-/// fills them in, and that is the point: the walk is a list of names, and only a folder
-/// sorted by date or size is worth asking a file anything.
+/// One walk entry: path, its claiming `PreviewType`, and `Facts` only when the view sort is
+/// `SortKey::DateModified` or `SortKey::Size`.
+///
+/// INVARIANT: name and type orders leave `facts` as `None` (no metadata read at all).
 #[derive(Clone)]
 struct NavEntry {
     path: PathBuf,
@@ -44,20 +46,20 @@ struct NavEntry {
     facts: Option<Facts>,
 }
 
-/// The files a pin in `current`'s folder steps through, in the order it should step, or
-/// nothing where the file is one no kind claims or the folder cannot be read.
+/// Walk list for `current`: files in `current`'s folder in display order, filtered by `walks`.
+/// Returns `None` only when `current` has no parent folder.
 ///
-/// The list is the folder filtered and sorted, then filtered again by the switch that says
-/// whether "next" means the next file or the next file of the same kind of thing. Both
-/// answers are read from one scan: the kinds are held per entry, so `Category` is a
-/// re-filter of what is already in hand rather than a second walk of the folder.
+/// CONTRACT: unreadable/empty folder -> `Some(vec![])`. A file no kind claims gives
+/// `wanted = None`, which `nav_mode_for` maps to `pin_nav_others` (so `All` still returns the
+/// folder's entries). `anchor` overrides the category derived from `current` via
+/// `wanted_category`.
 ///
-/// The order is the listing's own where the listing has one to give (see [`ViewSort`]) and
-/// natural name order where it does not — which is also what an Explorer default view
-/// shows, since `Name` ascending *is* the natural comparison a file manager uses.
+/// ORDER: `entries_for(folder, config)` (cached scan ordered by `view_sort_of(folder)` or
+/// natural name order) -> `nav_mode_for(wanted, config, band_open)` -> `walks` filter. One
+/// scan feeds both `All` and `Category` because `NavEntry::kind` is kept.
 ///
-/// `band_open` is whether the pinned sound's playlist band is up, which narrows a sound's walk to
-/// the folder's sounds whatever `Audio` is set to (see `nav_mode_for`).
+/// `band_open`: pinned sound's playlist band is open, forcing its walk to `Category`
+/// regardless of `pin_nav_audio` (see `nav_mode_for`).
 pub fn list_for(
     current: &Path,
     anchor: Option<routing::NavCategory>,
@@ -68,10 +70,9 @@ pub fn list_for(
 
     let entries = entries_for(folder, config)?;
 
-    // The walk is anchored on the first file pinned, not on the file it stands on: a
-    // fresh press recomputing from `current` is what collapsed a PDF-anchored walk to
-    // sounds-only after stepping onto an MP3. `None` anchors on `current` itself, which
-    // is what a first press (and a walk with no session behind it) wants.
+    // WHY anchor is carried: recomputing from `current` collapsed a PDF-anchored walk to
+    // sounds-only after stepping onto an MP3. `None` anchors on `current` (first press / no
+    // session behind the walk; resolved in `answer_pin_job`).
     let wanted = anchor.or_else(|| wanted_category(current, config));
     let mode = nav_mode_for(wanted, config, band_open);
 
@@ -84,24 +85,23 @@ pub fn list_for(
     )
 }
 
-/// The category the walk is narrowed to for `current`, or `None` where nothing claims it — which
-/// is a file that is on no list of its own (see `walks`). The pin's walk resolves this once
-/// for the first file pinned and reuses it after, rather than recomputing it per press.
+/// `NavCategory` the walk anchored on `current` is narrowed to, or `None` when no kind claims it.
+///
+/// Uses `routing::kind_of` (`Asked::File`; may read content: `ts`/`mts` probe, `.ai` header,
+/// model/DXF claims), so never call under the `CONFIG` lock. `answer_pin_job` resolves it only
+/// when `anchor` is `None` and carries it in `PinStep::anchor` for later presses.
 pub(crate) fn wanted_category(current: &Path, config: &AppConfig) -> Option<routing::NavCategory> {
     routing::kind_of(current, config).map(routing::nav_category)
 }
 
-/// Which walk a file anchored on `wanted` takes: pictures answer to the Image switch, videos
-/// to the Video switch, sounds to the Audio switch, and everything else — including a file
-/// nothing claims — to Others. The walk is anchored on the first file pinned, so a document
-/// walks end to end while a sound walks sounds only (see `list_for`).
+/// `PinNavFileTypes` switch for a walk anchored on `wanted`.
 ///
-/// A sound's walk is `Category` for as long as its playlist band is up (`band_open`), whatever
-/// `Audio` says: the band is a list of the folder's sounds, and a walk it lists non-sounds in is a
-/// band that steps the pin off the sound it was pinned on. The switch is read here and never
-/// written — the tray keeps showing what the user chose, and the walk goes back to it the moment
-/// the band is down. Every other category is left exactly as its switch says, so a film's or a
-/// page's walk cannot be narrowed whatever the band's own flag is left at.
+/// ORDER: `Images -> pin_nav_image`, `Video -> pin_nav_video`, `Audio` with `band_open ->
+/// Category`, `Audio -> pin_nav_audio`, everything else (including `None`) -> `pin_nav_others`.
+///
+/// GOTCHA: `band_open` (pinned sound's playlist band up) forces `Category` without writing
+/// `pin_nav_audio`, so the tray keeps the user's choice and the walk reverts when the band
+/// closes. Other categories ignore `band_open`.
 pub fn nav_mode_for(
     wanted: Option<routing::NavCategory>,
     config: &AppConfig,
@@ -116,24 +116,20 @@ pub fn nav_mode_for(
     }
 }
 
-/// Whether an entry of the walk's kind is one this walk steps through: everything under `All`,
-/// and under `Category` only the entries of the category the walk was anchored on.
+/// Whether an entry of `kind` is on the walk: always under `All`; under `Category` only when
+/// `wanted` is `Some` and equals `routing::nav_category(kind)` (`None` matches nothing).
 fn walks(kind: PreviewType, wanted: Option<routing::NavCategory>, mode: PinNavFileTypes) -> bool {
     mode == PinNavFileTypes::All
         || (wanted.is_some() && wanted == Some(routing::nav_category(kind)))
 }
 
-/// The file a step of `step` from `current` lands on, given the list the walk is made of.
+/// File one `step` from `current` in `list`, wrapping at both ends; `None` when `list` is empty.
 ///
-/// * A file in the list steps, and the ends wrap: the first file's previous is the last, the
-///   last file's next is the first. A folder is a ring, and a pin at either end of it is at
-///   the end rather than stuck there.
-/// * A file *not* in the list is the case a switch can put it in: `Category` narrows the
-///   walk, and a file of another category is not on it. There is no position to step from,
-///   so the step is taken from the end it points at — `Next` goes to the first file, which is
-///   the nearest thing to where the user is looking, and `Previous` to the last, which is
-///   the same walk run the other way. The pinned file is not lost: it is the file the pin
-///   was on, and it is the file the caption still names until the next click.
+/// CONTRACT (matching via `same_file`):
+/// - `current` in list: index `(index + step).rem_euclid(len)`; both ends wrap; `step == 0`
+///   returns `current`.
+/// - `current` not in list (e.g. `Category` narrowed it out): `step >= 0` -> `list.first()`,
+///   `step < 0` -> `list.last()`; the pinned file itself is left untouched.
 pub fn step_to(current: &Path, list: &[PathBuf], step: i32) -> Option<PathBuf> {
     if list.is_empty() {
         return None;
@@ -149,29 +145,27 @@ pub fn step_to(current: &Path, list: &[PathBuf], step: i32) -> Option<PathBuf> {
 
     let last = list.len() as i32 - 1;
     let from = position as i32;
-    // A step of zero is a step onto the file already there, which is what a caller asking
-    // for no movement should get rather than a panic on the modulo.
+    // UNIT: `step` is signed list positions; `rem_euclid` wraps negatives and leaves 0 on `from`.
     let next = (from + step).rem_euclid(last + 1);
     list.get(next as usize).cloned()
 }
 
-/// The folder's own entries, read on a miss and remembered after. The sort is read from what
-/// the view drawing the folder last said, and it is read *before* the files so that a walk
-/// is ordered by what the listing is showing rather than by name alone. A walk drops the
-/// cached scan before reading it, so additions and deletions since the last step join the
-/// playlist it reconciles rather than waiting for the next pin (see `forget_folder`).
-/// Drop the cached scan of a folder, so the next walk reads it as it is rather than as it
-/// was when the pin went up: a file copied into the folder joins the playlist and one moved
-/// or deleted leaves it (see `answer_pin_job`, which reconciles the playlist it carries
-/// against the fresh list on every step).
+/// Drop the cached scan of `folder`; the next walk rescans so additions, moves and deletions
+/// are reflected.
+///
+/// Caller: `src/ui/preview_window/pin_walk.rs::answer_pin_job` before each walk read (it
+/// reconciles the carried playlist against the fresh list on every step).
 pub(crate) fn forget_folder(folder: &Path) {
     if let Ok(mut folders) = FOLDERS.lock() {
         folders.remove(folder);
     }
 }
 
-/// Give back every folder scan the walk has held, which is what the away flush asks for once
-/// nobody is at the keyboard and no pin is walking a folder (see `app::away_flush`).
+/// Clear and shrink the folder scan cache.
+///
+/// Callers: `pin_lifecycle::end_pin_beside_the_state` on every pin end, and
+/// `preview_window::clear_idle_caches` (away/idle flush via `app::away_flush::flush_the_caches`
+/// or `requests::trim_caches`, only when `nothing_is_on_screen_here`).
 pub(crate) fn clear_folders() {
     if let Ok(mut folders) = FOLDERS.lock() {
         folders.clear();
@@ -179,6 +173,16 @@ pub(crate) fn clear_folders() {
     }
 }
 
+/// Cached filtered/ordered entries for `folder`; scans on a miss and caches the result.
+///
+/// ORDER: reads `view_sort_of(folder)` before `scan`, so the list follows the view's displayed
+/// sort and not name order alone. On a miss with `FOLDERS.len() >= FOLDER_LIMIT`, evicts an
+/// arbitrary key before inserting. Poisoned `FOLDERS` lock returns the freshly scanned list
+/// uncached.
+///
+/// GOTCHA: production reaches this only through `answer_pin_job`, which calls `forget_folder`
+/// first, so every production walk rescans; the cache serves repeated `list_for` calls that do
+/// not forget.
 fn entries_for(folder: &Path, config: &AppConfig) -> Option<Vec<NavEntry>> {
     if let Ok(folders) = FOLDERS.lock() {
         if let Some(cached) = folders.get(folder) {
@@ -199,9 +203,8 @@ fn entries_for(folder: &Path, config: &AppConfig) -> Option<Vec<NavEntry>> {
     };
 
     if folders.len() >= FOLDER_LIMIT {
-        // Whichever folder the map offers up, rather than the one least recently walked. A
-        // walk is a name list and costs the same whichever folder it is a list of, so what
-        // is given up here is a list that will be read again, not anything already done.
+        // Evict an arbitrary key (`HashMap` order), not LRU: a scan is a name list and the
+        // evicted folder simply rescans on its next walk.
         if let Some(dropped) = folders.keys().next().cloned() {
             folders.remove(&dropped);
         }
@@ -211,19 +214,19 @@ fn entries_for(folder: &Path, config: &AppConfig) -> Option<Vec<NavEntry>> {
     Some(ordered)
 }
 
-/// What a walk of one folder costs, and what it is not allowed to cost.
+/// Scan `folder` into unsorted walk entries (`kind_of_name` claim, enabled gate, reader
+/// availability, optional metadata for date/size orders). Unreadable folder -> empty vec.
 ///
-/// The engine check is the expensive part and it is the part that has to be hoisted: whether
-/// LibreOffice, ImageMagick, PeaZip or Calibre is on this machine is one question, and asking
-/// it per file would be a registry lookup per `.docx` in the folder. It is asked once per
-/// kind that turns up, and the answer is kept for the rest of the scan.
+/// WHY `installed` cache: `routing::readers_for` probes installed readers/engines per kind
+/// (`office_formats::app_installed`, LibreOffice, ImageMagick, PeaZip, Calibre, WebView2, f3d,
+/// ffmpeg); asking per file would repeat registry/install checks across the folder, so the
+/// answer is cached per `PreviewType` for the scan.
 fn scan(folder: &Path, config: &AppConfig, sort: Option<ViewSort>) -> Vec<NavEntry> {
     let Ok(read) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
 
-    // Whether a sort needs a file's own metadata at all: name and type are read off the
-    // name, and only date and size are worth asking a file for.
+    // Metadata needed only for date/size columns; name and type come from the name alone.
     let needs_metadata = matches!(
         sort.map(|sort| sort.key),
         Some(SortKey::DateModified | SortKey::Size)
@@ -233,44 +236,42 @@ fn scan(folder: &Path, config: &AppConfig, sort: Option<ViewSort>) -> Vec<NavEnt
     let mut entries: Vec<NavEntry> = Vec::new();
 
     for entry in read.flatten() {
-        // A file's own kind, from the directory entry the OS already returned. `file_type`
-        // does not open the file and does not follow a reparse point, so a shortcut, a
-        // folder, a OneDrive placeholder and a symbolic link are all skipped without a
-        // single byte of their content being read (see `document_cache`, which walks a
-        // folder this same way).
+        // `file_type` reads cached `WIN32_FIND_DATA` attributes (no open); `is_file` skips
+        // directories and name-surrogate reparse points (symlinks/junctions). Cloud placeholders
+        // still pass `is_file`, but nothing here opens them.
+        // XREF: `src/engines/document_cache.rs::FolderIndex::of` uses the same filter.
         if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
 
         let path = entry.path();
 
-        // The name gates the kind and the kind gates everything else. A name no list claims
-        // is not a file this app previews, and the walk stops there.
+        // Name gates kind; kind gates everything else. A name no list claims ends the walk.
         //
-        // Asked of the name alone rather than of the file: this is the one place in the app
-        // that walks a folder rather than one file, and the answer this claim gives for a
-        // handful of names — a `.ts` a file could be told from a name — is a read of every
-        // file that carries one. On a folder of thousands that is thousands of opens, and on
-        // a cloud folder it is the whole folder downloaded.
+        // WHY `routing::kind_of_name` (`Asked::Name`): this is the only folder-wide walk, and
+        // `routing::kind_of` opens `ts`/`mts` to tell MPEG-TS from TypeScript
+        // (`video_formats::matches_any_video_list`) — a content read per candidate, and a cloud
+        // download on a placeholder folder.
         //
-        // What it costs is that a transport stream is walked as the TypeScript it shares its
-        // name with. That is the one answer this walk gives that a hover would not, and it is
-        // the right way round: a file walked onto is loaded whole, where the content answers
-        // for itself.
+        // GOTCHA: `Asked::Name` claims `ts`/`mts` as `Videos` by list membership
+        // (`video_formats::claims_any_video_name`), so a TypeScript `.ts` file is walked as a
+        // video while a hover's `kind_of` calls it `Text`; `claim_video`/`claim_audio` also call
+        // `audio_formats::probed_audio_only(path)` (`head::key` -> `fs::metadata`) even under
+        // `Asked::Name`. The mismatch is accepted to keep the scan free of `File::open`.
         let Some(kind) = routing::kind_of_name(&path, config) else {
             continue;
         };
 
-        // A kind the tray has switched off is not walked, whatever else it is. This is
-        // asked per entry rather than cached: the gate is a field read, and it can be
-        // thrown between two steps of the same pin.
+        // Tray-switched-off kind is not walked. Asked per entry, not cached: the gate is a
+        // field read and can change between steps of the same pin.
         if !kind.enabled_in(config) {
             continue;
         }
 
-        // Whether a reader is on the machine is one question per kind, asked once and
-        // remembered — `readers_for` narrows a kind's chain to the readers this machine has,
-        // and it asks the registry behind that answer (see `office_formats::app_installed`).
+        // Reader availability cached per kind for this scan: `readers_for` narrows the kind's
+        // chain to installed readers (`office_formats::app_installed`, engine availability and
+        // per-file refusal marks). GOTCHA: keyed by `PreviewType`, not path, so the first entry
+        // of a kind fixes the answer for the rest of the scan.
         let can_read = match installed.get(&kind) {
             Some(known) => *known,
             None => {
@@ -283,9 +284,8 @@ fn scan(folder: &Path, config: &AppConfig, sort: Option<ViewSort>) -> Vec<NavEnt
             continue;
         }
 
-        // Metadata is read only where the order needs it, and only off a file the OS has
-        // already said is a file — never off a reparse point, which is the difference
-        // between reading a date and downloading a placeholder.
+        // Metadata only when the order needs it; `DirEntry::metadata` uses cached find data
+        // (no open, no cloud hydration). Failure leaves `facts: None`.
         if needs_metadata {
             if let Ok(metadata) = entry.metadata() {
                 entries.push(NavEntry {
@@ -310,40 +310,31 @@ fn scan(folder: &Path, config: &AppConfig, sort: Option<ViewSort>) -> Vec<NavEnt
     entries
 }
 
-/// The two facts a date or size order needs, kept beside the entry so the sort does not have
-/// to ask a file again. `None` for a name-ordered walk, which asks nothing.
+/// `NavEntry::facts` payload for date/size sorts: mtime (`None` when unreadable) and byte length.
 #[derive(Clone)]
 struct Facts {
     modified: Option<SystemTime>,
     bytes: u64,
 }
 
-/// The order a listing's files are stepped through in.
+/// Sort walk entries in the listing's view order (`sort`), or natural name order when `None`.
 ///
-/// The default is natural name order, which is not the same as byte order and is what
-/// Explorer shows for `Name` ascending: a folder of exported frames holds `img2.png` before
-/// `img10.png`, and a byte order puts `img10` first because `1` sorts before `2`. So a
-/// natural comparison is what a walk with no sort of its own gets, and it is also what a
-/// `Name` sort gets — the same answer, reached by the same rule.
+/// CONTRACT: the column direction applies to the key only; ties (and the name after every
+/// other column) always use ascending `natural_cmp`. Missing `Facts`/mtime sort as `None`
+/// before `Some` (`Option` `Ord`): first ascending, last descending.
 fn order(entries: &mut [NavEntry], sort: Option<ViewSort>) {
     let key = sort.map(|sort| sort.key).unwrap_or(SortKey::Name);
     let descending = sort.map(|sort| sort.descending).unwrap_or(false);
 
     entries.sort_by(|a, b| {
-        // The direction is the column's own and is applied to the column alone: the name
-        // beneath it is a tie-break, and a listing that is sorted newest-first still reads
-        // its names the same way round. Reversing the whole order instead would turn every
-        // pair of equal dates or sizes upside down as well, which is a listing no file
-        // manager shows.
+        // Direction applies to the column key only (below); the name tie-break stays
+        // ascending, so equal dates/sizes keep name order in both directions.
         let by_key = match key {
-            // The name is the column here rather than the tie-break beneath one, so it
-            // takes the direction below like every other column and a listing sorted
-            // Z-to-A reads the way it says it does.
+            // Name is the key here, so it takes the direction; the name tie-break is a no-op.
             SortKey::Name => natural_cmp(&a.path, &b.path),
             SortKey::DateModified => {
-                // A file whose date could not be read has none, and goes last in an ascending
-                // walk — the same place a date of the beginning of time would put it, and the
-                // place a listing puts a file it has not stamped.
+                // `Option` ordering puts `None` (unreadable/missing mtime) before `Some`:
+                // first ascending, last descending.
                 let left = a.facts.as_ref().and_then(|facts| facts.modified);
                 let right = b.facts.as_ref().and_then(|facts| facts.modified);
                 left.cmp(&right)
@@ -354,28 +345,27 @@ fn order(entries: &mut [NavEntry], sort: Option<ViewSort>) {
                 left.cmp(&right)
             }
             SortKey::FileType => {
-                // The kind's own claim, then the name: a type column groups by the extension
-                // Explorer shows, which is the extension, and the kind is as close as this app
-                // gets to it without reading a registry.
+                // Groups by `kind_rank` (`CLAIMS` order); `natural_cmp` below breaks ties
+                // within a kind. Approximates Explorer's Type column without a registry lookup.
                 kind_rank(a.kind).cmp(&kind_rank(b.kind))
             }
         };
 
-        // The direction belongs to the column and not to the name beneath it, so it is
-        // applied to the column's own answer before the two are put together: a listing
-        // sorted newest-first still reads its equal dates the same way round. Reversing
-        // after the name is in has been decided would turn every pair of equal dates or
-        // sizes upside down as well, which is a listing no file manager shows.
+        // Reverse the column key before the name tie-break (never the combined tuple) so
+        // equal values keep ascending name order in a descending column.
         let by_key = if descending { by_key.reverse() } else { by_key };
 
         by_key.then_with(|| natural_cmp(&a.path, &b.path))
     });
 }
 
-/// A kind's place in the order the claims are asked in, which is the order a file manager
-/// would group them by: a video before a sound, a page before the boxes, the text, the fonts
-/// and the pictures last (see `routing::CLAIMS`). `PreviewType` is not `Ord`, and a sort
-/// that made it one would put a derived order where a hand wrote one.
+/// `FileType` sort rank for `kind`, matching `CLAIMS` order in `src/formats/routing.rs`:
+/// `Videos`=0, `Audio`=1, `Ebook`=2, `Archives`=3, `Peazip`=4, `Calibre`=5, `Document`=6,
+/// `Libre`=7, `Magick`=8, `Design`=9, `Vector`=10, `Text`=11, `Fonts`=12, `Models`=13,
+/// `Images`=14.
+///
+/// WHY hand-written: `PreviewType` does not derive `Ord` (`src/config/config/setting_types.rs`);
+/// exhaustive match forces a new kind to choose a rank.
 fn kind_rank(kind: PreviewType) -> u8 {
     match kind {
         PreviewType::Videos => 0,
@@ -396,19 +386,16 @@ fn kind_rank(kind: PreviewType) -> u8 {
     }
 }
 
-/// Two paths in the order a file manager shows names, which is not the order their bytes
-/// sort in: the runs of digits in a name are compared as numbers, so `img2` comes before
-/// `img10` and `part 3` before `part 10`.
+/// Natural name order over `file_name()` (missing/non-UTF-8 name compares as `""`), matching
+/// Explorer's `Name` column ordering for ASCII names.
 ///
-/// This is the same comparison Explorer's own `Name` column makes, and it is written here
-/// rather than linked from `shlwapi` for the reason the rest of this app names its own
-/// dependencies: one small testable function is not a dependency, and `StrCmpLogicalW` is
-/// not something this build has any other use for.
+/// CONTRACT: compares left to right; when both sides start with ASCII digits, the whole digit
+/// runs compare numerically (leading zeros trimmed, so `img007 == img7`); otherwise one char
+/// at a time, lowercased (`to_ascii_lowercase`) first and exact ASCII as tie-break (uppercase
+/// before lowercase, so `README.md < readme.txt`). All-digit names sort numerically.
 ///
-/// The run of digits is compared by value where both are digits, and the runs are trimmed of
-/// leading zeros so `img007` and `img7` are one number and not two spellings of it. A name
-/// that is all digits is compared as one number, so a folder of numbered screenshots is in
-/// order rather than in the order the digits happen to fall.
+/// WHY hand-written: `shlwapi::StrCmpLogicalW` would be a new dependency/FFI call with no other
+/// use in this build; this is small and unit-testable. Callers: `order`, `pin_playlist`.
 pub(super) fn natural_cmp(a: &Path, b: &Path) -> Ordering {
     let left = a
         .file_name()
@@ -422,7 +409,7 @@ pub(super) fn natural_cmp(a: &Path, b: &Path) -> Ordering {
     natural_str_cmp(left, right)
 }
 
-/// The comparison itself, over two names, so it can be tested without two paths.
+/// `natural_cmp` over names, so tests need no paths.
 fn natural_str_cmp(a: &str, b: &str) -> Ordering {
     let mut left = a.chars().peekable();
     let mut right = b.chars().peekable();
@@ -439,8 +426,7 @@ fn natural_str_cmp(a: &str, b: &str) -> Ordering {
                 if left_digits && right_digits {
                     let left_run = take_digits(&mut left);
                     let right_run = take_digits(&mut right);
-                    // Trimmed of their leading zeros so the two are compared as the numbers
-                    // they spell rather than as their spellings.
+                    // Trim leading zeros so `007` and `7` compare equal as numbers.
                     let left_number = left_run.trim_start_matches('0');
                     let right_number = right_run.trim_start_matches('0');
 
@@ -453,9 +439,8 @@ fn natural_str_cmp(a: &str, b: &str) -> Ordering {
                         other => return other,
                     }
                 } else {
-                    // A letter and a digit are not compared by their case: an upper-case run
-                    // sorts before a lower-case one, which is what a file manager does and
-                    // what makes `README` sit above `readme.txt`.
+                    // Not both digits: compare ASCII-lowercased first, exact chars as tie-break
+                    // (uppercase before lowercase, so `README` < `readme`).
                     let ordering = l
                         .to_ascii_lowercase()
                         .cmp(&r.to_ascii_lowercase())
@@ -473,7 +458,7 @@ fn natural_str_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// The run of digits at the front of a name, taken off it and handed back as it is written.
+/// Consume and return the leading ASCII digit run of `chars` (leading zeros preserved).
 fn take_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut run = String::new();
     while let Some(c) = chars.peek().copied() {
@@ -486,17 +471,20 @@ fn take_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     run
 }
 
-/// Whether two paths are the same file, told apart only by what a walk compares them on: a
-/// verbatim `\\?\` path and a plain one are the same file, and a walk handed the other
-/// spelling of the pinned file's path must not decide it is not on its own list — which
-/// would send the first `Next` to the top of the folder rather than to the file beside it.
+/// Walk identity of two paths: exact equality, or equal after `paths::plain_path` with ASCII
+/// case-insensitive compare (so verbatim `\\?\` and plain spellings match).
+///
+/// WHY: the Shell returns verbatim paths while scan results are plain; a mismatch sends the
+/// first `Next` to the top of the folder instead of the file beside the pinned one.
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     a == b || plain_path(a).eq_ignore_ascii_case(&plain_path(b))
 }
 
-/// Whether two files are in the same folder, told apart the way `same_file` tells files
-/// apart: a walk handed another spelling of a path must still recognise its own folder —
-/// which is what keeps a listing pick in the playlist rather than starting another.
+/// Whether two file paths are in the same folder: `same_file`-style comparison of their
+/// parents (`plain_path`, ASCII case-insensitive); `(None, None) -> true` (two bare names),
+/// one `None` -> false.
+///
+/// WHY: keeps a listing pick in the existing playlist instead of starting another.
 pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     match (a.parent(), b.parent()) {
         (Some(x), Some(y)) => plain_path(x).eq_ignore_ascii_case(&plain_path(y)),
@@ -512,8 +500,7 @@ mod tests {
         DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO,
     };
 
-    /// A folder of a test's own under the temp folder, named by the test and cleared first,
-    /// so two tests walking two files cannot see each other's.
+    /// Fresh test folder under the temp dir, named by the test and cleared first.
     fn folder_named(name: &str) -> PathBuf {
         let folder = std::env::temp_dir()
             .join("rust-hover-preview-pin-navigation-tests")
@@ -523,17 +510,15 @@ mod tests {
         folder
     }
 
-    /// A file of a given size in a folder, written the way a test writes one. The size is
-    /// what a size-ordered walk reads, and it is the one property of a file a test can set
-    /// without asking the filesystem to remember something: a date is a timestamp the
-    /// filesystem keeps to itself, so the date order is tested where the date lives.
+    /// Write a zero-filled file of `bytes` bytes and return its path; size is the only file
+    /// property a test sets without filesystem timestamps.
     fn file_of(folder: &Path, name: &str, bytes: usize) -> PathBuf {
         let path = folder.join(name);
         std::fs::write(&path, vec![0u8; bytes]).expect("a file a test can write");
         path
     }
 
-    /// The names of a walk, in the order it walks them.
+    /// File-name strings of `list`, in order.
     fn names(list: &[PathBuf]) -> Vec<String> {
         list.iter()
             .map(|path| {
@@ -544,14 +529,13 @@ mod tests {
             .collect()
     }
 
-    /// A walk of a folder, with whatever sort the view of it was in. The walk's own map is
-    /// emptied first, so each call reads the folder rather than a folder a test before it
-    /// left behind, and a test that cares about the order sets one through `walked_in`.
+    /// Walk `folder` with no view sort (`walked_in` with `None`); empties `FOLDERS` first.
     fn walked(folder: &Path, current: &Path, mode: PinNavFileTypes) -> Vec<String> {
         walked_in(folder, current, None, mode)
     }
 
-    /// The same walk with a sort in place, which is what the view would have said.
+    /// Walk `folder` with optional `ViewSort`; clears `FOLDERS` and applies the production
+    /// `walks` filter.
     fn walked_in(
         folder: &Path,
         current: &Path,
@@ -572,8 +556,7 @@ mod tests {
         let mut ordered = entries;
         order(&mut ordered, sort);
 
-        // The same filter the walk itself applies, so a test cannot pass while production
-        // filters differently.
+        // Same filter production applies (cannot pass while production differs).
         let wanted = wanted_category(current, &config);
         let mode = nav_mode_for(wanted, &config, false);
         let walked: Vec<PathBuf> = ordered
@@ -585,9 +568,7 @@ mod tests {
         names(&walked)
     }
 
-    /// One entry of a walk, built by hand so that a date order can be set up without a
-    /// filesystem behind it: a date and a size are facts of the entry rather than of a file,
-    /// which is what makes a date order testable at all.
+    /// Hand-built `NavEntry`: path name, kind, size, and mtime `days_ago` days after UNIX_EPOCH.
     fn entry(name: &str, kind: PreviewType, bytes: u64, days_ago: u64) -> NavEntry {
         NavEntry {
             path: PathBuf::from(name),
@@ -601,7 +582,7 @@ mod tests {
         }
     }
 
-    /// The names of a set of entries in the order a sort put them in.
+    /// Names of `entries` after `order(_, sort)`.
     fn ordered(entries: Vec<NavEntry>, sort: Option<ViewSort>) -> Vec<String> {
         let mut entries = entries;
         order(&mut entries, sort);
@@ -613,9 +594,8 @@ mod tests {
         )
     }
 
-    /// The pin's own buttons walk a folder in the order a file manager shows names, and a
-    /// file manager does not put `img10` before `img2` the way a byte order does. This is
-    /// what the whole walk falls back to, and it is what a `Name` column reproduces.
+    /// `natural_str_cmp`: digit runs numeric, leading zeros equal, case-insensitive first
+    /// with uppercase-before-lowercase tie-break, shorter prefix first.
     #[test]
     fn a_walk_orders_numbers_the_way_a_hand_reads_them() {
         assert_eq!(natural_str_cmp("img2.png", "img10.png"), Ordering::Less);
@@ -627,8 +607,7 @@ mod tests {
         assert_eq!(natural_str_cmp("img007.png", "img7.png"), Ordering::Equal);
         assert_eq!(natural_str_cmp("a1b2.png", "a1b10.png"), Ordering::Less);
 
-        // A name is compared without regard to case first, so a mixed-case run sorts beside
-        // the lower-case one rather than after every one of them.
+        // Case-insensitive first: `README` sits next to `readme`, uppercase first.
         assert_eq!(natural_str_cmp("README.md", "readme.txt"), Ordering::Less);
         assert_eq!(
             natural_str_cmp("notes.txt", "notes.txt.bak"),
@@ -636,9 +615,7 @@ mod tests {
         );
     }
 
-    /// A folder of exported frames, walked the way a file manager walks one: `img2` before
-    /// `img10`, where a plain comparison of the same three names — which is what this app's
-    /// own `PathBuf` ordering would have given — puts `img10` second.
+    /// Walk order is natural (`img1, img2, img10`), unlike byte order (`img1, img10, img2`).
     #[test]
     fn a_folder_of_numbered_names_is_walked_in_the_order_they_are_read_in() {
         let folder = folder_named("numbered");
@@ -662,15 +639,11 @@ mod tests {
         );
     }
 
-    /// The four columns a listing can be in, each one ascending and each one descending, are
-    /// the four orders a walk can be in: a walk that reproduced one and not the others would
-    /// be a walk that matched the screen a quarter of the time. The entries are built by
-    /// hand because a file's date is a timestamp the filesystem keeps to itself, and setting
-    /// one is a call this app makes nowhere and would not make for a test either.
+    /// All four `SortKey` columns reproduce ascending and descending order; `entry` sets
+    /// dates by hand because filesystem timestamps cannot be set here.
     #[test]
     fn every_column_a_listing_is_sorted_by_is_reproduced_both_ways_round() {
-        // Written so that every column's answer differs from every other column's: the
-        // names, the sizes, the dates and the kinds are in four different orders.
+        // Fixture chosen so each column gives a distinct order.
         let entries = || {
             vec![
                 entry("clip.mp4", PreviewType::Videos, 300, 30),
@@ -685,9 +658,7 @@ mod tests {
                 SortKey::Name,
                 vec!["atlas.pdf", "clip.mp4", "note.txt", "shot.png"],
             ),
-            // The dates run from one day ago to four, so ascending by date is the youngest
-            // first and is the same order the ages give — which is the opposite end of the
-            // sizes above, and a walk that mixed the two up could not pass both.
+            // `days_ago` 1..4: ascending date is youngest first; differs from size order.
             (
                 SortKey::DateModified,
                 vec!["note.txt", "shot.png", "clip.mp4", "atlas.pdf"],
@@ -696,9 +667,7 @@ mod tests {
                 SortKey::Size,
                 vec!["note.txt", "shot.png", "clip.mp4", "atlas.pdf"],
             ),
-            // A type column groups by kind, and the kinds are grouped in the order the
-            // claims are asked in: the video, the page, the text, and the picture last
-            // (see `kind_rank`).
+            // `kind_rank` order: Videos, Ebook, Text, Images (see `kind_rank`).
             (
                 SortKey::FileType,
                 vec!["clip.mp4", "atlas.pdf", "note.txt", "shot.png"],
@@ -721,10 +690,7 @@ mod tests {
 
             assert_eq!(up, ascending, "{key:?} ascending");
 
-            // No two of the files above share a value in the column, so the two walks are
-            // each other's reverse here. Where two files do share one, the name beneath the
-            // column is what tells them apart and it is read the same way round either way —
-            // which is what the second half of this test is about.
+            // Distinct column values -> descending is the exact reverse of ascending.
             let mut reversed = up.clone();
             reversed.reverse();
             assert_eq!(
@@ -733,10 +699,8 @@ mod tests {
             );
         }
 
-        // The two walks are the same walk only because no two of the files above share a
-        // value. A descending size column does not read its names backwards: two files of
-        // one length sit in the name order whichever way the column runs, which is what a
-        // listing shows and what reversing the whole order would lose.
+        // Tie-break is always ascending name order: equal sizes stay `a.png, b.png` in both
+        // directions (reversing the whole comparator would give `b.png, a.png` descending).
         let tied = vec![
             entry("b.png", PreviewType::Images, 10, 1),
             entry("a.png", PreviewType::Images, 10, 1),
@@ -765,10 +729,8 @@ mod tests {
         );
     }
 
-    /// A view that could name no column, a view whose items were dragged where the user put
-    /// them, and a search results view all answer the same way: there is no order to
-    /// reproduce, and the name order is what the walk falls back to — which is also what
-    /// Explorer shows for a default view, so the two agree where it matters.
+    /// `view_sort_of` yields `None` (no column, dragged items, search, unhovered folder):
+    /// `walked` and `order(_, None)` both fall back to natural name order.
     #[test]
     fn a_listing_with_no_order_to_copy_is_walked_in_name_order() {
         let folder = folder_named("no-order");
@@ -776,16 +738,13 @@ mod tests {
         file_of(&folder, "img2.png", 20);
         file_of(&folder, "img1.png", 30);
 
-        // No sort remembered, which is what a folder nothing has been hovered in is: an
-        // icon view, a view whose items were moved, a search — and a folder the hook has
-        // not been into at all.
+        // No cached sort (icon view, moved items, search, never hovered).
         assert_eq!(
             walked(&folder, &folder.join("img1.png"), PinNavFileTypes::All),
             vec!["img1.png", "img2.png", "img10.png"]
         );
 
-        // And the same three names through the sort itself, with nothing to say: which is
-        // what a view that named no column is remembered as.
+        // Same names through `order` with `sort = None`.
         assert_eq!(
             ordered(
                 vec![
@@ -800,10 +759,8 @@ mod tests {
         );
     }
 
-    /// `All` walks a folder end to end and `Category` walks the part of it that is the same
-    /// kind of thing as the pinned file: under the first, a video steps to the sound beside
-    /// it; under the second, it does not — which is the whole of what the switch is for, and
-    /// both lists come out of one scan of the folder.
+    /// `All` includes every readable kind; `Category` keeps only `nav_category(kind) == wanted`
+    /// (`Category` on an audio anchor keeps `.mp3`, drops `.mp4`/`.txt`).
     #[test]
     fn the_two_answers_narrow_the_same_walk_by_different_rules() {
         let folder = folder_named("two-answers");
@@ -827,9 +784,8 @@ mod tests {
         );
     }
 
-    /// A picture is an anchor of its own: the Image switch is what a walk anchored on one
-    /// reads, so under `All` a photo sits beside the song and the document next to it, and
-    /// under `Category` the pictures of the folder are the walk.
+    /// Image anchor reads `pin_nav_image`: `All` includes all kinds; `Category` keeps
+    /// `.png`/`.jpg` only.
     #[test]
     fn a_walk_anchored_on_a_picture_reads_the_image_switch() {
         let folder = folder_named("picture-anchor");
@@ -851,9 +807,8 @@ mod tests {
         );
     }
 
-    /// A sound's playlist band is a list of the folder's sounds, so the walk behind it is the
-    /// folder's sounds for as long as it is up whatever `Audio` is set to — and the switch is read
-    /// and never written, so a band opened and closed leaves the user's choice exactly as it was.
+    /// Audio anchor with band open forces `Category` without mutating `config.pin_nav_audio`;
+    /// with band closed the user's `All` applies.
     #[test]
     fn a_sound_band_walks_the_folders_sounds_whatever_the_audio_switch_says() {
         let folder = folder_named("band-open");
@@ -902,9 +857,7 @@ mod tests {
         );
     }
 
-    /// A kind the tray has switched off is not walked, whatever else it is: a file a pin
-    /// could step onto and then show nothing of is a step into nowhere, and the walk is of
-    /// the files this configuration previews rather than of the files on the disk.
+    /// `audio_preview_enabled = false` removes `.mp3` from the walk; `.txt` remains.
     #[test]
     fn a_kind_the_tray_has_switched_off_is_not_stepped_onto() {
         let folder = folder_named("switched-off");
@@ -925,11 +878,8 @@ mod tests {
         assert_eq!(list, vec!["a.txt"], "a switched-off kind is not a step");
     }
 
-    /// A file this build has nothing to draw it with is not a step either: a `.epub` on a
-    /// machine with no Calibre is not something a `Next` can land on and show, and a walk
-    /// that offered one would step the pin onto a file whose preview is an error. The
-    /// `.psd` beside it is a step whether or not any converter is installed, because its
-    /// own format keeps a picture of the whole document.
+    /// A kind with no installed reader is excluded (`.epub` needs Calibre); `.psd` (native
+    /// reader) and `.png` stay. `.epub` inclusion equals `!readers_for(Calibre).is_empty()`.
     #[test]
     fn a_file_nothing_on_this_machine_can_be_drawn_with_is_not_stepped_onto() {
         let folder = folder_named("no-reader");
@@ -946,24 +896,19 @@ mod tests {
         );
         assert!(list.contains(&"d.png".to_string()));
 
-        // A book is walked or it is not by what this machine can convert it with, which is a
-        // question about the machine and not about the walk — so what is asked here is the
-        // rule, not the answer. A test that asked the answer would pass on a machine without
-        // Calibre and fail on the author's own.
+        // Assert the rule (inclusion == Calibre reader available), not the machine-specific answer.
         assert_eq!(
             list.contains(&"c.epub".to_string()),
             !routing::readers_for(PreviewType::Calibre, &book, &AppConfig::default()).is_empty(),
             "a book is a step exactly when an engine on this machine can convert it"
         );
 
-        // And nothing about the walk touches the file on disk: it is a list of names, not a
-        // read of what they hold.
+        // Only stat/cached metadata here (no `File::open`); the `.epub` file itself is untouched.
         assert!(book.exists());
     }
 
-    /// A folder is a ring: the first file's previous is the last, and the last file's next
-    /// is the first. A pin parked at either end of a folder is at the end of it rather than
-    /// stuck there, which is the whole of what "wrap around" buys.
+    /// `step_to` wraps at both ends: `+1` past last -> first, `-1` before first -> last,
+    /// `step 0` stays, empty list -> `None`.
     #[test]
     fn a_folder_is_walked_round_and_both_ends_come_back_to_the_other() {
         let folder = folder_named("wrap");
@@ -992,24 +937,16 @@ mod tests {
         assert_eq!(step_to(&b, &[], 1), None, "an empty walk steps nowhere");
     }
 
-    /// A pinned file the walk does not have — a file whose kind was switched off after the
-    /// pin was taken up, or one no kind claims — has no position to step from. The step is
-    /// taken from the end it points at: `Next` to the first file, which is where the hand is
-    /// looking, and `Previous` to the last, which is the same walk the other way round. The
-    /// pinned file is not lost by any of it.
-    ///
-    /// The walk is the folder's own rather than the pinned file's category, because under
-    /// `Category` a file that is on the walk is on it by being of the same kind — a walk a
-    /// pinned file is missing from is one its own kind cannot produce, and the case that does
-    /// produce it is a kind the tray has switched off since.
+    /// A `current` not in `list` has no position: `step_to(_, +1)` -> first, `step_to(_, -1)` ->
+    /// last; the file itself is untouched. Reachable when its kind was switched off after pin-up.
     #[test]
     fn a_file_the_walk_does_not_have_steps_on_from_the_end_it_points_at() {
         let folder = folder_named("off-list");
         let a = file_of(&folder, "a.mp3", 10);
         let b = file_of(&folder, "b.mp3", 10);
         let c = file_of(&folder, "c.mp3", 10);
-        // A fourth file of a kind this app previews and this build has no reader for, so it
-        // is not on the walk at all — the only way a file that *can* be previewed is not on it.
+        // `d.cdr` is a previewable kind with no reader here; the hand-built `list` omits it to
+        // exercise `step_to`'s off-list branch without scanning.
         let unreadable = file_of(&folder, "d.cdr", 10);
 
         let list = vec![a.clone(), b.clone(), c.clone()];
@@ -1034,10 +971,8 @@ mod tests {
         );
     }
 
-    /// A verbatim path and the plain spelling of it are one file, and a walk handed one of
-    /// them must find the other on its own list: the Shell hands this app its paths in the
-    /// verbatim form, and a walk that did not recognise one would decide the pinned file is
-    /// not on the list and send the first `Next` to the top of the folder.
+    /// `same_file` treats plain and verbatim (`\\?\`, `\\?\UNC\`) spellings as one file,
+    /// so `step_to` finds the list entry instead of falling to the folder's end.
     #[test]
     fn a_verbatim_path_is_the_same_file_as_the_plain_spelling_of_it() {
         let plain = Path::new(r"C:\art\clip.mp4");
@@ -1051,10 +986,7 @@ mod tests {
             Path::new(r"\\server\share\clip.mp4")
         ));
 
-        // And the step is taken from the file's own place rather than from the end. The list
-        // holds the paths a walk of the folder produces, which are full paths in the folder's
-        // own spelling — so this is the case the app meets: a pin whose path came back from
-        // the Shell in the verbatim form, walking a list of plain ones.
+        // Production shape: Shell-supplied verbatim pin path stepping through plain scan paths.
         let list = vec![
             PathBuf::from(r"C:\art\a.mp3"),
             PathBuf::from(r"C:\art\b.mp3"),
@@ -1071,10 +1003,7 @@ mod tests {
         );
     }
 
-    /// Image, Video and Audio start narrow and Others starts wide, so a film never steps into a
-    /// song while a document walks end to end — which is what a `config.ini` written
-    /// before these settings existed is read as, and what a file naming a value this
-    /// build cannot read is left at.
+    /// Defaults: `Image`/`Video`/`Audio` = `Category`, `Others` = `All`; `as_str` round-trips.
     #[test]
     fn a_pin_walks_everything_unless_it_is_told_otherwise() {
         assert_eq!(DEFAULT_PIN_NAV_IMAGE, PinNavFileTypes::Category);
