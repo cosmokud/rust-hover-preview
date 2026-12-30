@@ -1,111 +1,75 @@
-//! Which ebooks are previewed by an installed Calibre rather than by a reader of this app's own.
+//! Ebook formats handed to an installed Calibre rather than read by this app.
 //!
-//! This app previews two things as a book from its own readers — a PDF, drawn from page one of the
-//! file, and a comic, whose first plate is a picture inside a container this app reads itself (see
-//! `ebook_formats`) — and nothing else. Everything a person actually buys, borrows or is sent is a
-//! format neither of those opens: the Mobipocket and Kindle families (`.mobi`, `.azw`, `.azw3`,
-//! `.azw4`, `.prc`), the open one (`.epub`), the Russian one (`.fb2`), the ones the dedicated
-//! readers of the 2000s used (`.lrf`, `.tcr`, `.pml`, `.rb`, `.snb`), the Palm databases the first
-//! ebooks arrived as (`.pdb`), the compiled help file (`.chm`), the Microsoft Reader book (`.lit`),
-//! and the scanned book (`.djvu`) — and a hover onto one of them shows nothing at all today.
+//! This app draws two book formats itself as a page under `PreviewType::Ebook`:
+//! `src/readers/pdf_preview.rs` (PDF page 1 via Windows.Data.Pdf) and
+//! `src/readers/comic_preview.rs` (comic containers `cbz`/`cbr`/`cbc`, first plate).
+//! Everything else in `[calibre] extensions` is converted by Calibre's `ebook-convert` to a
+//! PDF that `src/engines/calibre_render.rs` keeps through `src/engines/document_cache.rs`
+//! and the PDF reader draws. `PreviewType::Calibre` shares `PreviewType::Ebook`'s gate
+//! (`ebook_preview_enabled`), scale (`scales.ebook`) and backdrop (`Backdrop::Image`):
+//! XREF `src/config/config/setting_types.rs::PreviewType::enabled_in`,
+//! `src/ui/preview_window/preview_scale.rs`, `src/formats/routing.rs::backdrop_of`.
 //!
-//! Calibre is the tool that opens them, and it opens more of them than anything else on a Windows
-//! machine: its conversion pipeline reads every format above and writes a PDF of what it read,
-//! which is the one thing this app already knows how to draw. So where Calibre is installed it is
-//! asked, and the page it writes is drawn as a PDF page is — at the `Ebook` kind's scale, over the
-//! `Ebook` kind's backdrop, under the `Ebook` kind's switch. See `calibre_render` for the
-//! conversion and `document_cache` for the page it is kept as.
+//! The engine is the user's own installation, never bundled or linked: `ebook-convert.exe`
+//! under the Windows installer's `Calibre2` folder (Program Files and Program Files (x86)),
+//! or a portable `calibre/ebook-convert.exe` beside `config.ini` or beside the app
+//! executable; `PATH` is not searched (`src/engines/calibre_render.rs::converter`).
 //!
-//! Nothing is bundled with this app and nothing is linked against: the engine is the user's own
-//! installation of Calibre, looked for where it installs — and beside `config.ini` for a portable
-//! copy — and run as the user runs it. A name is answered only where the engine is there, and a
-//! machine without Calibre shows no preview for one of these names rather than the first page of
-//! text the text preview would make of the bytes, which is what a `.fb2` is under its markup.
+//! INVARIANT: `[calibre] extensions` is the row `lists::CALIBRE` of `crate::formats::lists`
+//! (the one table every kind's list is a row of). `config.ini` holds the user's edited list;
+//! the built-in list is `src/formats/lists/built_ins.rs::DEFAULT_CALIBRE_EXTENSIONS`:
+//! `azw,azw3,azw4,djvu,epub,fb2,htmlz,lit,lrf,mobi,pml,prc,snb,tcr`.
 //!
-//! The list of names this answers for is a row of `crate::formats::lists` — the one table every
-//! kind's list is a row of, and the one place a list is written down, the built-in entries and the
-//! older lists this app shipped and then changed included. A user can still add a format the
-//! engine reads and this app does not know, or take one out: the list is theirs, and the file it is
-//! read from is `config.ini`.
+//! Built-in list groups:
+//! - Kindle/Mobipocket `azw`, `azw3`, `azw4`, `mobi`, `prc`: Palm databases carrying `BOOK`
+//!   at 60, `MOBI` at 64 and a non-zero record count; bytes match
+//!   `src/formats/content_type/matchers.rs::is_mobipocket`.
+//! - `lit` (Microsoft Reader, OLE compound + LZX), `epub` (zip with stored `mimetype` entry
+//!   `application/epub+zip`), `fb2` (`<?xml` + `<FictionBook`), `djvu` (`AT&TFORM` +
+//!   `DJVU`/`DJVM`/`DJVI`), `lrf` (`L\0R\0F\0\0\0`): signed in
+//!   `src/formats/content_type/signatures.rs::SIGNATURES`; `lit` has no signature and falls
+//!   through to `lists::CALIBRE`.
+//! - `htmlz` (zip), `pml` and `tcr` (text), `snb` (SQLite): no usable head; answered by name
+//!   in `src/formats/content_type/probe.rs::KIND_BY_NAME` (`ebook(...)` entries).
 //!
-//! What is listed here is what the engine's own input plugins declare, checked one name at a time,
-//! and what no other list of this app's already claims:
+//! Deliberately absent; full reasoning and tradeoffs in `TODO.md` section "Unsupported
+//! Calibre File Format":
+//! - Names another list already claims (one name, one route): `cbz`/`cbr`/`cbc` (`[ebook]`),
+//!   `docx` (`[office]`), `odt` and `pdb` (`[libre]`), `html`/`rtf`/`txt` (text lists), `pdf`
+//!   (own PDF reader), `chm` (`[peazip]`: the listing answers immediately, whereas a Calibre
+//!   page takes 2-3 s and is given up knowingly).
+//! - `rb`: Rocket eBook to Calibre, Ruby source to everyone else; `[text]` claims it.
+//! - `tpz` (Calibre detects and refuses) and `kfx` (third-party plugin only): not readable by
+//!   the engine, so asking costs a conversion.
+//! - `lrx`: protected Sony LRF spelling not declared by Calibre's LRF input plugin.
 //!
-//! * The Kindle and Mobipocket family: `azw`, `azw3`, `azw4`, `mobi` and `prc`. All of them are
-//!   Palm databases with the same two identifiers inside — see `content_type`, which reads them —
-//!   and the engine reads them as one format under five names.
-//! * `lit`, the Microsoft Reader book: HTML compressed with LZX inside an OLE compound file, which
-//!   is neither a container of pictures nor a format whose text any reader here unpacks, so it is the
-//!   engine's. Its neighbour `.chm` is the same kind of box and is *not* here: a compiled help file
-//!   is drawn as a page by this engine and takes two to three seconds to draw, and a help file is a
-//!   file a pointer crosses rather than one it waits on — so the name is the listing engine's, where
-//!   it is answered immediately, and what is given up is a page nobody was waiting for (see
-//!   `peazip_formats`).
-//! * The open one, `epub`, which is the format most ebooks are sold in.
-//! * `fb2`, the FictionBook the Russian ebook sites write.
-//! * `djvu`, the scanned book, in the same family as a PDF: what a hover shows is a page of the
-//!   scan rather than its text, because a scan has no text to read.
-//! * `lrf`, the Sony reader's own container.
-//! * `tcr`, `pml`, `snb` and `htmlz`, the formats of the dedicated readers and of the engine
-//!   itself.
-//!
-//! What is deliberately *not* here is a judgement rather than a gap, and each group is worth
-//! naming — see TODO.md, where every one of them is written down with what it would take:
-//!
-//! * **A name another kind already reads is not here.** `docx` is the Office list's, `odt` and
-//!   `pdb` are the `[libre]` list's, `html`, `rtf` and `txt` are the text lists', and `pdf` is this
-//!   app's own page reader. A name sits in exactly one list so that a preview of one cannot come
-//!   back by two routes.
-//! * **And the books this app reads itself are not here, because it reads them.** `cbz`, `cbr` and
-//!   `cbc` are the `[ebook]` list's: the engine converts a comic the way it converts everything —
-//!   unpacking the archive, decoding every plate, rewriting each one and building a document of the
-//!   lot — which for a comic of a hundred megabytes is minutes of work for a preview that is one
-//!   page, against reading that page out of the container in milliseconds (see `comic_preview`).
-//! * **A name that is a programming language is not here.** `rb` is Rocket eBook to the engine and
-//!   a Ruby source file to everyone who writes one, and there are far more of the second. A
-//!   `.rb` is a text file, which is what the text list already says it is.
-//! * **A format the engine does not read is not here.** `tpz` — Amazon's Topaz — is detected by
-//!   the engine and refused with a message saying so, and `kfx`, the format the current Kindle
-//!   store serves, is read by a third-party plugin rather than by the engine itself. Neither is
-//!   asked about, because a name the engine cannot read costs a launch before the answer is
-//!   remembered.
-//! * **And the formats whose own head is too weak to be worth a signature are answered by their
-//!   names alone.** A `.lrx` is the DRM-protected spelling of the Sony container below and is not
-//!   declared by the engine's own LRF plugin, so it is left out of the list and written down in
-//!   TODO.md; a `.snb` is a SQLite database, a `.tcr` and a `.pml` are text, a `.chm` declares
-//!   itself and a `.lit` is an OLE compound file every Office document is as well, and a `.htmlz` is
-//!   a zip — for those the name is the whole of the question, and they are the reason the list is
-//!   asked at all.
-//!
-//! The question here is only what a file is *called*, and for most of these names that is the whole
-//! of it: what the file *is* — whether the engine can read it at all — is settled by the engine,
-//! and a name it cannot read is answered with no preview once and then remembered, so a name put in
-//! this list by mistake costs one conversion and never another. The names whose bytes say what they
-//! are ask it first, as they do everywhere: a renamed `.mobi`, `.epub`, `.djvu`, `.fb2` or `.lrf`
-//! is the engine's whatever it is called (see `content_type::SIGNATURES`).
+//! A book renamed to an unlisted extension is still Calibre's when its bytes match one of
+//! the signatures above (`.mobi`, `.epub`, `.djvu`, `.fb2`, `.lrf`). A name the engine
+//! cannot convert leaves a refusal mark in `document_cache` for
+//! `src/engines/document_cache.rs::REFUSAL_TTL` (120 s), so a bad list entry is retried
+//! after the mark ages out rather than remembered forever.
 
 use crate::config::config::PreviewType;
 use crate::CONFIG;
 use std::path::Path;
 
-/// The Calibre list itself, which is a row of `crate::formats::lists` like every other.
-///
-/// It is named here as well because the ebook engine's own tests still ask for it by this path,
-/// and until they are moved across the table keeps the name they reach for.
+/// Re-export of `lists::DEFAULT_CALIBRE_EXTENSIONS` for `src/engines/calibre_render.rs`
+/// tests, which still reach it as `crate::formats::calibre_formats::DEFAULT_CALIBRE_EXTENSIONS`.
+/// XREF: `src/formats/lists/built_ins.rs::DEFAULT_CALIBRE_EXTENSIONS`.
 #[cfg(test)]
 pub use crate::formats::lists::DEFAULT_CALIBRE_EXTENSIONS;
 
-/// Whether the engine is the one that reads this file at all: a name its own list carries, or the
-/// bytes of a book it reads under a name no list holds — a `.mobi` renamed to `.dat`, say.
+/// Whether Calibre is the engine asked about `path`: a `[calibre]` name, or a book its
+/// bytes identify as Calibre's under any name (e.g. a `.mobi` renamed `.dat`).
 ///
-/// It is the question the request side asks before it asks the engine for a page — a book whose
-/// bytes name another kind is not one to start it for, and one whose bytes name *this* kind is the
-/// engine's whatever it is called — and it is the same question asked the same way
-/// `libre_formats::engine_page_kind` asks it for the render engine and
-/// `peazip_formats::is_engine_archive` for the listing engine: the file's own bytes first, and the
-/// name it carries after them. What it is *not* is a gate: whether that kind may be shown is the
-/// caller's to ask (`PreviewType::enabled`), because the same question is asked of a preview that
-/// is already on screen when a switch is thrown.
+/// CONTRACT: `src/formats/content_type/probe.rs::of_reaching_config` is asked first:
+/// `Kind(Calibre)` => true; any other `Kind` or `Foreign` => false (bytes outrank name);
+/// `Unknown` => `lists::CALIBRE.claims` under a short `CONFIG` lock (poisoned lock => false).
+/// NOT a gate: callers check `PreviewType::Calibre.enabled()` (shares `ebook_preview_enabled`),
+/// e.g. `src/ui/preview_window/engine_render.rs::calibre_render_is_due`;
+/// `src/engines/calibre_render.rs::request` checks this plus `available()` and trusts its
+/// caller for the gate. Same bytes-then-name shape as `libre_formats::engine_page_kind` and
+/// `peazip_formats::is_engine_archive`.
 pub fn is_engine_ebook(path: &Path) -> bool {
     use crate::formats::content_type::Content;
 
@@ -121,15 +85,10 @@ pub fn is_engine_ebook(path: &Path) -> bool {
     }
 }
 
-/// The file's own bytes, asked in the shape the lock rule wants it: the entry read first with
-/// nothing held, and the lists taken under the guard for the lookup that consults them.
-///
-/// It is `content_type`'s own function rather than one written out here, because the question is
-/// that module's and it used to live in this file only because this was where a reader of the
-/// ebook list happened to be asked — and four siblings then reached across to it for their own
-/// engine's question, which is the shape a question gets asked in when nothing owns it. What
-/// owns it now is the module whose answer it is, and the four engine tiers ask it as
-/// `content_type::of_reaching_config`.
+/// Bridge to `content_type::of_reaching_config`: `CONFIG` is snapshot-cloned under a short
+/// lock, the guard dropped, then the file's entry/head is read and classified against the
+/// clone; the lock is never held across disk I/O. Shared by the four engine tiers (calibre,
+/// libre, magick, peazip). XREF: `src/formats/content_type/probe.rs::of_reaching_config`.
 fn content_of(path: &Path) -> crate::formats::content_type::Content {
     crate::formats::content_type::of_reaching_config(path)
 }
@@ -138,9 +97,9 @@ fn content_of(path: &Path) -> crate::formats::content_type::Content {
 mod tests {
     use super::*;
 
-    /// What the list holds is what no reader here and no other list of this app's names: an
-    /// archive this app reads itself, a document an engine of its own draws, a picture and a text
-    /// file are all answered elsewhere, and none of them is here.
+    /// The built-in `[calibre]` list holds no name another kind or list already reads:
+    /// `rb` (text), `cbz` (ebook), `odt`/`pdb` (libre), `txt`/`html`/`rtf` (text),
+    /// `docx` (office), `pdf` (own PDF reader) are all claimed elsewhere.
     #[test]
     fn holds_no_name_another_kind_already_reads() {
         let config = crate::config::config::AppConfig::default();
@@ -182,9 +141,9 @@ mod tests {
             );
         }
 
-        // A PDF is the one name of that kind's list the engine is still not asked about, because the
-        // list holds it for this app's own reader: the PDF is the half of the book kind that is
-        // drawn here, and a comic is the half that is read here (see `ebook_formats`).
+        // `pdf` is on the `[ebook]` list (drawn by `src/readers/pdf_preview.rs`), not on
+        // `[calibre]`, so the ebook engine is not asked about it. `[ebook]`'s two halves are
+        // PDF pages here and comic plates read by `src/readers/comic_preview.rs`.
         let pdf = Path::new("report.pdf");
         assert!(
             crate::readers::pdf_preview::is_pdf_file(pdf),
@@ -195,10 +154,9 @@ mod tests {
             "so the engine is not asked about one either"
         );
 
-        // And the name this list gained with this build is its own: a Microsoft Reader book is a page
-        // only this engine draws. Its neighbour `.chm` was here for a build and is the archiver's
-        // again — the page is right and the two to three seconds it takes to draw is not, which is
-        // the judgement `peazip_formats` carries the other half of.
+        // `lit`, gained by `[calibre]`, is a page only this engine draws. Its neighbour `chm`
+        // was in `[calibre]` for one build and is back on `[peazip]`: the page is right but
+        // the 2-3 second wait is not (see `src/formats/peazip_formats.rs`).
         let book = Path::new("book.lit");
         assert!(
             crate::formats::lists::CALIBRE.claims(book, &config),
@@ -219,10 +177,8 @@ mod tests {
             "and it is not this engine's: a help file is not a page to wait two seconds for"
         );
 
-        // The Palm database is the one name two engines are about, and it is asked the way the app
-        // asks it rather than by the list alone: a `.pdb` is a Palm ebook, which the render engine
-        // reads by its own filters, and it is that list's — so the ebook engine is not asked about
-        // one as well.
+        // `.pdb` is claimed by `[libre]` (the render engine's filters read Palm ebooks), not
+        // `[calibre]`, so the two engines are not both asked about one file.
         let palm = Path::new("book.pdb");
         assert!(
             crate::formats::lists::LIBRE.claims(palm, &config),
@@ -234,9 +190,9 @@ mod tests {
         );
     }
 
-    /// And what it does hold is the formats an ebook arrives in that nothing else on the machine
-    /// opens: the Kindle and Mobipocket family, the open one, the scanned book, and the containers
-    /// of the dedicated readers.
+    /// The built-in `[calibre]` list holds the ebook formats nothing else here opens:
+    /// Kindle/Mobipocket (`azw`, `azw3`, `azw4`, `mobi`, `prc`), `epub`, `fb2`, `djvu`,
+    /// `lrf`, and the name-answered `htmlz`, `pml`, `snb`, `tcr` (`lit` is tested above).
     #[test]
     fn holds_the_ebooks_no_reader_here_opens() {
         let config = crate::config::config::AppConfig::default();
@@ -263,8 +219,8 @@ mod tests {
         }
     }
 
-    /// A name that is not a bare extension is dropped rather than matched against, the way every
-    /// other list of this app's answers a hand-edited entry.
+    /// A hand-edited list entry that is not a bare extension (`book*.azw`) or is empty is
+    /// dropped; entries are trimmed, lowercased and deduplicated by `sanitize_extension_list`.
     #[test]
     fn reads_a_list_of_bare_extensions() {
         let extensions =
@@ -273,10 +229,9 @@ mod tests {
         assert_eq!(extensions, vec!["mobi", "epub", "tcr"]);
     }
 
-    /// What the engine is asked about is asked of the file's own bytes before its name, which is
-    /// what makes a book renamed to a name no list holds the engine's to read: a Mobipocket
-    /// database under a `.dat` is one of its books, a picture is not, and a name nothing recognizes
-    /// is left to the list the name is written in.
+    /// `is_engine_ebook` asks bytes before name: a Mobipocket database renamed `.dat` is
+    /// Calibre's, a PNG renamed `.mobi` is not (`Kind(Images)` wins), and a name no signature
+    /// recognizes (`tcr`) is answered by `content_type`'s name table before the list.
     #[test]
     fn asks_the_engine_about_a_file_by_its_bytes_before_its_name() {
         if let Ok(mut config) = crate::CONFIG.lock() {
@@ -288,8 +243,8 @@ mod tests {
         let folder = std::env::temp_dir().join("rust-hover-preview-calibre-engine-ebook");
         std::fs::create_dir_all(&folder).expect("a test folder");
 
-        // A Mobipocket book: the Palm database header with the two identifiers every one of them
-        // carries — the type `BOOK` and the creator `MOBI`, sixty and sixty-four bytes in.
+        // Mobipocket Palm database: type `BOOK` at offset 60, creator `MOBI` at 64, and
+        // record count 1 at 76 (big-endian); `is_mobipocket` matches these.
         let renamed = folder.join("book.dat");
         std::fs::write(&renamed, mobipocket()).expect("a written book");
         assert!(
@@ -297,8 +252,8 @@ mod tests {
             "a book the engine reads is its to convert, whatever it is called"
         );
 
-        // A picture under a book's name is a picture: what the file's own bytes say is the first
-        // answer, and a reader here has it, so no engine is started for it.
+        // A picture under a book's name: PNG bytes answer `Kind(Images)` first, so no
+        // engine is started for it.
         let picture = folder.join("cover.mobi");
         std::fs::write(&picture, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
             .expect("a written picture");
@@ -307,7 +262,8 @@ mod tests {
             "a file whose bytes are another kind's is not the engine's"
         );
 
-        // And the name's own list, for the formats whose bytes say nothing this table knows.
+        // `book.tcr` has no signature bytes; `probe::read` falls through to `kind_by_name`
+        // (`KIND_BY_NAME` has `ebook("tcr")`), so it answers Calibre by name.
         std::fs::write(folder.join("book.tcr"), b"a compressed text, of a sort")
             .expect("a written file");
         assert!(
@@ -318,8 +274,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// The header of a Mobipocket file: the Palm database every Kindle and Palm ebook is, with the
-    /// type and creator the format is defined by.
+    /// Test fixture: 94-byte Mobipocket header: `Book` at 0, `BOOK` at 60, `MOBI` at 64,
+    /// big-endian record count 1 at 76, and the record-0 `MOBI` magic at 78.
     fn mobipocket() -> Vec<u8> {
         let mut header = vec![0u8; 78 + 16];
         header[..4].copy_from_slice(b"Book");

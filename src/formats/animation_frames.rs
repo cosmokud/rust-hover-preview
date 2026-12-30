@@ -1,22 +1,20 @@
-//! The pace of a picture that plays: how many frames it holds, where each one begins,
-//! and how long the whole of them lasts.
+//! Frame timelines for animated pictures: per-frame start offsets and durations walked from
+//! GIF/APNG/animated WebP container blocks, with no pixel decoded.
 //!
-//! A seek bar for an animation ends at the file's own last frame and lands on a frame
-//! rather than a second of video, so what it needs is the run of frames and the time
-//! each one is held. Both are in the container's own block list — a GIF's graphic
-//! control extensions, an APNG's `fcTL` chunks, an animated WebP's `ANMF` headers — and
-//! the walks below read those alone: no pixel is decoded to answer any of it, the same
-//! bargain `head` makes for the two questions it asks of the same blocks.
+//! CONTRACT: `timeline(path)` answers `None` for non-container families, files over
+//! `read_within_budget` (`decode_budget_bytes()`), containers whose walk yields zero delays,
+//! and files truncated mid-block. Delays come only from GIF graphic control extensions,
+//! APNG `fcTL` chunks and animated WebP `ANMF` headers. Answers (including `None`) are cached
+//! in `TIMELINES` keyed by path + mtime + len (`TimelineKey`), so a bar repainted every frame
+//! costs one read per file version.
 //!
-//! What is read is the file whole, under the same budget every decoder that reads
-//! bytes rather a reader is held to, and the answer is held under the file's own
-//! version so a bar asked for it on every repaint costs one read per file.
-//!
-//! **Which container it is, asked of twelve bytes and no more.** The whole-file read
-//! is the expensive half of this answer, and only a GIF, an APNG and an animated WebP
-//! can give one: a film, a document or a still asked for its frame run cost the read
-//! the film's own length before the walk could say it had no blocks to walk (see
-//! `begins_a_walked_container`).
+//! ORDER: `begins_a_walked_container` reads at most `CONTAINER_HEAD` (12) bytes before
+//! `read_timeline` pays the whole-file read; only GIF/WebP/PNG-family heads pass, so films,
+//! documents and JPEG/BMP stills never read the file. Still PNG/WebP pass the family check,
+//! read whole, and answer `None` via an empty delay list.
+//! XREF: `src/formats/head.rs::{gif_is_animated, png_is_animated, webp_is_animated}` walk the
+//! same blocks for animatedness without decoding pixels; `src/readers/webp_image.rs::read`
+//! uses the same 12-byte RIFF/WEBP head probe.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,33 +24,36 @@ use once_cell::sync::Lazy;
 
 use crate::config::config::read_within_budget;
 
-/// The floor under a frame's own delay, which is the floor the decoders themselves
-/// apply (`MIN_ANIMATION_FRAME_DELAY_MS`): a file saying zero — or a still timebase,
-/// which is zero too — would otherwise be a playhead that runs through the whole
-/// animation in the few milliseconds between two repaints.
+/// Floor under each frame delay in `FrameTimeline::new`, equal to the decoders' floor
+/// (`src/ui/preview_window/media_types.rs::MIN_ANIMATION_FRAME_DELAY_MS` = 16).
+/// WHY: a declared 0 ms delay would otherwise play the whole animation between two repaints.
+/// INVARIANT: keep in sync with `MIN_ANIMATION_FRAME_DELAY_MS` (not compile-linked).
 const FRAME_DELAY_FLOOR_MS: u32 = 16;
 
-/// How many timelines are held. What it bounds is a pointer dragged across a folder of
-/// animations, and it is the same figure the heads are held under.
+/// Capacity of `TIMELINES` (`BoundedCache` LRU); bounds timelines held while dragging a
+/// pointer across a folder of animations. Not the heads' figure: `HEADS_MAX_ENTRIES` is 512
+/// (`src/formats/head.rs`).
 const TIMELINES_MAX_ENTRIES: usize = 256;
 
-/// One playing picture's frames in the order they play, and the time each one holds.
+/// One playing picture's frame run: starts in ms and per-frame delays.
 pub(crate) struct FrameTimeline {
-    /// Where each frame begins, in milliseconds from the file's first frame, and the
-    /// whole of them at the end: one longer than `delays_ms`.
+    /// Frame start offsets in ms from frame 0; last entry is total duration.
+    /// INVARIANT: length == `delays_ms.len() + 1`, strictly increasing by >= `FRAME_DELAY_FLOOR_MS`.
     starts_ms: Vec<u64>,
+    /// Raw delays as walked, in ms (not floored); only its length is read (`frames`).
     delays_ms: Vec<u32>,
 }
 
 impl FrameTimeline {
-    /// A timeline of the delays given, for a test that asks what a run of them means rather than
-    /// what a container holds (see `FrameTimeline::new`).
+    /// Test constructor: timeline from raw delays, no container walk (see `FrameTimeline::new`).
     #[cfg(test)]
     pub(crate) fn of_delays(delays_ms: &[u32]) -> Self {
         Self::new(delays_ms.to_vec())
     }
 
-    /// A timeline of `delays_ms`, each floored at the delay floor the decoders use.
+    /// Build a timeline from raw `delays_ms` (milliseconds).
+    /// INVARIANT: `starts_ms` floors every delay at `FRAME_DELAY_FLOOR_MS`; `delays_ms` is
+    /// stored raw and only supplies `frames()`.
     fn new(delays_ms: Vec<u32>) -> Self {
         let mut starts_ms = Vec::with_capacity(delays_ms.len() + 1);
         let mut at = 0u64;
@@ -68,21 +69,23 @@ impl FrameTimeline {
         }
     }
 
-    /// How many frames the file plays.
+    /// Number of frames the file plays (`delays_ms.len()`).
     pub(crate) fn frames(&self) -> usize {
         self.delays_ms.len()
     }
 
-    /// How long the file lasts when played at its own pace, in seconds.
+    /// Total run time in seconds (`starts_ms` last entry / 1000.0); 0.0 for an empty timeline.
+    /// UNIT: seconds, f64.
     pub(crate) fn seconds(&self) -> f64 {
         self.starts_ms.last().copied().unwrap_or(0) as f64 / 1000.0
     }
 
-    /// The pace the file itself keeps, in frames a second — what the FPS slider opens at.
-    ///
-    /// Nothing is rounded here: the answer is a record of the file's own delays, and the
-    /// one thing that has a bound on it (the slider's top) is the control's question, not
-    /// this one's (see `current_animated_fps_max`).
+    /// File's own pace in frames per second; the FPS slider opens at this value
+    /// (`src/ui/preview_window/media_types.rs::AnimationPlayback::detected`).
+    /// CONTRACT: unrounded (`frames() / seconds()`); returns 1.0 when `frames() == 0` or
+    /// `seconds() <= 0.0`. Not clamped to the slider max
+    /// (`src/ui/preview_window/engine_render.rs::current_animated_fps_max`).
+    /// UNIT: frames per second, f64.
     pub(crate) fn rate(&self) -> f64 {
         let seconds = self.seconds();
         if seconds <= 0.0 || self.frames() == 0 {
@@ -92,7 +95,8 @@ impl FrameTimeline {
         self.frames() as f64 / seconds
     }
 
-    /// Where the frame at `index` begins, in seconds from the file's first frame.
+    /// Start of frame `index`, in seconds from frame 0.
+    /// CONTRACT: `index >= frames()` returns the total run (`starts_ms` last); empty -> 0.0.
     pub(crate) fn begins_at(&self, index: usize) -> f64 {
         self.starts_ms
             .get(index)
@@ -102,12 +106,10 @@ impl FrameTimeline {
             / 1000.0
     }
 
-    /// The frame a bar dragged to `share` of its length lands on: the end of the bar is the end of
-    /// the file, which is the last frame's own run and so the last frame.
-    ///
-    /// It is time rather than count, because the frames of a file are not all held for
-    /// the same stretch — a 30-frame animation whose last frame waits two seconds is not
-    /// one where frame fifteen is halfway through it.
+    /// Frame a bar dragged to `share` of its length lands on.
+    /// CONTRACT: `share` clamped to `0.0..=1.0`, multiplied by `seconds()`, then
+    /// `index_at_seconds`. Time-based rather than count-based because frame durations differ
+    /// (a long-held last frame owns the whole back half of the bar).
     pub(crate) fn index_at_share(&self, share: f64) -> usize {
         let share = share.clamp(0.0, 1.0);
         let wanted = share * self.seconds();
@@ -115,8 +117,9 @@ impl FrameTimeline {
         self.index_at_seconds(wanted)
     }
 
-    /// The frame a playhead at `seconds` is on, being the last frame whose own run the
-    /// second falls inside — and the last frame of all for a second at or past the end.
+    /// Frame whose run contains `seconds`: last frame with `start <= round(seconds * 1000)`.
+    /// CONTRACT: negative seconds -> frame 0; at/past total duration -> last frame; empty
+    /// timeline -> 0.
     pub(crate) fn index_at_seconds(&self, seconds: f64) -> usize {
         if self.frames() == 0 {
             return 0;
@@ -130,7 +133,7 @@ impl FrameTimeline {
     }
 }
 
-/// The key a timeline is held under: the file, the version of it, and how long it was.
+/// Cache key: path + mtime + byte length (one file version).
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct TimelineKey {
     path: PathBuf,
@@ -138,27 +141,24 @@ struct TimelineKey {
     len: u64,
 }
 
+/// Process-wide timeline cache (LRU, `TIMELINES_MAX_ENTRIES`); stores `None` misses too.
 static TIMELINES: Lazy<Mutex<crate::cache::BoundedCache<TimelineKey, Option<Arc<FrameTimeline>>>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(TIMELINES_MAX_ENTRIES)));
 
-/// Give back every frame run that was walked, which is what the away timer asks for once nobody is
-/// at the keyboard to drag a picture's track (see `app::away_flush`).
-///
-/// Nothing on screen is taken by it: the arms of a transport bar that is up hold the timeline they
-/// were drawn from, so the entry goes and the bar stays, and what a second one costs is one walk of
-/// a file's own block list rather than a decode of any frame of it.
+/// Drop every cached timeline; called by the away flush (`src/app/away_flush.rs`, which runs
+/// only with nothing on screen).
+/// CONTRACT: no caller keeps an `Arc<FrameTimeline>` across events (pins store only extracted
+/// seconds/rate/frame counts), so the next ask re-walks the container from disk (one block
+/// walk under `read_within_budget`), never a frame decode.
 pub(crate) fn clear_timelines() {
     if let Ok(mut timelines) = TIMELINES.lock() {
         timelines.clear();
     }
 }
 
-/// The timeline of the file at `path`, or nothing where its container says nothing
-/// that can be walked — which is a bar with no length to drag, rather an animation the
-/// app will not play.
-///
-/// Answers are held, including the ones that answer nothing: a file walked once and
-/// found unreadable is a file not walked again on every repaint of the same bar.
+/// Timeline for `path`, cached by `TimelineKey` (path + mtime + len).
+/// CONTRACT: `None` when the walk yields no delays (non-walked family, over budget,
+/// truncated mid-block, still PNG/WebP); `None` is cached too so repaints do not re-read.
 pub(crate) fn timeline(path: &Path) -> Option<Arc<FrameTimeline>> {
     let key = key_of(path);
     if let Ok(mut timelines) = TIMELINES.lock() {
@@ -187,17 +187,18 @@ fn key_of(path: &Path) -> TimelineKey {
     }
 }
 
-/// How many bytes of a file are read to settle which container it is: a GIF's four, a WebP's
-/// twelve, an APNG's eight, and a handful over for a walk that has to look at all three.
+/// Head window probed to classify a file before any whole-file read: enough for GIF (`GIF8`,
+/// 4), WebP (`RIFF....WEBP`, 12) and PNG signature (8).
+/// UNIT: bytes.
 const CONTAINER_HEAD: usize = 12;
 
-/// Whether a file's first bytes are one of the three containers the walks below read.
+/// Whether `path`'s first `CONTAINER_HEAD` bytes match GIF, WebP (`RIFF....WEBP`) or PNG.
 ///
-/// **The head is what says a file has a frame run at all, and the whole file is read only where
-/// it does.** Every call of `timeline` for a file that is not one of these — a film, a document,
-/// a still — used to pay the read under the budget before the walk could report that its blocks
-/// were not a walk of anything, which on a cold 1080p episode was the four seconds a pin spent
-/// dead (see the module's note, and `webp_image::read`, which asks the same question the same way).
+/// WHY: `timeline` is asked on repaint for any previewed file; without this gate every film,
+/// document or non-PNG/WebP still paid the whole-file `read_within_budget` read before its walk
+/// reported nothing. Still PNG/WebP pass here and do pay that read (empty delay list -> `None`).
+/// XREF: `src/readers/webp_image.rs::read` makes the same 12-byte RIFF/WEBP check.
+/// CONTRACT: unreadable/empty/short head -> false; short reads are tolerated until EOF.
 fn begins_a_walked_container(path: &Path) -> bool {
     let mut head = [0u8; CONTAINER_HEAD];
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -209,8 +210,7 @@ fn begins_a_walked_container(path: &Path) -> bool {
         match std::io::Read::read(&mut file, &mut head[filled..]) {
             Ok(0) => break,
             Ok(read) => filled += read,
-            // A file that cannot be read to the end of its own head is not one a walk can
-            // answer: the same nothing a file of no blocks gives, arrived at without the read.
+            // Read error -> not a walked container: same `None`, without the whole-file read.
             Err(_) => return false,
         }
     }
@@ -221,7 +221,8 @@ fn begins_a_walked_container(path: &Path) -> bool {
         || head.starts_with(&PNG_SIGNATURE)
 }
 
-/// The file's own delays, walked out of its container's block list.
+/// Walk `path`'s container for raw frame delays; `None` when not a walked family, over
+/// `read_within_budget`, unsupported container, or zero delays.
 fn read_timeline(path: &Path) -> Option<FrameTimeline> {
     if !begins_a_walked_container(path) {
         return None;
@@ -248,12 +249,13 @@ fn read_timeline(path: &Path) -> Option<FrameTimeline> {
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// A GIF's frames' delays, in the order they play: one block walk, a graphic control
-/// extension's own delay read for the image descriptor that follows it.
+/// GIF frame delays in play order, in ms, from one block walk: each graphic control
+/// extension's delay applies to the next image descriptor.
 ///
-/// Every other block is stepped over by its own length — the walk is the same one
-/// `head` makes to count frames, with the delay kept rather the count alone — and a
-/// file that ends before its trailer yields the frames it did declare.
+/// CONTRACT: GCE delay is u16 LE hundredths -> ms (x10); extensions and pixel data are
+/// skipped by sub-block lengths; a file ending cleanly before the `0x3B` trailer yields its
+/// declared frames, while a file truncated mid-block returns `None` (never a partial timeline).
+/// XREF: `src/formats/head.rs::gif_is_animated` walks the same blocks for frame count.
 fn gif_delays(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.len() < 13 {
         return None;
@@ -270,33 +272,33 @@ fn gif_delays(bytes: &[u8]) -> Option<Vec<u32>> {
 
     while at < bytes.len() {
         match bytes[at] {
-            // An image descriptor: the frame this extension's delay belongs to.
+            // Image descriptor (0x2C): pushes the pending GCE delay for this frame.
             0x2C => {
                 let descriptor = bytes.get(at + 1..at + 10)?;
                 at += 10;
                 if descriptor[8] & 0x80 != 0 {
                     at = at.checked_add(colour_table_bytes(descriptor[8]))?;
                 }
-                // The LZW minimum code size, then the pixels as sub-blocks.
+                // LZW minimum code size byte, then pixel sub-blocks.
                 at = at.checked_add(1)?;
                 at = skip_sub_blocks(bytes, at)?;
                 delays.push(pending);
                 pending = 0;
             }
-            // An extension: its label, then blocks that carry their own lengths.
+            // Extension (0x21): label byte, then length-prefixed sub-blocks.
             0x21 => {
                 let label = bytes.get(at + 1).copied()?;
                 at += 2;
                 if label == 0xF9 {
                     let body = bytes.get(at..at + 5)?;
                     if body[0] == 4 {
-                        // Hundredths of a second, which is the GIF's own timebase.
+                        // UNIT: GCE delay is u16 LE hundredths of a second -> ms (x10); body[0] is block size 4.
                         pending = u32::from(u16::from_le_bytes([body[2], body[3]])) * 10;
                     }
                 }
                 at = skip_sub_blocks(bytes, at)?;
             }
-            // The trailer: the file ends here, and what was read is the whole of it.
+            // Trailer (0x3B): end of stream.
             0x3B => break,
             _ => break,
         }
@@ -305,13 +307,13 @@ fn gif_delays(bytes: &[u8]) -> Option<Vec<u32>> {
     Some(delays)
 }
 
-/// The bytes a GIF's colour table takes, from the packed byte that says whose it is.
+/// GIF colour table byte size from its packed byte: 3 * 2^(N+1) for N = packed & 0x07.
 fn colour_table_bytes(packed: u8) -> usize {
     3 * (1usize << (u32::from(packed & 0x07) + 1))
 }
 
-/// Step over one run of GIF sub-blocks: a length byte per block, ending at a
-/// zero-length one.
+/// Advance past a GIF sub-block run (length byte per block, 0 terminates); `None` if out of
+/// bounds or overflowing.
 fn skip_sub_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
     loop {
         let length = usize::from(*bytes.get(at)?);
@@ -323,9 +325,11 @@ fn skip_sub_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-/// An animated WebP's frame durations, from the `ANMF` chunk headers of its `ANIM`
-/// extension: each carries its own duration in milliseconds, and the chunks between
-/// them are stepped over by their declared lengths.
+/// Animated WebP frame durations in play order, in ms: walks top-level RIFF chunks from
+/// offset 12, reads the 24-bit LE duration at payload offset 12 of each `ANMF` chunk, and
+/// skips other chunks by declared length (+1 pad byte when odd).
+/// CONTRACT: still WebP (no `ANMF`) -> `Some(vec![])`; declared length past EOF -> `None`.
+/// UNIT: milliseconds (24-bit LE, high byte 0). `ANIM` is not required by this walk.
 fn webp_delays(bytes: &[u8]) -> Option<Vec<u32>> {
     let mut at = 12usize;
     let mut delays = Vec::new();
@@ -338,23 +342,27 @@ fn webp_delays(bytes: &[u8]) -> Option<Vec<u32>> {
         let body = at + 8;
 
         if kind == b"ANMF" {
-            // A frame's own header: where it lands, how big it is, and then the
-            // duration as a 24-bit little-endian count of milliseconds.
+            // ANMF payload header (16 bytes): x/y (6), w-1/h-1 (6), duration u24 LE at
+            // 12..15, flags at 15. UNIT: milliseconds.
             let header = bytes.get(body..body.checked_add(16)?)?;
             let duration = u32::from_le_bytes([header[12], header[13], header[14], 0]);
             delays.push(duration);
         }
 
-        // Chunks are padded to an even length.
+        // RIFF chunks are padded to even size; the pad byte is not counted in `length`.
         at = body.checked_add(length)?.checked_add(length % 2)?;
     }
 
     Some(delays)
 }
 
-/// An APNG's frame delays, read from the `fcTL` chunks that carry them — each a
-/// delay numerator and denominator, with a denominator of zero standing for the
-/// hundredths a GIF would say.
+/// APNG frame delays in play order, in ms, from `fcTL` chunks: delay numerator and
+/// denominator (u16 BE) converted as `numerator * 1000 / denominator` (integer division,
+/// truncating; numerator multiply saturates).
+/// CONTRACT: denominator 0 is treated as 100; walk starts at byte 8 (big-endian length +
+/// 4-byte type), advances body + 4-byte CRC, stops at `IEND`; a PNG without `fcTL` yields
+/// `Some(vec![])` (`read_timeline` maps empty -> `None`).
+/// UNIT: milliseconds.
 fn apng_delays(bytes: &[u8]) -> Option<Vec<u32>> {
     let mut at = 8usize;
     let mut delays = Vec::new();
@@ -366,8 +374,8 @@ fn apng_delays(bytes: &[u8]) -> Option<Vec<u32>> {
         let body = at + 8;
 
         if kind == b"fcTL" {
-            // The sequence number, the frame's box, and then the delay: four-byte
-            // fields ahead of it, and the numerator and denominator behind them.
+            // fcTL body: sequence (4), frame box w/h/x/y (4 x 4 bytes), then delay_num
+            // u16 BE at 20..22 and delay_den u16 BE at 22..24.
             let header = bytes.get(body..body.checked_add(24)?)?;
             let numerator = u32::from(u16::from_be_bytes([header[20], header[21]]));
             let denominator = match u16::from_be_bytes([header[22], header[23]]) {
@@ -381,7 +389,7 @@ fn apng_delays(bytes: &[u8]) -> Option<Vec<u32>> {
             break;
         }
 
-        // The chunk's body, then its CRC.
+        // Chunk body + 4-byte CRC.
         at = body.checked_add(length)?.checked_add(4)?;
     }
 

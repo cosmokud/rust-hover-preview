@@ -1,7 +1,8 @@
 use super::*;
 
-/// A Canon raw is written in the same `ftyp` box an MP4 is, with the brand `crx `. It is
-/// the picture its name says, not the video the box alone would name.
+/// `.cr3` Canon raw: an `ftyp` box with brand `crx ` that a plain ISO-BMFF check would call a
+/// video. `signatures::SIGNATURES` names it `cr3`, so `.cr3` agrees -> `Unknown` and `shot.bin`
+/// overrides -> `Kind(Images)`.
 #[test]
 fn a_canon_raw_is_a_picture_rather_than_the_video_its_box_looks_like() {
     let mut head = vec![0u8; 32];
@@ -24,8 +25,9 @@ fn a_canon_raw_is_a_picture_rather_than_the_video_its_box_looks_like() {
     );
 }
 
-/// A name and a content that disagree are answered with the kind the content belongs
-/// to, which is what a file is handed to an engine by.
+/// A name and content that disagree resolve to the content's kind: `classify` overrides the
+/// extension the file was routed by (MP4 -> `Videos`, PNG/GIF -> `Images`, MPEG-TS -> `Videos`,
+/// PostScript -> `Vector`).
 #[test]
 fn a_disagreement_is_answered_with_the_kind_the_content_belongs_to() {
     assert_eq!(
@@ -43,9 +45,9 @@ fn a_disagreement_is_answered_with_the_kind_the_content_belongs_to() {
         Content::Kind(PreviewType::Images),
         "and a GIF is a picture wherever it is found"
     );
-    // A transport stream is one of the formats only this app's table names: the
-    // common table has no entry for one at all. What such a file looks like is a sync
-    // byte every packet size apart, which is the probe the text lists share.
+    // MPEG-TS is named only by `signatures::SIGNATURES` (`infer` has no entry): four `0x47`
+    // sync bytes one packet apart, the probe `video_formats::has_mpegts_packets` shares with
+    // `video_formats::matches_any_video_list` for the `.ts`/`.mts` names the text lists also claim.
     let transport_stream = {
         let mut probe = vec![0u8; 188 * 4];
         for packet in 0..4 {
@@ -65,9 +67,8 @@ fn a_disagreement_is_answered_with_the_kind_the_content_belongs_to() {
     );
 }
 
-/// Where the content and the name agree there is nothing to override: the file has
-/// the kind it was always going to have, whether the name it carries is the first the
-/// format is known by or one of the others.
+/// Agreement -> `Content::Unknown`: the own extension is one of the names the content answered
+/// with (first spelling or an alias like `mjpeg`), so no override is recorded.
 #[test]
 fn agreement_is_no_opinion() {
     assert_eq!(
@@ -87,19 +88,18 @@ fn agreement_is_no_opinion() {
         Content::Unknown,
         "a motion JPEG is a video by name as well as a picture by content"
     );
-    // A drawing is the one name whose answer is neither the content's nor the name's: the viewer
-    // reads the 3D half of the format and the render engine the 2D sheet, so a file of the name is
-    // left to the router rather than answered as the engine's here (see `routing::claim_libre`).
-    // Answered as a kind, this side would hand every 3D drawing to the engine that draws nothing
-    // of one.
+    // DXF: agreement returns `Unknown` so routing decides between the 3D viewer (`[f3d]` +
+    // `model_formats::dxf::is_3d`) and the 2D render engine (`routing::claim_libre` /
+    // `routing::claim_models`). `classify` answering `Kind(Libre)` here would hand every 3D
+    // drawing to the engine that cannot draw it.
     assert_eq!(
         classified("drawing.dxf", b"0\r\nSECTION\r\n"),
         Content::Unknown,
         "a DXF under its own name is the router's to settle"
     );
-    // Verbatim DXF writes its group codes right-justified in three columns, so the drawing a real
-    // machine saves opens `  0` rather than `0` — a byte-order mark in front of it as well, where
-    // one was written. It is the same drawing to the signature, and the same answer.
+    // Verbatim DXF right-justifies group codes in three columns (opens `  0`), optionally after
+    // a UTF-8 BOM: `model_formats::ascii_dxf` strips the BOM and up to `DXF_CODE_PAD` (4)
+    // spaces/tabs, so it is still the same drawing and the same answer.
     for front in [
         &b"  0\r\nSECTION\r\n"[..],
         &b"\xEF\xBB\xBF\t 0\nSECTION\n  2\nENTITIES\n"[..],
@@ -117,11 +117,10 @@ fn agreement_is_no_opinion() {
     );
 }
 
-/// A box is not an answer, which is the half of the signature tables that is
-/// deliberately not in them: an OpenDocument and an Office package are both zips, and
-/// neither table answers for one, so the name the file was given is what decides —
-/// which for a name the third table holds is the engine that draws it, and for every
-/// other name is the list that claims it.
+/// A container is not a kind: zip and OLE compound files are deliberately unnamed by `infer`
+/// (`names_of` returns `None` for zip) and by `signatures::SIGNATURES`, so `.odt`/`.docx`/`.zip`
+/// all stay `Unknown` and the name's list decides (`KIND_BY_NAME` first for names it holds,
+/// else the routing lists).
 #[test]
 fn a_box_is_left_to_the_name() {
     for name in ["letter.odt", "report.docx", "bundle.zip"] {
@@ -132,21 +131,20 @@ fn a_box_is_left_to_the_name() {
         );
     }
 
-    // An OLE compound file — every `.doc`, `.xls` and `.ppt` — is a box of the same
-    // kind, and the name is what is answered with.
+    // OLE compound header (`.doc`, `.xls`, `.ppt`): a box like zip, `Unknown` so the name's list
+    // decides.
     assert_eq!(
         classified("letter.doc", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"),
         Content::Unknown
     );
 }
 
-/// A format whose head is nothing a signature names is answered by the name it is
-/// written under, which is what the table of names is for: the names no probe can be
-/// asked about, and the files whose name is all there is to route them by.
+/// Headless formats fall through `detected_names` (`None`) to `kind_by_name`: `KIND_BY_NAME`
+/// answers `Kind` from the extension alone because no byte probe can settle these names.
 #[test]
 fn a_format_no_signature_names_is_answered_by_the_name_it_carries() {
-    // A TiVo stream, whose chunk headers are a hundred and twenty-eight kilobytes
-    // apart, and a Cineon file, whose demuxer is gone: two names no head can settle.
+    // `ty`/`ty+` (TiVo: chunk headers 128 KiB apart, beyond the probe) and `cin` (Cineon:
+    // FFmpeg demuxer removed): `KIND_BY_NAME` video names no head can settle.
     assert_eq!(
         classified("recording.ty", b"\x00"),
         Content::Kind(PreviewType::Videos)
@@ -161,16 +159,16 @@ fn a_format_no_signature_names_is_answered_by_the_name_it_carries() {
         Content::Kind(PreviewType::Videos)
     );
 
-    // A flat OpenDocument is a document whose signature is its own markup, and nothing
-    // is asked of one: the list the name is written for is what decides.
+    // Flat OpenDocument (`fodt`): signature is its own XML markup (deliberately absent from
+    // `signatures::SIGNATURES`); the name table answers `Kind(Libre)`.
     assert_eq!(
         classified("sheet.fodt", b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>"),
         Content::Kind(PreviewType::Libre)
     );
 
-    // A WordPerfect document that writes its header is the render engine's by its own
-    // bytes. One that writes no header is a file no table here has an opinion about,
-    // which is the state every name in the table below is in.
+    // WordPerfect header (`\xFFWPC`, document file-type byte 10) -> `signatures::SIGNATURES`
+    // names it `wpd` -> `classify` overrides `.docx` to `Libre`. A `.wpd` without that header
+    // matches nothing and is not in `KIND_BY_NAME` either -> `Unknown`.
     assert_eq!(
         classified("letter.docx", b"\xFFWPC\x00\x00\x00\x00\x01\x0A"),
         Content::Kind(PreviewType::Libre),
@@ -181,19 +179,18 @@ fn a_format_no_signature_names_is_answered_by_the_name_it_carries() {
         Content::Unknown
     );
 
-    // A name whose format is a package is a zip in the bytes and a document in the
-    // name — an iWork deck is one — and the table answers with the engine's kind,
-    // which is what the list it is written for would have said.
+    // iWork `key` (a zip package): zip bytes are unnamed (`names_of` `None`), so the name table
+    // answers `Kind(Libre)`, matching `[libre]`.
     assert_eq!(
         classified("deck.key", b"PK\x03\x04\x14\x00\x00\x00"),
         Content::Kind(PreviewType::Libre)
     );
 }
 
-/// The packages that declare their own type are the one shape of container this module
-/// answers for, and what it reads is that declaration — which is what keeps the rule
-/// that a container is not a kind, because the type is the document's own answer rather
-/// than the box's.
+/// Packages declaring their MIME type in a stored `mimetype` first entry (`signatures::SIGNATURES`
+/// `Matcher::Package` / `matchers::is_declared_package`) are the one container shape named by
+/// content: OpenDocument/StarOffice -> `Libre`, Krita -> `Design`, EPUB -> `Calibre`. The
+/// declaration is the document's own answer, not the zip box's.
 #[test]
 fn a_package_is_answered_by_the_type_it_declares() {
     assert_eq!(
@@ -218,9 +215,9 @@ fn a_package_is_answered_by_the_type_it_declares() {
         "while a Krita project is a design document"
     );
 
-    // A template's type begins the name of the type it is a template of, and the record
-    // that follows the declaration is what settles which of the two a file carries: a
-    // `…graphics-template` package is not answered as `…graphics`.
+    // Subtype trap: `…opendocument.graphics` prefixes `…graphics-template`. `is_declared_package`
+    // requires the byte after the MIME (`P`, next zip record), so a template matches only its own
+    // longer type.
     assert!(!is_declared_package(
         &declared_package("application/vnd.oasis.opendocument.graphics-template"),
         b"application/vnd.oasis.opendocument.graphics"
@@ -230,19 +227,17 @@ fn a_package_is_answered_by_the_type_it_declares() {
         b"application/vnd.oasis.opendocument.graphics-template"
     ));
 
-    // And a zip that declares nothing is a zip: an Office package, an OpenDocument of
-    // the version that says `mimetype` rather than storing it as the first entry, and
-    // any other archive are one answer, which is the name.
+    // A zip with no first-entry stored `mimetype` (Office package, deflated-mimetype
+    // OpenDocument, plain archive) matches no package signature -> `Unknown`; the name decides.
     assert_eq!(
         classified("letter.docx", b"PK\x03\x04\x14\x00\x00\x00"),
         Content::Unknown
     );
 }
 
-/// The name `.pdb` is two formats, and only one of them is a document: the Palm OS
-/// database the render engine's own filters read as an ebook, and the Microsoft
-/// program database a compiler writes beside its binaries. The engine is asked about
-/// one of them and never about the other.
+/// `.pdb` is two formats: the Palm OS database the render engine reads (`Kind(Libre)` via
+/// `GUARDS` -> `matchers::palm_ebook_or_program_database`) and the Microsoft program database
+/// (`Foreign`, no engine). A `.pdb` matching neither is also `Foreign` (the name never decides).
 #[test]
 fn the_two_formats_one_name_holds_are_told_apart() {
     let ebook = palm_database("Huckleberry Finn", b"TEXt", b"REAd");
@@ -252,8 +247,7 @@ fn the_two_formats_one_name_holds_are_told_apart() {
         "a Palm OS ebook is the document the engine draws"
     );
 
-    // The program database is the one a developer's folders are full of, and it is no
-    // kind of document at all: nothing is shown and no engine is started for it.
+    // MSF 7.00 / 2.00 program databases are `Foreign`: no preview, no engine.
     let program_database = {
         let mut probe = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\x00\x00\x00".to_vec();
         probe.resize(1024, 0);
@@ -273,9 +267,8 @@ fn the_two_formats_one_name_holds_are_told_apart() {
         "and neither does one of the version before it"
     );
 
-    // What the engine reads is the Palm document, and a file of the name that is
-    // nothing of the sort is not left to the name to decide: it is a file this app has
-    // no reader for, which is the answer to the program database as well.
+    // Anything else under `.pdb` (no Palm header, no program-DB header) is `Foreign`: the guard
+    // never falls back to the name.
     assert_eq!(
         classified("data.pdb", b"\x00\x01\x02\x03"),
         Content::Foreign
@@ -286,10 +279,10 @@ fn the_two_formats_one_name_holds_are_told_apart() {
     );
 }
 
-/// And a name the signature tables *do* answer is not in the table of names: `.ts` and
-/// `.mts` are the two a text list shares, and a file of one of those names that is not
-/// the transport stream is the TypeScript source it is named as — which is a question
-/// only the bytes can settle.
+/// INVARIANT: no `KIND_BY_NAME` extension may appear in any `signatures::SIGNATURES` entry's
+/// names (a byte signature must not be shadowed by the name table). `.ts`/`.mts` are shared with
+/// the text lists, so only the bytes decide: a non-packet `.ts` stays `Unknown` (text list ->
+/// TypeScript).
 #[test]
 fn a_name_a_signature_answers_is_not_answered_by_its_name() {
     for (extension, _) in KIND_BY_NAME {
@@ -311,13 +304,11 @@ fn a_name_a_signature_answers_is_not_answered_by_its_name() {
     );
 }
 
-/// What is in the table is the engines' own lists, and the kind beside a name is
-/// the kind the lists themselves give it: a video name is a video, a name of the
-/// render engine's is the engine's, a name of the ebook engine's is the ebook engine's, and a
-/// name no list carries is not in the table at all. It is what keeps the table from drifting
-/// away from the lists — a name taken out of `libre_formats`, the way `swf` was, has to be
-/// taken out of here with it — and what keeps `dif`, which two lists carry, answered in the
-/// order every other question about a file is asked in.
+/// Drift guard: every `KIND_BY_NAME` entry must be claimed by its kind's default list, in the
+/// routing claim order — video lists (`video_formats::claims_any_video_name`) first, then
+/// `lists::LIBRE`, then `lists::CALIBRE`; panic if none claims it. Removing a name from a list
+/// (e.g. `swf`, now an FFmpeg name) requires removing it here too. Shared names like `dif` live
+/// in `GUARDS` (not this table) and are settled by content.
 #[test]
 fn the_table_holds_the_names_the_lists_hold() {
     let config = AppConfig::default();
@@ -352,8 +343,8 @@ fn the_table_holds_the_names_the_lists_hold() {
     }
 }
 
-/// A format no kind of this app previews is a file with nothing to show, and no engine
-/// is started for it.
+/// Recognized but un-previewable content -> `Content::Foreign` (`Some(&[])` from `names_of`,
+/// or no list claims the format): nothing shown, no engine started.
 #[test]
 fn a_format_no_kind_previews_is_answered_with_nothing() {
     let executable = {
@@ -371,8 +362,7 @@ fn a_format_no_kind_previews_is_answered_with_nothing() {
         "an executable under a document's name starts no engine"
     );
 
-    // A Unix program is one of those, and the answer for one is the same: nothing is
-    // shown and nothing is started.
+    // ELF is `MatcherType::App` too -> `Foreign`.
     let unix_program = {
         let mut probe = vec![0u8; 64];
         probe[..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
@@ -386,10 +376,9 @@ fn a_format_no_kind_previews_is_answered_with_nothing() {
         Content::Foreign,
         "and neither does a Unix one"
     );
-    // And a sound, which is the one that changed its answer: an MP3 under a document's
-    // name is the sound the sound list plays rather than a format with nothing to show,
-    // because the kind exists now (see `audio_formats`). What still has no preview of its
-    // own is a MIDI sequence, which neither engine this app has plays.
+    // Audio overrides names: `infer` `mp3` -> `[audio]` claims `mp3` -> `Kind(Audio)`. `midi`
+    // maps to `Some(&[])` -> `Foreign`: neither audio player (Windows media engine, FFmpeg
+    // `ffplay`; see `src/readers/audio_track.rs`) decodes MIDI; see `TODO.md`.
     assert_eq!(
         classified("letter.docx", b"ID3\x04\x00\x00\x00\x00\x00\x00"),
         Content::Kind(PreviewType::Audio),
@@ -402,9 +391,9 @@ fn a_format_no_kind_previews_is_answered_with_nothing() {
     );
 }
 
-/// A front nothing in either table names, under a name the third table does not hold
-/// either, is left to the name it has — which is the state a text file is in, and
-/// every format this app reads for itself and confirms nothing about.
+/// Neither `infer` nor `signatures::SIGNATURES` names these bytes and `KIND_BY_NAME` does not hold
+/// these extensions -> `Unknown`; the name's lists decide (`.txt` text, `.h264` `[ffmpeg]`
+/// video, `.svg` `[vector]`).
 #[test]
 fn what_has_no_signature_is_left_to_the_name_it_has() {
     assert_eq!(
@@ -423,17 +412,13 @@ fn what_has_no_signature_is_left_to_the_name_it_has() {
     );
 }
 
-/// The names a language and a format are both written under are settled the way every other
-/// question about a file is: by the file's own head where the two can be told apart there, and
-/// by the order the lists are asked in where they cannot (see `probe::GUARDS`).
-///
-/// They are the pair a hover used to get wrong. A `.vhd` that is VHDL source was read as a disk
-/// image and handed to the listing engine, and a `.dif` that is a spreadsheet as the DV stream
-/// the video list claims: neither is what the file is, and both are files a developer's folders
-/// are full of.
+/// Shared-name guards (`probe::GUARDS`): `.vhd` (VHDL source vs Virtual PC disk image) and
+/// `.dif` (DIF spreadsheet vs DV stream) are settled by the head when it reads as text (no NUL
+/// byte -> `Text` / `Libre`), else by the routing list order (PeaZip for `vhd`, `Videos` for
+/// `dif`). A recognized DV signature answers before any name (`Unknown` -> video list).
 #[test]
 fn a_name_a_language_and_a_format_share_is_settled_by_the_head() {
-    // VHDL source under the disk image's own name: the text lists' page.
+    // VHDL source under the disk-image name: text head -> GUARDS -> Kind(Text).
     assert_eq!(
         classified(
             "design.vhd",
@@ -443,10 +428,9 @@ fn a_name_a_language_and_a_format_share_is_settled_by_the_head() {
         "a VHDL source is the page of text it is written as"
     );
 
-    // The disk images under that name keep the answer the order gives them: a dynamic image's
-    // head is the signature the table above answers, whose name is the file's own, so there is
-    // nothing for it to disagree with — and a fixed image's head is raw disk data, which is not
-    // the text a source is written in either.
+    // Disk images keep the list-order answer: a dynamic `.vhd` matches `signatures::SIGNATURES`
+    // as `vhd` (agrees -> `Unknown`), a fixed one is binary (guard's `reads_as_text` false ->
+    // `Unknown`); both route by name -> `[peazip]`.
     assert_eq!(
         classified("image.vhd", b"conectix\x00\x00\x00\x00"),
         Content::Unknown,
@@ -458,15 +442,15 @@ fn a_name_a_language_and_a_format_share_is_settled_by_the_head() {
         "and a fixed one's head is not text"
     );
 
-    // A DIF spreadsheet, under the name the video list reads as a DV stream.
+    // DIF spreadsheet under the video list's DV name: text head -> GUARDS -> Kind(Libre).
     assert_eq!(
         classified("sheet.dif", b"TABLE\n0,1\n\"sheet\"\nVECTORS\n"),
         Content::Kind(PreviewType::Libre),
         "a spreadsheet is the render engine's, whatever the video list says of the name"
     );
 
-    // And a stream under it: the DV header the signature table answers, which is asked before
-    // any name is, so the video list's answer — the one the name order gives — still stands.
+    // DV stream: `signatures::SIGNATURES` names it `dv`/`dif` (asked before any name); own `dif`
+    // agrees -> `Unknown`, list order -> `Videos`.
     assert_eq!(
         classified("tape.dif", &[0x1F, 0x07, 0x00, 0x3F]),
         Content::Unknown,
@@ -474,11 +458,9 @@ fn a_name_a_language_and_a_format_share_is_settled_by_the_head() {
     );
 }
 
-/// What the tables make of the files in a folder, asked the way a hover asks it —
-/// through the reader, the setting and the cache rather than the rule alone. The
-/// fixtures are the caller's: `RHP_CONTENT_PROBE` names a folder of real files, one of
-/// every format the lists carry and a few named as another kind, which is the check
-/// no table of its own can make.
+/// Ignored integration probe of real fixtures: `RHP_CONTENT_PROBE` names a folder (expected: one
+/// file per listed format plus a few renamed to another kind); prints `of(&path, &config)` for
+/// each, exercising `Probe::read`, `CONFIG`'s lists and `ANSWERS` rather than `classify` alone.
 #[test]
 #[ignore = "reads the files named in RHP_CONTENT_PROBE"]
 fn content_probe() {

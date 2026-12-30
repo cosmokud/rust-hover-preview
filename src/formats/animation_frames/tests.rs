@@ -1,10 +1,10 @@
-//! The walks the timeline is read by, on the smallest containers that can say what
-//! they are — and on ones that say nothing at all.
+//! Container-walk tests for `src/formats/animation_frames.rs`: minimal GIF/APNG/WebP byte
+//! fixtures and `FrameTimeline` share/index behavior.
 
 use super::*;
 
-/// A GIF header, a logical screen descriptor of `packed`, and the global colour table
-/// the packed byte asks for.
+/// GIF89a header + 2x2 logical screen descriptor carrying `packed` + global colour table when
+/// bit 7 is set.
 fn gif_head(packed: u8) -> Vec<u8> {
     let mut bytes = b"GIF89a".to_vec();
     bytes.extend_from_slice(&[0x02, 0x00, 0x02, 0x00]);
@@ -16,7 +16,8 @@ fn gif_head(packed: u8) -> Vec<u8> {
     bytes
 }
 
-/// A GIF frame: its descriptor, the LZW minimum code size, and one empty sub-block run.
+/// One GIF image descriptor (0x2C, 2x2, origin 0,0) + LZW min code size 2 + empty sub-block
+/// terminator; optional local colour table when `with_local_table`.
 fn gif_frame(with_local_table: bool) -> Vec<u8> {
     let packed = if with_local_table { 0x81 } else { 0x00 };
     let mut bytes = vec![0x2C, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, packed];
@@ -27,7 +28,7 @@ fn gif_frame(with_local_table: bool) -> Vec<u8> {
     bytes
 }
 
-/// A GIF graphic control extension holding `hundredths` hundredths of a second.
+/// GIF graphic control extension (`0x21 0xF9`, block size 4) with delay in hundredths.
 fn gif_delay(hundredths: u16) -> Vec<u8> {
     vec![
         0x21,
@@ -41,7 +42,8 @@ fn gif_delay(hundredths: u16) -> Vec<u8> {
     ]
 }
 
-/// A PNG signature and the `acTL` that makes it an animation of `frames`.
+/// PNG signature + IHDR (2x2, 8-bit RGBA) + `acTL` declaring `frames` (the walk does not read
+/// `acTL`).
 fn apng_head(frames: u32) -> Vec<u8> {
     let mut bytes = PNG_SIGNATURE.to_vec();
     bytes.extend_from_slice(&13u32.to_be_bytes());
@@ -57,7 +59,8 @@ fn apng_head(frames: u32) -> Vec<u8> {
     bytes
 }
 
-/// An APNG frame control chunk holding `numerator`/`denominator` of a second.
+/// APNG `fcTL` chunk: 26-byte body (20 zero bytes, delay_num/delay_den BE, dispose/blend 0) + zero
+/// CRC.
 fn apng_frame_control(numerator: u16, denominator: u16) -> Vec<u8> {
     let mut body = vec![0u8; 20];
     body.extend_from_slice(&numerator.to_be_bytes());
@@ -71,7 +74,8 @@ fn apng_frame_control(numerator: u16, denominator: u16) -> Vec<u8> {
     bytes
 }
 
-/// A RIFF WebP front, and the chunks behind it.
+/// RIFF/WEBP container wrapping chunks (4-byte fourcc, u32 LE length, payload, pad byte when
+/// odd).
 fn webp_with(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut body = b"WEBP".to_vec();
     for (kind, body_bytes) in chunks {
@@ -88,7 +92,8 @@ fn webp_with(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     bytes
 }
 
-/// An `ANMF` frame chunk lasting `milliseconds`.
+/// `ANMF` payload: 16-byte header with 24-bit LE duration at offset 12 + 3 zero bytes; 19 bytes
+/// total.
 fn webp_frame(milliseconds: u32) -> Vec<u8> {
     let mut body = vec![0u8; 12];
     body.extend_from_slice(&milliseconds.to_le_bytes()[..3]);
@@ -96,7 +101,7 @@ fn webp_frame(milliseconds: u32) -> Vec<u8> {
     body
 }
 
-/// A timeline built from delays, which is what every walk below answers with.
+/// `FrameTimeline::new` wrapper for tests.
 fn timeline_of(delays: &[u32]) -> FrameTimeline {
     FrameTimeline::new(delays.to_vec())
 }
@@ -134,9 +139,8 @@ fn a_frame_the_file_holds_long_is_the_one_a_late_share_lands_on() {
         2,
         "and the end of it is the last"
     );
-    // A share is read as a second of the file's own time: half way through a file whose
-    // last frame holds two of its two and a fifth seconds is inside that last frame, and
-    // not the middle frame a count of frames would name.
+    // Share maps to file time, not frame count: 50% of the 2.2 s run is 1.1 s, inside the
+    // 2000 ms last frame (starts 0 / 100 / 200 ms).
     assert_eq!(timeline.index_at_seconds(0.05), 0);
     assert_eq!(timeline.index_at_seconds(0.15), 1);
     assert_eq!(timeline.index_at_seconds(1.0), 2);
@@ -205,7 +209,8 @@ fn an_apng_reports_the_delays_its_frame_controls_carry() {
 fn a_container_that_runs_out_mid_block_answers_nothing_rather_half_a_timeline() {
     let mut gif = gif_head(0x81);
     gif.extend(gif_delay(10));
-    // A descriptor whose local colour table is declared but whose bytes are not there.
+    // Descriptor declares a 768-byte local colour table (packed 0x87) with no bytes behind it:
+    // the walk runs past EOF and returns None rather than a partial timeline.
     gif.extend_from_slice(&[0x2C, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x87]);
     assert_eq!(
         gif_delays(&gif),
@@ -218,11 +223,14 @@ fn a_container_that_runs_out_mid_block_answers_nothing_rather_half_a_timeline() 
 fn a_still_picture_has_no_timeline_at_all() {
     let plain = webp_with(&[(b"VP8 ", vec![0u8; 8])]);
 
+    // The walk itself answers `Some(vec![])` for a still WebP (no `ANMF`); `read_timeline`
+    // turns an empty delay list into `None`.
     assert_eq!(
         webp_delays(&plain),
         Some(Vec::new()),
         "no frame chunks, and no frames to drag a bar across"
     );
+    // Empty timeline: 0 frames, `rate()` fallback 1.0 (not infinity).
     assert!(
         timeline_of(&[]).frames() == 0 && timeline_of(&[]).rate() <= 1.0,
         "and a timeline of nothing is not a rate of infinity"

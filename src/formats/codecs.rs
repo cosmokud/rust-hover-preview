@@ -1,25 +1,24 @@
-//! What this machine has: every engine and every codec extension a preview leans on.
+//! Machine capability probes behind the tray `Components` rows and preview routing.
 //!
-//! The answers the machine's own media stack gives — the decoders a video or sound
-//! format is played by, and the picture codecs an image format is opened with — are
-//! asked once a process and kept below, because what they answer is what the machine
-//! *is*: a codec extension installed while the app is running shows up at the next
-//! restart, the way every other machine-answer does. The answers asked again are the
-//! players' own (see [`refresh`]), because a machine that has just been given one is
-//! one that should start using it at the next opening of the menu rather than at the
-//! next restart. And the question of whether a document's own application is
-//! installed is asked per hover as well: it is what decides where an Office document's
-//! page comes from, whether from Office or from the render engine beside it (see
-//! `office_formats::app_installed`). It is a registry read like every other probe
-//! here, cheap enough to be asked per hover, and asking it again is also what lets an
-//! application installed while the app is running be used by the next hover rather
-//! than by the next restart.
+//! CACHING:
+//! - Process-lifetime, never cleared by [`refresh`]: `MEDIA_FOUNDATION` (`MFStartup` result) and
+//!   `PROBED_CODECS` (WIC/MFT decoder enumerations; a codec extension installed while the app
+//!   runs reads installed only after a restart).
+//! - Keyed by configured path, cleared by [`refresh`]: `FFPLAY`, `FFPROBE`, `MPV`, `NORMALIZE`.
+//! - Per-call registry reads: `prog_id_installed` (Office apps; asked per hover through
+//!   `src/formats/office_formats.rs::app_installed`) and `winrt_class_registered` (PDF engine).
+//! - `INSTALLED` (`note_installed`): winget package ids completed this run; never cleared.
 //!
-//! Nothing here starts anything. An Office engine is asked for by its ProgID, which is a
-//! registry read rather than a process; a decoder is asked for by enumerating what is
-//! registered rather than by decoding; a browser is asked for through the loader's own
-//! version query. A probe that started a program would cost more than the answer is worth,
-//! and the one for Office would leave an application running behind a menu.
+//! CONTRACT: nothing in this module spawns a process. Presence checks are registry reads
+//! (`CLSIDFromProgID`, HKLM `ActivatableClassId`), `MFTEnumEx` / WIC enumeration, the WebView2
+//! loader version query (`src/engines/webview_preview/api.rs::runtime_version`) and `is_file`
+//! checks in known folders (`find_program`, `winget`). Starting a program to ask whether it
+//! exists is rejected (see `find_program`).
+//! XREF: callers `src/shell/tray/submenus.rs::append_codecs_menu`,
+//! `src/config/config/setting_types.rs::VideoEngine::installed`,
+//! `src/formats/routing/readers.rs::readers_for`.
+//! FFmpeg switch: truthy `RHP_DISABLE_FFMPEG` / `DISABLE_FFMPEG` makes every FFmpeg probe false
+//! (see `ffmpeg_disabled`); mpv is unaffected.
 
 use crate::config::config::{AppConfig, OfficeEngine};
 use once_cell::sync::Lazy;
@@ -49,61 +48,56 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
 };
 
-/// The player FFmpeg is recognized by. One probe answers for the whole install: `ffplay`,
-/// `ffprobe` and `ffmpeg` arrive together, and the player is the one whose absence a
-/// video preview has to answer for.
-///
-/// Not quite together: a build can ship `ffprobe` and `ffmpeg` and no `ffplay` at all, so a
-/// question about what a file holds is asked of [`ffprobe_available`] rather than of this one
-/// (see `ffprobe_audio_track`).
+/// FFmpeg player executable name (`ffplay.exe`); player half of the FFmpeg probes.
+/// GOTCHA: builds can ship `ffprobe.exe`/`ffmpeg.exe` without `ffplay.exe`; file-content questions
+/// are gated on [`ffprobe_available`] instead (see `src/ui/preview_window/audio_engine.rs::ffprobe_audio_track`).
 const FFPLAY_NAME: &str = "ffplay.exe";
 
-/// The probe FFmpeg is recognized by, where the question is about the file rather than about
-/// playing it: a sound's card is drawn from this program's report, and it is on the machine
-/// whether or not the player beside it is (see [`ffprobe_available`]).
+/// FFmpeg probe executable name (`ffprobe.exe`); answers file-content questions (sound card
+/// facts in `src/ui/preview_window/audio_engine.rs::ffprobe_audio_track`, video header in
+/// `src/ui/preview_window/video_probe.rs::probe_video_header`).
+/// CONTRACT: gated by [`ffprobe_available`], independent of `ffplay.exe` presence.
 const FFPROBE_NAME: &str = "ffprobe.exe";
 
-/// And the program a sound's loudness is measured by: the other name normalization asks for, since
-/// the install the player comes from is the install the meter comes from (see
-/// `normalize_available`).
+/// FFmpeg meter executable name (`ffmpeg.exe`): loudness measurement (`ebur128` pass in
+/// `src/ui/preview_window/audio_engine.rs::measure_audio_loudness`), subtitle extraction and
+/// cropdetect. Normalization requires this name and `FFPLAY_NAME` (see `normalize_available`).
 const FFMPEG_NAME: &str = "ffmpeg.exe";
 
-/// The player mpv is recognized by, and the whole of what is looked for: mpv is an install of
-/// its own rather than a part of FFmpeg's, so nothing else of its own is asked the way `ffplay`
-/// asks for the whole of FFmpeg's (see `mpv_installs`).
+/// mpv executable name (`mpv.exe`); the only file looked for per install (see `mpv_installs`).
+/// mpv is a standalone install, not part of FFmpeg's trio.
 const MPV_NAME: &str = "mpv.exe";
 
-/// The WinRT class the Windows PDF engine is activated through. What is asked of it is
-/// whether it is registered at all, which is what the system itself answers activation
-/// from: the class is opened with a stream rather than with nothing, so there is no
-/// cheaper way to ask it something.
+/// HKLM `ActivatableClassId` key path for WinRT `Windows.Data.Pdf.PdfDocument`.
+/// `winrt_class_registered` checks this key exists; the class itself activates only from a stream
+/// (`PdfDocument::LoadFromStreamAsync`, `src/readers/pdf_preview.rs::open_document`), so the key
+/// check is the cheapest presence probe.
 const PDF_ENGINE_CLASS: &str =
     r"SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Data.Pdf.PdfDocument";
 
-/// The MIME types a codec extension claims a picture format under. A component that
-/// reports one of these is the extension being installed, which is the same question the
-/// decoder answers when it is handed a file of that kind.
+/// HEIF MIME claims (`image/heic`, `image/heif`); `AVIF_MIME_TYPES`, `JXL_MIME_TYPES` and
+/// `WEBP_MIME_TYPES` beside it are the same kind of claim for their formats (`image_codec`).
+/// GOTCHA: `ProbedCodec::Image` keys only on the first entry of each set; keep first entries unique.
 const HEIF_MIME_TYPES: &[&str] = &["image/heic", "image/heif"];
 const AVIF_MIME_TYPES: &[&str] = &["image/avif"];
 const JXL_MIME_TYPES: &[&str] = &["image/jxl"];
 const WEBP_MIME_TYPES: &[&str] = &["image/webp"];
 
-/// The names the Raw Image Extension claims its decoders under. The extension answers for the
-/// extensions of a file rather than for one MIME type per camera — a `.nef` and a `.cr3` are the
-/// same decoder to it — so a raw is asked about by the names the raws in `[image]` are written
-/// with, which is the list the picture codec's own file-extension answer is matched against.
+/// Camera-raw extensions probed against the Raw Image Extension (`image_codec_extension`).
+/// Fixed sorted list, not read from config: every raw in
+/// `src/formats/lists/built_ins.rs::DEFAULT_IMAGE_EXTENSIONS` plus `mdc` (default `[magick]` only).
 const RAW_EXTENSIONS: &[&str] = &[
     "3fr", "ari", "arq", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "k25",
     "kdc", "mdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl",
     "sr2", "srf", "srw", "x3f",
 ];
 
-/// Whether a name is one of the camera raws, by its extension alone.
-///
-/// The picture path asks this to tell a codec's quiet failure from a picture of the
-/// dark: a raw developed to an all-black frame is a decode that failed, and the engine
-/// behind the reader is owed its turn. It is the same list the Raw Image Extension is
-/// asked about by, so a name that is a raw here is a raw there.
+/// Whether `path`'s extension (ASCII case-insensitive) is in `RAW_EXTENSIONS`; name-only, no read.
+/// Callers: `src/ui/preview_window/load.rs::picture_from_codec` rejects an all-black raw decode
+/// (`src/formats/metadata.rs::is_black`) so the next reader gets its turn;
+/// `src/formats/magick_formats.rs::codec_frame_is_a_thumbnail`;
+/// `src/readers/raw_preview.rs::{developed_preview, dimensions}`.
+/// CONTRACT: same list `images()` asks the Raw Image Extension about.
 pub(crate) fn is_raw_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -111,8 +105,9 @@ pub(crate) fn is_raw_extension(path: &Path) -> bool {
         .is_some_and(|extension| RAW_EXTENSIONS.contains(&extension.as_str()))
 }
 
-/// What a decoder may be registered as. The transcode-only and post-process flags are
-/// left out: neither is a decoder a preview could play a file through.
+/// MFT enum flags for decoder probes: sync + async + hardware + local MFTs.
+/// Omits `MFT_ENUM_FLAG_TRANSCODE_ONLY` (transcoders are not playback decoders),
+/// `MFT_ENUM_FLAG_FIELDOFUSE` (field-of-use/DRM-restricted) and sort/untrusted flags.
 const DECODER_ENUM_FLAGS: MFT_ENUM_FLAG = MFT_ENUM_FLAG(
     MFT_ENUM_FLAG_SYNCMFT.0
         | MFT_ENUM_FLAG_ASYNCMFT.0
@@ -120,28 +115,25 @@ const DECODER_ENUM_FLAGS: MFT_ENUM_FLAG = MFT_ENUM_FLAG(
         | MFT_ENUM_FLAG_LOCALMFT.0,
 );
 
-/// Where each thing a machine can be missing is got from: the pages the README names for them,
-/// kept beside the rows so that picking one opens exactly what the README tells a user to
-/// install rather than a search for it.
-///
-/// The `apps.microsoft.com` ones are the Store's own pages and are opened as pages: what a row
-/// hands over is a link, and what answers it is the browser the user already has.
+/// Install pages for missing components, opened when a `Components` row is picked
+/// (`src/shell/tray/submenus.rs::open_codec_page`: confirm dialog, then `open_link`).
+/// CONTRACT: URLs match the README's download links; `apps.microsoft.com` entries are Microsoft
+/// Store pages opened in the user's browser.
 const FFMPEG_PAGE: &str = "https://ffmpeg.org/download.html";
-/// mpv's own installation page, which is what the README names for it too. mpv publishes no
-/// installer of its own — every Windows build on that page is an unofficial third-party one, as
-/// the page says — so this is the page that lists them rather than a download of mpv's own.
+/// mpv installation page (README's link): lists third-party Windows builds because mpv ships no
+/// official Windows installer.
 const MPV_PAGE: &str = "https://mpv.io/installation/";
 const MPEG2_PAGE: &str = "https://apps.microsoft.com/detail/9N95Q1ZZPMH4";
 const HEVC_PAGE: &str = "https://apps.microsoft.com/detail/9N4WGH0Z6VHQ";
 const VP9_PAGE: &str = "https://apps.microsoft.com/detail/9N4D0MSMP0PT";
 const AV1_PAGE: &str = "https://apps.microsoft.com/detail/9MVZQVXJBQ9V";
-/// The one package that carries both halves of the Ogg family: Theora for a video and Vorbis
-/// and Opus for a sound are the same extension, which is why the rows for all three name it.
+/// Web Media Extensions (Store): one package carrying the Ogg family, Theora (video) plus Vorbis
+/// and Opus (audio); linked by both the Theora and Vorbis & Opus rows.
 const THEORA_PAGE: &str = "https://apps.microsoft.com/detail/9N5TDP8VCMHS";
 const HEIF_PAGE: &str = "https://apps.microsoft.com/detail/9PMMSR1CGPWG";
 const JXL_PAGE: &str = "https://apps.microsoft.com/detail/9MZPRTH5C0TB";
 const WEBP_PAGE: &str = "https://apps.microsoft.com/detail/9PG2DK419DRG";
-/// The one Store package that decodes every camera raw, from `3fr` to `x3f`.
+/// Raw Image Extension (Store): decodes every camera raw in `RAW_EXTENSIONS`.
 const RAW_PAGE: &str = "https://apps.microsoft.com/detail/9NCTDW2W1BH8";
 const LIBREOFFICE_PAGE: &str = "https://www.libreoffice.org/download/";
 const WORDCRAFT_PAGE: &str = "https://getartcraft.com/apps/wordcraft";
@@ -150,15 +142,13 @@ const DECK_CRAFT_PAGE: &str = "https://getartcraft.com/apps/deckcraft";
 const IMAGEMAGICK_PAGE: &str = "https://imagemagick.org/download/";
 const PEAZIP_PAGE: &str = "https://peazip.github.io/peazip-64bit.html";
 const CALIBRE_PAGE: &str = "https://calibre-ebook.com/download_windows";
-/// f3d's releases page, which is where its Windows installer is downloaded from rather than a
-/// download page of its own.
+/// f3d GitHub releases page (README's download link; no separate download page).
 const F3D_PAGE: &str = "https://github.com/f3d-app/f3d/releases";
 
-/// The `winget` package id of each engine this app can install itself, kept beside the pages for
-/// the same reason those are: one table says where a missing engine is got from, along both roads
-/// a row offers — the page a browser opens, and the install a background `winget` runs. A Store
-/// package has no id here: installing one needs the Store's own context, which this app has no way
-/// to stand in for.
+/// `winget` package ids for engines this app can install, paired with the install pages.
+/// CONTRACT: only engines with an id appear in `installable()` / `Components -> Install`
+/// (`src/shell/tray/submenus.rs::append_install_menu`); Store codecs and Windows components use
+/// `None` and stay page-only rows.
 const MPV_WINGET: &str = "shinchiro.mpv";
 const FFMPEG_WINGET: &str = "Gyan.FFmpeg";
 const LIBREOFFICE_WINGET: &str = "TheDocumentFoundation.LibreOffice";
@@ -170,36 +160,33 @@ const PEAZIP_WINGET: &str = "Giorgiotani.Peazip";
 const CALIBRE_WINGET: &str = "calibre.calibre";
 const F3D_WINGET: &str = "f3d-app.f3d";
 
-/// One row of the tray's `Components` submenu: what the engine or codec is called, whether this
-/// machine has it, and where it is got from where it does not.
+/// One row of the tray `Components` submenu: label, availability on this machine and install
+/// sources. Built fresh by `video`/`audio`/`images`/`engines` on each menu build.
 pub struct Row {
     pub name: &'static str,
     pub available: bool,
-    /// Where a row this machine does not have is got from: the page the README names for it,
-    /// opened in the browser when the row is picked. `None` where there is nowhere to send
-    /// anyone — a component Windows ships, and an application this app cannot point at — and,
-    /// for the two picture formats that arrive in two packages, the page of whichever package
-    /// this machine is missing.
+    /// Install page for a missing component, opened in the browser when the row is picked
+    /// (`src/shell/tray/submenus.rs::open_codec_page`).
+    /// CONTRACT: `None` = Windows component or non-downloadable app (row greyed, unpickable while
+    /// missing). For two-package picture formats (HEIF, AVIF) holds whichever package is missing.
     pub link: Option<&'static str>,
-    /// The `winget` package that installs it, where this app knows of one: what the `Components →
-    /// Install` submenu offers, and the only rows that submenu lists. `None` for a codec or a
-    /// component this app cannot install itself — the Store's extensions and Windows' own parts
-    /// alike.
+    /// `winget` package id; `Some` = installable via `Components -> Install`
+    /// (`src/shell/tray/submenus.rs::append_install_menu` lists only rows with `winget` set and
+    /// `!available`). `None` for Store extensions and Windows-shipped components.
     pub winget: Option<&'static str>,
 }
 
-/// The engines and the codecs a video preview leans on.
-///
-/// H.264, MPEG-4 and WMV are what Windows 11 decodes out of the box, and they are listed
-/// so that the rows under them read as what they are: what a machine usually has to be
-/// given. Those four are the Microsoft Store's free video extensions, one package each.
+/// Rows for the tray `Components` video group.
+/// ORDER: engine rows first (MPV, FFmpeg (ffplay), Windows Media Foundation), then codecs:
+/// built-in H.264 and MPEG-4/WMV (`link: None`), then the five Microsoft Store extension rows
+/// MPEG-2, HEVC, VP9, AV1, Theora/Ogg with one page each.
+/// INVARIANT: MPV precedes FFmpeg because `Best` prefers mpv when installed
+/// (`src/ui/preview_window/video_hw.rs::VIDEO_ENGINES`, `resolve_video_engine`).
 pub fn video() -> Vec<Row> {
     vec![
-        // The third player a video can be played by, listed above FFmpeg's because it is the one
-        // `Best` prefers where it is installed (see `video_hw::VIDEO_ENGINES`). It is an install
-        // of its own rather than a part of FFmpeg's, and the page it names is mpv's own
-        // installation page — the place the Windows builds are listed, since mpv ships no
-        // installer itself (see `MPV_PAGE`).
+        // INVARIANT: mpv precedes FFmpeg because `Best` prefers mpv when installed (see
+        // `src/ui/preview_window/video_hw.rs::VIDEO_ENGINES`). Standalone install; page is its
+        // installation page (`MPV_PAGE`).
         Row {
             name: "MPV",
             available: mpv_available() || installed_by_winget(MPV_WINGET),
@@ -224,8 +211,8 @@ pub fn video() -> Vec<Row> {
             link: None,
             winget: None,
         },
-        // One row for the two, because one decoder answers for both: Windows' MPEG-4
-        // Part 2 decoder is what plays a DivX or Xvid file as well.
+        // One row for both: Windows' MPEG-4 Part 2 decoder also plays DivX/Xvid; passes if either
+        // `MFVideoFormat_MP4V` or `MFVideoFormat_WMV3` has a decoder, and both are built into Windows 11.
         Row {
             name: "MPEG-4 / WMV",
             available: video_decoder(&MFVideoFormat_MP4V) || video_decoder(&MFVideoFormat_WMV3),
@@ -265,18 +252,17 @@ pub fn video() -> Vec<Row> {
     ]
 }
 
-/// The engines and the codecs a sound preview leans on.
-///
-/// The same shape as the video list above it: what Windows decodes out of the box is listed
-/// first, and what a machine usually has to be given after it. The decoders are asked of the
-/// machine rather than told to it — one package carries the whole Ogg family, and FFmpeg is
-/// what plays everything neither it nor Windows reads — and the rows are the codecs a file is
-/// most likely to hold, not every format the list of sound names has an entry for.
-///
-/// The one row that is not a decoder is the engine Windows has, which is what plays a sound
-/// where a decoder above it reaches one, and which is what a hover on such a file is played
-/// by: a machine with no Media Foundation at all is a machine whose sounds are played by
-/// FFmpeg or not at all.
+/// Rows for the tray `Components` audio group.
+/// ORDER: engine rows first (FFmpeg (ffplay) with `FFMPEG_WINGET`, Windows Media Foundation),
+/// then decoder rows: MP3, AAC/M4A, WMA, FLAC, ALAC, Vorbis & Opus (Ogg), Dolby Digital (AC-3), DTS.
+/// CONTRACT: rows OR their MF decoder probes (`AAC || ADTS`, `WMA V8 || V9 || Lossless`,
+/// `Vorbis || Opus`); only the Vorbis & Opus row links a Store page (`THEORA_PAGE`), and the
+/// FFmpeg row is the only winget-installable audio row. Rows cover common codecs, not every
+/// `[audio]` extension; available decoders vary by OS build (README: Windows 11 24H2 dropped
+/// AC-3/E-AC-3).
+/// Playback: `src/ui/preview_window/audio_engine.rs::probe_audio_track_briefly` tries Media
+/// Foundation (`src/readers/video_player.rs::audio_probe`, `Player::Native`) first, then FFmpeg's
+/// ffprobe/ffplay (`ffprobe_audio_track`, `Player::Ffmpeg`).
 pub fn audio() -> Vec<Row> {
     vec![
         Row {
@@ -297,15 +283,15 @@ pub fn audio() -> Vec<Row> {
             link: None,
             winget: None,
         },
-        // One row for the two spellings of AAC, because one decoder answers for both: an
-        // `.aac` file is the raw stream and an `.m4a` the same codec in a container.
+        // One row for both AAC spellings: `MFAudioFormat_AAC` (`.m4a`/MP4) and `MFAudioFormat_ADTS`
+        // (raw `.aac` stream); available if either decoder is registered.
         Row {
             name: "AAC / M4A",
             available: audio_decoder(&MFAudioFormat_AAC) || audio_decoder(&MFAudioFormat_ADTS),
             link: None,
             winget: None,
         },
-        // And one for the WMA family, whose three decoders are one format to a person.
+        // One row for the WMA family: V8, V9 and Lossless decoders; available if any is registered.
         Row {
             name: "WMA",
             available: audio_decoder(&MFAudioFormat_WMAudioV8)
@@ -326,9 +312,8 @@ pub fn audio() -> Vec<Row> {
             link: None,
             winget: None,
         },
-        // The one row here that is a package rather than something Windows ships: Vorbis and
-        // Opus are the Ogg family's audio half, and the extension that carries Theora carries
-        // them (see `THEORA_PAGE`).
+        // Ogg-family audio: available if Vorbis or Opus decoder is registered. Web Media Extensions
+        // carries this family beside Theora (see `THEORA_PAGE`).
         Row {
             name: "Vorbis & Opus (Ogg)",
             available: audio_decoder(&MFAudioFormat_Vorbis) || audio_decoder(&MFAudioFormat_Opus),
@@ -350,18 +335,18 @@ pub fn audio() -> Vec<Row> {
     ]
 }
 
-/// The picture formats this app has no decoder of its own for — the ones a codec
-/// extension is needed for.
+/// Rows for the tray `Components` picture group (formats needing a Windows codec extension).
+/// CONTRACT:
+/// - HEIF (HEIC): `image_codec(HEIF_MIME_TYPES) && video_decoder(HEVC)`; link HEIF page when the
+///   container is missing, else HEVC page.
+/// - AVIF: `image_codec(AVIF_MIME_TYPES) || (image_codec(HEIF_MIME_TYPES) && video_decoder(AV1))`;
+///   link HEIF page when the container is missing, else AV1 page.
+/// - JPEG XL: `image_codec(JXL_MIME_TYPES)`; WebP: `image_codec(WEBP_MIME_TYPES)`; Camera Raw:
+///   `image_codec_extension(RAW_EXTENSIONS)`.
 ///
-/// A `.heic` and an `.avif` are both a HEIF container, so both need the HEIF extension;
-/// what the two do not share is the compression inside it — HEVC for one, AV1 for the
-/// other — which is why each asks for the container *and* its own decoder. It is the
-/// two-package answer the README gives, asked of the machine rather than told to it.
-///
-/// WebP and the camera raws are the two rows the README calls optional, and the two the app
-/// could preview without: a still WebP is decoded by the libwebp in the binary and a raw by an
-/// installed ImageMagick. They are rows all the same, because a row is a fact about the machine
-/// rather than about the app, and a missing one carries the page its extension is installed from.
+/// WHY WebP and Camera Raw rows exist though both are optional per README: a row is a fact about
+/// the machine; bundled libwebp decodes still WebP (`src/readers/webp_image.rs`) and ImageMagick
+/// develops raws (`src/engines/imagemagick_render.rs::available`) when the extension is absent.
 pub fn images() -> Vec<Row> {
     let heif = image_codec(HEIF_MIME_TYPES);
     let hevc = video_decoder(&MFVideoFormat_HEVC);
@@ -376,10 +361,8 @@ pub fn images() -> Vec<Row> {
         Row {
             name: "HEIF (HEIC)",
             available: heif_available,
-            // Two packages carry this format — the container and the compression inside it —
-            // and a row opens one page, so what is offered is the page for whichever of the
-            // two is missing: the container's extension where there is no container, and the
-            // codec's where only the codec is gone.
+            // Two packages (HEIF container + HEVC decoder); a row opens one page, so offer the missing
+            // one: HEIF page when `heif` is false, else HEVC page.
             link: if heif_available {
                 None
             } else if !heif {
@@ -392,7 +375,8 @@ pub fn images() -> Vec<Row> {
         Row {
             name: "AVIF",
             available: avif_available,
-            // The same two-package answer as the row above, with AV1 in the codec's place.
+            // Same two-package rule with AV1 as the codec package; a direct `image/avif` claim satisfies
+            // availability without `heif`.
             link: if avif_available {
                 None
             } else if !heif {
@@ -408,22 +392,18 @@ pub fn images() -> Vec<Row> {
             link: Some(JXL_PAGE),
             winget: None,
         },
-        // The one picture here this app could show without any codec at all: it carries its
-        // own libwebp, which plays an animated one and decodes a still one where the codec is
-        // missing. The row still asks the machine rather than answering for itself, because
-        // what the group is a list of is what the machine has — and the README names the
-        // extension as optional, which is what a missing row's page says (see `WEBP_PAGE`).
+        // Optional per README: bundled libwebp decodes still WebP (`src/readers/webp_image.rs`) and
+        // plays animated WebP, but the row reports only what Windows has (`image_codec`). Missing row
+        // offers the WebP Image Extension page (`WEBP_PAGE`).
         Row {
             name: "WebP",
             available: webp,
             link: Some(WEBP_PAGE),
             winget: None,
         },
-        // One row for every camera raw, because one package decodes them all: the Raw Image
-        // Extension answers for the whole list from `3fr` to `x3f`. Like WebP it is optional —
-        // an installed ImageMagick develops a raw without it, and is the reader the app leans
-        // on where the codec is missing (see `imagemagick_render`) — and a row that is missing
-        // is offered the page the extension is installed from.
+        // One row for all camera raws (one Raw Image Extension package decodes them all,
+        // `RAW_EXTENSIONS`). Optional per README: ImageMagick develops a raw when the extension is
+        // absent (`src/engines/imagemagick_render.rs::available`); missing row offers `RAW_PAGE`.
         Row {
             name: "Camera Raw (3FR\u{2013}X3F)",
             available: raw,
@@ -433,9 +413,11 @@ pub fn images() -> Vec<Row> {
     ]
 }
 
-/// The engines a preview leans on rather than a codec: the ones that draw a document, a
-/// specimen or a page, the one that develops a picture, and the ones that draw a page of a
-/// document Office owns.
+/// Rows for the tray `Components` engine group: WebView2 Runtime, LibreOffice, the ArtCraft CLIs
+/// (WordCraft/GridCraft/DeckCraft), ImageMagick, PeaZip, Calibre, f3d, the three Microsoft Office
+/// applications (ProgID registry) and the Windows PDF Engine (WinRT class registry).
+/// CONTRACT: winget-installable rows OR `installed_by_winget` into `available`; rows with
+/// `link: None` (WebView2, Office apps, PDF engine) cannot be picked while missing.
 pub fn engines() -> Vec<Row> {
     vec![
         Row {
@@ -493,17 +475,17 @@ pub fn engines() -> Vec<Row> {
             link: Some(CALIBRE_PAGE),
             winget: Some(CALIBRE_WINGET),
         },
-        // f3d is the engine whose answer is cached apart from the configuration, and the one cache
-        // `refresh` clears: an install from this menu is a program the next hover draws with rather
-        // than one the next start finds (see `f3d_render::installations`).
+        // f3d caches its installation probes in `INSTALLATIONS` and is the only engine cache
+        // `refresh` clears (`src/formats/f3d_render.rs::refresh`), so a winget install is picked up
+        // by the next menu/hover without restart.
         Row {
             name: "f3d",
             available: crate::formats::f3d_render::available() || installed_by_winget(F3D_WINGET),
             link: Some(F3D_PAGE),
             winget: Some(F3D_WINGET),
         },
-        // The Office applications are the one group here with no page to open: they are not
-        // free downloads, so a row that is missing one stays a row that cannot be picked.
+        // Office apps: no page (not free downloads) and no winget id; a missing row is greyed and
+        // unpickable, like WebView2 Runtime and Windows PDF Engine.
         Row {
             name: "Microsoft Word",
             available: prog_id_installed("Word.Application"),
@@ -531,14 +513,16 @@ pub fn engines() -> Vec<Row> {
     ]
 }
 
-/// Ask again, which is what the tray's menu build does before it lists the answers.
-///
-/// The answers that are cleared are the players' own — FFmpeg's player and the meter and the
-/// player a sound's loudness is measured and applied with, and mpv — because they are asked on
-/// every video hover and every sound hover, and a hover must not go looking through the `PATH`
-/// for them: opening the menu is what lets a machine that has just been given one of them use
-/// it, rather than a restart. Every other probe is answered from the answers the process keeps
-/// (see `ProbedCodec`), or read from the registry as it is asked.
+/// Clear the between-hover player caches, then f3d's installation cache.
+/// Clears: `FFPLAY`, `FFPROBE`, `MPV`, `NORMALIZE` and `src/formats/f3d_render.rs::refresh`.
+/// WHY: those probes scan app folder, `PATH` and install dirs on every ask, so answers are cached
+/// to keep hovers off `PATH`; clearing at tray menu build
+/// (`src/shell/tray/menus.rs::populate_context_menu`), winget completion
+/// (`src/app/winget.rs::started`) and config load/reload
+/// (`src/config/config/settings_io.rs::reset_engine_choices`) lets a newly installed player work
+/// without a restart.
+/// CONTRACT: does NOT clear `PROBED_CODECS`, `MEDIA_FOUNDATION` or `INSTALLED`; codec/driver
+/// changes apply at next process start.
 pub fn refresh() {
     if let Ok(mut cached) = FFPLAY.lock() {
         *cached = None;
@@ -559,10 +543,12 @@ pub fn refresh() {
     crate::formats::f3d_render::refresh();
 }
 
-/// Whether the FFMPEG engine is deliberately turned off via environment variable.
-///
-/// Checked via `RHP_DISABLE_FFMPEG` or `DISABLE_FFMPEG`. Accepts truthy values:
-/// `1`, `true`, `yes`, `on`. Used for diagnosis to force fallback to native or alternative engines.
+/// Whether FFmpeg is disabled through `RHP_DISABLE_FFMPEG` or `DISABLE_FFMPEG`.
+/// UNIT: value is trimmed and ASCII-lowercased; truthy = `1`, `true`, `yes`, `on`.
+/// CONTRACT: checked before each cache in `ffplay_available_for`, `ffprobe_available_for` and
+/// `normalize_available_for`, and at entry of `ffmpeg_named_program`/`find_program` (FFmpeg's
+/// three names) and `src/ui/preview_window/subtitle_files.rs::copy_out`; env changes apply
+/// without [`refresh`]. mpv is unaffected.
 pub fn ffmpeg_disabled() -> bool {
     let is_truthy = |var: &str| {
         std::env::var(var)
@@ -576,15 +562,15 @@ pub fn ffmpeg_disabled() -> bool {
     is_truthy("RHP_DISABLE_FFMPEG") || is_truthy("DISABLE_FFMPEG")
 }
 
-/// The path a setting names, where it names one: trimmed the way `config.ini` is read, and
-/// empty for nobody's pick.
+/// Path from a `*_path` config value, trimmed; `None` when empty after trim.
+/// UNIT: trim mirrors `src/config/config/defaults.rs::sanitize_program_path`.
 fn chosen_path(text: &str) -> Option<&Path> {
     let text = text.trim();
     (!text.is_empty()).then(|| Path::new(text))
 }
 
-/// The `ffmpeg_path` in force now, for a caller with no configuration in hand: the one lock
-/// the plain answers below take, dropped before the machine is asked anything.
+/// Current `ffmpeg_path` from `crate::CONFIG` (empty string on poisoned lock).
+/// ORDER: lock released when this returns; probes given the clone never lock `CONFIG`.
 fn ffmpeg_path_now() -> String {
     crate::CONFIG
         .lock()
@@ -592,7 +578,7 @@ fn ffmpeg_path_now() -> String {
         .unwrap_or_default()
 }
 
-/// The `mpv_path` in force now, the way [`ffmpeg_path_now`] asks it.
+/// Current `mpv_path` from `crate::CONFIG`, same lock/release contract as [`ffmpeg_path_now`].
 fn mpv_path_now() -> String {
     crate::CONFIG
         .lock()
@@ -600,8 +586,9 @@ fn mpv_path_now() -> String {
         .unwrap_or_default()
 }
 
-/// The kept answer to a question asked under `key`, where the kept answer is one asked under
-/// that same key: a pick is a different question from the default it replaced.
+/// Cached `(asked_key, answer)` from `slot` only when `asked_key == key`.
+/// WHY keyed: a picked path is a different question from the default it replaced, so a config
+/// change re-probes instead of reusing the previous answer.
 fn cached_answer(slot: &Mutex<Option<(String, bool)>>, key: &str) -> Option<bool> {
     if let Ok(cached) = slot.lock() {
         if let Some((asked, answer)) = &*cached {
@@ -614,29 +601,28 @@ fn cached_answer(slot: &Mutex<Option<(String, bool)>>, key: &str) -> Option<bool
     None
 }
 
-/// Keep an answer, under the key it was asked with.
+/// Store `answer` under `key` in `slot`; ignored on poisoned lock.
 fn remember_answer(slot: &Mutex<Option<(String, bool)>>, key: &str, answer: bool) {
     if let Ok(mut cached) = slot.lock() {
         *cached = Some((key.to_string(), answer));
     }
 }
 
-/// Whether `ffplay.exe` is on this machine, and so whether a video preview is played by
-/// FFmpeg rather than by the engine Windows has.
-///
-/// The answer is kept between hovers: it is asked for every video a pointer lands on, and
-/// the `PATH` is a list of directories rather than a question. [`refresh`] is what asks it
-/// again.
+/// Whether `ffplay.exe` resolves from the live `ffmpeg_path` (picked folder or detected folders),
+/// so FFmpeg can play videos; false when `ffmpeg_disabled()`.
+/// CONTRACT: cached in `FFPLAY` under the configured path; cleared only by [`refresh`].
+/// XREF: routing via [`ffplay_available_in`] (`src/formats/routing/readers.rs::readers_for`),
+/// player check `src/ui/preview_window/pin_install.rs::ffplay_is_here`.
 pub fn ffplay_available() -> bool {
     ffplay_available_for(&ffmpeg_path_now())
 }
 
-/// Whether `ffplay.exe` is on this machine under `config`: the picked folder where it holds
-/// the player, the detected installations otherwise.
-///
-/// It exists for a caller already holding the configuration — the routing question and the
-/// engine walk at a reload — because asking [`ffplay_available`] there would take the lock
-/// again (see `libreoffice_render::available_in`).
+/// Whether `ffplay.exe` resolves under `config`; reads `config.ffmpeg_path` without locking
+/// `crate::CONFIG`.
+/// WHY: callers already hold the config lock (`src/formats/routing/readers.rs::readers_for`,
+/// `src/config/config/settings_io.rs::reset_engine_choices` via
+/// `VideoEngine::installed_in`); calling [`ffplay_available`] there would re-lock `CONFIG` on the
+/// same thread (see `src/config/config/setting_types.rs::VideoEngine::installed_in`).
 pub fn ffplay_available_in(config: &AppConfig) -> bool {
     ffplay_available_for(&config.ffmpeg_path)
 }
@@ -657,13 +643,12 @@ fn ffplay_available_for(chosen: &str) -> bool {
     answer
 }
 
-/// Whether `ffprobe.exe` is on this machine, and so whether a sound this process cannot decode
-/// can still be read for what it holds.
-///
-/// It is asked apart from [`ffplay_available`] because they are two questions about two programs
-/// that do not always arrive together: gating the probe on the player took every fact off a FLAC's
-/// card and refused the file a preview for the whole run, on a machine that could read the file
-/// perfectly well. Kept between hovers and cleared by [`refresh`] the way the player's is.
+/// Whether `ffprobe.exe` resolves from the live `ffmpeg_path`; false when `ffmpeg_disabled()`.
+/// WHY separate from `ffplay_available`: builds can ship `ffprobe.exe` without `ffplay.exe`;
+/// gating on the player once dropped FLAC card facts and previews on such machines.
+/// CONTRACT: cached in `FFPROBE` under the configured path; cleared only by [`refresh`].
+/// XREF: `src/ui/preview_window/audio_engine.rs::ffprobe_audio_track`,
+/// `src/ui/preview_window/video_probe.rs::probe_video_header`.
 pub fn ffprobe_available() -> bool {
     ffprobe_available_for(&ffmpeg_path_now())
 }
@@ -684,19 +669,17 @@ fn ffprobe_available_for(chosen: &str) -> bool {
     answer
 }
 
-/// Whether `mpv.exe` is anywhere this machine and this app know to look, and so whether a video
-/// preview is played by mpv rather than by the engine Windows has.
-///
-/// The answer is kept between hovers the way FFmpeg's player's is, and for the same reason: it
-/// is asked for every video a pointer lands on, and the places it is asked about are a list of
-/// directories rather than a question. [`refresh`] is what asks it again.
+/// Whether `mpv.exe` resolves from the live `mpv_path` (picked file or detected installs).
+/// CONTRACT: cached in `MPV` under the configured path; cleared only by [`refresh`]; unaffected by
+/// `ffmpeg_disabled()`.
+/// XREF: routing `src/ui/preview_window/pin_install.rs::mpv_is_here`, `VideoEngine::installed`,
+/// tray `src/shell/tray/menus.rs::populate_context_menu`.
 pub fn mpv_available() -> bool {
     mpv_available_for(&mpv_path_now())
 }
 
-/// Whether mpv is on this machine under `config`: the picked `mpv.exe` while it is still a
-/// file — a portable copy detection does not know is installed in every sense that matters
-/// here — and the detected installations otherwise (see [`ffplay_available_in`]).
+/// Whether mpv resolves under `config`: picked `mpv_path` while it is still a file, else detected
+/// installs (`resolve_mpv`); never locks `crate::CONFIG` (same reason as [`ffplay_available_in`]).
 pub fn mpv_available_in(config: &AppConfig) -> bool {
     mpv_available_for(&config.mpv_path)
 }
@@ -713,19 +696,21 @@ fn mpv_available_for(chosen: &str) -> bool {
     answer
 }
 
-/// Whether a sound's loudness can be measured and applied on this machine: the meter that measures
-/// it and the player that applies the gain to it are one install, and both of them have to be
-/// here for the tray's `Normalize` row to be anything but a switch that cannot act.
-///
-/// **It is the one question here that needs FFmpeg whatever engine plays the file.** `ebur128` is
-/// an FFmpeg filter and a gain is applied by naming one, so a film mpv plays is played through
-/// mpv's bridge to the same libavfilter and the measurement is still `ffmpeg`'s pass (see
-/// `audio_engine::measure_audio_loudness`). Nothing else a preview of a film needs — its shape, its
-/// length, its seek, its hold, its subtitles — is asked of FFmpeg at all when mpv is the player.
-///
-/// It is asked the way the player's own answer is asked and kept the same way — an install that
-/// arrives while the app is running is picked up by the next opening of the menu rather than at
-/// the next restart (see [`refresh`]).
+/// Whether loudness normalization can run: both `ffmpeg.exe` (the `ebur128` meter) and
+/// `ffplay.exe` (applies the measured gain as an `-af volume=` filter) must resolve; false when
+/// `ffmpeg_disabled()`.
+/// CONTRACT: cached in `NORMALIZE` under the configured `ffmpeg_path`; cleared only by [`refresh`];
+/// gates both tray `Normalize` rows (`src/shell/tray/menus.rs::populate_context_menu`) and
+/// `src/ui/preview_window/audio_engine.rs::{normalizing_audio, normalizing_video,
+/// normalize_available_for, measure_audio_loudness}`.
+/// WHY FFmpeg with every video engine: loudness is measured by `ffmpeg`'s `ebur128` pass
+/// (`audio_engine.rs::measure_audio_loudness`) and the gain is applied as a filter — ffplay
+/// `-af volume=` for sounds/ffplay films, mpv `--af=lavfi=[volume=...]`
+/// (`src/ui/preview_window/video_launch.rs::mpv_args`). Sounds with a measured gain always play
+/// through ffplay (`audio_engine.rs::player_for_gain`).
+/// With mpv playing a film, shape comes from the media-stack header first and `ffprobe` only for
+/// containers the stack cannot open (`src/ui/preview_window/video_probe.rs::probe_the_geometry`);
+/// seek, hold and subtitles are mpv's own.
 pub fn normalize_available() -> bool {
     normalize_available_for(&ffmpeg_path_now())
 }
@@ -747,60 +732,37 @@ fn normalize_available_for(chosen: &str) -> bool {
     answer
 }
 
-/// Whether the engine Windows has is the *only* player this machine has for a video: nothing of
-/// FFmpeg's is installed, so a file the engine cannot open is a file nothing plays.
-///
-/// The direction of the preference is the other way round from what the name suggests, and worth
-/// stating once here because the whole of the routing follows from it: this is **not** "the engine
-/// plays video natively, so use it". Where FFmpeg *is* installed every video goes to FFmpeg
-/// regardless — hardware decode is worth more than the ergonomics of a pause this engine answers
-/// better — so this is a statement about the machine's *lack* of a player rather than about the
-/// engine's ability.
-///
-/// **Nothing asks it since the engine choice became a setting** (see `video_hw::resolve_video_engine`):
-/// the router asks `ffplay_available` about the engine it is considering rather than about the
-/// machine as a whole, because a user may name the media engine on a machine where FFmpeg is
-/// installed. It is kept rather than dropped — it is the machine's own answer to the question the
-/// layout and the renderer used to ask together, and it is still how a second caller would ask it.
+/// Whether Media Foundation is the only video player here (`!ffplay_available()`).
+/// GOTCHA: name reads backwards for routing — `true` means FFmpeg is absent, not that Native is
+/// preferred. With FFmpeg installed, videos route to mpv (if present) or FFmpeg before Native
+/// (`src/ui/preview_window/video_hw.rs::resolve_video_engine`).
+/// CONTRACT: `#[allow(dead_code)]`; no production caller. Only
+/// `src/ui/preview_window/tests/video_engine.rs::video_engine_probe` calls it and
+/// `src/readers/video_player/playback.rs` links it in docs; routing asks `ffplay_is_here` /
+/// `VideoEngine::installed` per engine instead.
 #[allow(dead_code)]
 pub fn plays_video_natively() -> bool {
     !ffplay_available()
 }
 
-/// Whether the media stack is up, and with it every decoder this machine has.
-///
-/// Media Foundation is started once for the process and never shut down: it is the library
-/// every codec lives in, the app may need it at any moment, and the count it keeps is the
-/// process's own. Starting it is also what asks the question — a machine where it will not
-/// start is a machine with no media engine, and every video below that depends on one is
-/// answered with no.
+/// Whether Media Foundation is started; calls `initialize_apartment()` first.
+/// CONTRACT: `MFStartup(MF_VERSION, MFSTARTUP_FULL)` runs once per process via `MEDIA_FOUNDATION`;
+/// success latched true, failure latched false (never retried); `MFShutdown` is never called.
+/// Decoder enumerations and media reads depend on this returning true.
 pub fn mf_started() -> bool {
     initialize_apartment();
 
     *MEDIA_FOUNDATION.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() })
 }
 
-/// The apartment a thread has to be in before it can hold anything the media stack makes.
-///
-/// It is asked for per thread, which is why it is not inside the `OnceLock` above: the
-/// library is started once for the process, while an apartment is the thread's own. Two
-/// threads reach the media stack from here — the worker that measures a file and the
-/// preview thread that plays it — and a thread that never asked for an apartment is a
-/// thread whose objects cannot be made at all.
-///
-/// What is promised here is only that the thread ends up in an apartment of some kind,
-/// whichever one it arrived in. A concurrency model is fixed once it is chosen, so this is
-/// an offer rather than a change, and the multi-threaded one is refused on any thread that
-/// already has another. The tray's own main thread is answered with `RPC_E_CHANGED_MODE`
-/// every time — `main` puts that thread in a single-threaded apartment before any of this
-/// runs — and the answer is discarded on purpose. The decoders enumerated from there are
-/// therefore enumerated in a single-threaded apartment, which is where they are wanted.
-///
-/// Treating that refusal as a failure is the wrong turn to make here. What the callers
-/// hold is the library's started flag rather than this request's result, so a refusal read
-/// as "this machine has no media engine" and every decoder dropped out of the tray's
-/// `Components` submenu — on every machine, not the odd one, because the tray's own thread is
-/// always a single-threaded apartment. Enumerating decoders from it works.
+/// Join the calling thread to a COM apartment (MTA) once per thread, before any WIC/MF object.
+/// INVARIANT: sticky per thread (`DONE` set before the call); the `CoInitializeEx` result is
+/// discarded on purpose. A thread already in an STA — the tray main thread, initialized
+/// `COINIT_APARTMENTTHREADED` in `src/main.rs` — gets `RPC_E_CHANGED_MODE`; objects are still
+/// created in its STA. Treating that refusal as failure would empty the tray `Components` decoder
+/// rows on every machine.
+/// XREF: `src/readers/wic_image.rs::initialize_apartment` is a second, unguarded copy called by
+/// `wic_image::factory`.
 fn initialize_apartment() {
     thread_local! {
         static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -817,9 +779,8 @@ fn initialize_apartment() {
     });
 }
 
-/// The folder an FFmpeg program is taken from, where the setting points at one: the folder
-/// of any of the three programs in it, or the folder itself where the setting names a folder
-/// — both spellings a hand-edited `config.ini` can carry.
+/// Folder to look for FFmpeg programs in from a picked `chosen` path: `chosen` itself when it is
+/// a directory, else its parent (hand-edited `config.ini` may hold a folder or an exe path).
 fn ffmpeg_folder_of(chosen: &Path) -> Option<PathBuf> {
     if chosen.is_dir() {
         return Some(chosen.to_path_buf());
@@ -828,18 +789,14 @@ fn ffmpeg_folder_of(chosen: &Path) -> Option<PathBuf> {
     chosen.parent().map(Path::to_path_buf)
 }
 
-/// One of FFmpeg's three programs, by its name: the one in the folder `chosen` points at
-/// where that folder holds it, and the first detected one otherwise.
-///
-/// The folder is asked per program rather than once for the install: a build can ship
-/// `ffprobe` and no player (see [`ffprobe_available`]), so a folder holding the probe and
-/// not the player still answers probe questions while the player comes from detection — and
-/// a folder that has lost a program since it was picked degrades that way rather than
-/// refusing the install whole. A picked folder is accepted for use as it stands at launch;
-/// the tray's picker is the stricter gate, refusing a folder that does not hold all three.
-///
-/// `RHP_DISABLE_FFMPEG` disables the picked folder with the detected ones: it is a switch
-/// about FFmpeg, not about where FFmpeg was found.
+/// Resolve one of FFmpeg's three programs by `name`: `None` when `ffmpeg_disabled()` for those
+/// names, else the file in the picked folder (`chosen` dir or parent) if present, else the first
+/// `ffmpeg_folders` entry holding it.
+/// CONTRACT: per-program fallback, not per-install: a picked folder with `ffprobe.exe` but no
+/// `ffplay.exe` still supplies ffprobe while ffplay comes from detection; a folder that lost a
+/// program degrades this way instead of rejecting the choice. The tray picker is stricter and
+/// requires all three (`src/shell/tray/commands/setters.rs::browse_ffmpeg_path`,
+/// `ffmpeg_installation_of`).
 pub fn ffmpeg_named_program(chosen: Option<&Path>, name: &str) -> Option<PathBuf> {
     if ffmpeg_disabled() && matches!(name, FFMPEG_NAME | FFPLAY_NAME | FFPROBE_NAME) {
         return None;
@@ -858,32 +815,28 @@ pub fn ffmpeg_named_program(chosen: Option<&Path>, name: &str) -> Option<PathBuf
         .find(|program| program.is_file())
 }
 
-/// The `ffplay.exe` a launch runs here and now: the picked folder's player where it has
-/// one, the first detected installation's otherwise (see [`ffmpeg_named_program`]).
+/// `ffplay.exe` resolved now from live `ffmpeg_path` (see [`ffmpeg_named_program`]); `None` when
+/// disabled or absent.
 pub fn ffplay_program() -> Option<PathBuf> {
     ffmpeg_named_program(chosen_path(&ffmpeg_path_now()), FFPLAY_NAME)
 }
 
-/// The `ffprobe.exe` a launch runs here and now, the way [`ffplay_program`] asks it.
+/// `ffprobe.exe` resolved now from live `ffmpeg_path`; same contract as [`ffplay_program`].
 pub fn ffprobe_program() -> Option<PathBuf> {
     ffmpeg_named_program(chosen_path(&ffmpeg_path_now()), FFPROBE_NAME)
 }
 
-/// The `ffmpeg.exe` a launch runs here and now, the way [`ffplay_program`] asks it.
+/// `ffmpeg.exe` resolved now from live `ffmpeg_path`; same contract as [`ffplay_program`].
 pub fn ffmpeg_program() -> Option<PathBuf> {
     ffmpeg_named_program(chosen_path(&ffmpeg_path_now()), FFMPEG_NAME)
 }
 
-/// Every FFmpeg installation this machine has where this app knows to look, by the
-/// `ffplay.exe` in each one's folder, in the order they are looked for and with no folder
-/// twice.
-///
-/// The player is the pointer because it is the program a video preview is played by and the
-/// one the FFmpeg engine choice is asked of (see `VideoEngine::installed`): a folder holding
-/// the probe or the meter alone is a partial build, not an install a film can be handed to,
-/// and its programs are still found per name by [`ffmpeg_named_program`] where detection
-/// asks for them. The folders are the app's own, then the `PATH`'s, then the one folder a
-/// `winget` install writes and the `PATH` may not carry yet (see `ffmpeg_folders`).
+/// Detected FFmpeg installations as `ffplay.exe` paths, in `ffmpeg_folders` order, deduplicated.
+/// CONTRACT: ignores configured `ffmpeg_path` (callers pair with `resolve_ffmpeg(chosen,
+/// installs)`); only folders holding `ffplay.exe` count here — a folder with just
+/// `ffprobe.exe`/`ffmpeg.exe` is skipped but still answers `ffmpeg_named_program`.
+/// XREF: engine presence is `ffplay_available` / `VideoEngine::installed`; tray path menu
+/// `src/shell/tray/submenus.rs::append_video_path_menu`, picker `browse_ffmpeg_path`.
 pub fn ffmpeg_installs() -> Vec<PathBuf> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut installs = Vec::new();
@@ -893,10 +846,8 @@ pub fn ffmpeg_installs() -> Vec<PathBuf> {
         if !program.is_file() {
             continue;
         }
-        // The same folder reached twice — the app's folder on the `PATH`, a `winget` bin
-        // the installer also put on the `PATH` — is one install, however it was spelled:
-        // the canonical path is the key where the machine answers it, and the folded
-        // spelling where it does not.
+        // Dedup key: canonicalized path lowercased, or the raw path lowercased when `canonicalize`
+        // fails; the same folder reached via app dir, PATH and winget counts once.
         let key = program
             .canonicalize()
             .unwrap_or(program.clone())
@@ -910,13 +861,10 @@ pub fn ffmpeg_installs() -> Vec<PathBuf> {
     installs
 }
 
-/// The folders an FFmpeg program may be in, in the order they are looked in: beside the app
-/// first, then every folder on the `PATH`, then the `bin` folder of a `winget` FFmpeg
-/// install.
-///
-/// Beside the app and the `PATH` keep the order `find_program` already used, so a machine
-/// where FFmpeg was already found keeps running the same programs. The `winget` folder is
-/// last for the same reason `mpv_installs` puts its installers' folders last.
+/// Candidate folders for FFmpeg programs, in search order: app exe folder, each `PATH` entry,
+/// then `winget_ffmpeg_bins(%LOCALAPPDATA%\Microsoft\WinGet\Packages)`.
+/// WHY order: first two keep the historical `find_program` order so existing installs resolve
+/// unchanged; winget candidates last (mirrors `mpv_folders`).
 fn ffmpeg_folders() -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = Vec::new();
 
@@ -940,13 +888,10 @@ fn ffmpeg_folders() -> Vec<PathBuf> {
     folders
 }
 
-/// The `bin` folders of the `Gyan.FFmpeg` packages `winget` has installed under
-/// `packages`: each package's own `bin` where it has one at its root, and the `bin` of each
-/// version folder under it — the layout the package ships, named for its version, which is
-/// the part that changes between builds.
-///
-/// One level of reading each way and nothing walked: a package folder either is the
-/// install's root or holds it, and listing the packages folder is the whole of the search.
+/// Candidate `bin` folders under `%LOCALAPPDATA%\Microsoft\WinGet\Packages` for package dirs
+/// whose lowercased name starts with `gyan.ffmpeg`: package root `bin` plus each child
+/// directory's `bin` (version-named layout). Paths are not existence-checked here; callers filter
+/// with `is_file`. Reads the packages dir and each package dir once; missing dir -> empty vec.
 fn winget_ffmpeg_bins(packages: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(packages) else {
         return Vec::new();
@@ -975,14 +920,11 @@ fn winget_ffmpeg_bins(packages: &Path) -> Vec<PathBuf> {
     bins
 }
 
-/// Every `mpv.exe` this machine has where this app knows to look, in the order it is looked for.
-///
-/// The installers put `mpv.exe` where neither `Command::new` nor a `PATH` lookup finds it: winget
-/// writes `%ProgramFiles%\MPV Player` and SVP 4 ships its own under `%ProgramFiles(x86)%`, so the
-/// two folders are looked in after the two places that already worked. Both roots come from the
-/// environment rather than from a literal drive, and nothing is walked, read from the registry,
-/// or spawned: the installers put the player at a known depth, and starting a program to ask
-/// whether a program exists would answer the question with a program (see `find_program`).
+/// Detected `mpv.exe` paths in `mpv_folders` order; no deduplication (a path may repeat when the
+/// app folder is also on `PATH`).
+/// Checks only the app exe dir, `PATH`, `%ProgramFiles%\MPV Player` (winget) and
+/// `%ProgramFiles(x86)%\SVP 4\mpv64`; roots come from env vars; nothing walked, registry-read or
+/// spawned (see `find_program`).
 pub fn mpv_installs() -> Vec<PathBuf> {
     let own_folder = std::env::current_exe()
         .ok()
@@ -1002,13 +944,10 @@ pub fn mpv_installs() -> Vec<PathBuf> {
     )
 }
 
-/// The folders [`mpv_installs`] looks in, in the order it looks: beside the app first, then every
-/// folder on the `PATH`, then the two folders the installers write to.
-///
-/// Beside the app and the `PATH` keep the order `find_program` already used, so a machine where
-/// mpv was already found keeps running the same file. The two install folders are the only ones
-/// named after an install rather than after a search path, and even they are joined onto
-/// whatever their environment root holds.
+/// Candidate folders for mpv, in order: `own_folder`, each `PATH` entry,
+/// `%ProgramFiles%\MPV Player`, `%ProgramFiles(x86)%\SVP 4\mpv64`.
+/// WHY: app dir + PATH keep `find_program` order for existing installs; installer folders are
+/// appended (mirrors `ffmpeg_folders`). Pure over injected env values for tests.
 fn mpv_folders(
     own_folder: Option<&Path>,
     path: Option<&OsStr>,
@@ -1034,8 +973,8 @@ fn mpv_folders(
     folders
 }
 
-/// The installs among a list of folders: each folder's `mpv.exe`, and only where that is really a
-/// file. A folder that names a player it does not hold is not an install.
+/// Join `MPV_NAME` onto each folder and keep only paths where `exists` returns true (production
+/// passes `Path::is_file`; tests inject).
 fn mpv_installs_in(
     folders: impl IntoIterator<Item = PathBuf>,
     exists: impl Fn(&Path) -> bool,
@@ -1047,14 +986,12 @@ fn mpv_installs_in(
         .collect()
 }
 
-/// Which `mpv.exe` to run: the chosen one while it is usable, and the first install otherwise.
-///
-/// "Usable" is "still a file" rather than "still one of the installs", because the choice is a
-/// path the user set and the installs are only this app's defaults: an mpv they point at that is
-/// not one of them — a portable copy, a build of their own — is still the one to run, and asking
-/// it to be in the list would silently drop their choice. The list is what it falls back to.
-///
-/// The tray's `MPV` row asks it which install to mark, and a launch asks it what to run.
+/// `chosen` while it is still a file, else `installs.first()`.
+/// WHY file-only check: the choice is a user-set path and installs are only detection defaults; a
+/// portable/self-built mpv outside `mpv_installs` must still win (requiring membership would
+/// silently drop the pick). Tray path menu marks this result
+/// (`src/shell/tray/submenus.rs::append_video_path_menu`); launches resolve through
+/// `src/ui/preview_window/video_hw.rs::mpv_program`.
 pub fn resolve_mpv(chosen: Option<&Path>, installs: &[PathBuf]) -> Option<PathBuf> {
     match chosen {
         Some(chosen) if chosen.is_file() => Some(chosen.to_path_buf()),
@@ -1062,13 +999,12 @@ pub fn resolve_mpv(chosen: Option<&Path>, installs: &[PathBuf]) -> Option<PathBu
     }
 }
 
-/// Which `ffplay.exe` a launch runs: the chosen one while it is usable, and the first
-/// install otherwise, the way [`resolve_mpv`] asks it of mpv.
-///
-/// The tray's `FFmpeg` row asks it which install to mark, and it is the player half of what
-/// [`ffmpeg_named_program`] runs: the other two programs are taken from the chosen folder
-/// by name there, so a choice naming any of the three in one folder still runs that
-/// folder's player here.
+/// FFmpeg install marked in use by the tray path menu: `chosen` while it is a file, else the
+/// chosen folder's `ffplay.exe` when `chosen` is a folder/its parent holds one, else
+/// `installs.first()`.
+/// CONTRACT: a picked file is returned verbatim even when it names `ffmpeg.exe`/`ffprobe.exe`;
+/// launches resolve the player by name via `ffplay_program` / `ffmpeg_named_program`, not this.
+/// XREF: only caller `src/shell/tray/submenus.rs::append_video_path_menu`.
 pub fn resolve_ffmpeg(chosen: Option<&Path>, installs: &[PathBuf]) -> Option<PathBuf> {
     if let Some(chosen) = chosen {
         if chosen.is_file() {
@@ -1085,16 +1021,12 @@ pub fn resolve_ffmpeg(chosen: Option<&Path>, installs: &[PathBuf]) -> Option<Pat
     installs.first().cloned()
 }
 
-/// The installation a picked FFmpeg program belongs to, as the `ffplay.exe` that stands for
-/// it: the picked file where it is one of the three programs and its folder holds all
-/// three, and nothing where it is not.
-///
-/// Any of the three may be the pointer — the folder is what is chosen, and which of its
-/// programs the dialog happened to name is the user's accident: a folder picked by its
-/// `ffmpeg.exe` is the same install picked by its `ffplay.exe`. All three have to be there
-/// for the pick to be taken: a folder holding one program of three is a partial build or a
-/// stray copy, and pointing the whole install at it would leave the other two to detection
-/// from a different folder — two installs read as one, which is the answer no row can show.
+/// Installation represented by a picked program: `Some(folder/ffplay.exe)` when `picked`'s file
+/// name is one of `FFMPEG_NAME`/`FFPLAY_NAME`/`FFPROBE_NAME` (ASCII case-insensitive) and
+/// `picked`'s parent folder holds all three as files; `None` otherwise.
+/// CONTRACT: picked file itself need not exist; only its name and the parent's contents count.
+/// Picker stores this result (`src/shell/tray/commands/setters.rs::browse_ffmpeg_path`), so any of
+/// the three picks the same install and partial folders are rejected with a dialog.
 pub fn ffmpeg_installation_of(picked: &Path) -> Option<PathBuf> {
     let name = picked.file_name()?.to_string_lossy().to_ascii_lowercase();
     if !matches!(name.as_str(), FFMPEG_NAME | FFPLAY_NAME | FFPROBE_NAME) {
@@ -1109,11 +1041,11 @@ pub fn ffmpeg_installation_of(picked: &Path) -> Option<PathBuf> {
     whole.then(|| folder.join(FFPLAY_NAME))
 }
 
-/// Where a program is, by the name it is installed under — FFmpeg's and f3d's alike: the same two
-/// places `Command::new` looks for it, and nothing started to ask.
-///
-/// Spawning the program to ask whether it exists would be a program started to answer a
-/// question about a program, and the `PATH` already holds the answer.
+/// Find `name` in the app exe folder, then each `PATH` entry (first `is_file` hit); generic
+/// counterpart of `mpv_folders`/`ffmpeg_folders` for f3d (`src/formats/f3d_render.rs`) and
+/// `winget.exe`.
+/// CONTRACT: `None` for FFmpeg's three names when `ffmpeg_disabled()`; nothing spawned (the PATH
+/// holds the answer; spawning to test existence is rejected).
 pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     if ffmpeg_disabled() && (name == FFMPEG_NAME || name == FFPLAY_NAME || name == FFPROBE_NAME) {
         return None;
@@ -1138,12 +1070,10 @@ pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
         .find(|program| program.is_file())
 }
 
-/// Where `winget` is, if this machine has one: the alias Windows keeps for it in this user's own
-/// `WindowsApps`, then the `PATH` — the same two places a shell finds it in, and nothing spawned to
-/// ask (see `find_program`).
-///
-/// The one question the tray asks before it offers to install anything: no `winget`, no row, and
-/// the `Components` rows stay the links they have always been.
+/// Locate `winget.exe`: `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` if a file, else
+/// `find_program("winget.exe")` (`PATH`); `None` if absent.
+/// CONTRACT: gates `Components -> Install` (`src/shell/tray/submenus.rs::append_codecs_menu`) and
+/// `src/app/winget.rs::install`; without it, `Components` rows stay link-only.
 pub fn winget() -> Option<PathBuf> {
     let alias = std::env::var_os("LOCALAPPDATA").map(|root| {
         Path::new(&root)
@@ -1157,13 +1087,12 @@ pub fn winget() -> Option<PathBuf> {
         .or_else(|| find_program("winget.exe"))
 }
 
-/// The engines this app knows how to install with `winget`, in the order the tray lists them: the
-/// video rows that carry a package id, then the engine rows that do.
-///
-/// A table of what *can* be installed rather than of what *is* missing, because the `Components →
-/// Install` rows are addressed by their position in this list: a list that changed with what the
-/// machine has would make an id mean one engine when the menu was built and another when it was
-/// clicked (see `submenus::install_engine`).
+/// Engines installable with `winget`: `video()` rows with `winget` set (MPV, FFmpeg (ffplay)),
+/// then `engines()` rows with `winget` set (LibreOffice, WordCraft, GridCraft, DeckCraft,
+/// ImageMagick, PeaZip, Calibre, f3d), in that order.
+/// INVARIANT: fixed table independent of availability; `Components -> Install` ids are
+/// `ID_TRAY_INSTALL_BASE + index` into this list, and `src/shell/tray/submenus.rs::install_engine`
+/// re-reads the list by index and re-checks `row.available`.
 pub fn installable() -> Vec<Row> {
     let mut rows = video();
     rows.extend(engines());
@@ -1171,22 +1100,23 @@ pub fn installable() -> Vec<Row> {
     rows
 }
 
-/// The package ids `winget` installed during this run, which their rows read as present.
-///
-/// The engines' own probes answer their first question for the life of the process — the folders
-/// LibreOffice, ImageMagick, PeaZip and Calibre install into are looked for once (see
-/// `libreoffice_render::available`) — so an engine installed a minute ago would still be answered
-/// as missing until the next start, which is the one answer this feature exists to avoid.
+/// Winget package ids that completed installation during this run (`note_installed`), ORed into
+/// row availability by `installed_by_winget`.
+/// WHY: `imagemagick_render::available` (`ENGINE` Lazy), `peazip_render::available` (`BACKENDS`
+/// Lazy) and `calibre_render::available` (`converter`'s `FOUND` Lazy) scan once per process, so
+/// an engine installed mid-run would read missing until restart. LibreOffice and CLI Office
+/// engines re-probe the filesystem per call; f3d's cache is cleared by `refresh`.
+/// CONTRACT: never cleared (valid for the rest of the run).
 static INSTALLED: Lazy<Mutex<HashSet<&'static str>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 
-/// Record that `winget` has just installed the engine its package id belongs to.
+/// Record `id` as installed this run (`src/app/winget.rs::started`, exit code 0 only).
 pub fn note_installed(id: &'static str) {
     if let Ok(mut installed) = INSTALLED.lock() {
         installed.insert(id);
     }
 }
 
-/// Whether this run watched `winget` install the engine behind `id`.
+/// Whether `id` is in `INSTALLED`; false on poisoned lock.
 fn installed_by_winget(id: &str) -> bool {
     INSTALLED
         .lock()
@@ -1194,12 +1124,11 @@ fn installed_by_winget(id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a decoder for one compressed video format is registered, asked of the
-/// machine once a process and kept (see `ProbedCodec`).
-///
-/// The input type is what is asked for, because that is the side a decoder is named by: an
-/// extension package adds an MFT whose *input* is HEVC, AV1, VP9 or MPEG-2, and what it
-/// produces is not this app's business.
+/// Whether a video decoder MFT is registered for `subtype`, cached per full GUID in
+/// `PROBED_CODECS` (never cleared by [`refresh`]).
+/// CONTRACT: `MFTEnumEx` filters on input type (`MFMediaType_Video`, `subtype`), output any; key =
+/// `(subtype.data1, data2, data3, data4)`; `enumerate_video_decoder` returns false when
+/// `mf_started()` is false.
 fn video_decoder(subtype: &GUID) -> bool {
     let key = ProbedCodec::Video(subtype.data1, subtype.data2, subtype.data3, subtype.data4);
     if let Some(answer) = probed_codec(&key) {
@@ -1211,8 +1140,8 @@ fn video_decoder(subtype: &GUID) -> bool {
     answer
 }
 
-/// The enumeration itself: what is registered for the format, asked of the machine
-/// where the answer the process keeps does not already hold it.
+/// Uncached video decoder probe: `MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, DECODER_ENUM_FLAGS,
+/// Some(input), None)`; suitable iff the call succeeds and `count > 0`.
 fn enumerate_video_decoder(subtype: &GUID) -> bool {
     if !mf_started() {
         return false;
@@ -1237,8 +1166,8 @@ fn enumerate_video_decoder(subtype: &GUID) -> bool {
         )
     };
 
-    // The array is the caller's to free whether or not anything was found, and each entry
-    // holds a reference until it is dropped.
+    // SAFETY: on success `MFTEnumEx` returns a CoTaskMemAlloc'd array of `count` owned
+    // `Option<IMFActivate>`; release each entry, then free the array with `CoTaskMemFree`.
     unsafe {
         if !activates.is_null() {
             for index in 0..count as usize {
@@ -1251,14 +1180,12 @@ fn enumerate_video_decoder(subtype: &GUID) -> bool {
     enumerated.is_ok() && count > 0
 }
 
-/// Whether a decoder for one audio codec is registered, asked of the machine once a
-/// process and kept (see `ProbedCodec`).
-///
-/// The same question as the video one above and asked the same way, of the audio category
-/// rather than the video's: an input type of the codec and the machine's own answer, with the
-/// activation array freed whether or not anything was found. What it answers for a hover is
-/// asked by playing rather than by enumerating (see `video_player::audio_probe`), because a
-/// registered decoder is not the whole of whether a file plays.
+/// Whether an audio decoder MFT is registered for `subtype`, cached per full GUID in
+/// `PROBED_CODECS` (never cleared by [`refresh`]).
+/// CONTRACT: same probe shape as `video_decoder` with `MFMediaType_Audio` /
+/// `MFT_CATEGORY_AUDIO_DECODER`. Hover playback does not trust it — a registered decoder is not
+/// proof a file plays; MF `audio_probe` / ffprobe decide (`src/readers/video_player.rs::audio_probe`,
+/// `src/ui/preview_window/audio_engine.rs::ffprobe_audio_track`).
 fn audio_decoder(subtype: &GUID) -> bool {
     let key = ProbedCodec::Audio(subtype.data1, subtype.data2, subtype.data3, subtype.data4);
     if let Some(answer) = probed_codec(&key) {
@@ -1270,8 +1197,8 @@ fn audio_decoder(subtype: &GUID) -> bool {
     answer
 }
 
-/// The enumeration itself, asked of the machine where the answer the process keeps
-/// does not already hold it.
+/// Uncached audio decoder probe: `MFTEnumEx(MFT_CATEGORY_AUDIO_DECODER, DECODER_ENUM_FLAGS,
+/// Some(input), None)`; suitable iff the call succeeds and `count > 0`.
 fn enumerate_audio_decoder(subtype: &GUID) -> bool {
     if !mf_started() {
         return false;
@@ -1308,13 +1235,10 @@ fn enumerate_audio_decoder(subtype: &GUID) -> bool {
     enumerated.is_ok() && count > 0
 }
 
-/// Whether a WIC codec claims one of `mime_types`, asked of the machine once a
-/// process and kept (see `ProbedCodec`).
-///
-/// A codec extension announces itself as a component of the imaging factory rather than as
-/// a file, so this is "is a decoder for this kind of picture installed" asked of the place
-/// it is installed to. Nothing is decoded and no picture is needed: what is listed is what
-/// a `.heic` would be opened by.
+/// Whether any WIC imaging component reports one of `mime_types` via `GetMimeTypes`, cached in
+/// `PROBED_CODECS` under `ProbedCodec::Image(first_mime)` (never cleared by [`refresh`]).
+/// CONTRACT: enumerates `WICDecoder` components (`any_image_component`); nothing decoded, no file
+/// read. GOTCHA: key uses only `mime_types[0]`.
 fn image_codec(mime_types: &'static [&'static str]) -> bool {
     let key = ProbedCodec::Image(mime_types.first().copied().unwrap_or(""));
     if let Some(answer) = probed_codec(&key) {
@@ -1327,14 +1251,11 @@ fn image_codec(mime_types: &'static [&'static str]) -> bool {
     answer
 }
 
-/// Whether a WIC codec claims one of `extensions`, asked the way the MIME question above is and
-/// kept the same way.
-///
-/// It is a second question rather than a second list of MIME types because the Raw Image
-/// Extension does not name a raw by its MIME type alone: what it answers with is the file
-/// extensions it decodes, one decoder covering every camera's own container. Asking it that way
-/// answers for a machine with the extension installed and for one without, and asks nothing of
-/// any file.
+/// Whether any WIC imaging component claims one of `extensions` via `GetFileExtensions`, cached
+/// in `PROBED_CODECS` under `ProbedCodec::ImageExtensions(first_extension)`.
+/// WHY separate from `image_codec`: the Raw Image Extension does not name every raw by MIME type;
+/// it reports the file extensions it decodes (one decoder for every camera container).
+/// GOTCHA: key uses only `extensions[0]`.
 fn image_codec_extension(extensions: &'static [&'static str]) -> bool {
     let key = ProbedCodec::ImageExtensions(extensions.first().copied().unwrap_or(""));
     if let Some(answer) = probed_codec(&key) {
@@ -1346,15 +1267,12 @@ fn image_codec_extension(extensions: &'static [&'static str]) -> bool {
     answer
 }
 
-/// The walk of the imaging factory's components itself, asking each one whether it is the codec
-/// that was asked for, and stopping at the first that is.
-///
-/// It is the walk the MIME question and the file-extension question share: what they disagree
-/// about is which field of a component answers, not how the components are listed.
+/// Walk imaging-factory decoder components (`IWICBitmapCodecInfo`) until `claims` returns true.
+/// CONTRACT: `WICDecoder` enumerator, batches of 8; `S_FALSE` marks the last batch; enumerator
+/// error or empty batch -> false; entries not casting to `IWICBitmapCodecInfo` are skipped.
 fn any_image_component(claims: impl Fn(&IWICBitmapCodecInfo) -> bool) -> bool {
-    // The imaging factory is a COM object, so the thread asking for it has to be in an
-    // apartment. This is asked here rather than left to whichever probe ran first: the
-    // three groups are three calls, and a caller is free to ask for this one alone.
+    // COM apartment required before WIC (`wic_image::factory` also calls its own
+    // `initialize_apartment`); idempotent per thread.
     initialize_apartment();
 
     let Some(factory) = crate::readers::wic_image::factory() else {
@@ -1388,14 +1306,15 @@ fn any_image_component(claims: impl Fn(&IWICBitmapCodecInfo) -> bool) -> bool {
             }
         }
 
-        // `S_FALSE` is the last batch there is.
+        // `S_FALSE` (success, fewer items) means this was the last batch; entries above were real.
         if result == windows::Win32::Foundation::S_FALSE {
             return false;
         }
     }
 }
 
-/// Whether one component's own MIME types include `mime`.
+/// Whether component `info`'s `GetMimeTypes` list contains `mime` (ASCII case-insensitive, whole
+/// entry). UNIT: fixed UTF-16 buffer; a `GetMimeTypes` error (e.g. oversized list) -> false.
 fn component_reports(info: &IWICBitmapCodecInfo, mime: &str) -> bool {
     let mut buffer = [0u16; 256];
     let mut written: u32 = 0;
@@ -1409,10 +1328,10 @@ fn component_reports(info: &IWICBitmapCodecInfo, mime: &str) -> bool {
         .any(|entry| entry.eq_ignore_ascii_case(mime))
 }
 
-/// Whether one component's own file extensions include any of `extensions`, dot and all or
-/// neither — the Raw Image Extension writes them as `.nef,.cr3,…` while the question here is
-/// asked with the bare name a file is called by. The list is read once per component rather than
-/// once per name, since a raw is asked about by every name its cameras write.
+/// Whether component `info`'s `GetFileExtensions` list contains any of `extensions`: each entry
+/// has leading `.` trimmed, ASCII case-insensitive, whole-entry match.
+/// WHY read once per component: `reported_list` is split once regardless of candidate count.
+/// UNIT: fixed UTF-16 buffer; a `GetFileExtensions` error -> false.
 fn component_claims_any(info: &IWICBitmapCodecInfo, extensions: &[&str]) -> bool {
     let mut buffer = [0u16; 1024];
     let mut written: u32 = 0;
@@ -1431,14 +1350,11 @@ fn component_claims_any(info: &IWICBitmapCodecInfo, extensions: &[&str]) -> bool
     })
 }
 
-/// The entries one component reported, out of the buffer it wrote them into: one comma-separated
-/// list whose end is the terminator the codec wrote.
-///
-/// A component reports what it claims as one comma-separated list — the HEIF extension answers
-/// with `image/heic,image/heif,image/avci,…` and a JPEG one with `image/jpeg,image/jpe,image/jpg`
-/// — so a match is against a whole entry rather than against the string. The comparison is
-/// case-insensitive because the names are not written the same way twice: the JPEG XL codec
-/// reports `image/JXL`.
+/// Split a component's reported UTF-16 buffer into trimmed comma-separated entries.
+/// UNIT: end = first NUL in `buffer`, capped by `written` (UTF-16 units); lossy UTF-16 decode;
+/// entries trimmed, empty entries kept; no case folding (callers use `eq_ignore_ascii_case`).
+/// GOTCHA: WIC reports one comma-separated list (e.g. HEIF `image/heic,image/heif,...`, JPEG XL
+/// `image/JXL`); match whole entries, never substrings.
 fn reported_list(buffer: &[u16], written: u32) -> Vec<String> {
     let end = buffer
         .iter()
@@ -1452,21 +1368,20 @@ fn reported_list(buffer: &[u16], written: u32) -> Vec<String> {
         .collect()
 }
 
-/// Whether an application that answers to `prog_id` is registered, which is the same
-/// question the render tier asks before it drives one — and, unlike asking for an engine,
-/// it does not start one.
-///
-/// It is asked about the Office applications by the tray's menu and by the question that
-/// decides where a document's page comes from: one whose own application is here is drawn
-/// by it, and one whose application is missing is drawn by the render engine beside it
-/// (see `office_formats::app_installed`).
+/// Whether a COM ProgID is registered (`CLSIDFromProgID` succeeds); registry lookup only, no
+/// engine started.
+/// XREF: tray `Components` Office rows (`engines()`); per-hover page-source decision
+/// `src/formats/office_formats.rs::{app_installed, any_app_installed}`, reached through
+/// `src/formats/routing/readers.rs::readers_for` (`Reader::Office`).
 pub(crate) fn prog_id_installed(prog_id: &str) -> bool {
     let wide: Vec<u16> = prog_id.encode_utf16().chain(std::iter::once(0)).collect();
 
     unsafe { CLSIDFromProgID(windows::core::PCWSTR(wide.as_ptr())).is_ok() }
 }
 
-/// Whether a WinRT class is registered on this machine.
+/// Whether `class` (full HKLM-relative key path) exists under `HKEY_LOCAL_MACHINE`: opens with
+/// `KEY_READ`, closes; no value read and no activation.
+/// Caller: `engines()` PDF engine row with `PDF_ENGINE_CLASS`.
 fn winrt_class_registered(class: &str) -> bool {
     let wide: Vec<u16> = class.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -1490,52 +1405,47 @@ fn winrt_class_registered(class: &str) -> bool {
     true
 }
 
-/// The media stack, started once for the process or never.
+/// `MFStartup` success latched once per process; never cleared by `refresh` (see `mf_started`).
 static MEDIA_FOUNDATION: OnceLock<bool> = OnceLock::new();
 
-/// Whether FFmpeg is installed, kept between hovers and cleared by [`refresh`]: the answer and
-/// the `ffmpeg_path` it was asked under, so a picked folder re-asks rather than answering
-/// for the folder it replaced.
+/// Cached `(asked ffmpeg_path, ffplay answer)`; cleared by [`refresh`].
+/// WHY keyed: a newly picked folder re-probes instead of inheriting the previous path's answer.
 static FFPLAY: Lazy<Mutex<Option<(String, bool)>>> = Lazy::new(|| Mutex::new(None));
 
-/// Whether FFmpeg's probe is installed, kept and cleared the way the player's own answer is.
+/// Cached `(asked ffmpeg_path, ffprobe answer)`; cleared by [`refresh`] (see [`ffprobe_available`]).
 static FFPROBE: Lazy<Mutex<Option<(String, bool)>>> = Lazy::new(|| Mutex::new(None));
 
-/// Whether mpv is installed, kept between hovers and cleared by [`refresh`].
+/// Cached `(asked mpv_path, mpv answer)`; cleared by [`refresh`] (see [`mpv_available`]).
 static MPV: Lazy<Mutex<Option<(String, bool)>>> = Lazy::new(|| Mutex::new(None));
 
-/// Whether both of FFmpeg's programs a sound's loudness needs are here — the meter that measures it
-/// and the player that applies it — kept the way the player's own answer is and cleared by the
-/// same [`refresh`].
+/// Cached `(asked ffmpeg_path, normalize answer)`: both `ffmpeg.exe` (meter) and `ffplay.exe`
+/// (gain filter) must resolve; cleared by [`refresh`] (see [`normalize_available`]).
 static NORMALIZE: Lazy<Mutex<Option<(String, bool)>>> = Lazy::new(|| Mutex::new(None));
 
-/// One answer the machine's own media stack has been asked for, named by what was
-/// asked of it: the decoder registered for one video or audio format, or the picture
-/// codec that claims one of the MIME types a picture format is asked about.
+/// Cache key for one media-stack answer: decoder GUID or picture-codec probe identity.
+/// INVARIANT: `Image`/`ImageExtensions` key on the first entry of their probe list only, so all
+/// sets passed to `image_codec`/`image_codec_extension` must have distinct first entries.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ProbedCodec {
-    /// A video decoder, named by the format it decodes.
+    /// Video decoder MFT probe for one format GUID, stored as `(data1, data2, data3, data4)`.
     Video(u32, u16, u16, [u8; 8]),
-    /// An audio decoder, named the same way.
+    /// Audio decoder MFT probe for one format GUID, same layout as `Video`.
     Audio(u32, u16, u16, [u8; 8]),
-    /// A picture codec, named by the first of the MIME types it is asked about — the
-    /// one each set asked of it begins with, and the one no other set does.
+    /// WIC MIME-claim probe keyed by the first MIME type of the set (`image_codec`).
     Image(&'static str),
-    /// A picture codec asked about by the file extensions it claims, named by the first of
-    /// them for the same reason — kept apart from the MIME answer above, since the two are
-    /// two questions about the same component.
+    /// WIC file-extension-claim probe keyed by the first extension of the set
+    /// (`image_codec_extension`); distinct from `Image` because it asks a different WIC field.
     ImageExtensions(&'static str),
 }
 
-/// The answers the machine's media stack has already given, for the rest of the
-/// process: the decoders and the picture codecs, each of which is an enumeration of
-/// everything the machine has registered — the expensive answer, and the one a menu
-/// that is opened often is not asked again (see `ProbedCodec` for what is named by
-/// what).
+/// Process-lifetime cache of media-stack answers (`ProbedCodec` -> bool), for WIC/MFT
+/// enumerations that are expensive and repeated on every menu build.
+/// CONTRACT: never cleared by [`refresh`] or config reload; codec changes apply at next process
+/// start.
 static PROBED_CODECS: Lazy<Mutex<HashMap<ProbedCodec, bool>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// An answer already asked for, from the ones the process keeps.
+/// Cached answer for `key`; `None` when absent or the lock is poisoned.
 fn probed_codec(key: &ProbedCodec) -> Option<bool> {
     PROBED_CODECS
         .lock()
@@ -1543,8 +1453,7 @@ fn probed_codec(key: &ProbedCodec) -> Option<bool> {
         .and_then(|probes| probes.get(key).copied())
 }
 
-/// An answer kept, so that the next time it is asked it is not asked of the machine
-/// again.
+/// Insert `answer` for `key`; ignored on poisoned lock.
 fn remember_probed_codec(key: ProbedCodec, answer: bool) {
     if let Ok(mut probes) = PROBED_CODECS.lock() {
         probes.insert(key, answer);
@@ -1555,9 +1464,10 @@ fn remember_probed_codec(key: ProbedCodec, answer: bool) {
 mod tests {
     use super::*;
 
-    /// The rows an install is offered for are the engines this app runs and nothing else: a Store
-    /// codec has no package id, one engine is not listed twice, and every row that carries an id
-    /// carries the page its download link opens — the two roads are the same table's.
+    /// `installable()` = winget-installable engine rows only, in tray order: MPV, FFmpeg (ffplay),
+    /// LibreOffice, WordCraft, GridCraft, DeckCraft, ImageMagick, PeaZip, Calibre, f3d.
+    /// Asserts: every row has `winget` and `link`, ids unique, and `video()` keeps a Store-page
+    /// row (`link` contains `apps.microsoft.com`) with `winget: None`.
     #[test]
     fn the_installable_rows_are_the_engines_and_no_store_codec() {
         let rows = installable();
@@ -1589,8 +1499,7 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), rows.len(), "no engine is installed twice");
 
-        // A Store codec is a package the Store installs, which is what this app cannot do: the
-        // rows that carry a page and no id are exactly those.
+        // Store codecs have a page and no winget id: rows this app cannot install.
         assert!(
             video()
                 .iter()
@@ -1602,9 +1511,8 @@ mod tests {
         );
     }
 
-    /// The picture group is the whole of what the README says a still leans on: every row is a
-    /// Store extension the app cannot install itself, so a row a machine is missing has the page
-    /// it is installed from — the camera raws and WebP included, optional as they are.
+    /// Every `images()` row: `winget: None`; either `available` or a `link`; Camera Raw row links
+    /// `RAW_PAGE`; WebP row links `WEBP_PAGE`.
     #[test]
     fn every_picture_row_a_machine_is_missing_offers_its_page() {
         let rows = images();
@@ -1630,9 +1538,9 @@ mod tests {
         );
     }
 
-    /// Every engine the app can install is named by the table whatever door put it there, and
-    /// nothing else is: the ids are what `winget` is run with, so a new engine can be given a row
-    /// and forgotten by one of the two doors only if it is missing here.
+    /// Sorted `winget` ids of `installable()` equal the exact ten-id table (3 ArtCraft, PeaZip,
+    /// Gyan.FFmpeg, ImageMagick, LibreOffice, calibre, f3d, shinchiro.mpv). Guards against adding a
+    /// row without its package id.
     #[test]
     fn every_engine_the_app_can_install_is_named_by_the_table() {
         let mut ids: Vec<&str> = installable().iter().filter_map(|row| row.winget).collect();
@@ -1656,9 +1564,8 @@ mod tests {
         );
     }
 
-    /// The order is the promise: beside the app, then every folder on the `PATH`, then the two
-    /// install folders — each contributing exactly its own `mpv.exe`. Beside the app and the
-    /// `PATH` come first so a machine where mpv was already found runs the same file.
+    /// `mpv_folders` + `mpv_installs_in`: candidates in order app dir, PATH entries, then
+    /// `MPV Player`, then `SVP 4\mpv64`, each `mpv.exe`.
     #[test]
     fn the_candidates_are_beside_the_app_then_the_path_then_the_installs() {
         let candidates = mpv_installs_in(
@@ -1688,8 +1595,8 @@ mod tests {
         );
     }
 
-    /// The install folders follow whichever roots the environment gives, with only the install's
-    /// own folder joined on: a machine whose `Program Files` is somewhere unusual is found too.
+    /// `mpv_folders(None, None, Some("a-root"), Some("b-root"))` yields only `a-root\MPV Player`
+    /// and `b-root\SVP 4\mpv64` joined onto injected roots.
     #[test]
     fn the_install_folders_follow_the_environment_they_are_given() {
         let folders = mpv_folders(
@@ -1709,9 +1616,7 @@ mod tests {
         );
     }
 
-    /// Whichever folder a candidate comes from, only the ones really holding `mpv.exe` are
-    /// installs: the question is asked of each candidate, and a folder that names a player it does
-    /// not hold is left out.
+    /// `mpv_installs_in` keeps only folders whose injected `exists` accepts `mpv.exe`.
     #[test]
     fn only_folders_that_really_hold_mpv_are_installs() {
         let folders = [
@@ -1731,9 +1636,8 @@ mod tests {
         );
     }
 
-    /// The choice is kept while the file it names is still there, whether or not it is one of this
-    /// app's installs: the user's path is the one to run. This test's own executable stands in for
-    /// a chosen mpv so the answer does not depend on mpv being on the machine.
+    /// `resolve_mpv` returns `chosen` while it is a file, even when not in `installs` (test uses
+    /// `current_exe` so the answer is machine-independent).
     #[test]
     fn a_chosen_that_is_still_a_file_is_the_one_used() {
         let chosen = std::env::current_exe().expect("this test's own executable");
@@ -1746,7 +1650,7 @@ mod tests {
         );
     }
 
-    /// A chosen path that has gone is not fatal: the first install in the order is used instead.
+    /// `resolve_mpv` with a nonexistent `chosen` falls back to `installs[0]`.
     #[test]
     fn a_chosen_that_is_gone_falls_back_to_the_first_install() {
         let chosen = std::env::temp_dir().join(format!(
@@ -1766,8 +1670,8 @@ mod tests {
         );
     }
 
-    /// With nothing chosen the first install is used, and with nothing installed there is nothing
-    /// to run — whether or not a path was chosen.
+    /// `resolve_mpv`: `None` choice -> first install; empty installs -> `None` for both `None` and
+    /// a gone choice.
     #[test]
     fn no_choice_uses_the_first_install_and_no_installs_use_nothing() {
         let installs = vec![PathBuf::from("first"), PathBuf::from("second")];
@@ -1781,9 +1685,10 @@ mod tests {
         );
     }
 
-    /// A folder holding all three of FFmpeg's programs is an installation whichever of the
-    /// three was picked in it, and what stands for it is its `ffplay.exe`; a folder short a
-    /// program, or a pick that is none of the three, is not one.
+    /// `ffmpeg_installation_of` returns `folder/ffplay.exe` for any of the three program names when
+    /// the folder holds all three; `None` for a folder holding only `ffprobe.exe` and for an
+    /// unrelated filename. Also asserts `ffmpeg_named_program` takes the picked folder's program per
+    /// name and falls back to detection for a name the partial folder lacks.
     #[test]
     fn a_picked_ffmpeg_program_stands_for_its_whole_folder() {
         let root = std::env::temp_dir().join(format!(
@@ -1817,9 +1722,8 @@ mod tests {
             "and a pick that is none of the three programs is not one either"
         );
 
-        // The folder a launch takes its programs from, per program: the picked folder's own
-        // where it holds the program, detection where it does not — which is how the probe in
-        // a partial folder still answers while the player comes from what is installed.
+        // Per-program resolution: picked folder's own file when present, detection otherwise —
+        // a partial folder's ffprobe still answers while ffplay comes from detected installs.
         assert_eq!(
             ffmpeg_named_program(Some(&whole.join(FFMPEG_NAME)), FFPROBE_NAME),
             Some(whole.join(FFPROBE_NAME)),
@@ -1834,9 +1738,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The `winget` FFmpeg packages under a packages folder: each version folder's `bin` is
-    /// a candidate, another package's folder is not, and a packages folder that is not there
-    /// is nothing.
+    /// `winget_ffmpeg_bins` yields the FFmpeg package's version `bin` dir, never candidates from
+    /// another package, and empty for a missing packages folder.
     #[test]
     fn the_winget_ffmpeg_bins_are_the_version_folders_bin() {
         let root = std::env::temp_dir().join(format!(
@@ -1880,9 +1783,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Which `ffplay.exe` a launch runs: the chosen folder's player where the choice names
-    /// one of the three there, the first install where the choice has gone, and nothing
-    /// where neither is there — the way `resolve_mpv` answers for mpv.
+    /// `resolve_ffmpeg`: a `chosen` file wins even when not an ffplay (test uses `current_exe`);
+    /// `None` -> first install; gone choice with empty installs -> `None`.
     #[test]
     fn a_chosen_ffmpeg_folder_is_the_player_used() {
         let chosen = std::env::current_exe().expect("this test's own executable");

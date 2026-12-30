@@ -1,32 +1,28 @@
-//! The names of the books this app previews as a page of one, and the three spellings of the one
-//! half of them this side draws itself.
+//! `[ebook]` page-half names: the extensions (plus the Illustrator header special case)
+//! that make an `[ebook]` file a PDF page rather than a comic plate.
 //!
-//! Two things are what a person means by "a book" here, and this app already reads both: the PDF,
-//! which it draws from page one of the file with a reader of its own, and the comic, which is a
-//! container of pictures — a `.cbz` is a zip of plates, a `.cbr` a rar of them, and a `.cbc` is a
-//! zip of the pages of several comics under a folder each, with a `comics.txt` naming them — whose
-//! first page is a picture inside it. What the two have in common is the whole of why they are one
-//! list: what a hover on either shows is a page, at the book kind's own scale, over the book
-//! kind's backdrop, under the book kind's switch. See `pdf_preview` for the first and
-//! `comic_preview` for the second, and `PreviewType::Ebook` for the kind they share.
+//! `PreviewType::Ebook` covers two halves that draw a page at `scales.ebook` over
+//! `Backdrop::Image`: a PDF drawn from page 1 by `src/readers/pdf_preview.rs`, and a comic
+//! container (`cbz` zip of plates, `cbr` rar of plates, `cbc` zip of per-comic folders with
+//! a `comics.txt` index) whose first plate is decoded by `src/readers/comic_preview.rs`.
 //!
-//! The list of names both halves are written in is the `[ebook]` row of `crate::formats::lists` —
-//! the one table every kind's list is a row of, and the one place a list is written down, the
-//! built-in entries and the older lists this app shipped and then changed included. What is left
-//! here is the one question about those names the list cannot answer: which of them name a page
-//! the PDF reader draws rather than a comic read for its first plate. Three spellings do — `pdf`,
-//! `pdfa` and `epdf` — and an Illustrator document saved with PDF compatibility is a fourth that
-//! no list holds, which is `pdf_preview`'s own answer of its own (see `is_pdf_file_in_of`).
+//! Both halves' names live in the `[ebook] extensions` row of `crate::formats::lists`
+//! (`lists::EBOOK`; built-in `src/formats/lists/built_ins.rs::DEFAULT_EBOOK_EXTENSIONS`:
+//! `cbc,cbr,cbz,epdf,pdf,pdfa`). The list cannot tell a page from a comic, so `page_spelling`
+//! answers only which `[ebook]` names are PDF spellings: `pdf`, `pdfa`, `epdf`. An
+//! Illustrator `.ai` saved with PDF compatibility is a fourth page shape, checked by content
+//! in `src/readers/pdf_preview.rs::is_pdf_file_in_of`; `ai` belongs to `[design]`, not
+//! `[ebook]`.
 
 use crate::formats::text_formats;
 use std::path::Path;
 
-/// Whether the file is named with one of the three spellings the PDF reader draws: `pdf`, `pdfa`
-/// and `epdf`. Whether such a name is still a book is the list's answer, asked beside this one by
-/// [`crate::readers::pdf_preview::is_pdf_file_in`], which is the question this is half of.
-///
-/// It is asked of the extension every list is matched by, through `lookup_extension`, so a dot
-/// file is read the way every other name is and `PDF` is one name rather than two.
+/// Whether `path` is named with one of `[ebook]`'s three PDF page spellings: `pdf`, `pdfa`,
+/// `epdf`, matched lowercase through `text_formats::lookup_extension` (dot files read like
+/// every list lookup; `PDF` equals `pdf`). CONTRACT: name check only, not list membership:
+/// `src/readers/pdf_preview.rs::is_pdf_file_in_of` pairs this with
+/// `text_formats::matches_configured_extension` for the list's answer (and handles `.ai`
+/// by header, never here).
 pub(crate) fn page_spelling(path: &Path) -> bool {
     matches!(
         text_formats::lookup_extension(path).as_deref(),
@@ -40,9 +36,10 @@ mod tests {
     use crate::config::config::AppConfig;
     use crate::formats::lists;
 
-    /// The three spellings are the whole of what a page is called, and they are read by the rule
-    /// every list is read by: a leading dot is what a user types, the case it was typed in is not
-    /// part of it, and a name with no extension or a longer one is a name rather than a spelling.
+    /// The three spellings are the whole of what `page_spelling` accepts, matched through
+    /// `lookup_extension`: case-insensitive, a double-dot name (`book..pdf`) still exposing
+    /// extension `pdf`, while no extension, a longer extension (`draw.pdf.gzip`) or `.pdfx`
+    /// is not a spelling.
     #[test]
     fn a_page_is_named_by_one_of_three_spellings() {
         for name in [
@@ -74,11 +71,9 @@ mod tests {
         }
     }
 
-    /// What the list holds is what no other kind's names: an archive this app reads itself, a
-    /// document an engine of its own draws, and a picture and a text file are all answered
-    /// elsewhere. A name in two lists is a file whose preview depends on the order rather than on
-    /// the name, which is the one thing the table's own drift test exists to keep small — and
-    /// this is where it is kept small for this row.
+    /// The `[ebook]` list holds no name another kind already claims (a name in two lists makes
+    /// preview depend on `CLAIMS` order rather than the name). This is this row's copy of the
+    /// drift check; `src/formats/routing/tests.rs` owns the authoritative two-list table.
     #[test]
     fn holds_no_name_another_kind_already_reads() {
         let config = AppConfig::default();
@@ -117,9 +112,8 @@ mod tests {
             );
         }
 
-        // `cbz` is the name this list took off the archive list, so it is asked about twice: it
-        // must be a comic here, and it must not be an archive there, or the same file would be two
-        // answers again.
+        // `cbz` was moved off `[archive]` to `[ebook]`: it must be claimed here and not by
+        // ARCHIVE, or one file would have two answers depending on order.
         let comic = Path::new("chapter.cbz");
         assert!(
             lists::EBOOK.claims(comic, &config),
@@ -130,9 +124,9 @@ mod tests {
             "and it is not the archive list's any more: one name, one answer"
         );
 
-        // And the two books that are not this app's at all: a Microsoft Reader book is a page the
-        // ebook engine draws, and a compiled help file is the listing engine's, which answers
-        // immediately — the reason it is not the engine's is the wait, not the format.
+        // Two books not this app's at all: `lit` is Calibre's (ebook engine page) and `chm`
+        // is Peazip's (listing engine, immediate) - the reason `chm` is not Calibre's is the
+        // wait, not the format.
         for (name, claimed_by_calibre) in [("book.lit", true), ("help.chm", false)] {
             let path = Path::new(name);
             assert_eq!(
@@ -151,8 +145,9 @@ mod tests {
         }
     }
 
-    /// And what it does hold is the PDF's three spellings and the three comic containers — the
-    /// two halves of one kind, told apart by the spellings alone.
+    /// The `[ebook]` list holds the three PDF page spellings and three comic containers
+    /// (`cbz`, `cbr`, `cbc`): `page_spelling` separates the page half from the comic half; a
+    /// name in neither half (`epub`) is not claimed.
     #[test]
     fn holds_the_pages_and_the_comics() {
         let list = lists::EBOOK.built_in();
@@ -186,10 +181,9 @@ mod tests {
         assert!(!lists::EBOOK.claims(Path::new("book.epub"), &config));
     }
 
-    /// The PDF's names are asked of the list a caller hands in — the form the hook asks them in,
-    /// since it resolves a hover with the configuration held and a question that read the
-    /// configuration again would be a lock taken twice on that thread (see
-    /// `pdf_preview::is_pdf_file_in`).
+    /// `page_spelling` is paired with the caller-supplied list - the form the hook uses with
+    /// the configuration already held, avoiding a second `CONFIG` lock on that thread (see
+    /// `src/readers/pdf_preview.rs::is_pdf_file_in`).
     #[test]
     fn asks_for_the_pdf_names_of_the_list_it_is_given() {
         let list = lists::EBOOK.built_in();
@@ -212,8 +206,10 @@ mod tests {
         );
     }
 
-    /// A name a user adds is a comic if the file it names is a container of pictures, and the
-    /// reader that decides that is the comic one — nothing here claims a name is a comic.
+    /// A hand-added `[ebook]` name that is not one of the three page spellings (`myalbum`) is
+    /// carried by the list but not by `page_spelling`, so `src/formats/routing.rs::page_of`
+    /// leaves it to the comic half; whether its container holds pictures is
+    /// `src/readers/comic_preview.rs`'s decision.
     #[test]
     fn a_name_added_by_hand_is_asked_of_the_reader_that_reads_it() {
         let added = lists::sanitize_extension_list("cbc,cbr,cbz,myalbum,pdf,pdfa,epdf");

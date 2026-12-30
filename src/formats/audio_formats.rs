@@ -1,8 +1,12 @@
-//! Which files are sounds, and the one thing about a sound a probe has to be asked.
+//! Audio classification helpers: the `[audio]` name list row plus the in-memory "probed audio
+//! only" verdict for containers that hold a playable sound and no video stream.
 //!
-//! The list of names this answers for is a row of `crate::formats::lists` — the one table
-//! every kind's list is a row of, and the one place a list is written down, the built-in
-//! entries and the older lists this app shipped and then changed included.
+//! The name list is `lists::AUDIO` (`Entries::Bare`, section `audio`, key `extensions`) in
+//! `src/formats/lists/list_store.rs`, over `DEFAULT_AUDIO_EXTENSIONS` in
+//! `src/formats/lists/built_ins.rs`. Containers another kind claims by name (e.g. `.mp4`,
+//! `.mka`, `.ogg`) become `PreviewType::Audio` only after `remember_audio_only` records the
+//! probe verdict: `src/formats/routing.rs::claim_video` declines a probed file and `claim_audio`
+//! accepts it.
 
 use crate::cache::BoundedCache;
 use crate::formats::head;
@@ -10,26 +14,27 @@ use once_cell::sync::Lazy;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// The containers a probe found a sound in and no picture, held for the run.
+/// Probe verdicts (`head::Key -> ()`) for containers found to hold a playable sound and no
+/// video stream.
 ///
-/// It is the answer to the one question the lists cannot settle. An `.mp4`, a `.mka` and an
-/// `.ogg` are containers that can hold a film or a song, and what they hold is a fact about
-/// the streams inside them rather than about the box: the probe opens the file, finds no
-/// video stream and a sound it can play, and says so here — after which the router answers
-/// the file as the sound it is, which is what routes the replayed hover to the card rather
-/// than to the black window a video player would put up for a file with nothing to draw.
-///
-/// What is remembered lives for the run and is keyed by the file *and* the version of it that
-/// was read, so a file replaced by one that does hold a picture is asked about again — the
-/// same key `content_type` holds its own answers under (see `formats::head::Key`).
+/// The lists cannot settle this: `.mp4`, `.mka` and `.ogg` hold either film or song depending
+/// on their streams. `src/ui/preview_window/video_probe.rs` calls `remember_audio_only` when
+/// its probe finds no picture and `src/readers/audio_track.rs::ask` finds a playable sound;
+/// routing then answers the file as `PreviewType::Audio`, which lays the replayed hover out
+/// as the audio card instead of a video with nothing to draw.
+/// Keyed by file + version (`src/formats/head.rs::Key`: path + mtime + len), the same key
+/// `content_type` answers use, so a replaced file is probed again.
+/// INVARIANT: in-memory only; cleared by `clear_audio_only` (away flush) and LRU-evicted at
+/// `AUDIO_ONLY_MAX_ENTRIES`.
 static AUDIO_ONLY: Lazy<Mutex<BoundedCache<head::Key, ()>>> =
     Lazy::new(|| Mutex::new(BoundedCache::new(AUDIO_ONLY_MAX_ENTRIES)));
 
-/// How many files are remembered as sounds. A pointer swept across a folder is a file at a
-/// time, so what this bounds is a session's worth of them.
+/// Capacity of `AUDIO_ONLY` (`BoundedCache` LRU); bounds verdicts remembered across a
+/// session's folder sweeps.
 const AUDIO_ONLY_MAX_ENTRIES: usize = 512;
 
-/// Remember that a probe found a sound in `path` and no picture.
+/// Record that a probe found a playable sound and no picture in `path`, keyed by
+/// `head::key(path)`.
 pub fn remember_audio_only(path: &Path) {
     let key = head::key(path);
 
@@ -38,7 +43,8 @@ pub fn remember_audio_only(path: &Path) {
     }
 }
 
-/// Whether a probe has already found a sound in `path` and no picture.
+/// Whether `path`'s current version is recorded as audio-only; builds `head::key(path)` (one
+/// `fs::metadata`).
 pub fn probed_audio_only(path: &Path) -> bool {
     let key = head::key(path);
 
@@ -47,23 +53,20 @@ pub fn probed_audio_only(path: &Path) -> bool {
         .is_ok_and(|remembered| remembered.contains_key(&key))
 }
 
-/// Whether a probe has already found a sound in this version of `path` and no picture.
+/// Whether the file version keyed by `key` is recorded as audio-only; no disk access.
 ///
-/// The question is a `HashSet` lookup, and taking it used to cost a `fs::metadata` of the file
-/// to build the key: the entry is read to answer a question about a table already in memory.
-/// A caller that has read the entry for something else — the head, a cache key, the hook's own
-/// gate — has the key already, and one hover asks this question from four places, so the
-/// repeated `metadata` calls were the same read of the same directory entry several times over.
-///
-/// Nothing is asked of the file here: a file that is not there has a key like any other, and
-/// the table cannot hold it because nothing ever remembered it.
+/// Callers holding a `head::Key` already (`src/formats/routing.rs::{claim_video, claim_audio}`,
+/// `src/formats/content_type/probe.rs::answered`) avoid the `fs::metadata` that
+/// `probed_audio_only` pays per question.
+/// CONTRACT: missing files have a key like any other (`head::key`: mtime None, len 0) and can
+/// never be in the map because nothing remembers an unprobed file.
 pub fn probed_audio_only_in(key: &head::Key) -> bool {
     AUDIO_ONLY
         .lock()
         .is_ok_and(|remembered| remembered.contains_key(key))
 }
 
-/// Give the remembered sounds back, which is what the away timer asks for (see `app::away_flush`).
+/// Drop all audio-only verdicts; called by the away flush (`src/app/away_flush.rs`).
 pub(crate) fn clear_audio_only() {
     if let Ok(mut remembered) = AUDIO_ONLY.lock() {
         remembered.clear();
@@ -87,7 +90,7 @@ mod tests {
         assert!(probed_audio_only(&path));
         assert!(probed_audio_only_in(&head::key(&path)));
 
-        // Rewriting with a different length invalidates the versioned key.
+        // Longer rewrite changes head::Key (path + mtime + len), so the verdict misses.
         let mut f = std::fs::File::create(&path).expect("rewrite v2");
         f.write_all(b"version-two-longer").expect("write v2");
         drop(f);

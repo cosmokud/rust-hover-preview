@@ -1,29 +1,29 @@
-//! Whether a file is a font, for the three call sites in `webview_preview` that ask it.
+//! Font-file name check for the WebView2 engine: `is_font_file` answers from the `[font]` list
+//! only, without opening the file.
 //!
-//! The list of names this answers for is the `[font]` row of `crate::formats::lists` — the one
-//! table every kind's list is a row of, and the one place a list is written down. What is left
-//! here is a wrapper over that row, and it is left here rather than asked of `routing` because
-//! the browser engine's own three call sites reach it by this path and that file is outside this
-//! change's ownership: a re-export would be a module whose only content is a name, which is
-//! what every one of the fourteen used to be and what four of them no longer are.
+//! `is_font_file` reads `lists::FONT` (`src/formats/lists/list_store.rs`; default
+//! `DEFAULT_FONT_EXTENSIONS` = `otf,ttc,ttf,woff,woff2` in `src/formats/lists/built_ins.rs`) plus
+//! `config.excludes`. It stays a module rather than a `routing` re-export for its three
+//! `src/engines/webview_preview` call sites: `api::draws`, `host::Host::show` (collection face)
+//! and `host::Host::navigate` (font page).
 //!
-//! What a file *is* — a TrueType or CFF outline font, a collection of faces, or one of the two
-//! webfont containers — is settled in `font_preview` by reading the file's own header, and that
-//! split is deliberate: the hover gate asks its question of every item the pointer touches, and a
-//! synchronizing provider's placeholder is a directory entry that can be answered for but a file
-//! that must not be opened, because opening it is what starts the download.
+//! WHY name-only: the hover gate asks this of every item the pointer touches, and a cloud
+//! placeholder must be answerable from its directory entry without opening it — opening starts
+//! the download (`src/shell/cloud_files.rs`). What the file holds (TrueType/CFF outline,
+//! collection, WOFF/WOFF2) is parsed later by `src/readers/font_preview.rs` (character map and
+//! `name` tables for the specimen); the browser engine draws all five.
 
 use crate::formats::lists;
 use crate::CONFIG;
 use std::path::Path;
 
-/// Whether the configured list claims `path`, without asking whether font previews are switched
-/// on.
+/// Whether the `[font]` list claims `path` and `path` is not excluded; does NOT check whether
+/// the `Fonts` kind is switched on (`PreviewType::Fonts::enabled_in`).
 ///
-/// It takes the configuration's lock itself, which is the shape the rest of this layer has been
-/// taken out of and this one has not: a caller that holds the lock asks `routing::named_as`
-/// instead, which is a lookup against the row above and a guard taken once rather than by
-/// whoever happened to be nearest the file.
+/// Locks `crate::CONFIG` itself (`src/main.rs::CONFIG`, `Lazy<Mutex<AppConfig>>`); a poisoned
+/// lock -> `false`. A caller already holding an `AppConfig` should use
+/// `crate::formats::routing::named_as(path, config, PreviewType::Fonts)` instead of taking the
+/// lock again.
 pub fn is_font_file(path: &Path) -> bool {
     CONFIG
         .lock()
@@ -35,14 +35,12 @@ pub fn is_font_file(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    /// The font list is matched the way the lists are written, which is the question every row of
-    /// the table is asked through — and it is asked here rather than through [`is_font_file`],
-    /// because a test that took the global lock to ask about the built-in list would be testing
-    /// whatever `config.ini` the developer running it happens to have.
+    /// The `[font]` list matches names as the list is written, asked with `AppConfig::default()`
+    /// rather than [`is_font_file`] so a developer's `config.ini` cannot change the result.
     ///
-    /// The last case is the one the lookup's own rule exists for: a file whose *name* is an
-    /// extension is a file with no extension at all, and matching it would claim a folder of
-    /// extensions as though they were fonts.
+    /// Last negative case (a file named `ttf`, i.e. whose whole name is an extension): no
+    /// extension at all (`text_formats::lookup_extension` `None`), so it must not be claimed.
+    /// `eot` is not in the default list; `ttc`/`otf`/`woff2` match case-insensitively.
     #[test]
     fn matches_names_the_way_the_list_writes_them() {
         let config = crate::config::config::AppConfig::default();

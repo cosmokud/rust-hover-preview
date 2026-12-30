@@ -1,11 +1,9 @@
 use super::*;
 
-/// Every format the signature table carries is answered by its own head, under a name
-/// that belongs to another kind. That is what the table is for: a hover meets files
-/// that are not named for what they are, and the bytes are what settle it. The name in
-/// each of these is one whose list would have sent the file somewhere else — to Word,
-/// to the picture decoder, to the text preview — so what is asserted is that the
-/// content wins.
+/// Every format the signature tables carry is answered by its own head even under a foreign name.
+/// Most cases use `film.docx` (`[office]` claims `docx`, so a `Kind` other than `Document` proves
+/// content overrides the name); ebooks use `book.dat` (claimed by no list), where only the
+/// content's `Kind` yields a route. Asserts `classified(name, bytes)` returns the content's kind.
 #[test]
 fn every_format_the_table_carries_is_answered_by_its_own_head() {
     // ---------------------------------------------------------------- pictures
@@ -75,8 +73,8 @@ fn every_format_the_table_carries_is_answered_by_its_own_head() {
         Content::Kind(PreviewType::Libre),
         "a QuickDraw PICT, whose version operator is past the header it is drawn with"
     );
-    // Two pictures the common table is what names, which this app's own table has
-    // nothing to say about: all that is asked is that the answer it gives is used.
+    // Two pictures named by `infer` only (`jxl`, `ora`; no `signatures::SIGNATURES` entry):
+    // `names_of` maps them to `[image]` -> `Images` and `[design]` -> `Design`.
     assert_eq!(
         classified("film.docx", &[0xFF, 0x0A, 0x00]),
         Content::Kind(PreviewType::Images),
@@ -700,9 +698,10 @@ fn every_format_the_table_carries_is_answered_by_its_own_head() {
         "a Nullsoft stream"
     );
 
-    // The formats whose probe scores a shape rather than a magic, each with the shape
-    // FFmpeg's own demuxer scores: a block table, a periodic command byte, a header of
-    // offsets, a table that has to chain, a picture start code twice over.
+    // Shape-scored probes (no magic), matching what FFmpeg's demuxer scores: C93 block table
+    // with record lengths; CDG 24-byte packets with a periodic command byte; CDXL header fields
+    // (size/width/height/palette/audio/rate); Moflex record table chaining to a zero pair;
+    // H.261/H.263 start code appearing twice in the probe.
     assert_eq!(
         classified(
             "film.docx",
@@ -763,7 +762,7 @@ fn every_format_the_table_carries_is_answered_by_its_own_head() {
         "an H.263 stream"
     );
 
-    // -------------------------------------------------------------------- text
+    // ----------------------------------------------------- text, fonts, vector
     assert_eq!(
         classified("film.docx", b"{\\rtf1\\ansi"),
         Content::Kind(PreviewType::Text),

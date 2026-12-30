@@ -1,9 +1,10 @@
-//! What a file is: the read that holds everything the question needs, the question itself,
-//! the table of names behind it, and what has been answered this run.
+//! Content-based classification: what a file's bytes say it is where that differs from its name.
 //!
-//! The bytes are recognised by [`super::signatures`], and each question that recognition
-//! is written with is in [`super::matchers`]. Both are asked through here, and both are
-//! asked of the same four kilobytes.
+//! ORDER: `crate::formats::head::Head::front` names (picture families from the short front) ->
+//! `infer::get` (`names_of`) -> `super::signatures::SIGNATURES` (tests in `super::matchers`) ->
+//! `KIND_BY_NAME` / `GUARDS` via `kind_by_name`. All byte tables read the same
+//! `crate::formats::head::PROBE_BYTES` (4096-byte) window. Answers are cached in `ANSWERS`
+//! keyed by `crate::formats::head::Key` (path + mtime + len).
 
 use super::matchers::{
     names_the_container_of_a_raw, palm_ebook_or_program_database, spreadsheet_or_dv_stream,
@@ -16,66 +17,67 @@ use once_cell::sync::Lazy;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// How many answers are held between hovers. One hover of one file asks for one answer,
-/// and a folder is swept a file at a time, so the list is a session's worth of files
-/// rather than a scan's: what it bounds is a pointer dragged across a large folder, and
-/// what it costs when it is reached is everything held, the way every other cache of this
-/// app's shape answers that.
+/// Capacity of [`ANSWERS`]: 512 entries.
+///
+/// `ANSWERS` is a `crate::cache::BoundedCache` LRU, so reaching the cap evicts only the
+/// least-recently-used answer (not the whole map). Bounds what a pointer dragged across a large
+/// folder holds between sweeps.
 const ANSWERS_MAX_ENTRIES: usize = 512;
 
-/// What a file is, where the answer is not what its name says it is.
+/// What a file's content says it is, where that differs from what its name says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Content {
-    /// The format the file holds — or, where no table named the bytes, the format its name
-    /// is written for — is one of this app's kinds. Where the two disagree this is the kind
-    /// that should have the file; where they do not, it is the kind the name already gave
-    /// it.
+    /// Content belongs to one of this app's kinds — or, when no byte table named it, the kind
+    /// its name is written for (`KIND_BY_NAME`). On disagreement this is the kind the file
+    /// should be handed to; on agreement it is the kind the name already gave it.
     Kind(PreviewType),
-    /// The content is a format no kind of this app previews — an executable, an audio
-    /// file, a format this app has no reader for, or the other format a guarded name is
-    /// written under (see [`GUARDS`]). There is nothing to show, and no engine of this
-    /// app's is the engine for it.
+    /// Content is a format no kind of this app previews: a program (`MatcherType::App`), a
+    /// `midi` sequence (no decoder here), a format no list claims, or the other format of a
+    /// guarded name (`.pdb` Microsoft program database; see `GUARDS`). Nothing is shown and
+    /// no engine starts.
     Foreign,
-    /// No opinion: nothing was recognized, or what was recognized is what the name
-    /// already said, or the name has no extension to disagree with. The name decides, as
-    /// it always has.
+    /// No opinion: nothing recognized, bytes agree with the file's own extension, no extension
+    /// to disagree with, the head could not be read, or `crate::CONFIG` was poisoned in
+    /// `of_reaching_config`. The name's list decides.
     Unknown,
 }
 
-/// Everything one question about a file's own bytes needs read, and nothing else.
+/// One file's head read once: directory entry (`crate::formats::head::Facts`), short front
+/// (`crate::formats::head::of*`), and the full `PROBE_BYTES` window only when
+/// `needs_the_window` holds for the front.
 ///
-/// It is the half of this module that touches the disk, and it is separate from the half that
-/// consults the configuration's lists because the two were once one function: a caller that
-/// held the process-wide configuration lock to have the lists in hand was holding it across
-/// the four kilobytes this reads, and a guard held across a read on a slow volume is a guard
-/// every thread of the app — the one pumping this window's own messages included — waits on for
-/// as long as the disk takes. Asking for the two halves in that order is the whole of the fix,
-/// and it is a shape rather than a rule: [`read`] takes no configuration, so there is nothing
-/// for a caller to be holding while it runs.
+/// WHY split from the list lookup: [`Probe::read`] takes no `AppConfig`, so no caller can hold
+/// `crate::CONFIG` (a process-wide, non-reentrant `Mutex<AppConfig>`) across the disk I/O here;
+/// a guard held over a slow-volume read stalls every app thread, including the message pump.
+/// [`answer`] takes the config and does the list lookups on an already-read probe (except the
+/// unclaimed-front fallback in `window_of`).
 ///
-/// The front of the file is read to its front and no further, and the whole window is read here
-/// only where the front settles nothing — which is exactly where the tables below would have
-/// asked for it, so nothing is read that was not read before (see `head::PROBE_BYTES`). One
-/// file's front and its whole window both being wanted by one hover is what made this worth a
-/// type: a hover asks this question and five others about the same file, and every one of them
-/// was reading the same directory entry for itself (see `crate::formats::head::Facts`).
+/// INVARIANT: [`Probe::read`] reads the directory entry once per probe. `ENTRY_READS` counts it
+/// per thread; `src/ui/preview_window/tests/hover.rs::a_hover_reads_the_files_entry_once` pins
+/// one entry read for the six questions a hover asks about the same file. The short front costs
+/// 16 bytes (`crate::formats::head::SHORT_BYTES`); the whole window (`PROBE_BYTES`, 4096) is
+/// read only where the front settles nothing, so no bytes are read that the tables would not
+/// have asked for.
 pub struct Probe {
     path: PathBuf,
     facts: Option<crate::formats::head::Facts>,
     front: Option<std::sync::Arc<crate::formats::head::Head>>,
-    /// The whole window, read here only where the front says nothing — the one case where the
-    /// tables below cannot answer from the front alone.
+    /// Full window when [`needs_the_window`] held for the front; `None` when the front settled
+    /// a non-raw form (answered from `front` without a window) or the head could not be read.
     window: Option<std::sync::Arc<crate::formats::head::Head>>,
 }
 
 impl Probe {
-    /// Everything the question below needs from the disk, read once.
+    /// Read every byte-table input for `path` once: the entry, the front, and the window when
+    /// `needs_the_window` says so.
+    ///
+    /// `ENTRY_READS` (test only) counts this call. A cloud placeholder is never opened:
+    /// `Facts::needs_download` / `crate::shell::cloud_files::needs_download` is checked from
+    /// the entry before `File::open` inside `head::of*`.
     pub fn read(path: &Path) -> Self {
         #[cfg(test)]
         ENTRY_READS.with(|reads| reads.set(reads.get() + 1));
 
-        // A file whose content is not on this machine is not opened at all, and that question
-        // is answered out of the directory entry rather than by trying (see `cloud_files`).
         let Some(facts) = crate::formats::head::Facts::read(path) else {
             let front = crate::formats::head::of(path);
             let window = front.clone().filter(|head| needs_the_window(head));
@@ -101,8 +103,12 @@ impl Probe {
         }
     }
 
-    /// The same for a caller that has already read the file's own entry, which reads the head
-    /// against that entry rather than reading the entry again.
+    /// Like [`Probe::read`] for a caller that already holds `Facts`: passes `facts` to
+    /// `head::of_with_facts` and `head::full_with_facts` instead of reading the entry again.
+    ///
+    /// GOTCHA: `facts` is not retained (`facts: None`), so [`Probe::facts`] returns `None` here
+    /// and [`window_of`] falls back to `head::full` (one fresh metadata read) when no window was
+    /// pre-read.
     fn borrowed(path: &Path, facts: &crate::formats::head::Facts) -> Self {
         let front = crate::formats::head::of_with_facts(path, facts);
         let window = front
@@ -118,9 +124,12 @@ impl Probe {
         }
     }
 
-    /// The file's own directory entry, for a question that needs the version of the file to
-    /// hold an answer under — the probe's verdict, the router's video claim — rather than to
-    /// read anything.
+    /// The directory entry [`Probe::read`] read, for callers needing the file's version key,
+    /// length, `is_file` or `needs_download` without another `fs::metadata`: routing's
+    /// `kind_of_with_facts`/`page_of`, `native_formats::job_for`, the pin info panel.
+    ///
+    /// `None` when `Facts::read` failed (missing/unreadable file) or for a `Probe::borrowed`
+    /// built by [`of_with_facts`].
     pub fn facts(&self) -> Option<&crate::formats::head::Facts> {
         self.facts.as_ref()
     }
@@ -130,11 +139,12 @@ impl Probe {
         self.path.as_path()
     }
 
-    /// Whether reading the file would have to fetch its content first (see `cloud_files`).
+    /// Whether reading the file would have to fetch cloud content first
+    /// (`crate::shell::cloud_files`).
     ///
-    /// A caller that has read the entry gets the answer out of it; a file with no entry to
-    /// read has nothing on this machine either way, and the question is asked of the path as
-    /// it always has been.
+    /// CONTRACT: uses `Facts::needs_download` when the entry was read; `facts == None` (missing
+    /// file or `Probe::borrowed`) returns `true` (`Option::is_none_or`), so callers such as
+    /// `src/ui/preview_window/load_dispatch.rs` refuse the load rather than open it.
     pub fn needs_download(&self) -> bool {
         self.facts
             .as_ref()
@@ -142,41 +152,36 @@ impl Probe {
     }
 }
 
-// How many times a probe has read a file's directory entry, which is how many `fs::metadata`
-// calls a run of hovers paid for reading "what is this file" against the disk.
-//
-// It is the count the whole of this module's split is for, and it is counted rather than
-// argued about: six questions about one file used to make six of them, one per question,
-// because nothing was handed down between them. It is per-thread because the tests that read
-// it run beside each other, and a count of one thread's probes taken while another's are added
-// to it says nothing about either. It is a comment rather than a doc because a `thread_local!`
-// block carries no doc of its own.
+// Test counter of `Facts::read` (`fs::metadata`) calls made by `Probe::read` on this thread.
+// WHY per-thread: tests run in parallel and a shared count would include other tests' probes.
+// `//` not `///`: a `thread_local!` block cannot carry a doc comment.
+// INVARIANT: `src/ui/preview_window/tests/hover.rs::a_hover_reads_the_files_entry_once` pins
+// this to 1 for the six questions one hover asks about a file (was six entry reads).
 #[cfg(test)]
 thread_local! {
     static ENTRY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The entry reads this thread has made, and a way to start counting again from nothing.
+/// `ENTRY_READS` for this thread.
 #[cfg(test)]
 pub(crate) fn entry_reads() -> usize {
     ENTRY_READS.with(std::cell::Cell::get)
 }
 
+/// Reset this thread's `ENTRY_READS` counter to 0.
 #[cfg(test)]
 pub(crate) fn count_entry_reads_from_now() {
     ENTRY_READS.with(|reads| reads.set(0));
 }
 
-/// Whether the tables below cannot answer from the front alone, and so the whole window is
-/// what they will ask about: a front that names nothing, and a front that names the container
-/// a camera raw is written in rather than a picture of its own.
+/// `Probe`'s window pre-read predicate: true when the short head cannot answer alone —
+/// `complete()` (whole window already in hand), `front()` names nothing, or `nature()` marks a
+/// camera-raw container (TIFF, whose real kind comes from the name / infer tables).
 ///
-/// The condition is the one `read` below uses to decide whether to go on to the window, written
-/// once here so that the read above and the question below cannot disagree about it. It is
-/// deliberately blind to the lists: a front that names a format no list claims is the one case
-/// where the window is wanted and the front did not say so, and it is answered by reading the
-/// window under whatever the caller happens to hold — which is `head`'s own cache for every
-/// hover after the first.
+/// [`read`] mirrors the front half inline (a named front that is not a raw container answers
+/// from `front` without a window). Blind to `AppConfig` on purpose: a front naming a format no
+/// list claims is answered by [`window_of`] (served from `head`'s `HEADS` cache after the first
+/// read), because only the lists can say "no".
 fn needs_the_window(head: &crate::formats::head::Head) -> bool {
     head.complete()
         || head.front().is_none()
@@ -185,47 +190,39 @@ fn needs_the_window(head: &crate::formats::head::Head) -> bool {
             .is_some_and(|nature| nature.container_of_a_raw)
 }
 
-/// The kind a file's content belongs to, where that is not what its name says.
+/// Classify one file from its path and a config in hand: [`Probe::read`] then [`answer`].
 ///
-/// Asked where a file's kind is decided — the hook's gate, the loader and the layout —
-/// and answered from the cache where the same file has been asked about already in this
-/// hover. `Content::Unknown`, where that is the answer, leaves the kind to the list the
-/// name is written in.
+/// `config.excludes(path)` is checked before the disk read, so an excluded file is never
+/// opened; `answer` repeats the check for callers that pass a [`Probe`] directly. `Unknown`
+/// leaves the kind to the name's list. Callers: `of_reaching_config` (engine tiers) and
+/// tests; the hook uses [`of_with_facts`], the loader/layout use `Probe::read` + `answer` via
+/// `crate::formats::routing::resolve`.
 ///
-/// It is [`Probe::read`] followed by [`answer`], which is the shape every caller that has more
-/// than one question about a file wants: read once, answer as often as asked.
-///
-/// The configuration is passed in rather than taken here: the lists are what the names a
-/// file's bytes answered with are turned into a kind by, and the caller either has them in
-/// hand already or takes them once for this question. Nothing below takes that lock, which is
-/// what makes a second acquisition on one thread impossible rather than merely unlikely: a
-/// lock taken twice hangs the thread that asked, and this question is asked from the hook, the
-/// loader, the layout and the engines' own request sides.
+/// WHY the config is passed in, never locked here: `crate::CONFIG` is a non-reentrant
+/// `std::sync::Mutex`; a second lock on one thread deadlocks. `of`/`answer`/`read` never lock
+/// it (only `of_reaching_config` does, cloning under a short lock); the hook's gate, the
+/// loader, the layout and the engines' request sides all call in.
 pub fn of(path: &Path, config: &AppConfig) -> Content {
-    // A name the user excluded from preview is answered before the file is opened at all:
-    // the exclusion outranks both the bytes and every list.
+    // Exclusion outranks bytes and lists; checked before `Probe::read` so an excluded file is
+    // never opened (`answer` repeats it for direct callers).
     if config.excludes(path) {
         return Content::Foreign;
     }
     answer(&Probe::read(path), config)
 }
 
-/// The question [`of`] asks, with the configuration's lock taken here rather than handed in.
+/// [`of`] for callers with no `AppConfig` in hand: snapshot `crate::CONFIG`, classify from it.
 ///
-/// It is the four engine tiers' own form and it exists because those four are the only questions
-/// in this layer with no configuration of their own to be handed one through: they are asked
-/// before any hover is installed for the file — by a render tier deciding whether it is the
-/// engine that draws it — so there is nothing in hand to hand them.
-///
-/// The order is the whole of it. The file's own entry is read first, with no guard held, and the
-/// lists are taken under the guard only for the lookup that consults them: a guard held across a
-/// `content_type::of` is a guard every other thread of the app waits on for as long as the disk
-/// takes, and these are asked from the engines' own threads as well as the preview's. A
-/// configuration that will not open is answered with the one answer that needs none of them, which
-/// is what every caller that reads the lock itself already does (see `mod tests` below, which
-/// still holds).
+/// ORDER: `CONFIG.lock()` -> `AppConfig::clone` -> guard dropped -> `of(path, &snapshot)`
+/// (disk read, then list lookups against the snapshot). The guard is never held across the
+/// read; these are asked from engine threads as well as the preview's. Callers:
+/// `calibre_formats::is_engine_ebook` (via `content_of`), `libre_formats::engine_page_kind`,
+/// `magick_formats::{is_engine_picture, is_the_only_reader}`, `peazip_formats::is_engine_archive`.
+/// CONTRACT: poisoned `CONFIG` lock -> `Content::Unknown` (no lists consulted). Test
+/// `crate::formats::content_type::tests::of_reaching_config_snapshots_config_and_classifies_without_holding_lock`
+/// checks classification and that `CONFIG` is unlocked afterwards.
 pub(crate) fn of_reaching_config(path: &Path) -> Content {
-    // Snapshot config under short lock so CONFIG is never held across disk I/O.
+    // Snapshot config under a short lock so CONFIG is never held across disk I/O.
     let Ok(config) = crate::CONFIG.lock().map(|config| config.clone()) else {
         return Content::Unknown;
     };
@@ -233,16 +230,16 @@ pub(crate) fn of_reaching_config(path: &Path) -> Content {
     of(path, &config)
 }
 
-/// The same question of a file whose own bytes have already been read into a [`Probe`].
+/// Classify a file whose head was already read into `probe`, using `config`'s lists.
 ///
-/// This is the half that consults the lists, and it is a separate function from [`Probe::read`]
-/// so that what it reads and what it consults cannot be done in the wrong order: the reading is
-/// over before this is called, and a caller holding the configuration to have the lists in hand
-/// is holding it over a cache lookup and a set of list comparisons rather than over a
-/// `File::open`.
+/// Separate from [`Probe::read`] so a caller holding `CONFIG` holds it only over the cache
+/// lookup and list comparisons, not over the head read.
+/// ORDER: `config.excludes` -> key (from `probe.facts`, else `head::key(path)` — an extra
+/// `fs::metadata` for a probe with no facts) -> `answered`.
+/// GOTCHA: `read` can still hit `window_of`'s full-window read for a front naming a format no
+/// list claims.
 pub fn answer(probe: &Probe, config: &AppConfig) -> Content {
-    // The user's exclusion list outranks the content answer, the audio probe and the cached
-    // answer alike: a name it holds is never previewed, whatever the file's bytes say.
+    // Excluded name -> `Foreign` before key/cache/audio-probe; outranks the bytes and every list.
     if config.excludes(probe.path()) {
         return Content::Foreign;
     }
@@ -255,12 +252,13 @@ pub fn answer(probe: &Probe, config: &AppConfig) -> Content {
     answered(key, probe, config)
 }
 
-/// The same question, for a caller that has already read the file's own entry and wants to hand
-/// the reading on rather than keep it.
+/// [`answer`] for a caller that already holds `Facts` (the hook's gate): `config.excludes`
+/// check -> `answered` with `facts.key()` and a `Probe::borrowed`.
 ///
-/// It is the form the hook asks it in — the entry is in hand there because the hook read it to
-/// answer whether the file is a file at all — so nothing is read again and nothing is held that
-/// the caller has not already chosen to hold (see `explorer_hook::normalize_media_path`).
+/// Caller: `src/shell/explorer_hook/probe_trace.rs::is_media_file_with_facts` (reached from
+/// `src/shell/explorer_hook/locations.rs::normalize_media_path`), which holds the `CONFIG`
+/// guard across this call. No entry re-read for the head; the borrowed probe keeps
+/// `facts: None`, so a window read later (`window_of`) falls back to `head::full(path)`.
 pub fn of_with_facts(
     path: &Path,
     facts: &crate::formats::head::Facts,
@@ -272,17 +270,15 @@ pub fn of_with_facts(
     answered(facts.key().clone(), &Probe::borrowed(path, facts), config)
 }
 
-/// The kind a file's content belongs to, held under the key it was read at.
+/// Cached classification for `key`: audio-only verdict -> `ANSWERS` -> [`read`] -> store.
+///
+/// ORDER: `audio_formats::probed_audio_only_in` is asked before the cache: the probe verdict
+/// overrides a `Content` cached earlier as the container's brand kind (an `.mp4` holding only a
+/// sound), and keying by `head::Key` avoids a metadata read when the entry is already in hand.
 fn answered(key: crate::formats::head::Key, probe: &Probe, config: &AppConfig) -> Content {
-    // The one answer that is not a table's, and it is asked before the cache rather than after
-    // it: a container whose own streams a probe found a sound in and no picture is a sound
-    // whatever its box is called, and the answer held below was read before that probe ran —
-    // an `.mp4` that is really a song would be cached as the video its brand says it is and
-    // stay one for the version of the file the probe had already corrected (see
-    // `audio_formats::probed_audio_only`).
-    //
-    // Asked of the key rather than of the path, so that a caller who has already read the
-    // directory entry does not have it read again to look this up in a table in memory.
+    // Audio-only verdict outranks the cached answer: a container a probe found a sound in and
+    // no picture is Audio whatever its brand kind cached earlier (see
+    // `crate::formats::audio_formats::probed_audio_only_in`).
     if crate::formats::audio_formats::probed_audio_only_in(&key) {
         return Content::Kind(PreviewType::Audio);
     }
@@ -302,23 +298,18 @@ fn answered(key: crate::formats::head::Key, probe: &Probe, config: &AppConfig) -
     answer
 }
 
-/// What the file holds, read once and not held. The lists the names it answered with are
-/// turned into a kind by are the caller's, which is why nothing here takes the configuration
-/// lock (see [`of`]).
+/// Uncached classification of `probe` against `config`'s lists; no `CONFIG` lock is taken (see
+/// [`of`]).
 ///
-/// The tables are asked in the order they can answer in: the bytes first, through the
-/// formats every tool agrees on and then through the ones an engine here reads that no
-/// such table carries, and the name the file is under last, for the formats whose own head
-/// is nothing either table knows — see [`KIND_BY_NAME`] for what is in that one.
+/// ORDER: (1) `probe.front` names (short picture-family front from `head`) -> [`kind_claiming`],
+/// unless the front is a camera-raw container or no list claims a name; (2) [`window_of`] bytes
+/// -> [`detected_names`] (`infer::get`, then `signatures::SIGNATURES`) -> [`classify`];
+/// (3) `text_formats::lookup_extension` + [`kind_by_name`] name table; else `Unknown`.
 fn read(probe: &Probe, config: &AppConfig) -> Content {
     let path = probe.path.as_path();
-    // The front of the file first, and the kind its own form settles by itself: the bytes
-    // at the front of a picture are a picture's, whatever the file is called, and nothing
-    // further is read of one. A front that settles nothing — a container a camera raw is
-    // written in, a file whose signature is further in, a file whose form says nothing at
-    // all — is the front the whole window is read for, and that read is `Probe`'s rather than
-    // this function's: it is made before the caller had any configuration in hand, which is
-    // the whole of what `Probe` is for.
+    // Front-form fast path: a non-raw front naming a list-claimed format answers without a
+    // window read. A raw container (TIFF) falls through so the name picks the raw kind; a front
+    // naming nothing, or a format no list claims, falls through to `window_of`.
     if let Some(head) = probe.front.as_deref() {
         if let Some(names) = head.front() {
             if !head
@@ -341,22 +332,22 @@ fn read(probe: &Probe, config: &AppConfig) -> Content {
         return classify(path, names, config);
     }
 
-    // Neither table named the front of the file, so the name it carries is what is left to
-    // ask. A file with no name to ask about — one with no extension at all — has nothing
-    // here to disagree with either, and is left to the lists.
+    // No byte table named the window: the name table answers for extensions that no head can
+    // settle (`KIND_BY_NAME` / `GUARDS`). An extensionless file has nothing to ask here and is
+    // left to the lists (`Unknown`).
     crate::formats::text_formats::lookup_extension(path)
         .and_then(|extension| kind_by_name(&extension, probe))
         .unwrap_or(Content::Unknown)
 }
 
-/// The window the tables are asked about, read into the probe where its front said the window
-/// was what the question needed, and read here where it did not.
+/// The `PROBE_BYTES` window for the tables: `probe.window` when `Probe::read`/`borrowed`
+/// pre-read it, else read here via `head::full_with_facts` (facts in hand) or `head::full`.
 ///
-/// The second of those two is the one case where a file's whole four kilobytes are read while
-/// the caller holds the configuration, and it is left there rather than read twice: a front that
-/// names a format no list claims is the only way to reach it, the lists are what make that
-/// answer "no", and reading the window for every front that names anything would be four
-/// kilobytes read for every picture on the machine (see [`Probe::read`]).
+/// GOTCHA: reached with `window == None` when the front named a format no list claims (the one
+/// case `needs_the_window` could not pre-read because only the lists can say "no"), so that
+/// 4 KiB read happens with `config` in hand; or when the head was unreadable (`None`).
+/// Pre-reading the window for every named front would read 4 KiB for every picture; the read
+/// here leaves the complete head in `head`'s `HEADS` cache for the next hover.
 fn window_of(probe: &Probe) -> Option<std::sync::Arc<crate::formats::head::Head>> {
     if let Some(window) = probe.window.as_ref() {
         return Some(std::sync::Arc::clone(window));
@@ -368,64 +359,63 @@ fn window_of(probe: &Probe) -> Option<std::sync::Arc<crate::formats::head::Head>
     }
 }
 
-/// What the file's own bytes say it is: the names the format is known by to the lists, or
-/// nothing where the front of the file is not a format either table names.
+/// Names for the format the bytes hold: `infer::get` via [`names_of`], else
+/// `signatures::SIGNATURES`; `None` when neither table names the window.
+///
+/// An `infer` match whose [`names_of`] is `None` (archives/boxes, `ogg`, `qcow2`, `heif`) falls
+/// through to `SIGNATURES` so a more specific app signature (Theora Ogg, `QFI\xFB`, ...) can
+/// still match. `Some(&[])` marks a recognized foreign format (program, `midi`).
 pub(super) fn detected_names(probe: &[u8]) -> Option<&'static [&'static str]> {
-    // The formats every table agrees on, in the names this app's lists carry.
+    // Common formats (`infer`); `Some(&[])` marks a recognized un-previewable format.
     if let Some(kind) = infer::get(probe) {
         if let Some(names) = names_of(&kind) {
             return Some(names);
         }
     }
 
-    // And the formats no such table carries, which is what the table below is for.
+    // App-specific signatures `infer` lacks, or leaves to the name (`signatures::SIGNATURES`).
     SIGNATURES
         .iter()
         .find(|signature| signature.matches(probe))
         .map(|signature| signature.names)
 }
 
-/// What one of the common formats means for this app, in the names its lists carry, or
-/// nothing where the format is one the name should still decide.
+/// Map an `infer` format (`Type::extension`) to the list names it answers with.
 ///
-/// A name is not the only way a format is written — a JPEG is a `jpg` and a motion JPEG is
-/// an `mjpg`, an ISO base media file is an `mp4` and a `mov` — and every one of those
-/// names belongs here, because the answer is not "what is this" but "is this what the file
-/// is called": a name the file already carries is the two agreeing, and the reply is that
-/// there is nothing to override.
+/// CONTRACT: `Some(&[...])` -> names [`classify`] compares case-insensitively with the file's
+/// own extension (agreement -> `Unknown`) and turns into a kind via [`kind_claiming`];
+/// `Some(&[])` -> recognized but unclaimed -> `Content::Foreign`; `None` -> fall through to
+/// `signatures::SIGNATURES`, then the name table.
 ///
-/// What is *not* answered here is as deliberate as what is. A **box** — a zip, a 7z, a
-/// tar — is not a kind, so nothing is answered for one and the name decides, which is what
-/// keeps an OpenDocument, an iWork document and an Office package working. Ogg is the one
-/// container that is sometimes a video, and which it is is a question for the table below
-/// rather than for a guess. A format whose signature is its text — an SVG, an HTML page —
-/// is left to the text lists for the same reason.
+/// A format has many spellings (JPEG `jpg`/`mjpeg`, ISO BMFF `mp4`/`mov`), and all must be
+/// listed: a name the file already carries is agreement, anything else is an override.
+///
+/// WHY `None` for containers: zip/7z/rar/tar/gz/bz2/xz/cab/iso/dmg are boxes, not kinds, so the
+/// name decides (keeps OpenDocument/iWork/Office packages working). `ogg` is left to the Theora
+/// video vs sound entries in `signatures::SIGNATURES`; text-signature formats (SVG/HTML) fall
+/// to the `_` arm for the same reason.
 fn names_of(kind: &Type) -> Option<&'static [&'static str]> {
     match kind.extension() {
         "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "cab" | "iso" | "dmg"
         | "ogg" => None,
 
-        // A disk image is a box like the ones above, and `qcow2` is the one of those that the
-        // common table files under its own heading rather than among them: what a `.qcow2` holds
-        // is a file system, and the answer this app has for one is the PeaZip engine's rather than
-        // a program's — which is the answer the arm below would otherwise give it, and the reason
-        // it is named here rather than left to it (see `peazip_formats`).
+        // `infer` files `qcow2` under `MatcherType::App`; the App arm below would answer
+        // `Foreign`, but a QEMU image is a disk image `[peazip]` claims. Returning `None` lets
+        // `signatures::SIGNATURES` (`QFI\xFB`) name it `qcow`/`qcow2` so `classify`/name order
+        // reaches PeaZip (`src/formats/peazip_formats.rs`).
         "qcow2" => None,
 
-        // Nothing to show at all: a program. No kind of this app previews one, so a
-        // document's name that holds one starts no engine — which is the answer this whole
-        // module exists to give for the files that were never documents.
+        // `MatcherType::App`: programs, executables and certs (wasm/elf/exe/dll/mach/class/bc/
+        // dex/obj/der/pem, etc.). Recognized with no names -> `classify` yields `Foreign`, so an
+        // executable under a document's name starts no engine.
         _ if matches!(kind.matcher_type(), MatcherType::App) => Some(&[]),
 
-        // A sound, in the names the `[audio]` list carries: what the common table knows about
-        // one is what every file manager agrees on, and what this app does with the file —
-        // which of the two engines plays it, and what the card beside it says — is the list's
-        // and the probe's business (see `audio_formats` and `audio_track`).
+        // `MatcherType::Audio`: map to the names the `[audio]` list carries. Which of the two
+        // players plays the file (Windows media engine or FFmpeg `ffplay`) and the card facts
+        // are `src/formats/audio_formats.rs` / `src/readers/audio_track.rs` business.
         //
-        // A MIDI sequence is the one the common table names that this app has nothing for:
-        // the GS Wavetable synthesizer is a MIDI *out* device and not a decoder, so neither
-        // engine here plays a `.mid` under any name, and the answer is the no-preview answer
-        // a program gets (see `TODO.md`).
+        // `midi` -> `Some(&[])` (Foreign): GS Wavetable is a MIDI out device, not a decoder, so
+        // neither player here plays `.mid` (see `TODO.md`).
         "midi" => Some(&[]),
         "mp3" => Some(&["mp3"]),
         "m4a" => Some(&["m4a", "m4b"]),
@@ -458,9 +448,10 @@ fn names_of(kind: &Type) -> Option<&'static [&'static str]> {
         "psd" => Some(&["psd", "psb"]),
         "heic" => Some(&["heic", "heif"]),
         "avif" => Some(&["avif"]),
-        // A JPEG XL picture is asked of the codec Windows has for it, and an OpenRaster
-        // project is read out of the container it keeps its finished picture in: both are
-        // names a list here carries, and the common table is what names them.
+        // `jxl`: Windows' JPEG XL codec is asked first, `jxl-oxide` is the fallback
+        // (`src/readers/jxl_image.rs`); `ora`: OpenRaster project read from its zip container
+        // (`src/readers/project_image.rs`). Both names are carried by lists (`[image]`, `[design]`)
+        // and named by `infer`.
         "jxl" => Some(&["jxl"]),
         "ora" => Some(&["ora"]),
 
@@ -474,48 +465,46 @@ fn names_of(kind: &Type) -> Option<&'static [&'static str]> {
     }
 }
 
-/// One of FFmpeg's own formats: a name the video list carries that no signature above
-/// names — a container whose header is not one of the common ones, a raw stream, a
-/// capture, game or camera format.
+/// Pair an FFmpeg/video-list name with `PreviewType::Videos` for [`KIND_BY_NAME`]: a container,
+/// raw stream, capture, game or camera format that no signature names.
 const fn video(extension: &'static str) -> (&'static str, PreviewType) {
     (extension, PreviewType::Videos)
 }
 
-/// One of the documents the render engine draws: a name the `[libre]` list carries that
-/// no signature above names.
+/// Pair a `[libre]` (render engine) name with `PreviewType::Libre` for [`KIND_BY_NAME`].
 const fn engine(extension: &'static str) -> (&'static str, PreviewType) {
     (extension, PreviewType::Libre)
 }
 
-/// One of the books the ebook engine reads: a name the `[calibre]` list carries that no
-/// signature above names.
+/// Pair a `[calibre]` (ebook engine) name with `PreviewType::Calibre` for [`KIND_BY_NAME`].
 const fn ebook(extension: &'static str) -> (&'static str, PreviewType) {
     (extension, PreviewType::Calibre)
 }
 
-/// The names no table above answers for, and the kind each of them belongs to.
+/// Name-only fallback table (`extension, kind`) for names no byte signature settles.
 ///
-/// What is left once the two tables above have answered for everything they can is short,
-/// and every entry in it is a name a head cannot settle:
+/// INVARIANT: every entry is claimed by its kind's default list (`[video]`, `[libre]`,
+/// `[calibre]`) and by no `signatures::SIGNATURES` entry. Pinned by
+/// `src/formats/content_type/tests/answers.rs::{the_table_holds_the_names_the_lists_hold,
+/// a_name_a_signature_answers_is_not_answered_by_its_name}`.
 ///
-/// * a document that is a container and says nothing about itself inside the probe: an
-///   iWork document (`key`, `numbers`, `pages`), a StarOffice 5 one (`sda`, `sdc`, `sdd`,
-///   `sdw`), a Visio one (`vsd`), a Publisher one, the Pocket Word one, a Zoner one, a
-///   gzip-wrapped AbiWord or Gnumeric document, or a Word for the Macintosh file that is
-///   one of the older shapes;
-/// * a format whose signature is its own text, which the text lists answer for: a flat
-///   OpenDocument, a Visio `.vdx`;
-/// * a name without any probe of its own — `mvi` and `mxg`, which FFmpeg reads by name,
-///   `psp` and `vw`, which no demuxer of its registers, and `cin`, whose demuxer is gone;
-/// * and the two TiVo names, whose chunk headers sit a hundred and twenty-eight kilobytes
-///   apart, which is not a question the head of a file can be asked.
+/// Entries by reason:
+/// - documents that are containers/compressed and silent in the probe: iWork (`key`, `numbers`,
+///   `pages`), StarOffice 5 (`sda`, `sdc`, `sdd`, `sdw`), Visio (`vsd`, `vsdm`, `vsdx`, `vstx`),
+///   Publisher (`pub`), Pocket Word (`psw`), Zoner (`zmf`), AbiWord/Gnumeric (`abw`, `gnm`,
+///   `gnumeric`, `zabw`), Mac Word (`mw`), Palm `.pdb` (guarded first; see [`GUARDS`]);
+/// - formats whose signature is their own text (deliberately absent from `SIGNATURES`): flat
+///   OpenDocument (`fodg`, `fodp`, `fodt`), Visio `.vdx`;
+/// - names no head can settle: `flm` (magic 36 bytes before EOF), `mvi`/`mxg` (FFmpeg reads
+///   them by name), `psp`/`vw` (no registered demuxer), `cin` (demuxer removed), TiVo `ty`/`ty+`
+///   (chunk headers 128 KiB apart);
+/// - ebooks whose head is nothing to ask: `htmlz` (zip), `snb` (SQLite), `pml`, `tcr`.
 ///
-/// A name here answers with the kind, because a name is the only thing left to answer with,
-/// and it answers whether or not a list in `config.ini` still holds it: what a format *is*
-/// does not change with a setting, and a user who wants none of these previewed has the
-/// kind's own switch in the tray's `Preview Types`.
+/// CONTRACT: answers `Kind` unconditionally, ignoring `config.ini` lists — what a format is
+/// does not change with a setting; the tray's `Preview Types` switch (`PreviewType::enabled`)
+/// gates the preview instead.
 pub(super) static KIND_BY_NAME: &[(&str, PreviewType)] = &[
-    // The video names nothing here can ask the bytes about.
+    // Video names no byte probe can ask about.
     video("cin"),
     video("flm"),
     video("mvi"),
@@ -524,7 +513,7 @@ pub(super) static KIND_BY_NAME: &[(&str, PreviewType)] = &[
     video("ty"),
     video("ty+"),
     video("vw"),
-    // And the documents of the render engine's list that are containers, text, or both.
+    // Render-engine documents that are containers, text, or both.
     engine("abw"),
     engine("fodg"),
     engine("fodp"),
@@ -549,43 +538,45 @@ pub(super) static KIND_BY_NAME: &[(&str, PreviewType)] = &[
     engine("vstx"),
     engine("zabw"),
     engine("zmf"),
-    // And the books of the ebook engine's list whose own head is nothing to ask about: the two
-    // texts of the dedicated readers, the SQLite database a `.snb` is, and the zip an `.htmlz` is.
-    // The books beside them are answered by their own bytes above, and every one of them is a name
-    // this table would otherwise have no opinion about at all.
+    // Ebooks with no byte signature: `htmlz` (zip), `snb` (SQLite), `pml`/`tcr` (dedicated reader
+    // text). Other ebook names are answered by their own bytes above.
     ebook("htmlz"),
     ebook("pml"),
     ebook("snb"),
     ebook("tcr"),
 ];
 
-/// The names in the table above that are more than one format's, and the question asked of
-/// the bytes before any of them is answered.
+/// Extension guards: names shared by two formats, disambiguated by the file's head before any
+/// name-table answer (checked first in [`kind_by_name`]).
 ///
-/// A name is here where the format one list reads shares its spelling with another format, and
-/// where the two can be told apart from the front of the file. What such a name answers is the
-/// format the file's own head names — the kind that previews it, whether that is the format the
-/// list the name is filed under reads or the kind another list claims, as a `.vhd` of VHDL source
-/// is a page of text — or nothing at all, where no kind of this app previews the other format: a
-/// `.pdb` that is a Microsoft program database is a file no engine here is started for.
+/// CONTRACT: each guard returns the same three outcomes as the byte tables (`Kind` / `Foreign`
+/// / `Unknown`); `Unknown` leaves the answer to the list order. Not all names here are in
+/// [`KIND_BY_NAME`] (`vhd`, `dif` are not).
+/// - `pdb`: Palm OS database -> `Kind(Libre)` (render-engine filters read it); Microsoft program
+///   database (v2/v7) or anything else -> `Foreign`
+///   (`matchers::palm_ebook_or_program_database`). A Mobipocket `.pdb` (`BOOK`/`MOBI`) is
+///   caught earlier by `signatures::SIGNATURES` and answers `Calibre`.
+/// - `vhd`: text head (no NUL byte) -> `Kind(Text)` (VHDL source); binary/disk image ->
+///   `Unknown` (list order: `[peazip]` claims `vhd`) (`matchers::vhdl_source_or_disk_image`).
+/// - `dif`: text head -> `Kind(Libre)` (DIF spreadsheet); DV stream is caught earlier by
+///   `signatures::SIGNATURES` (`dv`/`dif`), any other binary -> `Unknown` (list order: `[video]`
+///   claims `dif`) (`matchers::spreadsheet_or_dv_stream`).
 pub(super) static GUARDS: &[(&str, Guard)] = &[
     ("pdb", palm_ebook_or_program_database),
     ("vhd", vhdl_source_or_disk_image),
     ("dif", spreadsheet_or_dv_stream),
 ];
 
-/// The question a name in [`GUARDS`] is asked of the front of a file, answered in the same
-/// three terms the tables answer in: the kind that previews what the bytes hold, nothing
-/// where no kind of this app previews them, and no opinion where the bytes do not say.
+/// Head test for one [`GUARDS`] extension; same three outcomes as the byte tables (`Kind` /
+/// `Foreign` / `Unknown`). `probe` is the head window bytes (`Head::bytes`).
 type Guard = fn(&[u8]) -> Content;
 
-/// What the name a file carries answers for it, where the tables above named nothing.
+/// Name-table answer for an extension whose bytes matched no signature: [`GUARDS`] first
+/// (byte-disambiguated shared names), then [`KIND_BY_NAME`] (`Kind`); `None` when neither table
+/// holds the extension, leaving the kind to the lists.
 ///
-/// It is the last of the three questions this module asks of a file: the bytes first,
-/// through the two signature tables, and the name after them, through the table above —
-/// whose own exception, a name that is two formats, is asked of the bytes in between (see
-/// [`GUARDS`]). `None` where the name is not one the table holds, which is where a file's
-/// kind is left to the lists, as it has always been.
+/// ORDER: called from [`read`] after [`detected_names`] returned `None`; matches
+/// case-insensitively. `probe` is the window bytes handed to a guard.
 pub(super) fn kind_by_name(extension: &str, probe: &[u8]) -> Option<Content> {
     if let Some((_, guard)) = GUARDS
         .iter()
@@ -600,11 +591,14 @@ pub(super) fn kind_by_name(extension: &str, probe: &[u8]) -> Option<Content> {
         .map(|(_, kind)| Content::Kind(*kind))
 }
 
-/// What the format the bytes named means for this app, for one file.
+/// Turn the names [`detected_names`] answered with into `Content` for `path` under `config`.
+///
+/// CONTRACT: `Unknown` when `path` has no extension (`text_formats::lookup_extension` `None`)
+/// or its own extension is among `names` (agreement); `Kind(Magick)` when `names` is the TIFF
+/// container (`matchers::names_the_container_of_a_raw`) and `[magick]` claims `path`; else
+/// `Kind` for the first name any list claims ([`kind_claiming`]) or `Foreign` when none does.
 pub(super) fn classify(path: &Path, names: &[&str], config: &AppConfig) -> Content {
-    // A file with no extension at all has no name for the content to disagree with, and
-    // one whose own name is among the names the content answered with is the two agreeing:
-    // there is nothing to override either way.
+    // Agreement or no extension -> no override; the name's lists decide.
     let Some(own) = crate::formats::text_formats::lookup_extension(path) else {
         return Content::Unknown;
     };
@@ -613,12 +607,11 @@ pub(super) fn classify(path: &Path, names: &[&str], config: &AppConfig) -> Conte
         return Content::Unknown;
     }
 
-    // A name the ImageMagick engine is asked about is answered as that kind where the bytes
-    // named the container its format is written in rather than a picture of its own: a
-    // camera raw that is a TIFF is a `.nef`, a `.cr2`, an `.arw`, a `.dng` or a `.pef`, and
-    // the name is the camera's own answer about what is inside the box (see
-    // `names_the_container_of_a_raw`). Every other name is answered below, which is where a
-    // `.tif` is taken for the picture it is.
+    // TIFF container bytes under a name the `[magick]` list claims -> `Kind(Magick)`: the
+    // camera raw's own name says what is inside the box (`names_the_container_of_a_raw`).
+    // Default camera-raw names are `[image]` entries (`DEFAULT_IMAGE_EXTENSIONS`), not
+    // `[magick]`, so they fall through to `kind_claiming` below (IMAGE -> `Images`); a `.tif`
+    // is taken for the picture it is.
     if names_the_container_of_a_raw(names) && crate::formats::lists::MAGICK.claims(path, config) {
         return Content::Kind(PreviewType::Magick);
     }
@@ -629,17 +622,14 @@ pub(super) fn classify(path: &Path, names: &[&str], config: &AppConfig) -> Conte
     }
 }
 
-/// The kind of this app that claims one of the names the content answered with, asked in the
-/// one order every classification of a file is asked in.
+/// First of `names` claimed by any list, in `crate::formats::routing::CLAIMS` order.
 ///
-/// Each name is asked of the same table the hook, the loader and the layout ask, by a name of
-/// this module's own making (`content.<extension>`) that stands for the file and is never
-/// opened: a list reads the extension and nothing else, so the file the caller holds is not
-/// touched a second time. It is the name half of that question rather than the file half —
-/// the two extensions a video list shares with the text lists are settled by content, and the
-/// content is exactly what answered here, so there is nothing left to read (see
-/// `routing::kind_of_name`). Nothing claimed by any list is a format this app does not
-/// preview — see [`Content::Foreign`].
+/// Each name is asked as a synthetic `content.<name>` path through
+/// `routing::kind_of_content_name` (`routing::claims` with `Asked::Name`): extension-only list
+/// lookups, no file open, and no `config.excludes` check (the exclusion list names the user's
+/// file, not a content-format name). `Asked::Name` skips the video kind's content probe for
+/// `.ts`/`.mts` shared with the text lists, since the content already answered here.
+/// `None` -> no list previews the format -> [`Content::Foreign`].
 fn kind_claiming(names: &[&str], config: &AppConfig) -> Option<PreviewType> {
     names.iter().find_map(|name| {
         let named = PathBuf::from(format!("content.{name}"));
@@ -648,14 +638,14 @@ fn kind_claiming(names: &[&str], config: &AppConfig) -> Option<PreviewType> {
     })
 }
 
-/// What has been asked and answered, for the hovers of this run. A file saved again is a
-/// file to ask about again, and what says so is what says it everywhere else in this app:
-/// when it was last written and what it weighed (see `head::key`).
+/// Per-run answer cache: `BoundedCache` LRU keyed by `crate::formats::head::Key` (path + mtime +
+/// len), so a re-saved or replaced file misses and is re-read. Capacity
+/// `ANSWERS_MAX_ENTRIES`; cleared by [`clear_answers`].
 static ANSWERS: Lazy<Mutex<crate::cache::BoundedCache<crate::formats::head::Key, Content>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(ANSWERS_MAX_ENTRIES)));
 
-/// Give the answered contents back, which is what the away timer asks for (see `app::away_flush`):
-/// a file is asked about again on its next hover.
+/// Clear [`ANSWERS`]; called by the away flush (`src/app/away_flush.rs::flush_the_caches`) so
+/// the next hover re-classifies.
 pub(crate) fn clear_answers() {
     if let Ok(mut answers) = ANSWERS.lock() {
         answers.clear();
