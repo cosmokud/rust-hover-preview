@@ -1,18 +1,20 @@
-//! The details card: what a file is, and what it says about itself.
+//! Details card: one modal plain-Win32 window over the pin, listing a file's facts and enabled
+//! metadata sections.
 //!
-//! One modal window over the pin, opened from its right-click menu. It is deliberately the
-//! plain Win32 shape rather than the hand-painted card `ask_card` is: the content is a long
-//! list of text, and a read-only multiline edit gives it scrolling, selection and copy for
-//! nothing, which is exactly what a user does with a metadata list.
+//! Content: `crate::formats::metadata::FileFacts::read` rows (`Name`, `Folder`, `Size`, `Modified`,
+//! `Type`, plus `Resolution` when `picture_size` answers, oriented by
+//! `crate::formats::metadata::Metadata::orientation` and
+//! `crate::formats::metadata::oriented_size`), then the sections
+//! `crate::formats::metadata::Metadata::details` returns for the `Settings::current()` snapshot
+//! taken at open (`EXIF`, `IPTC`, `XMP`, `C2PA`, `ICC Profile`, `MakerNotes`). A family switched
+//! off in the tray is absent from the list.
 //!
-//! What it holds is two answers glued together: [`FileFacts`], which is the same for every
-//! file (name, folder, size, date, type), and the metadata sections [`Metadata::details`]
-//! returns for the families the user has switched on. The settings are read when the card is
-//! opened, so a family turned off in the tray is simply not in the list.
-//!
-//! The window is modal in the ordinary Win32 sense: the owner is disabled while it is up and
-//! the loop here runs until the card is closed. It never touches the pin's own paint, and it
-//! closes on Escape, on Enter and on its button.
+//! Deliberately plain Win32, not a hand-painted card like `src/ui/ask_card.rs`: a read-only
+//! multiline `EDIT` gives scrolling, selection and copy for free. Never touches the pin's paint.
+//! `show` disables the owner and runs its own modal loop until the card is destroyed; Escape,
+//! Enter, the Close button and `WM_CLOSE` close it. XREF: opened from the pin's right-click menu
+//! (`src/ui/preview_window/pin_menu.rs::card_menu_press`,
+//! `src/ui/preview_window/pin_menu.rs::PinMenuRow::Details`).
 
 use std::path::Path;
 use std::sync::Once;
@@ -32,16 +34,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-/// The two children, by the ids the window procedure reads their messages from.
+/// Control ids of the `EDIT` (`DETAILS_TEXT`) and Close `BUTTON` (`DETAILS_CLOSE`): `layout` looks
+/// both up with `GetDlgItem`, and `details_proc` matches `DETAILS_CLOSE` in `WM_COMMAND`.
 const DETAILS_TEXT: i32 = 100;
 const DETAILS_CLOSE: i32 = 101;
 
 static REGISTER: Once = Once::new();
 
-/// Open the details card for `path` over `owner`, and wait until it is closed.
+/// Open the details card for `path` over `owner` and wait until it is closed.
 ///
-/// It is `unsafe` for the reason every function in this app that makes a window is: the
-/// handles are raw and the caller owns the thread's message loop.
+/// SAFETY: `owner` must be a live `HWND` (the pin's window; called on the preview thread from
+/// `src/ui/preview_window/pin_menu.rs::card_menu_press`). Runs a nested modal `GetMessageW` loop
+/// that dispatches every message of the calling thread until `WM_QUIT`, so the caller must hold
+/// no lock across this call.
+///
+/// CONTRACT: disables `owner` for the card's lifetime and re-enables and foregrounds it on exit;
+/// if `owner` was destroyed meanwhile, re-posts `WM_QUIT` so the owner's outer loop still exits.
+/// Returns without a card when `CreateWindowExW` fails; the font handle is deleted on exit.
 pub(crate) unsafe fn show(owner: HWND, path: &Path) {
     unsafe {
         register();
@@ -58,8 +67,9 @@ pub(crate) unsafe fn show(owner: HWND, path: &Path) {
         .chain(std::iter::once(0))
         .collect();
 
-    // The card takes most of the owner, so a long metadata list is read rather than scrolled
-    // through in a slot, and never more than the screen it stands on.
+    // UNIT: pixels. Card = 3/4 of the owner's client width clamped to 420..=1100, 4/5 of its
+    // client height clamped to 320..=900 (failed GetClientRect leaves a zero rect -> 420x320);
+    // outer size via AdjustWindowRect for WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU, no menu.
     let mut owner_box = Default::default();
     unsafe {
         let _ = GetClientRect(owner, &mut owner_box);
@@ -103,7 +113,9 @@ pub(crate) unsafe fn show(owner: HWND, path: &Path) {
         return;
     }
 
-    // The message font, at this window's own DPI, for both children.
+    // GOTCHA: SPI_GETNONCLIENTMETRICS returns the system-DPI message font, not this window's
+    // monitor DPI (process is per-monitor-v2; XREF: `src/main.rs::configure_dpi_awareness`).
+    // Both children get it below via WM_SETFONT with redraw (LPARAM(1)); deleted after the loop.
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
         ..Default::default()
@@ -145,8 +157,8 @@ pub(crate) unsafe fn show(owner: HWND, path: &Path) {
     }
     .unwrap_or_default();
 
-    // The button's word, read before the window is made: `CreateWindowExW` takes a pointer that
-    // lives for the call, and what the card closes with is the language's own word for it.
+    // CONTRACT: `close_label` buffer must outlive the button's `CreateWindowExW`: Win32 copies the
+    // text during that call but reads this buffer there. Label: `crate::lang::tr!("dialog.close")`.
     let close_label: Vec<u16> = crate::lang::tr!("dialog.close")
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -193,8 +205,9 @@ pub(crate) unsafe fn show(owner: HWND, path: &Path) {
     let mut message = MSG::default();
     while unsafe { GetMessageW(&mut message, HWND::default(), 0, 0) }.as_bool() {
         unsafe {
-            // The dialog keyboard: Escape closes, Tab moves between the list and the
-            // button, and the arrow keys are the edit's own.
+            // Dialog navigation: `IsDialogMessageW` moves Tab between the edit and the button,
+            // translates Escape/Enter into WM_COMMAND IDCANCEL(2)/IDOK(1), leaves arrows to the
+            // focused edit, and returns true when it consumed the message.
             if IsDialogMessageW(hwnd, &message).as_bool() {
                 continue;
             }
@@ -207,13 +220,17 @@ pub(crate) unsafe fn show(owner: HWND, path: &Path) {
         let _ = EnableWindow(owner, true);
         let _ = SetForegroundWindow(owner);
         if !IsWindow(owner).as_bool() {
+            // GOTCHA: owner died while the modal loop ran; re-post WM_QUIT so the owner's outer
+            // loop still exits.
             PostQuitMessage(0);
         }
         let _ = DeleteObject(HGDIOBJ(font.0));
     }
 }
 
-/// Put the text and the button where they belong in the card's client area.
+/// Lay out the `EDIT` and Close button in the card's client area: `EDIT` at `(12, 12)` sized
+/// `(width - 24) x (height - 66)`; button 100x30 at `(width - 112, height - 42)`. Called once
+/// before the modal loop and on every `WM_SIZE`; `MoveWindow(..., true)` repaints.
 unsafe fn layout(hwnd: HWND) {
     let mut client = windows::Win32::Foundation::RECT::default();
     if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
@@ -268,7 +285,8 @@ unsafe extern "system" fn details_proc(
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
-            // The button's own id, and the two a dialog's Escape and Enter arrive as.
+            // Close button id, plus the two ids `IsDialogMessageW` sends for Enter/Escape:
+            // IDOK = 1, IDCANCEL = 2.
             if id == DETAILS_CLOSE || id == 1 || id == 2 {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -278,7 +296,8 @@ unsafe extern "system" fn details_proc(
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_KEYDOWN => {
-            // Escape and Enter both close, the way a dialog's do.
+            // Fallback for Escape (0x1B) / Enter (0x0D) when `IsDialogMessageW` passed them
+            // through instead of translating them to WM_COMMAND.
             let key = wparam.0 as u32;
             if key == 0x1B || key == 0x0D {
                 unsafe {
@@ -302,7 +321,11 @@ unsafe extern "system" fn details_proc(
     }
 }
 
-/// Register the window class once for the process.
+/// Register the `"RhpDetails"` window class once per process.
+///
+/// INVARIANT: the class name must equal the one `show` passes to `CreateWindowExW`.
+/// GOTCHA: `RegisterClassExW`'s error is ignored under `call_once`, so a failed registration is
+/// permanent and `show` returns with no card (`hwnd` null).
 unsafe fn register() {
     REGISTER.call_once(|| {
         let instance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
@@ -321,7 +344,11 @@ unsafe fn register() {
     });
 }
 
-/// The whole card as one string: the file's facts, then each enabled metadata section.
+/// The whole card as one string: `FileFacts` rows as `Name: value` lines, then each enabled
+/// metadata section as a blank line, its title, and rows padded `  {name:<widest}  {value}`;
+/// joined with `\r\n` for the `EDIT` (empty-card fallback `card.details.none`).
+/// `Settings::current()` is snapshotted here at open; `picture_size` is oriented through
+/// `Metadata::orientation`/`oriented_size` for the `Resolution` row.
 fn details_text(path: &Path) -> String {
     let settings = crate::formats::metadata::Settings::current();
     let metadata = crate::formats::metadata::read(path);
@@ -357,7 +384,9 @@ fn details_text(path: &Path) -> String {
     lines.join("\r\n")
 }
 
-/// The picture's stored size, by whichever decoder can answer without decoding it.
+/// Raw stored pixel size (pre-orientation) for `Resolution`, header-only: `image`'s
+/// `ImageReader::into_dimensions`, else `crate::readers::wic_image::dimensions` (WIC frame size;
+/// largest entry for `.ico`/`.cur`). Caller applies orientation via `metadata::oriented_size`.
 fn picture_size(path: &Path) -> Option<(u32, u32)> {
     image::ImageReader::open(path)
         .ok()

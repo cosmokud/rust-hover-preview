@@ -1,12 +1,18 @@
-//! The `Custom Preview Editor` window: frameless audio-card-styled editor for custom preview presets.
+//! The `Custom Preview Editor` window: frameless audio-card-styled editor for custom preview
+//! presets.
 //!
-//! Runs on its own thread (opened from tray `WM_COMMAND`), single instance via `OPEN`/`WINDOW`.
-//! Uses native Win32 child controls (`EDIT`, `LISTBOX`, `COMBOBOX`, `msctls_trackbar32`,
-//! owner-drawn `BUTTON`) painted with the active `TextTheme` palette and live theme switching.
+//! Thread: `open` spawns one thread running the message loop (`run`); `OPEN` (single instance) and
+//! `WINDOW` (hwnd for `notify_*`) are the only cross-thread state. Opened from the tray's
+//! `ID_TRAY_CUSTOM_PREVIEW_EDIT` command (`src/shell/tray/event_loop.rs::tray_window_proc`).
+//! Controls: native `EDIT`/`LISTBOX`/`COMBOBOX`/`STATIC` and owner-drawn `BUTTON`s, plus two
+//! custom-class windows painted by their own procs (`SLIDER_CLASS`/`slider_proc`,
+//! `TOGGLE_CLASS`/`toggle_proc`). Palette comes from the active `TextTheme` (`Palette::of`) and is
+//! re-applied on `WM_THEME_CHANGED` (`apply_theme`); captions are re-read on `WM_LANGUAGE_CHANGED`
+//! (`apply_language`).
 //!
-//! **The one question it asks is asked in this app's own card** (`ui::ask_card`), not in a message
-//! box: a delete cannot be undone, and the window asks it with the same rounded card, fonts and
-//! theme as the rest of itself — and with no sound from the platform.
+//! Delete confirmation: `crate::ui::ask_card::ask` draws the question in this app's own layered
+//! card (same `Palette`/fonts/theme, no platform message box, no sound) because a delete cannot be
+//! undone.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Once;
@@ -85,10 +91,11 @@ use crate::ui::ask_card::{self, Question};
 use crate::CONFIG;
 
 const CLASS_NAME: PCWSTR = w!("RustHoverPreviewCustomPreview");
-/// What the editor's own caption says, and the title its drawn titlebar carries: one string so the two
-/// cannot drift. The tray's row and the file's heading keep the shorter `Custom Preview`, which is
-/// what the submenu and the configuration section are called.
+/// Window class for the custom-painted volume slider; registered once (`SLIDER_CLASS_REGISTERED`)
+/// by `create_themed_slider`, window proc `slider_proc`.
 const SLIDER_CLASS: PCWSTR = w!("RustHoverPreviewThemedSlider");
+/// Window class for the themed toggle switch; registered once (`TOGGLE_CLASS_REGISTERED`) by
+/// `create_themed_toggle`, window proc `toggle_proc`.
 const TOGGLE_CLASS: PCWSTR = w!("RustHoverPreviewThemedToggle");
 
 static OPEN: AtomicBool = AtomicBool::new(false);
@@ -98,18 +105,19 @@ static TOGGLE_CLASS_REGISTERED: Once = Once::new();
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIP_TIMER: usize = 3;
-/// How still the pointer has to stand on one control before its tip is worth putting up, and how
-/// often the clock that decides it ticks. The delay is the platform's own habit: a tip that arrived
-/// as soon as the pointer crossed a row would be a tip on every row the hand sweeps over.
+/// How long `tip_tick` must see the same `tip_spot` before `tip_say` shows its tip.
+/// WHY: a tip shown as soon as the pointer crosses a row would pop up on every row swept over.
 const TIP_DELAY: Duration = Duration::from_millis(520);
+/// `TIP_TIMER` period (ms); armed once in `build`, killed in `WM_DESTROY`.
 const TIP_TICK_MS: u32 = 90;
 const PRF_CLIENT: isize = 0x0004;
 
 const WM_BRING_FORWARD: u32 = WM_APP + 17;
 const WM_THEME_CHANGED: u32 = WM_APP + 18;
-/// The language changed under the window: every label it sets on a control and every word it
-/// draws are read from `lang` again, and the layout is measured again for them — a longer word is
-/// a wider control, which is what a repaint alone would not fix.
+/// Language changed under the window (posted by `notify_language_changed`): `apply_language` drops
+/// any standing tip, re-sets label/button captions and refills every combo in its current
+/// language, then invalidates. Geometry is not re-measured (`lay_out` runs only on `WM_SIZE` and in
+/// `build`).
 const WM_LANGUAGE_CHANGED: u32 = WM_APP + 29;
 const WM_STEP_NUMERIC: u32 = WM_APP + 19;
 const WM_SLIDER_SET_VALUE: u32 = WM_APP + 20;
@@ -117,28 +125,29 @@ const WM_SLIDER_GET_VALUE: u32 = WM_APP + 21;
 const WM_TOGGLE_SET_VALUE: u32 = WM_APP + 22;
 const WM_TOGGLE_GET_VALUE: u32 = WM_APP + 23;
 const WM_TOGGLE_CHANGED: u32 = WM_APP + 24;
-/// One step of a preset drag, posted by the list: `wparam` is the drawn row the pointer is over and
-/// `lparam` the drawn row the press landed on (read only on the first step of a drag).
-///
-/// Posted rather than handled in the list, because the reorder rebuilds the box — and doing that
-/// from inside the box's own `WM_MOUSEMOVE` is re-entrant mutation of its drag state: an access
-/// violation, which ends the process and the tray with it, not a panic.
+/// One step of a preset drag (`WM_PRESET_DRAG_MOVE`), posted by `list_subclass_proc` from its
+/// `WM_MOUSEMOVE` while dragging: `wparam` = drawn row under the pointer, `lparam` = drawn press
+/// row (read by `preset_drag_moved` only while `state.drag` is `None`).
+/// WHY posted: the handler reorders `state.presets` and calls `rebuild_list` (`LB_RESETCONTENT`),
+/// which must not run while the list's own proc is on the stack.
 const WM_PRESET_DRAG_MOVE: u32 = WM_APP + 25;
-/// The end of that drag, on the drop or on a capture the list lost some other way.
+/// End of that drag: posted by `list_subclass_proc` on `WM_LBUTTONUP` after a drag, or on
+/// `WM_CAPTURECHANGED` while `dragging`. Handler: clears `state.drag`, sets `dirtied`, `autosave`.
 const WM_PRESET_DRAG_END: u32 = WM_APP + 26;
-/// A field has been left, and what it holds is what the user meant: posted by a control when the
-/// focus or the pointer leaves it, so the save runs on the parent's own message rather than inside
-/// the control's (`WM_PRESET_DRAG_MOVE` says why that matters).
+/// Save request, posted (never sent) by controls that commit an edit: EDIT kill-focus (except
+/// `ID_SEARCH`), combo kill-focus, stepper/slider release or capture loss, toggle flip. Runs
+/// `autosave` on the parent's message, not inside the control's proc (see `WM_PRESET_DRAG_MOVE`).
 const WM_AUTOSAVE: u32 = WM_APP + 27;
-// Posted by list_subclass_proc on row pill click; wparam = drawn row index.
+// Posted by list_subclass_proc on a row-pill click; wparam = drawn row index (into state.shown).
 const WM_PRESET_ROW_TOGGLE: u32 = WM_APP + 28;
 
 const TITLEBAR_LOGICAL_H: i32 = 40;
 const TITLEBAR_BTN_W: i32 = 44;
 const RESIZE_BORDER_LOGICAL: i32 = 6;
-/// How far a combo's label is inset inside its item box. Measured so its first glyph lands on the
-/// column an `EDIT`'s text starts on: the EDIT's container pad (8) plus its own 1px, less the item
-/// box's own 3, less the 2px the combo's font keeps before the glyph.
+/// Inset of a combo's label inside its item box (`combo_label_rect`), so its first glyph lands on
+/// the column an `EDIT`'s text starts on.
+/// UNIT: logical px: 4 = EDIT pad 8 + EDIT 1px - item-box 3 - font 2px bearing (asserted by
+/// `a_combo_label_starts_where_an_edit_starts_its_text`).
 const COMBO_LABEL_INSET_LOGICAL: i32 = 4;
 const STEP_DELAY_MS: u32 = 380;
 const STEP_REPEAT_MS: u32 = 55;
@@ -181,8 +190,9 @@ pub(super) const ID_SIBLING_WINDOWS: i32 = 134;
 pub(super) const ID_PATH_METHOD: i32 = 135;
 pub(super) const ID_PICTURE_WINDOW: i32 = 136;
 const ID_LABEL_BASE: i32 = 140;
-/// The titlebar's three buttons are drawn by the window rather than laid out as controls, so their
-/// ids exist only as the keys a tip is written under (see `ui::tip`).
+/// Synthetic ids (900..=902) for the three titlebar buttons the window paints itself: no child
+/// HWND exists for them (`GetDlgItem` never resolves). Keys into `src/ui/tip.rs::EXPLAINED` /
+/// `tip::editor`, via `titlebar_button_id`.
 pub(super) const ID_TITLEBAR_MINIMIZE: i32 = 900;
 pub(super) const ID_TITLEBAR_MAXIMIZE: i32 = 901;
 pub(super) const ID_TITLEBAR_CLOSE: i32 = 902;
@@ -205,10 +215,12 @@ pub(super) const SCALE_CHOICES: [CustomScaling; 5] = [
     CustomScaling::Override(PreviewScale::FitToScreenReduced(50)),
 ];
 
-/// What a value of the `Scaling` row reads as: the tray's own scaling words for the shares the
-/// two have in common, with the follow-the-tray default first. `Custom…` is the numeric box beside
-/// the row rather than a scaling of its own, and is added to the list on its own (see
-/// `combo_choices`).
+/// Label for one `Scaling` row value: `FollowTray` -> `settings.scale.follow_tray`,
+/// `FitToScreen` -> `settings.scale.fit`, `FitToScreenReduced(n)`/`Percent(n)` ->
+/// `settings.scale.screen` (`"Screen {percent}%"`).
+/// GOTCHA: `Custom…` is not a `CustomScaling`; `combo_choices`/`build` append it after
+/// `SCALE_CHOICES`, and picking it (no array entry) only enables + focuses the percent edit
+/// (`scaling_chosen`).
 fn scale_choice_label(choice: CustomScaling) -> String {
     match choice {
         CustomScaling::FollowTray => crate::lang::tr!("settings.scale.follow_tray"),
@@ -255,9 +267,10 @@ fn capture_technique_label(technique: CustomCaptureTechnique) -> String {
     }
 }
 
-/// The label a pick of `technique` reads as in this build. The hook is the only technique that
-/// needs something beside the executable, and a machine without `custom_preview_hook.dll` falls
-/// back to Invisible Layered — so there it says what it will really do instead of `(Default)`.
+/// Label for one `Capture Method` row in this build: `capture_technique_label`, except
+/// `InProcessHook` without `hook_dll` reads `settings.capture.in_process_missing` instead of the
+/// `(Default)` wording (`InProcessHook` is the only technique needing `custom_preview_hook.dll`,
+/// and runtime falls back to `InvisibleLayered` without it).
 fn capture_technique_choice(technique: CustomCaptureTechnique, hook_dll: bool) -> String {
     match technique {
         CustomCaptureTechnique::InProcessHook if !hook_dll => {
@@ -267,8 +280,11 @@ fn capture_technique_choice(technique: CustomCaptureTechnique, hook_dll: bool) -
     }
 }
 
-/// What a pick of `technique` does on this machine. A pick whose label says the DLL is missing
-/// would otherwise be written into the preset and read back as a reset to index 0.
+/// Whether `technique` may be picked and stored on this machine: every variant except
+/// `InProcessHook` is selectable; `InProcessHook` only with `hook_dll`.
+/// CONTRACT: a locked pick is never written — `capture_technique_chosen` snaps the combo to the
+/// held selectable technique or `InvisibleLayered`, and `fill_fields` shows a stored
+/// `InProcessHook` as `InvisibleLayered` without writing; `combo_subclass_proc` mutes its label.
 fn capture_technique_selectable(technique: CustomCaptureTechnique, hook_dll: bool) -> bool {
     hook_dll || technique != CustomCaptureTechnique::InProcessHook
 }
@@ -358,10 +374,11 @@ pub(super) const PLACEMENTS: [CustomPlacement; 3] = [
     CustomPlacement::Hook,
 ];
 
-/// What one value of the `Placement` row reads as. **The `(Default)` mark follows the machine**:
-/// with the hook DLL beside the executable, `Tray -> Placement + Hook` is what a new preset is, so
-/// that is the row that says so; without it the mark is on the plain placement, which is then the
-/// only one a preset can be.
+/// Label for one `Placement` row; the `(Default)` suffix follows the machine
+/// (`CustomPlacement::default_on_this_machine`): with `hook_dll`, `Hook` reads
+/// `settings.placement.hook_default` and `FollowTray` reads `settings.placement.follow`; without
+/// it, `FollowTray` reads `follow_default` and `Hook` reads `hook` (`placement_choice` turns that
+/// into `hook_missing`). `Forced` carries no `(Default)`.
 fn placement_label(placement: CustomPlacement, hook_dll: bool) -> String {
     match placement {
         CustomPlacement::FollowTray if hook_dll => crate::lang::tr!("settings.placement.follow"),
@@ -398,8 +415,8 @@ pub(super) const PATH_METHODS: [CustomPathMethod; 5] = [
     CustomPathMethod::FileUrlLiteral,
 ];
 
-/// What each method's row says: the name, and the spelling of one sample path beside it, so the
-/// choice is read off the box rather than guessed at from a word like `File URL`.
+/// Label for one `Path Method` row: `settings.path_method.<method>` (`<name> — <sample
+/// spelling>`, so the box shows what the method produces).
 fn path_method_label(method: CustomPathMethod) -> String {
     match method {
         CustomPathMethod::Plain => crate::lang::tr!("settings.path_method.plain"),
@@ -440,19 +457,18 @@ pub(super) const EDITOR_LABEL_KEYS: [&str; 16] = [
     "settings.label.volume",
 ];
 
-/// What the label column of row `index` reads as, from the language files as they stand now — the
-/// twelve or so words above the editor's fields, read where the column is built and again when the
-/// language changes under an open window (see `apply_text`). A table of keys rather than of words,
-/// because `tr!` checks a key the compiler can see and a table's element is not one.
+/// Current-language text for label column `index`: `lang::translate(lang::checked(key))` with
+/// `key = EDITOR_LABEL_KEYS[index]`. Callers: `build` at creation and `apply_text` on language
+/// change. Panics if `index` is out of range or the key is missing from `KEYS` (runtime `checked`).
+/// WHY a key table: `tr!` wraps `checked` in a `const` block, which a table element cannot be.
 pub(super) fn editor_label(index: usize) -> String {
     crate::lang::translate(crate::lang::checked(EDITOR_LABEL_KEYS[index]))
 }
 
-/// The control each label column explains, in `EDITOR_LABELS` order.
-///
-/// **A label is the row's other half**, and a `STATIC` without `SS_NOTIFY` is transparent to the
-/// pointer: hovering `Broker Fallback`'s words sends the message to the window, not to the label, so
-/// the row's tip is asked for here rather than from a subclass on the label.
+/// Control id explained by label `ID_LABEL_BASE + index`, in `EDITOR_LABEL_KEYS` order.
+/// WHY the mapping: labels are `STATIC` without `SS_NOTIFY` (`child_style(0)`), so hovering a label
+/// sends pointer messages to the window, not the label; `label_id_of` maps a label HWND to this
+/// control for `tip_spot_at`.
 const LABEL_CONTROLS: [i32; EDITOR_LABEL_KEYS.len()] = [
     ID_ENABLED,
     ID_NAME,
@@ -538,7 +554,12 @@ pub(super) fn mix(a: COLORREF, b: COLORREF, share: u32) -> COLORREF {
 }
 
 impl Palette {
-    /// Matches audio-card / `ChromePalette` tokens from the active `TextTheme`.
+    /// Palette from the active `TextTheme`: `background`/`foreground`, accent =
+    /// `support.function` ink, number = `constant.numeric` ink via `text_paint::readable` — the
+    /// same scopes `src/text/pin_chrome/primitives.rs::ChromePalette::current` and
+    /// `src/text/audio_preview/page.rs::build_page` read; the remaining chrome colours derive from
+    /// `page`/`ink` plus fixed accents (danger reds, `label`, `accent_text`).
+    /// UNIT: `COLORREF` `0x00BBGGRR`; `rgb` packs `r | g << 8 | b << 16`.
     pub(super) fn of(theme: TextTheme) -> Self {
         let (bg, fg, accent_arr, number_arr) = match text_theme::loaded(theme) {
             Some(loaded) => {
@@ -648,7 +669,9 @@ impl Palette {
     }
 }
 
-/// Primary CTA button vertical gradient `(top, bottom, border, text)` keeping >= 7:1 text contrast.
+/// Vertical gradient for the primary `Add` button (`ID_ADD`): `(top, bottom, border, text)`.
+/// CONTRACT: `text` vs `top` and `bottom` >= 7:1 contrast in both themes for normal, hover and
+/// pressed (asserted by `backdrop_gradient_and_primary_button_contrast_hold_in_both_themes`).
 fn primary_button_colors(
     p: Palette,
     hovered: bool,
@@ -730,7 +753,9 @@ struct CardSliceKey {
     dpi: i32,
 }
 
-/// Premultiplied-BGRA 9-slice card template (rounded corners + border + top sheen + soft shadow).
+/// Cached 9-slice card template DIB from `render_card_9slice_pixels` (premultiplied BGRA: rounded
+/// box + 1px border + top sheen + drop shadow) keyed by `CardSliceKey`; `pad_*` are the template's
+/// outer margins around the card rect.
 struct CardSliceCache {
     key: CardSliceKey,
     dib: HBITMAP,
@@ -753,7 +778,10 @@ impl Drop for CardSliceCache {
     }
 }
 
-/// Reused window backbuffer DC + bitmap grown lazily on resize to eliminate per-frame GDI allocs.
+/// Reused compatible DC + bitmap for `paint_window_buffered`, allocated at `w + 128`, `h + 128`
+/// headroom when the client outgrows `w`/`h` (no per-frame GDI allocs on resize).
+/// INVARIANT: `bmp` stays selected into `dc`; `Drop` reselects `old_bmp` before deleting
+/// `dc`/`bmp`.
 struct BackbufferCache {
     w: i32,
     h: i32,
@@ -819,12 +847,13 @@ struct State {
     presets: Vec<CustomPreset>,
     selected: Option<usize>,
     shown: Vec<usize>,
-    /// The drawn row holding the preset a drag is carrying, while one is in flight.
+    /// Drawn row (index into `state.shown`) holding the preset a drag is carrying, while one is in
+    /// flight; set by `preset_drag_moved`, cleared on `WM_PRESET_DRAG_END`.
     drag: Option<usize>,
     /// A field of the open preset has been edited and not yet written (see `autosave`).
     dirtied: bool,
-    /// The preset the delete question the card is asking is about, by name, between the ask and its
-    /// answer (`delete_selected`).
+    /// Name of the preset the delete card is asking about, from `delete_selected` to
+    /// `delete_confirmed` (which looks it up by exact `==`); `None` unless a question is up.
     delete_pending: Option<String>,
     loading: bool,
     palette: Palette,
@@ -835,28 +864,31 @@ struct State {
     brush_card: HBRUSH,
     brush_field: HBRUSH,
     brush_field_disabled: HBRUSH,
-    /// Whether a launch would find `custom_preview_hook.dll` (see
-    /// `preview_window::custom_preview::hook_dll_present`): the hook is drawn as a locked choice
-    /// where it would not, saying so in its own label.
+    /// `crate::ui::preview_window::hook_dll_present()` read once in `build`
+    /// (`src/ui/preview_window/custom_preview.rs::hook_dll_present`, a `OnceLock` over
+    /// `crate::paths::hook_dll`): with `false`, `InProcessHook` and `Hook` placement are drawn
+    /// muted and their labels say the DLL is missing.
     hook_dll: bool,
     dpi: i32,
     hovered_tb: Option<TitlebarButton>,
     pressed_tb: Option<TitlebarButton>,
     tracking_mouse: bool,
-    /// **Where the pointer is standing, and since when.** Asked of the desktop by the window's own
-    /// clock rather than told by a control's `WM_MOUSEMOVE`, because more than half of what this
-    /// window shows never says anything about the pointer: a label is a `STATIC` without
-    /// `SS_NOTIFY`, the titlebar's three buttons are drawn rather than laid out, and a combo's
-    /// dropped list is a window of its own that routes nothing back. One reading covers all of them
-    /// and cannot disagree with itself.
+    /// Pointer spot read by the tip clock (`tip_tick` via `tip_spot_now`); `None` after `tip_left`.
+    /// WHY desktop read instead of `WM_MOUSEMOVE`: labels are `STATIC` without `SS_NOTIFY`,
+    /// titlebar buttons are drawn (no child HWND), and a combo's dropped list is a separate window
+    /// that routes nothing back — one read covers all three and cannot disagree with itself.
     tip_spot: Option<TipSpot>,
-    /// How many times the tip's clock has been read. Nothing in the editor turns on it: it is what a
-    /// test holds the window to, because a `WM_TIMER` a window does not answer and one it does both
-    /// come back as `0` (see `the_tip_timer_is_armed_and_answered_by_the_editor_itself`).
+    /// Tick counter incremented by `tip_tick`. No editor logic reads it: tests use it because
+    /// `WM_TIMER` returns `LRESULT(0)` whether handled or passed to `DefWindowProcW`
+    /// (`the_tip_timer_is_armed_and_answered_by_the_editor_itself`).
     tip_ticks: u32,
-    /// Since when that spot had the pointer, and what was last said about it, so a tick that finds
-    /// the pointer where it was does nothing at all.
+    /// `Instant` the current `tip_spot` was first seen; `tip_tick` says the tip only once
+    /// `TIP_DELAY` has elapsed. Set on a new spot, cleared only by `tip_left` (kept by a `None`
+    /// tick and by `tip_take_down`).
     tip_since: Option<Instant>,
+    /// `(about, text)` recorded by the last `tip_say`: the same pair suppresses a re-show, and
+    /// `Some` gates `src/ui/tip.rs::hide` in `tip_take_down`. Recorded even when `show_at` returns
+    /// false; cleared by `tip_take_down`/`tip_left`.
     tip_said: Option<(isize, String)>,
     rects: LayoutRects,
     gradient: Option<GradientCache>,
@@ -913,8 +945,7 @@ struct ComboSubclass {
 struct ListSubclass {
     orig_proc: WNDPROC,
     parent: HWND,
-    /// Position in the drawn rows a press landed on, while that press may still turn out to be a
-    /// click.
+    /// Drawn row (index into `state.shown`) a press landed on, while it may still be a click.
     press: Option<usize>,
     /// Whether that press has become a drag of the row it landed on.
     dragging: bool,
@@ -943,6 +974,8 @@ struct ToggleState {
 }
 
 /// Open the settings window, or bring the existing one forward.
+/// CONTRACT: single instance — `OPEN` guards the thread spawn; when `WINDOW` is set and `OPEN` is
+/// true, the existing window is shown, raised and sent `WM_BRING_FORWARD`.
 pub(crate) fn open() {
     let existing = WINDOW.load(Ordering::SeqCst);
     if existing != 0 && OPEN.load(Ordering::SeqCst) {
@@ -966,7 +999,8 @@ pub(crate) fn open() {
     });
 }
 
-/// Notify the open settings window (if any) to rebuild its palette and repaint immediately.
+/// Post `WM_THEME_CHANGED` to the open editor window when `WINDOW` names a live HWND; handler drops
+/// the tip (`tip_left`) then `apply_theme` rebuilds palette, brushes and DWM chrome and redraws.
 pub(crate) fn notify_theme_changed() {
     let existing = WINDOW.load(Ordering::SeqCst);
     if existing != 0 {
@@ -977,9 +1011,8 @@ pub(crate) fn notify_theme_changed() {
     }
 }
 
-/// Notify the open settings window (if any) that the language changed: its controls are given
-/// their words again and the window is laid out and drawn again for them, the way a theme change
-/// draws it again for its palette.
+/// Post `WM_LANGUAGE_CHANGED` to the open editor window when `WINDOW` names a live HWND; handler
+/// `apply_language` re-sets captions, drops any tip and invalidates (no re-layout).
 pub(crate) fn notify_language_changed() {
     let existing = WINDOW.load(Ordering::SeqCst);
     if existing != 0 {
@@ -1004,12 +1037,11 @@ pub(super) fn theme_now() -> TextTheme {
         .unwrap_or(TextTheme::Light)
 }
 
-/// The window's presets as the file may hold them, or the one thing wrong with them.
-///
-/// It is a plain value rather than a write: a preset with no name and two presets of one name are
-/// the two mistakes the window can be in, and either is refused before anything is written — a
-/// name being retyped passes through the first on its way to the second, and writing it would put
-/// a nameless section in the file.
+/// Cleaned copy of the window's presets for saving, or the first user-facing error: a preset whose
+/// `sanitized()` is `None` (name empty after `sanitize_name`) -> `settings.error.needs_name`; a
+/// name equal to an earlier one ASCII-case-insensitively -> `settings.error.duplicate_name`.
+/// CONTRACT: pure — no writes; `autosave` writes only on `Ok`. A half-typed name passes through
+/// both errors, and either would put a nameless or colliding ini section in the file.
 fn clean(presets: &[CustomPreset]) -> Result<Vec<CustomPreset>, String> {
     let mut cleaned: Vec<CustomPreset> = Vec::new();
     for preset in presets {
@@ -1039,7 +1071,8 @@ fn run() {
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, HWND::default(), 0, 0).as_bool() {
-            // Handle Tab / Shift+Tab cleanly without breaking edit shortcuts or triggering beeps.
+            // Tab / Shift+Tab focus traversal: plain Tab only (no Ctrl/Alt) moves focus to
+            // `GetNextDlgTabItem` and swallows the key; Ctrl/Alt+Tab fall through to the edit.
             if message.message == WM_KEYDOWN && message.wParam.0 == VK_TAB.0 as usize {
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let alt = GetKeyState(VK_MENU.0 as i32) < 0;
@@ -1075,6 +1108,8 @@ pub(super) fn create_window() -> Option<HWND> {
         };
         RegisterClassExW(&class);
 
+        // Caption + painted titlebar (`paint_window`) both read `settings.title` (`Custom Preview
+        // Editor`); the tray row keeps the shorter `tray.custom_preview` (`Custom Preview`).
         let title = wide(&crate::lang::tr!("settings.title"));
         let style = WS_OVERLAPPED
             | WS_CAPTION
@@ -1092,7 +1127,8 @@ pub(super) fn create_window() -> Option<HWND> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             920,
-            // Tall enough for the whole field stack: `Path Method` is one row more than there was.
+            // Height 860: fits the whole 16-row field stack (min track `scale(830, dpi)` in
+            // `WM_GETMINMAXINFO`; width 920).
             860,
             None,
             None,
@@ -1122,7 +1158,8 @@ unsafe fn apply_dwm_chrome(hwnd: HWND, dark: bool) {
             std::mem::size_of_val(&corner) as u32,
         )
     };
-    // 1px top DWM glass margin preserves native Win11 drop shadow & rounded corners on frameless windows.
+    // GOTCHA: 1px top DWM glass margin keeps the native Win11 drop shadow + rounded corners on a
+    // frameless window (`DwmExtendFrameIntoClientArea`).
     let margins = MARGINS {
         cxLeftWidth: 0,
         cxRightWidth: 0,
@@ -1147,14 +1184,13 @@ unsafe fn apply_combo_list_theme(combo: HWND, dark: bool) {
     }
 }
 
-/// Set the window's own words again: the label column, the three buttons and every combo's list of
-/// choices, read from `lang` a second time — what a language change under an open window asks for.
-///
-/// Each combo is emptied and filled again from `combo_choices`, and put back on the value it was
-/// showing, so a language changed under a dropped list or a field being edited keeps the preset and
-/// the choice the user was on rather than resetting the row to its first entry. Nothing else in the
-/// window is a word: the fields hold the user's own text and the title, status and tip are read
-/// fresh at their next paint.
+/// Re-reads the window's captions from `lang`: the label column (`editor_label`), the four button
+/// captions below, and every combo's list (refilled from `combo_choices` with the prior
+/// `CB_GETCURSEL` restored, so a language change keeps each row's choice).
+/// NOT re-read here: the painted title (`paint_window` reads `settings.title` fresh), toggle labels
+/// (`toggle_proc` reads `settings.toggle.*` fresh), the EDIT fields (user/preset text). GOTCHA: the
+/// native window caption (set once in `create_window`) is never re-set, and `ID_STATUS` keeps its
+/// current text until `set_status` next runs — both stay in the old language until then.
 unsafe fn apply_text(state: &mut State) {
     for index in 0..EDITOR_LABEL_KEYS.len() {
         unsafe {
@@ -1200,9 +1236,13 @@ unsafe fn apply_text(state: &mut State) {
     }
 }
 
-/// The words a combo offers, in the order the list holds them: one place the choices are named, so
-/// the window's creation and a language changed under an open window read the same words in the
-/// same order — the order the per-value tips in `ui::tip` are written against.
+/// Combo `id`'s choice labels in list order (index-aligned with `*_index`, `CB_GETCURSEL` and the
+/// per-value tips `src/ui/tip.rs::combo` serves): `PATH_METHODS`, `WINDOW_MODES`,
+/// `CAPTURE_TECHNIQUES` (`capture_technique_choice`), `CHILD_SCOPES`, `SIBLING_WINDOW_MODES`,
+/// `PICTURE_WINDOWS`, `PROMOTION_TECHNIQUES`, `PLACEMENTS` (`placement_choice`), `SCALE_CHOICES` +
+/// `settings.custom`; empty for any other id.
+/// CALLER: `apply_text` refills combos from this on language change; `build` fills each combo from
+/// the same `*_label` functions in the same order.
 fn combo_choices(id: i32, hook_dll: bool) -> Vec<String> {
     match id {
         ID_PATH_METHOD => PATH_METHODS
@@ -1246,10 +1286,10 @@ fn combo_choices(id: i32, hook_dll: bool) -> Vec<String> {
     }
 }
 
-/// The window's words, read again after the language under it changed. The palette is the
-/// theme's own and is not touched; a language change asks for the controls' captions to be set
-/// again, a tip still standing in the old words to be taken down, and the window to be laid out and
-/// painted again — a longer word is a wider control, which a repaint alone would not measure.
+/// Handler for `WM_LANGUAGE_CHANGED`: `tip_left` (a standing tip is in the old words), `apply_text`
+/// (captions + combo lists), then `InvalidateRect` to repaint.
+/// CONTRACT: palette untouched; no `lay_out` — control rects keep the fixed column/field widths
+/// `lay_out` set on `WM_SIZE`, and paint procs clip or ellipsize longer text.
 unsafe fn apply_language(state: &mut State) {
     unsafe { tip_left(state) };
     unsafe { apply_text(state) };
@@ -1303,13 +1343,10 @@ unsafe fn apply_theme(state: &mut State) {
     }
 }
 
-/// The editor window's own procedure.
-///
-/// The whole match runs under `catch_unwind` for the reason the tray's own proc does
-/// (`shell::tray::event_loop`): it is `extern "system"`, so a panic unwinding out of it cannot
-/// unwind and aborts the process instead — and this window is one thread of the process the tray
-/// lives in, so a bug in the editor would take the tray down with it. A panic answers `LRESULT(0)`
-/// and leaves the window up.
+/// The editor window's own procedure; the whole match is wrapped in `catch_unwind`.
+/// WHY: an `extern "system"` proc cannot unwind a panic (process abort), and this window runs in
+/// the same process as the tray — same guard as `src/shell/tray/event_loop.rs::tray_window_proc`.
+/// CONTRACT: a panic returns `LRESULT(0)` and leaves the window up.
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -1417,8 +1454,8 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let next = state.rects.titlebar_button_at(x, y);
-                // A tip over the titlebar's own buttons is asked for here, because they are drawn by
-                // the window rather than laid out as controls: there is no child to hover.
+                // Hover highlight for the drawn titlebar buttons: no child HWND exists for them,
+                // hit-testing uses `state.rects`; the tip is the timer's job (`tip_tick`).
                 if next != state.hovered_tb {
                     state.hovered_tb = next;
                     unsafe {
@@ -1464,7 +1501,9 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     }
                     return LRESULT(0);
                 }
-                // Clicking anywhere in a padded EDIT container focuses its centered EDIT control.
+                // Click anywhere in an EDIT's painted container (`state.rects.edit_boxes`, the
+                // outer rect) focuses the centered child — only when the EDIT is enabled; otherwise
+                // it falls through to `DefWindowProcW`.
                 if let Some(edit_id) = state.rects.edit_box_at(x, y) {
                     if let Ok(edit) = unsafe { GetDlgItem(hwnd, edit_id) } {
                         if unsafe { IsWindowEnabled(edit) }.as_bool() {
@@ -1521,17 +1560,15 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         }
         WM_SIZE => {
             if let Some(state) = unsafe { state_of(hwnd) } {
-                // The controls have moved under the tip, which was placed against where they were.
+                // Controls move in `lay_out`: drop the tip first (its spot read the old rects).
                 unsafe { tip_left(state) };
                 unsafe { lay_out(state) };
             }
             LRESULT(0)
         }
-        // **The tip's clock, on the window that armed it.** One tick reads where the pointer is
-        // standing and says what that is once it has stood there long enough — asked of the desktop
-        // rather than told by a control, because a label is a `STATIC` without `SS_NOTIFY`, the
-        // titlebar's three buttons are drawn rather than laid out, and a combo's dropped list is a
-        // window of its own that routes nothing back (see `tip_tick`).
+        // ORDER: `TIP_TIMER` (armed in `build`, killed in `WM_DESTROY`) -> `tip_tick`; the tick
+        // reads the desktop (`tip_spot_now`) and says the tip after `TIP_DELAY` (see `tip_tick`).
+        // Any other timer id falls through to `DefWindowProcW`.
         WM_TIMER => {
             if wparam.0 == TIP_TIMER {
                 if let Some(state) = unsafe { state_of(hwnd) } {
@@ -1545,9 +1582,10 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
             let dpi = (unsafe { GetDpiForWindow(hwnd) } as i32).max(96);
             info.ptMinTrackSize.x = scale(680, dpi);
-            // Tall enough for the whole field stack: the three process-scope rows sit above
-            // Promotion, and `Path Method` above `Capture Method`, and a minimum that cut them off
-            // would hide a setting behind a resize.
+            // Min track height 830 logical px (width 680): keeps the whole 16-row field stack
+            // visible — Child Processes, Sibling Windows and Broker Fallback sit above Promotion,
+            // and Path Method above Capture Method; a smaller minimum would hide a row behind a
+            // resize.
             info.ptMinTrackSize.y = scale(830, dpi);
             LRESULT(0)
         }
@@ -1595,7 +1633,8 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         WM_PRESET_DRAG_END => {
             if let Some(state) = unsafe { state_of(hwnd) } {
                 state.drag = None;
-                // The list is the order a file is routed by, so a move is written at once.
+                // ORDER: clear drag, mark dirty, autosave at once — list order is preset precedence
+                // (`src/config/config/custom_presets.rs::PRESET_ORDER_KEY`).
                 state.dirtied = true;
                 unsafe { autosave(state) };
             }
@@ -1630,7 +1669,8 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             };
             let hdc = HDC(wparam.0 as *mut _);
             let ctl = HWND(lparam.0 as *mut _);
-            // Disabled EDIT controls send WM_CTLCOLORSTATIC; match container disabled fill seamlessly.
+            // GOTCHA: a disabled EDIT sends WM_CTLCOLORSTATIC (not WM_CTLCOLOREDIT): paint it with
+            // the container's disabled fill (`field_disabled`) so it blends with the parent box.
             let is_edit = EDIT_IDS
                 .iter()
                 .any(|&id| unsafe { GetDlgItem(hwnd, id) }.is_ok_and(|h| h == ctl));
@@ -1714,8 +1754,8 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            // The window going inactive is the user done with whatever field held the focus — a
-            // control keeps its focus inside an inactive window, so no `WM_KILLFOCUS` comes.
+            // GOTCHA: a focused child keeps focus when the window is deactivated (no
+            // `WM_KILLFOCUS`), so `WA_INACTIVE` is the commit point for a field still being edited.
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 if let Some(state) = unsafe { state_of(hwnd) } {
                     unsafe { autosave(state) };
@@ -1732,8 +1772,8 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         WM_CLOSE => {
             if let Some(state) = unsafe { state_of(hwnd) } {
                 unsafe { autosave(state) };
-                // Closing over a preset the file may not hold would lose it with nothing said:
-                // the reason is on the status line, and the window stays up to be put right.
+                // ORDER: autosave first; if still `dirtied` (clean refused, reason on the status
+                // line) refuse the close and keep the window up.
                 if state.dirtied {
                     return LRESULT(0);
                 }
@@ -1763,7 +1803,9 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
     }
 }
 
-/// Offscreen-buffered `WM_PAINT` helper so zero unbuffered fills hit the screen DC.
+/// Paints through `draw` into an offscreen compatible DC + bitmap, then `BitBlt`s once to the
+/// screen DC (`BeginPaint`/`EndPaint` bracket); falls back to `draw(hdc, rc)` directly if the
+/// allocation fails. Used by the listbox, combo, slider and toggle `WM_PAINT` procs.
 unsafe fn paint_double_buffered<F: FnOnce(HDC, RECT)>(hwnd: HWND, draw: F) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -1790,7 +1832,9 @@ unsafe fn paint_double_buffered<F: FnOnce(HDC, RECT)>(hwnd: HWND, draw: F) {
     let _ = unsafe { EndPaint(hwnd, &ps) };
 }
 
-/// Paints main window using a reused compatible backbuffer bitmap (grown lazily on resize).
+/// Main-window `WM_PAINT`: `paint_window` into the reused `BackbufferCache` DC, then one `BitBlt`
+/// of the client rect; reallocates when the cache is missing or the client outgrew `w`/`h`, and
+/// falls back to painting straight into the screen DC if allocation fails.
 unsafe fn paint_window_buffered(state: &mut State, hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -1804,7 +1848,8 @@ unsafe fn paint_window_buffered(state: &mut State, hwnd: HWND) {
         .as_ref()
         .is_none_or(|bb| bb.w < w || bb.h < h || bb.dc.is_invalid() || bb.bmp.is_invalid());
     if needs_alloc {
-        // Drop old before allocating new; add small headroom to avoid realloc on every 1px drag.
+        // WHY: drop the old cache before allocating; +128px headroom avoids re-allocating on every
+        // 1px resize drag.
         state.backbuffer = None;
         let alloc_w = w.saturating_add(128);
         let alloc_h = h.saturating_add(128);
@@ -1838,7 +1883,9 @@ unsafe fn paint_window_buffered(state: &mut State, hwnd: HWND) {
     let _ = unsafe { EndPaint(hwnd, &ps) };
 }
 
-/// Rebuilds the cached `128x96` atmospheric gradient DIB only when theme changes (never on resize).
+/// Cached backdrop DIB (`GRADIENT_W` x `GRADIENT_H` = 128x96) from `render_gradient_backdrop`,
+/// keyed by `GradientKey {dark, page, accent, number}`; rebuilt only when the key changes (also
+/// cleared by `apply_theme`), never on resize. `None` when `create_dib` fails.
 unsafe fn ensure_gradient_cache(state: &mut State, hdc: HDC) -> Option<HBITMAP> {
     let key = GradientKey {
         dark: state.palette.dark,
@@ -1857,7 +1904,9 @@ unsafe fn ensure_gradient_cache(state: &mut State, hdc: HDC) -> Option<HBITMAP> 
     Some(dib)
 }
 
-/// Rebuilds the cached premultiplied-BGRA 9-slice card template DIB only on theme/DPI change.
+/// Cached 9-slice card template DIB from `render_card_9slice_pixels`, keyed by
+/// `CardSliceKey {dark, card, border, dpi}` (rebuilt on theme or DPI change; also cleared by
+/// `apply_theme`). `false` when `create_bgra_dib` fails.
 unsafe fn ensure_card_slice_cache(state: &mut State, hdc: HDC) -> bool {
     let key = CardSliceKey {
         dark: state.palette.dark,
@@ -1889,7 +1938,10 @@ unsafe fn ensure_card_slice_cache(state: &mut State, hdc: HDC) -> bool {
     true
 }
 
-/// Draws an elevated SDF rounded card via 8 tiny 9-slice `GdiAlphaBlend` calls + 1 `FillRect`.
+/// Draws `rect` from the cached 9-slice template: 4 corner blits 1:1 + up to 4 edge-strip blits
+/// (`GdiAlphaBlend`, `AC_SRC_OVER` with premultiplied `AC_SRC_ALPHA`) + one interior `FillRect`
+/// with `brush_card`; `corner` is clamped to half the rect. No-op on an empty rect or a failed
+/// source DC.
 unsafe fn draw_elevated_card_9slice(
     hdc: HDC,
     card: &CardSliceCache,
@@ -1935,13 +1987,13 @@ unsafe fn draw_elevated_card_9slice(
     let dh_mid = (dy_b - dy_mid).max(0);
 
     unsafe {
-        // 4 corners (exact 1:1)
+        // 4 corners, exact 1:1.
         let _ = GdiAlphaBlend(hdc, dx0, dy0, sl, st, src_dc, 0, 0, sl, st, bf);
         let _ = GdiAlphaBlend(hdc, dx_r, dy0, sr, st, src_dc, sx_r, 0, sr, st, bf);
         let _ = GdiAlphaBlend(hdc, dx0, dy_b, sl, sb, src_dc, 0, sy_b, sl, sb, bf);
         let _ = GdiAlphaBlend(hdc, dx_r, dy_b, sr, sb, src_dc, sx_r, sy_b, sr, sb, bf);
 
-        // 4 straight edge strips (shadow + 1px border + 1px top sheen)
+        // Up to 4 straight edge strips (border + shadow; the top strip also carries the sheen).
         if dw_mid > 0 {
             let _ = GdiAlphaBlend(
                 hdc, dx_mid, dy0, dw_mid, st, src_dc, sx_mid, 0, sw_mid, st, bf,
@@ -1958,7 +2010,8 @@ unsafe fn draw_elevated_card_9slice(
                 hdc, dx_r, dy_mid, sr, dh_mid, src_dc, sx_r, sy_mid, sr, sh_mid, bf,
             );
         }
-        // Solid flat card interior in one FillRect (zero per-pixel SDF work).
+        // Flat card interior in one FillRect(brush_card): the texture centre is never blitted,
+        // only the 4 edge strips are stretched.
         if dw_mid > 0 && dh_mid > 0 {
             let inner = RECT {
                 left: dx_mid,
@@ -1983,7 +2036,8 @@ unsafe fn paint_window(state: &mut State, hdc: HDC) {
     let dpi = state.dpi;
 
     unsafe {
-        // Stretch cached 128x96 atmospheric gradient DIB via HALFTONE (<0.1ms, never rebuilt on resize).
+        // Backdrop: StretchBlt the cached GRADIENT_W x GRADIENT_H DIB over the client (HALFTONE,
+        // brush origin reset to 0,0); FillRect with brush_page if the cache failed.
         if let Some(dib) = ensure_gradient_cache(state, hdc) {
             let src_dc = CreateCompatibleDC(hdc);
             if !src_dc.is_invalid() {
@@ -2000,7 +2054,8 @@ unsafe fn paint_window(state: &mut State, hdc: HDC) {
             FillRect(hdc, &client, state.brush_page);
         }
 
-        // Clean titlebar band + 1px bottom divider (no top neon bar or accent dot).
+        // Titlebar band `mix(p.page, p.titlebar, 88)` over rows `0..tb_end - 1`, then a 1px
+        // `p.border` divider at `tb_end - 1`; `tb_end` is `titlebar.bottom` clamped to the client.
         let tb_end = state.rects.titlebar.bottom.clamp(0, h);
         if tb_end > 1 {
             let tb_col = mix(p.page, p.titlebar, 88);
@@ -2026,7 +2081,8 @@ unsafe fn paint_window(state: &mut State, hdc: HDC) {
             let _ = DeleteObject(HGDIOBJ(div_brush.0));
         }
 
-        // Smooth SDF elevated rounded cards via 9-slice AlphaBlend + FillRect (<0.1ms at 144Hz).
+        // Elevated cards: `draw_elevated_card_9slice` for `sidebar_card` and `editor_card` from the
+        // cached template (skipped when `ensure_card_slice_cache` fails).
         if ensure_card_slice_cache(state, hdc) {
             if let Some(card) = state.card_slice.as_ref() {
                 draw_elevated_card_9slice(hdc, card, state.rects.sidebar_card, state.brush_card);
@@ -2037,7 +2093,8 @@ unsafe fn paint_window(state: &mut State, hdc: HDC) {
         let border_pen = CreatePen(PS_SOLID, 1, p.border);
         let old_pen = SelectObject(hdc, HGDIOBJ(border_pen.0));
 
-        // Title on left aligned cleanly to pad.
+        // Painted title: `settings.title` in `font_bold`, left `scale(16, dpi)`, right
+        // `btn_min.left - scale(8, dpi)`, v-centered in the titlebar above the divider.
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, p.ink);
         let old_font = SelectObject(hdc, HGDIOBJ(state.font_bold.0));
@@ -2056,12 +2113,14 @@ unsafe fn paint_window(state: &mut State, hdc: HDC) {
         );
         let _ = SelectObject(hdc, old_font);
 
-        // Titlebar window buttons (Minimize, Maximize/Restore, Close).
+        // Drawn titlebar buttons (Minimize, Maximize/Restore, Close) from `state.rects.btn_*`.
         paint_titlebar_button(state, hdc, state.rects.btn_min, TitlebarButton::Minimize);
         paint_titlebar_button(state, hdc, state.rects.btn_max, TitlebarButton::Maximize);
         paint_titlebar_button(state, hdc, state.rects.btn_close, TitlebarButton::Close);
 
-        // Padded containers & focus accent ring around each centered EDIT control.
+        // EDIT containers (`state.rects.edit_boxes` = outer rects): rounded fill (field /
+        // field_disabled) + 1px border, accent when the enabled child has focus; `ID_SEARCH` also
+        // paints the Lucide icon at the right inset (`render_search_icon`).
         let focused = GetFocus();
         let focus_pen = CreatePen(PS_SOLID, 1, p.accent);
         let field_radius = scale(4, dpi);
@@ -2112,7 +2171,8 @@ unsafe fn paint_window(state: &mut State, hdc: HDC) {
             }
         }
 
-        // Border & focus accent ring around LISTBOX (uses lay_out rect to stay locked during resize).
+        // LISTBOX ring: 1px RoundRect 1px outside `state.rects.list_rect` (the rect `lay_out`
+        // stores for `ID_LIST`); accent pen when the list has focus, border pen otherwise.
         let lr = state.rects.list_rect;
         if lr.right > lr.left && lr.bottom > lr.top {
             let ctrl = GetDlgItem(state.hwnd, ID_LIST).unwrap_or_default();
@@ -2192,11 +2252,11 @@ unsafe fn paint_titlebar_button(state: &State, hdc: HDC, rect: RECT, kind: Title
             TitlebarButton::Maximize => {
                 if IsZoomed(state.hwnd).as_bool() {
                     let s = half - 1;
-                    // Back square (top-right offset).
+                    // Restore glyph, back square: offset (+2, -2), top + right edges only.
                     let _ = MoveToEx(hdc, cx - s + 2, cy - s - 2, None);
                     let _ = LineTo(hdc, cx + s + 2, cy - s - 2);
                     let _ = LineTo(hdc, cx + s + 2, cy + s - 2);
-                    // Front square.
+                    // Restore glyph, front square: full box (top/right/bottom/left edges).
                     let _ = MoveToEx(hdc, cx - s, cy - s, None);
                     let _ = LineTo(hdc, cx + s, cy - s);
                     let _ = LineTo(hdc, cx + s, cy + s);
@@ -2331,7 +2391,8 @@ unsafe fn build(hwnd: HWND) -> State {
         )
     });
 
-    // Editor pane: labels & inputs (static label text set once here to avoid WM_SIZE repaints).
+    // Editor pane: STATIC label column + field controls. Label text is set at creation here and
+    // re-set only by `apply_text` (language change), never in `lay_out`/`WM_SIZE`.
     for index in 0..EDITOR_LABEL_KEYS.len() {
         let label = editor_label(index);
         controls.push(unsafe {
@@ -2496,8 +2557,8 @@ unsafe fn build(hwnd: HWND) -> State {
     let vol_up = unsafe { stepper_button(hwnd, "▲", ID_VOLUME_UP, ID_VOLUME_VALUE, 1) };
     let vol_dn = unsafe { stepper_button(hwnd, "▼", ID_VOLUME_DOWN, ID_VOLUME_VALUE, -1) };
 
-    // Footer: status & actions. There is no `Save` — every field is written when it is left
-    // (see `autosave`).
+    // Footer: `ID_STATUS` line + Delete and Close buttons. No Save button: autosave writes on
+    // commit triggers (`autosave`, `WM_AUTOSAVE`).
     controls.push(unsafe { child(hwnd, w!("STATIC"), "", child_style(0), ID_STATUS) });
     controls.push(unsafe { button(hwnd, &crate::lang::tr!("settings.delete"), ID_DELETE) });
     controls.push(unsafe { button(hwnd, &crate::lang::tr!("dialog.close"), ID_CLOSE_BUTTON) });
@@ -2539,8 +2600,9 @@ unsafe fn build(hwnd: HWND) -> State {
         }
     }
 
-    // Configure every EDIT: generous text limits and keyboard/triple-click subclass.
-    // Horizontal inset comes from the parent-painted outer container rect.
+    // Configure every EDIT (`EM_SETLIMITTEXT` limits + `install_edit_subclass` keyboard and
+    // triple-click handling). Each EDIT has no border of its own: it is placed by
+    // `centered_edit_rect` inside the parent-painted rounded container (`edit_boxes`).
     let edit_limits = [
         (ID_SEARCH, 32767usize),
         (ID_NAME, 48),
@@ -2632,10 +2694,10 @@ unsafe fn build(hwnd: HWND) -> State {
     }
     unsafe { combo_add(scaling, &crate::lang::tr!("settings.custom")) };
 
-    // **Every combo, and `Picture Window` among them.** This list is what gives a combo its owner
-    // draw: one missing from it keeps the stock Win32 paint — a white box with a themed arrow in a
-    // dark editor — which is the whole of what a row that "looks ancient" is (see
-    // `combo_subclass_proc`). `Picture Window` was the one left out.
+    // Every combo (`is_combo`'s 9 ids): `install_combo_subclass` gives it the painted closed field
+    // (`combo_subclass_proc`) and `apply_combo_list_theme` themes the dropped list. A combo missing
+    // here keeps stock Win32 paint (white box, themed arrow) in the dark editor — keep in sync
+    // with `is_combo`, `combo_choices`, `combo_id_of`, `apply_text` and `apply_theme`.
     for combo in [
         window_mode_combo,
         path_method_combo,
@@ -2655,9 +2717,9 @@ unsafe fn build(hwnd: HWND) -> State {
         }
     }
 
-    // **The tip's clock runs for the window's whole life.** It is armed here rather than by a
-    // control's message, because the pointer can come to rest on a label, on a drawn titlebar button
-    // or on a row of a dropped list without this process being told anything at all (see `tip_tick`).
+    // ORDER: arm `TIP_TIMER` once here for the window's whole life (killed in `WM_DESTROY`).
+    // WHY not per-control: the pointer can rest on a label, a drawn titlebar button or a dropped
+    // list row without this process being told (see `tip_tick`).
     unsafe { SetTimer(hwnd, TIP_TIMER, TIP_TICK_MS, None) };
 
     if !state.presets.is_empty() {
@@ -2744,7 +2806,8 @@ unsafe extern "system" fn edit_subclass_proc(
             }
         }
         WM_CHAR => {
-            // Suppress single-line EDIT control beeps for Ctrl+A (0x01), Ctrl+BS (0x7F), Tab, Enter, Esc.
+            // GOTCHA: swallow the char codes that make a single-line EDIT beep: Ctrl+A 0x01, Tab
+            // 0x09, Enter 0x0D, Esc 0x1B, Ctrl+BS 0x7F.
             let ch = wparam.0 as u32;
             if matches!(ch, 0x01 | 0x09 | 0x0D | 0x1B | 0x7F) {
                 return LRESULT(0);
@@ -2781,8 +2844,9 @@ unsafe extern "system" fn edit_subclass_proc(
             unsafe {
                 let _ = InvalidateRect(sub.parent, None, false);
             }
-            // The user has moved on to something else, which is the moment the field is written
-            // (see `autosave`).
+            // ORDER: original proc first, then parent invalidate (focus ring), then post
+            // `WM_AUTOSAVE` on `WM_KILLFOCUS` for every EDIT except `ID_SEARCH` — posted so the
+            // save runs on the parent's message (`autosave`).
             if msg == WM_KILLFOCUS && sub.id != ID_SEARCH {
                 let _ = unsafe { PostMessageW(sub.parent, WM_AUTOSAVE, WPARAM(0), LPARAM(0)) };
             }
@@ -2831,7 +2895,11 @@ unsafe fn edit_delete_prev_word(edit: HWND) {
     }
 }
 
-/// Computes UTF-16 `[start, end)` range to delete on `Ctrl+Backspace`.
+/// `[start, end)` UTF-16 range `Ctrl+Backspace` deletes (`edit_delete_prev_word` passes
+/// `EM_GETSEL` indices, clamped to `units.len()`).
+/// CONTRACT: non-empty selection -> `(s, e)`; caret at 0 -> `(0, 0)`; else skip back over
+/// spaces/tabs (`0x20`/`0x09`), then over one run of the same class where class = `is_word`
+/// (alphanumeric or `_` scalar) vs any other non-space unit; returns `(i, s)`.
 fn prev_word_delete_range_utf16(units: &[u16], sel_start: usize, sel_end: usize) -> (usize, usize) {
     let len = units.len();
     let s = sel_start.min(len);
@@ -2955,7 +3023,8 @@ unsafe extern "system" fn stepper_subclass_proc(
                 let _ = KillTimer(hwnd, STEP_TIMER_REPEAT);
                 let _ = ReleaseCapture();
                 let _ = InvalidateRect(hwnd, None, false);
-                // The steps of one hold are one edit, written when the button comes up
+                // ORDER: hold repeats send `WM_STEP_NUMERIC` on every repeat without saving; one
+                // `WM_AUTOSAVE` is posted on button up or capture loss, so a hold is one write
                 // (see `autosave`).
                 let _ = PostMessageW(sub.parent, WM_AUTOSAVE, WPARAM(0), LPARAM(0));
             }
@@ -3170,8 +3239,10 @@ unsafe extern "system" fn button_subclass_proc(
     unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) }
 }
 
-/// The id a control answers to, by asking the window it belongs to — which is what a control's own
-/// subclass has and the editor's table is keyed by.
+/// Subclasses `combo` with `combo_subclass_proc` (owner-drawn closed field, hover tracking);
+/// `ComboSubclass` keeps `parent`, the owner used for `state_of` and the `WM_AUTOSAVE` post.
+/// INVARIANT: the boxed `ComboSubclass` stored in `GWLP_USERDATA` is freed once by the proc's
+/// `WM_NCDESTROY` (slot zeroed first).
 unsafe fn install_combo_subclass(combo: HWND, parent: HWND) {
     let orig = unsafe {
         SetWindowLongPtrW(
@@ -3230,8 +3301,9 @@ unsafe extern "system" fn combo_subclass_proc(
             let dropped =
                 unsafe { SendMessageW(hwnd, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)).0 } != 0;
             let active = enabled && (focused || dropped || sub.hovered);
-            // Locked rather than disabled: the combo keeps its focus and hover so the label can be
-            // read, and only the pick that label names is turned down.
+            // Locked = hook-only pick when `!hook_dll` (`ID_CAPTURE_TECHNIQUE` row 0 / `ID_PLACEMENT`
+            // row `placement_index(CustomPlacement::Hook)`). WHY enabled: focus, hover and the label
+            // keep working (text paints muted); `capture_technique_chosen` / `placement_chosen` refuse.
             let locked = unsafe { state_of(sub.parent) }.is_some_and(|state| !state.hook_dll)
                 && ((unsafe { GetDlgItem(sub.parent, ID_CAPTURE_TECHNIQUE) }
                     .is_ok_and(|combo| combo == hwnd)
@@ -3265,11 +3337,10 @@ unsafe extern "system" fn combo_subclass_proc(
                     let _ = DeleteObject(HGDIOBJ(fill_brush.0));
                     let _ = DeleteObject(HGDIOBJ(border_pen.0));
 
-                    // Selected item label.
-                    // **Drawn in the combo's own item box, not the client rect.** The item's own
-                    // `WM_DRAWITEM` paint starts at the combo's inner margin (x=3), so measuring
-                    // the inset from the client edge put this paint 3px left of that one — and
-                    // the two swap in and out on mouse-over, which is the label snapping left.
+                    // Closed-combo label drawn in `COMBOBOXINFO.rcItem` (the item box starts 3px
+                    // inside the client rect), not in the client rect: `combo_label_rect` is shared
+                    // with the `WM_DRAWITEM` paint in `draw_item`, so both paints land on the same
+                    // column when they swap on mouse-over.
                     let mut info = COMBOBOXINFO {
                         cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
                         ..Default::default()
@@ -3369,6 +3440,8 @@ unsafe extern "system" fn combo_subclass_proc(
     unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) }
 }
 
+/// Subclasses the preset list with `list_subclass_proc`; the boxed `ListSubclass` lives in
+/// `GWLP_USERDATA` and is freed once by the proc's `WM_NCDESTROY` (slot zeroed first).
 unsafe fn install_list_subclass(list: HWND, parent: HWND) {
     let orig = unsafe {
         SetWindowLongPtrW(
@@ -3390,10 +3463,9 @@ unsafe fn install_list_subclass(list: HWND, parent: HWND) {
     unsafe { SetWindowLongPtrW(list, GWLP_USERDATA, data as isize) };
 }
 
-/// The preset a list row's status pill belongs to, or `None` for a draw that is no row at all.
-///
-/// A box with no item to draw — an empty list just clicked — asks for the focus rectangle with
-/// `itemID == u32::MAX`, and a pill drawn there sits on the empty field.
+/// Preset index into `state.presets` at drawn row `item_id` of `shown`, or `None` when the draw is
+/// no real row. GOTCHA: an empty list asks for the focus rectangle with `itemID == u32::MAX`;
+/// without this gate a pill would be drawn on the empty field.
 fn row_pill_row(item_id: u32, shown: &[usize]) -> Option<usize> {
     shown.get(usize::try_from(item_id).ok()?).copied()
 }
@@ -3459,7 +3531,9 @@ unsafe fn list_pill_at_point(list: HWND, parent: HWND, lparam: LPARAM) -> Option
     (x >= pill.left && x < pill.right && y >= pill.top && y < pill.bottom).then_some(row)
 }
 
-// Double-buffers LISTBOX client area & suppresses unbuffered WM_ERASEBKGND to eliminate resize bounce/flicker.
+/// Listbox subclass: double-buffered paint (returns 1 for `WM_ERASEBKGND` to stop resize
+/// flicker), pill hover/press hit-testing, drag-to-reorder. CONTRACT: mutates only its own
+/// `ListSubclass`; posts `WM_PRESET_ROW_TOGGLE`, `WM_PRESET_DRAG_MOVE`, `WM_PRESET_DRAG_END`.
 unsafe extern "system" fn list_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -3486,10 +3560,10 @@ unsafe extern "system" fn list_subclass_proc(
             }
             let res = unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) };
             if msg == WM_LBUTTONDOWN {
-                // The list's own selection runs first: a press on a row is one that may become a drag,
-                // and a press below the last row drags nothing. No `SetCapture` here — the box takes
-                // its own on a press, and a second one hands this proc the `WM_CAPTURECHANGED` of the
-                // capture it just lost.
+                // ORDER: the list's own `WM_LBUTTONDOWN` runs first (selection), then `sub.press`
+                // is recorded only for `!outside && row < count`.
+                // WHY no `SetCapture` here: the box captures on press itself; a second call would
+                // hand this proc the `WM_CAPTURECHANGED` of the capture it just lost.
                 let count = unsafe { SendMessageW(hwnd, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0 };
                 let (row, outside) = row_at_point(hwnd, lparam);
                 sub.press = (!outside && row < count as usize).then_some(row);
@@ -3526,8 +3600,8 @@ unsafe extern "system" fn list_subclass_proc(
             let Some(press) = sub.press else {
                 return res;
             };
-            // A press whose button came up where this proc never saw it is no press at all: the
-            // move message carries the button state, and a drag is only a drag while it is down.
+            // GOTCHA: the button-up can be swallowed; `WM_MOUSEMOVE` `wparam & MK_LBUTTON` is the
+            // authority — a move without the button down cancels the press and the drag.
             const MK_LBUTTON: usize = 0x0001;
             if wparam.0 & MK_LBUTTON == 0 {
                 sub.press = None;
@@ -3556,8 +3630,8 @@ unsafe extern "system" fn list_subclass_proc(
                 return res;
             }
             sub.posted = Some(row);
-            // The reorder is the parent's, and it runs after this message has returned (see
-            // `WM_PRESET_DRAG_MOVE`).
+            // STEP: `sub.posted` dedupes repeats; the reorder is the parent's and runs after this
+            // message returns (`WM_PRESET_DRAG_MOVE`: wparam = drawn row, lparam = press row).
             let _ = unsafe {
                 PostMessageW(
                     parent,
@@ -3594,9 +3668,8 @@ unsafe extern "system" fn list_subclass_proc(
             unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) }
         }
         WM_CAPTURECHANGED => {
-            // The box captures the pointer on a press and gives it back on the release, and this
-            // message is the capture it takes handing this proc the one that was there — which is
-            // no reason to drop the press. Only a capture lost mid-drag ends the drag.
+            // GOTCHA: the box's own capture release (button up) also lands here; the press is not
+            // dropped, only a capture lost while `sub.dragging` ends the drag (`WM_PRESET_DRAG_END`).
             if sub.dragging {
                 sub.dragging = false;
                 sub.posted = None;
@@ -3635,12 +3708,14 @@ unsafe extern "system" fn list_subclass_proc(
     }
 }
 
-/// Signed distance to circle centered at `(cx, cy)` with radius `r` (<0 inside, >0 outside).
+/// Signed distance to the circle at `(cx, cy)` with radius `r` (<0 inside, >0 outside).
+/// UNIT: pixels.
 fn sd_circle(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
     (px - cx).hypot(py - cy) - r
 }
 
-/// Signed distance to line segment `(ax, ay) -> (bx, by)`.
+/// Signed distance to segment `(ax, ay) -> (bx, by)` (Euclidean, so round caps when used as a
+/// stroke). UNIT: pixels.
 fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let pax = px - ax;
     let pay = py - ay;
@@ -3651,7 +3726,8 @@ fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (pax - bax * h).hypot(pay - bay * h)
 }
 
-/// Signed distance to axis-aligned rounded box centered at `(cx, cy)` with half-extents `(hw, hh)` and corner radius `r`.
+/// Signed distance to the axis-aligned rounded box centred at `(cx, cy)` with half-extents
+/// `(hw, hh)` and corner radius `r` (`r` clamped to `0..=min(hw, hh)`). UNIT: pixels.
 fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
     let r = r.min(hw).min(hh).max(0.0);
     let qx = (px - cx).abs() - (hw - r);
@@ -3659,7 +3735,8 @@ fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) 
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
-/// Smooth 1px anti-aliased coverage in `0.0..=1.0` from signed distance `d`.
+/// 1px anti-aliased coverage from signed distance `d`.
+/// UNIT: `clamp(0.5 - d, 0.0, 1.0)` — `d <= -0.5` -> 1.0, `d == 0` -> 0.5, `d >= 0.5` -> 0.0.
 fn aa_coverage(d: f32) -> f32 {
     (0.5 - d).clamp(0.0, 1.0)
 }
@@ -3677,6 +3754,8 @@ fn pack_bgra(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// 32-bit BGRA top-down DIB canvas for subpixel SDF anti-aliased controls.
+/// UNIT: `pixels` u32 words are `0xAARRGGBB` (`pack_bgra`), row-major `y * w + x`;
+/// `create_bgra_dib` sets `biHeight: -h` (top-down).
 struct AaSurface {
     w: i32,
     h: i32,
@@ -3916,7 +3995,8 @@ impl AaSurface {
                         let inner = aa_coverage(d_card + 1.0);
                         if inner > 0.0 {
                             self.blend(x, y, p.card, inner);
-                            // Subtle 1px top-edge inner sheen inside card boundary.
+                            // UNIT: top-edge inner sheen band `y in [y0 + 1.0, y0 + 2.2)`: white over
+                            // the card at `inner * sheen_alpha`.
                             if py >= y0 + 1.0 && py < y0 + 2.2 {
                                 self.blend(x, y, rgb(255, 255, 255), inner * sheen_alpha);
                             }
@@ -3971,7 +4051,10 @@ unsafe fn create_bgra_dib(dst_dc: HDC, w: i32, h: i32, pixels: &[u32]) -> Option
     Some(dib)
 }
 
-/// Renders the atmospheric diagonal gradient + soft radial glows into a compact `w x h` surface.
+/// Page backdrop recipe: diagonal gradient (72% vertical + 28% horizontal) from `0x21252B` (dark) /
+/// `0xF2F5FA` (light) to `p.page`, accent glow at `(0.88w, 0.14h)` r `0.55*max_dim` (alpha 0.06
+/// dark / 0.05 light), `p.number` glow at `(0.12w, 0.88h)` r `0.50*max_dim` (dark theme only).
+/// UNIT: pixel indices, no half-pixel offset; returns a `w x h` `AaSurface`.
 fn render_gradient_backdrop(w: i32, h: i32, p: Palette) -> AaSurface {
     let w = w.max(1);
     let h = h.max(1);
@@ -4038,7 +4121,11 @@ fn render_gradient_backdrop(w: i32, h: i32, p: Palette) -> AaSurface {
     surface
 }
 
-/// Renders a tiny premultiplied-BGRA 9-slice card template (corners + border + top sheen + shadow).
+/// 9-slice elevated-card template (border + top sheen + drop shadow) as premultiplied BGRA pixels.
+/// CONTRACT: returns `(pixels, tex_w, tex_h, pad_l, pad_t, pad_r, pad_b, corner)`; consumer
+/// `draw_elevated_card_9slice`.
+/// UNIT: pixels are `0xAARRGGBB` words with RGB <= A; `corner = ceil(radius) + 2`, 4px stretched
+/// middle; card rect at `(pad_l, pad_t)`; pad = shadow spread (left/right/bottom), 2px top.
 fn render_card_9slice_pixels(
     p: Palette,
     dpi: i32,
@@ -4079,7 +4166,8 @@ fn render_card_9slice_pixels(
         for x in 0..tex_w {
             let px = x as f32 + 0.5;
             let d_card = sd_rounded_box(px, py, cx, cy, hw, hh, radius);
-            // Premultiplied straight-over accumulator (r, g, b in 0..255, a in 0..1).
+            // Premultiplied source-over accumulator: r/g/b in 0..255 scaled by a in 0..1; final
+            // `r8/g8/b8 = clamp(premul, 0..=a8)` keeps the premultiplied invariant for `GdiAlphaBlend`.
             let mut pr = 0.0_f32;
             let mut pg = 0.0_f32;
             let mut pb = 0.0_f32;
@@ -4131,7 +4219,9 @@ fn render_card_9slice_pixels(
     (pixels, tex_w, tex_h, pad_l, pad_t, pad_r, pad_b, corner)
 }
 
-/// Theme colors `(fill, border, text)` for a preset list row's `"On"` / `"Off"` status pill.
+/// Theme colours `(fill, border, text)` for a preset list row's `"On"` / `"Off"` status pill:
+/// enabled mixes `p.field` -> `p.accent` (12/16/20/26% by theme+hover) with accent text, disabled
+/// uses the button fill/border and `p.ink` on hover.
 fn status_pill_colors(p: Palette, enabled: bool, hovered: bool) -> (COLORREF, COLORREF, COLORREF) {
     if enabled {
         let fill_share = match (p.dark, hovered) {
@@ -4174,7 +4264,9 @@ fn status_pill_colors(p: Palette, enabled: bool, hovered: bool) -> (COLORREF, CO
     }
 }
 
-/// Renders an SDF anti-aliased rounded status pill badge (`"On"` / `"Off"` on preset list rows).
+/// Status pill background for a preset list row: SDF rounded box filled with `fill` + 1px `border`
+/// over `bg`; the `"On"` / `"Off"` text is drawn by `draw_item`.
+/// UNIT: bounds `[0.5, 0.5, w - 0.5, h - 0.5]`, radius `(h - 1).max(1) * 0.5`.
 fn render_status_badge_pill(
     w: i32,
     h: i32,
@@ -4195,8 +4287,9 @@ fn render_status_badge_pill(
     surface
 }
 
-/// Renders Lucide `search` icon (24x24 viewBox, stroke-width 2, round caps):
-/// ring at `(11, 11)` r=8 + handle `(16.65, 16.65) -> (21, 21)`.
+/// Lucide `search` icon (24x24 viewBox, stroke-width 2, round caps) as SDF coverage: ring at
+/// `(11, 11)` r=8 plus handle `(16.65, 16.65) -> (21, 21)`.
+/// UNIT: viewBox scaled by `s = size / 24`, half-stroke `s`; returns a `size x size` surface over `bg`.
 fn render_search_icon(size: i32, bg: COLORREF, fg: COLORREF) -> AaSurface {
     let size = size.max(1);
     let mut surface = AaSurface::new(size, size, bg);
@@ -4218,8 +4311,10 @@ fn render_search_icon(size: i32, bg: COLORREF, fg: COLORREF) -> AaSurface {
     surface
 }
 
-/// Renders the atmospheric window backdrop: diagonal theme gradient, subtle radial accent glow,
-/// titlebar band + crisp divider, and SDF elevated rounded cards (no top neon bar or accent dot).
+/// Test-only full-window reference render: `render_gradient_backdrop`, `p.titlebar` at 0.88 over
+/// rows `0..tb_end - 1`, a 1px `p.border` divider at `tb_end - 1`, then SDF `fill_elevated_card`
+/// for the sidebar/editor cards.
+/// XREF: production `paint_window` (`mix(p.page, p.titlebar, 88)`, `draw_elevated_card_9slice`).
 #[cfg(test)]
 fn render_backdrop(
     w: i32,
@@ -4368,7 +4463,7 @@ unsafe extern "system" fn slider_proc(
                     let half_h = track_h * 0.5;
                     let mut surface = AaSurface::new(w, h, p.card);
 
-                    // Unfilled pill rail.
+                    // Paint order (back to front): unfilled rail, active fill, thumb halo, thumb.
                     let track_col = if enabled { p.slider_track } else { p.border };
                     surface.fill_rounded_box(
                         [
@@ -4382,7 +4477,7 @@ unsafe extern "system" fn slider_proc(
                         None,
                     );
 
-                    // Active filled rail (0..value).
+                    // Active fill runs `track_left..thumb_x` (the thumb centre), not to the rail end.
                     if thumb_x > track_left as f32 {
                         let active_col = if enabled { p.accent } else { p.muted };
                         surface.fill_rounded_box(
@@ -4398,7 +4493,7 @@ unsafe extern "system" fn slider_proc(
                         );
                     }
 
-                    // Soft hover / drag / focus halo behind circular thumb.
+                    // Soft hover/drag/focus halo behind the thumb (`p.ink` focus-only, else accent).
                     if enabled && (sl.dragging || sl.hovered || focused) {
                         let halo_col = if focused && !sl.hovered && !sl.dragging {
                             p.ink
@@ -4415,7 +4510,7 @@ unsafe extern "system" fn slider_proc(
                         );
                     }
 
-                    // Anti-aliased circular thumb with subtle shadow & crisp ring.
+                    // Anti-aliased thumb with drop shadow and crisp ring.
                     let thumb_fill = if !enabled {
                         p.muted
                     } else if sl.dragging || sl.hovered {
@@ -4489,8 +4584,8 @@ unsafe extern "system" fn slider_proc(
                 sl.dragging = false;
                 let _ = unsafe { ReleaseCapture() };
                 let _ = unsafe { InvalidateRect(hwnd, None, false) };
-                // The thumb let go is the end of the drag, and the level it was left at is the
-                // one the user meant (see `autosave`).
+                // ORDER: autosave runs once at drag end (button up or `WM_CAPTURECHANGED`), not per
+                // move; `WM_AUTOSAVE` is a no-op unless `dirtied`.
                 let _ = unsafe { PostMessageW(sl.parent, WM_AUTOSAVE, WPARAM(0), LPARAM(0)) };
             }
             LRESULT(0)
@@ -4616,8 +4711,8 @@ unsafe extern "system" fn toggle_proc(
                 WPARAM(usize::from(tg.checked)),
                 LPARAM(tg.id as isize),
             );
-            // A switch has no half-typed state: the flip is the whole of what the user meant
-            // (see `autosave`).
+            // ORDER: `WM_TOGGLE_CHANGED` (wparam = checked, lparam = id) runs synchronously, then
+            // `WM_AUTOSAVE` is posted: a switch has no half-typed state.
             let _ = PostMessageW(tg.parent, WM_AUTOSAVE, WPARAM(0), LPARAM(0));
         }
     };
@@ -4687,7 +4782,8 @@ unsafe extern "system" fn toggle_proc(
                         Some((track_border, border_w)),
                     );
 
-                    // Anti-aliased circular knob inside pill with subtle drop shadow.
+                    // SDF knob with drop shadow (0.26 dark / 0.16 light; 0 disabled); white checked,
+                    // `p.ink` unchecked, `p.muted` disabled.
                     let pad = (3.0 * dpi_s).max(2.0);
                     let thumb_r = ((track_h - pad * 2.0) * 0.5).max(4.0);
                     let thumb_cx = if checked {
@@ -4721,7 +4817,7 @@ unsafe extern "system" fn toggle_proc(
                     surface.blit_to(hdc, rc.left, rc.top);
 
                     if tg.show_label {
-                        // Status label ("Enabled" / "Disabled").
+                        // Status label (`settings.toggle.on`/`off` = "Enabled"/"Disabled"); muted unless enabled+checked.
                         let label = if checked {
                             crate::lang::tr!("settings.toggle.on")
                         } else {
@@ -4838,7 +4934,8 @@ unsafe fn font_text_height(hwnd: HWND, font: HFONT) -> i32 {
     }
 }
 
-/// Vertically centers a borderless single-line EDIT inside its outer container `RECT`.
+/// Borderless single-line EDIT rect centred vertically in its outer container `RECT`, inset `pad_x`
+/// each side; height `clamp(text_height, 1, container height)`, right never below `left + 1`.
 fn centered_edit_rect(container: RECT, text_height: i32, pad_x: i32) -> RECT {
     let ch = (container.bottom - container.top).max(1);
     let eh = text_height.clamp(1, ch);
@@ -4871,9 +4968,10 @@ fn combo_drop_height(dpi: i32) -> i32 {
 
 /// Where a closed combo's label is drawn, measured from the combo's own item box.
 ///
-/// **Both paints of that label go through this** — the closed combo's own `WM_PAINT` and the
-/// item's `WM_DRAWITEM` — because they swap in and out on mouse-over, and measuring one from the
-/// client rect (3px wider than the item box on each side) made the label jump on hover.
+/// INVARIANT: both label paints call this — `combo_subclass_proc` `WM_PAINT` and `draw_item`
+/// `WM_DRAWITEM` — because they swap on mouse-over; the item box (`rcItem`) starts 3px inside the
+/// client rect. CONTRACT: `item` inset by `COMBO_LABEL_INSET_LOGICAL` on the left and
+/// `scale(26, dpi)` on the right (right never below left).
 fn combo_label_rect(item: RECT, dpi: i32) -> RECT {
     let left = item.left + scale(COMBO_LABEL_INSET_LOGICAL, dpi);
     RECT {
@@ -4982,7 +5080,8 @@ unsafe fn lay_out(state: &mut State) {
         }
         let mut inner_rc = centered_edit_rect(container, text_h, edit_pad_x);
         if id == ID_SEARCH {
-            // Reserve room on the right for the Lucide search icon so typed text never overlaps it.
+            // Reserve `scale(18, dpi)` on the right for the painted Lucide search icon (min text
+            // width `scale(16, dpi)`).
             let reserve = scale(18, dpi);
             inner_rc.right = (inner_rc.right - reserve).max(inner_rc.left + scale(16, dpi));
         }
@@ -5054,8 +5153,9 @@ unsafe fn lay_out(state: &mut State) {
     place_edit(ID_ARGUMENTS, field_left, y, field_w, row);
     y += row + gap;
 
-    // Path Method: how the file is spelled where Arguments stands it. Its own row rather than a
-    // step of Arguments, because it is a choice of spelling and not a word in a command line.
+    // Path Method: how the file is spelled where Arguments stands it (`{file}` and the appended
+    // path; `{path}`/`{url}` ignore it — `src/config/config/custom_presets.rs::CustomPathMethod::spell`).
+    // Own row, not an Arguments stepper: it chooses spelling, not a word in the command line.
     place(
         ID_PATH_METHOD,
         field_left,
@@ -5074,8 +5174,9 @@ unsafe fn lay_out(state: &mut State) {
     );
     y += row + gap;
 
-    // Child Processes: how far past the launched pid a window is looked for. Its own row rather
-    // than a step of the technique, because they answer different questions (see `CustomChildScope`).
+    // Child Processes: how far past the launched pid a window is looked for (`Disabled` default,
+    // `Children`, `ChildrenAndGrandchildren`; `src/config/config/custom_presets.rs::CustomChildScope`).
+    // Own row, not a Capture Method step: a different question from capture technique (see `CustomChildScope`).
     place(
         ID_CHILD_SCOPE,
         field_left,
@@ -5085,7 +5186,8 @@ unsafe fn lay_out(state: &mut State) {
     );
     y += row + gap;
 
-    // Sibling Windows: what happens to the program's own other windows.
+    // Sibling Windows: what happens to the program's other windows (`Disabled`, `Cloak`,
+    // `CloakAndHide` default; `src/config/config/custom_presets.rs::CustomSiblingWindows`).
     place(
         ID_SIBLING_WINDOWS,
         field_left,
@@ -5095,14 +5197,18 @@ unsafe fn lay_out(state: &mut State) {
     );
     y += row + gap;
 
-    // Broker Fallback: the activator/stub road, a toggle because it is on or off.
+    // Broker Fallback: adopt a brokered pid after the launcher exits, or after
+    // `BROKER_FALLBACK_GRACE` for a non-packaged broker (immediately for a packaged one)
+    // (`src/ui/preview_window/custom_preview.rs::broker_fallback_allowed`); a toggle, independent
+    // of child scope.
     let broker_toggle_w = scale(42, dpi);
     place(ID_BROKER_FALLBACK, field_left, y, broker_toggle_w, row);
     y += row + gap;
 
-    // Picture Window: which of them is the picture, where the program made more than one of a
-    // size the file could be drawn at. A question about the winner, so it stands past the rows
-    // about the other windows rather than beside the capture techniques.
+    // Picture Window: which of the program's windows is the picture when more than one is of a
+    // comparable size (`Largest`, `NewestComparable` default;
+    // `src/config/config/custom_presets.rs::CustomPictureWindow`). About the winner, so it stands
+    // after the other-window rows rather than beside the capture techniques.
     place(
         ID_PICTURE_WINDOW,
         field_left,
@@ -5196,7 +5302,8 @@ unsafe fn lay_out(state: &mut State) {
 
     state.rects.edit_boxes = edit_boxes;
 
-    // Footer row.
+    // Footer: status line (left) + Delete and Close (right); Close autosaves and destroys only
+    // when `dirtied == false` (`command`, `ID_CLOSE_BUTTON`).
     let btn_w = scale(86, dpi);
     let btn_h = scale(30, dpi);
     let btn_y = height - pad - btn_h + scale(2, dpi);
@@ -5216,8 +5323,9 @@ unsafe fn lay_out(state: &mut State) {
         text_h + scale(2, dpi),
     );
 
-    // Batch all child moves/resizes into a single atomic DeferWindowPos transaction.
-    // SWP_NOCOPYBITS prevents Windows from blitting stale shifted bits before repaint during drag-resize.
+    // ORDER: one `DeferWindowPos` transaction for all child moves; a `BeginDeferWindowPos` or
+    // `DeferWindowPos` failure re-issues every move with `SetWindowPos` (same flags).
+    // GOTCHA: `SWP_NOCOPYBITS` stops stale bits blitting before repaint during resize-border drags.
     let moves = moves.into_inner();
     let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
     unsafe {
@@ -5268,8 +5376,9 @@ unsafe fn command(state: &mut State, id: i32, notice: u32) {
         }
         ID_EXE => {
             if notice == EN_CHANGE {
-                // **Cleaned here and not only on save**, so the box holds the program the preview
-                // runs: `Copy as path` pastes it quoted, which is not a path to anything.
+                // WHY on every EN_CHANGE (not only on save): `exe_changed` runs
+                // `sanitize_program_input` (strips CR/LF, trims, trims leading/trailing `"`) so the
+                // box holds the program the preview runs — `Copy as path` pastes a quoted path.
                 unsafe { exe_changed(state) };
             }
         }
@@ -5308,8 +5417,9 @@ unsafe fn command(state: &mut State, id: i32, notice: u32) {
                     unsafe { scaling_chosen(state) };
                 }
             }
-            // A pick is confirmed by the pick, not by where the focus goes next: a combo keeps
-            // the focus after the list closes, so `WM_KILLFOCUS` may be a long way off.
+            // ORDER: `CBN_SELCHANGE` applies the pick (a locked one is refused without setting
+            // `dirtied`); `CBN_SELENDOK` autosaves. WHY not `WM_KILLFOCUS`: a combo keeps focus
+            // after its list closes, so focus may not leave for a long time.
             if notice == CBN_SELENDOK {
                 unsafe { autosave(state) };
             }
@@ -5338,24 +5448,26 @@ unsafe fn command(state: &mut State, id: i32, notice: u32) {
     }
 }
 
-/// Everything the window holds, written to the configuration and announced to the rest of the app
-/// — the tray's own rows, the hook, and every viewer — after the field the user was in has been
-/// left.
+/// Writes `state.presets` (through `clean`) into `config.custom_presets` via
+/// `crate::config::publish_config_change`, then clears `dirtied` and the status line.
 ///
-/// **Left, not typed.** A save per keystroke would be a file write, a generation bump and a
-/// `ConfigChanged` wake for every letter of a name, and a half-typed one written to the file that
-/// a hover is routed by. The triggers are the ones that mean the user is done with what they were
-/// editing: the focus leaving an `EDIT` or a `COMBOBOX`, the pointer released from the slider, the
-/// toggle clicked, the drop of a dragged row. A field that has not changed writes nothing.
+/// ORDER: `state.loading || !state.dirtied` -> no-op. `clean` `Err(reason)` -> nothing written,
+/// `dirtied` stays true, `reason` on the status line; `Ok` -> one `config.ini` save + generation
+/// bump + `ConfigChanged` and `dirtied = false`.
+/// WHY not per keystroke: each write is a file save and viewer wake, and would write a half-typed
+/// name hovers route by. Triggers are the field-left edges: EDIT `WM_KILLFOCUS` (except
+/// `ID_SEARCH`), combo `WM_KILLFOCUS`/`CBN_SELENDOK`, stepper/slider release, toggle flip,
+/// `WM_PRESET_DRAG_END`, delete start, Close button/`WM_CLOSE`.
+/// XREF: `clean`; `src/config/mod.rs::publish_config_change`.
 unsafe fn autosave(state: &mut State) {
     if state.loading || !state.dirtied {
         return;
     }
     match clean(&state.presets) {
         Ok(presets) => {
-            // One write, and the announcement the rest of the app reads it on: the tray's rows,
-            // the hook's bindings, and every viewer, which reload the file there rather than wait
-            // out their watch (see `config::publish_config_change`).
+            // One write + announcement (`publish_config_change`): `CONFIG` mutated, `config.ini`
+            // saved, `config_generation` bumped, then `ConfigChanged` sent and the tray/hook loop
+            // and config watchers woken (viewers reload on the wake, not their file watch).
             crate::config::publish_config_change(|config| config.custom_presets = presets, &[]);
             state.dirtied = false;
             unsafe { set_status(state, "") };
@@ -5490,8 +5602,9 @@ unsafe fn fill_fields(state: &mut State) {
             WPARAM(technique_index as usize),
             LPARAM(0),
         );
-        // A preset that asks for the hook on a machine without the DLL shows the fallback it gets,
-        // which is also the only change a click on that locked row could make.
+        // INVARIANT: display-only snap — with `!hook_dll`, a stored `InProcessHook` is shown as
+        // `InvisibleLayered` (its real fallback) without writing `preset.capture_technique`; the
+        // same snap `capture_technique_chosen` applies to a refused locked pick.
         if !state.hook_dll && capture_technique == CustomCaptureTechnique::InProcessHook {
             let fallback = CAPTURE_TECHNIQUES
                 .iter()
@@ -5551,6 +5664,8 @@ unsafe fn fill_fields(state: &mut State) {
         );
 
         let placement_combo = GetDlgItem(state.hwnd, ID_PLACEMENT).unwrap_or_default();
+        // Same display-only snap for placement: stored `Hook` shows `Forced` when `!hook_dll`
+        // (`placement_chosen` snaps a refused pick the same way without writing).
         let shown_placement = if !state.hook_dll && placement == CustomPlacement::Hook {
             CustomPlacement::Forced
         } else {
@@ -5595,10 +5710,11 @@ unsafe fn fill_fields(state: &mut State) {
     unsafe { set_fields_enabled(state, true) };
 }
 
-/// The id a titlebar button is explained under, which is the key its tip is written at.
-///
-/// The three are drawn by the window rather than laid out as controls, so there is no child window to
-/// hover and no id of the control's own: the tip table's keys for them are these.
+/// Id a titlebar button's tip is keyed under: `ID_TITLEBAR_MINIMIZE`, `ID_TITLEBAR_MAXIMIZE` or
+/// `ID_TITLEBAR_CLOSE` (`900..=902`, also in `src/ui/tip.rs::EXPLAINED` and `tip::editor`).
+/// WHY synthetic ids: the three buttons are painted from `state.rects`, not laid out as child
+/// windows, so `GetDlgItem` never resolves them; `tip_spot_at` matches
+/// `LayoutRects::titlebar_button_at` and builds the `TipSpot` directly.
 fn titlebar_button_id(button: TitlebarButton) -> i32 {
     match button {
         TitlebarButton::Minimize => ID_TITLEBAR_MINIMIZE,
@@ -5607,12 +5723,13 @@ fn titlebar_button_id(button: TitlebarButton) -> i32 {
     }
 }
 
-/// The control an id belongs to, if it is one this window made.
+/// `GetDlgItem(hwnd, id)` as `Option<HWND>`: the control `id` names, when this window made one.
 fn control_of(hwnd: HWND, id: i32) -> Option<HWND> {
     unsafe { GetDlgItem(hwnd, id) }.ok()
 }
 
-/// The id a control of this window answers to, or nothing for one that is not this window's.
+/// Control id of `control` when it is one of the window's `src/ui/tip.rs::EXPLAINED` controls;
+/// `None` for an unlisted control (the synthetic `ID_TITLEBAR_*` ids never match: no child window).
 fn id_of_control(hwnd: HWND, control: HWND) -> Option<i32> {
     crate::ui::tip::EXPLAINED
         .iter()
@@ -5620,7 +5737,8 @@ fn id_of_control(hwnd: HWND, control: HWND) -> Option<i32> {
         .find(|id| control_of(hwnd, *id).is_some_and(|held| held == control))
 }
 
-/// A combo's own id, where `control` is one of the editor's combos.
+/// Combobox id of `control` when it is one of the editor's combos (the ids mirrored by `command`
+/// and the `install_combo_subclass` loop in `build`; `ID_PATH_METHOD` and `ID_PICTURE_WINDOW` included).
 fn combo_id_of(hwnd: HWND, control: HWND) -> Option<i32> {
     [
         ID_PATH_METHOD,
@@ -5637,28 +5755,31 @@ fn combo_id_of(hwnd: HWND, control: HWND) -> Option<i32> {
     .find(|id| control_of(hwnd, *id).is_some_and(|held| held == control))
 }
 
-/// What the pointer is standing on, and what the tip should say about it.
+/// What the pointer is standing on and what its tip should say; compared by value in `tip_tick` (a
+/// change restarts `TIP_DELAY` and takes the old tip down).
 ///
-/// The whole of a tip's schedule is one reading of the desktop taken by the window's own clock, so
-/// every part of the editor is explained by the same code: a row's label, a control, the titlebar's
-/// drawn buttons, a row of a dropped list. Nothing here is a message from a control, and that is the
-/// point — half of what this window shows never sends one.
+/// CONTRACT: built by one desktop read (`tip_spot_at`), never from a control notification — labels
+/// are `STATIC` without `SS_NOTIFY`, titlebar buttons are drawn, and a dropped list routes nothing
+/// back to this window.
 #[derive(Clone, PartialEq, Eq)]
 struct TipSpot {
-    /// The window the pointer is over, and the row of it where that is a list.
+    /// HWND (as `isize`) under the pointer: editor, child control, or a combo's dropped list.
     window: isize,
+    /// Drawn row of a dropped list, else `None`.
     row: Option<usize>,
-    /// The control whose tip is the one to say, and the id it is written under.
+    /// HWND (as `isize`) of the control the tip belongs to (for a label: the control beside it).
     about: isize,
+    /// Control id the wording is looked up under (`crate::ui::tip::combo`).
     id: i32,
-    /// The value to say instead of the control's own sentence: a combo's current value, or the row
-    /// of a list under the pointer.
+    /// Combo selection index (`None` when `CB_GETCURSEL` < 0) or 0-based drawn row of a dropped list.
     value: Option<usize>,
-    /// Where the tip stands, in screen pixels: the control's box, widened to the row it belongs to.
+    /// Screen-pixel RECT the tip is placed against (`crate::ui::tip::place`): control box, full
+    /// titlebar rect, owning combo's field for a dropped-list row, or label-left..control-right.
     anchor: RECT,
 }
 
-/// Whether the tip's road is written down, read once: `RHP_TIP_TRACE`.
+/// Whether the tip trace is on, read once from `RHP_TIP_TRACE`: enabled unless unset, empty,
+/// `0` or `false` (trimmed, ASCII-lowercased).
 fn tip_trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -5669,9 +5790,10 @@ fn tip_trace_on() -> bool {
     })
 }
 
-/// One line of the tip's road, appended to `%TEMP%\rhp-tip-trace.log`: what was read and what was
-/// said. A tip that never appears is a reading that found nothing, a surface that never composed, or
-/// a window that never showed — and this says which.
+/// Appends one line to `<temp_dir>/rhp-tip-trace.log` (Windows temp dir) when `tip_trace_on()`;
+/// no-op otherwise and when the file cannot be opened.
+/// WHY: a missing tip is a read that found nothing, a surface that never composed, or a window
+/// that never showed; the `spot:` / `tick:` lines say which.
 fn tip_trace(line: &str) {
     if !tip_trace_on() {
         return;
@@ -5687,20 +5809,23 @@ fn tip_trace(line: &str) {
     }
 }
 
-/// What is standing at the cursor, read from the desktop rather than from a control's message.
+/// `tip_spot_at` at `GetCursorPos()`; `None` when the cursor cannot be read or nothing explained is
+/// under it. Reads the desktop, not a control message.
 fn tip_spot_now(state: &State) -> Option<TipSpot> {
     let mut screen = POINT::default();
     unsafe { GetCursorPos(&mut screen) }.ok()?;
     tip_spot_at(state, screen)
 }
 
-/// What is standing at a point of the screen, which is the whole of the tip's reading.
-///
-/// Split out from the cursor so that it can be asked a point rather than the hand: this is the part
-/// that decides *what* the tip is about, and the part a test can drive.
+/// Resolve a screen point to the `TipSpot` it is over, or `None` when nothing explained is there.
+/// ORDER: dropped list of an owned combo -> row (`!inside` -> `None`); titlebar button
+/// (`titlebar_button_at`); child control: combo field -> label (maps to its control) ->
+/// `tip::EXPLAINED` control.
+/// WHY takes `screen`: can be asked a point rather than the cursor, so tests drive it.
 fn tip_spot_at(state: &State, screen: POINT) -> Option<TipSpot> {
-    // A dropped list is a window of its own and the top of the stack where it is up: its rows are
-    // the values of the combo that owns it, so the row under the pointer is what the tip says.
+    // Dropped list: a top-level window of its own (`WindowFromPoint` names it, not the combo); its
+    // rows are the owning combo's values, so `value` is the row under the pointer, `about`/`id` the
+    // owning combo, and `anchor` the combo's field rect.
     let named = unsafe { WindowFromPoint(screen) };
     if !named.0.is_null() {
         if let Some(combo) = combo_owning_list(state, named) {
@@ -5724,8 +5849,8 @@ fn tip_spot_at(state: &State, screen: POINT) -> Option<TipSpot> {
         }
     }
 
-    // The titlebar's three buttons are drawn by the window rather than laid out, so they are the one
-    // part of it a control id cannot name: the window's own boxes do.
+    // Titlebar: the three painted buttons have no child window, so `titlebar_button_at` +
+    // `titlebar_button_id` name them; `anchor` is the full titlebar rect.
     let mut client = screen;
     let _ = unsafe { ScreenToClient(state.hwnd, &mut client) };
     if client.y < state.rects.titlebar.bottom {
@@ -5757,7 +5882,8 @@ fn tip_spot_at(state: &State, screen: POINT) -> Option<TipSpot> {
         return None;
     }
 
-    // A combo's field says what it is set to, and its rows say what each value is.
+    // Combo field: `value` = current selection index (`CB_GETCURSEL`, `None` when -1); `anchor` is
+    // the combo window rect.
     if let Some(id) = combo_id_of(state.hwnd, child) {
         let choice = unsafe { SendMessageW(child, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
         let mut field = RECT::default();
@@ -5774,8 +5900,9 @@ fn tip_spot_at(state: &State, screen: POINT) -> Option<TipSpot> {
         });
     }
 
-    // A label is the row's other half: hovering `Broker Fallback`'s words explains the toggle beside
-    // them, and the tip stands where that toggle is rather than over the words.
+    // Label: hovering a row's words explains the control beside it (`label_id_of` maps
+    // `ID_LABEL_BASE + index` -> `LABEL_CONTROLS[index]`), and `anchor.left` is widened to the
+    // label's left so the tip centres over the whole row.
     if let Some(control_id) = label_id_of(state.hwnd, child) {
         let about = control_of(state.hwnd, control_id)?;
         let mut field = RECT::default();
@@ -5784,7 +5911,7 @@ fn tip_spot_at(state: &State, screen: POINT) -> Option<TipSpot> {
         }
         let mut label_box = RECT::default();
         if unsafe { GetWindowRect(child, &mut label_box) }.is_ok() {
-            // The row's own box: from the label's left to the field's right, at the field's height.
+            // Row box: label left -> control right, at the control's height (top/bottom unchanged).
             field.left = label_box.left;
         }
         return Some(TipSpot {
@@ -5813,6 +5940,10 @@ fn tip_spot_at(state: &State, screen: POINT) -> Option<TipSpot> {
 }
 
 /// The combo whose dropped list `named` is, where it is one of the editor's lists.
+///
+/// GOTCHA: only the combos listed here are scanned (`ID_PATH_METHOD` and `ID_PICTURE_WINDOW` are
+/// absent, unlike `combo_id_of`), and `control_of(...)?` returns `None` for the whole call if any
+/// scanned combo is missing from the window.
 fn combo_owning_list(state: &State, named: HWND) -> Option<HWND> {
     for id in [
         ID_CAPTURE_TECHNIQUE,
@@ -5835,7 +5966,9 @@ fn combo_owning_list(state: &State, named: HWND) -> Option<HWND> {
     None
 }
 
-/// The row of a dropped list a screen point is over, and whether that point is inside a row at all.
+/// `(nearest row, inside)` for a screen point over a dropped list, from `LB_ITEMFROMPOINT`.
+/// `inside` is false when the point is outside the list's client area (the row is still the
+/// nearest one); `tip_spot_at` gates on `inside`.
 fn list_row_at(list: HWND, screen: POINT) -> (usize, bool) {
     let mut client = screen;
     let _ = unsafe { ScreenToClient(list, &mut client) };
@@ -5851,13 +5984,15 @@ fn list_row_at(list: HWND, screen: POINT) -> (usize, bool) {
     ((answer & 0xFFFF) as usize, (answer >> 16) & 1 == 0)
 }
 
-/// One tick of the tip's clock: read where the pointer is, and say what that is if it has been there
-/// long enough.
+/// One tick of the tip clock (`TIP_TIMER`, armed in `build` for the window's whole life): read where
+/// the pointer is; a different spot takes the old tip down and restarts the wait; the same spot
+/// held for `TIP_DELAY` says its tip.
 ///
-/// **The clock runs while the editor is up**, rather than being started by a control's message: the
-/// pointer can arrive at a row, at a drawn titlebar button or at a row of a dropped list without this
-/// process being told anything at all, and a timer that had to be armed by the movement it is meant to
-/// notice would never be armed for those.
+/// GOTCHA: the `None` branch (nothing explained under the pointer) calls `tip_take_down` but leaves
+/// `tip_spot`/`tip_since`, so returning to the same spot re-says its tip with no new wait;
+/// `tip_left` is what clears both.
+/// WHY a clock instead of notification: the pointer can arrive at a row, a drawn titlebar button or
+/// a dropped list's row without this process being told anything at all.
 unsafe fn tip_tick(state: &mut State) {
     state.tip_ticks = state.tip_ticks.saturating_add(1);
     let spot = tip_spot_now(state);
@@ -5880,7 +6015,8 @@ unsafe fn tip_tick(state: &mut State) {
         state.tip_said.is_some()
     ));
     if state.tip_spot.as_ref() != Some(&spot) {
-        // A new place is a new wait, and whatever was said about the last one goes.
+        // New spot: `tip_take_down` (clears `tip_said`), store the spot, restart `TIP_DELAY`; no say
+        // on this tick.
         unsafe { tip_take_down(state) };
         state.tip_spot = Some(spot);
         state.tip_since = Some(Instant::now());
@@ -5898,8 +6034,10 @@ unsafe fn tip_tick(state: &mut State) {
     unsafe { tip_say(state, &spot) };
 }
 
-/// Say what `spot` is, which is the tick's last step: the reading and the wait are done, and what is
-/// left is the sentence and the window it is said in.
+/// Tick's last step: look up the wording for `spot` (`crate::ui::tip::combo(id, value)`) and show
+/// it at `spot.anchor` via `crate::ui::tip::show_at`; no-op when no wording exists or `tip_said`
+/// already holds the same `(about, text)` (anchor changes are not re-shown).
+/// CONTRACT: sets `tip_said = Some((spot.about, text))` even when `show_at` returns false.
 unsafe fn tip_say(state: &mut State, spot: &TipSpot) {
     let Some(text) = crate::ui::tip::combo(spot.id, spot.value) else {
         return;
@@ -5916,21 +6054,22 @@ unsafe fn tip_say(state: &mut State, spot: &TipSpot) {
     state.tip_said = Some((spot.about, text.to_string()));
 }
 
-/// Take the tip down, and forget that it was up.
+/// Clear `tip_said`; calls `crate::ui::tip::hide()` only when something was recorded as said (repeat calls no-op).
 unsafe fn tip_take_down(state: &mut State) {
     if state.tip_said.take().is_some() {
         crate::ui::tip::hide();
     }
 }
 
-/// The pointer left the editor, or something moved under it: the wait starts again from nothing.
+/// Pointer left / layout moved: take the tip down and clear `tip_spot` + `tip_since` (fresh wait).
 unsafe fn tip_left(state: &mut State) {
     unsafe { tip_take_down(state) };
     state.tip_spot = None;
     state.tip_since = None;
 }
 
-/// The id a label column stands for, where `control` is one of the editor's labels.
+/// Control id explained by a label window: `ID_LABEL_BASE + index` -> `LABEL_CONTROLS[index]`;
+/// `None` when `control` is not one of the editor's labels.
 fn label_id_of(hwnd: HWND, control: HWND) -> Option<i32> {
     LABEL_CONTROLS
         .iter()
@@ -5985,20 +6124,21 @@ fn shown_presets(presets: &[CustomPreset], search: &str) -> Vec<usize> {
         .collect()
 }
 
-/// The row nearest the pointer a mouse message names, and whether the pointer is past the last
-/// row — `LB_ITEMFROMPOINT` clamps to the nearest row, which is what a drag past either end of
-/// the list needs.
+/// `LB_ITEMFROMPOINT` on a list mouse `lparam`: `(nearest row, outside)`. `outside` is the high
+/// word (point outside the client area); the row clamps to the nearest item, so a drag past
+/// either end still maps to the first/last row.
 fn row_at_point(list: HWND, lparam: LPARAM) -> (usize, bool) {
     let answer = unsafe { SendMessageW(list, LB_ITEMFROMPOINT, WPARAM(0), lparam) }.0 as u32;
     ((answer & 0xFFFF) as usize, (answer >> 16) & 1 == 1)
 }
 
-/// One step of a preset drag: the row the pointer is over takes the preset of the row it left, so
-/// the list follows the pointer and the preset under it is the one being carried.
+/// One step of a preset drag (`WM_PRESET_DRAG_MOVE`): move the carried preset in `state.presets`
+/// from its shown row to the drawn row under the pointer, remap `selected`, rebuild
+/// `state.shown`/list, and store the moved preset's new drawn row in `state.drag`.
 ///
-/// `press` is the drawn row the press landed on, read only on the first step — after that the row
-/// being carried is the one the last step left, which is the pointer's own. Rows are the drawn
-/// ones, so a search narrows which presets a drag can reach.
+/// UNIT: `row` and `press` are drawn-row indices into `state.shown` (search-filtered), not
+/// `state.presets`; `press` is the initial press row, read only while `state.drag` is `None`.
+/// Out-of-range row: order untouched, `state.drag = Some(held)`.
 unsafe fn preset_drag_moved(state: &mut State, row: usize, press: usize) {
     let held = state.drag.unwrap_or(press);
     let (Some(from), Some(to)) = (
@@ -6094,9 +6234,9 @@ unsafe fn add_preset(state: &mut State) {
         name = crate::lang::trf!("settings.new_preset", number => number.to_string());
     }
 
-    // **A new preset is the machine's own default, not the table's.** `Tray -> Placement + Hook`
-    // where the hook DLL is there to hold the window, and the plain placement where it is not (see
-    // `CustomPlacement::default_on_this_machine`).
+    // New preset: `CustomPreset::named` starts from struct-default placement `FollowTray`, then
+    // `CustomPlacement::default_on_this_machine()` overrides it — `Hook` when
+    // `crate::paths::hook_dll()` finds `custom_preview_hook.dll`, else `FollowTray`.
     let mut preset = CustomPreset::named(&name);
     preset.placement = CustomPlacement::default_on_this_machine();
     state.presets.push(preset);
@@ -6137,8 +6277,9 @@ unsafe fn fields_changed(state: &mut State) {
     unsafe { rebuild_list(state) };
 }
 
-/// The program field as it is typed or pasted: cleaned of the quotes and line breaks a paste
-/// brings, put back in the box when it changed, then kept on the preset.
+/// `ID_EXE` edit: `sanitize_program_input` (strip CR/LF, trim, drop wrapping `"`), rewrite the
+/// box and set caret when changed (`loading` guard), then `fields_changed` updates the preset.
+/// UNIT: caret is `cleaned.len()` (UTF-8 bytes) passed to `EM_SETSEL` as a UTF-16 index (exact for ASCII only).
 unsafe fn exe_changed(state: &mut State) {
     if state.loading {
         return;
@@ -6159,7 +6300,9 @@ unsafe fn exe_changed(state: &mut State) {
     unsafe { fields_changed(state) };
 }
 
-/// Update `preset.arguments` when edited, stripping any line breaks without collapsing spaces/quotes.
+/// `ID_ARGUMENTS` edit: `sanitize_arguments` drops CR/LF only (spaces/quotes kept), rewrites the
+/// box if changed, stores `cleaned` in `preset.arguments`, marks dirty.
+/// UNIT: caret is `cleaned.len()` (UTF-8 bytes) passed to `EM_SETSEL` as a UTF-16 index (exact for ASCII only).
 unsafe fn arguments_changed(state: &mut State) {
     if state.loading {
         return;
@@ -6186,8 +6329,9 @@ unsafe fn arguments_changed(state: &mut State) {
     state.dirtied = true;
 }
 
-/// `Path Method`: how the file is spelled where `Arguments` stands it — and where it is appended
-/// with no placeholder written.
+/// `Path Method` pick: write `PATH_METHODS[selection]` to `preset.path_method`; the spelling
+/// applies to `{file}` and the appended path only (`{path}`/`{url}` ignore it; see
+/// `CustomPathMethod::spell`).
 unsafe fn path_method_chosen(state: &mut State) {
     if state.loading {
         return;
@@ -6246,9 +6390,9 @@ unsafe fn capture_technique_chosen(state: &mut State) {
         return;
     };
     if !capture_technique_selectable(technique, state.hook_dll) {
-        // The row is drawn with the reason it is locked, and a pick of it is not a pick: put the
-        // combo back on the technique the preset holds, so the box never says one thing while the
-        // preset keeps another.
+        // Locked pick (`!capture_technique_selectable`: `InProcessHook` with no hook DLL): no write.
+        // Snap the combo to the preset's own technique if selectable, else `InvisibleLayered` (the
+        // fallback `fill_fields` also displays); the rejected pick is never left in the box.
         let held = state
             .presets
             .get(index)
@@ -6429,7 +6573,8 @@ unsafe fn row_pill_toggled(state: &mut State, row: usize) {
     }
 }
 
-/// `Child Processes`: how far past the launched pid discovery may look.
+/// `Child Processes` pick: write `CHILD_SCOPES[selection]` (`CustomChildScope` process-tree walk
+/// depth past the launched pid; default `Disabled`) to `preset.child_scope`.
 unsafe fn child_scope_chosen(state: &mut State) {
     if state.loading {
         return;
@@ -6451,7 +6596,10 @@ unsafe fn child_scope_chosen(state: &mut State) {
     state.dirtied = true;
 }
 
-/// `Broker Fallback`: whether an activator- or stub-started pid may be adopted.
+/// `Broker Fallback` toggle: set `preset.broker_fallback` (default false). When true, a pid the
+/// launched tree did not yield (activator/stub-started program) may be adopted after launcher
+/// exit or `BROKER_FALLBACK_GRACE` (immediately for packaged brokers; see
+/// `src/ui/preview_window/custom_preview.rs::broker_fallback_allowed`).
 unsafe fn broker_fallback_toggled(state: &mut State, enabled: bool) {
     if state.loading {
         return;
@@ -6465,7 +6613,8 @@ unsafe fn broker_fallback_toggled(state: &mut State, enabled: bool) {
     state.dirtied = true;
 }
 
-/// `Sibling Windows`: what happens to the program's own other windows.
+/// `Sibling Windows` pick: write `SIBLING_WINDOW_MODES[selection]` (`CustomSiblingWindows`:
+/// `Disabled`, `Cloak`, `CloakAndHide` default — suppression of the program's other windows).
 unsafe fn sibling_windows_chosen(state: &mut State) {
     if state.loading {
         return;
@@ -6487,7 +6636,8 @@ unsafe fn sibling_windows_chosen(state: &mut State) {
     state.dirtied = true;
 }
 
-/// `Picture Window`: which of the program's windows is the picture.
+/// `Picture Window` pick: write `PICTURE_WINDOWS[selection]` (`CustomPictureWindow`: `Largest`,
+/// `NewestComparable` default — winner among the program's candidate windows).
 unsafe fn picture_window_chosen(state: &mut State) {
     if state.loading {
         return;
@@ -6568,18 +6718,16 @@ unsafe fn volume_typed(state: &mut State) {
     }
 }
 
-/// The delete the footer's `Delete` button asks about, as a question over this window.
+/// `Delete` button: ask `ask_card` about the selected preset, then remove it only on an affirmative
+/// (`delete_confirmed`) or restore the editor on a negative (`focused_after_a_question`).
 ///
-/// **Nothing is removed or written here.** The question is a card of its own on a window of its own
-/// (`ask_card`), and its answer comes back as a message once that window is gone — the click that
-/// answers it destroys the window it was clicked in, so it cannot hand its answer over on the way
-/// out. What is in flight is the *name* of the preset the question is about, kept in the window state
-/// where the answer finds it (`delete_pending`); a second ask while one is up is not made at all.
-///
-/// The one thing written first is the field the user was in: it is a value the preset does not hold
-/// yet, and the card names the preset's own extensions and program — so what the card says is what
-/// the file holds, and the editor's own deactivation, which the card causes, writes nothing after the
-/// answer.
+/// ORDER: `autosave` runs before the card so pending field edits are written (or refused by
+/// `clean`) first; the card's `EnableWindow(owner, false)` makes a focused field post
+/// `WM_AUTOSAVE` on `WM_KILLFOCUS`, which finds `dirtied == false` after a successful save and
+/// writes nothing while the question is up.
+/// INVARIANT: while the card is up, `state.delete_pending` holds the preset *name* (not its row);
+/// `ask_card::ask` returns `Option<bool>` synchronously after the card is destroyed; a re-entrant
+/// ask is refused by `ask_card::is_asking()`. `None` = card creation failed, nothing removed.
 unsafe fn delete_selected(state: &mut State) {
     if ask_card::is_asking() {
         return;
@@ -6600,16 +6748,17 @@ unsafe fn delete_selected(state: &mut State) {
     match answer {
         Some(true) => unsafe { delete_confirmed(state.hwnd) },
         Some(false) => unsafe { focused_after_a_question(state.hwnd) },
-        // No card was made: the question was never asked, so nothing is decided and the preset the
-        // window was on is left selected.
+        // `ask` returned None: the card could not be created, so nothing is removed and `selected`
+        // stays as it was; clear the pending name.
         None => {
             state.delete_pending = None;
         }
     }
 }
 
-/// What the delete question says: the preset that would go, its extensions and its program, and the
-/// one thing a yes cannot undo.
+/// Card body for the delete question: `settings.delete.text` + optional trimmed
+/// `Extensions:`/`Program:` lines + `settings.delete.tail` (names `config.ini`, no undo).
+/// Empty `extensions`/`exe` fields are omitted.
 fn delete_question_text(name: &str, extensions: &str, exe: &str) -> String {
     let mut text = crate::lang::trf!("settings.delete.text", name => name);
 
@@ -6637,12 +6786,12 @@ fn delete_question_text(name: &str, extensions: &str, exe: &str) -> String {
     text
 }
 
-/// Take the preset the question was about out of the window, now that it has been answered, and
-/// write the window out — the section leaves `config.ini` with the autosave that follows.
+/// Answer was yes: remove the preset named by `delete_pending`, clamp `selected` to the row that
+/// took its place (or `None`), rebuild list/fields, mark dirty, and `autosave` (the section leaves
+/// `config.ini`).
 ///
-/// The preset is found by the name the card named rather than by the row it stood on: the answer
-/// only removes one of the two if they still agree, and a list rebuilt in between the ask and the
-/// answer would otherwise take a preset nobody was asked about.
+/// INVARIANT: lookup is by exact `preset.name == delete_pending` name, never `selected`; missing
+/// state, pending name or preset returns before any write.
 unsafe fn delete_confirmed(hwnd: HWND) {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return;
@@ -6666,9 +6815,9 @@ unsafe fn delete_confirmed(hwnd: HWND) {
     unsafe { autosave(state) };
 }
 
-/// Put the editor back together after a question was answered with nothing: the keyboard goes back
-/// to the button that asked it, and the window is repainted — its fields were disabled for the
-/// length of the question, and what that left on screen is a window with its boxes greyed out.
+/// Negative answer (Cancel / Esc / dismissal): take `delete_pending`, re-select the preset it names
+/// if present, `fill_fields`, focus `ID_DELETE`, invalidate the window.
+/// WHY: `ask_card::ask` disabled the owner for the card; fields must be re-enabled and repainted.
 unsafe fn focused_after_a_question(hwnd: HWND) {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return;
@@ -6767,7 +6916,9 @@ fn is_button(id: u32) -> bool {
         || is_stepper(id)
 }
 
-/// Offscreen-buffered `WM_DRAWITEM` helper so buttons, steppers, and list rows never flicker.
+/// `WM_DRAWITEM` double buffer: run `draw` on an offscreen DC/bitmap of `r`'s size with viewport
+/// origin `(-r.left, -r.top)` (so `draw` uses destination coords), then BitBlt to `dst_dc`; calls
+/// `draw(dst_dc)` directly if DC/bitmap creation fails; frees its DC/bitmap.
 unsafe fn draw_item_buffered<F: FnOnce(HDC)>(dst_dc: HDC, r: RECT, draw: F) {
     let w = (r.right - r.left).max(1);
     let h = (r.bottom - r.top).max(1);
@@ -6791,8 +6942,8 @@ unsafe fn draw_item_buffered<F: FnOnce(HDC)>(dst_dc: HDC, r: RECT, draw: F) {
     }
 }
 
-/// Whether this draw is a hook-dependent pick (`In-Process Hook` or `Tray -> Placement + Hook`)
-/// on a machine with no hook DLL.
+/// True when this `WM_DRAWITEM` row is a hook-only choice on a machine with no `hook_dll`:
+/// `ID_CAPTURE_TECHNIQUE` row 0 (`InProcessHook`) or `ID_PLACEMENT` row `Hook`; drawn muted/locked.
 fn capture_hook_locked(state: &State, item: &DRAWITEMSTRUCT) -> bool {
     !state.hook_dll
         && ((item.CtlID == ID_CAPTURE_TECHNIQUE as u32 && item.itemID == 0)
@@ -6937,7 +7088,7 @@ unsafe fn draw_item(state: &State, item: &DRAWITEMSTRUCT) -> usize {
                 FillRect(hdc, &item.rcItem, brush);
                 let _ = DeleteObject(HGDIOBJ(brush.0));
                 if item.CtlID == ID_LIST as u32 && selected {
-                    // Smooth 3px rounded pill accent indicator bar on selected preset item.
+                    // Selected-row indicator: scale(3, dpi).max(3) RoundRect bar in accent (muted when preset disabled).
                     let bar_w = scale(3, dpi).max(3);
                     let bar_x = item.rcItem.left + scale(2, dpi);
                     let bar_top = item.rcItem.top + scale(4, dpi);
@@ -7053,7 +7204,8 @@ unsafe fn draw_item(state: &State, item: &DRAWITEMSTRUCT) -> usize {
                 SetTextColor(hdc, text_col);
                 rect.right = (pill_rc.left - scale(6, dpi)).max(rect.left + scale(10, dpi));
             }
-            // Empty slice would hand DrawTextW a dangling alignment pointer; return early.
+            // GOTCHA: windows-rs `DrawTextW(&mut [u16])` passes `slice.as_ptr()`; an empty Vec's
+            // pointer is dangling (non-null) — return before building the UTF-16 buffer.
             if text.is_empty() {
                 return;
             }
@@ -7082,8 +7234,8 @@ fn wide(text: &str) -> Vec<u16> {
 pub(super) mod tests {
     use super::*;
 
-    /// What the window's own `Add` seeds a new preset with, for a test: the name it would give it is
-    /// unique per preset, so the caller gets the placement back rather than the name.
+    /// Test helper: run `add_preset` and return the placement it seeded the new (last) preset with;
+    /// the generated name is unique per preset, so callers inspect placement only.
     unsafe fn add_preset_for_test(state: &mut State) -> CustomPlacement {
         let before = state.presets.len();
         unsafe { add_preset(state) };
@@ -7170,8 +7322,8 @@ pub(super) mod tests {
 
     #[test]
     fn a_combo_label_is_measured_from_its_item_box() {
-        // The combo's item box starts 3px inside its client rect; both label paints must place
-        // the text from the item, or the label jumps 3px when they swap on mouse-over.
+        // The combo item box starts 3px inside the client rect; both label paints (closed-combo
+        // WM_PAINT and WM_DRAWITEM) go through combo_label_rect, or the label jumps 3px on hover.
         let item = RECT {
             left: 3,
             top: 3,
@@ -7187,9 +7339,9 @@ pub(super) mod tests {
 
     #[test]
     fn a_combo_label_starts_where_an_edit_starts_its_text() {
-        // Same row of the editor, one box at the container's left edge (the combo) and one at its
-        // 8px pad (the EDIT). Both first glyphs landed on the same pixel on screen: the combo at
-        // item 3 + inset 4 + the 2px its font keeps before the glyph, the EDIT at pad 8 + 1.
+        // Same row: combo at the container's left edge vs EDIT at its 8px pad. Both first glyphs
+        // land on one column: combo = item 3 + inset 4 (`COMBO_LABEL_INSET_LOGICAL`) + 2px font
+        // bearing; EDIT = pad 8 + 1px.
         let container = RECT {
             left: 398,
             top: 40,
@@ -7254,7 +7406,8 @@ pub(super) mod tests {
         }
     }
 
-    /// A field left is a save, and a save writes the configuration the rest of the app reads.
+    /// `autosave` writes a dirty preset list to CONFIG and `config.ini`; read-back goes through
+    /// `custom_presets_read_for_test`.
     #[test]
     fn a_field_left_writes_the_preset_and_announces_it() {
         let folder = crate::config::config::ConfigFolderOfItsOwn::take();
@@ -7284,7 +7437,7 @@ pub(super) mod tests {
             assert_eq!(stored.len(), 1);
             assert_eq!(stored[0].name, "Painted");
 
-            // And it reaches the file, which is what the rest of the app reads.
+            // The write reached config.ini and parses back through the config reader.
             let written = std::fs::read_to_string(folder.config_file()).unwrap_or_default();
             assert!(
                 written.contains("[custom:painted]"),
@@ -7307,9 +7460,8 @@ pub(super) mod tests {
         }
     }
 
-    /// What the delete question says: the preset, its extensions and its program — the three things
-    /// the card names — and the one consequence a yes cannot undo. Nothing of the window's own is in
-    /// it, so the words are the preset's, not the code's.
+    /// Card body (`delete_question_text`): names the preset, trimmed extensions/program when set,
+    /// and the unrecoverable `config.ini` consequence; nothing from window state is included.
     #[test]
     fn the_delete_question_names_the_preset_its_extensions_and_its_program() {
         let text = delete_question_text(
@@ -7331,16 +7483,16 @@ pub(super) mod tests {
             "what a yes does to the file is not said: {text}"
         );
 
-        // A preset with neither is a question about its name alone: an empty `Extensions:` line is a
-        // line that says nothing and takes a row of the card.
+        // A preset with neither field is a question about its name alone: empty `Extensions:` /
+        // `Program:` lines are omitted.
         let bare = delete_question_text("Painted", "", "   ");
         assert!(!bare.contains("Extensions:"), "{bare}");
         assert!(!bare.contains("Program:"), "{bare}");
         assert!(bare.contains("\"Painted\""));
     }
 
-    /// The preset the card named is the one taken, and the window moves to the row that took its
-    /// place (`delete_confirmed`). The two presets that surround it stay.
+    /// `delete_confirmed` removes the preset named by `delete_pending` and moves `selected` to the
+    /// row that took its place; neighbours stay and the file no longer has its section.
     #[test]
     fn the_preset_the_card_named_is_the_one_that_goes() {
         let folder = crate::config::config::ConfigFolderOfItsOwn::take();
@@ -7382,7 +7534,7 @@ pub(super) mod tests {
             );
             assert!(state.delete_pending.is_none(), "the answer was not taken");
 
-            // And the file is what the window holds: the section left with the autosave.
+            // The section is gone from config.ini; neighbouring sections remain.
             let written = std::fs::read_to_string(folder.config_file()).unwrap_or_default();
             assert!(!written.contains("custom:second"), "{written}");
             assert!(written.contains("custom:first"), "{written}");
@@ -7392,8 +7544,8 @@ pub(super) mod tests {
         }
     }
 
-    /// An answer that takes nothing away leaves everything as it was — including the row the window
-    /// was on, which the card took the focus from (`focused_after_a_question`).
+    /// Negative answer: `focused_after_a_question` keeps both presets, the pending-named preset
+    /// selected, clears `delete_pending`, re-fills fields, and re-focuses `ID_DELETE`.
     #[test]
     fn an_answer_that_changes_nothing_takes_nothing_away() {
         let Some(hwnd) = create_window() else {
@@ -7420,9 +7572,9 @@ pub(super) mod tests {
         }
     }
 
-    /// The two states the window can be in that no file may hold: a preset with no name, and two
-    /// presets of one name. Both are refused before anything is written, and `autosave` says why
-    /// on the status line (`clean`).
+    /// Two states no preset file may hold: a name that sanitizes to nothing, and two names that
+    /// sanitize to equal ASCII-case-insensitively. `clean` returns the error (`autosave` puts it on
+    /// the status line); this test checks `clean` only.
     #[test]
     fn an_unnamed_or_a_doubled_preset_is_what_may_not_be_written() {
         let mut good = CustomPreset::named("Painted");
@@ -7442,7 +7594,8 @@ pub(super) mod tests {
         );
     }
 
-    /// The three process-scope rows: what each pick writes, and where a fresh preset starts.
+    /// `Child Processes`, `Broker Fallback`, `Sibling Windows`: fresh-preset defaults, labels, each
+    /// pick's write, and `add_preset` seeding the same defaults.
     #[test]
     fn process_scope_rows_write_the_preset_and_start_gated() {
         let Some(hwnd) = create_window() else {
@@ -7458,7 +7611,7 @@ pub(super) mod tests {
             rebuild_list(state);
             fill_fields(state);
 
-            // A fresh preset: no walk, no broker road, and today's suppression.
+            // Fresh preset defaults: child_scope Disabled, broker_fallback false, sibling CloakAndHide.
             assert_eq!(state.presets[0].child_scope, CustomChildScope::Disabled);
             assert!(!state.presets[0].broker_fallback);
             assert_eq!(
@@ -7537,7 +7690,7 @@ pub(super) mod tests {
                 state.dirtied = false;
             }
 
-            // The + button makes the same preset a preset with no keys at all does.
+            // `add_preset` (+ button) seeds the same three defaults on a cleared list.
             state.presets.clear();
             state.selected = None;
             add_preset(state);
@@ -7552,12 +7705,10 @@ pub(super) mod tests {
         }
     }
 
-    /// **The reading the tip is made of**: a point over a row's label is that row, a point over a
-    /// control is that control, and a point over a combo's field is the value it holds.
-    ///
-    /// This is the part that was wrong before it was a reading at all: a label is a `STATIC` without
-    /// `SS_NOTIFY`, so it sends the window nothing about the pointer, and a schedule that waited to be
-    /// told about it never ran.
+    /// `tip_spot_at` reading: a row's label resolves to the control beside it (`LABEL_CONTROLS`),
+    /// a combo field to its current value (`child_scope_index`), a plain field to its own id.
+    /// WHY: labels are `STATIC` without `SS_NOTIFY` (`child_style(0)`), so they send the window no
+    /// pointer messages; the tip reads the desktop on the timer instead.
     #[test]
     fn the_pointer_over_a_label_asks_for_that_row_and_over_a_control_for_that_control() {
         let Some(hwnd) = create_window() else {
@@ -7574,7 +7725,7 @@ pub(super) mod tests {
             fill_fields(state);
             lay_out(state);
 
-            // A point in the middle of a label column names the control beside it.
+            // A point in the middle of label 7 (`Child Processes`) names the control beside it.
             let label = GetDlgItem(hwnd, ID_LABEL_BASE + 7).unwrap_or_default();
             let mut label_box = RECT::default();
             let _ = GetWindowRect(label, &mut label_box);
@@ -7592,13 +7743,13 @@ pub(super) mod tests {
                 spot.about, children.0 as isize,
                 "a label asks for the control beside it"
             );
-            // The tip stands over the row, not over the words: its box is the field's own.
+            // Anchor spans the whole row: right/top from the field's box, left from the label's.
             let mut field = RECT::default();
             let _ = GetWindowRect(children, &mut field);
             assert_eq!(spot.anchor.right, field.right);
             assert_eq!(spot.anchor.top, field.top);
 
-            // A point in the middle of a combo reads the value the combo holds.
+            // A point in the middle of a combo reads its current value (`child_scope_index`).
             let over_combo = POINT {
                 x: (field.left + field.right) / 2,
                 y: (field.top + field.bottom) / 2,
@@ -7612,7 +7763,7 @@ pub(super) mod tests {
             );
             assert!(crate::ui::tip::combo(spot.id, spot.value).is_some());
 
-            // A point in the middle of a plain field names that field.
+            // A point in the middle of a plain field names that field (`ID_ARGUMENTS`, value None).
             let args = GetDlgItem(hwnd, ID_ARGUMENTS).unwrap_or_default();
             let mut args_box = RECT::default();
             let _ = GetWindowRect(args, &mut args_box);
@@ -7624,7 +7775,8 @@ pub(super) mod tests {
             assert_eq!(spot.id, ID_ARGUMENTS);
             assert_eq!(spot.value, None);
 
-            // A point outside every control of the editor names nothing at all.
+            // Background point (2px inside titlebar.left, 2px below titlebar): only a non-positive
+            // id other than the min/max titlebar buttons fails; None or any positive id passes.
             assert!(
                 tip_spot_at(
                     state,
@@ -7643,10 +7795,9 @@ pub(super) mod tests {
         }
     }
 
-    /// **The tick that says it.** The reading finds the row, the clock holds it for the delay, and the
-    /// tip that comes out is a window on the screen — the three steps the editor runs on every tick.
-    /// **The tick that says it.** The reading finds the row, the clock holds it for the delay, and the
-    /// tip that comes out is a window on the screen — the three steps the editor runs on every tick.
+    /// Tick's read+say path: `tip_spot_at` finds the `Child Processes` row from its label,
+    /// `tip_say` records `tip_said` and puts a tip window up; clearing the spot and calling
+    /// `tip_tick` takes it down (`crate::ui::tip::is_up()` false).
     #[test]
     fn a_tick_over_a_row_puts_its_tip_up() {
         let Some(hwnd) = create_window() else {
@@ -7663,7 +7814,7 @@ pub(super) mod tests {
             fill_fields(state);
             lay_out(state);
 
-            // The pointer is over the seventh label, which is `Child Processes`' own words.
+            // Label 7 is `Child Processes` (`LABEL_CONTROLS[7] == ID_CHILD_SCOPE`); aim at its centre.
             let label = GetDlgItem(hwnd, ID_LABEL_BASE + 7).unwrap_or_default();
             let mut label_box = RECT::default();
             let _ = GetWindowRect(label, &mut label_box);
@@ -7672,8 +7823,8 @@ pub(super) mod tests {
                 y: (label_box.top + label_box.bottom) / 2,
             };
             let spot = tip_spot_at(state, at).expect("the label named no row");
-            // What the tick's second and third steps do, with the wait already served: the point of
-            // the test is the reading and the saying, not the delay a hand serves out of its own.
+            // Call `tip_say` directly (TIP_DELAY wait already served): asserts `tip_said` and
+            // `crate::ui::tip::is_up()`.
             tip_say(state, &spot);
             assert!(state.tip_said.is_some(), "the read row was never said");
             assert!(
@@ -7681,7 +7832,7 @@ pub(super) mod tests {
                 "the tick said something and put no tip up"
             );
 
-            // And leaving the row takes it down again.
+            // Clear `tip_spot`/`tip_since` and tick again: `tip_tick` takes the tip down.
             state.tip_spot = None;
             state.tip_since = None;
             tip_tick(state);
@@ -7691,40 +7842,40 @@ pub(super) mod tests {
         }
     }
 
-    /// **The tip's clock is answered by the window that armed it.** A `SetTimer` sends `WM_TIMER` to
-    /// the procedure of the window it was armed on, so an arm in `build` and an answer in a control's
-    /// own subclass is a timer nobody ever hears: the tip's whole schedule sat in the stepper
-    /// button's procedure, where the editor never sent a message, and no tip appeared at all.
+    /// Tip clock is armed on the editor window itself: `SetTimer` delivers `WM_TIMER` to the
+    /// window it was armed on, never to another window's subclass. Test checks `build` ran
+    /// (`GWLP_USERDATA` non-null proves it; `build` armed the timer) and that `WM_TIMER(TIP_TIMER)`
+    /// reaches `tip_tick` (`tip_ticks + 1`) while `TIP_TIMER + 90` does not.
     #[test]
     fn the_tip_timer_is_armed_and_answered_by_the_editor_itself() {
         let Some(hwnd) = create_window() else {
             panic!("the window was never made");
         };
         unsafe {
-            // The arm: one timer on the editor's own window, for the window's whole life.
+            // Arm: `create_window` -> `WM_CREATE` -> `build` armed TIP_TIMER on `hwnd`; GWLP_USERDATA
+            // holds the State it set.
             assert!(
                 GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0,
                 "the editor was never built"
             );
-            // The answer: a `WM_TIMER` carrying the tip's id, sent to the editor, runs the reading
-            // rather than falling through to the default procedure. `tip_spot` is what the reading
-            // writes, so a tick that did nothing leaves it as it was.
+            // Clear tip state, then run one tick directly: with the pointer over no control,
+            // `tip_spot_now` returns None and `tip_tick` leaves `tip_spot` None.
             let Some(state) = state_of(hwnd) else {
                 panic!("the window kept no state");
             };
             state.tip_spot = None;
             state.tip_since = None;
             state.tip_said = None;
-            // A tick over nothing at all still runs: it reads, finds no control, and takes down
-            // whatever was standing. What matters is that the message reached `tip_tick` at all.
+            // A tick over nothing still runs: `tip_tick` reads, finds no control, calls
+            // `tip_take_down` (no-op with `tip_said` None); `tip_spot` stays None.
             tip_tick(state);
             assert!(
                 state.tip_spot.is_none(),
                 "a tick over nothing named a control"
             );
 
-            // And the message the timer sends is one this window answers: `WM_TIMER` carrying the
-            // tip's id reaches the reading, and one carrying any other id does not.
+            // WM_TIMER with TIP_TIMER reaches `tip_tick` via `window_proc` (tip_ticks + 1);
+            // TIP_TIMER + 90 falls through to DefWindowProcW (tip_ticks unchanged).
             let asked = state.tip_ticks;
             SendMessageW(hwnd, WM_TIMER, WPARAM(TIP_TIMER), LPARAM(0));
             let answered = state_of(hwnd).map_or(asked, |state| state.tip_ticks);
@@ -7745,8 +7896,8 @@ pub(super) mod tests {
         }
     }
 
-    /// **A tip is a window, and a window nothing destroys is a leak.** Every road out of a tip — the
-    /// pointer leaving, the sentence changing, the editor closing — has to destroy the popup it made.
+    /// A tip is an owned popup window (`src/ui/tip.rs`): a new sentence recomposes the same window
+    /// (`live_windows <= before + 1`), and `tip_left`/`tip_take_down` destroy it (`live_windows == before`).
     #[test]
     fn no_tip_outlives_the_editor_that_asked_for_it() {
         let Some(hwnd) = create_window() else {
@@ -7764,7 +7915,7 @@ pub(super) mod tests {
             lay_out(state);
             let before = crate::ui::tip::live_windows();
 
-            // Three sentences about three different rows, put up one after another.
+            // Three different rows/tips in sequence: live_windows rises by at most one.
             for index in [6, 7, 8] {
                 let label = GetDlgItem(hwnd, ID_LABEL_BASE + index).unwrap_or_default();
                 let mut box_ = RECT::default();
@@ -7785,7 +7936,7 @@ pub(super) mod tests {
                 crate::ui::tip::live_windows() - before
             );
 
-            // Leaving the window takes the last one with it.
+            // tip_left destroys the last tip (following tip_take_down is a no-op): live_windows == before.
             tip_left(state);
             tip_take_down(state);
             assert_eq!(
@@ -7822,7 +7973,7 @@ pub(super) mod tests {
             );
             assert!(state.presets[0].enabled);
 
-            // Simulate Space key toggle -> OFF.
+            // Space key toggles OFF: toggle value 0, preset.enabled false.
             SendMessageW(toggle, WM_KEYDOWN, WPARAM(VK_SPACE.0 as usize), LPARAM(0));
             assert_eq!(
                 SendMessageW(toggle, WM_TOGGLE_GET_VALUE, WPARAM(0), LPARAM(0)).0,
@@ -7830,7 +7981,7 @@ pub(super) mod tests {
             );
             assert!(!state.presets[0].enabled);
 
-            // Simulate click toggle -> ON.
+            // Mouse down toggles back ON: toggle value 1, preset.enabled true.
             SendMessageW(toggle, WM_LBUTTONDOWN, WPARAM(0), LPARAM(0));
             assert_eq!(
                 SendMessageW(toggle, WM_TOGGLE_GET_VALUE, WPARAM(0), LPARAM(0)).0,
@@ -7887,8 +8038,8 @@ pub(super) mod tests {
 
             SendMessageW(list, WM_LBUTTONDOWN, WPARAM(1), at(0));
             SendMessageW(list, WM_MOUSEMOVE, WPARAM(1), at(1));
-            // The reorder is the parent's, and it is posted rather than run inside the box's own
-            // mouse message: only the queue makes it happen, and it must not have happened yet.
+            // Reorder runs on the parent's queued `WM_PRESET_DRAG_MOVE` (posted by
+            // `list_subclass_proc`), not in the list's WM_MOUSEMOVE: order unchanged before `pump()`.
             assert_eq!(
                 order(),
                 vec!["Alpha", "Bravo", "Charlie"],
@@ -7935,7 +8086,7 @@ pub(super) mod tests {
         assert_eq!(light.ink, rgb(0x38, 0x3A, 0x42));
         assert_eq!(light.accent, rgb(0x01, 0x84, 0xBC));
 
-        // High-contrast Save & Delete button tokens in both themes.
+        // High-contrast primary/stepper (accent_text) and Delete tokens in both themes.
         assert_eq!(dark.accent_text, rgb(0x1E, 0x22, 0x2A));
         assert_eq!(dark.danger, rgb(0xE0, 0x6C, 0x75));
         assert_eq!(dark.danger_on_fill, rgb(0x1E, 0x22, 0x2A));
@@ -8051,7 +8202,8 @@ pub(super) mod tests {
 
     #[test]
     fn sdf_aa_coverage_is_smooth_across_circle_and_pill_boundaries() {
-        // Circle boundary: inside = 1.0, exact edge = 0.5, outside = 0.0, monotone across [-0.5, 0.5].
+        // UNIT: aa_coverage(d) = clamp(0.5 - d, 0, 1): inside (d <= -0.5) = 1.0, exact edge
+        // (d = 0) = 0.5, outside (d >= 0.5) = 0.0; monotone across [-0.5, 0.5].
         let c_in = aa_coverage(sd_circle(10.0, 10.0, 10.0, 10.0, 6.0));
         let c_mid = aa_coverage(sd_circle(16.0, 10.0, 10.0, 10.0, 6.0));
         let c_near_in = aa_coverage(sd_circle(15.75, 10.0, 10.0, 10.0, 6.0));
@@ -8063,7 +8215,7 @@ pub(super) mod tests {
         assert!((c_near_out - 0.25).abs() < 1e-4);
         assert_eq!(c_out, 0.0);
 
-        // Rounded pill boundary: smooth transition across curved cap.
+        // Rounded pill edge: inner point 1.0, boundary point (d = 0) 0.5, outer point 0.0.
         let p_in = aa_coverage(sd_rounded_box(20.0, 10.0, 20.0, 10.0, 19.0, 10.0, 10.0));
         let p_edge = aa_coverage(sd_rounded_box(39.0, 10.0, 20.0, 10.0, 19.0, 10.0, 10.0));
         let p_out = aa_coverage(sd_rounded_box(40.0, 10.0, 20.0, 10.0, 19.0, 10.0, 10.0));
@@ -8123,7 +8275,8 @@ pub(super) mod tests {
                 capture_technique_label(CustomCaptureTechnique::InProcessHook),
                 "In-Process Hook (Default)"
             );
-            // A machine without the DLL says so in the row's own label, and does not take the pick.
+            // No DLL: `capture_technique_choice` labels InProcessHook `In-Process Hook (.dll is
+            // missing)` and `capture_technique_selectable` rejects it; InvisibleLayered stays selectable.
             assert_eq!(
                 capture_technique_choice(CustomCaptureTechnique::InProcessHook, false),
                 "In-Process Hook (.dll is missing)"
@@ -8168,9 +8321,9 @@ pub(super) mod tests {
                 state.dirtied = false;
             }
 
-            // Program -> Arguments -> Path Method -> Capture Method -> Child Processes -> Sibling
-            // Windows -> Broker Fallback -> Promotion -> Placement -> Window (controls & labels) in
-            // Tab order.
+            // Label keys 3..=13: Program, Arguments, Path Method, Capture Method, Child Processes,
+            // Sibling Windows, Broker Fallback, Picture Window, Promotion, Placement, Window. Tab
+            // chain asserted: Browse -> Arguments -> ... -> Window in the same order.
             assert_eq!(EDITOR_LABEL_KEYS.len(), 16);
             assert_eq!(editor_label(3), "Program");
             assert_eq!(editor_label(4), "Arguments");
@@ -8316,8 +8469,9 @@ pub(super) mod tests {
                 "Tab from Placement must move to Window"
             );
 
-            // Labels 4..=13: Arguments < Path Method < Capture Method < Child Processes < Sibling
-            // Windows < Broker Fallback < Picture Window < Promotion < Placement < Window.
+            // Label tops for indices 4..=13 strictly increase: Arguments, Path Method, Capture
+            // Method, Child Processes, Sibling Windows, Broker Fallback, Picture Window, Promotion,
+            // Placement, Window.
             let label_top = |index: i32| -> i32 {
                 let mut rc = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
@@ -8379,7 +8533,8 @@ pub(super) mod tests {
             assert_eq!(text_of(hwnd, ID_ARGUMENTS), "--fullscreen --title=\"a b\"");
             assert!(state.dirtied);
 
-            // Switching to another preset and back restores the edited Arguments in ID_ARGUMENTS.
+            // EN_CHANGE strips CR/LF from ID_ARGUMENTS and stores it; fill_fields restores each
+            // preset's own arguments on switch (and this edit on switching back).
             state.selected = Some(1);
             fill_fields(state);
             assert_eq!(text_of(hwnd, ID_ARGUMENTS), "--single");
@@ -8392,8 +8547,9 @@ pub(super) mod tests {
         }
     }
 
-    /// `Path Method`: the row the file's spelling is chosen on — the box says what the preset holds,
-    /// a pick writes it, and switching presets shows each one's own.
+    /// `Path Method` combo: displays the selected preset's `path_method` in `PATH_METHODS` order;
+    /// a `CBN_SELCHANGE` pick writes it; switching presets shows each preset's own; every row
+    /// label includes a sample spelling.
     #[test]
     fn path_method_combo_selects_and_updates_preset_path_method() {
         let Some(hwnd) = create_window() else {
@@ -8428,7 +8584,7 @@ pub(super) mod tests {
                 "a fresh preset is the plain path"
             );
 
-            // Every row of the box is a method, and a pick of it is written on the preset.
+            // Every row is a `PATH_METHODS` entry and a `CBN_SELCHANGE` pick writes it to the preset.
             for (index, method) in PATH_METHODS.iter().copied().enumerate() {
                 SendMessageW(combo, CB_SETCURSEL, WPARAM(index), LPARAM(0));
                 command(state, ID_PATH_METHOD, CBN_SELCHANGE);
@@ -8437,7 +8593,7 @@ pub(super) mod tests {
                 state.dirtied = false;
             }
 
-            // Switching presets shows each one's own spelling, and coming back restores the pick.
+            // Switching presets shows each preset's own pick, and returning restores the last one.
             state.selected = Some(1);
             fill_fields(state);
             assert_eq!(
@@ -8451,8 +8607,8 @@ pub(super) mod tests {
                 path_method_index(CustomPathMethod::FileUrlLiteral) as isize
             );
 
-            // Every row's label carries the sample spelling of one file, so the choice is read off
-            // the box rather than guessed at from a word like `File URL`.
+            // Every row's label carries a sample path (E:/, E:\\ or ~1), so the choice is read off
+            // the box rather than guessed from a name like `File URL`.
             for method in PATH_METHODS {
                 let label = path_method_label(method);
                 assert!(
@@ -8539,8 +8695,8 @@ pub(super) mod tests {
 
             let combo = GetDlgItem(hwnd, ID_PLACEMENT).unwrap_or_default();
             assert!(IsWindowEnabled(combo).as_bool());
-            // **The row shows what the preset stores**, not what a new preset would be given: this one
-            // was made by `CustomPreset::named`, whose placement is the plain one.
+            // The row shows what the preset stores, not a new preset's default: `CustomPreset::named`
+            // leaves placement at the struct default `FollowTray` (plain).
             assert_eq!(
                 SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0,
                 placement_index(CustomPlacement::FollowTray) as isize,
@@ -8548,9 +8704,8 @@ pub(super) mod tests {
             );
             assert_eq!(state.presets[0].placement, CustomPlacement::FollowTray);
 
-            // **And a preset the window makes is the machine's own default** — the hook where the DLL
-            // beside this executable can hold a window, the plain placement where it cannot (see
-            // `CustomPlacement::default_on_this_machine`).
+            // `Add` seeds `CustomPlacement::default_on_this_machine()`: `Hook` when
+            // `crate::paths::hook_dll()` finds `custom_preview_hook.dll`, else `FollowTray`.
             let added = add_preset_for_test(state);
             assert_eq!(
                 added,
@@ -8641,14 +8796,14 @@ pub(super) mod tests {
                 placement_choice(CustomPlacement::Hook, false),
                 "Tray -> Placement + Hook (.dll is missing)"
             );
-            // fill_fields displays Forced without mutating stored Hook placement.
+            // fill_fields displays Forced for stored Hook when !hook_dll; preset.placement stays Hook.
             assert_eq!(
                 SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0,
                 placement_index(CustomPlacement::Forced) as isize
             );
             assert_eq!(state.presets[0].placement, CustomPlacement::Hook);
 
-            // Owner-draw lock check matches ID_PLACEMENT Hook row when !hook_dll, not when hook_dll.
+            // capture_hook_locked is true for the ID_PLACEMENT Hook row when !hook_dll.
             let hook_item = DRAWITEMSTRUCT {
                 CtlID: ID_PLACEMENT as u32,
                 itemID: placement_index(CustomPlacement::Hook) as u32,
@@ -8656,7 +8811,8 @@ pub(super) mod tests {
             };
             assert!(capture_hook_locked(state, &hook_item));
 
-            // Selecting Hook snaps back to Forced without dirtying or mutating stored preset.
+            // A locked Hook pick (!hook_dll) snaps the combo back to Forced without dirtying or
+            // mutating the stored Hook placement.
             state.dirtied = false;
             SendMessageW(
                 combo,
@@ -8672,7 +8828,7 @@ pub(super) mod tests {
             assert_eq!(state.presets[0].placement, CustomPlacement::Hook);
             assert!(!state.dirtied);
 
-            // If stored preset is FollowTray, selecting Hook snaps back to FollowTray.
+            // With stored FollowTray, a Hook pick snaps back to FollowTray (selectable fallback).
             state.presets[0].placement = CustomPlacement::FollowTray;
             fill_fields(state);
             SendMessageW(
@@ -8689,7 +8845,7 @@ pub(super) mod tests {
             assert_eq!(state.presets[0].placement, CustomPlacement::FollowTray);
             assert!(!state.dirtied);
 
-            // When hook_dll is present, Hook row is not locked.
+            // With hook_dll present, capture_hook_locked is false for the Hook row.
             state.hook_dll = true;
             assert!(!capture_hook_locked(state, &hook_item));
 
@@ -8702,8 +8858,8 @@ pub(super) mod tests {
         for theme in [TextTheme::Dark, TextTheme::Light] {
             let p = Palette::of(theme);
 
-            // Primary button vertical gradient maintains >= 7:1 text contrast on both stops
-            // across normal, hover, and pressed states.
+            // primary_button_colors keeps >= 7:1 contrast between fg and both gradient stops for
+            // normal (false,false), hover (true,false) and pressed (false,true).
             for (hov, prs) in [(false, false), (true, false), (false, true)] {
                 let (top, bot, _, fg) = primary_button_colors(p, hov, prs);
                 assert!(
@@ -8718,7 +8874,8 @@ pub(super) mod tests {
                 );
             }
 
-            // Atmospheric backdrop has NO top neon bar or accent dot, keeps smooth gradient & cards.
+            // Backdrop has no top neon hairline (px(0,0) != accent) and no titlebar accent dot
+            // (px(20, titlebar.bottom/2) != accent); gradient differs, editor card interior == card.
             let rects = compute_layout_rects(920, 620, 96);
             let surface = render_backdrop(
                 920,
@@ -8749,7 +8906,7 @@ pub(super) mod tests {
                 pack_bgra(cr, cg, cb)
             );
 
-            // Compact 128x96 gradient cache & 9-slice card template build cleanly in both themes.
+            // 128x96 gradient (GRADIENT_W/H) non-flat; 9-slice length tw*th and center pixel == card, both themes.
             let grad = render_gradient_backdrop(GRADIENT_W, GRADIENT_H, p);
             assert_eq!((grad.w, grad.h), (GRADIENT_W, GRADIENT_H));
             assert_ne!(grad.pixels[0], *grad.pixels.last().unwrap());
@@ -8760,7 +8917,7 @@ pub(super) mod tests {
                 pack_bgra(cr, cg, cb)
             );
 
-            // SDF anti-aliased status badge pill has background corners and solid fill center.
+            // SDF status pill 32x17: corner pixel == background (field), center pixel (x=16, y=8) == fill.
             let pill = render_status_badge_pill(32, 17, p.field, p.button_bg, p.border);
             let (fr, fg, fb) = colorref_rgb(p.field);
             let (br, bg, bb) = colorref_rgb(p.button_bg);
@@ -8796,8 +8953,8 @@ pub(super) mod tests {
         let shown = [3usize, 7];
         assert_eq!(row_pill_row(0, &shown), Some(3));
         assert_eq!(row_pill_row(1, &shown), Some(7));
-        // An empty list just clicked asks for the focus rectangle as `u32::MAX`, and a row past
-        // the last preset has no pill either.
+        // Empty-list focus rectangle derives itemID == u32::MAX (`row_pill_row` -> None); a row past
+        // the last shown preset (`2` of two) has no pill either.
         assert_eq!(row_pill_row(u32::MAX, &shown), None);
         assert_eq!(row_pill_row(u32::MAX, &[]), None);
         assert_eq!(row_pill_row(2, &shown), None);
@@ -8887,10 +9044,10 @@ pub(super) mod tests {
             let icon = render_search_icon(24, bg, fg);
             let (br, bgc, bb) = colorref_rgb(bg);
             let bg_px = pack_bgra(br, bgc, bb);
-            // Outer top-left corner and interior of circle ring stay background.
+            // Outer top-left corner and ring interior (11,11) stay background.
             assert_eq!(icon.pixels[0], bg_px);
             assert_eq!(icon.pixels[11 * 24 + 11], bg_px);
-            // Ring perimeter at (11, 3) and diagonal handle at (19, 19) are stroked.
+            // Ring perimeter (11,3) and diagonal handle (19,19) are stroked (non-background).
             assert_ne!(icon.pixels[3 * 24 + 11], bg_px);
             assert_ne!(icon.pixels[19 * 24 + 19], bg_px);
         }

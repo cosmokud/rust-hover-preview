@@ -1,94 +1,142 @@
-//! The preview window: the thread that shows a file, and everything a pin is.
+//! Preview window: the preview thread's tick loop and every window, painter and player a hover or a
+//! pin uses.
 //!
-//! **Start in the family the question belongs to.** Each names the one symbol to open first:
+//! One preview thread runs one tick loop (`event_loop::run_preview_window`). Parts are grouped by
+//! the question they answer; each family names its entry symbol first.
 //!
-//! - **The window and the paint path** - `window_proc`, `paint`, `surfaces`, `pixels`, `layout`,
-//!   `dimensions`, `loading_paint`, `image_cache`, `animated`, `preview_scale`, `displays`:
-//!   `paint::compose_media_into_band`, a frame put into the band it is drawn in.
-//! - **The loop, its channel and its cadence** - `event_loop`, `requests`, `tick`:
-//!   `event_loop::run_preview_window`, which registers the classes, holds the channel and dispatches
-//!   every message the window is sent.
-//! - **A pin's life and what it holds** - `pin_window`, `pin_model`, `pin_lifecycle`,
-//!   `pin_real_window`, `pin_install`, `pin_swap`, `pin_walk`, `pin_zoom`, `pin_playback`,
-//!   `pin_drag`, `pin_input`, `pin_bubble`, `pin_trace`: `pin_window::pin_state`, the lifecycle in
-//!   one value behind one lock.
-//! - **A pin's chrome and the box it is laid out in** - `pin_chrome_layout`, `pin_chrome_strips`,
-//!   `pin_geometry`, `pin_menu`, `pin_menu_window`, `pin_taskbar`, `pin_taskbar_buttons`,
-//!   `pin_taskbar_mirror`, `pin_resize_probe`: `pin_chrome_layout::refresh_pin_chrome`, which asks
-//!   the pointer which strips are called for.
-//! - **The hosts a player of somebody else's is drawn in** - `pin_film_host`, `hover_film_host`,
-//!   `ffplay_window`, `pin_film_thumbnail`, `bubble_stream`:
-//!   `ffplay_window::host_for_a_hosted_player`, the host recorded against a player's pid.
-//! - **Loads, probes and playback** - `media_types`, `media_data`, `load`, `load_dispatch`,
-//!   `engine_render`, `still_probe`, `video_probe`, `video_playback`, `video_launch`, `video_hw`,
-//!   `video_retire`, `mpv_ipc`, `mpv_resident`, `subtitle_files`, `audio_engine`, `audio_meter`:
-//!   `load_dispatch::load_media`, the one call that answers a file with a frame.
-//! - **The suite** - `tests` and the files under `tests/`: `tests::a_window_of_the_suite`, the
-//!   layered window a test puts up, at no alpha and shown unactivated.
+//! Window, pointer and paint path — entry `paint::compose_media_into_band` (composes one frame
+//! into the band it is drawn in):
 //!
-//! It is one window and one message loop. Everything here exists to answer a question that loop
-//! asks, and the parts are split by what each one is asked for:
+//! - `window_proc` — preview window procedure and the keys it answers.
+//! - `paint` — compose a media into a window's bands; `compose_media_into_band`,
+//!   `shrink_the_hidden_preview_window`, `release_painted_surfaces`.
+//! - `surfaces` — layered surfaces and DCs a preview is painted onto (`ensure_layered_surface`,
+//!   `release_layered_surfaces`).
+//! - `pixels` — decoded pixels to painted pixels (header-sniffing decode, HDR tone map, BGRA).
+//! - `layout` — where a preview is put.
+//! - `dimensions` — size each kind wants and the room it fits; `monitor_dpi_from_point`.
+//! - `displays` — display a point is on, work area, DPI (`dpi_at`, `work_area_at`, `DESKTOPS`).
+//! - `preview_scale` — scale a preview is drawn at.
+//! - `picture_resize` — picture resampler without `image`'s float intermediate.
+//! - `loading_paint` — spinner drawn while a file loads.
+//! - `image_cache` — decoded stills keyed by path, file version, size and `Settings::pixel_key`
+//!   (`ImageCacheKey`).
+//! - `animated` — GIF/APNG/WebP/HEIF/JXL frame-stream decoders.
+//! - `hover_facts` — what the pointer is over and the measurements a hover has taken.
+//! - `hover_session` — hover/preview session state machine.
+//! - `pointer` — pointer item box, hold regions, scrollbar drag.
+//! - `hover_chrome` — chrome bar / info panel a hovered preview wears (own layered window).
+//! - `custom_preview` — custom preview hover drawn by a user-preset program's window.
+//! - `text_selection` — selection in a text preview.
+//! - `text_caret` — caret and keys in a pinned text page.
+//! - `text_find` — find bar over a pinned text page.
+//! - `text_find_field` — find query field model (text, caret, selection, edits).
+//! - `still_probe` — desktop read of what a pin shows during a relaunch with no own drawing source.
 //!
-//! - `requests` - what the rest of the crate asks of this window, and the notices a render sends
-//!   back when it has an answer.
-//! - `tick` - how long the loop waits, and what it waits on.
-//! - `media_types` - the shapes a preview arrives in: a message, a kind of file, a frame, a
-//!   subtitle stream.
-//! - `media_data` - one media, and the geometry cache the films were probed into.
-//! - `hover_facts` - what the pointer is over, and the measurements a hover has had taken.
-//! - `preview_scale` - the scale a preview is drawn at.
-//! - `dimensions` - how big each kind of file wants to be, and the room it has to fit into.
-//! - `pixels` - decoded pixels turned into the pixels a window is painted with.
-//! - `image_cache` - decoded pictures kept by the version they came from.
-//! - `animated` - the animated decoders, played as a stream of frames.
-//! - `load` - one loader per kind of file.
-//! - `load_dispatch` - how a load is asked for and dispatched, and the answer it comes back with.
-//! - `engine_render` - the renderers a file this app cannot draw itself is asked at.
-//! - `loading_paint` - what is drawn while a file is still being read.
-//! - `surfaces` - the layered surfaces a preview is painted onto.
-//! - `paint` - how a media is composed into a window's bands.
-//! - `pointer` - what the pointer's own questions are answered from.
-//! - `text_selection` - a selection made in a text preview.
-//! - `text_find` - the find bar over a pinned page of text.
-//! - `message_utils` - the small helpers this window and the Explorer hook share.
-//! - `window_proc` - the window procedure, and the keys it answers.
-//! - `layout` - where a preview is put.
-//! - `pin_model` - what a pin is.
-//! - `pin_playback` - what the pin plays.
-//! - `pin_chrome_layout` - the pin's chrome, and the level it is at.
-//! - `pin_chrome_strips` - the windows a hosted film's chrome is carried over it in.
-//! - `pin_geometry` - the box of a pinned window.
-//! - `pin_info` - the facts a pin's caption says after the file's name, and how they are read.
-//! - `pin_lifecycle` - a pin's own lifetime, and the window it stands in.
-//! - `pin_resize_probe` - the temporary diagnostics a resize step's film and timings are read by.
-//! - `pin_film_thumbnail` - the prototype road a pinned film is drawn on by the Shell's own thumbnail
-//!   of a window of mpv's, rather than by a child of the pin's host.
-//! - `pin_swap` - what a pin should show next, and what is waited for.
-//! - `pin_install` - putting a loaded media into a pin.
-//! - `pin_walk` - the walk a pin takes through a folder.
-//! - `pin_bubble` - the bubble that stands beside a collapsed pin.
-//! - `pin_input` - a hand on a pinned window.
-//! - `pin_drag` - carrying a pinned window with the pointer.
-//! - `pin_drop` - files dragged onto a pinned window, and the one pick a drop becomes.
-//! - `video_probe` - what a film is asked of FFprobe.
-//! - `subtitle_files` - a film's own subtitle tracks copied out once, into the small files a
-//!   hover draws them from.
-//! - `ffplay_window` - the window and the process FFmpeg draws a film into.
-//! - `video_playback` - starting and stopping a film.
-//! - `mpv_ipc` - telling a running mpv what to do, over its own JSON IPC.
-//! - `mpv_resident` - the one mpv a hover's film is loaded into, kept warm between hovers.
-//! - `video_retire` - handing one film over to the next.
-//! - `video_hw` - what a film is decoded on, and how it loops.
-//! - `audio_engine` - a sound, its loudness, its player and its clock.
-//! - `audio_meter` - the level the sound on screen is being heard at, off the mixer's own meter.
-//! - `bubble_stream` - the frames read out of a film a player of somebody else's is drawing.
-//! - `event_loop` - `run_preview_window` itself.
+//! Loop, channel and cadence — entry `event_loop::run_preview_window` (registers the preview,
+//! bubble, taskbar and menu window classes, installs `tick::PREVIEW_SENDER`, runs the tick loop):
 //!
-//! The parts share one namespace through this module - each reads the others as one set of items
-//! rather than naming them through their own - so that moving one question across a boundary is
-//! not a change to it. `event_loop` is the exception and is the reason the loop reads the rest
-//! through the same namespace rather than through this file: it is the only part that drives the
-//! others, and splitting it is not a move that can be made without deciding something.
+//! - `event_loop` — `run_preview_window` itself.
+//! - `requests` — what the rest of the crate asks of this window and the notices a render sends
+//!   back (`PreviewMessage` handlers such as `trim_caches`, `hide_preview`).
+//! - `tick` — wait durations, watchdogs, `PREVIEW_SENDER`/`PREVIEW_HWND`, `pump_window_messages`.
+//! - `message_utils` — small helpers shared by this window and the Explorer hook.
+//!
+//! A pin's life and state — entry `pin_window::pin_state` (`Mutex<PinState>`: `Down` /
+//! `Up(PinUp)` / `Ending(Reason)`; poisoned lock read as no pin):
+//!
+//! - `pin_window` — pin lifecycle in one locked value plus the window work roads act on.
+//! - `pin_model` — `PinnedPreview`: what a pin is.
+//! - `pin_lifecycle` — pin install/end lifetime and the window it stands in.
+//! - `pin_real_window` — the pin's own top-level window.
+//! - `pin_install` — putting a loaded media into a pin.
+//! - `pin_swap` — what a pin shows next and what is waited for.
+//! - `pin_walk` — folder walk (next/prev, planner).
+//! - `pin_navigation` — folder list order a pin's Previous/Next buttons step through.
+//! - `pin_playback` — playhead, seek, play/pause, subtitle step, player handover.
+//! - `pin_zoom` — wheel zoom view of a pinned picture.
+//! - `pin_drag` — carrying a pinned window with the pointer.
+//! - `pin_input` — presses on a pinned window (move, drag, caption, transport, volume).
+//! - `pin_bubble` — bubble standing beside a collapsed pin.
+//! - `pin_detach` — Detach Window road (`detach_the_pinned_window`).
+//! - `detach_open` — detached viewer exit latch (`settle`).
+//! - `pin_drop` — files dropped onto a pinned window.
+//! - `pin_trace` — `RHP_PIN_TRACE` pin road log.
+//! - `pin_index` — every frame of a playing picture decoded once at one size.
+//! - `pin_scrub` — decoded frames held for a scrub-bar drag.
+//! - `pin_playlist` — playlist band under a pinned sound card.
+//! - `pin_info` — caption facts after the file name, gathered once at take-up.
+//! - `pin_info_panel` — Info Panel persisted in Pin Mode.
+//! - `pin_page_thumbnail` — page a pin frames, via a DWM thumbnail of the page's window.
+//!
+//! Pin chrome, geometry, menus and taskbar — entry `pin_chrome_layout::refresh_pin_chrome` (asks
+//! the pointer which chrome strips are called for):
+//!
+//! - `pin_chrome_layout` — chrome heights/near-misses, level, `refresh_pin_chrome`.
+//! - `pin_chrome_strips` — windows the pin's chrome and overlays are carried in.
+//! - `pin_geometry` — pin box bounds, edge resize, maximize restore.
+//! - `pin_menu` — pin right-click menu state, rows, press (`PinMenuRow::Details` opens
+//!   `crate::ui::details_card::show`).
+//! - `pin_menu_window` — window the card's menu floats in.
+//! - `pin_resize_probe` — `RHP_RESIZE_TRACE` resize-step diagnostics.
+//! - `pin_taskbar` — pin's taskbar stand-in window.
+//! - `pin_taskbar_buttons` — Previous / Play-Pause / Next in a taskbar button's hover.
+//! - `pin_taskbar_mirror` — what a taskbar button's hover shows of the pin itself.
+//!
+//! Hosts for a player of somebody else's — entry `ffplay_window::host_for_a_hosted_player` (the
+//! host recorded against a player's pid):
+//!
+//! - `pin_film_host` — window a pinned film is drawn in; owns the pin's chrome, DWM thumbnail of
+//!   the player's own window.
+//! - `hover_film_host` — top-level host a hovered film is drawn in.
+//! - `pin_film_thumbnail` — DWM thumbnail road drawing a pin's film from the player's window (the
+//!   only road; `DwmRegisterThumbnail` / `DwmUpdateThumbnailProperties`).
+//! - `ffplay_window` — FFmpeg player window and process (find, keep out of foreground, key, kill).
+//! - `bubble_stream` — frames a bubble shows of a film a foreign player is drawing.
+//! - `f3d_player` — installed f3d viewer launch, window wait and frame.
+//! - `f3d_load` — f3d loading report read off its pipe.
+//! - `film_surface` — `FilmSurface` seam and `FilmHostSession` state machine.
+//! - `never_shown` — starting a viewer window never shown (`STARTUPINFO`) and its report pipe.
+//! - `player_logs` — pipe and drain thread for a player's own output lines (mpv stdout, ffplay
+//!   stderr; see module doc).
+//!
+//! Loads, probes and playback — entry `load_dispatch::load_media` (answers a file with a loaded
+//! frame; engine SVG comes back as kind only):
+//!
+//! - `load` — one loader per kind of file.
+//! - `load_dispatch` — load request/answer/dispatch (`load_media`, `load_media_of_kind`,
+//!   `HoverPlacement`).
+//! - `engine_render` — external-engine renderers and the route a file takes to one
+//!   (`libreoffice_draws`).
+//! - `media_types` — shapes a preview arrives in: `PreviewMessage`, `MediaType`, `ImageFrame`,
+//!   `VideoGeometry`, `SubtitleStreams`, text/find state.
+//! - `media_data` — `MediaData`: the media on screen, its frames, probed film geometry cache.
+//! - `video_probe` — FFprobe questions (size, length, subtitle streams, crop);
+//!   `forget_video_geometry`.
+//! - `video_playback` — starting and stopping a film; wait for its window and first frame.
+//! - `video_launch` — FFmpeg player arguments (pure, no process).
+//! - `video_hw` — decode switch, film loop, engine resolution, `latch_engines_for_the_preview`.
+//! - `video_retire` — retiring a player while its replacement launches.
+//! - `mpv_ipc` — telling a running mpv what to do over its JSON IPC.
+//! - `mpv_resident` — the one warm mpv kept between hovers.
+//! - `subtitle_files` — film subtitle tracks copied out once into small files.
+//! - `audio_engine` — a sound's track, loudness, gain, player and clock.
+//! - `audio_meter` — sound level bands and beat, mixer peak fallback.
+//! - `audio_session` — Windows audio session state and endpoint for a player.
+//! - `audio_guard` — ladder for a film begun with a level that plays with no sound.
+//! - `playback_trace` — `RHP_PLAYBACK_TRACE` log: launch level/form, player answers, stderr, kill
+//!   confirmation.
+//!
+//! Suite — entry `tests::a_window_of_the_suite` (layered alpha-0 window shown unactivated; asserts
+//! the caller holds `tests::the_room_to_itself`):
+//!
+//! - `tests` and the files under `src/ui/preview_window/tests/`; the repo-root scan
+//!   `tests/no_window_reaches_the_desktop.rs` reads these test modules' raw source for visible
+//!   creates and activating shows (comments count too).
+//!
+//! Namespace: this file glob-imports the shared parts at the bottom (`use X::*;`) and re-exports
+//! selected items `pub(crate)`; child parts reach siblings through `super::` (most with
+//! `use super::*`, some selectively). `event_loop` drives the other parts from that same namespace.
 
 mod animated;
 mod audio_engine;
@@ -96,10 +144,10 @@ mod audio_guard;
 mod audio_meter;
 mod audio_session;
 mod bubble_stream;
-// A window handed to a process of its own: what that process opens with, and the pin's road out to
-// one (see `crate::app::detach`).
 mod custom_preview;
 pub(crate) use custom_preview::{hook_dll_present, resolved as custom_preview_resolved_exe};
+// Detached viewer exit latch: ends a detached viewer process once its pin closes (see
+// `crate::app::detach::the_process_may_go`); process startup modes live in `src/app/detach.rs`.
 mod detach_open;
 mod dimensions;
 mod displays;
@@ -130,9 +178,11 @@ mod pin_chrome_layout;
 mod pin_chrome_strips;
 mod pin_detach;
 mod pin_drag;
-// Files dragged onto a pinned window: what a drop of them is, and the one message it becomes (see
-// `pin_drop`).
+// Still-picture resampling into the preview box without `image`'s float intermediate (see
+// `src/ui/preview_window/picture_resize.rs`).
 mod picture_resize;
+// Files dragged onto a pinned window: what a drop of them is, and the one message it becomes (see
+// `src/ui/preview_window/pin_drop.rs`).
 mod pin_drop;
 mod pin_film_host;
 mod pin_film_thumbnail;
@@ -308,9 +358,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL,
     VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_UP, VK_V, VK_X, VK_Y, VK_Z,
 };
-// **The button asked of this thread's own message state, and only where there is a machine to ask.**
-// A test run stands its answer in (see `tests::probes::the_button_is_pressed_now`), so the call
-// itself is compiled out rather than made and ignored.
+// Supplies `GetKeyState`/`VK_LBUTTON` to child modules via their `use super::*`:
+// `pin_drag::the_left_button_is_down_now` asks this thread's message state only in non-test
+// builds; tests substitute `tests::probes::the_button_is_pressed_now` (a test has no desktop hand).
 #[cfg(not(test))]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -358,12 +408,14 @@ use pin_window::{
     PinWindowCall, RecordedPinWindow,
 };
 
-// What the rest of the crate asks for by name.
+// Re-exports: the names the rest of the crate asks for (`crate::ui::preview_window::...`).
 pub(crate) use dimensions::monitor_dpi_from_point;
 pub(crate) use event_loop::run_preview_window;
 pub(crate) use ffplay_window::kill_stray_video_process;
-/// Take the hover's chrome bar down from any thread, used by the Explorer hook's
-/// `hide_preview` so the bar does not outlive the preview it belongs to.
+/// Take the hover's chrome bar down from any thread; called by `requests::show_preview` before a
+/// new hover so the previous bar does not outlive its preview. Skips while a pin handover owns the
+/// strip (`INFO_PANEL_HANDOVER`) and hides asynchronously (`ShowWindowAsync(SW_HIDE)`).
+/// XREF: `hover_chrome::hide_from_any_thread`.
 pub(crate) fn hide_hover_chrome() {
     hover_chrome::hide_from_any_thread();
 }
@@ -401,23 +453,19 @@ pub(crate) use pointer::publish_pointer_item_box;
 pub(crate) use pointer::AvoidRegion;
 pub(crate) use pointer::ScreenRegion;
 
-// The three facts a hold is answered from cross the seam now that the hook and the loop are two
-// processes: they are the seam's, re-exported where the loop has always named them.
-/// Give back every cache the `Performance → Memory` budgets bound and that is *held* rather than
-/// being drawn — which is what the away timer asks for once nobody is at the keyboard to hover
-/// anything (see `app::away_flush`).
+/// Give back the budgeted caches and held frames for the away flush (`Performance → Memory →
+/// Respect Away Timer`): empties the image cache, the pin scrub/index frame caches and the
+/// default-app-name table, then calls `release_idle_surfaces` and `clear_idle_caches` (both
+/// re-check `nothing_is_on_screen_here` and skip when something is showing).
 ///
-/// It is the whole of the memory half of that flush rather than a trim to a smaller figure: what is
-/// being answered is a machine left alone, and a cache trimmed to a budget is still memory held for
-/// a hover nobody is there to make. The three caches under `Others` are beside this one rather than
-/// in it — they live where their owners do and are emptied by `others_cache::flush`.
+/// Called only by `app::away_flush::flush_the_caches`, once the loop sees nothing on screen; it
+/// empties caches rather than trimming to budget (WHY: a cache at its budget still holds memory
+/// for a hover nobody is there to make). The three `Others` cache groups live with their owners
+/// and are flushed beside this by `app::away_flush::flush_the_caches` -> `others_cache::flush`.
 ///
-/// Nothing on screen is taken by it. A window paints from the frames it holds through its media,
-/// and every one of these is a *second* reference to a frame rather than the last: the run a pin is
-/// drawn from, the frame a still was decoded into and the frame a drag left behind all stay with
-/// the picture that is on screen, and what goes is the room the next hover would have found them
-/// in. The preview thread's own idle GDI surfaces and unbudgeted caches go with the frames (see
-/// `release_idle_surfaces` and `clear_idle_caches`).
+/// INVARIANT: nothing on screen is taken: the frame caches cleared here hold second `Arc`
+/// references (the window paints from the media's own), so the picture on screen stays alive; app
+/// names are re-asked from the Shell lazily.
 pub(crate) fn flush_the_memory_caches() {
     clear_image_cache();
     pin_index::forget();
@@ -427,12 +475,16 @@ pub(crate) fn flush_the_memory_caches() {
     clear_idle_caches();
 }
 
-/// Whether nothing of this preview window — a pin, a hover, a page, a hosted player or a custom
-/// preview — is on screen, so what the preview thread keeps between paints may be given back.
+/// Whether nothing of this preview process's is on screen: no pin of this process (`pinned()`),
+/// no pin take-up in flight, no deferred preview hide pending, no live custom preview, no WebView
+/// page showing, no hosted player (`VIDEO_HWND` and `VIDEO_PID` both 0), and `PREVIEW_HWND` absent
+/// or invisible.
 ///
-/// The tick's own `nothing_is_on_screen` is the loop's fuller question; this is the same answer
-/// asked where the surfaces and caches are given back, so a `TrimCaches` from the tray cannot
-/// take a surface out from under a preview, a pin, a menu or a tooltip that is still showing.
+/// CONTRACT: `release_idle_surfaces`, `clear_idle_caches` and `requests::trim_caches` (from the
+/// tray) call this before freeing surfaces/caches, so an idle trim cannot free a surface under a
+/// preview, pin, pin menu or pin tooltip still showing (menus/tooltips exist only while a pin is
+/// up, already excluded by `pinned()`). The away-flush gate ANDs this with the loop's narrower
+/// local `nothing_is_on_screen` (`src/ui/preview_window/event_loop.rs::run_preview_window`).
 pub(super) fn nothing_is_on_screen_here() -> bool {
     !pinned()
         && !pin_window::pin_take_up_in_flight()
@@ -447,21 +499,23 @@ pub(super) fn nothing_is_on_screen_here() -> bool {
         }
 }
 
-/// Give back the layered-window and GDI surfaces the preview thread keeps between paints, once
-/// nothing of this app's is on screen. Answers whether the preview was idle and they were taken.
+/// Give back the layered-window and GDI surfaces the preview thread keeps between paints once
+/// nothing of this app's is on screen; returns false (freeing nothing) unless
+/// `nothing_is_on_screen_here` holds, true after freeing.
 ///
-/// A surface that is on screen is the pixels a window is drawn from, so this is asked only on
-/// the preview thread between ticks and only once `nothing_is_on_screen_here` holds. Every paint
-/// creates the surface it needs lazily (see `ensure_layered_surface` and the `DibSurface`
-/// strips), so the next preview reallocates its own rather than finding an empty one.
+/// CONTRACT: preview-thread only, between ticks (callers: the loop's idle-surface release,
+/// `app::away_flush::flush_the_caches`, `requests::trim_caches`); a surface on screen is the
+/// pixels a window is drawn from. Every paint makes its surface lazily (see
+/// `surfaces::ensure_layered_surface` and the `DibSurface` caches in `paint`, `hover_chrome`,
+/// `pin_bubble`), so the next preview reallocates its own rather than finding an empty one.
 pub(crate) fn release_idle_surfaces() -> bool {
     if !nothing_is_on_screen_here() {
         return false;
     }
 
-    // A hidden preview window shrinks to a 1×1 layered box first, so the composition surface
-    // the display kept for its last size goes back with the DIBs (see
-    // `paint::shrink_the_hidden_preview_window`).
+    // GOTCHA: shrink the hidden preview window to a 1x1 layered box first (no-op while a pin is up
+    // or the window is visible; see `paint::shrink_the_hidden_preview_window`) so the composition
+    // surface the display kept for its old size goes back with the DIBs.
     unsafe { paint::shrink_the_hidden_preview_window() };
     surfaces::release_layered_surfaces();
     paint::release_painted_surfaces();
@@ -473,8 +527,9 @@ pub(crate) fn release_idle_surfaces() -> bool {
     true
 }
 
-/// Give back the unbudgeted caches the preview thread keeps beside the budgeted ones, once
-/// nothing of this app's is on screen. Answers whether the preview was idle and they were taken.
+/// Give back the unbudgeted caches the preview thread keeps beside the budgeted ones once nothing
+/// of this app's is on screen; returns false (freeing nothing) unless `nothing_is_on_screen_here`
+/// holds, true after freeing.
 fn clear_idle_caches() -> bool {
     if !nothing_is_on_screen_here() {
         return false;
@@ -490,55 +545,58 @@ fn clear_idle_caches() -> bool {
     true
 }
 
-/// Ask Windows to trim this process's working set once the caches it was holding have been given
-/// back, which is the away flush's and an idle budget trim's last step (see `app::away_flush`
-/// and `trim_caches`).
+/// Ask Windows to trim this process's working set; last step of `app::away_flush::flush_the_caches`
+/// and of `requests::trim_caches` when `clear_idle_caches` freed something.
 pub(crate) fn trim_the_working_set() {
-    // SAFETY: `GetCurrentProcess` is this process's own pseudo-handle, and asking for both
-    // working-set sizes at `usize::MAX` is the documented way to let the system trim the pages
-    // it can give back now.
+    // SAFETY: `GetCurrentProcess()` is this process's pseudo-handle; `(SIZE_T)-1` for both sizes
+    // (`usize::MAX`) tells Windows to trim as many pages as it can from the working set.
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
+// Hold facts shared across the seam, the Explorer hook and the preview loop being two processes
+// (XREF: `src/app/seam.rs`): `ENGINE_PAGE_RUNS`/`ENGINE_PAGE_DRAG` (engine HTML page running /
+// drag began on it) and `TEXT_PREVIEW_HOLDING`/`WAITING_PREVIEW_HOLDING` (full-mode text preview /
+// loading spinner). Re-exported where the loop has always named them.
 pub(crate) use crate::app::seam::{
     ENGINE_PAGE_DRAG, ENGINE_PAGE_RUNS, TEXT_PREVIEW_HOLDING, WAITING_PREVIEW_HOLDING,
 };
 pub(crate) use requests::hide_html_page;
 pub(crate) use requests::hide_preview;
 
-/// Whether a screen point is on one of a standing pin's own buttons — the caption's, or a sound's
-/// card's, which carries its buttons in place of a caption's.
+/// Test-only alias for `crate::app::seam::pin_button_covers` (`#[cfg(test)]`).
 ///
-/// The hook reads a press on this app's own window as a press on the listing the window stands
-/// over — the pin passes a click through to the file behind it — but a press on the caption's
-/// Minimize or Close, or on one of the card's own controls, is the pin's own button, and the file
-/// drawn under it is not one the user picked (see `PinUpdateWatch::follow`). Asked of the same
-/// geometry the window procedure's own press is, so the hook and the button cannot disagree (see
-/// `pinned_press_on` and `pin_audio_control_at`).
-///
-/// A collapsed pin's window is hidden rather than moved, so the answer holds on the tick after a
-/// minimize has already taken the window off screen (see `collapse_pin_to`).
-///
-/// The hook asks the seam's own function by this name now that the two are two processes; this one is
-/// the same question asked from inside, where the boxes are published (see `publish_pin_button_boxes`).
+/// CONTRACT: true when `point` (screen coordinates) lies in any half-open box published by
+/// `publish_pin_button_boxes`: a sound card's controls (`pin_lifecycle::pin_audio_control_rects`)
+/// or the caption button strip (`pin_chrome::button_strip`). Only the block whose `PIN_UP` is set
+/// answers (`src/app/seam.rs::the_pin_block`), so stale boxes after a pin ends are ignored; the
+/// Explorer hook calls the seam function directly on its own thread
+/// (`src/shell/explorer_hook/pin_watch.rs::PinUpdateWatch::follow`, `press_is_the_pins_chrome`):
+/// a press on one of these is the pin's own button, not a pick of the listing underneath.
+/// XREF: `src/ui/preview_window/pin_input.rs::pinned_press_on`,
+/// `src/ui/preview_window/pin_lifecycle.rs::pin_audio_control_at`,
+/// `src/shell/explorer_hook/tests/picks.rs`.
 #[cfg(test)]
 pub(crate) fn pin_button_covers(point: (i32, i32)) -> bool {
     crate::app::seam::pin_button_covers(point)
 }
 
-/// Publish the boxes a standing pin's own buttons answer a press in, from the tick that settles the
-/// pin's chrome (see `pin_button_covers`).
+/// Publish the standing pin's own button boxes for the Explorer hook; called each tick from
+/// `event_loop::run_preview_window` (see `pin_button_covers`).
 ///
-/// **The boxes, because the hook's question is about a point.** The hook is on the other side of the
-/// seam and cannot lay this geometry out — it would need the pin's content box, its band rows, its
-/// display scale and its display options, and an answer rebuilt from those can disagree with the one
-/// the window procedure gives the same press. What crosses instead is what this side has already
-/// worked out: the card's controls' boxes and, as one box, the room the caption's buttons take (they
-/// sit against the window's right edge, side by side and with no gap between them, so the room they
-/// take is a rectangle). Every slot is written on every publish — no box where this pin has no button
-/// there — so there is no count to be stale and the hook intersects all of them.
+/// CONTRACT: writes all `PIN_BUTTONS` slots on every publish (`[None; PIN_BUTTONS]` default, so no
+/// stale count): slots `0..CARD_CONTROL_BOXES` are the sound card's controls in screen coordinates
+/// (`pin_lifecycle::pin_audio_control_rects`, None unless a sound card shows), slot `PIN_BUTTONS-1`
+/// is the caption button strip (`pin_chrome::button_strip` -> caption-local rect offset by the
+/// window box), published only when `pin.caption > 0 && pin.chrome.caption &&
+/// pin_chrome::caption_fits(...)`.
+///
+/// WHY boxes: the hook asks about a point and cannot lay this geometry out across the seam; a
+/// re-laid answer could disagree with the window procedure's own press. `pin_window::end_pin`
+/// clears all slots. GOTCHA: a collapsed pin's window is hidden rather than moved
+/// (`pin_bubble::collapse_pin_to`), so the caption strip box stays over the hidden window's old
+/// place while `pin.chrome.caption` holds.
 pub(super) fn publish_pin_button_boxes() {
     let mut boxes = [None; crate::app::seam::PIN_BUTTONS];
     let full_mode_offered = full_mode_button_offered();
@@ -582,15 +640,17 @@ pub(super) fn publish_pin_button_boxes() {
     crate::app::seam::publish_pin_buttons(boxes);
 }
 
-/// Whether `RHP_PLAYBACK_TRACE` asks for a launch's sound to be written out — asked by the one module
-/// outside this one that ends a process, so that a run without the variable pays a read of an atomic
-/// and builds no line at all (see `playback_trace`).
+/// Whether `RHP_PLAYBACK_TRACE` is present (env read once into an atomic by
+/// `playback_trace::asked`); asked by `src/app/engine_processes.rs` before formatting a kill line,
+/// so a run without the variable pays one atomic load and builds no string.
 pub(crate) fn playback_trace_asked() -> bool {
     playback_trace::asked()
 }
 
-/// Write one line of that log from outside this module: the kill `app::engine_processes` makes of a
-/// process it verified, which is one of the two roads a player is ended by.
+/// Write one playback-trace line from outside this module: the kill `terminate_verified` in
+/// `src/app/engine_processes.rs` makes of a verified process (one of the two kill roads, the other
+/// being a held `PlayerProcess` handle; see `playback_trace::a_kill`). Writes only when
+/// `playback_trace::asked()`; test builds also record the line via `note_a_line_for_a_test`.
 pub(crate) fn note_a_playback_trace_line(line: &str) {
     if playback_trace::asked() {
         playback_trace::write(line);
@@ -630,12 +690,16 @@ pub(crate) use subtitle_files::keep_extraction_for;
 pub(crate) use subtitle_files::trim_now as trim_subtitle_cache;
 pub(crate) use tick::wake_preview_loop;
 pub(crate) use tick::PREVIEW_SENDER;
-// What the tray's `Engine -> Select Engine -> Video` submenu reads: what the choice moving costs
-// the probe cache (see `set_video_engine`). Which engines this machine has is
-// `VideoEngine::installed`, asked of the setting itself.
+// Engine choice re-export: the tray's `Engine → Video Engine` submenu (`set_video_engine` in
+// `src/shell/tray/commands/setters.rs` writes `config.video_engine`; machine support is
+// `src/config/config/setting_types.rs::VideoEngine::installed`/`installed_in`). The probe cache
+// is not dropped by `set_video_engine`: `video_hw::latch_engines_for_the_preview` calls
+// `forget_video_geometry` when the latched choice moves, and the subtitles toggle sends
+// `PreviewMessage::ForgetVideoGeometry`.
 pub(crate) use video_probe::forget_video_geometry;
 
-// The parts, in one namespace (see the note above).
+// Glob imports: shared parts in this namespace (see the module doc); child modules resolve
+// sibling items through `super::`.
 use animated::*;
 use audio_engine::*;
 use dimensions::*;

@@ -1,29 +1,25 @@
-//! The tip this app explains its own controls with, on a layered window of its own rather than the
-//! platform's `tooltips_class32`.
+//! Self-drawn hover tip for the `Custom Preview` editor: one borderless, layered, no-activate,
+//! click-through, tool-window popup owned by the editor HWND, never a `tooltips_class32`.
 //!
-//! **Why not the platform's.** A `tooltips_class32` is the system's own window: its font, its
-//! colours, its padding, the fade it plays and the schedule it decides with. The `Custom Preview`
-//! editor is drawn from this app's own `Palette` and its own material — a rounded card, a soft
-//! shadow, themed ink — and a tip in the platform's grey box beside a row of it is the one window in
-//! that screenshot that came from somewhere else. It is also the one this app already has to work
-//! around: a `tooltips_class32` standing over a listing is what `shell::window_classes` reads
-//! *through* to find the row beneath it, because the desktop names the tooltip as the window a point
-//! is over.
+//! WHY not `tooltips_class32`: its system font, colours, padding, fade and schedule cannot match the
+//! editor's own `Palette` card. GOTCHA: `WindowFromPoint` names a `tooltips_class32` standing over
+//! a listing instead of the row beneath it;
+//! `src/shell/window_classes.rs::the_window_under_the_point` steps off the tooltip.
 //!
-//! **What it is instead.** One borderless, layered, no-activate, click-through, tool-window popup,
-//! **owned by the window that asked for it** — so it stands above its owner, is destroyed with it,
-//! never takes the keyboard out of the window it describes, and never appears in the taskbar or in
-//! Alt+Tab. Its pixels are composed the way the delete card's are (see `ui::ask_card`): a
-//! premultiplied-BGRA surface in this app's memory, handed to `UpdateLayeredWindow` in one go, so the
-//! rounded corner and the shadow live in the alpha byte GDI never writes.
+//! Window: `WS_POPUP`, `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`,
+//! created with the editor as owner (`show_at`): stands above the editor, is destroyed with it,
+//! never takes keyboard focus, and stays out of the taskbar and Alt+Tab.
+//! Pixels: premultiplied-BGRA `Canvas` in app memory handed to `UpdateLayeredWindow(ULW_ALPHA)` in
+//! one call (same model as `src/ui/ask_card.rs::Canvas`); the rounded corner and shadow live in the
+//! alpha byte GDI never writes.
 //!
-//! **A tip is composed once per run, not once per showing.** The surface is measured and painted when
-//! the run it says changes, and every showing after that is one `SetWindowPos` of a picture that is
-//! already composed — a tip that followed the pointer by repainting would be a paint per mouse pixel.
+//! Reuse: the surface is measured and painted only when `(run, palette)` changes; a repeat showing
+//! of the same run is `SetWindowPos` + `ShowWindow` of the composed surface (no repaint per mouse
+//! pixel). GOTCHA: the reuse key ignores `dpi` (see `show_at`).
 //!
-//! **What it must never do is go behind its owner or off the screen.** It is placed in the work area
-//! of the monitor the tip is about, above the control, and flipped below it only where the work area
-//! has no room above.
+//! Placement: work area of the monitor nearest the owner (`MonitorFromWindow` +
+//! `MONITOR_DEFAULTTONEAREST`), above the anchor box, flipped below only when no room above, then
+//! clamped inside the work area (`place`).
 
 use std::cell::RefCell;
 use std::ptr;
@@ -59,22 +55,20 @@ use super::custom_preview_settings::{
     ID_VOLUME_ENABLED, ID_VOLUME_UP, ID_VOLUME_VALUE, ID_WINDOW_MODE,
 };
 
-/// What one control says about itself, and what each of its values says, all of it measured before a
-/// pointer is anywhere near the window: a tip is composed when it is put up and never on the pointer's
-/// own path, so the words are a table rather than a call.
-/// A control's own entry is what hovering it says. A combo's entry per value is what hovering that
-/// value in its dropped list says, so `Capture Method` explains the road it is set to and
-/// `In-Process Hook` explains the road it is.
+/// Tip wording for one control: `whole` for the control itself, `values` for each entry of a list
+/// combo (index-aligned with the list). A combo's value entry explains that dropped-list row
+/// (`Capture Method` -> `In-Process Hook` explains the selected road).
+///
+/// CONTRACT: strings are resolved through `crate::lang::tr!` on every `editor` call, not cached;
+/// `src/ui/custom_preview_settings.rs::apply_language` takes a standing tip down on language change.
 pub(super) struct Wording {
-    /// The tip for the control itself, in the language the window was opened in — and read again
-    /// when the language changes under an open window, since the table is built on demand rather
-    /// than once at the start (see `editor`).
+    /// Tip for the control itself, in the language active when `editor` is called.
     pub(super) whole: String,
-    /// The tip for each value of a list, in the order the list holds them.
+    /// Tip per value of a list combo, in list order; empty for non-list controls.
     pub(super) values: Vec<String>,
 }
 
-/// A wording with one sentence and no values, for the controls that are one thing rather than a list.
+/// `Wording` for a non-list control: `whole` only, `values` empty.
 pub(super) fn one(whole: String) -> Wording {
     Wording {
         whole,
@@ -82,12 +76,13 @@ pub(super) fn one(whole: String) -> Wording {
     }
 }
 
-/// A wording whose control is a list: the control's own sentence, then one per value.
+/// `Wording` for a list control: `whole` plus one tip per value, in list order.
 pub(super) fn listed(whole: String, values: Vec<String>) -> Wording {
     Wording { whole, values }
 }
 
-/// The sentence for a value of a list, or the control's own where the list has no entry for it.
+/// Value tip at `index`, or `whole` when the list has no entry for `index`.
+/// CONTRACT: out-of-range index falls back to `whole`, never panics.
 pub(super) fn value_or_whole(wording: &Wording, index: usize) -> &str {
     wording
         .values
@@ -96,11 +91,11 @@ pub(super) fn value_or_whole(wording: &Wording, index: usize) -> &str {
         .unwrap_or(wording.whole.as_str())
 }
 
-/// Every control's own sentence: what the row is for rather than what it is called.
+/// Tip wording for control `id`, or `None` when `id` is not in `EXPLAINED`.
 ///
-/// **A tip that repeated the label would be worth nothing**, so each one says the thing the label
-/// cannot: `Broker Fallback` is about a program begun by something else, `Child Processes` about a
-/// launcher's window not being the launched pid's, `Sibling Windows` about a splash nobody asked for.
+/// WHY intent not label: a tip repeating the control's caption adds nothing; each describes the
+/// non-obvious behavior (`Broker Fallback` = window begun by another program, `Child Processes` =
+/// how far past the launched pid the search goes, `Sibling Windows` = other program windows).
 pub(super) fn editor(id: i32) -> Option<Wording> {
     Some(match id {
         ID_TITLEBAR_MINIMIZE => one(crate::lang::tr!("tip.titlebar_minimize")),
@@ -152,7 +147,8 @@ pub(super) fn editor(id: i32) -> Option<Wording> {
     })
 }
 
-/// `Path Method`, value by value, in the order `PATH_METHODS` holds them.
+/// `Path Method` value tips, index-aligned with `PATH_METHODS`.
+/// XREF: `src/ui/custom_preview_settings.rs::PATH_METHODS`.
 fn path_method_words() -> Vec<String> {
     vec![
         crate::lang::tr!("tip.path_method.0"),
@@ -163,7 +159,8 @@ fn path_method_words() -> Vec<String> {
     ]
 }
 
-/// `Capture Method`, value by value, in the order `CAPTURE_TECHNIQUES` holds them.
+/// `Capture Method` value tips, index-aligned with `CAPTURE_TECHNIQUES`.
+/// XREF: `src/ui/custom_preview_settings.rs::CAPTURE_TECHNIQUES`.
 fn capture_technique_words() -> Vec<String> {
     vec![
         crate::lang::tr!("tip.capture_technique.0"),
@@ -175,7 +172,8 @@ fn capture_technique_words() -> Vec<String> {
     ]
 }
 
-/// `Child Processes`, value by value.
+/// `Child Processes` value tips, index-aligned with `CHILD_SCOPES`.
+/// XREF: `src/ui/custom_preview_settings.rs::CHILD_SCOPES`.
 fn child_scope_words() -> Vec<String> {
     vec![
         crate::lang::tr!("tip.child_scope.0"),
@@ -184,7 +182,8 @@ fn child_scope_words() -> Vec<String> {
     ]
 }
 
-/// `Sibling Windows`, value by value.
+/// `Sibling Windows` value tips, index-aligned with `SIBLING_WINDOW_MODES`.
+/// XREF: `src/ui/custom_preview_settings.rs::SIBLING_WINDOW_MODES`.
 fn sibling_window_words() -> Vec<String> {
     vec![
         crate::lang::tr!("tip.sibling_window.0"),
@@ -193,7 +192,8 @@ fn sibling_window_words() -> Vec<String> {
     ]
 }
 
-/// `Picture Window`, value by value.
+/// `Picture Window` value tips, index-aligned with `PICTURE_WINDOWS`.
+/// XREF: `src/ui/custom_preview_settings.rs::PICTURE_WINDOWS`.
 fn picture_window_words() -> Vec<String> {
     vec![
         crate::lang::tr!("tip.picture_window.0"),
@@ -201,7 +201,8 @@ fn picture_window_words() -> Vec<String> {
     ]
 }
 
-/// `Promotion`, value by value.
+/// `Promotion` value tips, index-aligned with `PROMOTION_TECHNIQUES`.
+/// XREF: `src/ui/custom_preview_settings.rs::PROMOTION_TECHNIQUES`.
 fn promotion_technique_words() -> Vec<String> {
     vec![
         crate::lang::tr!("tip.promotion_technique.0"),
@@ -209,7 +210,8 @@ fn promotion_technique_words() -> Vec<String> {
     ]
 }
 
-/// `Placement`, value by value.
+/// `Placement` value tips, index-aligned with `PLACEMENTS`.
+/// XREF: `src/ui/custom_preview_settings.rs::PLACEMENTS`.
 fn placement_words() -> Vec<String> {
     vec![
         crate::lang::tr!("tip.placement.0"),
@@ -218,7 +220,8 @@ fn placement_words() -> Vec<String> {
     ]
 }
 
-/// `Window`, value by value.
+/// `Window` value tips, index-aligned with `WINDOW_MODES`.
+/// XREF: `src/ui/custom_preview_settings.rs::WINDOW_MODES`.
 fn window_mode_words() -> Vec<String> {
     vec![
         crate::lang::tr!("tip.window_mode.0"),
@@ -226,7 +229,9 @@ fn window_mode_words() -> Vec<String> {
     ]
 }
 
-/// `Scaling`, value by value.
+/// `Scaling` value tips, index-aligned with `combo_choices(ID_SCALING)`: one per `SCALE_CHOICES`
+/// entry plus the appended `settings.custom` (`Custom…`) row.
+/// XREF: `src/ui/custom_preview_settings.rs::SCALE_CHOICES`.
 fn scaling_words() -> Vec<String> {
     vec![
         crate::lang::tr!("tip.scaling.0"),
@@ -238,8 +243,11 @@ fn scaling_words() -> Vec<String> {
     ]
 }
 
-/// How many `(id, Wording)` pairs the editor explains, for the test that holds the table to the
-/// control tree rather than to a count in a comment.
+/// Ids every `editor` entry answers to. Doubles as the allow-list
+/// `src/ui/custom_preview_settings.rs::id_of_control` uses to map a child HWND back to its id, and
+/// as the id list `every_control_the_editor_lays_out_is_explained` iterates.
+/// INVARIANT: a new editor control id must be added here and given `tip.*` entries in
+/// `lang/en-US.json` (and translations), or `id_of_control`/`combo` return `None` for it.
 pub(super) const EXPLAINED: &[i32] = &[
     ID_TITLEBAR_MINIMIZE,
     ID_TITLEBAR_MAXIMIZE,
@@ -276,19 +284,17 @@ pub(super) const EXPLAINED: &[i32] = &[
     ID_STATUS,
 ];
 
-/// What a combo says about itself, and about one of its values.
-///
-/// `index` is the value a control's own box shows — one sender, one sentence — and `row` is what a
-/// row under a combo's list says instead: the value's own sentence, or the control's whole sentence
-/// when the list has no row selected. Both read the same `Wording` from `editor`, so the box and the
-/// list never disagree about what a value is.
+/// Tip text for control `id` at value `index`, or `None` when `editor(id)` is `None`.
+/// `index`: `Some(i)` = combo box selection or dropped-list row `i`; `None` = no selection
+/// (`CB_GETCURSEL` < 0). Box and list row both read the same `Wording` via `row`, so they agree.
+/// XREF: caller `src/ui/custom_preview_settings.rs::tip_say`.
 pub(super) fn combo(id: i32, index: Option<usize>) -> Option<String> {
     let wording = editor(id)?;
     Some(row(&wording, index).to_string())
 }
 
-/// The statement a hovered list row makes for a combo: the value's own sentence, and the control's
-/// when the row is no row at all (`CB_GETCURSEL` answering nothing).
+/// `Wording` lookup for `combo`: value tip at `Some(index)`, or `whole` for `None` (no row selected
+/// / `CB_GETCURSEL` answered nothing).
 pub(super) fn row(wording: &Wording, index: Option<usize>) -> &str {
     match index {
         Some(index) => value_or_whole(wording, index),
@@ -296,47 +302,53 @@ pub(super) fn row(wording: &Wording, index: Option<usize>) -> &str {
     }
 }
 
-/// The class every tip is made from.
+/// Window class every tip is created with (window procedure `tip_proc`).
 const CLASS_NAME: PCWSTR = w!("RustHoverPreviewTip");
 
-/// How wide a tip's line of text may be, in logical pixels, and the room the pad around it takes. A
-/// tip is a sentence rather than a paragraph: the column is narrow enough to be read at a glance and
-/// wide enough that the two- and three-word ones sit on one line.
+/// Tip metrics in logical px, scaled by `scale(v, dpi)`
+/// (`src/ui/custom_preview_settings.rs::scale`). `COLUMN_LOGICAL`: max text width before wrapping
+/// (`measure`); `SIZE_LOGICAL`: font height (`tip_font`); `SHADOW_LOGICAL`: shadow spread and
+/// canvas margin on each side (`compose`).
 const COLUMN_LOGICAL: i32 = 272;
 const PAD_X_LOGICAL: i32 = 10;
 const PAD_Y_LOGICAL: i32 = 7;
 const RADIUS_LOGICAL: i32 = 6;
 const SHADOW_LOGICAL: i32 = 10;
 const SIZE_LOGICAL: i32 = 12;
-/// How far off the control a tip stands, and how far inside the work area it keeps.
+/// Placement gap: `STANDOFF_LOGICAL` between anchor and tip, `EDGE_LOGICAL` inside the work area.
 const STANDOFF_LOGICAL: i32 = 6;
 const EDGE_LOGICAL: i32 = 4;
 
 static CLASS_REGISTERED: Once = Once::new();
 
-/// What one tip window holds: the surface it draws and the run that surface was composed for.
+/// State stored in a tip window's `GWLP_USERDATA`: the composed premultiplied-BGRA surface and the
+/// `(text, palette)` key it was composed for.
+/// UNIT: `width`/`height` are canvas pixels including the `SHADOW_LOGICAL` margin on both sides.
 struct Tip {
-    /// The composed premultiplied-BGRA surface, already at its own size.
+    /// Premultiplied-BGRA pixels, `width * height` entries, top-down.
     pixels: Vec<u32>,
     width: i32,
     height: i32,
-    /// The run the surface says, and the palette it was composed in.
+    /// Run and palette the surface was composed for; compared by `show_at` to decide reuse.
     text: String,
     palette: Palette,
 }
 
+/// Borrow the `Tip` box owned by `hwnd`'s `GWLP_USERDATA`; `None` before `make_tip` stores it,
+/// after `tip_proc`'s `WM_NCDESTROY` clears it, or if the stored pointer is null.
+/// INVARIANT: the box is freed only in `tip_proc`'s `WM_NCDESTROY` (`Box::from_raw`), so the
+/// reference is valid only while `hwnd` is a live tip window.
 fn tip_of(hwnd: HWND) -> Option<&'static mut Tip> {
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Tip;
     unsafe { raw.as_mut() }
 }
 
-// How many tip windows this thread has made and not destroyed.
-//
-// **A count and not a nicety**: a popup is a window of the desktop until it is destroyed, and a tip
-// whose window is left standing after its sentence was taken down is a leak that nothing else in the
-// app would ever see. The editor's tests hold it to zero — and it is **per thread** rather than per
-// process because a tip is: `SHOWING` is this thread's, tests run in parallel on threads of their
-// own, and a count two of them shared would fail for a tip the other one was holding up.
+// Test-only count of tip windows created on this thread and not yet destroyed.
+// WHY thread-local `Cell`: `SHOWING` is thread-local and tests run in parallel threads; a process
+// count would see another test's live tip.
+// INVARIANT: `note_a_tip_made` (`make_tip`) and `note_a_tip_gone` (`tip_proc` `WM_NCDESTROY`)
+// balance; `src/ui/custom_preview_settings.rs::no_tip_outlives_the_editor_that_asked_for_it` asserts
+// `live_windows()` returns to its `before` value after `tip_left`/`tip_take_down`.
 #[cfg(test)]
 thread_local! {
     static LIVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -358,8 +370,10 @@ fn note_a_tip_gone() {
 }
 
 thread_local! {
-    /// The tip this thread has up, if any: one at a time, because a pointer is over one control at a
-    /// time. Held so that a run which has not changed is a window moved rather than one rebuilt.
+    /// HWND of this thread's tip, if any; at most one tip at a time (pointer is over one spot).
+    /// INVARIANT: written only in `show_at` (after `make_tip`), cleared only in `hide` (which
+    /// destroys the window). A dead HWND left by external destruction fails `IsWindow` and is
+    /// remade on the next `show_at`; reuse of a live HWND requires matching `(text, palette)`.
     static SHOWING: RefCell<Option<HWND>> = const { RefCell::new(None) };
 }
 
@@ -370,8 +384,8 @@ unsafe extern "system" fn tip_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        // A tip is not a window the pointer is over: `HTTRANSPARENT` hands every press it receives
-        // to the window under it, which is the control the tip describes.
+        // HTTRANSPARENT (-1): hit-test resolves to the window beneath (with WS_EX_TRANSPARENT the
+        // tip is click-through to the editor control it describes).
         WM_NCHITTEST => LRESULT(-1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
@@ -391,6 +405,9 @@ unsafe extern "system" fn tip_proc(
     }
 }
 
+/// Register the tip window class once per process (`tip_proc` as window procedure, module hInstance).
+/// GOTCHA: `Once` latches even if `GetModuleHandleW` or `RegisterClassExW` fails; no retry, so later
+/// `CreateWindowExW` calls fail and `show_at` returns false.
 fn ensure_class() {
     CLASS_REGISTERED.call_once(|| {
         let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
@@ -410,7 +427,8 @@ fn ensure_class() {
     });
 }
 
-/// Whether a tip is on the screen, which is what the editor's clock is held to.
+/// Whether `SHOWING` holds a window that is currently visible. Test-only outside `cfg(test)`
+/// (`allow(dead_code)`); asserted by the tip tests in `src/ui/custom_preview_settings.rs`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn is_up() -> bool {
     SHOWING.with(|showing| {
@@ -420,12 +438,10 @@ pub(super) fn is_up() -> bool {
     })
 }
 
-/// Take the tip down, and take its window with it.
-///
-/// **Destroyed rather than hidden**, because a hidden window is a window the desktop still counts: the
-/// tip is one popup as long as it is on screen and nothing of it is left standing behind a hover that
-/// has moved on. A run that changes while the tip stays up (`show` with a new sentence) is recomposed
-/// into the same window, so a hand travelling down a list of six values makes one popup, not six.
+/// Take the tip down: clear `SHOWING` and destroy its window (`DestroyWindow`).
+/// WHY destroy not hide: a hidden popup is still a desktop window (`live_windows` leak check);
+/// `WM_NCDESTROY` frees the `Tip` box. `show_at` recomposes a changed run into the same window, so
+/// moving across list values keeps one popup.
 pub(super) fn hide() {
     SHOWING.with(|showing| {
         let taken = showing.borrow_mut().take();
@@ -437,12 +453,19 @@ pub(super) fn hide() {
     });
 }
 
-/// Put a tip up, standing off `anchor` — a box in screen pixels rather than a window.
+/// Show a tip standing off `anchor` (screen-pixel box, not necessarily a control), owned by `owner`
+/// (the editor HWND: tip stays above it and is destroyed with it).
+/// `anchor` comes from `TipSpot::anchor` (`src/ui/custom_preview_settings.rs::tip_spot_at`): a field
+/// box, a row box from label left to field right, the combo box for a dropped-list row, or the
+/// titlebar box for a drawn titlebar button.
 ///
-/// **A box and not a control**, because half of what the editor shows is not a control: a row's tip
-/// stands over the row (the label's words and the field beside them, one line of it), and a value in a
-/// dropped list stands over the combo it belongs to. The window a tip is owned by is the editor, so it
-/// stays above it and goes with it.
+/// CONTRACT: returns false if `run` is empty, `owner` is null, composing or `SetWindowPos` fails,
+/// or the window is not visible after showing; otherwise true.
+/// Reuse: a live held window with the same `(text, palette)` is only re-placed (`SetWindowPos`,
+/// `SWP_NOACTIVATE`); a different run/palette recomposes in place via `recompose`, and a failed
+/// recompose or dead HWND destroys and makes a new window.
+/// GOTCHA: reuse key ignores `dpi`; `GetDpiForWindow(owner)` feeds only compose/place, so a dpi
+/// change without a text/palette change keeps the old-dpi surface.
 pub(super) fn show_at(anchor: RECT, owner: HWND, run: &str, palette: Palette) -> bool {
     if run.is_empty() || owner.0.is_null() {
         return false;
@@ -461,8 +484,7 @@ pub(super) fn show_at(anchor: RECT, owner: HWND, run: &str, palette: Palette) ->
         held
     } else {
         if usable {
-            // The same window, told a new sentence: its surface is recomposed under it rather than a
-            // window made for every run the pointer crosses.
+            // Same window, new surface: recompose in place; only failure falls back to a new window.
             let recomposed = match tip_of(held) {
                 Some(tip) => unsafe { recompose(held, tip, run, palette, dpi) },
                 None => None,
@@ -496,14 +518,17 @@ pub(super) fn show_at(anchor: RECT, owner: HWND, run: &str, palette: Palette) ->
     }
     let (x, y) = place(anchor, width, height, dpi, owner);
     let moved = unsafe { SetWindowPos(tip, HWND_TOP, x, y, width, height, SWP_NOACTIVATE) }.is_ok();
-    // `ShowWindow` answers with the state the window was **in**, not with whether it worked: a tip
-    // that was hidden until now answers `false` and is on the screen.
+    // GOTCHA: `ShowWindow` returns the window's previous visibility state, not success; a hidden
+    // tip answers false and is now visible, so success is checked with `IsWindowVisible`.
     let _ = unsafe { ShowWindow(tip, SW_SHOWNOACTIVATE) };
     moved && unsafe { IsWindowVisible(tip) }.as_bool()
 }
 
-/// Where a tip of this size goes for this anchor: above the control where the work area has room,
-/// below it where it has none, and never outside that work area.
+/// Screen position `(x, y)` for a `width` x `height` tip anchored at `anchor` (screen px).
+/// Work area = `MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)` (owner's monitor, not anchor's).
+/// Prefers above (`anchor.top - standoff - height`), flips below (`anchor.bottom + standoff`) when
+/// `above < work.top + edge`, then clamps both axes inside `work` with an `edge` margin.
+/// GOTCHA: if `GetMonitorInfoW` fails `work` stays all-zero, so the result clamps to `(edge, edge)`.
 fn place(anchor: RECT, width: i32, height: i32, dpi: i32, owner: HWND) -> (i32, i32) {
     let mut work = RECT {
         left: 0,
@@ -543,7 +568,10 @@ fn place(anchor: RECT, width: i32, height: i32, dpi: i32, owner: HWND) -> (i32, 
     )
 }
 
-/// Make the tip window: compose its surface, hand it to `UpdateLayeredWindow`, and leave it hidden.
+/// Create the owned tip window (1x1 hidden popup, owner = editor), store its `Box<Tip>` in
+/// `GWLP_USERDATA`, and compose `run` into it (`compose` also calls `present`, which resizes the
+/// window to the canvas at the current origin). Returns `None` and destroys the window if
+/// `CreateWindowExW` or `compose` fails. Caller (`show_at`) stores the returned HWND in `SHOWING`.
 unsafe fn make_tip(owner: HWND, run: &str, palette: Palette, dpi: i32) -> Option<HWND> {
     let hwnd = unsafe {
         CreateWindowExW(
@@ -583,7 +611,8 @@ unsafe fn make_tip(owner: HWND, run: &str, palette: Palette, dpi: i32) -> Option
     Some(hwnd)
 }
 
-/// Compose a new sentence into a tip that is already up, or nothing where it cannot be drawn.
+/// Recompose `tip` for a new `run`/`palette` inside the existing window (`compose`); `None` when
+/// the surface cannot be drawn, telling `show_at` to hide and remake.
 unsafe fn recompose(
     hwnd: HWND,
     tip: &mut Tip,
@@ -594,11 +623,12 @@ unsafe fn recompose(
     unsafe { compose(hwnd, tip, run, palette, dpi) }
 }
 
-/// The tip drawn: a shadow, a rounded card in the palette's own material, a hairline, and the run.
-///
-/// Its height comes from the run rather than from a guess — the text is measured at the tip's column
-/// before the surface is made, so a sentence that wraps is a card two lines tall and one that does not
-/// is a card one line tall.
+/// Compose `run` into `tip`: measure text at the column (`measure`), then paint a shadow (alpha
+/// 0.45 dark / 0.18 light), `palette.border` hairline fill + `palette.card` fill inset 1 px,
+/// `Canvas::opaque(body)`, GDI text in `palette.label` (`DT_WORDBREAK | DT_NOPREFIX`), then
+/// `present`. Height grows with wrapped lines. Returns `None` if `tip_font` is null or
+/// `Canvas::new` fails.
+/// UNIT: `tip.width`/`height` = card size + `2 * shadow` canvas margin.
 unsafe fn compose(hwnd: HWND, tip: &mut Tip, run: &str, palette: Palette, dpi: i32) -> Option<()> {
     let font = unsafe { tip_font(dpi) };
     if font.0.is_null() {
@@ -631,10 +661,9 @@ unsafe fn compose(hwnd: HWND, tip: &mut Tip, run: &str, palette: Palette, dpi: i
     );
     canvas.fill(body, radius, palette.border, 1.0);
     canvas.fill(body.inset(1.0), (radius - 1.0).max(0.0), palette.card, 1.0);
-    // **The card is opaque, and a layered window is what its pixels say.** `UpdateLayeredWindow`
-    // takes each pixel's alpha as given — the one call it does not honour is `LWA_OPAQUE` — and a
-    // card whose every pixel was blended over an empty surface came out at about half the coverage
-    // it was drawn at: the shadow read, and the words inside it did not.
+    // GOTCHA: `UpdateLayeredWindow(ULW_ALPHA)` honours each pixel's alpha literally, so the card's
+    // interior must be forced to alpha 255 (`Canvas::opaque`) or text composited into it reads at
+    // partial coverage; the AA outline outside the core stays as `fill` blended it.
     canvas.opaque(body, radius);
     canvas.text(
         font,
@@ -661,7 +690,9 @@ unsafe fn compose(hwnd: HWND, tip: &mut Tip, run: &str, palette: Palette, dpi: i
     Some(())
 }
 
-/// Hand the composed surface to the window, as the layered window it is.
+/// Copy `tip.pixels` into a top-down 32bpp DIB and hand it to `UpdateLayeredWindow(ULW_ALPHA)`
+/// (AC_SRC_OVER, SourceConstantAlpha 255, AC_SRC_ALPHA); releases DIB, memory DC and screen DC on
+/// every path. No-op if `hwnd` is null, `width`/`height` <= 0, or `tip.pixels.len() < width * height`.
 unsafe fn present(hwnd: HWND, tip: &Tip) {
     let (width, height) = (tip.width, tip.height);
     if hwnd.0.is_null()
@@ -713,9 +744,9 @@ unsafe fn present(hwnd: HWND, tip: &Tip) {
         return;
     }
     let old = unsafe { SelectObject(mem_dc, HGDIOBJ(dib.0)) };
-    // **The destination is a screen point**, and this update is the one window in the app whose
-    // origin it decides: `UpdateLayeredWindow` moves the window to it as well as painting it, so a
-    // tip composed while the window stood at `(0, 0)` would otherwise be put there.
+    // GOTCHA: `UpdateLayeredWindow` also moves/resizes the window to `pptDst`/`psize`; pass the
+    // current `GetWindowRect` origin (screen px) so recomposing in place never relocates the tip to
+    // (0, 0), and the size stays the composed canvas size.
     let mut origin = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut origin) }.is_err() {
         origin = RECT {
@@ -759,6 +790,7 @@ unsafe fn present(hwnd: HWND, tip: &Tip) {
     }
 }
 
+/// GOTCHA: negative `biHeight` gives a top-down DIB, so row 0 is the top in `Canvas::text`.
 fn top_down_bmi(width: i32, height: i32) -> BITMAPINFO {
     BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -774,8 +806,11 @@ fn top_down_bmi(width: i32, height: i32) -> BITMAPINFO {
     }
 }
 
-/// The tip's own face: the editor's body size, grayscale anti-aliased so that a run read back as
-/// coverage is the glyph's coverage rather than a subpixel pattern.
+/// Tip font: `Segoe UI` at `-scale(SIZE_LOGICAL, dpi)`, `FW_NORMAL`, `ANTIALIASED_QUALITY`
+/// (grayscale AA). WHY grayscale: `Canvas::text` reads the DIB back as one alpha per pixel (max of
+/// R/G/B), so ClearType subpixel fringes would not map to coverage.
+/// GOTCHA: not the editor's face/size (`crate::lang::ui_face()`,
+/// `src/ui/custom_preview_settings.rs::make_font(dpi, 14, ...)`).
 unsafe fn tip_font(dpi: i32) -> HFONT {
     let face: Vec<u16> = "Segoe UI"
         .encode_utf16()
@@ -801,7 +836,9 @@ unsafe fn tip_font(dpi: i32) -> HFONT {
     }
 }
 
-/// The box a run takes at `column` pixels wide: `(width, height)`.
+/// `(width, height)` of `run` set in `font` and wrapped at `column` px via
+/// `DrawTextW(DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX)`; width clamped `1..=column`, height >= 1.
+/// Fallback when `GetDC` fails: `(column, scale(SIZE_LOGICAL, 96))`.
 unsafe fn measure(font: HFONT, run: &str, column: i32) -> (i32, i32) {
     let dc = unsafe { GetDC(HWND::default()) };
     if dc.0.is_null() {
@@ -831,7 +868,7 @@ unsafe fn measure(font: HFONT, run: &str, column: i32) -> (i32, i32) {
     )
 }
 
-/// A box in the surface's own pixels.
+/// Axis-aligned box in canvas pixels (f32).
 #[derive(Clone, Copy)]
 struct Box_ {
     left: f32,
@@ -865,7 +902,8 @@ fn channels(colour: COLORREF) -> (u8, u8, u8) {
     )
 }
 
-/// Signed distance to a rounded box of half-extents `hw`/`hh` and corner radius `r`.
+/// Signed distance from `(px, py)` to a rounded box centred `(cx, cy)`, half-extents `hw`/`hh`,
+/// corner radius `r` (clamped to `0..=min(hw, hh)`); negative inside, 0 on the outline.
 fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
     let r = r.min(hw).min(hh).max(0.0);
     let qx = (px - cx).abs() - (hw - r);
@@ -873,12 +911,12 @@ fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) 
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
-/// The share of a pixel a shape covers, from its signed distance to the pixel's centre.
+/// Pixel coverage from signed distance `d` to the pixel centre: 1 for `d <= -0.5`, 0 for `d >= 0.5`.
 fn aa_coverage(d: f32) -> f32 {
     (0.5 - d).clamp(0.0, 1.0)
 }
 
-/// The share of a pixel a shape covers, averaged over the four quarters the pixel is cut into.
+/// 4x supersampled coverage: average of `coverage` at the four points `(px ± 0.25, py ± 0.25)`.
 fn covered(px: f32, py: f32, coverage: impl Fn(f32, f32) -> f32) -> f32 {
     const QUARTERS: [(f32, f32); 4] = [(0.75, 0.75), (0.25, 0.75), (0.75, 0.25), (0.25, 0.25)];
     let mut total = 0.0;
@@ -888,9 +926,10 @@ fn covered(px: f32, py: f32, coverage: impl Fn(f32, f32) -> f32) -> f32 {
     total / QUARTERS.len() as f32
 }
 
-/// A premultiplied-BGRA canvas for the tip, in this app's memory rather than in a DIB — the same
-/// arithmetic the delete card's surface is composed with (`ui::ask_card::Canvas`), and for the same
-/// reason: the rounded corner and the shadow live in the alpha byte GDI does not write.
+/// Premultiplied-BGRA surface for the tip, composed in app memory (not in a DIB) with the same
+/// `blend`/`fill`/`shadow`/`covered_half` arithmetic as `src/ui/ask_card.rs::Canvas`; GDI draws only
+/// text (`text`). Corner and shadow live in the alpha byte GDI never writes.
+/// INVARIANT: `dc` is released in `Drop`.
 struct Canvas {
     w: i32,
     h: i32,
@@ -918,10 +957,11 @@ impl Canvas {
         &self.pixels
     }
 
-    /// Make a shape **opaque inside its own outline**: the card's coverage is one everywhere the
-    /// rounded box holds, so a pixel of the words inside it is never composited against the desktop
-    /// behind the tip. The outline itself keeps the anti-aliasing `fill` blended it with, which is
-    /// what rounds the corner rather than stepping it.
+    /// Force alpha to 255 on every pixel wholly inside the rounded box: the core comes from
+    /// `covered_half` (kept 1 px inside the outline), so the AA outline `fill` blended at the edge
+    /// is left untouched and the corner still rounds.
+    /// WHY: `UpdateLayeredWindow(ULW_ALPHA)` takes pixel alpha literally; the card interior must be
+    /// fully opaque so text composited into it is never translucent.
     fn opaque(&mut self, bounds: Box_, radius: f32) {
         let cx = (bounds.left + bounds.right) * 0.5;
         let (ix0, iy0, ix1, iy1) = self.area(bounds, 0.0);
@@ -972,6 +1012,8 @@ impl Canvas {
         )
     }
 
+    /// Half-width of the row at `py` that the rounded box covers wholly (core used by `fill` and
+    /// `opaque`): `inside = r - 1.0` keeps a 1 px AA band, and rows past the side return 0.
     fn covered_half(bounds: Box_, radius: f32, py: f32) -> f32 {
         let hw = bounds.width() * 0.5;
         let hh = bounds.height() * 0.5;
@@ -1046,8 +1088,11 @@ impl Canvas {
         }
     }
 
-    /// A run of text in the palette's ink, read back from GDI as coverage — the same road as the
-    /// card's own `Canvas::text`, so the tip's words are hinted rather than outlined.
+    /// Draw `run` white into a top-down DIB with `DrawTextW(mem_dc, ..., flags)`, read each pixel's
+    /// coverage as `max(R, G, B)` low byte, then `blend` `colour` at `coverage / 255` into the canvas
+    /// at `rect.left`/`rect.top`. Same GDI-covered readback as `src/ui/ask_card.rs::Canvas::text`
+    /// (glyphs stay hinted). No-op for empty run, non-positive size or null font; frees DIB/mem DC on
+    /// every path.
     fn text(
         &mut self,
         font: HFONT,
@@ -1146,8 +1191,10 @@ mod tests {
         PLACEMENTS, PROMOTION_TECHNIQUES, SIBLING_WINDOW_MODES, WINDOW_MODES,
     };
 
-    /// Every control the editor lays out has a sentence, and every sentence names a control that
-    /// exists: the table and the window are held to each other rather than to a comment.
+    /// Asserts every id in `EXPLAINED` resolves via `editor` to a non-empty sentence ending in `.`
+    /// or `}`, the three drawn titlebar ids resolve, and unknown ids (`0`, `9_999`) return `None`.
+    /// GAP: does not enumerate the laid-out control tree; `EXPLAINED` is the allow-list used by
+    /// `src/ui/custom_preview_settings.rs::id_of_control`.
     #[test]
     fn every_control_the_editor_lays_out_is_explained() {
         for id in EXPLAINED {
@@ -1162,7 +1209,7 @@ mod tests {
                 wording.whole
             );
         }
-        // The titlebar's three are drawn rather than laid out, and are explained all the same.
+        // Titlebar buttons are window-drawn (no child HWND; see `titlebar_button_id`), explained alike.
         for id in [
             ID_TITLEBAR_MINIMIZE,
             ID_TITLEBAR_MAXIMIZE,
@@ -1170,12 +1217,15 @@ mod tests {
         ] {
             assert!(editor(id).is_some(), "titlebar button {id} is unexplained");
         }
-        // Nothing outside the table answers: an id that is not a control of this window gets nothing.
+        // Unknown ids get None: only controls in EXPLAINED have wording.
         assert!(editor(0).is_none());
         assert!(editor(9_999).is_none());
     }
 
-    /// A list's tips are one per value, and every list the editor draws is covered.
+    /// For each list in `lists`: `wording.values.len()` equals the expected count, every value is
+    /// non-empty and differs from `whole`, and `combo(id, Some(i))`/`combo(id, None)` match the table.
+    /// GAP: `lists` omits `ID_PICTURE_WINDOW` and `ID_SCALING`, so the ID_SCALING `continue` below is
+    /// currently unreachable.
     #[test]
     fn every_value_of_every_list_is_explained() {
         let lists: [(i32, usize); 7] = [
@@ -1200,35 +1250,35 @@ mod tests {
                     !value.trim().is_empty(),
                     "list {id}'s value {index} is unexplained"
                 );
-                // Each value says something the control's own sentence does not: a list whose
-                // values repeated their headline would be a list of six identical tips.
+                // A value repeating the control's own sentence would make duplicate tips.
                 assert_ne!(
                     *value, wording.whole,
                     "list {id}'s value {index} repeats the control's own tip"
                 );
             }
-            // `Scaling` has one more value than its table, because `Custom…` is the numeric box
-            // beside it rather than a scaling of its own.
+            // Dead here: `ID_SCALING` is not in `lists`. Its combo is `SCALE_CHOICES` plus the
+            // appended `Custom…` row (`src/ui/custom_preview_settings.rs::combo_choices`), which
+            // `scaling_words` covers as its final entry.
             if id == ID_SCALING {
                 continue;
             }
-            // A value picked from the box and a row picked from the list say the same thing.
+            // Box selection and dropped-list row go through the same combo path; they must agree.
             for index in 0..count {
                 assert_eq!(combo(id, Some(index)), Some(wording.values[index].clone()));
             }
             assert_eq!(combo(id, None), Some(wording.whole.clone()));
         }
 
-        // A value the list has no entry for falls back to the control's own sentence rather than
-        // answering nothing: a box showing a scaling typed by hand is still the scaling row.
+        // Out-of-range index (`usize::MAX`) falls back to `whole` via `value_or_whole`: a hand-typed
+        // scaling still gets the Scaling row's tip.
         assert_eq!(
             combo(ID_SCALING, Some(usize::MAX)),
             editor(ID_SCALING).map(|wording| wording.whole)
         );
     }
 
-    /// A tip is measured before it is drawn, and it is a card rather than a line: a sentence wraps
-    /// inside the column, and a longer one is taller rather than clipped.
+    /// `measure`: short word fits in the column, long sentence wraps taller but never exceeds the
+    /// column width; font creation succeeds.
     #[test]
     fn a_tip_measures_its_run_and_never_exceeds_its_column() {
         let font = unsafe { tip_font(96) };
@@ -1253,10 +1303,8 @@ mod tests {
         }
     }
 
-    /// **The card is opaque where it is a card.** A layered window is what its pixels say, and a card
-    /// blended over an empty surface came out at about half its coverage: the shadow stood and the
-    /// words inside it did not. Every pixel the rounded box holds is at full alpha, and the corner the
-    /// outline rounds keeps the anti-aliasing that makes it a curve.
+    /// Composed surface alpha: card interior 255, surface corner 0 (outside shadow), rounded card
+    /// corner < 255 (outline AA preserved).
     #[test]
     fn the_cards_own_pixels_are_opaque_and_its_corners_are_not() {
         let palette = Palette::of(crate::config::config::TextTheme::Dark);
@@ -1267,7 +1315,7 @@ mod tests {
             text: String::new(),
             palette,
         };
-        // `compose` paints the window it is handed; with none, it still composes the surface.
+        // `HWND::default()` makes `present` a no-op; `compose` still fills `tip` pixels/dims.
         unsafe { compose(HWND::default(), &mut tip, "Disabled", palette, 96) }
             .expect("the tip was never composed");
 
@@ -1280,9 +1328,9 @@ mod tests {
             255,
             "the card's own pixels are not opaque"
         );
-        // The very corner of the surface is outside the card entirely: nothing of it is drawn there.
+        // Surface corner lies outside the shadow too: alpha stays 0.
         assert_eq!(alpha_at(0, 0), 0, "a tip leaked a pixel outside its shadow");
-        // The corner of the card's box is rounded, so it is neither nothing nor solid.
+        // Card box corner is rounded: neither transparent nor fully opaque.
         let corner = (shadow, shadow);
         let rounded = alpha_at(corner.0, corner.1);
         assert!(
@@ -1291,13 +1339,12 @@ mod tests {
         );
     }
 
-    /// **Every placeholder the parser expands is named in the `Arguments` tip.** The row is the one
-    /// place a user can read what may be written in that field, so a placeholder the app honours and
-    /// the tip does not name is one nobody can discover — which is what happened while the tip still
-    /// said only `{file}` and the parser had grown `{path}` and `{url}` beside it.
+    /// Asserts the `Arguments` tip names every placeholder the parser expands: `{file}`, `{path}`,
+    /// `{url}` (`src/config/config/custom_presets.rs`). WHY: this tip is the only user-visible
+    /// documentation of the field, so parser and `lang/*.json` `tip.arguments` must stay in sync.
     #[test]
     fn the_arguments_tip_names_every_placeholder_the_parser_expands() {
-        // The words this app expands, spelled as the parser matches them.
+        // Placeholders expanded by `src/config/config/custom_presets.rs`, spelled as matched.
         const EXPANDS: &[&str] = &["{file}", "{path}", "{url}"];
         let said = editor(crate::ui::custom_preview_settings::ID_ARGUMENTS)
             .expect("the Arguments row has no tip")
@@ -1310,9 +1357,9 @@ mod tests {
         }
     }
 
-    /// **A tip is a real, visible window**: made, composed, placed and shown, with black bytes in the
-    /// pixels where the words are. Everything in between has been wrong at least once, so the whole
-    /// road is walked here rather than the parts.
+    /// End-to-end: `show_at` makes a visible owned tip above the anchor (`box.top < anchor.top`,
+    /// `box.bottom <= anchor.top`, `box.left >= 0`) whose composed pixels include an opaque card and
+    /// dark ink; ends with `hide()` and owner `DestroyWindow`.
     #[test]
     fn a_tip_is_made_composed_placed_and_shown() {
         let Some(owner) = crate::ui::custom_preview_settings::create_window() else {
@@ -1342,13 +1389,13 @@ mod tests {
                 box_.right > box_.left && box_.bottom > box_.top,
                 "the tip has no box"
             );
-            // Its picture is on the desktop it was placed on, not at the origin it was made at.
+            // Placed above the anchor, not left at the (0, 0) origin it was created at.
             assert!(
                 box_.top < anchor.top && box_.bottom <= anchor.top && box_.left >= 0,
                 "the tip {box_:?} does not stand above its anchor {anchor:?}"
             );
 
-            // And its own pixels are the ones composed: an opaque card, and ink inside it.
+            // Composed pixels: opaque card with dark ink inside.
             let only = tip_of(tip).expect("the tip kept no surface");
             let w = only.width as usize;
             let alpha_at = |x: usize, y: usize| (only.pixels[y * w + x] >> 24) & 0xFF;
@@ -1367,8 +1414,10 @@ mod tests {
         }
     }
 
-    /// Where a tip stands: above the control where the work area has room, below it where it has
-    /// none, and inside the work area either way.
+    /// Anchor arithmetic for a 1920x1080 work area: a control with no room above yields a below-y
+    /// inside the work area; one with room yields an above-y inside it.
+    /// GAP: does not call `place`; only recomputes the above/below formulas, so `place`'s flip and
+    /// clamp logic is not exercised here.
     #[test]
     fn a_tip_stands_above_its_control_and_never_leaves_the_work_area() {
         let work = RECT {
@@ -1377,8 +1426,8 @@ mod tests {
             right: 1920,
             bottom: 1080,
         };
-        // The placement is written against the monitor's own work area, so the test asks the
-        // arithmetic rather than the desktop: a control with room above gets a tip above it.
+        // Placement is relative to a work area, so the test recomputes the two formulas against a
+        // 1920x1080 box instead of querying a monitor.
         let noroom = RECT {
             left: 400,
             top: work.top + 2,
