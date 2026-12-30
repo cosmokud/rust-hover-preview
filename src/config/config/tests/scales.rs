@@ -24,8 +24,9 @@ fn avoid_mode_reads_back_what_it_writes() {
     );
 }
 
-/// The name-only way of avoiding is what the app does unless it is told otherwise,
-/// so a configuration that says nothing about it keeps a preview off the name.
+/// Fresh config avoids the name alone.
+/// CONTRACT: `AppConfig::default().avoid_mode == AvoidMode::Filename` (`DEFAULT_AVOID_MODE`);
+/// a file with no `avoid_mode` key keeps it.
 #[test]
 fn a_fresh_configuration_avoids_the_name_alone() {
     assert_eq!(AppConfig::default().avoid_mode, AvoidMode::Filename);
@@ -107,17 +108,20 @@ fn office_engine_idle_expires_on_its_own_clock() {
     );
 }
 
-/// `Away` is the one value the engine's own clock does not answer: what bounds it is the away
-/// timer, the time since the run's last hover, preview or pin activity, so it expires once that
-/// has run out and not before — however long the engine itself has been sitting there.
+/// `Away` expiry is governed by the away timer, not `idle_for`.
+/// CONTRACT: `EngineIdle::Away.has_expired` ignores `idle_for` and returns
+/// `app::afk::the_run_is_away()`: elapsed `seam::LAST_ACTIVITY_TICK_MS` vs `afk_timer_seconds`
+/// (`0` = away once activity recorded; no activity = present).
+/// GOTCHA: `app::afk::engine_is_idle` adds a per-engine `idle_for >= timer` cap;
+/// `has_expired` does not.
 #[test]
 fn away_expires_on_the_away_timer_and_not_on_the_engines_clock() {
     use crate::app::afk;
     use crate::app::seam;
     use crate::CONFIG;
 
-    // The activity clock and the published answer are one set for the whole process, as is the
-    // room the preview tests take while they read it.
+    // ORDER: mutates process-global `CONFIG.afk_timer_seconds` and activity clock; hold the
+    // preview-test room and restore both before return.
     let _room = crate::ui::preview_window::tests::the_room_to_itself();
     let year = Duration::from_secs(365 * 24 * 60 * 60);
 
@@ -129,15 +133,15 @@ fn away_expires_on_the_away_timer_and_not_on_the_engines_clock() {
         config.afk_timer_seconds = 60;
     }
 
-    // A fresh run has recorded no activity, which answers as a user who is present.
+    // `LAST_ACTIVITY_TICK_MS == 0` (no activity yet) answers present, not away.
     afk::reset_activity_for_test();
     assert!(!EngineIdle::Away.has_expired(year));
 
-    // Activity just recorded is a user at the keyboard: the engine is kept however long it has stood.
+    // `note_activity()` stamps now; `Away` stays present regardless of `idle_for`.
     afk::note_activity();
     assert!(!EngineIdle::Away.has_expired(year));
 
-    // Just inside the timer is still a user present; at the boundary it has run out.
+    // 59 s < 60 s timer -> present; 60 s boundary -> `until_away() == Some(0)` -> away.
     let now = seam::tick_millis();
     afk::note_activity_at_tick_ms(now.saturating_sub(59_000));
     assert!(
@@ -150,7 +154,7 @@ fn away_expires_on_the_away_timer_and_not_on_the_engines_clock() {
         "the away timer has run out at its own bound, whatever the engine's idle time"
     );
 
-    // A timer of nothing is away the moment any activity has been recorded.
+    // `afk_timer_seconds = 0`: any recorded activity (elapsed >= 0) -> away immediately.
     if let Ok(mut config) = CONFIG.lock() {
         config.afk_timer_seconds = 0;
     }
@@ -166,9 +170,10 @@ fn away_expires_on_the_away_timer_and_not_on_the_engines_clock() {
     afk::reset_activity_for_test();
 }
 
-/// **The away clock is the run's own last-activity fact**, which is what lets a process that saw
-/// no hover agree with the one that did: a value another process wrote is the one `Away` follows,
-/// and a value of zero — nothing recorded yet — is not an away run.
+/// `EngineIdle::Away` follows the run-shared last-activity fact.
+/// CONTRACT: `seam::LAST_ACTIVITY_TICK_MS` is a `RunFact<AtomicU64>` written by whichever
+/// process saw the event, so a value another process wrote is what this process's `Away`
+/// reads; `0` = nothing recorded yet = not away.
 #[test]
 fn away_follows_the_runs_last_activity_fact() {
     use crate::app::afk;
@@ -193,7 +198,7 @@ fn away_follows_the_runs_last_activity_fact() {
         "nothing recorded yet is not an away run"
     );
 
-    // The fact is the run's own: writing it where another process would is the answer this one reads.
+    // Direct store = the write another process would make to the shared run fact.
     seam::LAST_ACTIVITY_TICK_MS.store(
         seam::tick_millis().saturating_sub(60_000),
         Ordering::Release,
@@ -262,8 +267,8 @@ fn beat_hz_takes_the_words_a_person_would_write() {
     );
 }
 
-/// A file that says nothing about the band leaves it where a fresh installation starts,
-/// like every other setting this build added.
+/// Missing `beat_hz` keeps the fresh default.
+/// CONTRACT: `DEFAULT_BEAT_HZ` = `BeatHz::Top(250)`; other keys do not seed `beat_hz`.
 #[test]
 fn a_file_without_a_beat_hz_leaves_it_where_it_starts() {
     let mut ini = Ini::new();
@@ -274,9 +279,9 @@ fn a_file_without_a_beat_hz_leaves_it_where_it_starts() {
     assert_eq!(config.beat_hz, DEFAULT_BEAT_HZ);
 }
 
-/// A drawing is drawn at the whole room the display has unless the file says
-/// otherwise — which is what the setting starts at, and what a fresh install
-/// writes.
+/// Vector drawings default to the whole display room.
+/// CONTRACT: `vector_scale` default `PreviewScale::FitToScreen` (`DEFAULT_VECTOR_SCALE`),
+/// written `"fit"` by `to_ini`.
 #[test]
 fn a_drawings_scale_starts_at_the_whole_room() {
     let config = AppConfig::default();
@@ -285,9 +290,9 @@ fn a_drawings_scale_starts_at_the_whole_room() {
     assert_eq!(config.vector_scale.as_str(), "fit");
 }
 
-/// A page's scale is a setting of its own as well: a PDF, a document a page was drawn
-/// for and a hand-edited picture scale are three answers to three questions, and one
-/// of them changing leaves the others where they were.
+/// Each picture/page scale is read from its own key.
+/// CONTRACT: `preview_scale` (pictures), `vector_scale`, `ebook_scale` (PDF) and
+/// `document_scale` are independent; reading one leaves the others at default.
 #[test]
 fn a_pages_scale_is_read_from_its_own_key() {
     let mut ini = Ini::new();
@@ -303,8 +308,8 @@ fn a_pages_scale_is_read_from_its_own_key() {
     assert_eq!(config.vector_scale, PreviewScale::Percent(75));
     assert_eq!(config.preview_scale, PreviewScale::Percent(400));
 
-    // The words a person would write are read for a page key the same way they are
-    // for a document's, since it is the same value read against the same whole.
+    // `ebook_scale` and `document_scale` use the same `PreviewScale::from_str` as the other
+    // scales: trimmed words (`Fit to Screen`) and `%` suffixes are accepted.
     let mut ini = Ini::new();
     ini.set(
         CONFIG_SECTION,
@@ -319,10 +324,9 @@ fn a_pages_scale_is_read_from_its_own_key() {
     assert_eq!(config.document_scale, PreviewScale::Percent(50));
 }
 
-/// The same for a video: a video's scale is a setting of its own like the four
-/// document scales beside it, so one key changing leaves the others where they were.
-/// A picture and a video are drawn at the same share by default, which the two keys
-/// keep apart rather than sharing.
+/// `video_scale` is independent of `preview_scale`.
+/// CONTRACT: both default to `Percent(100)` (`DEFAULT_VIDEO_SCALE` / `DEFAULT_PREVIEW_SCALE`),
+/// but each key sets only its own field.
 #[test]
 fn a_videos_scale_is_read_from_its_own_key() {
     let mut ini = Ini::new();
@@ -346,9 +350,8 @@ fn a_videos_scale_is_read_from_its_own_key() {
     assert_eq!(config.video_scale, PreviewScale::FitToScreen);
 }
 
-/// A video's scale is a setting of its own: a file that says nothing about one leaves it
-/// where a fresh installation starts, whatever the file says its pictures are drawn at —
-/// one share is not an answer to the other's question.
+/// Missing `video_scale` keeps `DEFAULT_VIDEO_SCALE`.
+/// CONTRACT: not seeded from `preview_scale` (`DEFAULT_PREVIEW_SCALE` = `Percent(100)`).
 #[test]
 fn a_file_without_a_video_scale_leaves_it_where_it_starts() {
     let mut ini = Ini::new();
@@ -365,9 +368,9 @@ fn a_file_without_a_video_scale_leaves_it_where_it_starts() {
     assert_eq!(config.video_scale, DEFAULT_VIDEO_SCALE);
 }
 
-/// And the same for an animation: a setting of its own beside the video and picture
-/// scales, so one key changing leaves the others where they were — and a file that has
-/// no key for it leaves it where a fresh installation starts, like the video's.
+/// `animated_scale` is its own key beside `preview_scale` and `video_scale`.
+/// CONTRACT: missing `animated_scale` keeps `DEFAULT_ANIMATED_SCALE` (`Percent(100)`); the
+/// other keys do not move it.
 #[test]
 fn an_animations_scale_is_read_from_its_own_key() {
     let mut ini = Ini::new();
@@ -392,8 +395,7 @@ fn an_animations_scale_is_read_from_its_own_key() {
 
     assert_eq!(config.animated_scale, PreviewScale::FitToScreen);
 
-    // A file with no key for it leaves the setting where a fresh installation starts,
-    // whatever share the file draws its pictures at.
+    // Missing `animated_scale` keeps `DEFAULT_ANIMATED_SCALE`, not `preview_scale`.
     let mut ini = Ini::new();
     ini.set(CONFIG_SECTION, "preview_scale", Some("25".to_string()));
 
@@ -406,9 +408,10 @@ fn an_animations_scale_is_read_from_its_own_key() {
     assert_eq!(config.animated_scale, DEFAULT_ANIMATED_SCALE);
 }
 
-/// A sound's card is a tenth of the display unless the file says otherwise:
-/// the size the card was measured at across the files it was tried on, which
-/// is what a fresh install writes and what the menu marks as the default.
+/// Sound cards default to 10% of the display room.
+/// CONTRACT: `audio_scale` default `Percent(10)` (`DEFAULT_AUDIO_SCALE`,
+/// `DEFAULT_AUDIO_SCALE_PERCENT`); `to_ini` writes `"10"` and the tray submenu marks it as
+/// the default.
 #[test]
 fn a_sounds_card_starts_at_a_tenth_of_the_display() {
     let config = AppConfig::default();
@@ -418,10 +421,10 @@ fn a_sounds_card_starts_at_a_tenth_of_the_display() {
     assert_eq!(config.audio_scale.as_str(), "10");
 }
 
-/// The card's scale is written the way a document scale is, so the words a
-/// person would write by hand are the words it reads — and every share a card
-/// can be given is one the setting keeps, so a choice made in the menu is
-/// still the choice after a restart.
+/// Sound card scale round-trips through the audio cascade.
+/// CONTRACT: `PreviewScale::from_audio_str` = `PreviewScale::from_str` with
+/// `sanitize_audio_scale_percent`; `as_str` -> `from_audio_str` round-trips every percent
+/// 1..=100 (menu offers `src/shell/tray/ids.rs::AUDIO_SCALE_CHOICES`: 5, 7, 10, 15, 20, 25).
 #[test]
 fn a_sounds_scale_reads_back_what_it_writes() {
     for percent in [5, 10, 15, 20, 25, 100] {
@@ -433,11 +436,10 @@ fn a_sounds_scale_reads_back_what_it_writes() {
     }
 }
 
-/// A hand-edited `config.ini` is read through the sound's own bounds: the
-/// setting is a share of the display, so a `0` — a share of nothing — is the
-/// share a fresh installation starts at, a percentage past the whole display is
-/// the whole display rather than a card wider than one, and a value that names
-/// no share at all is `None`, which leaves the setting where it is.
+/// Hand-edited sound scale is clamped to a share of the display.
+/// CONTRACT: `PreviewScale::from_audio_str` maps `0` -> `DEFAULT_AUDIO_SCALE_PERCENT` (10),
+/// `> 100` -> `MAX_AUDIO_SCALE_PERCENT` (100), unrecognised -> `None` (caller keeps held
+/// value); trims whitespace, case and trailing `%`.
 #[test]
 fn a_hand_edited_sounds_scale_is_brought_back_to_the_display() {
     assert_eq!(
@@ -462,10 +464,9 @@ fn a_hand_edited_sounds_scale_is_brought_back_to_the_display() {
     );
 }
 
-/// A sound's scale is a setting of its own, like the picture and video scales
-/// beside it: one key changing leaves the others where they were, and a file
-/// that has no key for it — one written before the kind had a scale of its
-/// own — leaves it where a fresh installation starts.
+/// `audio_scale` is read from its own key beside picture/video/animated scales.
+/// CONTRACT: setting one leaves the others at default; missing `audio_scale` keeps
+/// `DEFAULT_AUDIO_SCALE` (`Percent(10)`).
 #[test]
 fn a_sounds_scale_is_read_from_its_own_key() {
     let mut ini = Ini::new();
@@ -481,9 +482,8 @@ fn a_sounds_scale_is_read_from_its_own_key() {
     assert_eq!(config.animated_scale, PreviewScale::Percent(50));
     assert_eq!(config.preview_scale, PreviewScale::Percent(400));
 
-    // The words a person would write are read for a sound's key the same way
-    // they are for a document's, since it is the same value read against the
-    // same whole.
+    // `audio_scale` uses the same `PreviewScale::from_audio_str` cascade as
+    // `ebook_scale`/`document_scale`; only the sanitize bounds differ.
     let mut ini = Ini::new();
     ini.set(
         CONFIG_SECTION,
@@ -517,8 +517,7 @@ fn a_sounds_scale_is_read_from_its_own_key() {
         "a hand-edited share of nothing is the share a fresh installation starts at"
     );
 
-    // A file with no key for it leaves the setting where a fresh installation
-    // starts, whatever share the file draws its pictures at.
+    // Missing `audio_scale` keeps `DEFAULT_AUDIO_SCALE`, not `preview_scale`.
     let mut ini = Ini::new();
     ini.set(CONFIG_SECTION, "preview_scale", Some("25".to_string()));
 
@@ -532,9 +531,9 @@ fn a_sounds_scale_is_read_from_its_own_key() {
     assert_eq!(config.audio_scale, DEFAULT_AUDIO_SCALE);
 }
 
-/// A page is drawn at the whole room the display has unless the file says
-/// otherwise — which is what the two page scales start at, and what a fresh
-/// install writes.
+/// Ebook (PDF) and document pages default to the whole display room.
+/// CONTRACT: `ebook_scale` and `document_scale` default to `PreviewScale::FitToScreen`
+/// (`DEFAULT_EBOOK_SCALE` / `DEFAULT_DOCUMENT_SCALE`), written `"fit"` by `to_ini`.
 #[test]
 fn a_pages_scale_starts_at_the_whole_room() {
     let config = AppConfig::default();
@@ -545,11 +544,10 @@ fn a_pages_scale_starts_at_the_whole_room() {
     assert_eq!(config.document_scale.as_str(), "fit");
 }
 
-/// The scale is written the way the picture scale is, so the words a person
-/// would write by hand are the words it reads: `fit`, a number, either with a
-/// percent sign or without — and a reduced fit of the display, which is the
-/// share the fit is reduced to, written around the word for the room it is a
-/// share of.
+/// `vector_scale` reads hand-written scale words.
+/// CONTRACT: `PreviewScale::from_str` accepts `fit`, `fit to screen` (+ `-`/`_`/no-space
+/// spellings), `N` or `N%`, `screen N` and `N of screen` (`FitToScreenReduced(N)`), case/space
+/// insensitive.
 #[test]
 fn a_drawing_scale_takes_the_words_a_person_would_write() {
     for (written, expected) in [
@@ -573,12 +571,12 @@ fn a_drawing_scale_takes_the_words_a_person_would_write() {
     }
 }
 
-/// A bitmap's reduced fit is a scale of its own — `screen 75`, the display's
-/// fitted size reduced to a share of it — and the three bitmap settings read
-/// it through the one cascade every scale is read by, so which of them a
-/// `config.ini` key belongs to changes nothing. A plain number keeps meaning
-/// a share of the file's own size, which is what it has always meant, and a
-/// value that names no scale is not one.
+/// Bitmap scales read the reduced-fit words through the shared cascade.
+/// CONTRACT: `preview_scale` / `video_scale` / `animated_scale` all use
+/// `PreviewScale::from_str`: `screen N` -> `FitToScreenReduced(N)` (for bitmaps
+/// `src/ui/preview_window/preview_scale.rs::bitmap_at_display_scale` maps it to `Percent(N)`,
+/// N% of the bitmap's own size), bare `N` -> `Percent(N)`, `fit` -> `FitToScreen`; an
+/// unparsable value -> `None`, caller keeps held/default value.
 #[test]
 fn a_bitmaps_reduced_fit_takes_the_words_a_person_would_write() {
     for (written, expected) in [
@@ -616,9 +614,9 @@ fn a_bitmaps_reduced_fit_takes_the_words_a_person_would_write() {
     );
 }
 
-/// A reduced fit is written back as the share it asks for, so a share picked
-/// from the `By Screen` group of a bitmap's submenu is still the share after
-/// a restart: what the file holds is the scale the setting is.
+/// Reduced fit round-trips as `screen N`.
+/// CONTRACT: `FitToScreenReduced(N).as_str()` == `"screen N"`; `PreviewScale::from_str` reads
+/// it back, so a `By Screen` bitmap menu share survives a restart.
 #[test]
 fn a_bitmaps_reduced_fit_reads_back_what_it_writes() {
     for scale in [
@@ -643,8 +641,9 @@ fn a_bitmaps_reduced_fit_reads_back_what_it_writes() {
     );
 }
 
-/// A specimen's scale is the fifth of them and a setting of its own like the four:
-/// one key changing leaves the others where they were.
+/// `font_scale` is its own key beside the other scales.
+/// CONTRACT: reading `font_scale` leaves the other scale keys at default
+/// (`DEFAULT_FONT_SCALE` = `Percent(50)`).
 #[test]
 fn a_specimens_scale_is_read_from_its_own_key() {
     let mut ini = Ini::new();
@@ -667,9 +666,9 @@ fn a_specimens_scale_is_read_from_its_own_key() {
     assert_eq!(config.preview_scale, PreviewScale::Percent(400));
 }
 
-/// A design document's scale is the fifth of them and a setting of its own like the
-/// four: it starts at the whole of the room, and one key changing leaves the others
-/// where they were.
+/// `design_scale` is its own key.
+/// CONTRACT: default `PreviewScale::FitToScreen` (`DEFAULT_DESIGN_SCALE`); reading it leaves
+/// the other scale keys at default.
 #[test]
 fn a_designs_scale_is_read_from_its_own_key() {
     assert_eq!(DEFAULT_DESIGN_SCALE, PreviewScale::FitToScreen);
@@ -691,9 +690,10 @@ fn a_designs_scale_is_read_from_its_own_key() {
     assert_eq!(config.font_scale, PreviewScale::Percent(50));
 }
 
-/// A model's scale is the sixth of them and a setting of its own like the five: a scene has
-/// no size of its own to take a share of, so it starts at the whole of the room, and one key
-/// changing leaves the others where they were.
+/// `model_scale` is its own key; scenes start at the whole room.
+/// CONTRACT: default `PreviewScale::FitToScreen` (`DEFAULT_MODEL_SCALE`; a model has no native
+/// size); `screen N` parses to `FitToScreenReduced(N)`; reading it leaves the other scale keys
+/// at default.
 #[test]
 fn a_models_scale_is_read_from_its_own_key() {
     assert_eq!(DEFAULT_MODEL_SCALE, PreviewScale::FitToScreen);
@@ -725,9 +725,10 @@ fn a_models_scale_is_read_from_its_own_key() {
     assert_eq!(config.font_scale, PreviewScale::Percent(50));
 }
 
-/// Which face of a collection a specimen is of is a key of its own: a file that has never
-/// named one previews the first face, one that names a face is read at it, and a number
-/// outside the range the menu offers is brought back into it rather than kept.
+/// `ttc_face` selects a collection face.
+/// CONTRACT: hand-edited Advanced key (no tray row), UNIT: 1-based face index clamped by
+/// `sanitize_ttc_face` to `DEFAULT_TTC_FACE..=MAX_TTC_FACE` (`1..=10`); missing -> 1;
+/// `src/readers/font_preview/specimen.rs::configured_face` subtracts 1.
 #[test]
 fn the_face_of_a_collection_is_read_from_its_own_key() {
     let config = AppConfig::default();
@@ -748,7 +749,7 @@ fn the_face_of_a_collection_is_read_from_its_own_key() {
         assert_eq!(config.ttc_face, expected, "`{written}` read back");
     }
 
-    // A face and a specimen's scale are two keys: one does not move the other.
+    // `ttc_face` and `font_scale` are independent keys.
     let mut ini = Ini::new();
     ini.set(CONFIG_SECTION, "font_scale", Some("25".to_string()));
     ini.set(CONFIG_SECTION, "ttc_face", Some("2".to_string()));
@@ -759,9 +760,10 @@ fn the_face_of_a_collection_is_read_from_its_own_key() {
     assert_eq!(config.font_scale, PreviewScale::Percent(25));
 }
 
-/// A specimen is drawn at half the room the display has unless the file says otherwise:
-/// the share an SVG document starts at, which is what a fresh install writes and what
-/// the menu marks as the default.
+/// Font specimens default to half the display room.
+/// CONTRACT: `font_scale` default `PreviewScale::Percent(50)` (`DEFAULT_FONT_SCALE`,
+/// `DEFAULT_FONT_SCALE_PERCENT`); `to_ini` writes `"50"` and the tray marks it as the
+/// default.
 #[test]
 fn a_specimens_scale_starts_at_half_the_room() {
     let config = AppConfig::default();
@@ -771,8 +773,9 @@ fn a_specimens_scale_starts_at_half_the_room() {
     assert_eq!(config.font_scale, DEFAULT_FONT_SCALE);
 }
 
-/// A specimen's backdrop is a key of its own: fonts are a kind of their own, so the setting
-/// is read from its own name and from nothing else.
+/// `font_background` is read only for font specimens.
+/// CONTRACT: fonts are their own kind, so only `font_background` is read (no picture/vector
+/// fallback); default `DEFAULT_FONT_BACKGROUND` (`White`).
 #[test]
 fn a_specimens_backdrop_is_read_from_its_own_key() {
     let mut ini = Ini::new();
@@ -785,8 +788,7 @@ fn a_specimens_backdrop_is_read_from_its_own_key() {
     let config = read_file(&mut ini);
     assert_eq!(config.font_background, TransparentBackground::Checkerboard);
 
-    // A file that says nothing about one leaves the setting where it starts, which for a
-    // specimen is the page it is written on.
+    // Empty file keeps `DEFAULT_FONT_BACKGROUND` (`White`).
     let ini = Ini::new();
 
     let mut config = AppConfig::default();
@@ -794,9 +796,9 @@ fn a_specimens_backdrop_is_read_from_its_own_key() {
     assert_eq!(config.font_background, DEFAULT_FONT_BACKGROUND);
 }
 
-/// A design document's backdrop is a key of its own for the reason a specimen's is:
-/// the kind is one of its own, so the key a picture was written under is read for a
-/// picture and leaves this one where it starts.
+/// `design_background` is read only for design documents.
+/// CONTRACT: `image_background` is read for pictures only; absent `design_background` keeps
+/// `DEFAULT_DESIGN_BACKGROUND` (`Checkerboard`).
 #[test]
 fn a_designs_backdrop_is_read_from_its_own_key() {
     let mut ini = Ini::new();
@@ -820,9 +822,10 @@ fn a_designs_backdrop_is_read_from_its_own_key() {
     assert_eq!(config.image_background, TransparentBackground::White);
 }
 
-/// The two volumes are two settings, each read from its own key, and each reduced to what a
-/// player may be handed: a file written before the kind existed has no key for a sound's
-/// volume and plays at the level a fresh installation does.
+/// `video_volume` and `audio_volume` are independent UNIT: percent 0..=100 keys.
+/// CONTRACT: both clamped by `sanitize_volume` to `MAX_VOLUME` (100); defaults `0`
+/// (`DEFAULT_VIDEO_VOLUME`) and `10` (`DEFAULT_AUDIO_VOLUME`); a file with no `audio_volume`
+/// key keeps the held/default level; `> 100` clamps to `MAX_VOLUME`.
 #[test]
 fn reads_each_volume_from_its_own_key() {
     let mut ini = Ini::new();
@@ -850,10 +853,9 @@ fn reads_each_volume_from_its_own_key() {
     );
 }
 
-/// Where a sound starts is read from its own key, the way a volume is: a file that has
-/// never named it leaves the setting where this build starts, a file that names one of the
-/// four is read as it, and a file that names something else is left at the default rather
-/// than starting sounds somewhere no one asked for.
+/// `audio_seek` is read from its own key.
+/// CONTRACT: reads `AudioSeek` (`remember` = `DEFAULT_AUDIO_SEEK`, `start`, `middle`, `random`);
+/// missing or unrecognised value keeps the held/default value.
 #[test]
 fn reads_where_a_sound_starts_from_its_own_key() {
     let mut ini = Ini::new();
@@ -877,11 +879,10 @@ fn reads_where_a_sound_starts_from_its_own_key() {
     );
 }
 
-/// Where a *pinned* sound starts is a setting of its own, read from its own
-/// key the way the hover's is — and it is a setting that starts at the
-/// beginning rather than at where a sound was left: a pin is a sound the
-/// user asked to hear, which is the one answer that does not have to be a
-/// memory for.
+/// `pin_mode_audio_seek` is the pin's own start-position key.
+/// CONTRACT: `AudioSeek`, default `Start` (`DEFAULT_PIN_MODE_AUDIO_SEEK`), deliberately not
+/// hover's `Remember` (`DEFAULT_AUDIO_SEEK`): a pinned sound the user asked to hear starts at
+/// the beginning.
 #[test]
 fn reads_where_a_pinned_sound_starts_from_its_own_key() {
     assert_eq!(
@@ -903,9 +904,7 @@ fn reads_where_a_pinned_sound_starts_from_its_own_key() {
     );
     assert_eq!(read_file(&mut ini).pin_mode_audio_seek, AudioSeek::Middle);
 
-    // What the menu writes is what the file reads back: every way of
-    // starting a sound is one the setting keeps, so a choice made here is
-    // still the choice after a restart.
+    // Round-trip: every `AudioSeek::as_str` spelling reads back via `read_file`.
     for seek in [
         AudioSeek::Remember,
         AudioSeek::Start,
@@ -946,9 +945,8 @@ fn reads_where_a_pinned_sound_starts_from_its_own_key() {
         "a value the app cannot read is answered with the way it starts rather than guessed at"
     );
 
-    // The two settings are two answers to one question, so a file that names
-    // one names it alone: the hover's is left where the file put it, and the
-    // pin's where the file put that.
+    // `audio_seek` and `pin_mode_audio_seek` are independent keys; setting one does not move
+    // the other.
     let mut both = Ini::new();
     both.set(CONFIG_SECTION, "audio_seek", Some("random".to_string()));
     both.set(
@@ -961,13 +959,10 @@ fn reads_where_a_pinned_sound_starts_from_its_own_key() {
     assert_eq!(config.pin_mode_audio_seek, AudioSeek::Middle);
 }
 
-/// What a pinned sound does at the end of its file, and whether its forward steps shuffle,
-/// are two of the pin's own keys: the end of file names pause, loop or continue, and the
-/// shuffle is a yes-or-no one. Both are answers a fresh configuration already gives — a loop
-/// at the end of a file, and the folder's own order beside it, which is what a pinned sound
-/// did before there was a setting — so a file that names neither is a file a fresh one
-/// answers, and a value the end-of-file key names that is none of the three is left where it
-/// was rather than guessed at.
+/// Pinned-sound end-of-file and shuffle are two independent keys.
+/// CONTRACT: `pin_mode_audio_end_of_file` (`PinEndOfFile`: `pause` | `loop` | `continue`,
+/// default `DEFAULT_PIN_MODE_AUDIO_END_OF_FILE` = `Loop`); `pin_mode_audio_shuffle` (bool,
+/// default `false` = folder order); missing keeps default, unrecognised keeps held value.
 #[test]
 fn reads_how_a_pinned_sound_steps_and_ends_from_their_own_keys() {
     assert_eq!(
@@ -985,8 +980,8 @@ fn reads_how_a_pinned_sound_steps_and_ends_from_their_own_keys() {
         "and its forward steps take the file beside it unless the file says otherwise"
     );
 
-    // What the menu writes is what the file reads back: the end of file is a named choice and
-    // the shuffle a yes-or-no one, so a choice made here is still the choice after a restart.
+    // Round-trip: `to_ini` writes `pin_mode_audio_end_of_file` and `pin_mode_audio_shuffle`;
+    // `read_file` restores both.
     let mut changed = Ini::new();
     changed.set(
         CONFIG_SECTION,
@@ -1040,11 +1035,10 @@ fn reads_how_a_pinned_sound_steps_and_ends_from_their_own_keys() {
          configuration ends rather than guessed at"
     );
 
-    // A file that still names one of the keys these replaced seeds the setting once, where the
-    // name this build writes is absent — and is not written back, so the seeding happens once
-    // (see `differs`). `to_next` was the file beside the sound, which is `Continue` with the
-    // shuffle off; `shuffle` was a random one at the end of a file, which is `Continue` with
-    // the shuffle switch turned on beside it.
+    // Legacy seeding, once (old keys are never written back, so `differs` drops them):
+    // `pin_mode_audio_end_of_file` present wins; else `pin_mode_audio_jump` seeds via
+    // `retired_end_of_file` (`to_next` -> `Continue`, shuffle off; `shuffle`/`random` ->
+    // `Continue` and `pin_mode_audio_shuffle |= true`).
     let mut retired = Ini::new();
     retired.set(
         CONFIG_SECTION,
@@ -1079,9 +1073,9 @@ fn reads_how_a_pinned_sound_steps_and_ends_from_their_own_keys() {
         "with the shuffle switch turned on beside it"
     );
 
-    // The master switch of that era is the sound left where it ended, whatever the jump key
-    // beside it said — and the walk it shuffled is still shuffled, because the switch never
-    // governed a next press or the end of a file alike.
+    // ORDER: `pin_mode_audio_jump_enabled=false` is applied after the shuffle keys and forces
+    // `pin_mode_audio_end_of_file = Pause`; it does not clear `pin_mode_audio_shuffle` (a legacy
+    // `shuffle` seed survives unless an explicit shuffle key overrides it).
     let mut retired = Ini::new();
     retired.set(
         CONFIG_SECTION,
@@ -1104,8 +1098,8 @@ fn reads_how_a_pinned_sound_steps_and_ends_from_their_own_keys() {
         "and the shuffled walk it described is the walk it still gets"
     );
 
-    // A file from the era of the retired shuffle/loop pair seeds the end of file once: a loop
-    // left on is the sound beginning again, and a loop left off is the file beside it.
+    // Legacy `pin_mode_audio_loop` is read only when `pin_mode_audio_end_of_file` and
+    // `pin_mode_audio_jump` are absent: `false` -> `Continue`; `true` leaves default `Loop`.
     let mut legacy = Ini::new();
     legacy.set(
         CONFIG_SECTION,
@@ -1131,10 +1125,12 @@ fn reads_how_a_pinned_sound_steps_and_ends_from_their_own_keys() {
     );
 }
 
-/// The hover's own loop and a film's end of file are the same two questions asked of the
-/// film: the loop's key has been renamed once, and the name it had is read so that a file
-/// written before the rename keeps its answer; the film's end of file is seeded from the
-/// retired key it shares with the sound.
+/// Hover loops and pinned-video end-of-file read their own keys, with retired aliases.
+/// CONTRACT: `video_loop` / `audio_loop` default `true` (`DEFAULT_VIDEO_LOOP` /
+/// `DEFAULT_AUDIO_LOOP`); each falls back to retired `video_jump_enabled` /
+/// `audio_jump_enabled` only when the new key is absent (new key wins if both present).
+/// `pin_mode_video_end_of_file` (default `Loop`) seeds from `pin_mode_video_jump` like audio;
+/// `pin_mode_video_jump_enabled=false` -> `Pause`; `pin_mode_video_shuffle` defaults `false`.
 #[test]
 fn reads_the_hover_loop_and_a_films_end_of_file_from_their_own_keys() {
     assert_eq!(
@@ -1201,10 +1197,12 @@ fn reads_the_hover_loop_and_a_films_end_of_file_from_their_own_keys() {
     );
 }
 
-/// Which files a pin's own previous/next buttons step through is four keys of its own, one
-/// per anchor, written under the names the tray's `Navigation` submenu shows:
-/// `category` is the walk narrowed to the anchor's kind, and what a file that names
-/// neither — or names nothing at all — is read as is each anchor's fresh default.
+/// Pin navigation pool is one key per anchor.
+/// CONTRACT: `pin_nav_image` / `pin_nav_video` / `pin_nav_audio` / `pin_nav_others` read
+/// `PinNavFileTypes` (`all` | `category`) from own keys; defaults `Category` for
+/// image/video/audio and `All` for others (`DEFAULT_PIN_NAV_*`). Unrecognised anchor value
+/// keeps held/default; an absent anchor may be seeded once from retired `pin_nav_file_types`
+/// (never written back).
 #[test]
 fn reads_which_files_the_pin_steps_through_from_its_own_key() {
     let mut ini = Ini::new();
@@ -1256,7 +1254,8 @@ fn reads_which_files_the_pin_steps_through_from_its_own_key() {
     assert_eq!(config.pin_nav_audio, DEFAULT_PIN_NAV_AUDIO);
     assert_eq!(config.pin_nav_others, DEFAULT_PIN_NAV_OTHERS);
 
-    // A file holding only the retired single key seeds all four with it, once.
+    // Only retired `pin_nav_file_types` present: seeds all four anchors; `to_ini` never writes
+    // it.
     let mut legacy = Ini::new();
     legacy.set(
         CONFIG_SECTION,
@@ -1270,10 +1269,11 @@ fn reads_which_files_the_pin_steps_through_from_its_own_key() {
     assert_eq!(config.pin_nav_others, PinNavFileTypes::Category);
 }
 
-/// The keys are written under the names they are read under, so the file a user edits by
-/// hand is the file the app wrote: what comes back out of `save` is what went in, and the
-/// heading table names them (see `every_setting_the_app_writes_is_one_the_table_names`).
-/// The retired single key is read but never written back.
+/// `pin_nav_*` keys round-trip under their read names.
+/// CONTRACT: `ordered_text`/`to_ini` writes the four anchor keys; retired `pin_nav_file_types`
+/// is read for seeding but never written.
+/// XREF: `src/config/config/settings_io.rs::SETTING_GROUPS`,
+/// `src/config/config/tests/settings.rs::every_setting_the_app_writes_is_one_the_table_names`.
 #[test]
 fn the_pin_navigation_setting_survives_a_write_and_a_read() {
     let config = AppConfig {
@@ -1308,10 +1308,9 @@ fn the_pin_navigation_setting_survives_a_write_and_a_read() {
     );
 }
 
-/// Where a pin put away by its own minimize goes is a setting of its own, read from its own
-/// key: the round bubble left on the desktop, or the app's own button in the taskbar. A value
-/// that names neither place — or a file written before the setting existed — is read as the
-/// bubble, which is what this app has always done.
+/// `pin_minimize_to` chooses where a minimized pin goes.
+/// CONTRACT: reads `PinMinimizeTo` (`bubble` default = `DEFAULT_PIN_MINIMIZE_TO`, `taskbar`);
+/// missing or unrecognised keeps default `Bubble`.
 #[test]
 fn reads_where_a_put_away_pin_goes_from_its_own_key() {
     let mut ini = Ini::new();
@@ -1343,8 +1342,8 @@ fn reads_where_a_put_away_pin_goes_from_its_own_key() {
     );
 }
 
-/// The key is written under the name it is read under, so a hand-edited file is the file the
-/// app wrote.
+/// `pin_minimize_to` is written under its read name and round-trips through
+/// `to_ini`/`read_file`.
 #[test]
 fn the_pin_minimize_setting_survives_a_write_and_a_read() {
     let config = AppConfig {
@@ -1400,9 +1399,9 @@ fn pin_scaling_mode_defaults_and_round_trips_through_ini() {
     );
 }
 
-/// What a pin does when it loses focus is a setting of its own, read from its own key: nothing
-/// where the app starts — a file written before the row existed or a value naming neither answer
-/// keeps every pin standing — and closing when the file says so.
+/// `pin_out_of_focus` chooses what a pin does on focus loss.
+/// CONTRACT: reads `PinOutOfFocus` (`nothing` default = `DEFAULT_PIN_OUT_OF_FOCUS`, `close`);
+/// missing or unrecognised keeps default `Nothing`.
 #[test]
 fn pin_out_of_focus_defaults_and_round_trips_through_ini() {
     assert_eq!(
@@ -1446,10 +1445,13 @@ fn pin_out_of_focus_defaults_and_round_trips_through_ini() {
     );
 }
 
-/// The two `Affect Always On Top` switches: the `Shortcuts` one on where the app starts, so an
-/// always-on-top pin is answered by the global pin key, and the `Out of Focus` one off, so an
-/// always-on-top pin is left standing; a file written before the rows existed reads both defaults,
-/// and each reads back what its own key says.
+/// Two `Affect Always On Top` switches, each from its own key.
+/// CONTRACT: `pin_shortcuts_global_mode_affect_always_on_top` defaults `true`
+/// (`DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP`) and lets the pin shortcut reach
+/// always-on-top pins; `pin_out_of_focus_affect_always_on_top` defaults `false`
+/// (`DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP`), so out-of-focus `Close` leaves
+/// always-on-top pins standing. Missing keys keep defaults; each round-trips under its own
+/// key.
 #[test]
 fn affect_always_on_top_switches_default_and_round_trip_through_ini() {
     let defaults = AppConfig::default();
@@ -1494,9 +1496,11 @@ fn affect_always_on_top_switches_default_and_round_trip_through_ini() {
     assert!(read_back.pin_shortcuts_global_mode_affect_always_on_top);
 }
 
-/// `Shared Across Windows` starts off, so a detached window keeps the answer it was detached
-/// with, an older file without the key reads it off, and a true value round-trips under its own
-/// key.
+/// `Shared Across Windows` defaults off.
+/// CONTRACT: `pin_always_on_top_affect_detached_window` default `false`
+/// (`DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW`): a detached window keeps the
+/// always-on-top answer it was detached with; missing key keeps `false`; `true` round-trips
+/// under its own key.
 #[test]
 fn affect_detached_window_defaults_off_and_round_trips_through_ini() {
     let defaults = AppConfig::default();
@@ -1529,10 +1533,14 @@ fn affect_detached_window_defaults_off_and_round_trips_through_ini() {
     assert!(read_back.pin_always_on_top_affect_detached_window);
 }
 
-/// `Pin Mode → Shortcuts` offers three radio answers and starts at `In-Focus Only`: the mode
-/// key and both older booleans default consistently, a file written before the mode key existed
-/// reads its `pin_shortcuts_global_mode` switch into the mode (and one naming no shortcut key at
-/// all reads the default), and every form round-trips.
+/// `pin_shortcuts_mode` defaults to `InFocusOnly` and reads older switches.
+/// CONTRACT: `PinShortcutsMode` (`global`, `explorer_only`, `in_focus_only`); default
+/// `InFocusOnly` (`DEFAULT_PIN_SHORTCUTS_MODE`), legacy booleans false. Legacy
+/// `pin_shortcuts_global_mode` / `pin_shortcuts_explorer_only` seed the mode only when
+/// `pin_shortcuts_mode` is absent (`global=true` -> `Global`, `explorer_only=true` ->
+/// `ExplorerOnly`, explicit `global=false` alone -> `ExplorerOnly`); `pin_shortcuts_mode_in_force`
+/// ORs legacy `global_mode` over the mode. All three modes round-trip; `to_ini` writes the
+/// mode and both booleans.
 #[test]
 fn pin_shortcuts_mode_defaults_to_in_focus_only_and_reads_the_older_switches() {
     let defaults = AppConfig::default();
@@ -1606,10 +1614,14 @@ fn pin_shortcuts_mode_defaults_to_in_focus_only_and_reads_the_older_switches() {
     }
 }
 
-/// The Preview Mode submenu's four answers and the toggle key's three targets, each from its
-/// own key, with the mode the gate in front of both switches and the target naming what the
-/// toggle key flips under it. A file written before either existed reads as `Both` and a hover
-/// target — the run every older file was already having.
+/// `preview_mode` gates both switches; `toggle_key_target` names what the toggle flips.
+/// CONTRACT: `preview_mode` (`both` default = `DEFAULT_PREVIEW_MODE`, `hover_promotion`,
+/// `hover_only`, `pin_only`) is checked before `preview_enabled` / `pin_enabled`;
+/// `toggle_key_target` (`both`, `hover_only` default = `DEFAULT_TOGGLE_KEY_TARGET`, `pin_only`)
+/// applies under `Both`. Missing/unrecognised keys keep defaults. `hover_gate_allows()` =
+/// `preview_mode.allows_hover() && preview_enabled`; `pin_gate_allows()` =
+/// `preview_mode.allows_pin() && pin_enabled`; `cold_pin_gate_allows()` =
+/// `preview_mode.allows_cold_pin() && pin_enabled`. Both keys round-trip.
 #[test]
 fn preview_mode_and_toggle_key_target_default_and_round_trip_through_ini() {
     let defaults = AppConfig::default();
@@ -1648,13 +1660,12 @@ fn preview_mode_and_toggle_key_target_default_and_round_trip_through_ini() {
     assert_eq!(read_back.preview_mode, PreviewMode::PinOnly);
     assert_eq!(read_back.toggle_key_target, ToggleKeyTarget::Both);
 
-    // The mode is the gate in front: solo pin answers no hover whatever the toggle gate holds,
-    // and a gate flipped off answers no either way round the mode.
+    // `preview_mode` gates first: `PinOnly` refuses hover whatever the toggle gates;
+    // `preview_enabled = false` / `pin_enabled = false` close their gate regardless of mode.
     assert!(!read_back.hover_gate_allows() && read_back.pin_gate_allows());
 
-    // Hover + promotion reads back under its own spelling, allows both gates — a hover may be
-    // raised and promoted — but refuses the cold press: a pin there is only ever a hover that
-    // was already alive (see `PreviewMode::allows_cold_pin`).
+    // `HoverPromotion` writes `hover_promotion`, allows hover and pin gates, refuses cold press
+    // (`PreviewMode::allows_cold_pin` is false).
     let promotion = AppConfig {
         preview_mode: PreviewMode::HoverPromotion,
         ..AppConfig::default()
@@ -1674,8 +1685,8 @@ fn preview_mode_and_toggle_key_target_default_and_round_trip_through_ini() {
             && !promotion.cold_pin_gate_allows(),
         "promotion allows the hover and the pin it promotes, and no cold pin"
     );
-    // The toggle key's hover gate off leaves the pin gate standing — a pin already up stands
-    // through it — while no hover can be raised for the pin key to promote.
+    // `HoverPromotion` + `preview_enabled = false`: hover gate closed, `pin_enabled` gate still
+    // open, no hover to promote.
     let promotion_hover_off = AppConfig {
         preview_mode: PreviewMode::HoverPromotion,
         preview_enabled: false,
@@ -1696,11 +1707,13 @@ fn preview_mode_and_toggle_key_target_default_and_round_trip_through_ini() {
     assert!(pin_off.hover_gate_allows() && !pin_off.pin_gate_allows());
 }
 
-/// `Document → Pin Mode → Full Mode in Solo Pin Mode` starts off, round-trips through the file, and only the
-/// gate combinations where a hand-invoked cold pin is the only preview available are its solo pin
-/// mode: `Pin Mode Only` with the pin gate on, or `Both` with the hover gate off and the pin gate
-/// on. A fresh document pin starts whole exactly when `Full Mode` is on and either the run is not
-/// such a solo pin mode or `Full Mode in Solo Pin Mode` is on.
+/// `solo_pin_mode` (`Preview Settings -> Document -> Pin Mode -> Full Mode in Solo Pin Mode`)
+/// defaults `false` and affects only hand-invoked pins.
+/// CONTRACT: default `false` (`DEFAULT_SOLO_PIN_MODE`), round-trips.
+/// `only_a_hand_invoked_pin_is_available()` = `!hover_gate_allows() && cold_pin_gate_allows()`,
+/// true only for `PinOnly` + pin gate or `Both` + hover gate off + pin gate.
+/// `pinned_document_starts_full()` = `pdf_full_mode && (solo_pin_mode ||
+/// !only_a_hand_invoked_pin_is_available())`.
 #[test]
 fn solo_pin_mode_defaults_off_and_decides_only_the_hand_invoked_pin_gates() {
     let defaults = AppConfig::default();
@@ -1763,8 +1776,8 @@ fn solo_pin_mode_defaults_off_and_decides_only_the_hand_invoked_pin_gates() {
         }
     }
 
-    // The two solo pin modes the tray describes: Both with the hover gate off and the pin gate
-    // standing, and Pin Mode Only with the pin gate standing.
+    // Tray's two solo pin modes: `Both` with hover gate off + pin gate on, and `PinOnly` with
+    // pin gate on.
     let both_hover_off = AppConfig {
         preview_mode: PreviewMode::Both,
         preview_enabled: false,
@@ -1781,8 +1794,8 @@ fn solo_pin_mode_defaults_off_and_decides_only_the_hand_invoked_pin_gates() {
     assert!(pin_only.only_a_hand_invoked_pin_is_available());
     assert!(!pin_only.pinned_document_starts_full());
 
-    // Hover Preview + Promotion has no cold pin: with its hover gate off nothing at all can be
-    // raised, so it is not a solo pin mode however its pin gate stands.
+    // `HoverPromotion` has no cold pin (`allows_cold_pin` false), so it is not a solo pin mode
+    // even with hover gate off and pin gate on.
     let promotion_hover_off = AppConfig {
         preview_mode: PreviewMode::HoverPromotion,
         preview_enabled: false,
@@ -1791,7 +1804,7 @@ fn solo_pin_mode_defaults_off_and_decides_only_the_hand_invoked_pin_gates() {
     };
     assert!(!promotion_hover_off.only_a_hand_invoked_pin_is_available());
 
-    // And the setting round-trips through the file.
+    // Round-trips `solo_pin_mode` through `to_ini`/`read_file`.
     let config = AppConfig {
         solo_pin_mode: true,
         ..AppConfig::default()
@@ -1807,9 +1820,10 @@ fn solo_pin_mode_defaults_off_and_decides_only_the_hand_invoked_pin_gates() {
     assert!(read_back.solo_pin_mode);
 }
 
-/// The pin gate is stranded exactly under `Both` with the hover-only target and the pin gate
-/// off: that target cannot turn the pin gate and has no tray row of its own. Repair restores
-/// the pin gate alone, and every other state keeps its pin gate as it stood.
+/// Stranded pin gate: `Both` + `HoverOnly` toggle target + `pin_enabled = false`.
+/// CONTRACT: `pin_gate_is_stranded()` is true only in that combination (toggle key cannot
+/// reach the pin gate; no tray row toggles it). `repair_stranded_pin_gate()` sets only
+/// `pin_enabled = true` and returns true; every other state is untouched (returns false).
 #[test]
 fn a_stranded_pin_gate_is_recognized_and_restored() {
     for preview_enabled in [true, false] {
@@ -1881,11 +1895,10 @@ fn a_stranded_pin_gate_is_recognized_and_restored() {
     }
 }
 
-/// What a pin collapsed into its bubble does with what it is playing is two settings, each
-/// read from its own key: a video behind one and a sound behind the other, so a file that
-/// turns one off leaves the other where it was. Both hold what is playing unless the file
-/// says otherwise, which is what the tray offers and what a file written before the two
-/// switches existed is read as.
+/// Collapsed pins pause video and sound through two independent keys.
+/// CONTRACT: `pin_pause_video` (video) and `pin_pause_audio` (sound) both default `true`
+/// (`DEFAULT_PIN_PAUSE_VIDEO` / `DEFAULT_PIN_PAUSE_AUDIO`); missing key keeps default; setting
+/// one does not move the other.
 #[test]
 fn a_collapsed_pin_holds_what_it_plays_by_each_kinds_own_switch() {
     let mut ini = Ini::new();
@@ -1910,10 +1923,11 @@ fn a_collapsed_pin_holds_what_it_plays_by_each_kinds_own_switch() {
     );
 }
 
-/// A texture is offered two backdrops of the four, which is what `dds_image` is written
-/// against: the two that show what stands behind a preview are read as the white page the
-/// setting starts at, so a file that still names one is not left holding a value the menu
-/// beside it has no item for.
+/// `dds_background` offers only `Black` and `White`.
+/// CONTRACT: `sanitize_dds_background` maps `Transparent` and `Checkerboard` to
+/// `DEFAULT_DDS_BACKGROUND` (`White`), so a stale file holds an offered value.
+/// XREF: `src/readers/dds_image.rs` (texture alpha may be mask/height/roughness, not
+/// transparency).
 #[test]
 fn a_textures_backdrop_is_one_of_the_two_it_is_offered() {
     for kept in [TransparentBackground::Black, TransparentBackground::White] {
@@ -1943,10 +1957,9 @@ fn a_textures_backdrop_is_one_of_the_two_it_is_offered() {
     assert_eq!(config.dds_background, DEFAULT_DDS_BACKGROUND);
 }
 
-/// A page is offered three backdrops of the four, which is what `html_background` is
-/// written against: everything but transparency, which is not something a page is drawn
-/// over, so a file that still names it is read as the white page the setting starts at
-/// rather than left holding a value the menu beside it has no item for.
+/// `html_background` offers three backdrops, never transparency.
+/// CONTRACT: `White`, `Black`, `Checkerboard` kept; `sanitize_html_background` maps
+/// `Transparent` to `DEFAULT_HTML_BACKGROUND` (`White`).
 #[test]
 fn a_pages_backdrop_is_one_of_the_three_it_is_offered() {
     for kept in [
@@ -1979,10 +1992,10 @@ fn a_pages_backdrop_is_one_of_the_three_it_is_offered() {
     assert_eq!(config.html_background, DEFAULT_HTML_BACKGROUND);
 }
 
-/// The backdrop the band beside a zoomed picture is filled with is a key of its own for the reason a
-/// specimen's is: it is a question about the *window* rather than about the file, so the key a picture
-/// was written under is read for a picture and leaves this one where it starts — and the one backdrop a
-/// band may not be filled with is read as the one it starts at.
+/// `zoom_background` is the band on a zoomed-out pinned picture.
+/// CONTRACT: own key, default `Black` (`DEFAULT_ZOOM_BACKGROUND`); `image_background` is read
+/// for pictures only; `sanitize_zoom_background` maps `Transparent` to
+/// `DEFAULT_ZOOM_BACKGROUND` (band must be filled: layered window hit-test reads pixels).
 #[test]
 fn a_zoomed_pictures_band_is_read_from_its_own_key() {
     let mut ini = Ini::new();
@@ -2008,9 +2021,9 @@ fn a_zoomed_pictures_band_is_read_from_its_own_key() {
         "and the picture's own backdrop is read from the key of its own"
     );
 
-    // A band beside a picture is filled rather than looked through: a layered window is hit-tested by
-    // the shape of its pixels, so the one backdrop the menu has no item for is read as the one the
-    // setting starts at (see `sanitize_zoom_background`).
+    // Band is filled, not looked through: layered-window hit-test reads pixel shape, so
+    // `Transparent` is not offered and `sanitize_zoom_background` maps it to
+    // `DEFAULT_ZOOM_BACKGROUND` (`Black`).
     ini.set(
         CONFIG_SECTION,
         "zoom_background",
@@ -2019,9 +2032,9 @@ fn a_zoomed_pictures_band_is_read_from_its_own_key() {
     assert_eq!(read_file(&mut ini).zoom_background, DEFAULT_ZOOM_BACKGROUND);
 }
 
-/// A page's backdrop is a key of its own for the reason a specimen's is: the kind is one
-/// of its own, so the key a picture was written under is read for a picture and leaves
-/// this one where it starts.
+/// `html_background` is read only for HTML pages.
+/// CONTRACT: `image_background` is read for pictures only; absent `html_background` keeps
+/// `DEFAULT_HTML_BACKGROUND` (`White`).
 #[test]
 fn a_pages_backdrop_is_read_from_its_own_key() {
     let mut ini = Ini::new();
@@ -2036,8 +2049,7 @@ fn a_pages_backdrop_is_read_from_its_own_key() {
 
     assert_eq!(config.html_background, TransparentBackground::Black);
 
-    // A file that says nothing about one leaves the setting where it starts, which for a
-    // page is the page it is written on.
+    // Empty file keeps `DEFAULT_HTML_BACKGROUND` (`White`).
     let ini = Ini::new();
 
     let mut config = AppConfig::default();
@@ -2045,9 +2057,9 @@ fn a_pages_backdrop_is_read_from_its_own_key() {
     assert_eq!(config.html_background, DEFAULT_HTML_BACKGROUND);
 }
 
-/// How much a pin's caption says after the file's name is a setting of its own, read from its own
-/// key: `filename_only`, `standard` or `verbose`. A value that names none of them — or a file
-/// written before the setting existed — is read as the standard set, which is where the app starts.
+/// `pin_info_mode` chooses how much a pin caption shows.
+/// CONTRACT: `PinInfoMode` (`filename_only`, `standard` default = `DEFAULT_PIN_INFO_MODE`,
+/// `verbose`); missing or unrecognised keeps default `Standard`.
 #[test]
 fn reads_how_much_a_pin_caption_says_from_its_own_key() {
     let mut ini = Ini::new();
@@ -2079,10 +2091,18 @@ fn reads_how_much_a_pin_caption_says_from_its_own_key() {
     assert_eq!(DEFAULT_PIN_INFO_MODE, PinInfoMode::Standard);
 }
 
-/// How much a hover's chrome bar says and what chrome it wears are settings of their own,
-/// read from their own keys: `hover_info_mode`, `hover_chrome_bar`, the info panel's position
-/// and per-orientation modes, and the hand-edited `hover_chrome_transparency`. A file written
-/// before they existed starts at them.
+/// Hover chrome/verbosity settings, each read from its own key.
+/// CONTRACT: defaults `hover_info_mode` = `DEFAULT_HOVER_INFO_MODE` (`Standard`),
+/// `hover_chrome_bar` = `DEFAULT_HOVER_CHROME_BAR` (`None`), `hover_info_panel_position` =
+/// `DEFAULT_INFO_PANEL_POSITION` (`Best`), `hover_info_panel_horizontal` =
+/// `DEFAULT_INFO_PANEL_HORIZONTAL` (`SingleLine`), `hover_info_panel_vertical` =
+/// `DEFAULT_INFO_PANEL_VERTICAL` (`OneColumn`; `SingleLine` coerced via
+/// `InfoPanelMode::for_vertical`), `hover_info_panel_persist_in_pin_mode` =
+/// `DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE` (`false`), `hover_chrome_transparency`
+/// (hand-edited only, UNIT: percent 0..=100, default `25`, clamped by
+/// `sanitize_hover_chrome_transparency`). Missing/unrecognised keeps defaults; legacy
+/// `Preview Footer` mode names in `hover_chrome_bar` open as `InfoPanel` with that mode
+/// horizontal and `for_vertical()` vertical.
 #[test]
 fn reads_hover_information_from_its_own_keys() {
     assert_eq!(DEFAULT_HOVER_INFO_MODE, HoverInfoMode::Standard);
@@ -2197,8 +2217,9 @@ fn reads_hover_information_from_its_own_keys() {
     );
     assert!(!read_file(&mut ini).hover_info_panel_persist_in_pin_mode);
 
-    // A file written under the earlier `Preview Footer` name opens as the same panel on both
-    // sides, rather than falling back to `None`.
+    // Legacy `Preview Footer` mode names in `hover_chrome_bar` open as `InfoPanel`:
+    // `hover_info_panel_horizontal = mode`, `hover_info_panel_vertical = mode.for_vertical()`
+    // (`single_line` -> `one_column`).
     let mut legacy_ini = Ini::new();
     legacy_ini.set(
         CONFIG_SECTION,
@@ -2403,8 +2424,11 @@ fn the_pin_info_setting_survives_a_write_and_a_read() {
     );
 }
 
-/// Every `Info Panel` mode and position survives a write and a read, and the earlier
-/// `Preview Footer` spellings still name their modes.
+/// Every `Info Panel` mode and position round-trips; legacy `Preview Footer` spellings parse.
+/// CONTRACT: `InfoPanelMode::ALL` and `InfoPanelPosition::ALL` round-trip via
+/// `as_str`/`from_str` and `to_ini`/`read_file`; vertical writes/reads `mode.for_vertical()`
+/// (`InfoPanelMode::VERTICAL` excludes `SingleLine`); `preview_footer_*` spellings still
+/// parse; `HoverChromeBar::InfoPanel.as_str()` == `"info_panel"`.
 #[test]
 fn every_info_panel_mode_and_position_survives_a_write_and_a_read() {
     assert!(!InfoPanelMode::VERTICAL.contains(&InfoPanelMode::SingleLine));
@@ -2457,8 +2481,7 @@ fn every_info_panel_mode_and_position_survives_a_write_and_a_read() {
         assert_eq!(read_file(&mut ini).hover_info_panel_position, position);
     }
 
-    // The earlier `Preview Footer` spellings still name their modes, and the chrome style
-    // writes its own new name.
+    // Legacy `preview_footer_*` spellings still parse; `InfoPanel` writes `"info_panel"`.
     for (legacy, mode) in [
         ("preview_footer_single_line", InfoPanelMode::SingleLine),
         ("preview_footer_two_columns", InfoPanelMode::TwoColumns),

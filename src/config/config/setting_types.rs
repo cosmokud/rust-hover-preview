@@ -1,6 +1,7 @@
-//! The shapes a setting's value can take, and the word each one is written as in
-//! `config.ini`. Every enum here carries its own spelling both ways, so a setting of this
-//! kind is written and read without the file's shape knowing anything about it.
+//! Config value shapes and their `config.ini` spellings (`as_str` + `from_str`/`resolve`), so
+//! `src/config/config/ini_mapping.rs` reads and writes settings without knowing the file's
+//! shape. `PreviewType` is the exception: a gate enum mapped onto `AppConfig` bools, with no
+//! ini word of its own.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -19,23 +20,22 @@ use super::defaults::{
     MIN_BEAT_HZ,
 };
 
-/// How the preview is sized relative to the media's native pixel dimensions.
+/// How a preview is sized: a display-room fit or a percentage.
+/// UNIT: percent; `sanitize_preview_scale_percent` maps `0` -> `100` and clamps `1..=1000`.
+/// GOTCHA: the basis depends on the kind, not the variant: bitmaps (pictures, video, animated)
+/// treat a percentage as own pixels (`src/ui/preview_window/preview_scale.rs::bitmap_at_display_scale`);
+/// pages, drawings, documents, fonts, audio and models treat it as display room (`fit_reduced`
+/// in the same file); `text_scale` treats it as the work-area measure ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewScale {
-    /// Scale as large as the available display area allows.
+    /// Fit the available display room.
     FitToScreen,
-    /// Scale as large as the available display area allows, then reduced to this
-    /// share of it.
-    ///
-    /// A source that is drawn at any size it is asked for — a PDF page, an SVG
-    /// document, a page Office rendered — is laid out at fit-to-screen, because the
-    /// display's room is free quality there, and a configured percentage below `100`
-    /// is answered by reducing that size rather than ignored. A bitmap's settings
-    /// hold the same shares, where the fitted size is the bitmap's own rather than
-    /// the room's (see `bitmap_at_display_scale`), which is why this is a value the
-    /// configuration keeps and writes back as the share it names.
+    /// Display-room fit reduced to `percent` of that room.
+    /// CONTRACT: `as_str` writes `screen N`; `fit_reduced` produces it from `Percent(<100)` for
+    /// display-room kinds; bitmap scales store it as their `By Screen` menu choices.
     FitToScreenReduced(u32),
-    /// Scale by a percentage of the media's native size.
+    /// `percent` of the preview's basis — own pixels for bitmaps, display room for the
+    /// page/drawing/document/font/audio/model kinds and work-area room for text (see enum `GOTCHA`).
     Percent(u32),
 }
 
@@ -43,15 +43,19 @@ impl PreviewScale {
     pub fn as_str(self) -> String {
         match self {
             Self::FitToScreen => "fit".to_string(),
-            // The reduced fit is a scale the bitmap settings hold, and what a
-            // file would be read back as is the share it asks for.
+            // GOTCHA: writes the held `percent` unsanitized as `screen N`; `from_str`
+            // re-sanitizes through `sanitize_preview_scale_percent` (clamp `1..=1000`).
             Self::FitToScreenReduced(percent) => format!("screen {percent}"),
             Self::Percent(percent) => sanitize_preview_scale_percent(percent).to_string(),
         }
     }
 
-    /// Requested scale relative to the native size, or `None` when the preview
-    /// should use the largest scale the display area allows.
+    /// Requested scale factor, or `None` for the two fit variants.
+    /// CONTRACT: `Percent(n)` -> `Some(sanitize_preview_scale_percent(n) as f32 / 100.0)`
+    /// (UNIT: ratio, `0.01..=10.0`); `FitToScreen`/`FitToScreenReduced` -> `None` (layout uses
+    /// the fit; `fit_share` carries a reduced share). Callers: `scale_in_room`
+    /// (`src/ui/preview_window/pixels.rs`), `text_box_room` / `audio_font_scale_percent` /
+    /// `audio_box_room` (`src/ui/preview_window/dimensions.rs`).
     pub fn target_scale(self) -> Option<f32> {
         match self {
             Self::FitToScreen | Self::FitToScreenReduced(_) => None,
@@ -59,8 +63,10 @@ impl PreviewScale {
         }
     }
 
-    /// The share of the fitted size this scale asks for: `1.0` where the preview
-    /// takes the room it is given, less where it is a reduction of that room.
+    /// Fit multiplier applied after the fit scale (`src/ui/preview_window/pixels.rs::scale_in_room`).
+    /// CONTRACT: `FitToScreenReduced(n)` -> `sanitize_preview_scale_percent(n) as f32 / 100.0`
+    /// (UNIT: ratio `0.01..=10.0`; `< 1.0` for menu shares `10..=75`, may exceed `1.0` for a
+    /// hand-edited `screen >100`); every other variant -> `1.0`.
     pub fn fit_share(self) -> f32 {
         match self {
             Self::FitToScreenReduced(percent) => {
@@ -70,31 +76,29 @@ impl PreviewScale {
         }
     }
 
-    /// The scale a `config.ini` value names, or `None` for one that is neither a
-    /// percentage nor a word for the fit.
+    /// Reads a `config.ini` scale value; `None` for an unrecognised value (caller keeps held).
+    /// CONTRACT: case/space-insensitive, trailing `%` stripped; fit words (`fit`,
+    /// `fit to screen` and `-`/`_`/no-space variants) -> `FitToScreen`; `screen N` /
+    /// `N of screen` -> `FitToScreenReduced(sanitize(N))`; `N` -> `Percent(sanitize(N))` through
+    /// `sanitize_preview_scale_percent` (`0` -> `100`, clamp `1..=1000`).
     pub(crate) fn from_str(value: &str) -> Option<Self> {
         Self::from_str_with(value, sanitize_preview_scale_percent)
     }
 
-    /// The scale a sound's `config.ini` value names, or `None` for one that is
-    /// neither a percentage nor a word for the fit.
-    ///
-    /// The same words as a picture's scale are read, through the sound's own
-    /// bounds rather than the picture's: the setting is a share of the display
-    /// rather than of the file, so a hand-edited percentage past the whole
-    /// display is the whole display, and a `0` — a share of nothing — is the
-    /// share a fresh installation starts at. A value that names nothing is
-    /// `None`, which leaves the setting where the configuration already holds
-    /// it rather than guessing.
+    /// Audio-card scale reader: same word/number cascade as `from_str`, through
+    /// `sanitize_audio_scale_percent` instead of the picture bounds.
+    /// CONTRACT: `0` -> `10` (`DEFAULT_AUDIO_SCALE_PERCENT`), else clamp `1..=100` (a
+    /// hand-edited value past the whole display is the whole display); `None` leaves the held
+    /// `audio_scale`. UNIT: percent of display room
+    /// (`src/ui/preview_window/dimensions.rs::audio_box_room`).
     pub(crate) fn from_audio_str(value: &str) -> Option<Self> {
         Self::from_str_with(value, sanitize_audio_scale_percent)
     }
 
-    /// The words and the number every scale reads a `config.ini` value as:
-    /// the fit words name the whole room, and a percentage is read through
-    /// the bounds the caller's own setting holds, which is the one difference
-    /// between a picture's scale and a sound's — the cascade that turns a
-    /// written value into one of them is the same either way.
+    /// Shared `config.ini` cascade for `from_str` and `from_audio_str`.
+    /// ORDER: trim + lowercase -> strip trailing `%` and trim -> fit words; else
+    /// `reduced_fit_from_str`; else `parse::<u32>()` -> `Percent(sanitize(n))`. `sanitize` is
+    /// the only difference between picture and audio bounds.
     fn from_str_with(value: &str, sanitize: fn(u32) -> u32) -> Option<Self> {
         let normalized = value.trim().to_ascii_lowercase();
         let normalized = normalized.trim_end_matches('%').trim();
@@ -112,12 +116,9 @@ impl PreviewScale {
         }
     }
 
-    /// The reduced fit a `config.ini` value names: the share the fit is
-    /// reduced to, written around the word for the room it is a share of.
-    /// The words are as lenient as the fit's own are, and the share is
-    /// read through the bounds the caller's setting holds, which is the one
-    /// difference a picture's scale and a sound's have — the cascade that
-    /// turns a written value into one of them is the same either way.
+    /// Reads `screen N` (spaces/`-` after `screen` trimmed, `screen10` accepted) or
+    /// `N of screen` into `FitToScreenReduced(sanitize(N))`; `None` otherwise.
+    /// UNIT: percent of display room; `sanitize` is the caller setting's clamp.
     fn reduced_fit_from_str(normalized: &str, sanitize: fn(u32) -> u32) -> Option<Self> {
         let percent = normalized
             .strip_prefix("screen")
@@ -131,90 +132,93 @@ impl PreviewScale {
     }
 }
 
-/// What a PDF page — the `Ebook` kind — is drawn at unless the configuration says
-/// otherwise: the whole of the room the display has for it, which is the answer that asks
-/// for nothing in particular — the page at its own size where the display can hold it,
-/// reduced only where it cannot.
+/// PDF (`Ebook`) page scale default: `FitToScreen` = the whole display room, applied by
+/// `src/ui/preview_window/preview_scale.rs::fit_reduced`. UNIT: percent of display room (not
+/// of the page); percentages `>= 100` behave as `FitToScreen`.
 pub const DEFAULT_EBOOK_SCALE: PreviewScale = PreviewScale::FitToScreen;
-/// The same for a page of the `Document` kind, drawn by the application that owns the
-/// format or by the render engine beside it.
+/// `Document` page scale default: `FitToScreen` = the whole display room; one setting for
+/// both Document halves (app-exported page and render-engine page), applied by
+/// `src/ui/preview_window/preview_scale.rs::fit_reduced`.
 pub const DEFAULT_DOCUMENT_SCALE: PreviewScale = PreviewScale::FitToScreen;
-/// What a picture, a video and an animated picture are drawn at unless the configuration
-/// says otherwise: the size each file asks for, at the share its own setting names.
+/// Picture scale default: `Percent(100)` = the file's own pixel size.
+/// CONTRACT: covers pictures (`Images`, `Magick`) and any kind without a dedicated scale;
+/// `video_scale` and `animated_scale` have separate defaults not seeded from `preview_scale`.
 pub const DEFAULT_PREVIEW_SCALE: PreviewScale =
     PreviewScale::Percent(DEFAULT_PREVIEW_SCALE_PERCENT);
+/// Video scale default: `Percent(100)` = the film's own pixel size.
+/// CONTRACT: independent of `preview_scale` (missing `video_scale` keeps this default); a
+/// `By Screen` menu share is stored as `FitToScreenReduced`, a `By Own Size` share as `Percent`.
 pub const DEFAULT_VIDEO_SCALE: PreviewScale = PreviewScale::Percent(DEFAULT_VIDEO_SCALE_PERCENT);
+/// Animated-picture scale default: `Percent(100)` = the file's own pixel size.
+/// GOTCHA: while `animated_scale == preview_scale` the animation probe is skipped
+/// (`src/ui/preview_window/preview_scale.rs::animated_scale_for`); missing key is not seeded
+/// from `preview_scale`.
 pub const DEFAULT_ANIMATED_SCALE: PreviewScale =
     PreviewScale::Percent(DEFAULT_ANIMATED_SCALE_PERCENT);
-/// What a sound's card is drawn at unless the configuration says otherwise: a
-/// share of the room the display has for it, at the tenth the card was measured
-/// at across the files it was tried on. A card holds no bitmap of the file's own
-/// to take a share of — what it holds is laid out over the room the setting
-/// names, its height kept by the font it is set in — so the room is the whole
-/// question, as it is for the drawings and documents beside it.
+/// Sound-card scale default: `Percent(10)` = a tenth of the display room (the measured card
+/// anchor). UNIT: percent of display room, `sanitize_audio_scale_percent` (`0` -> `10`, clamp
+/// `1..=100`); menu offers 25/20/15/10/7/5 (`src/shell/tray/ids.rs::AUDIO_SCALE_CHOICES`).
+/// A card holds no file bitmap: room width is the share of the work area plus margins, font
+/// scale derives from the share, card height is content-driven
+/// (`src/ui/preview_window/dimensions.rs::audio_box_room`, `audio_font_scale_percent`).
 pub const DEFAULT_AUDIO_SCALE: PreviewScale = PreviewScale::Percent(DEFAULT_AUDIO_SCALE_PERCENT);
-/// The same for a vector drawing, at the whole of the room: a drawing is drawn at whatever
-/// size it is asked for — an SVG document by the browser that rasterizes nothing until it
-/// is told the size, a metafile by the drawing layer playing its records again — so the
-/// room the display has is free quality rather than an enlargement, and the size that asks
-/// for nothing in particular is all of it. A share below it is a size the user picked, and
-/// reduces what the room would have given rather than being ignored.
+/// Vector-drawing scale default: `FitToScreen` = the whole display room. Both halves redraw at
+/// whatever box they are asked for (SVG in WebView2, metafiles/EPS replayed by GDI), so the
+/// room is free quality; a percentage below 100 reduces the room rather than being ignored
+/// (`src/ui/preview_window/preview_scale.rs::fit_reduced`).
 pub const DEFAULT_VECTOR_SCALE: PreviewScale = PreviewScale::FitToScreen;
-/// The same for a design document, at the whole of the room: what a preview of one is made
-/// of is the picture the file keeps of the whole document, so the question the setting
-/// answers is how much of the display to give it, and the answer that asks for nothing in
-/// particular is the room the display has.
+/// Design-document scale default: `FitToScreen` = the whole display room, applied by
+/// `src/ui/preview_window/preview_scale.rs::fit_reduced`. The preview is the format's
+/// merged/flattened picture, or an engine-drawn page where one exists
+/// (`src/ui/preview_window/load.rs::load_design_preview`).
 pub const DEFAULT_DESIGN_SCALE: PreviewScale = PreviewScale::FitToScreen;
-/// The same for a model, at the whole of the room: a scene has no size of its own — the
-/// picture f3d draws of one is drawn at whatever box it is asked for — so the question the
-/// setting answers is how much of the display to give that box, and the answer that asks for
-/// nothing in particular is all of it, the way it is for a page or a drawing.
+/// 3D-model scale default: `FitToScreen` = the whole display room. A scene has no own size:
+/// the share scales the nominal 1280x800 box (`src/formats/f3d_render.rs::model_box`), applied
+/// by `src/ui/preview_window/preview_scale.rs::fit_reduced`.
 pub const DEFAULT_MODEL_SCALE: PreviewScale = PreviewScale::FitToScreen;
-/// The same for a font specimen, at the share rather than the whole of the room: a specimen
-/// is a page of text rather than a document to be studied, and half the display holds the
-/// pangram at a size that can be read at a glance.
+/// Font-specimen scale default: `Percent(50)` = half the display room; applied by
+/// `src/ui/preview_window/preview_scale.rs::fit_reduced`. UNIT: share of display room the
+/// nominal 1500x1000 specimen box
+/// (`src/readers/font_preview/specimen.rs::SPECIMEN_WIDTH`) is narrowed to; WHY 50%: a
+/// specimen is a page of text rather than a document, and half the display holds the pangram
+/// legibly at a glance.
 pub const DEFAULT_FONT_SCALE: PreviewScale = PreviewScale::Percent(DEFAULT_FONT_SCALE_PERCENT);
-/// The share of the display a text page is given before it is measured: the whole of it, like
-/// the drawing, the document and the page beside it. A text page has no size of its own to take
-/// a share of, so the setting is the room it may be measured in.
+/// Text-page scale default: `FitToScreen` = the whole work area as the measure ceiling.
+/// CONTRACT: `text_scale` is a ceiling on the room in which text is measured, not a zoom;
+/// `Percent(n)` uses `min(n / 100, 1.0)` of the work area and a page that takes less keeps
+/// its own box (`src/ui/preview_window/dimensions.rs::text_box_room`).
 pub const DEFAULT_TEXT_SCALE: PreviewScale = PreviewScale::FitToScreen;
 
-/// Which engine an Office document's page is asked of, as the tray's
-/// `Engine → Office Engine` lists it.
-///
-/// There are four choices to ask, and the choice between them is one setting: the application
-/// that owns the format, which is what a page of one has always been drawn by; the render
-/// engine beside it — an installed LibreOffice — which draws every Office document whether the
-/// application is here or not; ONLYOFFICE's Document Builder; and the ArtCraft trio as one
-/// choice, which resolves to its word-processing, spreadsheet or presentation converter by the
-/// document's family (`wordcraft-cli.exe`, `gridcraft-cli.exe`, `deckcraft-cli.exe`). What the
-/// last three are for is a machine where the application draws a page badly or not at all, or
-/// one whose user would rather every document of the kind came out of the engine they know
-/// (see `office_formats::page_engine`). The trio's members are engines in their own right —
-/// a page is always keyed by the member that drew it — where `ArtCraft` itself is only a
-/// choice and is never asked to draw anything.
+/// Which engine an Office document's page is asked of, as the tray's `Engine → Office Engine`
+/// lists it.
+/// CONTRACT: four tray choices map to this enum — `MicrosoftOffice`, `LibreOffice`,
+/// `OnlyOffice`, and `ArtCraft`; the trio members (`WordCraft`, `GridCraft`, `DeckCraft`) are
+/// real engines in their own right and `ArtCraft` is only a choice, expanded per document family
+/// (`wordcraft-cli.exe`, `gridcraft-cli.exe`, `deckcraft-cli.exe`) and never a cache key.
+/// XREF: `src/formats/office_formats.rs::page_engine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeEngine {
-    /// Word, Excel or PowerPoint, and the render engine as the fallback for a family this
-    /// machine has no application for.
+    /// Word, Excel or PowerPoint through the installed app.
+    /// CONTRACT: `reads` claims the Word/Excel/PowerPoint families (`app_for`), and
+    /// `available_for` requires the owning app installed (`app_installed`); otherwise the
+    /// fallback chain answers (default `Best`: LibreOffice next).
     MicrosoftOffice,
-    /// The render engine for every Office document, where one is installed to be asked.
+    /// The render engine for every Office document, where installed (`reads` is always true).
     LibreOffice,
-    /// ONLYOFFICE's Document Builder, which converts a document to a page through its own
-    /// `docbuilder.exe` (see `cli_office_render`).
+    /// ONLYOFFICE's Document Builder (`docbuilder.exe`); reads ONLYOFFICE's supported formats.
+    /// XREF: `src/engines/cli_office_render.rs`.
     OnlyOffice,
-    /// WordCraft's command-line converter, which writes a page with `wordcraft-cli.exe`
-    /// (see `cli_office_render`).
+    /// WordCraft CLI (`wordcraft-cli.exe`), Word family only (`reads` = `OfficeApp::Word`).
+    /// XREF: `src/engines/cli_office_render.rs`.
     WordCraft,
-    /// GridCraft's command-line converter, which writes a workbook's page with
-    /// `gridcraft-cli.exe` (see `cli_office_render`).
+    /// GridCraft CLI (`gridcraft-cli.exe`), Excel family only (`reads` = `OfficeApp::Excel`).
+    /// XREF: `src/engines/cli_office_render.rs`.
     GridCraft,
-    /// DeckCraft's command-line converter, which writes a presentation's page with
-    /// `deckcraft-cli.exe` (see `cli_office_render`).
+    /// DeckCraft CLI (`deckcraft-cli.exe`), PowerPoint family only
+    /// (`reads` = `OfficeApp::PowerPoint`). XREF: `src/engines/cli_office_render.rs`.
     DeckCraft,
-    /// The ArtCraft trio as one choice: the member for the document's family is asked
-    /// instead (see `office_formats::for_document`), so this name is a choice the tray
-    /// makes and never an engine a page is keyed by.
+    /// The ArtCraft trio as one choice: the member for the document's family is asked instead
+    /// (`src/formats/office_formats.rs::for_document`); never an engine a page is keyed by.
     ArtCraft,
 }
 
@@ -244,9 +248,9 @@ impl OfficeEngine {
         }
     }
 
-    /// Whether this engine is one of the command-line converters rather than an application
-    /// driven through its own interface. The two share a pipeline and differ only in the
-    /// program asked and the arguments it is given.
+    /// Whether this engine runs through `src/engines/cli_office_render.rs` (ONLYOFFICE and the
+    /// three ArtCraft CLIs) rather than an application interface (`MicrosoftOffice`,
+    /// `LibreOffice`). The CLI engines share one pipeline; only program name and arguments differ.
     pub fn is_cli(self) -> bool {
         matches!(
             self,
@@ -254,16 +258,14 @@ impl OfficeEngine {
         )
     }
 
-    /// Whether a hover of this engine's is a ranged first page — the first slide, sheet or
-    /// page — with the whole document converted apart for a pin (see
-    /// `document_cache::whole_engine`).
-    ///
-    /// LibreOffice and the ArtCraft trio can each be asked for one page; ONLYOFFICE's
-    /// Document Builder has no page selection to ask for, so its one conversion is both.
-    /// Microsoft Office exports one page for a hover and the whole document on pin demand
-    /// under the same `-full` name for every family (see `office_render`): its hover is not a
-    /// ranged CLI/LO conversion, so it is not listed here. `ArtCraft` is a choice rather than
-    /// an engine: neither is ranged.
+    /// Whether a hover of this engine's is a ranged first page — first slide, sheet or page —
+    /// with the whole document converted apart for a pin under the `-full` artifact name
+    /// (`src/engines/document_cache.rs::whole_engine`).
+    /// CONTRACT: true for `LibreOffice`, `WordCraft`, `GridCraft`, `DeckCraft`; false for
+    /// `OnlyOffice` (no page selection, so its one conversion is both hover and whole),
+    /// `MicrosoftOffice` (exports a hover page, and a pin-demand whole doc under the same
+    /// `-full` key for all families; see `src/engines/office_render.rs`), and `ArtCraft` (a
+    /// choice, never asked directly).
     pub(crate) fn ranges_hover(self) -> bool {
         matches!(
             self,
@@ -271,9 +273,12 @@ impl OfficeEngine {
         )
     }
 
-    /// The engine a `config.ini` value names, or `None` for one that is neither: a value the
-    /// app cannot read leaves the setting where it is, and the file is written back with the
-    /// value the app is actually using (see `differs`).
+    /// The engine a `config.ini` value names, or `None` for an unrecognised value: the held
+    /// setting stays and `differs` rewrites the file with the value actually in use
+    /// (`src/config/config/ini_mapping.rs::differs`).
+    /// GOTCHA: `wordcraft` parses as `WordCraft` here; `reset_unavailable_choices`
+    /// (`src/formats/office_formats.rs`) migrates a stored `WordCraft` choice to `ArtCraft` at
+    /// load/reload.
     pub(crate) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "microsoft_office" | "microsoft office" | "msoffice" | "office" => {
@@ -290,27 +295,26 @@ impl OfficeEngine {
     }
 }
 
-/// Which engine is asked when the chosen Office engine cannot read a document, as the tray's
+/// Fallback asked when the chosen Office engine cannot read a document, as the tray's
 /// `Engine → Office Engine → Fallback` lists it.
-///
-/// `Best` is the machine's own answer: Microsoft Office first, then LibreOffice, then
-/// ONLYOFFICE and the ArtCraft trio's members, each skipped where it is not installed. The
-/// others name one engine plainly — `ArtCraft` being the trio as one choice, expanded to
-/// the member for the document's family wherever it stands in the chain, exactly as it is
-/// when the trio is the chosen engine (see `office_formats::for_document`). The fallback
-/// is only reached for a document the engine in front of it does not read at all (see
-/// `office_formats::for_document`), not for one it reads and then fails on.
+/// CONTRACT: `Best` = chain of Microsoft Office, LibreOffice, ONLYOFFICE, WordCraft, GridCraft,
+/// DeckCraft (chosen engine first, deduped); a named variant adds only its engine, with
+/// `ArtCraft` expanded per document family. A candidate is skipped when it does not read the
+/// document or is not installed; if the whole chain is unavailable,
+/// `src/formats/office_formats.rs::for_document` returns Microsoft Office when the family's app
+/// is installed, else LibreOffice. GOTCHA: fallback only covers an engine that cannot read the
+/// format, not one that reads it and then fails to render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeFallback {
-    /// The first engine this machine has, in the order the app prefers them.
+    /// Walk all engines in app order: Microsoft Office, LibreOffice, ONLYOFFICE, WordCraft,
+    /// GridCraft, DeckCraft.
     Best,
     MicrosoftOffice,
     LibreOffice,
     OnlyOffice,
-    /// The ArtCraft trio as one fallback choice: the member for the document's family is
-    /// asked instead (see `office_formats::for_document`), so a workbook falls back to
-    /// GridCraft and a presentation to DeckCraft, not only a word-processing document to
-    /// WordCraft as the fallback this replaces did.
+    /// ArtCraft trio as one fallback choice: expanded to the family member
+    /// (`src/formats/office_formats.rs::for_document`), so workbooks fall back to GridCraft and
+    /// decks to DeckCraft — not WordCraft alone as the legacy value did.
     ArtCraft,
 }
 
@@ -356,9 +360,9 @@ impl OfficeFallback {
             }
             "libreoffice" | "libre" | "soffice" => Some(Self::LibreOffice),
             "onlyoffice" | "only office" => Some(Self::OnlyOffice),
-            // A member's name alone is the trio choice now, as an old `wordcraft` value
-            // is read for `office_engine`: the fallback this replaces named WordCraft
-            // alone, so a workbook or a deck falling back found no engine at all.
+            // GOTCHA: legacy WordCraft-only fallback and the other member names all map to
+            // `ArtCraft`; expansion per family happens in `for_document` (the old
+            // WordCraft-only fallback left workbooks and decks with no engine).
             "artcraft" | "art craft" | "wordcraft" | "word craft" | "gridcraft" | "grid craft"
             | "deckcraft" | "deck craft" => Some(Self::ArtCraft),
             _ => None,
@@ -366,29 +370,28 @@ impl OfficeFallback {
     }
 }
 
-/// Which engine plays a video, as the tray's `Engine -> Select Engine -> Video` lists it.
-///
-/// `Best` is the machine's own answer and the default: mpv wherever it is installed, and
-/// otherwise `Hybrid` where FFmpeg is and `Native` where it is not (see
-/// `video_hw::resolve_video_engine`). The other four name one engine each — mpv, a player of its
-/// own; the media engine Windows has; FFmpeg's `ffplay` — or, `Hybrid`, a rule between two of
-/// them, whatever the machine would have preferred.
+/// Which engine plays a video, as the tray's `Engine → Video Engine` lists it.
+/// CONTRACT: `Best` (default) = mpv if installed, else the `Hybrid` size rule (FFmpeg for a
+/// film `> VIDEO_FFMPEG_ABOVE_PIXELS` or unmeasured, Native otherwise). The other four name
+/// one engine or rule: mpv (own window), the Windows media engine (this window's frame),
+/// FFmpeg's `ffplay` (own window), or `Hybrid` (size rule regardless of mpv).
+/// XREF: `src/ui/preview_window/video_hw.rs::resolve_video_engine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoEngine {
-    /// The best engine this machine has for the file.
+    /// The best engine this machine has for the file (mpv, else the `Hybrid` rule).
     Best,
-    /// mpv, in a window of its own: a player of its own rather than a part of FFmpeg's, preferred
-    /// to both of the others wherever it is installed.
+    /// mpv in a window of its own; preferred over both other engines in `Best` wherever
+    /// installed.
     Mpv,
     /// The media engine Windows has, drawn into this window's own frame.
     Native,
-    /// FFmpeg's `ffplay`, in a window of its own.
+    /// FFmpeg's `ffplay` in a window of its own.
     Ffmpeg,
-    /// The media engine for a film small enough to draw here and FFmpeg's player for a larger one:
-    /// drawing a big film through this window costs more than handing it to a player, and drawing
-    /// a small one costs less. What divides the two is `VIDEO_FFMPEG_ABOVE_PIXELS` total pixels,
-    /// and a film nobody measured is handed over as well, because it is the probe that would have
-    /// weighed it that could not read it (see `video_hw::resolve_video_engine`).
+    /// Size rule between Native and FFmpeg (mpv never involved, even if installed): Native for
+    /// a film at or below `VIDEO_FFMPEG_ABOVE_PIXELS` total pixels, FFmpeg for a larger or
+    /// unmeasured film (a film the probe could not weigh is handed over).
+    /// WHY: drawing a big film in this window costs more than handing it to a player.
+    /// XREF: `src/ui/preview_window/video_hw.rs::resolve_video_engine`.
     Hybrid,
 }
 
@@ -403,11 +406,9 @@ impl VideoEngine {
         }
     }
 
-    /// Whether this machine has the engine this choice names, which is what a tray row is greyed on
-    /// and what a choice is put back to `Best` for at a start. `Best` is always here — it is the
-    /// app's own answer rather than a named player — and `Native` is the engine Windows ships;
-    /// `Ffmpeg` and `Hybrid` need `ffplay`, and `Mpv` needs `mpv` (see
-    /// `video_hw::resolve_video_engine`).
+    /// Whether this machine has the engine this choice names, read through the live config
+    /// lock. `Best` and `Native` are always available; `Ffmpeg`/`Hybrid` need `ffplay`, `Mpv`
+    /// needs `mpv`. Callers holding `&AppConfig` must use `installed_in` (see below).
     pub(crate) fn installed(self) -> bool {
         match self {
             Self::Best | Self::Native => true,
@@ -416,11 +417,12 @@ impl VideoEngine {
         }
     }
 
-    /// Whether this machine has the engine this choice names under `config` — the picked
-    /// `mpv.exe` or FFmpeg folder where one is set, the detected installations otherwise —
-    /// asked of the configuration in hand rather than of the lock behind it, for the reason
-    /// `OfficeEngine::installed_in` is: a caller holding the configuration (the walk that
-    /// puts an unavailable choice back at a reload) would deadlock on [`installed`].
+    /// Whether this machine has the engine this choice names under `config`: picked
+    /// `mpv.exe`/FFmpeg folder if it holds the player, detected installs otherwise.
+    /// WHY not [`installed`]: callers holding the config (tray row grey-out, and
+    /// `reset_engine_choices` at start/reload) would deadlock re-locking `CONFIG` on the same
+    /// thread. XREF: `src/formats/office_formats.rs::OfficeEngine::installed_in`.
+    /// INVARIANT: never locks `CONFIG`.
     pub(crate) fn installed_in(self, config: &AppConfig) -> bool {
         match self {
             Self::Best | Self::Native => true,
@@ -429,8 +431,8 @@ impl VideoEngine {
         }
     }
 
-    /// The engine a `config.ini` value names, or `None` for one that names no player: a value
-    /// the app cannot read leaves the setting where it is (see `OfficeEngine::from_str`).
+    /// The engine a `config.ini` value names, or `None` for an unrecognised value (held setting
+    /// stays; see `OfficeEngine::from_str`).
     pub(crate) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "best" | "auto" | "default" => Some(Self::Best),
@@ -445,31 +447,27 @@ impl VideoEngine {
     }
 }
 
-/// How long an engine that is kept warm between documents is kept.
-///
-/// Three settings are one shape: the Office engines — Microsoft Office and LibreOffice,
-/// kept under the one `office_engine_idle` — the WebView2 engine that draws SVG documents,
-/// which is a browser process, and mpv. Each is kept for a while after the last document
-/// and then let go, each may be kept for the life of the app, and each takes the same words
-/// in `config.ini`.
+/// How long a kept-warm engine is held after its last document.
+/// CONTRACT: one shape for five settings — `office_engine_idle` (Microsoft Office +
+/// LibreOffice), `webview_idle` (WebView2: SVG, fonts, HTML), `webview_pdf_idle` (pinned
+/// Full-Mode PDF browser env), `video_engine_idle` (resident mpv), `f3d_idle` (warm f3d
+/// viewer). INI words: `away`/`until_away`/`until away`/`afk`;
+/// `indefinite`/`indefinitely`/`forever`/`always`; or seconds (clamped
+/// `<= MAX_OFFICE_ENGINE_IDLE_SECS`, 86400).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineIdle {
-    /// Kept while the user is at the keyboard, and let go once the run has gone
-    /// `afk_timer_seconds` without hover, preview or pin activity: what an older build said with
-    /// its `Persistent` toggle off and its TTL ignored, said in one list rather than two controls
-    /// (see `app::afk`).
+    /// Kept while the user is active; let go when the run has gone `afk_timer_seconds` without
+    /// hover/preview/pin activity OR the engine itself has idled that long.
+    /// CONTRACT: `src/app/afk.rs::engine_is_idle` checks both clocks; `has_expired` checks only
+    /// the run clock. Legacy `*_persistent=false` maps here (`engine_idle_from_ini`).
     Away,
-    /// Kept for this many seconds after the family's last page, `0` included: an
-    /// engine let go as soon as it has drawn one.
+    /// Kept for this many seconds after the engine's last page; `0` lets go as soon as a page
+    /// has been drawn. UNIT: seconds; clamped `<= 86400`.
     Seconds(u64),
-    /// Kept for as long as the app runs.
-    ///
-    /// An engine that is never let go is never left holding what a render did to
-    /// it either. The automation settings a render needs are taken and put back
-    /// around each render rather than held for the engine's life (see
-    /// `office_render`), so what an indefinite setting keeps is a process that is
-    /// doing nothing this app's business — which is what makes it safe to keep an
-    /// instance that is the user's own Word or Excel.
+    /// Kept for the app's lifetime (never expires).
+    /// WHY safe to keep the user's own Word/Excel: automation settings a render needs are taken
+    /// and restored around each render (`src/engines/office_render.rs`), so an idle engine holds
+    /// nothing from a render.
     Indefinite,
 }
 
@@ -495,13 +493,12 @@ impl EngineIdle {
         }
     }
 
-    /// Whether an engine that has gone `idle_for` without drawing a page has been
-    /// idle long enough to be let go.
-    ///
-    /// `Away` is the one value an idle time does not answer: what bounds that engine is the
-    /// away timer, the time since the run's last hover, preview or pin activity, which every
-    /// process reads from the run's own facts (see `app::afk`). An engine that is kept for the
-    /// life of the app never has.
+    /// Whether an engine idle for `idle_for` has been kept as long as this setting allows.
+    /// CONTRACT: `Away` ignores `idle_for` and returns `src/app/afk.rs::the_run_is_away()`
+    /// (the run's `LAST_ACTIVITY_TICK_MS` vs `afk_timer_seconds`); `Seconds(n)` -> `idle_for >=
+    /// n s`; `Indefinite` -> false.
+    /// GOTCHA: production reaping uses `src/app/afk.rs::engine_is_idle`, which adds a per-engine
+    /// cap (`idle_for >= afk_timer_seconds`) to `Away`; this method does not.
     pub fn has_expired(self, idle_for: Duration) -> bool {
         match self {
             Self::Away => crate::app::afk::the_run_is_away(),
@@ -511,23 +508,32 @@ impl EngineIdle {
     }
 }
 
+/// UNIT: seconds; clamps to `MAX_OFFICE_ENGINE_IDLE_SECS` (86400 = 1 day).
 fn sanitize_engine_idle_secs(seconds: u64) -> u64 {
     seconds.min(MAX_OFFICE_ENGINE_IDLE_SECS)
 }
 
-/// The away time a hand-edited `afk_timer_seconds` is read through, so that a number past
-/// what the menu offers is brought to the ceiling rather than taken as it is. `0` is left
-/// alone: the menu does not offer it either, and an engine let go the moment the activity
-/// clock starts is a setting someone may mean.
+/// UNIT: seconds; clamps hand-edited `afk_timer_seconds` to `MAX_AFK_TIMER_SECS` (86400).
+/// `0` is kept: though the menu does not offer it, it means "go away as soon as the activity
+/// clock starts" and is an intentional setting.
 pub(super) fn sanitize_afk_timer_secs(seconds: u64) -> u64 {
     seconds.min(MAX_AFK_TIMER_SECS)
 }
 
+/// Backdrop a preview is composited over (or, for engine-drawn kinds, given as page
+/// background). CONTRACT: `as_str`/`from_str` are the lowercase spelling; each setting offers
+/// a subset in the tray (`src/shell/tray/ids.rs::BACKGROUND_CHOICES`,
+/// `HTML_BACKGROUND_CHOICES`, `DDS_BACKGROUND_CHOICES`, `ZOOM_BACKGROUND_CHOICES`) and its
+/// `sanitize_*_background` maps unoffered values back to the setting's default.
+/// GOTCHA: `Transparent` leaves the layered window hit-through where pixels are unpainted; it
+/// is never offered for the zoom band or `.dds` textures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransparentBackground {
+    /// Let the desktop show through (unpainted pixels are click-through on layered windows).
     Transparent,
     Black,
     White,
+    /// Alpha shown as grey squares — the backdrop that reads as "nothing here".
     Checkerboard,
 }
 
@@ -552,74 +558,54 @@ impl TransparentBackground {
     }
 }
 
-/// What a picture is drawn over unless the configuration says otherwise — and with it
-/// every other preview this app draws rather than one a page is handed to it: a PDF page,
-/// a painted text frame, a page Office rendered, a design document's own picture.
-///
-/// A checkerboard, which is how transparency is shown wherever it is shown at all: what a
-/// picture's alpha channel leaves unpainted is the pixels under the picture, and the
-/// squares are the answer that cannot be taken for part of the picture the way black can.
+/// `Backdrop::Image` default — checkerboard, the alpha-as-squares backdrop.
+/// CONTRACT: covers pictures, Magick PNGs, videos, audio cards, models, PDF/comic pages, text
+/// frames/listings and Office/document pages (`src/formats/routing.rs::backdrop_of`). Exceptions
+/// with their own setting: `.dds` (`DEFAULT_DDS_BACKGROUND`), design
+/// (`DEFAULT_DESIGN_BACKGROUND`), vector (`DEFAULT_VECTOR_BACKGROUND`), fonts
+/// (`DEFAULT_FONT_BACKGROUND`), HTML (`DEFAULT_HTML_BACKGROUND`).
+/// WHY squares: alpha shown as squares cannot be mistaken for part of the picture as black can.
 pub const DEFAULT_IMAGE_BACKGROUND: TransparentBackground = TransparentBackground::Checkerboard;
 
-/// What the band beside a zoomed picture is filled with: black, the page that band starts
-/// at.
-///
-/// The band is what a picture a hand has carried off its window leaves behind it, and it is
-/// a page rather than a hole: the window it is filled in is layered and hit-tested by the
-/// shape of its pixels, so a band left transparent is a band the hand clicks through to
-/// whatever stands under the window. Black is where the setting starts because the band is
-/// the frame around a picture rather than a page to read one against — the squares a picture
-/// is normally drawn over are how a file's alpha is shown, which is the file's question and
-/// not this band's (see `zoom_background`).
+/// Zoom-band backdrop default: `Black` (never transparent).
+/// CONTRACT: read only for a pinned picture that is zoomed past its window AND has no
+/// transparent pixel (`src/ui/preview_window/pin_model.rs::pinned_band_backdrop`); a picture
+/// with any transparency keeps its kind's backdrop instead (Transparent included). A band left
+/// transparent would be click-through: the layered window is hit-tested by pixel shape.
+/// WHY separate from `image_background`: the band is window chrome, not the file's alpha
+/// question. Menu: `Image → Pin Mode → Zoom Background`; values `Black`, `White`, `Checkerboard`.
 pub const DEFAULT_ZOOM_BACKGROUND: TransparentBackground = TransparentBackground::Black;
 
-/// The same for a vector drawing — an SVG document the browser draws, or a metafile the
-/// drawing layer replays.
-///
-/// The squares again, and for the reason above with a document's own twist: a drawing
-/// says nothing about the sheet under it, and the page a browser is handed can only be
-/// given a colour (see `webview_preview::frame_page`), so a backdrop that reads as
-/// *nothing here* is the one that keeps an unpainted region from looking painted black.
+/// `Backdrop::Vector` default: checkerboard, for SVG (WebView2) and metafile/EPS (GDI replay)
+/// drawings. A drawing brings no page of its own; WebView2 accepts only a colour, so the
+/// wrapper page paints the squares itself
+/// (`src/engines/webview_preview/pages.rs::frame_page`), keeping unpainted areas from looking
+/// painted black.
 pub const DEFAULT_VECTOR_BACKGROUND: TransparentBackground = TransparentBackground::Checkerboard;
 
-/// What a font specimen is drawn over: white, which is the page a specimen is written on
-/// rather than a backdrop behind one.
-///
-/// A specimen is this app's own page with a font's glyphs on it, and the ink is picked for
-/// the page it is written on — light on black, dark on white and on the squares (see
-/// `webview_preview::font_page`) — so what is behind the text is a page's colour rather
-/// than a transparency to be shown.
+/// `Backdrop::Font` default: `White` — a page a specimen is written on, not a transparency
+/// backdrop. Ink follows the page (`src/engines/webview_preview/pages.rs::specimen_ink`):
+/// dark on white/checkerboard, light on black, light with shadow on transparent.
 pub const DEFAULT_FONT_BACKGROUND: TransparentBackground = TransparentBackground::White;
 
-/// What a `.dds` texture is drawn over: white.
-///
-/// The two backdrops that show what stands behind a preview are not offered for a texture
-/// at all, and this is where the setting starts instead: a texture's alpha channel is as
-/// often a mask, a height or a roughness as it is transparency (see `dds_image`), so what
-/// is drawn behind one is a page to read the channels against rather than a hole to look
-/// through.
+/// `Backdrop::Dds` default: `White`. Texture alpha is often a mask, height, roughness or an
+/// unfilled channel rather than transparency (`src/readers/dds_image.rs`), so a texture is
+/// drawn over a page, not a hole. Menu offers only `Black`/`White`; `Transparent` and
+/// `Checkerboard` sanitize to this (`sanitize_dds_background`).
 pub const DEFAULT_DDS_BACKGROUND: TransparentBackground = TransparentBackground::White;
 
-/// What a design document is drawn over: the squares, for the reason a picture's is —
-/// what a document is previewed from is the picture the file keeps of the whole thing, and
-/// that picture's transparency is the document's own.
+/// `Backdrop::Design` default: checkerboard — a design preview is the file's merged/flattened
+/// picture (or an engine page), and its transparency is the document's own, as a picture's is.
 pub const DEFAULT_DESIGN_BACKGROUND: TransparentBackground = TransparentBackground::Checkerboard;
 
-/// What a page of HTML is drawn over: white, which is the page a page is written on rather
-/// than a backdrop behind one.
-///
-/// A document the browser is handed is a page already — it brings its own markup, its own
-/// stylesheet and its own idea of what a heading looks like — so what is behind it is
-/// something to read it against, and white is where the setting starts. The two backdrops
-/// that show what stands behind a preview are the two a page has no use for, so rather than
-/// offering transparency the menu offers the page black, the page white and the squares the
-/// picture half keeps.
+/// `Backdrop::Html` default: `White`. An HTML page brings its own markup/styles; what is
+/// behind it is only something to read it against. Menu offers `White`, `Black`,
+/// `Checkerboard` (`src/shell/tray/ids.rs::HTML_BACKGROUND_CHOICES`); `Transparent` is never
+/// offered and sanitizes to `White`.
 pub const DEFAULT_HTML_BACKGROUND: TransparentBackground = TransparentBackground::White;
 
-/// The backdrop a texture is drawn over, as the setting keeps it: either of the two a
-/// texture is offered, and the default for anything else — a `transparent` or a
-/// `checkerboard` a file still holds from when the texture's half of the `Background`
-/// submenu listed the same four backdrops as every other half.
+/// Clamps `dds_background`: `Black`/`White` kept; `Transparent`/`Checkerboard` (unoffered,
+/// e.g. legacy or hand-edited) -> `DEFAULT_DDS_BACKGROUND` (`White`).
 pub fn sanitize_dds_background(background: TransparentBackground) -> TransparentBackground {
     match background {
         TransparentBackground::Black | TransparentBackground::White => background,
@@ -629,10 +615,8 @@ pub fn sanitize_dds_background(background: TransparentBackground) -> Transparent
     }
 }
 
-/// The backdrop a page is drawn over, as the setting keeps it: the two pages a preview can
-/// be read against and the squares beside them, and the default for the one that is not
-/// offered — a `transparent` a hand-edited `config.ini` still holds from when a page was
-/// drawn over the vector half's setting, and which is not something a page is offered.
+/// Clamps `html_background`: `Black`/`White`/`Checkerboard` kept; `Transparent` (unoffered,
+/// e.g. a hand-edited or legacy `config.ini` value) -> `DEFAULT_HTML_BACKGROUND` (`White`).
 pub fn sanitize_html_background(background: TransparentBackground) -> TransparentBackground {
     match background {
         TransparentBackground::Black
@@ -642,11 +626,9 @@ pub fn sanitize_html_background(background: TransparentBackground) -> Transparen
     }
 }
 
-/// The backdrop the band beside a zoomed picture is filled with, as the setting keeps it:
-/// the three backdrops a band can be filled with, and the default for the one that is not
-/// offered — a `transparent` a hand-edited `config.ini` names, which is not something the
-/// menu beside it has an item for because what fills a band beside a picture is never a
-/// hole in the desktop (see `ZOOM_BACKGROUND_CHOICES`).
+/// Clamps `zoom_background`: `Black`/`White`/`Checkerboard` kept; `Transparent` (not offered —
+/// a zoomed opaque band must not be click-through) -> `DEFAULT_ZOOM_BACKGROUND` (`Black`).
+/// XREF: `src/shell/tray/ids.rs::ZOOM_BACKGROUND_CHOICES`.
 pub fn sanitize_zoom_background(background: TransparentBackground) -> TransparentBackground {
     match background {
         TransparentBackground::Black
@@ -656,25 +638,26 @@ pub fn sanitize_zoom_background(background: TransparentBackground) -> Transparen
     }
 }
 
-/// The marker a theme from the `theme` folder is written after in `config.ini`.
-///
-/// It is what keeps a file named after a bundled theme apart from the bundled
-/// theme of that name: `light.tmTheme` in the folder is `custom:light`, while
-/// `light` on its own is Atom One Light however many files the folder holds.
+/// `config.ini` prefix separating a `theme` folder file from a bundled theme name:
+/// `custom:light` = file `light.tmTheme`, plain `light` = Atom One Light regardless of folder
+/// contents (`TextTheme::resolve` checks this prefix before built-in names).
 const CUSTOM_THEME_PREFIX: &str = "custom:";
 
-/// Names already interned for [`TextTheme::custom`], so one file name is one
-/// `&'static str` however many times a menu or a configuration read hands it over.
+/// Interned names backing [`TextTheme::custom`]: one `&'static str` per distinct name.
+/// GOTCHA: entries are `Box::leak`ed and live for the process (bounded by distinct theme
+/// names); without interning every menu/reload read would leak another copy.
 static CUSTOM_THEME_NAMES: Lazy<Mutex<HashSet<&'static str>>> =
     Lazy::new(|| Mutex::new(HashSet::new()));
 
+/// Syntax theme for painted text previews and pin chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextTheme {
-    /// Atom One Light.
+    /// Bundled Atom One Light (`light`).
     Light,
-    /// One Dark Pro.
+    /// Bundled One Dark Pro (`dark`).
     Dark,
-    /// A `.tmTheme` file in the `theme` folder, by the name it is listed under.
+    /// A `.tmTheme` file in the `theme` folder, by its on-disk stem; construct via
+    /// `TextTheme::custom` to intern the name.
     Custom(&'static str),
 }
 
@@ -688,12 +671,11 @@ impl TextTheme {
         }
     }
 
-    /// The theme a file of that name in the `theme` folder is, interned so that it
-    /// can live in a value the rest of the app copies around.
-    ///
-    /// The folder is listed and `config.ini` is read back whenever either changes,
-    /// and both hand a name over again each time; interning is what keeps the same
-    /// theme one value rather than a fresh string per reading.
+    /// Interns `name` and returns `Custom(&'static str)` for it (same pointer for the same
+    /// name). WHY: menus and config reloads re-resolve names and `Box::leak` is
+    /// process-lifetime, so unlimited fresh strings would leak. GOTCHA: does not check the
+    /// folder; caller passes the folder-resolved name or the as-written name for a missing file.
+    /// Poisoned `CUSTOM_THEME_NAMES` lock is recovered via `into_inner`.
     pub fn custom(name: &str) -> Self {
         let mut names = match CUSTOM_THEME_NAMES.lock() {
             Ok(names) => names,
@@ -716,14 +698,12 @@ impl TextTheme {
         }
     }
 
-    /// The theme a `config.ini` value names, if this machine has one.
-    ///
-    /// Three spellings, in the order they are read: a name the tray wrote for a
-    /// file (`custom:atom-one-light`), the name of a bundled theme — `light`,
-    /// `dark`, and the long spellings accepted as ever — and a file in the `theme`
-    /// folder written by hand without the marker, its extension optional. A value
-    /// that is none of those leaves the theme as it was, which is what puts the
-    /// default back when a selection stops making sense.
+    /// Resolves a `config.ini` `theme` value; `None` means caller keeps the held theme.
+    /// ORDER: (1) `custom:<name>` — trimmed; empty name -> `None`; non-empty is folder-resolved
+    /// via `src/config/theme_files.rs::find` or kept as written so a missing file's choice
+    /// survives -> `Some(Custom)`; (2) bundled names via `from_str` (`light`/`atom one light`/
+    /// `atom-one-light`, `dark`/`one dark pro`/`one-dark-pro`); (3) `theme_files::find(value)`
+    /// (optional `.tmTheme`, case-insensitive) -> `Some(Custom)`; else `None`.
     pub(super) fn resolve(value: &str) -> Option<Self> {
         let value = value.trim();
 
@@ -733,10 +713,8 @@ impl TextTheme {
                 return None;
             }
 
-            // A file the folder holds under another spelling is still that file,
-            // and the menu lists the spelling the folder uses; a name it does not
-            // hold is kept as written, so the choice survives a file that is
-            // missing for the moment.
+            // Folder spelling wins (the menu lists it); an unknown name is kept as written so
+            // the choice survives a temporarily missing file.
             let name = theme_files::find(name).unwrap_or_else(|| name.to_string());
             return Some(Self::custom(&name));
         }
@@ -749,11 +727,13 @@ impl TextTheme {
     }
 }
 
-/// How a Markdown file is laid out: the document it describes, or the markup
-/// itself with the Markdown syntax highlighted like any other source file.
+/// How a Markdown file is laid out in the painted text preview
+/// (`src/text/text_preview/document.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MarkdownMode {
+    /// Render the Markdown document structure (headings, lists, emphasis); default.
     Rendered,
+    /// Show the markup itself with syntax highlighting, like any other source file.
     Source,
 }
 
@@ -774,107 +754,97 @@ impl MarkdownMode {
     }
 }
 
-/// A kind of preview, as the tray's `Preview Types` submenu lists them.
-///
-/// A gate is not a file list: it says whether previews of that kind may be shown
-/// at all, and the lists that decide *which* files of that kind are previewed are
-/// left untouched by it, so switching a kind off and back on restores exactly
-/// what was configured.
-///
-/// The last four kinds are not rows of that submenu, because what they name is a rendering
-/// path rather than something a user asks for: a document an installed engine draws, a
-/// picture an installed converter develops, an archive an installed listing engine reads, and a
-/// book an installed ebook engine converts. Each is the same preview as the kind it belongs to — a
-/// page, a picture, a page of contents, a book — and is switched by that kind's gate.
+/// A kind of preview (`Preview Types` gate).
+/// CONTRACT: a gate is not a file list — it only controls whether previews of the kind may be
+/// shown; extension lists are untouched, so off then on restores the previous configuration.
+/// GOTCHA: `Libre`, `Magick`, `Peazip`, `Calibre` (last four variants) have no `Preview Types`
+/// row: each is the engine-drawn half of a base kind (page, picture, listing, book) and shares
+/// that kind's gate (`enabled_in`). Rows listed by the submenu (`src/shell/tray/menus.rs`):
+/// Images, Videos, Audio, Text, Ebook, Archives, Document, Vector, Fonts, Design, Models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreviewType {
     Images,
     Videos,
-    /// Sound files: what this app plays rather than draws, previewed as a card of what the
-    /// file holds with the sound behind it — played by the media engine Windows has where its
-    /// decoders reach the format and by FFmpeg's player where they do not, both of which are
-    /// the machine's answer rather than the user's. See `audio_formats` for what is listed,
-    /// `audio_track` for the probe, and `audio_preview` for the card.
+    /// Sound files: an audio card with playback behind it; played by the Windows media engine
+    /// where its registered decoders handle the format, by FFmpeg's `ffplay` otherwise — a
+    /// per-file machine answer, not a user choice. XREF: `src/formats/audio_formats.rs` (list),
+    /// `src/readers/audio_track.rs` (probe/player pick), `src/text/audio_preview.rs` (card).
     Audio,
     Text,
-    /// PDF pages: the one kind this app draws as a page with a reader of its own rather than
-    /// by handing the file to an engine, a decoder or the drawing layer. See `pdf_preview`.
+    /// PDF pages and comic containers (`DEFAULT_EBOOK_EXTENSIONS`): read and drawn here, not by
+    /// an engine — PDF via Windows.Data.Pdf (`src/readers/pdf_preview.rs`), comics as a decoded
+    /// first plate (`src/readers/comic_preview.rs`). `Calibre` is the engine half of this gate.
     Ebook,
     Archives,
-    /// Documents previewed as a page — the words of an Office document, and the drawings and
-    /// older formats an installed render engine draws. Which of the two draws a file is
-    /// answered by the machine rather than by the user; see `office_formats::page_engine`.
+    /// Office documents (Word/Excel/PowerPoint, `DEFAULT_OFFICE_EXTENSIONS`), previewed as a
+    /// page by the owning app or an installed engine. GOTCHA: the engine is not machine-only —
+    /// `office_engine` + `office_fallback` choose it, then per-document readability/availability
+    /// decides (`src/formats/office_formats.rs::page_engine`, `for_document`). `Libre` is its
+    /// engine-drawn half.
     Document,
-    /// Font files, the second kind the browser draws rather than a decoder: a specimen is
-    /// a page of this app's own with the font in it, so a machine without the engine has no
-    /// font preview either, and a user who wants none of them has this switch.
+    /// Font files: a specimen page this app builds and WebView2 draws (`WebPage::FontSpecimen`),
+    /// one of three browser-drawn kinds (Vector SVG, Fonts, HTML pages while `render_html`).
+    /// No WebView2 runtime -> no font preview (`Reader::WebView2` unavailable); gate
+    /// `font_preview_enabled`. XREF: `src/engines/webview_preview/pages.rs::font_page`,
+    /// `src/readers/font_preview/specimen.rs::SPECIMEN_WIDTH`.
     Fonts,
-    /// Design documents and projects, previewed from the picture their own format keeps
-    /// of the whole document rather than from their layers: a user who wants none of
-    /// them has this switch, which is not the switch for pictures even though the
-    /// preview is one.
+    /// Design documents and projects, previewed from the format's merged/flattened picture (or
+    /// an engine-drawn page when present; `src/ui/preview_window/load.rs::load_design_preview`)
+    /// rather than from layers. Own gate (`design_preview_enabled`), own backdrop
+    /// (`design_background`), own scale — not the picture gate even though the preview is one.
     Design,
-    /// Vector drawings — SVG documents, Windows' metafiles, and the preview an
-    /// encapsulated PostScript file carries — drawn rather than decoded: an SVG by the
-    /// browser engine, the rest by the drawing layer, and none of them by a decoder the
-    /// way a picture is, which is why a drawing is sharp at any size the display has.
-    ///
-    /// SVG is the one kind in this list that is also an entry of the image list — a
-    /// `.svg` is a picture's name to every list that reads names — and what draws one is
-    /// not a decoder but an engine, so its switch is this one rather than the switch for
-    /// pictures; see `svg_preview`.
+    /// Vector drawings — SVG documents, Windows metafiles (EMF/WMF), and the preview an EPS
+    /// file carries — drawn rather than decoded: SVG by WebView2
+    /// (`src/engines/webview_preview/pages.rs::frame_page`), the rest by GDI drawing-layer
+    /// replay (`NativeJob::Metafile`), so sharp at any requested size.
+    /// GOTCHA: SVG/SVGZ live in `DEFAULT_VECTOR_EXTENSIONS`, not the image list, since their
+    /// switch is this one; an `svg` a user adds to the image list is still claimed as `Vector`
+    /// (`src/formats/routing.rs::claim_images`). XREF: `src/readers/svg_preview.rs`.
     Vector,
-    /// Three-dimensional models, drawn by an installed f3d rather than by anything here: a mesh, a
-    /// CAD exchange document, a point cloud, a scientific dataset — what such a file holds is a
-    /// scene, and nothing about one can be decoded into a frame without a renderer. It is the one
-    /// kind whose only reader is an engine, which is why it is a kind rather than a half of
-    /// another: the switch over it is its own, and a row of its own under `Preview Types` is that
-    /// switch. See `DEFAULT_F3D_EXTENSIONS` for what is listed and `f3d_render` for how one is
-    /// drawn.
+    /// 3D models — meshes, CAD exchanges, point clouds, scientific datasets — drawn only by an
+    /// installed f3d: a scene cannot be decoded to a frame without a renderer, so this is the
+    /// one whole kind whose only reader is an engine (`Reader::F3d`). Own switch
+    /// (`f3d_preview_enabled`) and own `Preview Types → 3D` row. XREF:
+    /// `DEFAULT_F3D_EXTENSIONS` (`src/formats/lists/built_ins.rs`),
+    /// `src/formats/f3d_render.rs::model_box`.
     Models,
-    /// Documents this app hands to a render engine rather than reading — CorelDRAW above
-    /// all, and the word processors, spreadsheets, presentations and drawings whose own
-    /// formats no reader here has. What draws one is LibreOffice where it is installed, and
-    /// what comes back is a page; see `libre_formats` for what is listed and
-    /// `libreoffice_render` for how it is drawn.
-    ///
-    /// It is the `Document` kind's second half rather than a switch of its own: what a user
-    /// turns off is documents.
+    /// Documents handed to an installed LibreOffice rather than read here — CorelDRAW above
+    /// all, plus word processors, spreadsheets, presentations and drawings with no reader here;
+    /// output is a page. XREF: `src/formats/libre_formats.rs` (list),
+    /// `src/engines/libreoffice_render.rs` (reader `Reader::LibreOffice`).
+    /// It is the engine-drawn half of `Document` and shares its gate
+    /// (`document_preview_enabled`); no `Preview Types` row of its own.
     Libre,
-    /// Pictures this app hands to an installed ImageMagick rather than decoding — the camera
-    /// raw formats above all, which nothing else on a Windows machine opens at all. What
-    /// comes back is a PNG, and it is drawn as the picture it is: the picture scale and the
-    /// picture backdrop, held in the picture cache. See `magick_formats` for what is listed
-    /// and `imagemagick_render` for how one is converted.
-    ///
-    /// It is the `Images` kind's second half rather than a switch of its own: what a user
-    /// turns off is pictures.
+    /// Pictures converted by an installed ImageMagick. Files: `[magick]` list entries
+    /// (`DEFAULT_MAGICK_EXTENSIONS`) no other reader opens, plus `[image]` pictures whose
+    /// native/WIC decode fails (camera raws, `heic`, `jxl`, `cur` — a machine without the
+    /// extension package). Output is a PNG drawn as a picture: picture scale, `image_background`,
+    /// image cache. XREF: `src/formats/magick_formats.rs`,
+    /// `src/engines/imagemagick_render.rs`.
+    /// It is the engine half of `Images` and shares its gate (`image_preview_enabled`); no
+    /// `Preview Types` row of its own.
     Magick,
-    /// Archives this app hands to an installed PeaZip rather than reading — the cabinet files,
-    /// isos, disk images, installers and single-stream compressors no reader here has. What
-    /// comes back is the archive's own table of contents, read into the shape every other
-    /// listing is and drawn as the same page. See `peazip_formats` for what is listed and
-    /// `peazip_render` for how one is listed.
-    ///
-    /// It is the `Archives` kind's second half rather than a switch of its own: what a user
-    /// turns off is archives.
+    /// Archives listed by an installed PeaZip — cab, iso, disk images, installers, single-stream
+    /// compressors no reader here has. Output is the archive's table of contents drawn as the
+    /// usual listing page. GOTCHA: single-stream `br`/`bcm`/`lpaq8` have no listing tool — one
+    /// member is synthesized from the file name with no size (requires the backend exe present).
+    /// XREF: `src/formats/peazip_formats.rs`, `src/engines/peazip_render.rs`.
+    /// It is the engine half of `Archives` and shares its gate (`archive_preview_enabled`); no
+    /// `Preview Types` row of its own.
     Peazip,
-    /// Books this app hands to an installed Calibre rather than reading — the Kindle and
-    /// Mobipocket formats above all, the open EPUB, the FictionBook and the scanned book, none of
-    /// which the PDF reader here opens. What comes back is a PDF of the book, drawn as a PDF page
-    /// is: at the book kind's scale, over the book kind's backdrop, held in the page cache. See
-    /// `calibre_formats` for what is listed and `calibre_render` for how one is converted.
-    ///
-    /// It is the `Ebook` kind's second half rather than a kind of its own: what a user turns off
-    /// is books, and what is on screen for either is a page of one. The switch is a row of its own
-    /// all the same — the way the picture a converter develops and the page a render engine draws
-    /// have theirs — because an engine a user did not install is a setting worth being able to
-    /// reach, and because `[calibre]` and the PDF reader answer for different files entirely.
+    /// Books converted by an installed Calibre — Kindle/Mobipocket, EPUB, FB2, LIT, LRF, PML, SNB,
+    /// TCR, HTMLZ, DjVu and other formats the PDF reader does not open. Output is a PDF of the
+    /// book, drawn at the `Ebook` kind's scale/backdrop and kept in
+    /// `src/engines/document_cache.rs`. XREF: `src/formats/calibre_formats.rs`,
+    /// `src/engines/calibre_render.rs`.
+    /// It is the engine half of `Ebook` and shares its gate (`ebook_preview_enabled`); no
+    /// `Preview Types` row of its own.
     Calibre,
 }
 
 impl PreviewType {
-    /// Whether this kind of preview may be shown under the current configuration.
+    /// Whether this kind may be shown under the live configuration (`CONFIG` locked).
+    /// GOTCHA: a poisoned lock falls back to `true` (enabled).
     pub fn enabled(self) -> bool {
         crate::CONFIG
             .lock()
@@ -882,13 +852,11 @@ impl PreviewType {
             .unwrap_or(true)
     }
 
-    /// Whether this kind of preview is switched on in `config`.
-    ///
-    /// Four of the kinds share a gate with the kind they belong to — a document an engine
-    /// drew with the documents, a picture a converter developed with the pictures, an archive
-    /// a listing engine read with the archives, and a book an ebook engine converted with the
-    /// books — so there is one switch for each pair rather than one for the reader and one for
-    /// the engine.
+    /// Whether this kind is switched on in `config`.
+    /// CONTRACT: the four engine halves share their base kind's gate — `Images|Magick` ->
+    /// `image_preview_enabled`, `Ebook|Calibre` -> `ebook_preview_enabled`, `Archives|Peazip` ->
+    /// `archive_preview_enabled`, `Document|Libre` -> `document_preview_enabled`; the rest map
+    /// 1:1 to their own `*_preview_enabled` bool.
     pub fn enabled_in(self, config: &AppConfig) -> bool {
         match self {
             Self::Images | Self::Magick => config.image_preview_enabled,
@@ -905,8 +873,7 @@ impl PreviewType {
         }
     }
 
-    /// Switch this kind of preview on or off, which for the four engine-drawn kinds is the
-    /// switch of the kind they belong to — see `enabled_in`.
+    /// Sets the same field `enabled_in` reads; engine halves write their base kind's switch.
     pub fn set_enabled_in(self, config: &mut AppConfig, enabled: bool) {
         match self {
             Self::Images | Self::Magick => config.image_preview_enabled = enabled,
@@ -924,16 +891,18 @@ impl PreviewType {
     }
 }
 
-/// What the trigger key does while it is held.
-///
-/// A preview appears when a file is hovered, so the trigger key is normally what
-/// stops that: hold it and nothing previews while it is down. The reverse suits
-/// a machine where previews are the exception rather than the rule — hold the key
-/// and they appear, let go and they stop — and it is the same gesture either way,
-/// which is why one key covers both.
+/// What holding the trigger key does to previews (`Preview Mode → Trigger Key`).
+/// CONTRACT: `Disable` = hold to stop previews; `Enable` = hold to allow them. Ignored when
+/// `trigger_key_enabled` is false; the hook computes `previews_allowed = !trigger_key_enabled ||
+/// mode.allows_previews(down)` and, when `previews_allowed` is false while the hover gate is
+/// on, also ends a standing pin (`the_key_takes_the_pin_down`,
+/// `src/shell/explorer_hook/main_loop.rs`). GOTCHA: `down` is forced false in `Disable` mode
+/// while a pin is up and `trigger_key_affect_pin_mode` is off (`trigger_key_muted_by_pin`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TriggerKeyMode {
+    /// Hold the key to suppress previews (default).
     Disable,
+    /// Hold the key to show previews; key up keeps them stopped.
     Enable,
 }
 
@@ -945,11 +914,8 @@ impl TriggerKeyMode {
         }
     }
 
-    /// Whether a preview may appear while the trigger key is in this state.
-    ///
-    /// One question, whichever way round the setting is: in `Disable` the key is
-    /// what stops previews, so it has to be up; in `Enable` it is the only thing
-    /// that starts them, so it has to be down.
+    /// Whether previews are allowed for `trigger_key_down` under this mode.
+    /// CONTRACT: `Disable` -> `!trigger_key_down`; `Enable` -> `trigger_key_down`.
     pub fn allows_previews(self, trigger_key_down: bool) -> bool {
         match self {
             Self::Disable => !trigger_key_down,
@@ -966,30 +932,25 @@ impl TriggerKeyMode {
     }
 }
 
-/// Where in a file a sound starts playing.
+/// Where a hovered sound starts playing.
 ///
-/// A sound is the one preview that is heard rather than looked at, and a file being listened
-/// to is as often a file being listened to *again* as one met for the first time — so where a
-/// hover drops the needle is a question of its own, apart from the kind's own switch and from
-/// how loud it plays. The four answers are where a pointer crossing a folder of music should
-/// land in it: where this app last left it, at the beginning, in the middle, or anywhere at
-/// all.
+/// Four answers for the needle drop: the remembered position, the start, the middle, or a
+/// random point. Hovered sounds only; pinned sounds read `pin_mode_audio_seek`
+/// (`DEFAULT_PIN_MODE_AUDIO_SEEK`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AudioSeek {
-    /// Where the sound was left the last time it was hovered.
+    /// Resume where this app last left the sound.
     ///
-    /// The one answer that is a memory rather than a rule: what it names is a position this
-    /// app wrote down for the file, held in memory for the run and under the temp folder
-    /// across runs (see `audio_seek`). A file nothing is remembered about — one hovered for
-    /// the first time — starts at the beginning, which is what every file did before there
-    /// was a setting.
+    /// The only memory-backed mode: position is kept in memory for the run and under the temp
+    /// folder across runs (`src/readers/audio_seek.rs::start_position`). A file with no
+    /// remembered position starts at 0; a remembered position past a shortened file is clamped
+    /// to 99% of its length. Other modes neither read nor write the memory.
     Remember,
-    /// At the beginning, whatever the file is and whatever was heard of it before.
+    /// Start at 0.
     Start,
-    /// Half way in, for a file whose worth is somewhere past its opening.
+    /// Start at half the file's length; unknown duration starts at 0.
     Middle,
-    /// Anywhere in the file at all, so that a folder of sounds is a different few seconds of
-    /// each one every time it is crossed.
+    /// Start at a random fraction of the file; unknown duration starts at 0.
     Random,
 }
 
@@ -1003,8 +964,8 @@ impl AudioSeek {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no way of starting a
-    /// sound.
+    /// Parse a trimmed, case-insensitive `config.ini` spelling; `None` for an unknown name
+    /// (the caller keeps the held setting).
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "remember" | "resume" | "last" | "last position" => Some(Self::Remember),
@@ -1016,19 +977,19 @@ impl AudioSeek {
     }
 }
 
-/// Where a sound starts unless the configuration says otherwise: where it was left the last
-/// time it was hovered, which is the answer that makes a folder of music behave the way a
-/// player does — the file picked up again rather than begun again.
+/// Default start for a hovered sound: `AudioSeek::Remember` (player-like resume). Pinned
+/// sounds default to `DEFAULT_PIN_MODE_AUDIO_SEEK` instead.
 pub const DEFAULT_AUDIO_SEEK: AudioSeek = AudioSeek::Remember;
 
-/// The band a *pinned* sound's beat card follows, which the ripples drawn over it are gated
-/// behind: the top of the band, in hertz, with the bottom fixed at `MIN_BEAT_HZ` — or no band
-/// at all.
+/// Top of the bass band a sound card's beat mark and ripples follow (`beat_hz`).
+/// UNIT: hertz; bottom fixed at `MIN_BEAT_HZ` (20); top clamped to `MIN_BEAT_HZ..=MAX_BEAT_HZ`
+/// by `sanitize_beat_hz`. Applies to hovered and pinned sound cards alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BeatHz {
-    /// The top of the band, in hertz; the bottom is fixed at `MIN_BEAT_HZ`.
+    /// Top of the band, in hertz; bottom is `MIN_BEAT_HZ`. `as_str`/`from_str` clamp; `top`
+    /// returns the stored value.
     Top(u32),
-    /// No band at all: the card's ripples are not drawn.
+    /// No band: `audio_meter::readings` returns beat 0 and no ripples are driven.
     Off,
 }
 
@@ -1040,8 +1001,8 @@ impl BeatHz {
         }
     }
 
-    /// The band a `config.ini` value names, or `None` for one that is neither `off` nor a
-    /// number of hertz.
+    /// Parse trimmed, case-insensitive `off` or a decimal Hz value (clamped by
+    /// `sanitize_beat_hz`); `None` for anything else.
     pub(crate) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
@@ -1052,7 +1013,7 @@ impl BeatHz {
         }
     }
 
-    /// The top of the band, or `None` for a card that follows nothing.
+    /// Stored band top in Hz, or `None` for `Off` (not sanitized).
     pub fn top(self) -> Option<u32> {
         match self {
             Self::Top(hz) => Some(hz),
@@ -1065,39 +1026,35 @@ fn sanitize_beat_hz(hz: u32) -> u32 {
     hz.clamp(MIN_BEAT_HZ, MAX_BEAT_HZ)
 }
 
-/// The band a *pinned* sound's beat card follows unless the configuration says otherwise: a
-/// top of `250 Hz`, with the bottom fixed at `MIN_BEAT_HZ`.
+/// Default beat band: `Top(250)` Hz with bottom fixed at `MIN_BEAT_HZ` (20).
 pub const DEFAULT_BEAT_HZ: BeatHz = BeatHz::Top(250);
 
-/// Where a *pinned* sound starts unless the configuration says otherwise.
+/// Default start for a pinned sound: `AudioSeek::Start` — unlike a hover's `Remember`.
 ///
-/// The pin's own answer to the question `DEFAULT_AUDIO_SEEK` answers for a
-/// hover, and deliberately not the same one: a pin is a sound the user asked
-/// to hear, which is the one answer of the four that does not have to be a
-/// memory for. A pinned file nothing is remembered about therefore starts at
-/// the beginning rather than being picked up where a hover left it.
+/// A pin reads its own seek setting, so `Start` ignores and never writes the hover memory;
+/// choosing `Remember` here uses the same persisted memory (`position_is_remembered` in
+/// `src/ui/preview_window/audio_engine.rs`).
 pub const DEFAULT_PIN_MODE_AUDIO_SEEK: AudioSeek = AudioSeek::Start;
 
-/// How far a preview is placed clear of the item it is about.
+/// How far a preview is kept clear of the item it is about.
 ///
-/// A view draws an item's name, and the views that draw their items as rows draw the
-/// columns beside it as well — when the row was modified, its type, its size. What a
-/// preview has to clear to stay off the name is therefore a choice: nothing, the name
-/// where it is drawn, the whole column the name is drawn in, or everything the item
-/// draws.
+/// The avoid region comes from the item's text boxes
+/// (`src/shell/explorer_hook/views.rs::HoveredItem::avoid_box`); a missing text region falls
+/// back to the item's own bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AvoidMode {
-    /// A preview is placed where the position alone puts it.
+    /// No avoid region: pointer previews use the position mode alone.
+    ///
+    /// GOTCHA: a keyboard preview treats `Off` as `Filename`, since with no cursor position
+    /// alone centres on the item (`keyboard_avoid_box`).
     Off,
-    /// A preview is kept clear of the name and nothing else — as far as the name is
-    /// drawn, so the rest of the column it sits in may be covered.
+    /// The name's drawn box only (cut to the drawn name width), so the rest of the Name
+    /// column may be covered.
     Filename,
-    /// A preview is kept clear of the whole column the name is drawn in, as the view
-    /// reports it — the `Name` column of a `Details` row, whatever the name takes of
-    /// it — so the columns beside it may be covered.
+    /// The whole Name box (`ItemText::name`: Name column of `Details`, name above path in
+    /// `Content`, label under an icon); column-cleared only in row views.
     FilenameColumn,
-    /// A preview is kept clear of everything the item draws: its name, and the
-    /// columns beside it.
+    /// Every text box the item draws: name plus the columns beside it (`ItemText::all`).
     Details,
 }
 
@@ -1111,8 +1068,7 @@ impl AvoidMode {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no way of
-    /// keeping a preview off an item.
+    /// Parse trimmed, case-insensitive `config.ini` spelling; `None` for an unknown name.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" | "none" | "don't avoid" | "dont avoid" => Some(Self::Off),
@@ -1126,109 +1082,108 @@ impl AvoidMode {
     }
 }
 
-/// How far a preview is kept clear of the item it is about unless the configuration says
-/// otherwise: the file's name where it is drawn, which is the one thing a row the pointer
-/// is on says about itself.
+/// Default avoid mode: `AvoidMode::Filename` (the drawn name box).
 pub const DEFAULT_AVOID_MODE: AvoidMode = AvoidMode::Filename;
 
-/// Where a preview lands unless the configuration says otherwise: `Best Position` is the
-/// app's own answer to where a preview should go — the room the display has rather than
-/// wherever the pointer happens to be — and `Follow Cursor` is the other answer.
+/// Default `false` = `Best Position` (room-based placement); `true` = `Follow Cursor`
+/// (`follow_cursor`, hover placement only; tray `Position`).
 pub const DEFAULT_FOLLOW_CURSOR: bool = false;
 
-/// Off by default; when on, hover sizing uses full work area and skips placement/Avoid cropping.
+/// Default `false`. When on, hover placement skips position and avoid rules: a pointer hover is
+/// sized against the whole work area and placed in the largest cursor-free half-plane (still at
+/// least `POINTER_STANDOFF_PIXELS` from the pointer); a keyboard hover is centred in the work
+/// area. Pins are unaffected; the waiting/probing spinner keeps its corner placement.
+/// XREF: src/ui/preview_window/layout.rs::compute_mouse_layout, compute_keyboard_layout
 pub const DEFAULT_BYPASS_PLACEMENT: bool = false;
 
-/// Whether the trigger key reaches a pinned preview unless the configuration says otherwise:
-/// off, which is where the app starts — a pin is a window the user put there, and the key that
-/// stops hovers is not read while one is up — and on, the key is what brings a pin down with the
-/// previews it stops. It is `Hold to Disable Preview` the setting speaks for; the reverse mode is
-/// left as it is (see the `Preview Mode → Trigger Key` submenu).
+/// Default `false`: the trigger key does not reach a pinned preview. When on, holding the
+/// trigger key in `Disable` mode also closes a standing pin (only while `hover_gate_allows()`
+/// is true — not in `PinOnly` or with the hover gate off — and `trigger_key_enabled` is set);
+/// no effect in `Enable` mode.
+/// Tray: `Preview Mode → Trigger Key → Affect Pin Mode` (the `Hold to Disable Preview` wording
+/// does not cover the reverse mode).
 pub const DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE: bool = false;
 
-/// Whether a pinned window stays always on top of other windows by default.
+/// Default `true`: a pinned window stays above normal windows (`pin_always_on_top_for`).
 pub const DEFAULT_PIN_ALWAYS_ON_TOP: bool = true;
 
-/// Whether `Always on Top` also reaches a detached window: off where the app starts, so a
-/// window of its own keeps the answer it was detached with until `Pin Mode → Always on Top →
-/// Shared Across Windows` says otherwise (see `pin_always_on_top_for`).
+/// Default `false`. When on, the tray `Always on Top` setting also drives detached windows; when
+/// off, a detached window keeps its own remembered value
+/// (`src/ui/preview_window/pin_lifecycle.rs::pin_always_on_top_for`). Tray:
+/// `Pin Mode → Always on Top → Shared Across Windows`.
 pub const DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW: bool = false;
 
-/// Whether a pin is shown another file while it is up unless the configuration says otherwise:
-/// a file the pointer clicks, or one the keyboard selects, becomes what the pin is showing.
-///
-/// On, which is what makes a pin the thing a Quick Look window is — a window that follows the
-/// listing rather than one that has to be closed and taken up again on every file read.
+/// Default `true`: a pin follows the listing (`Pin Mode → Update Preview → Follow Selection`):
+/// a clicked or keyboard-selected file replaces the pin's file in place; a file that cannot be
+/// shown leaves the current file (`src/shell/explorer_hook/main_loop.rs`).
 pub const DEFAULT_PIN_UPDATE_ENABLED: bool = true;
 
-/// And whether the pointer's own hover is one of the ways it follows, which the configuration
-/// does not ask for by default: off, a pin moves when the user clicks or presses a key, and a
-/// pointer crossed over a listing — or parked over another file — leaves it where it is.
+/// Default `false`: pointer hover does not update a pin. Effective only as
+/// `pin_update_on_hover && hover_gate_allows()` (`pin_update_follows_hover` in
+/// `src/shell/explorer_hook/main_loop.rs`, whose `preview_enabled` argument is the hover gate);
+/// the tray row is greyed while `pin_update_enabled` is off.
 pub const DEFAULT_PIN_UPDATE_ON_HOVER: bool = false;
 
-/// Whether a preview update also brings the pin in front of what it was behind, which it does
-/// unless the configuration says otherwise: the file the user picks in a listing is the file they
-/// are looking at next, and a pin standing behind the listing it is following is a window they
-/// would have to find and click before they could see it.
+/// Default `true`: an update raises the pin to the front of its band without taking focus.
+/// GOTCHA: only non-always-on-top, non-collapsed pins are raised; the tray row is greyed while
+/// `pin_update_enabled` is off (`src/ui/preview_window/pin_lifecycle.rs::a_pin_may_hold_the_front`).
 pub const DEFAULT_PIN_UPDATE_MOVE_TO_TOP: bool = true;
 
-/// Whether a double-click on a pinned window puts it in the middle of the screen it stands on:
-/// the window's own size kept and its place moved, which for a window fitted to the screen is the
-/// place it already stands in — a fit is the whole of the work area's height, so the middle of
-/// the screen is a window with no gap above it and none below.
+/// Default `true`: a double-click on a pinned window centres it on the work area of the screen
+/// holding its middle, keeping its size (`centre_pinned_window`; a moved window gives up any
+/// maximize, `pin_restore_box`). When `pin_double_click_reset_size` is also on, the reset takes
+/// precedence and also centres. With this `false`, double-click starts a drag instead.
 pub const DEFAULT_PIN_DOUBLE_CLICK_CENTER: bool = true;
 
-/// Whether a double-click on a pinned window puts it back to the size the scaling settings ask for
-/// the kind it is showing, rather than keeping the size a hand dragged it to: the size a fresh
-/// take-up of the file would have been given, at the share its kind's own setting names, in the
-/// middle of the screen it stands on. Off, a double-click is the move alone — the size left exactly
-/// as the hand left it (see `pin_double_click_center`).
+/// Default `true`: a double-click (requires `pin_double_click_center`) resets the pin to the size
+/// a fresh take-up of the file would get under its kind's scaling setting, and centres it
+/// (`src/ui/preview_window/pin_geometry.rs::reset_pinned_size`). Off, double-click is the centre
+/// move alone; a hand-dragged size stays.
 pub const DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE: bool = true;
 
-/// Whether a pin collapsed into its bubble holds the video it is playing where it is, which it
-/// does unless the configuration says otherwise: a bubble is a pin put away, and a film playing
-/// on behind one is heard from a window nobody can see. What is held is put back by the pin
-/// coming up again, at the second it was stopped at (see the `Pin Mode` submenu).
+/// Default `true`: when a pin is minimized to the bubble or the taskbar, pause its video at the
+/// current second and resume there on restore. Tray: `Preview Settings → Video → Pin Mode →
+/// Pause on Minimize` (`src/ui/preview_window/pin_bubble.rs::settle_bubble_playback`).
 pub const DEFAULT_PIN_PAUSE_VIDEO: bool = true;
 
-/// And whether it holds a sound, which is the same question asked of the other kind and
-/// answered the same way: a card is not read from a bubble either, and a sound is the half of
-/// a preview that is heard where nothing of it is seen (see `DEFAULT_PIN_PAUSE_VIDEO`).
+/// Default `true`, same rule for a pinned sound (`Preview Settings → Audio → Pin Mode → Pause on
+/// Minimize`): an FFmpeg player is ended and relaunched at the saved second on restore; a
+/// Windows-engine sound is paused in place.
 pub const DEFAULT_PIN_PAUSE_AUDIO: bool = true;
 
-/// Whether a plain right-click on a pinned window navigates instead of opening its menu:
-/// off where the app starts, so a right-click is the menu, as it has always been.
-///
-/// On, the menu moves to `Ctrl`+right-click and the plain right-click takes the three
-/// zones the other image viewer this author wrote navigates by: the left ninth of the
-/// frame walks back, the right ninth walks on, and the middle toggles between maximized
-/// and the box before it. The caption and a seek bar are never navigation's: a
-/// right-click on either stays the menu's, and on a model's picture it stays the model's
-/// (see `Pin Mode -> QoL`).
+/// Default `false`: plain right-click opens the pin menu. When on, `Ctrl`+right-click opens the
+/// menu and a plain right-click navigates the body: left ninth = previous file, right ninth =
+/// next file, middle = toggle maximize (`src/ui/preview_window/pin_menu.rs::pin_right_click_answer`).
+/// GOTCHA: navigation never applies to the caption, a sound card, a text/archive page's text, a
+/// Full Mode Chromium PDF body, or the seek/transport bar; 3D model bands go to the model viewer.
+/// Tray: `Pin Mode → QoL → Plain Right Click Navigates`.
 pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 
-/// Which windows the pin mode shortcut reaches beyond the focused pin: `Global` lets the pin key
-/// answer a standing pin (or bring a bubble back) from wherever the user is working,
-/// `ExplorerOnly` keeps that reach to a foreground file listing — Explorer, Everything, Q-Dir and
-/// a browse dialog where those are listings — and `InFocusOnly` counts a pin that follows an item
-/// focused in a foreground listing's file view (`Update Preview → Follow Selection`) as in focus
-/// too, while a press on its chrome — toolbar, navigation pane, address or search bar, title bar
-/// — or in an empty folder is no item and not in focus — in `Pin Mode Only` and `Both Mode`
-/// alike (see `Pin Mode → Shortcuts` and `pin_key_closes_the_pin`). Raising a pin from a hovered
-/// file in a foreground listing is `ExplorerOnly`'s and `InFocusOnly`'s alike.
+/// Which windows the pin-mode shortcut (the pin key) reaches beyond the focused pin
+/// (`Pin Mode → Shortcuts`).
 ///
-/// A focused pin always answers its own key in every mode; the mode is what the shortcut has
-/// beyond that, and a detached window is immune to all three.
+/// `Global`: any foreground window. `ExplorerOnly`: only while a supported listing is in front
+/// (`src/shell/window_classes.rs::the_foreground_is_explorer` -> `a_listing_is_previewed`:
+/// Explorer folder window, Common Item Dialog, Everything, Q-Dir, GPU-drawn managers, each gated
+/// by its own preview switch). `InFocusOnly` (default): a listing must also be followed
+/// (`pin_update_enabled`) and have a focused item in its file view — toolbar, navigation pane,
+/// address/search bar, title bar and an empty folder do not count
+/// (`app::seam::PIN_LISTING_ITEM_FOCUSED`) — in `Pin Mode Only` and `Both Mode` alike.
+/// Raising a pin from a hovered file in a foreground listing works in both `ExplorerOnly` and
+/// `InFocusOnly`.
+///
+/// INVARIANT: a focused pin always answers its own key in every mode; the mode only extends that
+/// reach to an unfocused pin. A detached window is immune to all three; an unfocused
+/// always-on-top pin is reached only when `pin_shortcuts_global_mode_affect_always_on_top` is
+/// on (`src/ui/preview_window/pin_lifecycle.rs::shortcut_reaches_the_pin`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinShortcutsMode {
-    /// The pin key answers a pin from anywhere on the desktop.
+    /// The pin key answers a standing pin (or restores a bubble) from anywhere on the desktop.
     Global,
-    /// The pin key answers a pin only while Explorer or another supported listing is in front.
+    /// The pin key answers an unfocused pin only while a supported listing is in front.
     ExplorerOnly,
-    /// The pin key answers a standing pin only while the pin itself holds the keyboard, the
-    /// bubble holds it, or a foreground listing's file view has an item focused that the pin
-    /// follows (`Update Preview → Follow Selection`); the listing's chrome, an empty folder and
-    /// an unrelated program never reach a pin.
+    /// The pin key answers a standing pin only while the pin or bubble holds the keyboard, or a
+    /// foreground listing has a followed focused item in its file view.
     InFocusOnly,
 }
 
@@ -1241,7 +1196,7 @@ impl PinShortcutsMode {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names none of the modes.
+    /// Parse trimmed, case-insensitive `config.ini` spelling; `None` for an unknown mode.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "global" | "global_mode" | "global mode" => Some(Self::Global),
@@ -1255,61 +1210,51 @@ impl PinShortcutsMode {
     }
 }
 
-/// Which windows the pin mode shortcut reaches unless the configuration says otherwise: the pin
-/// that holds the keyboard itself, or that follows an item focused in the file view of a supported
-/// listing in front, so a key pressed in another program or in the listing's chrome does not close
-/// a pin the user is not working in.
+/// Default shortcut reach: `PinShortcutsMode::InFocusOnly` (see `PinShortcutsMode` for listing and
+/// file-view rules).
 pub const DEFAULT_PIN_SHORTCUTS_MODE: PinShortcutsMode = PinShortcutsMode::InFocusOnly;
 
-/// Whether the pin key answers a pin window that does not hold the keyboard: off where the app
-/// starts, because `In-Focus Only` is the default mode. On, the shortcut works globally in
-/// `Pin Mode Only` and in `Both Mode` alike (see `DEFAULT_PIN_SHORTCUTS_MODE` and
-/// `Pin Mode → Shortcuts → Global Mode`).
-///
-/// On, it is what makes pressing the pin key again take a standing pin down from wherever the
-/// user is working, and what lets the same key bring a bubble back where the listing behind it is
-/// not the window in front (see `pin_key_closes_the_pin` and `pin_key_restores_bubble`).
+/// Default `false`: legacy `Global Mode` mirror (tray `Pin Mode → Shortcuts → Global Mode`). On,
+/// the pin key closes a standing pin or restores a bubble from anywhere, in `Pin Mode Only` and
+/// `Both Mode` alike, subject to detached/always-on-top bounds (`pin_key_closes_the_pin`,
+/// `pin_key_restores_bubble`).
+/// GOTCHA: `AppConfig::pin_shortcuts_mode_in_force` ORs this bool in, so a hand-edited `true`
+/// forces `Global` over `pin_shortcuts_mode` (`src/config/config/app_config.rs`).
 pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = false;
 
-/// Whether `Explorer Only` is the pin shortcut's mode where the app starts: off now that
-/// `In-Focus Only` is the default; the older mirror is kept in step with the mode in force
-/// (see `DEFAULT_PIN_SHORTCUTS_MODE` and `Pin Mode → Shortcuts → Explorer Only`).
+/// Default `false`: legacy `Explorer Only` mirror (tray `Pin Mode → Shortcuts → Explorer Only`).
+/// Runtime reach never reads this field (it reads `AppConfig::pin_shortcuts_mode_in_force`); the
+/// tray setter writes it in step with `pin_shortcuts_mode`, and ini load uses it only to seed a
+/// missing `pin_shortcuts_mode` (`src/config/config/ini_mapping.rs`,
+/// `src/shell/tray/commands/setters.rs::set_pin_shortcuts_mode`).
 pub const DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY: bool = false;
 
-/// Whether the pin shortcut's mode — `Global Mode`, `Explorer Only` or `In-Focus Only` —
-/// reaches an `Always on Top` pin as well: on where the app starts, so an always-on-top pin is
-/// answered by the pin key like any other pin in whichever mode is in force (see
-/// `Pin Mode → Shortcuts → Affect Always On Top`).
+/// Default `true`: the shortcut mode also reaches an unfocused `Always on Top` pin
+/// (`src/ui/preview_window/pin_lifecycle.rs::global_mode_reaches_the_pin`); off, such a pin
+/// answers only while focused. Detached windows remain immune. Tray: `Pin Mode → Shortcuts →
+/// Affect Always On Top`.
 pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP: bool = true;
 
-/// Whether the pin key's own answer wins over a Space shortcut the file on screen has: off where
-/// the app starts, so a video's pause, a sound's hold and a document page's own Space stay the
-/// key's — and on, the pin key is the pin's own wherever the two collide and the conflicting
-/// shortcuts are disabled (see `Pin Mode → Shortcuts → Prioritize Shortcuts`).
-///
-/// What it overrides is the Space the pin's key table gives to a media pin's play/pause and the
-/// Space a Chromium document's page scrolls with; a text field's Space — the find bar and the
-/// playlist band's search — is typing and is never taken (see `pin_key_closes_the_pin`).
+/// Default `false`. Off, a media pin's play/pause Space and a Chromium PDF page's Space stay the
+/// file's; on, the pin key wins where they collide and those conflicting shortcuts are disabled.
+/// A text field's Space (find bar, playlist search) is typing and is never taken.
+/// XREF: src/ui/preview_window/pin_lifecycle.rs::pin_shortcuts_prioritize,
+/// src/shell/key_input.rs::pin_shortcut_is_the_pins_in_a_document
 pub const DEFAULT_PIN_SHORTCUTS_PRIORITIZE: bool = false;
 
-/// Which files a pinned window's own previous/next buttons step through.
+/// Which files a pinned window's previous/next walk steps through (`Pin Mode → Navigation`).
 ///
-/// The pin walks its folder rather than its own kind, so the two answers are what the walk is
-/// made of. `All` is every file this build could preview, so a `.mp4` sits beside a `.mp3`
-/// and the buttons are a way through a folder rather than a way through one kind of it.
-/// `Category` narrows the walk to what the pinned file is — a picture, a sound, a document —
-/// which is what a folder of mixed work wants, where stepping from a photograph into a video
-/// is a different gesture from stepping to the next photograph.
-///
-/// The two are categories rather than kinds because the kinds are claims: a camera raw and a
-/// JPEG are both pictures to anyone walking a folder, and whether the picture was developed
-/// by a converter on this machine is not a question the buttons on a caption should ask (see
-/// `formats::routing::nav_category`).
+/// The walk is the pin's folder, anchored on the first file pinned
+/// (`src/ui/preview_window/pin_navigation.rs::list_for`). Categories are used instead of kinds
+/// so camera raw and JPEG are both pictures and converter provenance does not change the walk
+/// (`src/formats/routing.rs::nav_category`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinNavFileTypes {
-    /// Every file this build can preview, whatever kind it is.
+    /// Every file `kind_of` claims in the folder, whatever kind
+    /// (`src/formats/routing.rs::kind_of`).
     All,
-    /// Only the files of the pinned file's own category.
+    /// Only files whose `NavCategory` equals the anchor's (images, video, audio, documents,
+    /// archives, text, fonts, design).
     Category,
 }
 
@@ -1321,7 +1266,7 @@ impl PinNavFileTypes {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no set of files.
+    /// Parse trimmed, case-insensitive `config.ini` spelling; `None` for an unknown value.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "all" | "every" | "all files" | "all file types" => Some(Self::All),
@@ -1331,42 +1276,40 @@ impl PinNavFileTypes {
     }
 }
 
-/// What a walk anchored on a picture steps through: only pictures, so a photo never steps
-/// into a film (see `Pin Mode → Navigation → Image`).
+/// Default for image-anchored walks: `Category` (pictures only; a photo never steps into a
+/// film). Tray: `Pin Mode → Navigation → Image`.
 pub const DEFAULT_PIN_NAV_IMAGE: PinNavFileTypes = PinNavFileTypes::Category;
-/// What a walk anchored on a video steps through: only videos, so a film never steps
-/// into a song (see `Pin Mode → Navigation → Video`).
+/// Default for video-anchored walks: `Category` (videos only). Tray: `Pin Mode → Navigation →
+/// Video`.
 pub const DEFAULT_PIN_NAV_VIDEO: PinNavFileTypes = PinNavFileTypes::Category;
-/// What a walk anchored on a sound steps through: only sounds (see `Pin Mode →
-/// Navigation → Audio`).
+/// Default for audio-anchored walks: `Category` (sounds only).
+/// GOTCHA: while a pinned sound's playlist band is open, audio walks are forced to `Category`
+/// regardless of `pin_nav_audio` (`src/ui/preview_window/pin_navigation.rs::nav_mode_for`).
+/// Tray: `Pin Mode → Navigation → Audio`.
 pub const DEFAULT_PIN_NAV_AUDIO: PinNavFileTypes = PinNavFileTypes::Category;
-/// What a walk anchored on any other file steps through: every previewable file, so a
-/// document walks end to end (see `Pin Mode → Navigation → Others`).
+/// Default for all other anchors (documents, archives, text, fonts, design): `All` — every
+/// previewable file, so a document walks end to end. Tray: `Pin Mode → Navigation → Others`.
 pub const DEFAULT_PIN_NAV_OTHERS: PinNavFileTypes = PinNavFileTypes::All;
 
-/// The key that opens the file a focused pin is showing in its default app: `Enter` by
-/// default, so a pin read to its end hands the file over with the key a list answers
-/// with. The same spellings the pin and toggle keys accept.
+/// Default `enter` (`Enter`): opens the focused pin's file in its default app and ends the pin
+/// (`src/ui/preview_window/window_proc.rs::pin_open_key_presses`). Same binding grammar as
+/// `pin_key`/`toggle_key` (`src/shell/key_binding.rs`).
+/// GOTCHA: plain `Return` is also the playlist band's play-row key when a row is picked.
 pub const DEFAULT_PIN_OPEN_KEY: &str = "enter";
 
-/// What a pinned window's minimize button puts it away as, unless the configuration says
-/// otherwise.
+/// How much a pinned window's caption says after the file's name (`Information → Verbosity →
+/// Pin Mode`).
 ///
-/// How much a pinned window's caption says after the file's name: nothing but the name, the
-/// facts a file list would show, or those and the facts read out of the file itself (see
-/// `Information -> Verbosity -> Pin Mode`).
-///
-/// It is the caption's own business rather than the file's: the same file pinned says its name
-/// and its size, or its name alone, at the user's taste — and the mode is read on every paint of
-/// the strip, so a pin already up answers the row the moment it moves.
+/// Read on every paint of the strip, so a pin already up reflects a change immediately
+/// (`src/ui/preview_window/paint.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinInfoMode {
-    /// The file's name and nothing else, which is what every caption said before this setting.
+    /// Filename only.
     FilenameOnly,
-    /// The kind, the size, and the picture or film's own size and length where the file has them.
+    /// Filename plus kind, size, video length and pixel dimensions where available.
     Standard,
-    /// The same, and what more the file states: an aspect ratio, a film's codec and pace, a
-    /// picture's bit depth and pixel format, an EXIF summary, and the file's modified date.
+    /// Standard plus aspect ratio, video codec/frame rate/average bitrate, picture pixel
+    /// format/bit depth, EXIF summary and modified date.
     Verbose,
 }
 
@@ -1379,7 +1322,7 @@ impl PinInfoMode {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no mode.
+    /// Parse trimmed, case-insensitive `config.ini` spelling; `None` for an unknown mode.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "filename_only" | "filename only" | "name" | "off" | "none" => Some(Self::FilenameOnly),
@@ -1390,23 +1333,20 @@ impl PinInfoMode {
     }
 }
 
-/// What a pinned window's caption says after the file's name unless the configuration says
-/// otherwise: the standard set of facts, so a caption says what the file is and how large it is
-/// without being asked.
+/// Default `PinInfoMode::Standard`: the caption says what the file is and how large it is.
 pub const DEFAULT_PIN_INFO_MODE: PinInfoMode = PinInfoMode::Standard;
 
-/// How much a hover preview's chrome bar or footer says after the file's name: the standard
-/// set of facts, the verbose set, or the verbose set with everything the file states about
-/// itself (see `Information -> Verbosity -> Hover Preview`).
+/// Facts shown after the file's name by hover chrome, chrome bar and Info Panel alike
+/// (`Information → Verbosity → Hover Preview`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HoverInfoMode {
-    /// The file's kind, size, a film's length and the picture's or film's own shape.
+    /// Kind, size, video length, resolution.
     Standard,
-    /// The same, and what more the file states: aspect ratio, film codec and pace, picture
-    /// pixel format, an EXIF summary, and the modified date.
+    /// Standard plus aspect ratio, video codec/frame rate/average bitrate, picture pixel
+    /// format/bit depth, EXIF summary and modified date.
     Verbose,
-    /// The same, and the file's creation and access dates plus the metadata rows of every
-    /// enabled metadata family. Shown as `More Verbose` in the tray.
+    /// Verbose plus creation and access dates and the metadata rows of every enabled metadata
+    /// family. Tray label: `More Verbose`.
     ExtremelyDetailed,
 }
 
@@ -1419,7 +1359,7 @@ impl HoverInfoMode {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no mode.
+    /// Parse trimmed, case-insensitive `config.ini` spelling; `None` for an unknown mode.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "standard" | "default" | "normal" => Some(Self::Standard),
@@ -1431,15 +1371,15 @@ impl HoverInfoMode {
     }
 }
 
-/// What a hover preview shows in its chrome bar unless the configuration says otherwise:
-/// the standard set of facts.
+/// Default `HoverInfoMode::Standard` for the hover chrome bar and Info Panel.
 pub const DEFAULT_HOVER_INFO_MODE: HoverInfoMode = HoverInfoMode::Standard;
 
-/// How a hover preview's `Info Panel` arranges the file's details beside or around the
-/// preview: one line separated by ` · `, or one to five columns (see `Information -> Info Panel`).
+/// How a hover preview's `Info Panel` lays out the file's details (`Information → Info Panel →
+/// Columns`): one line or one to five columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InfoPanelMode {
-    /// One line: the file's name and facts on a single line, written like the chrome bar.
+    /// One line across the preview width, like the chrome bar. The tray offers it only on the
+    /// horizontal side; `for_vertical` coerces a configured vertical value to `OneColumn`.
     SingleLine,
     OneColumn,
     TwoColumns,
@@ -1449,7 +1389,7 @@ pub enum InfoPanelMode {
 }
 
 impl InfoPanelMode {
-    /// The modes in the order the tray lists them on the horizontal (top/bottom) side.
+    /// Modes in tray order for the horizontal (top/bottom) side.
     pub const ALL: [InfoPanelMode; 6] = [
         Self::SingleLine,
         Self::OneColumn,
@@ -1459,8 +1399,7 @@ impl InfoPanelMode {
         Self::FiveColumns,
     ];
 
-    /// The modes the vertical (left/right) side offers: every column arrangement. `Single Line`
-    /// is the horizontal side's own line across the preview's width, so it is not listed there.
+    /// Modes offered on the vertical (left/right) side: every column arrangement, no `SingleLine`.
     pub const VERTICAL: [InfoPanelMode; 5] = [
         Self::OneColumn,
         Self::TwoColumns,
@@ -1469,8 +1408,7 @@ impl InfoPanelMode {
         Self::FiveColumns,
     ];
 
-    /// The modes the tray lists on one side: `horizontal` picks every mode, vertical only the
-    /// column arrangements.
+    /// Modes the tray offers for a side: all six horizontal, the five column modes vertical.
     pub fn offered(horizontal: bool) -> &'static [InfoPanelMode] {
         if horizontal {
             &Self::ALL
@@ -1479,8 +1417,7 @@ impl InfoPanelMode {
         }
     }
 
-    /// The mode as the vertical side offers it: a vertical setting naming `Single Line` settles
-    /// to one column, the first arrangement the vertical side lists.
+    /// Vertical coercion: `SingleLine` -> `OneColumn`; every other mode unchanged.
     pub fn for_vertical(self) -> Self {
         match self {
             Self::SingleLine => Self::OneColumn,
@@ -1499,7 +1436,7 @@ impl InfoPanelMode {
         }
     }
 
-    /// How many columns the columns mode flows its facts into; `None` for the single line.
+    /// Column count 1..=5, or `None` for `SingleLine`.
     pub fn columns(self) -> Option<usize> {
         match self {
             Self::SingleLine => None,
@@ -1511,9 +1448,10 @@ impl InfoPanelMode {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no panel mode. The
-    /// `preview_footer_*` spellings are the earlier `Preview Footer` names, kept readable so a
-    /// file written before the panel was renamed still opens on the mode it chose.
+    /// Parse trimmed, case-insensitive `config.ini` value; includes legacy `preview_footer_*`
+    /// and `footer_*` spellings from the old `Preview Footer` names (legacy `hover_chrome_bar`
+    /// mode values also route here via `src/config/config/ini_mapping.rs::apply_ini`). `None`
+    /// for an unknown value.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "single_line"
@@ -1558,9 +1496,9 @@ impl InfoPanelMode {
     }
 }
 
-/// Where a hover preview's `Info Panel` is placed relative to the preview
-/// (see `Information -> Info Panel -> Position`). `Best` lets the layout pick the side that
-/// leaves the preview the most room; the other four name the side outright.
+/// Where a hover preview's `Info Panel` is placed relative to the preview (`Information → Info
+/// Panel → Position`). `Best` resolves to the side leaving the preview its base box when
+/// possible, else the most pixels (`resolve_info_panel`); the other four name the side outright.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InfoPanelPosition {
     Best,
@@ -1571,7 +1509,7 @@ pub enum InfoPanelPosition {
 }
 
 impl InfoPanelPosition {
-    /// The positions in the order the tray lists them.
+    /// Positions in tray order.
     pub const ALL: [InfoPanelPosition; 5] =
         [Self::Best, Self::Top, Self::Bottom, Self::Left, Self::Right];
 
@@ -1585,7 +1523,7 @@ impl InfoPanelPosition {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no position.
+    /// Parse trimmed, case-insensitive `config.ini` spelling; `None` for an unknown position.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "best" | "default" | "auto" => Some(Self::Best),
@@ -1598,20 +1536,16 @@ impl InfoPanelPosition {
     }
 }
 
-/// Where an `Info Panel` goes unless the configuration says otherwise: the layout's own best
-/// side.
+/// Default `InfoPanelPosition::Best`.
 pub const DEFAULT_INFO_PANEL_POSITION: InfoPanelPosition = InfoPanelPosition::Best;
 
-/// How the facts are arranged on the horizontal (top/bottom) side of the preview unless the
-/// configuration says otherwise: one line across the preview's width.
+/// Default horizontal (top/bottom) panel layout: `InfoPanelMode::SingleLine`.
 pub const DEFAULT_INFO_PANEL_HORIZONTAL: InfoPanelMode = InfoPanelMode::SingleLine;
 
-/// How the facts are arranged on the vertical (left/right) side of the preview unless the
-/// configuration says otherwise: one column beside the preview.
+/// Default vertical (left/right) panel layout: `InfoPanelMode::OneColumn`.
 pub const DEFAULT_INFO_PANEL_VERTICAL: InfoPanelMode = InfoPanelMode::OneColumn;
 
-/// The whole `Info Panel` configuration: where the panel goes and how its facts are arranged on
-/// the horizontal (top/bottom) and vertical (left/right) sides of the preview.
+/// Resolved `Info Panel` style: side choice plus horizontal and vertical layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InfoPanelStyle {
     pub position: InfoPanelPosition,
@@ -1629,26 +1563,26 @@ impl Default for InfoPanelStyle {
     }
 }
 
-/// Whether a hover preview's `Info Panel` stays in Pin Mode: off where the app starts, so pinning
-/// a preview takes its hover chrome down as it always has; on, the panel persists around the
-/// pinned preview and follows its updates (see `Information -> Info Panel -> Persist in Pin Mode`).
+/// Default `false`: pinning a hover takes its chrome down. On, a pinned preview keeps the hover
+/// `Info Panel` and updates it with the file; requires `hover_chrome_bar == InfoPanel` (the tray
+/// `Information → Info Panel → Persist in Pin Mode` row also sets it).
+/// XREF: src/ui/preview_window/pin_info.rs::current_pin_info_panel_mode
 pub const DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE: bool = false;
 
-/// What a hover preview is drawn with around its file name: an opaque title bar that takes
-/// room from the preview on top of it, a translucent chrome bar over the preview, an info panel
-/// carrying the file's name and facts beside or around it, or nothing at all (the default).
+/// What a hover preview wears around its file name (`Information`): opaque title bar,
+/// translucent bar over the preview, info panel, or nothing (default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HoverChromeBar {
-    /// A normal opaque title bar above the preview, without command buttons; the preview's
-    /// pixels are laid out below it, inside the same overall box.
+    /// Opaque title bar above the preview, no command buttons; `apply_bar_layout` scales the
+    /// media to fit the box minus the bar.
     ChromeBar,
-    /// A translucent version of the pin's own chrome bar, without command buttons, drawn over
-    /// the top of the preview without shrinking it. Its transparency is `hover_chrome_transparency`.
+    /// Translucent pin-style bar drawn over the top of the preview without shrinking it; opacity
+    /// from `hover_chrome_transparency`.
     ChromeBarTransparent,
-    /// An info panel beside or around the preview carrying the file's name and details (see
-    /// `InfoPanelStyle`).
+    /// Info panel beside/around the preview carrying the file name and details
+    /// (`InfoPanelStyle`).
     InfoPanel,
-    /// No chrome at all on hover previews.
+    /// No hover chrome (default).
     None,
 }
 
@@ -1662,12 +1596,12 @@ impl HoverChromeBar {
         }
     }
 
-    /// Whether this chrome style is the info panel.
     pub fn is_info_panel(self) -> bool {
         matches!(self, Self::InfoPanel)
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no style.
+    /// Parse trimmed, case-insensitive `config.ini` value, including legacy `preview_footer`
+    /// aliases; `None` for an unknown style.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "chrome_bar" | "chrome bar" | "bar" | "opaque" | "normal" => Some(Self::ChromeBar),
@@ -1685,33 +1619,32 @@ impl HoverChromeBar {
     }
 }
 
-/// What a hover preview wears unless the configuration says otherwise: no chrome at all.
+/// Default `HoverChromeBar::None`: no hover chrome.
 pub const DEFAULT_HOVER_CHROME_BAR: HoverChromeBar = HoverChromeBar::None;
 
-/// How see-through the translucent hover chrome bar is at a fresh installation: a quarter of
-/// the way transparent, so the preview behind it shows while the name stays readable.
+/// Default `25`: transparency of `HoverChromeBar::ChromeBarTransparent`.
+/// UNIT: percent `0` solid..=`100` fully see-through; clamped by
+/// `sanitize_hover_chrome_transparency`; `100` hides the bar (`hover_chrome::sync`).
 pub const DEFAULT_HOVER_CHROME_TRANSPARENCY: u32 = 25;
 
-/// Bound a hand-edited transparency to a share of the whole: `0` is solid and `100` is gone.
+/// Clamp a hand-edited transparency to `0..=100`.
+/// UNIT: percent; `0` solid, `100` fully see-through (bar hidden by `hover_chrome::sync`).
 pub fn sanitize_hover_chrome_transparency(value: u32) -> u32 {
     value.min(100)
 }
 
-/// A pin is a window the user put there, and a caption's minimize is how it is put away for a
-/// while. There are two places it can go, and they are two different things to want: `Bubble`
-/// leaves a small round mark on the desktop where the window stood — a preview put down for a
-/// moment, with nothing of this app in the taskbar — and `Taskbar` takes the window off the
-/// screen and leaves the app's own button in the taskbar instead, which is the way the rest of
-/// the desktop puts a window away.
+/// What a pinned window's minimize button puts it away as unless the configuration says
+/// otherwise (`Pin Mode → Minimize`).
 ///
-/// It is a question of its own rather than part of the pin because it is about where a window
-/// goes rather than what it is, and the same pin wants either answer at different times (see the
-/// `Pin Mode → Minimize` submenu).
+/// Both forms collapse the pin (hovers are held back until it is restored or closed) and both
+/// honor `pin_pause_video`/`pin_pause_audio` (see `pin_bubble::settle_bubble_playback`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinMinimizeTo {
-    /// Collapse into the round bubble left on the desktop where the minimize button was.
+    /// Round draggable bubble on the desktop where the minimize button was; no taskbar button
+    /// normally.
     Bubble,
-    /// Take the window off the screen and leave the app in the taskbar until it is brought back.
+    /// Hide the window and show the app's taskbar stand-in button named for the pinned file
+    /// (`src/ui/preview_window/pin_taskbar.rs`).
     Taskbar,
 }
 
@@ -1723,7 +1656,7 @@ impl PinMinimizeTo {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no place to go.
+    /// Parse trimmed, case-insensitive `config.ini` spelling; `None` for an unknown place.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "bubble" | "to bubble" | "balloon" => Some(Self::Bubble),
@@ -1733,14 +1666,15 @@ impl PinMinimizeTo {
     }
 }
 
-/// What a pinned window's minimize leaves unless the configuration says otherwise: the round
-/// bubble on the desktop, which is what this app has always done and is the answer that keeps
-/// the app out of the taskbar altogether.
+/// Default `PinMinimizeTo::Bubble`: round desktop bubble; no taskbar button normally.
 pub const DEFAULT_PIN_MINIMIZE_TO: PinMinimizeTo = PinMinimizeTo::Bubble;
 
+/// What a pin keeps of its size when it switches files (`Pin Mode → Scaling`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinScalingMode {
+    /// Keep the pin's current size bound (if any) across swaps.
     UntilResized,
+    /// Drop the bound and re-fit each file from its kind's scaling setting.
     UseScalingSettings,
 }
 
@@ -1752,6 +1686,7 @@ impl PinScalingMode {
         }
     }
 
+    /// Parse trimmed, case-insensitive `config.ini` spelling; `None` for an unknown mode.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "until_resized" | "until resized" | "keep" => Some(Self::UntilResized),
@@ -1763,17 +1698,22 @@ impl PinScalingMode {
     }
 }
 
+/// Default `PinScalingMode::UntilResized`.
 pub const DEFAULT_PIN_SCALING_MODE: PinScalingMode = PinScalingMode::UntilResized;
 
-/// What a pinned window does when it loses the focus it held: `Nothing` leaves it standing where
-/// the user put it, which is what the app has always done, and `Close` takes the pin down as
-/// soon as the user moves to another window — Explorer's next item included (see the
-/// `Pin Mode → Out of Focus` submenu).
+/// What a pinned window does when it loses focus or a press lands outside it (`Pin Mode → Out of
+/// Focus`).
+///
+/// `Close` fires on focus loss after having held focus (`a_pin_lost_the_focus`) or on an outside
+/// press (`a_press_elsewhere_closes_the_pin`), including a click in Explorer. GOTCHA: collapsed
+/// bubbles and detached windows are never closed; an always-on-top pin closes only when
+/// `pin_out_of_focus_affect_always_on_top` is on
+/// (`src/ui/preview_window/pin_lifecycle.rs::a_pin_may_close_out_of_focus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinOutOfFocus {
-    /// Leave the pin up when it loses focus, as it always has.
+    /// Leave the pin up when it loses focus.
     Nothing,
-    /// Close the pin when it loses focus.
+    /// Close the pin on focus loss or an outside press.
     Close,
 }
 
@@ -1785,7 +1725,7 @@ impl PinOutOfFocus {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names neither answer.
+    /// Parse trimmed, case-insensitive `config.ini` spelling; `None` for an unknown answer.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "nothing" | "none" | "off" | "leave" => Some(Self::Nothing),
@@ -1795,22 +1735,21 @@ impl PinOutOfFocus {
     }
 }
 
-/// What a pinned window does when it loses focus unless the configuration says otherwise:
-/// nothing, which is what the app has always done and keeps every pin the user has put down
-/// standing until it is closed by hand.
+/// Default `PinOutOfFocus::Nothing`: pins stay standing until closed by hand.
 pub const DEFAULT_PIN_OUT_OF_FOCUS: PinOutOfFocus = PinOutOfFocus::Nothing;
 
-/// Whether `Out of Focus → Close` also closes an `Always on Top` pin: off where the app starts,
-/// so an always-on-top pin is left standing when it loses focus — on, it is closed with the rest
-/// (see `Pin Mode → Out of Focus → Affect Always On Top`).
+/// Default `false`: `Out of Focus → Close` leaves always-on-top pins standing; on, it closes them
+/// too (`Pin Mode → Out of Focus → Affect Always On Top`). The tray row is greyed unless `Close`
+/// is selected.
 pub const DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP: bool = false;
 
-/// What this run shows at all, before either gate under it is asked: both hovers and pins,
-/// hovers with pins taken up only by promoting a hover already on screen, only hovers, or
-/// only pins. The **Preview Mode** submenu at the top of the tray, and the first of
-/// the two gates every preview answers to — `preview_enabled` and `pin_enabled` stand *after* it
-/// (see `AppConfig::hover_gate_allows` and `AppConfig::pin_gate_allows`), which is what makes the
-/// toggle key a second gate rather than a second mode.
+/// What this run may show at all: the first gate, ahead of `preview_enabled`/`pin_enabled`
+/// (`AppConfig::hover_gate_allows`, `AppConfig::pin_gate_allows`). Tray: `Preview Mode` (below
+/// `Pin Mode`); the toggle key flips the selected gate after this mode (`ToggleKeyTarget`).
+///
+/// `Both` (default): hovers and pins. `HoverPromotion`: hovers, and pins only by promoting a
+/// live (settled or owed) hover — no cold press (`allows_cold_pin`). `HoverOnly`: hovers only.
+/// `PinOnly`: cold pins only, no hovers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreviewMode {
     Both,
@@ -1848,36 +1787,34 @@ impl PreviewMode {
         }
     }
 
-    /// Whether this mode lets a hover be raised at all, gates asked afterwards.
+    /// Whether this mode allows raising a hover (gates apply afterwards).
     pub fn allows_hover(self) -> bool {
         matches!(self, Self::Both | Self::HoverOnly | Self::HoverPromotion)
     }
 
-    /// Whether this mode lets a pin be taken up at all, gates asked afterwards. In
-    /// `HoverPromotion` the pin key is still watched and a hover on screen may still be
-    /// promoted by it; what the mode refuses is a pin raised with nothing on screen
-    /// (see `allows_cold_pin`).
+    /// Whether this mode allows taking up a pin (gates apply afterwards). `HoverPromotion`
+    /// still allows promoting a live hover; it refuses only a cold pin (see `allows_cold_pin`).
     pub fn allows_pin(self) -> bool {
         matches!(self, Self::Both | Self::PinOnly | Self::HoverPromotion)
     }
 
-    /// Whether this mode lets the pin key raise a pin where no hover is on screen to
-    /// promote: the cold press. `HoverPromotion` answers no — there, a press with
-    /// nothing alive on screen pins nothing, and only a hover already up (settled, or
-    /// settled under an owed promotion) may become the pin.
+    /// Whether the pin key may raise a pin with no hover on screen (cold press): true for
+    /// `Both` and `PinOnly`, false for `HoverPromotion` and `HoverOnly`.
     pub fn allows_cold_pin(self) -> bool {
         matches!(self, Self::Both | Self::PinOnly)
     }
 }
 
+/// Default `PreviewMode::Both`.
 pub const DEFAULT_PREVIEW_MODE: PreviewMode = PreviewMode::Both;
 
-/// What the toggle key turns on and off under the mode: both gates, the hover gate, or the pin
-/// gate. The **Preview Mode → Toggle Key** submenu, and a gate *after* the mode rather than a
-/// mode of its own: in `Both` the key flips what this names, and in every other mode there is
-/// only the one gate standing to flip (the hover gate in `HoverOnly` and `HoverPromotion`, the
-/// pin gate in `PinOnly`), so the choice is not offered there (see
-/// `tray::toggle_by_the_toggle_key`).
+/// What the toggle key flips under the active mode (`Preview Mode → Toggle Key`).
+///
+/// A gate after `PreviewMode`, not a mode: in `Both`, flips both gates (`Both`),
+/// `preview_enabled` (`HoverOnly`) or `pin_enabled` (`PinOnly`). Outside `Both`,
+/// `AppConfig::toggle_key_target_in_effect` forces the one standing gate (hover in `HoverOnly`
+/// and `HoverPromotion`, pin in `PinOnly`) and the tray submenu is greyed.
+/// XREF: src/shell/tray/commands/toggles.rs::toggle_by_the_toggle_key
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToggleKeyTarget {
     Both,
@@ -1915,24 +1852,27 @@ impl ToggleKeyTarget {
     }
 }
 
+/// Default target in `Both`: `ToggleKeyTarget::HoverOnly`.
 pub const DEFAULT_TOGGLE_KEY_TARGET: ToggleKeyTarget = ToggleKeyTarget::HoverOnly;
 
-/// What a *pinned* preview does at the end of its file: stop there, go round to the start of
-/// the same file, or step on to the next file. `Pause` is the file left where it ended, the
-/// card holding it with a play button; `Loop` replays it; and `Continue` is the next file of
-/// the folder, which the pin's own shuffle setting decides between the file beside it and a
-/// random one of the same kind — a sound steps on to a sound, a film to a film.
+/// What a *pinned* playing file does at the end of its pass.
 ///
-/// It is the end of a *playing* file and nothing else: which file a next key or a caption's
-/// next press goes to is the walk's own question, asked of the shuffle alone (see
-/// `pin_walk`).
+/// `Pause`: stop and hold the card — a film rewinds to its first frame and pauses, a sound
+/// stops with the card at 0 and a play button. `Loop`: replay the same file. `Continue` (tray
+/// label `Jump`): ask the pin's walk for its next file, the same ask as Next — filtered by the
+/// anchor's `PinNavFileTypes` and the pin's shuffle (shuffled pool is only the anchor's own
+/// list kind; `src/ui/preview_window/pin_walk.rs`).
+///
+/// End of pass only: `Next`/`Previous` and caption buttons use the walk directly and never read
+/// this setting (`pin_walk::step_to`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinEndOfFile {
-    /// Stop at the end of the file, the pin left holding it.
+    /// Hold at the start: film rewound to first frame; sound stopped with card at 0 and play
+    /// button.
     Pause,
-    /// Go round to the start of the same file.
+    /// Replay the same file from the start.
     Loop,
-    /// Step to the next file of the folder.
+    /// Ask the walk for its next file (tray label `Jump`).
     Continue,
 }
 
@@ -1945,9 +1885,9 @@ impl PinEndOfFile {
         }
     }
 
-    /// The way a `config.ini` value names, or `None` for one that names no end of file. The
-    /// words a step was once named by are read as `Continue`, which is the same answer on the
-    /// shuffled walk the setting beside it decides (see `ini_mapping`).
+    /// Parse trimmed, case-insensitive `config.ini` value; `next`/`to next` aliases read as
+    /// `Continue`; `None` for an unknown value. Legacy `pin_mode_*_jump=shuffle|random` ->
+    /// `Continue` + shuffle is handled in `src/config/config/ini_mapping.rs::retired_end_of_file`.
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "pause" | "paused" | "stop" | "hold" => Some(Self::Pause),
@@ -1958,40 +1898,47 @@ impl PinEndOfFile {
     }
 }
 
-/// What a pinned film does at the end of it unless the configuration says otherwise:
-/// go round again, which is what a pinned preview did before there was a setting.
+/// Default for pinned films: `PinEndOfFile::Loop` (replay). Tray: `Preview Settings → Video →
+/// Pin Mode → End of File`.
 pub const DEFAULT_PIN_MODE_VIDEO_END_OF_FILE: PinEndOfFile = PinEndOfFile::Loop;
-/// The same for a pinned sound: go round again.
+/// Default for pinned sounds: `PinEndOfFile::Loop` (replay). Tray: `Preview Settings → Audio →
+/// Pin Mode → End of File`.
 pub const DEFAULT_PIN_MODE_AUDIO_END_OF_FILE: PinEndOfFile = PinEndOfFile::Loop;
-/// Whether a pinned film's walk takes the *next* file at random instead of the one beside
-/// it: off, where the app starts, is the folder's own order — the order a caption's next
-/// button and a forward key have always stepped in.
+/// Default `false`: pinned film walk uses folder order. On, next/previous step through one
+/// shuffled permutation of the folder's video files (`lists::VIDEO.claims`), each visited once
+/// before a reshuffle (`pin_walk`). Tray: `Preview Settings → Video → Pin Mode → Shuffle`.
 pub const DEFAULT_PIN_MODE_VIDEO_SHUFFLE: bool = false;
-/// The same for a pinned sound's walk.
+/// Default `false`: pinned sound walk uses folder order. On, next/previous step through one
+/// shuffled permutation of the folder's audio files (`lists::AUDIO.claims`), each visited once
+/// before a reshuffle (`pin_walk`). Tray: `Preview Settings → Audio → Pin Mode → Shuffle`.
 pub const DEFAULT_PIN_MODE_AUDIO_SHUFFLE: bool = false;
-/// Whether a pinned sound's playlist band puts its camera on the file the walk stepped onto —
-/// a `Next`, a `Previous`, or the file an end of file goes on to. On where the app starts: a
-/// file the hand hears and never touched in the list is a row it has to go looking for, so the
-/// band is put on it rather than left where the last file that was picked left it.
+/// Default `true`: a pinned sound's playlist band scrolls to the row the walk stepped onto
+/// (`Next`, `Previous`, end-of-file `Continue`); hand/listing picks do not move it. Off, band
+/// scroll stays where the hand left it (`src/ui/preview_window/pin_playlist.rs::the_camera_follows_a_seek`).
+/// Tray: `Preview Settings → Audio → Pin Mode → Playlist → Camera Follows on Seek`.
 pub const DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS: bool = true;
-/// Whether a pinned sound's playlist band is opened for it — `Audio → Pin Mode → Playlist →
-/// Always Open Playlist`: a sound taken up pinned comes up with the band under it, the way a
-/// hand that opened the band on the last pin left it. Off where the app starts: a band is a
-/// list of the folder the hand has to ask for, and a card is the box its hover was.
+/// Default `false`: a sound taken up pinned leaves the playlist band as the previous pin left
+/// it. On, a sound pin opens with the band under it only if no band is already open and the pin
+/// shows a sound card (`src/ui/preview_window/pin_playlist.rs::open_for_the_card`). Tray:
+/// `Preview Settings → Audio → Pin Mode → Playlist → Always Open Playlist`.
 pub const DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN: bool = false;
-/// And the same for a pinned picture's walk: a folder of pictures is walked in the
-/// folder's own order until this is on, the way a film's and a sound's are.
+/// Default `false`: pinned picture walk uses folder order. On, next/previous step through one
+/// shuffled permutation of the folder's image files (`lists::IMAGE.claims`) like video/audio.
+/// Tray: `Preview Settings → Image → Pin Mode → Shuffle`.
 pub const DEFAULT_PIN_MODE_IMAGE_SHUFFLE: bool = false;
-/// Whether a hovered film loops: on, a hover goes round; off, it stops at the end.
+/// Default `true`: a hovered film loops (`video_loop`); off, it plays once and stops at the end.
+/// Pinned loops use `pin_mode_video_end_of_file`.
 pub const DEFAULT_VIDEO_LOOP: bool = true;
-/// The same for a hovered sound.
+/// Default `true`: a hovered sound loops (`audio_loop`); off, it plays once and stops. Pinned
+/// loops use `pin_mode_audio_end_of_file`.
 pub const DEFAULT_AUDIO_LOOP: bool = true;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every engine the tray can name is one the file can write and read back.
+    /// The four engines in this list round-trip through `config.ini` spellings
+    /// (`as_str`/`from_str`); `GridCraft`, `DeckCraft` and `ArtCraft` are not covered here.
     #[test]
     fn an_engine_round_trips_through_its_name() {
         for engine in [
@@ -2004,7 +1951,8 @@ mod tests {
         }
     }
 
-    /// And every fallback, including the walk that names no one engine.
+    /// Every `OfficeFallback` variant round-trips, including `Best` (the walk that names no one
+    /// engine) and `ArtCraft`.
     #[test]
     fn a_fallback_round_trips_through_its_name() {
         for fallback in [
@@ -2016,9 +1964,9 @@ mod tests {
         ] {
             assert_eq!(OfficeFallback::from_str(fallback.as_str()), Some(fallback));
         }
-        // The fallback this replaced named WordCraft alone: its old value now reads as
-        // the trio, so a file written before the conversion falls back to the member
-        // for the document's family instead of to WordCraft for every family.
+        // Legacy `wordcraft` reads as `ArtCraft` (`OfficeFallback::from_str`): a file written
+        // before the trio conversion falls back to the member for the document's family rather
+        // than WordCraft alone for every family.
         assert_eq!(
             OfficeFallback::from_str("wordcraft"),
             Some(OfficeFallback::ArtCraft)

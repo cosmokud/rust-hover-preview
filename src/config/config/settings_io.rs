@@ -1,6 +1,7 @@
-//! The file the configuration lives in: where it is, how it is read, and how it is
-//! written — the headings it is grouped under, the order it is written in, and the
-//! repairs a file written by an earlier build is put through.
+//! `config.ini` I/O: path resolution (roaming / portable / test), deterministic heading-grouped
+//! text (`SETTING_GROUPS`, `ordered_text`), read with repairs (`load`, `reload_from_disk`),
+//! atomic `save` behind the newer-build write guard, reset markers, and the test-only
+//! config-folder guard.
 
 use std::fs;
 use std::io::Write;
@@ -19,40 +20,38 @@ use super::migrate;
 use super::app_config::AppConfig;
 use super::defaults::{sanitize_volume, CONFIG_SECTION, DEFAULT_VIDEO_ENGINE};
 
-/// The two levels this process last put on disk, in the order `(video, audio)`.
-///
-/// The watcher sees this process's own save as an edit, and the file then holds a level a knob
-/// may have moved past; a reload that took it back would put the thumb under the pointer
-/// (see `AppConfig::reload_from_disk_keeping_our_own_levels`).
+/// Levels this process last put on disk by `save`: `(video, audio)`.
+/// UNIT: percent, each clamped by `sanitize_volume` (`0..=MAX_VOLUME`).
+/// WHY: the watcher reloads the file after this process's own save, when the file still holds a
+/// level a knob may have moved past; `reload_from_disk_keeping_our_own_levels` reads this to keep
+/// the in-hand level instead of taking the stale file value.
 static LAST_WRITTEN_LEVELS: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
 
-/// The levels the last successful `AppConfig::save` put there, or `None` before one.
+/// Copy of `LAST_WRITTEN_LEVELS`: `Some((video, audio))` after a `save` whose staged write
+/// succeeded; `None` before one. Poison is recovered via `into_inner`.
 pub(crate) fn last_written_levels() -> Option<(u32, u32)> {
     *LAST_WRITTEN_LEVELS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Whether the file on disk is one a build newer than this one wrote, and so one this process may
-/// read and must not write.
+/// Whether the on-disk `config.ini` says a newer build wrote it
+/// (`migrate::Stated::is_ahead_of_this_build`: `min_reader > SELF_MIN_READER`): readable, never
+/// writable by this build.
 ///
-/// It is asked of the file rather than remembered from the read that read it, and that is the whole
-/// of why it is a function read here: a flag kept from the start is a flag that a later read of a
-/// different file cannot clear, and the file is one file that somebody's other build may have
-/// written over between this process's first read and its next write. One question, asked at the
-/// one door every write goes through, is the answer that cannot go stale.
-///
-/// The question costs a read of the file's own text, which is the expensive half of what `save` is
-/// about to do anyway — and `save` is not a thing that happens a hundred times a second: it is a
-/// tray row, a reset, a first run and a start. A process that has to ask whether it may write is
-/// not one that needs the read to be cheap.
+/// CONTRACT: re-reads the file on every call (`fs::read_to_string` + `read_ini`) instead of
+/// caching the answer from the last `load`; another build may overwrite the file between a read
+/// and the next write, and every write passes through `AppConfig::save`, which asks here first.
+/// Returns `false` when the path is unknown, the file is unreadable, or `read_ini` rejects its
+/// text (no non-empty `[settings]`); `load` / `reload_from_disk` decide what such a file means.
+/// WHY the extra read is acceptable: `save` is rare (tray row, reset, first run, start), not hot.
 pub(crate) fn file_is_ahead_of_us() -> bool {
     let Some(path) = AppConfig::config_path() else {
         return false;
     };
     let Ok(text) = fs::read_to_string(&path) else {
-        // A file that cannot be read is one nothing is learned from here, and it is `read_ini`
-        // that decides what such a file means. What it is not is a file a newer build wrote.
+        // Unreadable file: nothing learned here; `read_ini` / `load` decide what it means, and it
+        // is not treated as a newer build's file.
         return false;
     };
     let Some(ini) = read_ini(&text) else {
@@ -62,28 +61,19 @@ pub(crate) fn file_is_ahead_of_us() -> bool {
     migrate::Stated::of(&ini).is_ahead_of_this_build()
 }
 
-/// The headings the settings section is written under, in the order the tray lists its
-/// menus: the menu a setting is changed from is the menu it is found under, so the file
-/// reads the way the tray does rather than as one alphabetical run of fifty keys.
+/// Heading table for `[settings]`, in tray-menu order: heading name -> keys written under
+/// `; <heading>`.
 ///
-/// The table is also the list of what this app writes, key for key — a test holds `save` to it —
-/// so a key in it that a file does not have is a setting the file is missing, and a file missing
-/// one is written out again with it (see `differs`). A setting added to the app is therefore a
-/// setting that reaches the files that already exist, with nothing else to remember.
-///
-/// The file lists keep sections of their own below it — `[image]`, `[video]` and the rest
-/// — because a list of extensions is a collection rather than a setting, and a section is
-/// what the format has for a collection. A heading is a comment instead, which is all the
-/// grouping needs to be: nothing reads it back, so the shape of the file stays something
-/// the app writes rather than something it has to parse. `Advanced` is where the settings
-/// the tray has no menu item for are kept — the ones a hand edit reaches and a menu does
-/// not — and a setting `save` writes that is missing from the table is written last of
-/// all under `; Ungrouped`, which is where a heading that was forgotten shows up.
-///
-/// Nothing reads a heading back, and a file grouped by an earlier arrangement of the tray
-/// holds exactly the settings of one grouped this way — so the headings a file lists, and the
-/// order it lists them in, are the one thing that tells the two apart, and the one thing that
-/// brings such a file to be written again (see `headings_are_old`).
+/// INVARIANT: every key `AppConfig::to_ini` writes appears here exactly once
+/// (`src/config/config/tests/settings.rs::every_setting_the_app_writes_is_one_the_table_names`,
+/// `every_setting_belongs_to_one_heading`). A `save` key missing here is written last in the
+/// section under `; Ungrouped`; a key named here but absent from a file makes `AppConfig::differs`
+/// true, so the next `save` writes it into existing files too.
+/// Headings are `;` comment lines only: nothing parses them back. List sections (`[image]`,
+/// `[video]`, ...) are real sections after `[settings]`; `[custom:*]` presets are sections too.
+/// `Advanced` holds hand-edited settings with no tray row (`config_version` / `min_reader` stamps
+/// included).
+/// XREF: `ordered_text` writes the headings; `headings_are_old` compares them as text.
 pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
     (
         "General",
@@ -131,9 +121,8 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "toggle_key_target",
         ],
     ),
-    // Where a pin put away by its own minimize goes — the `Pin Mode → Minimize`
-    // submenu, which is why the key sits under one heading rather than beside the pin's
-    // own ones: it is what the minimize button does, not how a pin is taken up.
+    // `Pin Mode -> Minimize` submenu: where the pin's minimize button sends a pin. Separate
+    // heading because it is what the button does, not how a pin is taken up.
     ("Minimize", &["pin_minimize_to"]),
     (
         "Preview Types",
@@ -207,8 +196,8 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "video_scale",
         ],
     ),
-    // What the two previews say and wear around their file names — the `Information` submenu,
-    // between `Scaling` and `Background` as the tray lists it.
+    // `Information` submenu: what hover/pin chrome says around the file name. Tray order is
+    // `Scaling` -> `Information` -> `Background`.
     (
         "Information",
         &[
@@ -318,24 +307,22 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "min_reader",
         ],
     ),
-    // The order the `[custom:<name>]` sections are listed in, which is the order a file is
-    // routed by — the top preset wins an extension two of them name. The sections are a map's
-    // order, alphabetical, so the list is a key of its own: nothing reads it into a field
-    // (`KEYS_NOTHING_READS`), and the presets' own read is what puts them in that order.
+    // `Custom Preview` submenu keys. `custom_preset_order` is top-first (first preset claiming
+    // an extension wins) and stays a `[settings]` key because `[custom:*]` sections live in a map
+    // (alphabetical, source order lost); `custom_presets::read_all` sorts presets by it. It maps
+    // to no `AppConfig` field; `src/config/config/ini_mapping.rs::KEYS_NOTHING_READS` lists it.
     (
         "Custom Preview",
         &["custom_preset_order", "custom_preview_enabled"],
     ),
-    // One global deny list for the whole app rather than a kind's own list: a name written
-    // here is never previewed, whatever section's `extensions` carries it, whatever custom
-    // preset claims it, and whatever the file's own bytes say. A hand-edited setting only —
-    // the tray has no row for it — kept in a group of its own below the menus so it reads
-    // as the one override it is.
+    // `excluded_extensions`: one global deny list. INVARIANT: outranks every kind list, every
+    // custom preset and file content (`AppConfig::excludes`, `src/formats/routing.rs::named_as`,
+    // `src/config/config/custom_presets.rs::preset_for`). Hand-edited only (no tray row); own
+    // heading below the menus marks it as the global override.
     ("Exclusions", &["excluded_extensions"]),
 ];
 
-/// One run of keys as the file writes them: the key, the value when it has one, and the
-/// line's newline.
+/// Append `key=value\n` (or `key\n` when the value is `None`) for each entry.
 fn write_keys(out: &mut String, keys: &[(&str, &Option<String>)]) {
     for (key, value) in keys {
         out.push_str(key);
@@ -347,20 +334,19 @@ fn write_keys(out: &mut String, keys: &[(&str, &Option<String>)]) {
     }
 }
 
-/// The configuration as the text a person reads: the settings section first, under the
-/// headings the tray lists its menus under, then the sections that hold the file lists in
-/// alphabetical order, and the keys of every group in alphabetical order within it.
+/// Render `ini` as deterministic `config.ini` text: `[settings]` first with keys grouped under
+/// `; <heading>` per `SETTING_GROUPS` (each group sorted by key, unlisted keys last under
+/// `; Ungrouped`), then every other section sorted by name with its keys sorted.
 ///
-/// The `Ini` the values are collected in keeps its sections and keys in hash maps, so what
-/// it writes by itself is a different order every time — which is what shuffled a
-/// hand-edited file under the person editing it. What is returned here is the same text
-/// that writer produces, in an order that does not move.
+/// WHY: `configparser::ini::Ini` stores sections and keys in hash maps, so its own writer emits
+/// a different order every call and would reshuffle a hand-edited file; this order never moves.
+/// Output is `[section]` / `key=value` lines plus `;` comment headings (not parsed back), blank
+/// line between sections and none before the first heading.
 pub(super) fn ordered_text(ini: &Ini) -> String {
     let map = ini.get_map_ref();
 
     let mut sections: Vec<&str> = map.keys().map(String::as_str).collect();
-    // Settings first, the rest alphabetically: the flag is false only for the
-    // settings section, and false sorts ahead of true.
+    // `[settings]` first (`false` key only for it), then the rest by section name.
     sections.sort_unstable_by_key(|section| (*section != CONFIG_SECTION, *section));
 
     let mut out = String::new();
@@ -369,9 +355,8 @@ pub(super) fn ordered_text(ini: &Ini) -> String {
             continue;
         };
 
-        // Every section but the first is kept clear of what came before it: the settings
-        // section ends with the last heading's last key, and a list section beginning right
-        // under it reads as another key of that heading.
+        // Blank line between sections; none above the first. Without it a list section directly
+        // under the last heading reads as part of that group.
         if !out.is_empty() {
             out.push('\n');
         }
@@ -385,7 +370,8 @@ pub(super) fn ordered_text(ini: &Ini) -> String {
             .map(|(key, value)| (key.as_str(), value))
             .collect();
 
-        // A section below the settings one is one list and is written as one run.
+        // Non-settings sections: no headings, keys sorted alphabetically (`[text]` holds
+        // `extensions` and `names`).
         if section != CONFIG_SECTION {
             keys.sort_unstable_by_key(|(key, _)| *key);
             write_keys(&mut out, &keys);
@@ -404,8 +390,7 @@ pub(super) fn ordered_text(ini: &Ini) -> String {
             }
             in_heading.sort_unstable_by_key(|(key, _)| *key);
 
-            // No blank line above the first heading: what it would separate it from is
-            // the section's own name.
+            // No blank line above the first heading (nothing above it but `[settings]`).
             if !written.is_empty() {
                 out.push('\n');
             }
@@ -430,27 +415,19 @@ pub(super) fn ordered_text(ini: &Ini) -> String {
     out
 }
 
-/// Whether a file is one whose settings were grouped the way an earlier build grouped them.
+/// Whether the known `; <heading>` lines in `config.ini` text are missing, repeated or in an
+/// order other than `SETTING_GROUPS` (the order this build writes).
 ///
-/// A heading is a comment, so a file grouped by one arrangement holds exactly the settings of a
-/// file grouped by another: nothing is read back from the difference and every key is read the
-/// same either way. What the headings a file does list, and the order it lists them in, do say
-/// is whether it was written before a heading was added, before a setting moved out of another
-/// one, or before the menus themselves were rearranged — and the grouping is the app's to
-/// write, so such a file is written again rather than left with the shape it happens to have.
-///
-/// One write puts every heading back at once, in the order of the table, so a file this has been
-/// through lists them as this build lists them and is left alone the next time it is read. That
-/// is the whole point of asking the question about the text rather than about the parse: the
-/// file is read once a second while it is being watched, and a file the app has just written
-/// must not be a file there is something to write. The question is asked of the text for that
-/// reason too — a heading is a comment, and a parse keeps everything about a file except the
-/// comments (`load`, `reload_from_disk`).
+/// Headings are comments only: settings read identically under any grouping; only a rewrite
+/// (`save` -> `ordered_text`) restores this build's grouping, so an old grouping is rewritten
+/// once and is clean on the next read.
+/// WHY text rather than the parsed `Ini`: a parse drops comments, and the watcher reloads on
+/// file changes — a file the app just wrote must not look like one to write again.
+/// XREF: `load` (calls this and forces `save` when true), `ordered_text`.
 pub(super) fn headings_are_old(text: &str) -> bool {
-    // The headings the file lists, in the order it lists them. Compared against the whole line
-    // rather than searched for in the file, so a key named after a heading — or a heading
-    // written inside a value — is not read as one, and a line's own trailing space is not part
-    // of the comparison: an editor that leaves one is not a reason to write the file again.
+    // Known headings in file order, matched on the trimmed full line (`; ` prefix, exact
+    // remainder) so a key/value spelling a heading is not counted, and trailing whitespace or
+    // CRLF is ignored.
     let listed: Vec<&str> = text
         .lines()
         .filter_map(|line| {
@@ -461,25 +438,19 @@ pub(super) fn headings_are_old(text: &str) -> bool {
         })
         .collect();
 
-    // Every heading the table names, in the order the tray lists them. A file missing one, or
-    // listing them in another order, is a file written before the settings were arranged this
-    // way — and a heading the table does not name at all, `; Ungrouped` among them, is no part
-    // of the question: what is compared is the headings this app writes and the places they
-    // are written in.
+    // Expected order = SETTING_GROUPS order. Unknown headings (`; Ungrouped`, others) are
+    // ignored; a missing, extra-known or reordered heading makes `listed != written`.
     let written: Vec<&str> = SETTING_GROUPS.iter().map(|(heading, _)| *heading).collect();
 
     listed != written
 }
 
-/// The text of a file as the app reads it, or `None` for a file this app cannot read: one that
-/// holds no setting of its own, which is what a zero-length file left behind by a write that
-/// was cut short is, and what a file this app did not write is.
+/// Parse `text` as this app's `config.ini`; `None` when it is not one: `Ini::read` error, no
+/// `[settings]` section, or an empty `[settings]` (zero-length/truncated write, or foreign INI).
 ///
-/// A file that cannot be read is not guessed at. Reading nothing out of one leaves every
-/// setting where a fresh one starts, and the headings and keys a file of this app's own writes
-/// and this one does not are then a reason to write those defaults over it — a write with
-/// nothing to do with the file, which is the one kind of write this app does not make (see
-/// `load`, `reload_from_disk`).
+/// CONTRACT: `None` means "not a config of this app", not "empty config" — callers must not
+/// write defaults over such a file (`load`, `reload_from_disk`). Reading nothing out of one
+/// would leave defaults in memory whose absent keys `differs` would then report as a write.
 pub(super) fn read_ini(text: &str) -> Option<Ini> {
     let mut ini = Ini::new();
     if ini.read(text.to_string()).is_err() {
@@ -492,14 +463,14 @@ pub(super) fn read_ini(text: &str) -> Option<Ini> {
         .then_some(ini)
 }
 
-/// The two files the installer leaves behind for the app to find, taken as it starts.
+/// Read and delete the reset markers beside `config.ini`, returning
+/// `(reset_settings, reset_extensions)` for `load` to apply.
 ///
-/// The installer never writes `config.ini` — a second writer of that file would carry the
-/// defaults of whenever the installer was built, and an installation made that way would keep
-/// them for good (see the packaging metadata in `Cargo.toml`) — so a box on its page is a file
-/// beside `config.ini` instead, and the app is what reads it. Each is removed as it is read:
-/// what it asks for is applied once, and one left behind would be applied again on a later
-/// start, after the user had set something of their own.
+/// CONTRACT: each marker present is removed here (`fs::remove_file`, errors ignored) before the
+/// reset runs, so it applies once even if the following save fails.
+/// GOTCHA: `packaging/nsis/installer.nsi` no longer writes these markers (its reset page was
+/// dropped and it writes nothing beside `config.ini`); only tests create them today, but `load`
+/// still honours externally created ones.
 pub(super) fn take_reset_markers(folder: &Path) -> (bool, bool) {
     let settings = folder.join("reset-settings.marker");
     let extensions = folder.join("reset-extensions.marker");
@@ -517,14 +488,9 @@ pub(super) fn take_reset_markers(folder: &Path) -> (bool, bool) {
     (reset_settings, reset_extensions)
 }
 
-/// The folder a test build of the app keeps its own configuration in, while a test holds one:
-/// the folder of a test's own rather than the machine's own.
-///
-/// The machine's own configuration file is one file that a run of the app reads every second
-/// (`main`'s watcher) and writes back what it read, so a test that read or wrote it changed
-/// what that run had — and a value no menu offers, a number a hand never chose, stayed.
-///
-/// The file is one file, so one test at a time has the app's own folder.
+/// Serializes `ConfigFolderOfItsOwn` guards: one guarded test at a time holds the app config
+/// path. Test builds never touch the machine's real `config.ini`, which a running app's watcher
+/// reloads (`src/main.rs::watch_the_configuration`) and would write back into its own state.
 #[cfg(test)]
 static FILE_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -532,16 +498,13 @@ static FILE_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static HELD_FOLDER: std::sync::Mutex<Option<(std::thread::ThreadId, PathBuf)>> =
     std::sync::Mutex::new(None);
 
-/// The folder of a test's own, held while the test has the app's configuration file. The
-/// app's own folder is pointed at it for as long as the guard lives, and the folder goes
-/// away with it — including whatever the app wrote in it.
+/// Test guard holding a temp config folder (`config.ini` inside) for its owner thread; `Drop`
+/// clears `HELD_FOLDER` and removes the folder and everything the app wrote in it.
 ///
-/// It is pointed at it for the thread that *took* the guard and for no other, which is the whole of
-/// what keeps a test beside this one out of its round trip: the app is asked for its configuration
-/// from wherever the app is running, and in a test binary that is a test's own thread — so an
-/// unguarded test saving its settings would otherwise be answered with the folder of whichever
-/// guarded test happened to be holding one, and its write would land in the middle of that test's
-/// save-and-read-back (see `test_folder`).
+/// INVARIANT: `test_folder` returns this folder only to the thread that took the guard; any
+/// other test thread gets the per-process fallback folder, so an unguarded save cannot land in
+/// the middle of this test's save/read-back round trip (see `test_folder`).
+/// XREF: `ConfigFolderOfItsOwn::take`, `test_folder`, `AppConfig::folder`.
 #[cfg(test)]
 pub(crate) struct ConfigFolderOfItsOwn {
     path: PathBuf,
@@ -550,14 +513,13 @@ pub(crate) struct ConfigFolderOfItsOwn {
 
 #[cfg(test)]
 impl ConfigFolderOfItsOwn {
-    /// A folder made for the test now, and the configuration file the app reads and writes
-    /// in it. One folder a test rather than one the tests share, so that two tests running
-    /// beside each other are not answered with each other's file.
+    /// Lock `FILE_TURN`, create `rust-hover-preview-config-<pid>-<n>` in the temp dir, publish
+    /// `(current thread, folder)` in `HELD_FOLDER`, and return the guard owning the turn.
+    /// Poisoned `FILE_TURN` is recovered (`into_inner`) so one panicked test does not break later
+    /// ones.
     pub(crate) fn take() -> Self {
-        // The turn is taken before the folder is: a test whose guard went away while another
-        // still had the app pointed at its folder would clear it out from under it. A test that
-        // panicked with the turn leaves it poisoned, and the tests after it still have to have
-        // their own file.
+        // ORDER: take `FILE_TURN` before publishing `HELD_FOLDER`; `Drop` clears `HELD_FOLDER`
+        // before the guard (field drop order) releases the turn.
         let _turn = FILE_TURN
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -578,7 +540,7 @@ impl ConfigFolderOfItsOwn {
         Self { path, _turn }
     }
 
-    /// The file the app's own configuration is, in the folder of the test's own.
+    /// Path of `config.ini` inside this guard's folder.
     pub(crate) fn config_file(&self) -> PathBuf {
         self.path.join("config.ini")
     }
@@ -595,20 +557,16 @@ impl Drop for ConfigFolderOfItsOwn {
     }
 }
 
-/// Put the engine choices back to engines this machine has, asked at a start and at every
-/// reload.
+/// Put engine choices naming missing programs back to installed ones; runs on `load` and on
+/// every `reload_from_disk`.
 ///
-/// The video choice naming a player that is not here goes back to `Best`, and the Office
-/// choices naming an engine that is not here go back to one that is (see
-/// `office_formats::reset_unavailable_choices`): the setting itself stops naming a program
-/// the machine no longer has, rather than every question downstream skipping it per file.
-///
-/// The codec answers are asked again first, because they are kept between hovers: a machine
-/// that lost its mpv while this run was up is answered from the cache until something asks
-/// the machine again, and this is the something — a reload happens at a start, on opening
-/// the tray menu, and when the file is written, never per hover. Nothing here takes the
-/// configuration's lock: a reload runs under it, and each answer is asked of the
-/// configuration in hand or of a lock of its own.
+/// CONTRACT: `video_engine` not `installed_in(config)` -> `DEFAULT_VIDEO_ENGINE` (`Best`); Office
+/// engines are handled by `src/formats/office_formats.rs::reset_unavailable_choices`.
+/// ORDER: `src/formats/codecs.rs::refresh` first — clears the between-hover probe caches (ffplay,
+/// ffprobe, mpv, normalize, f3d); a machine that lost mpv mid-run is otherwise answered from
+/// cache. Reloads happen at start, tray menu open and config file changes, never per hover.
+/// INVARIANT: never locks `CONFIG` (a reload already holds it); probes use the passed
+/// `&AppConfig` (`installed_in`) and each codec cache's own lock.
 fn reset_engine_choices(config: &mut AppConfig) {
     crate::formats::codecs::refresh();
 
@@ -619,14 +577,13 @@ fn reset_engine_choices(config: &mut AppConfig) {
     crate::formats::office_formats::reset_unavailable_choices(config);
 }
 
-/// Where a test build of the app keeps its own configuration while a test does not hold a
-/// folder of its own: one folder of the tests' own, never the machine's.
+/// Config folder for test builds: the guarded folder of `HELD_FOLDER` when the current thread
+/// owns it, else the per-process temp folder `rust-hover-preview-tests-<pid>`. Never the
+/// machine's real config folder.
 ///
-/// The held folder is handed to the thread that took the guard and to no other. A test beside this one
-/// — a tray menu, a chrome button, a save of its own — is asking from its own thread, and what it must
-/// not be answered with is the folder a guarded test is in the middle of a save and a read-back
-/// through: that is the round trip this test's own file failed, a file that was there when it was
-/// written and gone when it was read (see `HELD_FOLDER`).
+/// WHY thread-scoped: a test beside a guarded one (tray menu, chrome button, its own save) asks
+/// from its own thread; handing it the guarded folder would inject writes into that test's
+/// save/read-back round trip (`HELD_FOLDER`).
 #[cfg(test)]
 fn test_folder() -> PathBuf {
     let held = HELD_FOLDER
@@ -635,20 +592,20 @@ fn test_folder() -> PathBuf {
 
     match held.as_ref() {
         Some((thread, path)) if *thread == std::thread::current().id() => path.clone(),
-        // One folder a run rather than one the runs share: a setting a failed run left in the
-        // shared folder was read back as this run's own (see `config_reload_tests` and
-        // `dropped_files` for the two that did).
+        // Per-process folder, not a shared name across runs: leftovers from a failed run were
+        // read back as the next run's own
+        // (`src/ui/preview_window/event_loop.rs::config_reload_tests`,
+        // `src/ui/preview_window/tests/dropped_files.rs`).
         _ => std::env::temp_dir().join(format!("rust-hover-preview-tests-{}", std::process::id())),
     }
 }
 
 impl AppConfig {
-    /// The app's own folder under the roaming profile, holding `config.ini` and
-    /// the `theme` folder beside it.
-    ///
-    /// A test build has a folder of its own for as long as a test holds one, and never the
-    /// machine's own: that file is the one a run of the app is watching (see
-    /// `ConfigFolderOfItsOwn`).
+    /// The app's config folder: `%APPDATA%\rust-hover-preview` normally, the portable data
+    /// root (`crate::paths::data_root`, `.portable` beside the exe) when set, or `None` with no
+    /// profile dir. Holds `config.ini`, `theme/` and `lang/`.
+    /// `#[cfg(test)]`: always `test_folder()` — never the machine's file the running app watches
+    /// (`ConfigFolderOfItsOwn`).
     fn folder() -> Option<PathBuf> {
         #[cfg(test)]
         {
@@ -668,39 +625,39 @@ impl AppConfig {
         Self::folder().map(|folder| folder.join("config.ini"))
     }
 
-    /// The folder the user's `.tmTheme` files live in, beside `config.ini`.
+    /// User `.tmTheme` folder: `<config folder>/theme`.
     pub fn theme_dir() -> Option<PathBuf> {
         Self::folder().map(|folder| folder.join("theme"))
     }
 
-    /// The folder the user's language files live in, beside `config.ini` — the folder layer of
-    /// `lang`, where a file of a baked locale overrides it key by key and a file of a locale no
-    /// build carries is a language of its own.
+    /// User language folder: `<config folder>/lang`. Folder layer of `src/lang/mod.rs`: a file
+    /// for a baked locale overrides it per key (folder wins); a locale with no baked file is a
+    /// language of its own.
     pub fn lang_dir() -> Option<PathBuf> {
         Self::folder().map(|folder| folder.join("lang"))
     }
 
-    /// The configuration as the file has it, with whatever the file had wrong or missing put
-    /// right.
+    /// Load the configuration, repairing what the file has wrong or missing.
     ///
-    /// The file is read in one of two ways: there is none, so a fresh installation is written —
-    /// or there is one, and the lists it holds that are this app's own older ones are brought up
-    /// before anything is read from it (`formats::lists::repair_older_lists`), and the settings
-    /// it holds under
-    /// headings an older build wrote are grouped again the way this build groups them
-    /// (`headings_are_old`) — since the file is what the user edits and a key left missing would
-    /// be repaired again on every load. It is written back where that left something to write,
-    /// and where it did not, the file on disk is left exactly as it is: a file this build wrote,
-    /// with nothing deleted from it and nothing added to it since, is one there is nothing to say
-    /// about.
+    /// Fresh run (`config.ini` absent -> `is_first_run = true`): `Default` is saved at the end.
+    /// Existing file: `read_ini` parses; `headings_are_old` flags old heading grouping;
+    /// `migrate::apply_pending` runs version steps (or on `Ahead::NewerThanThisBuild` prints to
+    /// stderr and sets `ahead_of_us = Stated::is_ahead_of_this_build`); `lists::repair_older_lists`
+    /// brings app-authored old built-in lists to current; `apply_ini` reads settings;
+    /// `repair_stranded_pin_gate` and `reset_engine_choices` run; then `save()` runs only when
+    /// `!ahead_of_us && (repaired || differs)`.
+    /// CONTRACT: a file this build wrote and nobody touched is left byte-identical (no rewrite
+    /// loop for the watcher). A rewritten file is regenerated from `to_ini` via `ordered_text`
+    /// (comments and key order are not preserved).
+    /// ORDER: reset markers beside the file are consumed after the load and saved before return
+    /// (`take_reset_markers`).
     pub fn load() -> Self {
         let mut config = Self::default();
 
-        // The folder exists before anything can list it, so that adding a theme is
-        // dropping a file into a path the app can name rather than creating one.
+        // Create `theme/` before anything lists it, so adding a theme is dropping a file into a
+        // path the app can name.
         theme_files::ensure();
-        // And the language folder beside it, for the same reason: a translation is a file
-        // dropped into a folder the app can name rather than a folder made by hand first.
+        // Same for `lang/`: a translation is dropped into a folder the app already created.
         crate::lang::ensure_folder();
 
         let Some(path) = Self::config_path() else {
@@ -709,32 +666,34 @@ impl AppConfig {
 
         config.is_first_run = !path.exists();
         if !config.is_first_run {
-            // A file that cannot be read is left exactly where it is, and what it holds is not
-            // guessed at: writing the defaults over it would be a write with nothing to do with
-            // the file, which is the one kind of write this app does not make. A file that is
-            // missing by then — or was never there — is the fresh installation below.
+            // Unreadable file: leave it untouched — defaults are never written over a file this
+            // app cannot read. GOTCHA: `is_first_run` was latched from `path.exists()` above; a
+            // file deleted between that check and this read keeps `is_first_run == false`, so the
+            // fresh-install `save` below does not run for it.
             //
-            // The text is read here rather than by `Ini::load`, which reads and parses the same
-            // file: a parse keeps nothing of the comments, and whether the settings sit under the
-            // headings this build writes them under is a question about the text (see
-            // `headings_are_old`). A file holding no setting of its own at all — a zero-length
-            // one among them — is not read at all (see `read_ini`).
+            // Read via `fs::read_to_string` + `read_ini` instead of `Ini::load`: a parse drops
+            // comments, and `headings_are_old` must see the raw text. A file with no non-empty
+            // `[settings]` (zero-length included) is skipped (`read_ini`).
             if let Ok(text) = fs::read_to_string(&path) {
                 if let Some(mut ini) = read_ini(&text) {
                     let old_headings = headings_are_old(&text);
 
-                    // The file's own numbers first: a shape older than this build's is read
-                    // through the steps between the two, and one below the cut is given the
-                    // recommended settings whole rather than a key at a time (see `migrate`).
+                    // Version stamps first: `apply_pending` runs `STEPS` selected from
+                    // `stated.version`. GOTCHA: `whole_file` (`config_version <
+                    // MIN_SUPPORTED_VERSION`) only stamps both numbers and marks the file
+                    // touched; settings are still read from the file by `apply_ini`, not replaced
+                    // with recommended defaults (`src/config/config/migrate.rs::Applied`).
                     let stated = migrate::Stated::of(&ini);
                     let mut repaired = old_headings;
                     let mut ahead_of_us = false;
 
                     match migrate::apply_pending(&mut ini, stated) {
                         Ok(bumped) => {
-                            // What the steps did is said rather than left to be noticed: a setting
-                            // that moves between one start and the next with nothing said about it
-                            // reads as the app forgetting what a person chose.
+                            // Print the steps' `why` so a setting that moves between starts is
+                            // explained (`Applied::says_itself`).
+                            // GOTCHA: `||` short-circuits — when the migration touched anything,
+                            // `lists::repair_older_lists` is skipped on this load; the save below
+                            // rewrites the file and the next load repairs the lists.
                             if let Some(says) = bumped.says_itself() {
                                 eprintln!("config.ini: {says}");
                             }
@@ -742,14 +701,12 @@ impl AppConfig {
                                 bumped.touched_anything() || lists::repair_older_lists(&mut ini);
                         }
                         Err(ahead) => {
-                            // A shape newer than this build is one whose steps this build has not
-                            // got, so none of them is run and no repair is applied: half of a file
-                            // read as a configuration of this build is a configuration that
-                            // disagrees with the file. What is *not* refused is reading it — the
-                            // file says what the app uses for as long as this process lives, and a
-                            // process that used the defaults instead is one where every setting
-                            // silently reverted. What it does not do is write, which is the half
-                            // that cannot be taken back (see `file_is_ahead_of_us`).
+                            // `Ahead::NewerThanThisBuild`: no steps, no list repair. The file is
+                            // still read — its settings are used as written for this process's
+                            // lifetime; defaults would silently revert every setting.
+                            // `ahead_of_us = stated.is_ahead_of_this_build()` (`min_reader >
+                            // SELF_MIN_READER`) suppresses the rewrite below; `save` re-checks the
+                            // same predicate via `file_is_ahead_of_us`.
                             eprintln!("config.ini: {}", ahead.says_itself());
                             ahead_of_us = stated.is_ahead_of_this_build();
                         }
@@ -757,26 +714,20 @@ impl AppConfig {
 
                     config.apply_ini(&ini);
 
-                    // A pin gate left off under `Both` with the hover-only target is one no
-                    // tray row and no toggle key press can bring back on: it is restored here,
-                    // before the file is compared to what the app holds, so the start writes
-                    // the corrected value back where the file is this build's own shape.
+                    // Stranded pin gate (`Both` + `HoverOnly` + `pin_enabled == false`): no tray
+                    // row or toggle press can re-enable pinning. Restored before `differs`, so the
+                    // save below writes the corrected value back.
                     config.repair_stranded_pin_gate();
 
-                    // An engine this machine has not got is put back to one it has: the choice
-                    // names a program that is not here, which the router would ignore anyway,
-                    // and a row marked for it is greyed besides (see `reset_engine_choices`).
+                    // Engine choice naming a missing program -> installed one
+                    // (`reset_engine_choices`; the tray row is greyed on `installed_in`).
                     reset_engine_choices(&mut config);
 
-                    // The file is written again where the repair had a list to bring up or a
-                    // heading to put back, and where it does not hold what this app writes: a
-                    // setting the file does not have, one whose value is not the value the app
-                    // reads it back as — which is every value the app could not read at all —
-                    // and any key that is not one the app writes, which is where a name this
-                    // app no longer uses goes.
-                    // A file a newer build wrote is not written, whatever else the read found: the
-                    // settings this build holds are its own reading of a shape it has no name for,
-                    // and `save` answers that itself (see `file_is_ahead_of_us`).
+                    // Rewrite when a repair flagged the file (old headings, migrated stamps/keys,
+                    // repaired lists) or `differs` is true: a missing key, a value that is not
+                    // the canonical spelling `to_ini` writes (unreadable values keep the default,
+                    // so they differ), or any extra key (e.g. a retired name). `ahead_of_us`
+                    // suppresses this; `save` also refuses a newer-build file itself.
                     if !ahead_of_us && (repaired || config.differs(&ini)) {
                         config.save();
                     }
@@ -788,10 +739,9 @@ impl AppConfig {
             config.save();
         }
 
-        // What the installer left behind, if it left anything: the two boxes on its page are two
-        // files beside this one, and this is where they are read — after the file itself, so what
-        // they ask for is what the configuration ends up holding, and before it is handed out, so
-        // nothing is ever read out of a configuration that is about to be replaced.
+        // Reset markers beside `config.ini`: read after the file itself and before `config` is
+        // returned, so the reset is what the caller gets. `take_reset_markers` deletes them, so
+        // the reset applies once. GOTCHA: the NSIS installer no longer writes them (no reset page).
         if let Some(folder) = Self::folder() {
             let (reset_settings, reset_extensions) = take_reset_markers(&folder);
 
@@ -810,70 +760,64 @@ impl AppConfig {
         config
     }
 
-    /// Read the file again, after the watcher saw it change, with the same repairs a start
-    /// puts it through — and none of its writing.
+    /// Re-read `config.ini` after a file change, applying the same repairs as `load` in memory
+    /// only — never writes the file.
     ///
-    /// What the file says is taken, and what it has wrong or missing is put right in what the
-    /// app is using: a value it cannot read, a key of the user's own, a setting named the way an
-    /// older build named it, a list of this app's own from before it grew. The file is left to
-    /// say what it said — the next start is what writes it, the same way it always was.
-    ///
-    /// A write here would be a write the watcher sees, and the write is the whole of the
-    /// trouble: the file is the one the user is holding open in the editor this app's own
-    /// `Edit Config.ini` row put them in, and an editor writes the file in place — a read a
-    /// second later takes half of what they are writing and writes the whole of the app's own
-    /// view back over it, which is their edit gone. A write here is also what made an outside
-    /// write stay: the app read what some other writer had put there, and the next thing on
-    /// disk was the app's own agreeing with it (see `save`).
+    /// Applied: `migrate::apply_pending` (stamps/steps in `ini`), `lists::repair_older_lists`
+    /// when not ahead, `apply_ini` (with legacy key aliases), `repair_stranded_pin_gate`,
+    /// `reset_engine_choices`. What the file has wrong or missing is fixed in the held
+    /// `AppConfig`; the file keeps its current text until a later `save` rewrites it.
+    /// WHY no write: the file may be open in the user's editor (`Edit Config.ini`); an in-place
+    /// editor write can be read half-written, and writing back would overwrite the user's edit. A
+    /// write here would also echo an external write back as the app's own (see `save`).
     pub fn reload_from_disk(&mut self) {
         if let Some(path) = Self::config_path() {
             if let Ok(text) = fs::read_to_string(&path) {
                 if let Some(mut ini) = read_ini(&text) {
-                    // The numbers are the same question here as at a start, and the answer is
-                    // taken the same way: what a shape older than this one says is brought up in
-                    // what the app uses, and a file newer than this build is not read at all — the
-                    // file is the user's, and it is theirs in a shape this build does not write.
+                    // Version stamps first, as in `load`: steps are applied to `ini`; on
+                    // `Ahead::NewerThanThisBuild` no step or repair runs, and
+                    // `stated.is_ahead_of_this_build()` gates the list repair below. The file's
+                    // settings are still read by `apply_ini` (used as written).
                     let stated = migrate::Stated::of(&ini);
                     let ahead_of_us = match migrate::apply_pending(&mut ini, stated) {
                         Ok(_) => false,
                         Err(ahead) => {
-                            // The same answer a start gives, and for the same reason: the file is
-                            // read, nothing is repaired, nothing is written, and what it says is
-                            // what the app uses until the process ends (see `file_is_ahead_of_us`).
+                            // Same stderr message as `load`; `ahead_of_us` becomes
+                            // `stated.is_ahead_of_this_build()`, which skips list repair below
+                            // (this function never writes).
                             eprintln!("config.ini: {}", ahead.says_itself());
                             stated.is_ahead_of_this_build()
                         }
                     };
 
-                    // Read through the repairs rather than writing them back: a list of this
-                    // app's own from before it grew, a setting a build before this one named
-                    // differently, or a file an older build grouped the way it grouped them, is
-                    // what the app uses from here on, and the file keeps what it had until a start
-                    // writes it.
+                    // Repairs are read into the config, not written back: older built-in lists
+                    // (when not ahead) and legacy key aliases (`apply_ini`) take effect from here
+                    // on; the file keeps its text until a later `save`. Heading grouping needs no
+                    // repair on read — only `load` checks `headings_are_old`.
                     if !ahead_of_us {
                         lists::repair_older_lists(&mut ini);
                     }
                     self.apply_ini(&ini);
 
-                    // The stranded pin gate is restored in what the app uses, not in the file:
-                    // a write here would be the one this read never makes (see `reload_from_disk`).
+                    // Stranded pin gate repaired in memory only; `reload_from_disk` never writes.
                     self.repair_stranded_pin_gate();
 
-                    // The engine repair a start puts the file through, for the same reason an edit
-                    // to the file is put through the others: a choice naming a program this machine
-                    // has not got is answered with one it has (see `reset_engine_choices`).
+                    // Engine repair for the same reason: choice naming a missing program is
+                    // replaced with an installed one (`reset_engine_choices`).
                     reset_engine_choices(self);
                 }
             }
         }
     }
 
-    /// Read the file again, but not a level this process wrote and a hand has since moved past.
+    /// `reload_from_disk`, but keep the held `(video, audio)` level where the file still holds
+    /// the value this process last saved (`last_written_levels`), and return
+    /// `(video_changed, audio_changed)` relative to the values held before the reload.
     ///
-    /// A half the reloaded file holds at what the last `save` put there is one the app already
-    /// knows better than the file does: the level in hand is kept, and the half is not reported
-    /// as changed, so no publisher pushes the file's stale level onto a knob. A half the file
-    /// holds at anything else is an edit somebody made by hand, and it is taken whole.
+    /// WHY: the watcher reloads after this process's own save, when the file can hold a level
+    /// older than the knob; a half equal to the last written value is restored to the in-hand
+    /// value and reports `false` (no publisher pushes the stale file level). A half at any other
+    /// value is a hand edit and is taken whole.
     pub fn reload_from_disk_keeping_our_own_levels(&mut self) -> (bool, bool) {
         let before = (self.video_volume, self.audio_volume);
         self.reload_from_disk();
@@ -890,23 +834,22 @@ impl AppConfig {
         (self.video_volume != before.0, self.audio_volume != before.1)
     }
 
-    /// Write the configuration out: `to_ini` says what it holds, and `ordered_text` says what
-    /// the text of the file is.
+    /// Write `config.ini` as `ordered_text(&self.to_ini())`: staged beside it as `config.ini.new`
+    /// (`write_all` + `sync_all`) then `fs::rename`d over it, so an interrupted write leaves the
+    /// old file whole rather than zero-length (an empty file is not a config, see `read_ini`).
     ///
-    /// The text is written beside the file and moved over the one that is there rather than
-    /// written into it, so that a write cut short — the process ended while it was happening,
-    /// which is what a build does to a running copy so it can link over its binary
-    /// (`build.rs`), or a disk that filled — leaves the file as it was, whole, rather than
-    /// half-written or empty. A zero-length file is one the next start cannot read, and every
-    /// setting it does not find in it is a setting it writes the default back over (see
-    /// `read_ini`).
+    /// CONTRACT: no-op when `file_is_ahead_of_us()` (on-disk file written by a newer build) —
+    /// enforced at this single write door for every caller (tray row, reset, first run, start).
+    /// CONTRACT: on rename failure (existing file opened without delete share, e.g. an editor),
+    /// the staged file is removed and the text is written in place (`fs::write`).
+    /// `LAST_WRITTEN_LEVELS` is updated whenever the staged write succeeded (rename/fallback
+    /// result unchecked).
+    /// WHY staged: `scripts/build-release.ps1` force-kills a running copy before linking over the
+    /// exe; `sync_all` also guards power loss between write and rename.
     pub fn save(&self) {
-        // A file a newer build wrote is not written by this one, whatever asked for it: the settings
-        // this process holds are its own reading of a shape it has no name for, and a write here
-        // would put them over what the newer build left, with nothing said about it. The guard is at
-        // this door rather than at each caller because `save` is the one door every write goes
-        // through — a tray row, a reset, a first run and a start all end here (see
-        // `file_is_ahead_of_us`).
+        // Single write door: refuse to overwrite a file a newer build wrote (that build may name
+        // keys this one cannot, and a write would silently drop them). The predicate re-reads the
+        // file each call (`file_is_ahead_of_us`), never a cached flag.
         if file_is_ahead_of_us() {
             return;
         }
@@ -918,10 +861,8 @@ impl AppConfig {
 
             let text = ordered_text(&self.to_ini());
             let staged = path.with_extension("ini.new");
-            // What is moved is on the disk rather than in the write cache when the move puts it
-            // under the app's own name: a machine that lost the power between the two would
-            // otherwise be left with a file holding nothing, which is the whole of what
-            // writing beside and moving is for.
+            // `sync_all` flushes the staged file to disk before the rename: otherwise power loss
+            // between write and rename could leave a zero-length `config.ini` under the app name.
             let staged_written = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -933,22 +874,18 @@ impl AppConfig {
                 });
 
             if staged_written.is_ok() {
-                // The move is what puts the new text in place, so what a reader finds under
-                // the app's own name is the whole text or the file that was there.
+                // Atomic replace: readers see either the old whole file or the new whole text.
                 if fs::rename(&staged, &path).is_err() {
-                    // A move the machine does not allow — the file is held open where it
-                    // stands, by a thing that shares it without the delete the move needs —
-                    // still leaves the setting to be written down, and a setting left
-                    // unwritten is one the next read takes back off the app. The text goes
-                    // into the file that is there, the one write this app made before it
-                    // wrote beside.
+                    // Rename refused (existing file shared without delete access, e.g. an open
+                    // editor): drop the staged file and write in place so the setting is not lost
+                    // to the next read.
                     let _ = fs::remove_file(&staged);
                     let _ = fs::write(&path, text);
                 }
 
-                // The levels this write put on disk: a watcher that sees the file change is
-                // seeing its own write, not an edit to read back (see
-                // `reload_from_disk_keeping_our_own_levels`).
+                // Record the clamped levels this write put on disk (video, audio) so a watcher
+                // reload of our own save does not take them back
+                // (`reload_from_disk_keeping_our_own_levels`).
                 *LAST_WRITTEN_LEVELS
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((
@@ -961,48 +898,46 @@ impl AppConfig {
         }
     }
 
-    /// Every setting back at what this build recommends, with the extension lists left exactly
-    /// as they are.
+    /// Reset every persisted setting to `Default` (this build's recommended values), keeping
+    /// extension lists, `custom_presets`, `excluded_extensions`, `is_first_run` and
+    /// `run_as_administrator` as they are.
     ///
-    /// What is recommended is what a configuration that has just been made holds (`Default`),
-    /// so this is the file a fresh installation would be given — written as values rather than
-    /// as a removal of the file, since a `config.ini` that is missing is a first run and all
-    /// that follows from one. `is_first_run` is not a setting and is carried across: a reset
-    /// asked for during a first run is still a first run.
+    /// Written as values rather than by removing `config.ini` (an absent file is a first run).
+    /// `is_first_run` is runtime-only, carried so a reset during a first run stays one.
+    /// WHY `run_as_administrator` is kept: its off state removes the elevated scheduled task, a
+    /// machine write needing the elevated token — resetting it would raise a UAC prompt mid-dialog
+    /// (or fail silently if refused); keeping it leaves file and machine in agreement.
+    /// WHY presets/exclusions/lists are kept: user-authored data, not app defaults; lists are reset
+    /// by `reset_extension_lists` instead.
     pub fn reset_to_recommended(&mut self) {
         let taken = lists::held(self);
         let presets = self.custom_presets.clone();
         let excluded_extensions = self.excluded_extensions.clone();
         let is_first_run = self.is_first_run;
-        // **The elevated start is carried across for a reason of its own.** `run_as_administrator`
-        // is the one setting here whose off state is a scheduled task's removal, and a removal is a
-        // machine write that needs the elevated token: a reset that put it back to off would raise a
-        // UAC prompt in the middle of a question about settings, and would fail silently where the
-        // prompt was refused. So a reset leaves it, and the file goes on agreeing with the machine.
         let run_as_administrator = self.run_as_administrator;
 
         *self = Self::default();
         self.is_first_run = is_first_run;
         self.run_as_administrator = run_as_administrator;
         lists::put(self, taken);
-        // A custom preview is the user's own program rather than a setting of this app's, so a
-        // reset of the settings leaves the presets exactly as they were — the same reason the
-        // extension lists and the global exclusion list are carried across.
         self.custom_presets = presets;
         self.excluded_extensions = excluded_extensions;
     }
 
-    /// Every extension list back at the built-in one, with every other setting left alone.
+    /// Reset every `LIST` row's extension list to its built-in list (`lists::reset_built_in`);
+    /// no other setting or preset is touched.
     pub fn reset_extension_lists(&mut self) {
         lists::reset_built_in(self);
     }
 
-    /// The settings that do not hold what this build recommends, as `(key, now, recommended)`.
+    /// Settings whose `to_ini` value differs from `Default::to_ini()`, sorted by key, as
+    /// `(key, now, recommended)`.
     ///
-    /// Both sides are read out of `to_ini`, so what is named is what the user would see change
-    /// in the file, under the key the file writes it as. The extension lists are not part of the
-    /// question — they are the other reset's business — and the answer is sorted by key, so the
-    /// dialog built out of it reads the same way every time.
+    /// CONTRACT: `[settings]` keys only (lists and `[custom:*]` presets live in other sections);
+    /// `now`/`recommended` are the file spellings (`to_ini` strings; `now` is empty when the key
+    /// is absent). `run_as_administrator` and `excluded_extensions` are filtered out because
+    /// `reset_to_recommended` keeps them; the result drives whether the tray reset row is enabled
+    /// and the dialog's list.
     pub fn settings_apart_from_recommended(&self) -> Vec<(String, String, String)> {
         let recommended = Self::default().to_ini();
         let mine = self.to_ini();
@@ -1025,15 +960,16 @@ impl AppConfig {
         }
 
         apart.sort();
-        // The settings a reset leaves exactly as they are are not ones it offers to change: the
-        // row names what a reset would change, and a key it will leave alone is not one of them
-        // (see `reset_to_recommended`).
+        // Keys a reset leaves alone are not offered as changes (`reset_to_recommended`).
         apart.retain(|(key, ..)| key != "run_as_administrator" && key != "excluded_extensions");
         apart
     }
 
-    /// The extension lists that are not the built-in ones, named by the section they are written
-    /// under — `text` once, though that section holds two lists (`extensions` and `names`).
+    /// Non-`[settings]` sections whose keys differ from `Default::to_ini()`, sorted.
+    ///
+    /// CONTRACT: one name per section even when the section holds two lists (`text` =
+    /// `extensions` + `names`). GOTCHA: `to_ini` also emits `[custom:<name>]` preset sections, so
+    /// those names are returned too although `reset_extension_lists` only resets `LIST` rows.
     pub fn lists_apart_from_built_in(&self) -> Vec<String> {
         let built_in = Self::default().to_ini();
         let mine = self.to_ini();

@@ -1,8 +1,8 @@
 use super::*;
 
-/// The font list is the fifth of them and behaves like the rest: a file that has never
-/// named it is written out with the built-in entries, and one that has been edited keeps
-/// what the user wrote.
+/// `[font] extensions` (`lists::FONT`): `Default` starts at the built-in list; `.OTF,ttf` is
+/// normalized to `otf,ttf`; a file with no `[font]` section reads the built-in list and `differs`
+/// reports it for rewriting.
 #[test]
 fn the_font_list_is_written_out_and_read_back() {
     let config = AppConfig::default();
@@ -21,8 +21,8 @@ fn the_font_list_is_written_out_and_read_back() {
     let config = read_file(&mut ini);
     assert_eq!(config.font_extensions, vec!["otf", "ttf"]);
 
-    // A file with no section at all is answered with the built-in list, and the file is one
-    // to write out again with it, since a key that is gone is not what the app is using.
+    // Missing `[font]` section -> built-in list (`List::read`) and `differs` -> true (file to
+    // rewrite).
     let mut ini = Ini::new();
     ini.set(CONFIG_SECTION, "run_at_startup", Some("true".to_string()));
 
@@ -37,8 +37,9 @@ fn the_font_list_is_written_out_and_read_back() {
     );
 }
 
-/// Fonts are their own kind under `Preview Types`: the gate is a switch of its own, and
-/// switching it leaves the list and every other kind where they were.
+/// `PreviewType::Fonts` maps to `font_preview_enabled` alone
+/// (`src/config/config/setting_types.rs::PreviewType::enabled_in`); toggling it leaves `Vector` and
+/// `Images` unchanged.
 #[test]
 fn the_fonts_gate_is_a_switch_of_its_own() {
     let mut config = AppConfig::default();
@@ -53,15 +54,13 @@ fn the_fonts_gate_is_a_switch_of_its_own() {
     assert!(PreviewType::Fonts.enabled_in(&config));
 }
 
-/// The pictures the ImageMagick engine is asked about are a list of their own in a section
-/// of their own — written from the built-in list on first run, normalized on the way in
-/// and out, and read back from the file — and the kind they belong to has a gate of its
-/// own under `Preview Types`.
+/// `[magick] extensions` (`lists::MAGICK`): own section, normalized on read (`.NEF, cr3` ->
+/// `nef,cr3`), built-in list on missing section with `differs` true. `PreviewType::Magick` has no
+/// gate of its own: it shares `image_preview_enabled` with `Images`.
 ///
-/// What the engine's own work costs is not a setting of its own, and there is nothing to
-/// assert about one: a picture it develops is held in the image cache, under the budget
-/// pictures have always been held under, and a file whose frame has been given up is
-/// developed again rather than kept in a file of the app's own (see `imagemagick_render`).
+/// No Magick-only cache budget or idle setting: developed frames keep the shared image cache
+/// (`image_cache_mb`), and the PNG page is kept in the document cache image folder under
+/// `image_disk_cache_mb` (`src/engines/imagemagick_render.rs`, `src/engines/document_cache.rs`).
 #[test]
 fn the_pictures_the_magick_engine_is_asked_about_are_a_list_and_a_gate_of_their_own() {
     let config = AppConfig::default();
@@ -80,8 +79,7 @@ fn the_pictures_the_magick_engine_is_asked_about_are_a_list_and_a_gate_of_their_
     let config = read_file(&mut ini);
     assert_eq!(config.magick_extensions, vec!["nef", "cr3"]);
 
-    // A section that is gone is answered with the built-in list, and the file is one to
-    // write out again with it, since a key that is gone is not what the app is using.
+    // Missing `[magick]` section -> built-in list + `differs` true.
     let mut ini = Ini::new();
     ini.set(CONFIG_SECTION, "run_at_startup", Some("true".to_string()));
 
@@ -95,9 +93,8 @@ fn the_pictures_the_magick_engine_is_asked_about_are_a_list_and_a_gate_of_their_
         "and the file, which has no such section, is one to write"
     );
 
-    // And a file holding the list this app shipped before the names nobody had asked for were
-    // added to it is this app's own rather than a user's edit, so it is brought up to the list
-    // of now — which is how an installation that already exists is given them.
+    // `MAGICK_EXTENSIONS_BEFORE_THE_REST` -> `DEFAULT_MAGICK_EXTENSIONS` via `repair_older_lists`,
+    // giving existing installs the added names (`sun`, `pict`, `rgb`, `ase`, `fax`, ...).
     let mut ini = Ini::new();
     ini.set(
         lists::MAGICK.section,
@@ -117,9 +114,7 @@ fn the_pictures_the_magick_engine_is_asked_about_are_a_list_and_a_gate_of_their_
         );
     }
 
-    // The gate is not a switch of its own: a picture an engine develops is a picture, so
-    // it is switched by the Images gate and by nothing else, and the list is left where it
-    // was either way.
+    // `Magick` toggles through `Images` (`image_preview_enabled`) only; the list is untouched.
     let mut config = AppConfig::default();
     assert!(PreviewType::Magick.enabled_in(&config));
 
@@ -136,14 +131,13 @@ fn the_pictures_the_magick_engine_is_asked_about_are_a_list_and_a_gate_of_their_
     assert!(PreviewType::Magick.enabled_in(&config));
 }
 
-/// And the books the ebook engine is asked about are the same shape once more: a section of
-/// their own in `config.ini`, read back the way it is written, behind a gate that is the one
-/// books have always had.
+/// `[calibre] extensions` (`lists::CALIBRE`): own section, normalized on read (`.MOBI, epub` ->
+/// `mobi,epub`), built-in list on missing section with `differs` true. `PreviewType::Calibre`
+/// shares the `Ebook` gate (`ebook_preview_enabled`).
 ///
-/// The engine's own work costs nothing to bound and has no setting of its own, which is why
-/// there is none to assert about: a book it converted is kept as a page, under the budget pages
-/// have always been kept under, and there is no idle time because there is no process — see
-/// `calibre_render`, which is why the `Engine` submenu has no `Calibre TTL` row.
+/// No Calibre TTL or cache setting: `ebook-convert` is one-shot (runs per conversion and exits),
+/// so there is no kept-alive process to bound (`src/engines/calibre_render.rs`); converted pages
+/// live in the document cache under `document_cache_mb` (`src/engines/document_cache.rs`).
 #[test]
 fn the_books_the_calibre_engine_is_asked_about_are_a_list_and_a_gate_of_their_own() {
     let config = AppConfig::default();
@@ -162,8 +156,7 @@ fn the_books_the_calibre_engine_is_asked_about_are_a_list_and_a_gate_of_their_ow
     let config = read_file(&mut ini);
     assert_eq!(config.calibre_extensions, vec!["mobi", "epub"]);
 
-    // A section that is gone is answered with the built-in list, and the file is one to write
-    // out again with it, since a key that is gone is not what the app is using.
+    // Missing `[calibre]` section -> built-in list + `differs` true.
     let mut ini = Ini::new();
     ini.set(CONFIG_SECTION, "run_at_startup", Some("true".to_string()));
 
@@ -177,9 +170,8 @@ fn the_books_the_calibre_engine_is_asked_about_are_a_list_and_a_gate_of_their_ow
         "and the file, which has no such section, is one to write"
     );
 
-    // And the gate is over the list rather than through it: a user who switches books off has
-    // not edited which books the engine is asked about, so switching them back on restores
-    // exactly what was configured.
+    // Gate is separate from the list: toggling `Calibre`/`Ebook` leaves `calibre_extensions`
+    // unchanged, so switching back on restores the configured list.
     let mut config = AppConfig::default();
     PreviewType::Calibre.set_enabled_in(&mut config, false);
     assert!(!PreviewType::Ebook.enabled_in(&config));
@@ -192,10 +184,10 @@ fn the_books_the_calibre_engine_is_asked_about_are_a_list_and_a_gate_of_their_ow
     assert!(PreviewType::Calibre.enabled_in(&config));
 }
 
-/// The three other engine-drawn kinds share their gate the same way: a document an engine
-/// drew is switched by the `Document` gate, an archive a listing engine read by the
-/// `Archives` gate and a book an ebook engine converted by the `Ebook` gate, whichever of
-/// the pair the switch is thrown from.
+/// Engine-drawn `PreviewType` pairs share one gate
+/// (`src/config/config/setting_types.rs::PreviewType::enabled_in`): `Libre` <-> `Document`,
+/// `Peazip` <-> `Archives`, `Magick` <-> `Images`, `Calibre` <-> `Ebook`. Setting either side moves
+/// the other.
 #[test]
 fn an_engine_drawn_kind_is_switched_by_the_kind_it_belongs_to() {
     let mut config = AppConfig::default();
@@ -221,14 +213,11 @@ fn an_engine_drawn_kind_is_switched_by_the_kind_it_belongs_to() {
     }
 }
 
-/// The drawing the viewer can open was added to the `[f3d]` list after that list had been written
-/// to files, and a file holding the list of before it is this app's own rather than an edit: it is
-/// brought up to the list of now, which is how an installation that already exists is given the
-/// name — and with it the models, which no other build of this app ever asked the engine about.
-///
-/// A list somebody edited is theirs and is kept exactly as it is, `dxf` taken out of one included:
-/// the repair tells an edit from a list this app wrote by the entries alone, and a name a person
-/// removed is not put back (see `repair_older_lists`).
+/// `[f3d]` repair: `F3D_EXTENSIONS_BEFORE_DXF` is replaced with `DEFAULT_F3D_EXTENSIONS` (adds
+/// `dxf`) by `src/formats/lists/list_store.rs::repair_older_lists`. An edited list
+/// (`gly,<before>`) matches neither snapshot and is kept verbatim.
+/// GOTCHA: the repair matches by entry set only — a current list with `dxf` removed equals the
+/// before snapshot and gets `dxf` back; the trade-off is documented on `repair_older_lists`.
 #[test]
 fn a_model_list_from_before_the_drawing_was_added_to_it_takes_the_name() {
     let mut ini = Ini::new();
@@ -267,13 +256,10 @@ fn a_model_list_from_before_the_drawing_was_added_to_it_takes_the_name() {
     );
 }
 
-/// The models an installed f3d is asked about are a list and a gate of their own, and that gate is
-/// all this app knows about them: nothing here reads a scene, so the list is the whole of what is
-/// asked of the engine and a machine without it has no model preview at all (see `f3d_render`).
-///
-/// The gate is the kind's own rather than a neighbour's — it is not a half of another kind the way
-/// a picture a converter develops is — so switching models off leaves the pictures, the drawings
-/// and the documents where they were.
+/// `[f3d] extensions` (`lists::F3D`): own section, normalized on read (`.STL,obj` -> `stl,obj`),
+/// built-in list on missing section with `differs` true. `PreviewType::Models` has its own gate
+/// (`f3d_preview_enabled`), not paired with another kind; without an installed f3d there is no
+/// model preview (`src/formats/f3d_render.rs::available_in`, `src/formats/routing/readers.rs`).
 #[test]
 fn the_models_the_f3d_engine_is_asked_about_are_a_list_and_a_gate_of_their_own() {
     let config = AppConfig::default();
@@ -292,8 +278,7 @@ fn the_models_the_f3d_engine_is_asked_about_are_a_list_and_a_gate_of_their_own()
     let config = read_file(&mut ini);
     assert_eq!(config.f3d_extensions, vec!["stl", "obj"]);
 
-    // A section that is gone is answered with the built-in list, and the file is one to write out
-    // again with it, since a key that is gone is not what the app is using.
+    // Missing `[f3d]` section -> built-in list + `differs` true.
     let mut ini = Ini::new();
     ini.set(CONFIG_SECTION, "run_at_startup", Some("true".to_string()));
 
@@ -307,9 +292,7 @@ fn the_models_the_f3d_engine_is_asked_about_are_a_list_and_a_gate_of_their_own()
         "and the file, which has no such section, is one to write"
     );
 
-    // And the gate is over the list rather than through it, and over no other kind: a user who
-    // switches models off has not edited which models the engine is asked about, and has not said
-    // anything about pictures or drawings either.
+    // Gate only: switching `Models` off leaves the list and every other kind's gate unchanged.
     let mut config = AppConfig::default();
     PreviewType::Models.set_enabled_in(&mut config, false);
     assert!(!PreviewType::Models.enabled_in(&config));
@@ -333,15 +316,16 @@ fn the_models_the_f3d_engine_is_asked_about_are_a_list_and_a_gate_of_their_own()
     assert!(PreviewType::Models.enabled_in(&config));
 }
 
-/// The switch over the two names a page of HTML goes by is a key of its own, and it
-/// starts off: a `.htm` is a page of text until something says otherwise, which is what
-/// every file written before the setting existed says by not having it.
+/// `render_html` (`DEFAULT_RENDER_HTML == false`): `.htm` / `.html` preview as text until the
+/// file or the tray's `Render HTML` row sets `true` (WebView2 page,
+/// `src/config/config/defaults.rs::DEFAULT_RENDER_HTML`). Absent key keeps the default, so files
+/// written before the key existed read as text.
 #[test]
 fn a_page_of_html_is_markup_until_the_tray_says_otherwise() {
     assert_eq!(AppConfig::default().render_html, DEFAULT_RENDER_HTML);
 
-    // A file that names no such key reads as the markup and is written back with the key
-    // the next time it is saved, so the file the app keeps is one that can be read again.
+    // Absent key -> default `false`; `to_ini`/`ordered_text` write `render_html=false` under
+    // the `Text Preview` heading on the next save.
     let mut ini = Ini::new();
     let config = read_file(&mut ini);
     assert!(!config.render_html);
@@ -352,8 +336,7 @@ fn a_page_of_html_is_markup_until_the_tray_says_otherwise() {
         "the key is written under the heading the table names it in:\n{written}"
     );
 
-    // And the switch round-trips as the switch itself rather than as a value read one
-    // way and written the other.
+    // Round-trip: `ordered_text(to_ini)` writes `render_html` and `apply_ini` reads it back.
     for setting in [true, false] {
         let config = AppConfig {
             render_html: setting,
@@ -375,9 +358,9 @@ fn a_page_of_html_is_markup_until_the_tray_says_otherwise() {
     }
 }
 
-/// A file holding the built-in list of an earlier version has never been edited,
-/// so the entries added to the list since then are put into it. Without this, a
-/// format added to a built-in list would preview on a fresh installation only.
+/// `[image]` repair: `IMAGE_EXTENSIONS_BEFORE_SVG` is replaced with `DEFAULT_IMAGE_EXTENSIONS`
+/// (`repair_older_lists`); an app-authored older list gains the entries added since, which would
+/// otherwise reach fresh installs only.
 #[test]
 fn a_list_holding_the_apps_own_older_image_entries_takes_the_ones_added_to_it() {
     let mut ini = Ini::new();
@@ -396,11 +379,9 @@ fn a_list_holding_the_apps_own_older_image_entries_takes_the_ones_added_to_it() 
     );
 }
 
-/// The `[video]` list is two lists now — the names Windows' own codecs read and the names only
-/// FFmpeg's player does — and a file written before the split holds the two of them as one
-/// list. A list holding exactly the entries this app shipped then is this app's own rather
-/// than an edit somebody made, so it is split as the file is read: the media engine is asked
-/// about the half it can read, and the rest of the old list is written down beside it.
+/// `[video]` / `[ffmpeg]` split: `VIDEO_EXTENSIONS_BEFORE_THE_SPLIT` under `[video]` is repaired
+/// to `DEFAULT_VIDEO_EXTENSIONS`; the absent `[ffmpeg]` section reads `DEFAULT_FFMPEG_EXTENSIONS`;
+/// `differs` is true. Two lists: Windows codecs (`[video]`) and FFmpeg-only (`[ffmpeg]`).
 #[test]
 fn a_video_list_from_before_the_split_is_read_as_the_two_lists_of_now() {
     let mut ini = written_file_before_this_build(&[lists::FFMPEG.section]);
@@ -428,10 +409,8 @@ fn a_video_list_from_before_the_split_is_read_as_the_two_lists_of_now() {
     );
 }
 
-/// A list somebody edited is their own, and the split leaves it alone: a `[video]` list with a
-/// name added to it is not the list this app shipped, so it is kept exactly as it is — the
-/// repair is for lists this app wrote — and what the section beside it is given is the list of
-/// now, since a section the file does not have is one the app writes.
+/// Edited `[video]` list (`<before-split>,film-of-mine`) matches no shipped snapshot, so it is
+/// kept verbatim; the absent `[ffmpeg]` section still reads `DEFAULT_FFMPEG_EXTENSIONS`.
 #[test]
 fn a_video_list_of_the_users_own_is_left_as_it_is() {
     let mut ini = written_file_before_this_build(&[lists::FFMPEG.section]);
@@ -452,12 +431,10 @@ fn a_video_list_of_the_users_own_is_left_as_it_is() {
     );
 }
 
-/// The picture list is the master bucket for everything Windows decodes that is a picture, and a
-/// file holding exactly the entries it held before that was true has never been edited: it is
-/// brought up to the list of now, which is how an installation that already exists gets the ten
-/// spellings of the codecs and the camera raws, the cursor and the run-length bitmap beside them.
-/// What it costs is the other half of the same rule — a list holding the entries of now with one
-/// taken out is not one this app wrote, and is left as it is.
+/// `[image]` repair: `IMAGE_EXTENSIONS_BEFORE_THE_WIC_SPELLINGS` -> `DEFAULT_IMAGE_EXTENSIONS`,
+/// adding WIC codec spellings (`dib`, `exif`, `heics`, `heifs`, `avcs`, `avifs`, `hif`, `icon`,
+/// `jxr`, `wdp`), camera raws (`nef`, `cr3`, `dng`, `raw`, ...), `cur` and `rle`.
+/// The same snapshot with one extra entry (`mypic,<before>`) is user-edited and kept verbatim.
 #[test]
 fn a_list_holding_the_apps_own_pictures_takes_the_codecs_added_to_them() {
     let mut ini = Ini::new();
@@ -502,11 +479,9 @@ fn a_list_holding_the_apps_own_pictures_takes_the_codecs_added_to_them() {
     );
 }
 
-/// And the list the engine's own pictures are in loses the names the codecs Windows has took
-/// over: a file holding exactly the entries this app shipped while a `.nef`, a `.cur` and a
-/// `.rle` were still the engine's is this app's own, so it is brought up to the list of now —
-/// which is what stops an installation that already exists asking the engine about a picture the
-/// readers here are asked about first. A list anybody edited is kept as written.
+/// `[magick]` repair: `MAGICK_EXTENSIONS_BEFORE_THE_NATIVE_MOVES` -> `DEFAULT_MAGICK_EXTENSIONS`,
+/// removing native-moved names (`nef`, `cr3`, `dng`, `raw`, `cur`, `rle`, `3fr`, `x3f`, ...) while
+/// engine-only names (`xcf`, ...) stay; an edited list (`mycam,<before>`) is kept verbatim.
 #[test]
 fn a_list_holding_the_apps_own_engine_pictures_loses_the_names_the_codecs_took() {
     let mut ini = Ini::new();
@@ -548,12 +523,8 @@ fn a_list_holding_the_apps_own_engine_pictures_loses_the_names_the_codecs_took()
     );
 }
 
-/// And the same for the `[peazip]` list, which is new to this table with the backends beside
-/// the console archiver: a file holding the entries this app shipped before those tools were
-/// driven has never been edited, so it is brought up to the list of now — which is how an
-/// installation that already exists is given the names the archiver's own table never
-/// declared, and is what keeps a `.arc` or a `.br` from previewing on a fresh installation
-/// only.
+/// `[peazip]` repair: `PEAZIP_EXTENSIONS_BEFORE_THE_BACKENDS` -> `DEFAULT_PEAZIP_EXTENSIONS`,
+/// adding backend names (`arc`, `zpaq`, `br`, `bcm`, `lpaq8`, ...).
 #[test]
 fn a_list_holding_the_apps_own_peazip_entries_takes_the_backends_added_to_them() {
     let mut ini = Ini::new();
@@ -578,15 +549,12 @@ fn a_list_holding_the_apps_own_peazip_entries_takes_the_backends_added_to_them()
     }
 }
 
-/// And the same for the lists a name moved between when the book kind grew one of its own: `cbz`
-/// was the `[archive]` list's until a comic became a book, `lit` was the `[peazip]` list's until
-/// the ebook engine was the one asked about it, and `chm` has been both — the ebook engine drew a
-/// page for one for a build and the archiver has it again, because a help file is not worth two
-/// seconds of waiting. A file holding any of those as this app shipped it has never been edited —
-/// nobody types these — so all of them are brought up to the lists of now.
-///
-/// It is the case worth having a test for rather than the repairs separately: a file written
-/// between two changes holds one list of each pair, and `chm` can be in either of two of them.
+/// Cross-list moves: `cbz` moved `[archive]` -> `[ebook]` (`ARCHIVE_EXTENSIONS_BEFORE_THE_COMICS`),
+/// `lit` moved `[peazip]` -> `[calibre]` (`PEAZIP_EXTENSIONS_BEFORE_THE_EBOOKS`), `chm` was both and
+/// is back in `[peazip]` / out of `[calibre]` (`PEAZIP_EXTENSIONS_BEFORE_THE_HELP_FILE`,
+/// `CALIBRE_EXTENSIONS_WITH_THE_HELP_FILE`). Shipped snapshots are repaired to the current
+/// defaults; the absent `[ebook]` section reads `DEFAULT_EBOOK_EXTENSIONS` (`cbz` included) and
+/// `differs` is true.
 #[test]
 fn a_list_holding_the_apps_own_entries_loses_the_names_that_became_books() {
     let mut ini = Ini::new();
@@ -647,8 +615,7 @@ fn a_list_holding_the_apps_own_entries_loses_the_names_that_became_books() {
         "and the Microsoft Reader book is the engine's, which is where it stays"
     );
 
-    // And the list the comics went to is a section the file has never held, so the built-in
-    // entries come back with the key rather than the names being lost on the way over.
+    // Absent `[ebook]` section -> `DEFAULT_EBOOK_EXTENSIONS` (comics included).
     assert_eq!(
         config.ebook_extensions,
         crate::formats::text_formats::sanitize_extension_list(lists::DEFAULT_EBOOK_EXTENSIONS),
@@ -660,10 +627,9 @@ fn a_list_holding_the_apps_own_entries_loses_the_names_that_became_books() {
     );
 }
 
-/// Names taken out of a built-in list leave the files already written with them: the
-/// list the app shipped with those names is this app's own — nobody typed it — so it is
-/// read as the list of now, and a name the engine cannot read stops being asked about
-/// on an installation that has been running since before they were taken out.
+/// `[libre]` repair: `LIBRE_EXTENSIONS_WITH_THE_NAMES_THE_ENGINE_CANNOT_READ` ->
+/// `DEFAULT_LIBRE_EXTENSIONS`, dropping names the engine cannot read (`swf`, `epub`, `qxp`,
+/// `pm3`, `vssm`, `uof`, ...).
 #[test]
 fn a_list_holding_the_names_the_engine_cannot_read_loses_them() {
     let mut ini = Ini::new();
@@ -688,10 +654,9 @@ fn a_list_holding_the_names_the_engine_cannot_read_loses_them() {
     }
 }
 
-/// A name this app no longer writes is a key it does not write, and that is all it is: the
-/// setting the line once named is not read from it — this app has no way to know what the
-/// name meant — and the line goes with every other line that is not the app's, which is what
-/// keeps a file from carrying the history of the names it has been written under.
+/// Retired key (`svg_scale`) is neither read nor written: `apply_ini` ignores it, so
+/// `vector_scale` stays `DEFAULT_VECTOR_SCALE`; `differs` sees the extra key and rewrites the
+/// file without it. No history of old key names survives a save.
 #[test]
 fn a_name_the_app_no_longer_writes_is_dropped_with_the_line_it_is_on() {
     let mut ini = written_file();
@@ -711,10 +676,10 @@ fn a_name_the_app_no_longer_writes_is_dropped_with_the_line_it_is_on() {
     );
 }
 
-/// An old file, read as the app reads one: the lists it holds are brought up to the ones this
-/// build ships, which is what gives an installation that already exists the formats added
-/// since — while the settings it holds under names this app no longer writes are not read at
-/// all, so those go back to their defaults and the lines are dropped with the write.
+/// `lists::repair_older_lists` brings old built-in lists (image `BEFORE_DDS`, design `BEFORE_AI`)
+/// up to current; retired keys (`off_trigger_key`, `avoid_filename`, `svg_scale`) are not read,
+/// so `trigger_key` stays `"alt"`, `avoid_mode` `DEFAULT_AVOID_MODE`, `vector_scale`
+/// `DEFAULT_VECTOR_SCALE`; `differs` is true (extra lines dropped on write).
 #[test]
 fn an_old_file_keeps_its_lists_and_loses_the_names_this_app_no_longer_writes() {
     let mut ini = written_file();
@@ -761,10 +726,10 @@ fn an_old_file_keeps_its_lists_and_loses_the_names_this_app_no_longer_writes() {
     );
 }
 
-/// The design list's own version of the same: a file holding a list the app shipped
-/// before two more names were added to it — `ai`, and then `cdr` and `procreate` — is
-/// the app's own older list, so those entries reach an installation that already exists
-/// rather than a fresh one only — and a list anyone has edited is kept exactly as it is.
+/// `[design]` repair: both `DESIGN_EXTENSIONS_BEFORE_AI` and
+/// `DESIGN_EXTENSIONS_BEFORE_CDR_AND_PROCREATE` -> `DEFAULT_DESIGN_EXTENSIONS` (gains `ai` and
+/// `procreate`; `cdr` later moved to `[libre]`, snapshot `DESIGN_EXTENSIONS_WITH_CDR`). Edited
+/// `dng,<before-ai>` is kept verbatim.
 #[test]
 fn a_list_holding_the_apps_own_design_entries_takes_the_ones_added_to_them() {
     for shipped in [
@@ -800,10 +765,8 @@ fn a_list_holding_the_apps_own_design_entries_takes_the_ones_added_to_them() {
     );
 }
 
-/// The same, one list's worth of entries later: a file holding the list the app
-/// shipped before the formats Windows has a codec for were added to it is the
-/// app's own older list, so those four reach an installation that already exists
-/// rather than a fresh one only.
+/// `[image]` repair: `IMAGE_EXTENSIONS_BEFORE_CODEC_FORMATS` -> `DEFAULT_IMAGE_EXTENSIONS`,
+/// adding WIC codec formats `avif`, `heic`, `heif`, `jxl`.
 #[test]
 fn a_list_holding_the_apps_own_image_entries_takes_the_codec_formats_added_to_them() {
     let mut ini = Ini::new();
@@ -828,10 +791,8 @@ fn a_list_holding_the_apps_own_image_entries_takes_the_codec_formats_added_to_th
     }
 }
 
-/// The same list one move later, the other way round: a file holding the list the app
-/// shipped while `svg` and `svgz` were entries of it is the app's own older list, so
-/// those two entries are given up — the kind they belong to names them now — rather
-/// than left in a list of pictures they were never pictures of.
+/// `[image]` repair: `IMAGE_EXTENSIONS_WITH_SVG` -> `DEFAULT_IMAGE_EXTENSIONS`, dropping `svg`
+/// and `svgz` (they belong to `[vector]`).
 #[test]
 fn a_list_holding_the_apps_own_image_entries_gives_the_documents_up() {
     let mut ini = Ini::new();
@@ -852,9 +813,8 @@ fn a_list_holding_the_apps_own_image_entries_gives_the_documents_up() {
     assert!(!config.image_extensions.contains(&"svgz".to_string()));
 }
 
-/// And the vector list's own version of it: a file holding the list the app shipped
-/// before the documents were added to it takes them, so an installation that already
-/// exists keeps previewing an `svg` when the image list gives it up.
+/// `[vector]` repair: `VECTOR_EXTENSIONS_BEFORE_SVG` -> `DEFAULT_VECTOR_EXTENSIONS`, adding
+/// `svg` and `svgz` (the same move that drops them from `[image]`).
 #[test]
 fn a_list_holding_the_apps_own_vector_entries_takes_the_documents_added_to_them() {
     let mut ini = Ini::new();
@@ -879,9 +839,8 @@ fn a_list_holding_the_apps_own_vector_entries_takes_the_documents_added_to_them(
     }
 }
 
-/// And the spellings of an encapsulated PostScript file, which were added to that list
-/// after the documents were: a file holding the list as it stood before them takes them
-/// too, so a `.epsf` or an `.ept` is a drawing an installation already exists previews.
+/// `[vector]` repair: `VECTOR_EXTENSIONS_BEFORE_THE_EPS_SPELLINGS` -> `DEFAULT_VECTOR_EXTENSIONS`,
+/// adding `epi`, `epsf`, `ept`, `ept2`, `ept3`.
 #[test]
 fn a_list_holding_the_apps_own_vector_entries_takes_the_eps_spellings_added_to_them() {
     let mut ini = Ini::new();
@@ -905,9 +864,7 @@ fn a_list_holding_the_apps_own_vector_entries_takes_the_eps_spellings_added_to_t
     }
 }
 
-/// And the image list's own version: a file holding the list the app shipped before the
-/// codec's AVC still was added to it takes the name, so a `.avci` is a picture an
-/// installation that already exists previews.
+/// `[image]` repair: `IMAGE_EXTENSIONS_BEFORE_AVCI` -> `DEFAULT_IMAGE_EXTENSIONS`, adding `avci`.
 #[test]
 fn a_list_holding_the_apps_own_image_entries_takes_the_avc_still_added_to_them() {
     let mut ini = Ini::new();
@@ -926,8 +883,8 @@ fn a_list_holding_the_apps_own_image_entries_takes_the_avc_still_added_to_them()
     assert!(config.image_extensions.contains(&"avci".to_string()));
 }
 
-/// The same list with one entry of the user's own in it is the user's list, not
-/// the app's: the entries added since are left out of it.
+/// Edited list (`dng,<before-svg>`) matches no shipped snapshot and is kept verbatim; entries
+/// added since (`svg`, ...) are not injected.
 #[test]
 fn an_image_list_anyone_has_edited_is_kept_as_written() {
     let written = format!("dng,{}", lists::IMAGE_EXTENSIONS_BEFORE_SVG);

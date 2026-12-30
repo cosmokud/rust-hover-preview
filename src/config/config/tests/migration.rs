@@ -3,8 +3,8 @@ use super::*;
 
 use std::fs;
 
-/// A file as a build before this one wrote it: every setting this app writes, less the numbers
-/// this build writes about the file itself, which no build before it wrote.
+/// Model of a file written before the shape stamps existed: `AppConfig::default().to_ini()`
+/// minus the file-shape stamps (`migrate::CURRENT_VERSION_KEY`, `migrate::MIN_READER_KEY`).
 fn file_before_this_build() -> Ini {
     let mut ini = Ini::new();
     for (section, keys) in AppConfig::default().to_ini().get_map_ref() {
@@ -19,14 +19,15 @@ fn file_before_this_build() -> Ini {
     ini
 }
 
-/// A value of that file set to what a build before this one wrote it as.
+/// Set `[settings] <key>` in `ini` to `value` (models an old or hand-written value a file held).
 fn with(ini: &mut Ini, key: &str, value: &str) {
     ini.set(CONFIG_SECTION, key, Some(value.to_string()));
 }
 
-/// A file that states both numbers is read as it states them, and a file that states neither is
-/// read as the oldest shape there is and the reader of now — which is what every file written
-/// before either key existed says by being silent.
+/// `migrate::Stated::of` fallbacks: absent `config_version` reads as `migrate::BASE_VERSION`
+/// (oldest shape) and absent `min_reader` as `migrate::SELF_MIN_READER` (this build may still
+/// write the file). Explicit values are read as stated; `min_reader > SELF_MIN_READER` is ahead
+/// of this build.
 #[test]
 fn a_file_that_says_nothing_about_itself_is_the_oldest_shape() {
     let ini = file_before_this_build();
@@ -52,10 +53,11 @@ fn a_file_that_says_nothing_about_itself_is_the_oldest_shape() {
     );
 }
 
-/// A file at the shape of this build is a file there is nothing to bring up: the steps below it are
-/// not run again, and the second read of a file this app has just written is a read that writes
-/// nothing. It is the property the watcher depends on — a write of this app's own that asked for
-/// another write would ask for one every second, forever.
+/// A default `AppConfig::to_ini()` file carries both current stamps, so `migrate::apply_pending`
+/// selects no `migrate::STEPS` entry (`step.from >= stated.version` matches none), writes no
+/// stamp, and returns `Applied` with `touched_anything() == false` and empty `keys`.
+/// CONTRACT: `AppConfig::load` writes only for a missing file, a taken reset marker, a repair, or
+/// `AppConfig::differs`; a file already at this build's shape is left untouched.
 #[test]
 fn a_file_at_the_shape_of_this_build_has_nothing_to_bring_up() {
     let mut ini = AppConfig::default().to_ini();
@@ -78,9 +80,10 @@ fn a_file_at_the_shape_of_this_build_has_nothing_to_bring_up() {
     );
 }
 
-/// The file a build before this one wrote has no numbers of its own, so a start reads it, brings up
-/// what the steps below this shape say, and stamps it — which is what makes the file of a fresh
-/// installation and the file of an old one the same file afterwards.
+/// An unstamped file (`file_before_this_build`) runs every `migrate::STEPS` entry from
+/// `BASE_VERSION`, is stamped by `stamp_numbers` with `CURRENT_VERSION` and `SELF_MIN_READER`,
+/// and reports `stamped`; a second `apply_pending` on the stamped file is a no-op, so old and
+/// fresh files converge on one shape.
 #[test]
 fn an_older_file_is_brought_up_and_stamped() {
     let mut ini = file_before_this_build();
@@ -101,8 +104,7 @@ fn an_older_file_is_brought_up_and_stamped() {
         Some(migrate::SELF_MIN_READER.to_string())
     );
 
-    // And read again, it is a file at the shape of this build: the numbers are the ones it carries
-    // and there is nothing below it left to run.
+    // Re-read with the stamps just written: no step is selected and nothing is stamped again.
     let stated = migrate::Stated::of(&ini);
     let again = migrate::apply_pending(&mut ini, stated).expect("a file of this build's own");
     assert!(
@@ -111,9 +113,11 @@ fn an_older_file_is_brought_up_and_stamped() {
     );
 }
 
-/// A file written before `Shared Across Windows` existed reads the row off: an older file is
-/// brought up without the key being given a value of its own, and a detached window keeps the
-/// answer it was detached with.
+/// No migration step writes `pin_always_on_top_affect_detached_window` into an older file;
+/// absent, it reads as `false` (`DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW`, tray
+/// `Pin Mode -> Always on Top -> Shared Across Windows`), so a detached window keeps the
+/// always-on-top answer it was detached with
+/// (`src/ui/preview_window/pin_lifecycle.rs::pin_always_on_top_for`).
 #[test]
 fn a_file_without_affect_detached_window_reads_it_off() {
     let mut older = Ini::new();
@@ -138,11 +142,12 @@ fn a_file_without_affect_detached_window_reads_it_off() {
     assert!(!read_file(&mut older).pin_always_on_top_affect_detached_window);
 }
 
-/// A `pin_key` that this app wrote when it shipped one key gains the middle button beside it.
-///
-/// The whole reason the step exists: a person whose file says `space` because the build they
-/// installed shipped `space` ends up with the middle button AND the `space`, without being told to
-/// open the file and without a reset row that would take every other setting with it.
+/// `src/config/config/migrate.rs::STEPS` step 1 -> 2 (`bring_up_the_pin_key`): an unstamped file
+/// whose trimmed `pin_key` is exactly `space` or `mouse3` (the values this app wrote when it
+/// shipped a single-key default; `mouse3` was unreleased) becomes `mouse3,space` and reports
+/// `pin_key` in `Applied::keys`.
+/// WHY: users whose build shipped the single-key default gain the middle button without editing
+/// the file or resetting every other setting to recommended.
 #[test]
 fn a_pin_key_this_app_shipped_gains_the_middle_button() {
     for shipped in ["space", "mouse3"] {
@@ -164,11 +169,10 @@ fn a_pin_key_this_app_shipped_gains_the_middle_button() {
     }
 }
 
-/// And a `pin_key` anybody wrote is kept exactly as it stands.
-///
-/// The list the step is held to is the values this app shipped and no others: `space,page_down` and
-/// `space,mouse3` are both spellings this app's own documentation offers, and a rule that read
-/// "any binding naming `space`" as its own would take both of them from the person who wrote them.
+/// `bring_up_the_pin_key` compares trimmed values against `SHIPPED_BEFORE` (`"space"`,
+/// `"mouse3"`) only: compound bindings (`space,page_down`, `space,mouse3` are examples in
+/// `docs/configuration.md`), chords (`ctrl+space`) and other keys (`f7`, `page_down`) are kept
+/// verbatim and absent from `Applied::keys`.
 #[test]
 fn a_pin_key_a_person_wrote_is_left_exactly_as_it_stands() {
     for written in [
@@ -197,9 +201,11 @@ fn a_pin_key_a_person_wrote_is_left_exactly_as_it_stands() {
     }
 }
 
-/// A file that names a shape newer than the build reading it is refused rather than read as the
-/// newest shape there is: what it holds was written by a build this one has no steps for, and a
-/// guess at it is how a file loses what it holds without anything saying so.
+/// `migrate::apply_pending` returns `Err(migrate::Ahead::NewerThanThisBuild { file, build })`
+/// without mutating `ini` when `config_version > CURRENT_VERSION`; no step is guessed.
+/// GOTCHA: `AppConfig::load` still reads that file's settings via `apply_ini`; write suppression
+/// on this path comes from `Stated::is_ahead_of_this_build` (`min_reader`), not from this error
+/// alone. `Ahead::says_itself` names both numbers for the stderr message.
 #[test]
 fn a_file_from_a_newer_build_is_refused_rather_than_read() {
     let mut ini = file_before_this_build();
@@ -232,8 +238,9 @@ fn a_file_from_a_newer_build_is_refused_rather_than_read() {
     );
 }
 
-/// The two numbers are keys this app writes, so they are named by a heading like every other setting
-/// rather than showing up under `; Ungrouped`.
+/// Both stamps (`config_version`, `min_reader`) are written by `AppConfig::to_ini` and listed in
+/// `src/config/config/settings_io.rs::SETTING_GROUPS` under `Advanced`; `ordered_text` writes any
+/// key missing from `SETTING_GROUPS` under `; Ungrouped`, so a missing entry fails this test.
 #[test]
 fn the_numbers_of_the_file_are_written_and_named_like_every_other_setting() {
     let written = AppConfig::default().to_ini();
@@ -251,9 +258,12 @@ fn the_numbers_of_the_file_are_written_and_named_like_every_other_setting() {
     }
 }
 
-/// Nothing this process writes goes into a file a newer build left behind, whatever asked for the
-/// write: a tray row, a reset and a save of the app's own all end at the same door, and the door
-/// answers the file rather than the caller.
+/// `src/config/config/settings_io.rs::file_is_ahead_of_us` is the write guard
+/// `AppConfig::save` consults; it re-reads the on-disk file rather than cached state, returns
+/// `false` when the file is missing/unreadable or `read_ini` yields `None`, and otherwise returns
+/// `Stated::is_ahead_of_this_build`. All writers (tray rows via
+/// `src/config/mod.rs::commit_config`, resets, first run, `load`) end at `AppConfig::save`, so one
+/// door answers per file.
 #[test]
 fn a_process_that_has_read_no_file_keeps_its_hands_off_nothing() {
     assert!(
@@ -262,9 +272,10 @@ fn a_process_that_has_read_no_file_keeps_its_hands_off_nothing() {
     );
 }
 
-/// The pairs the step names are the ones this app wrote, and the one it writes is not among them: a
-/// step that read its own value of today as a value of the past would replace it with itself on
-/// every read, which is a write every second for a file that never changed.
+/// Today's value `OF_TODAY` (`mouse3,space`) is not in `bring_up_the_pin_key`'s `SHIPPED_BEFORE`:
+/// the step runs for every version-1 file and returns `["pin_key"]` on any match even when the
+/// written value is identical, so a file already holding today's default must be left alone with
+/// no `pin_key` in `Applied::keys`.
 #[test]
 fn the_step_of_a_pin_key_does_not_name_the_value_of_today() {
     let mut ini = file_before_this_build();
@@ -279,18 +290,18 @@ fn the_step_of_a_pin_key_does_not_name_the_value_of_today() {
     );
 }
 
-/// A file a newer build left behind is read and never written, and its settings are still the ones
-/// this build goes on using: what the process does is its own reading of the file, and what the file
-/// holds is the newer build's.
-///
-/// It is the whole of the downgrade guard — a build that wrote its own view over such a file would
-/// be the build that dropped the `pin_key` a user set, with nothing in the file saying so.
+/// A file with `config_version > CURRENT_VERSION` and `min_reader > SELF_MIN_READER`:
+/// `AppConfig::load` refuses migration (`Ahead::NewerThanThisBuild`), still applies the file's
+/// settings via `apply_ini` (including a `pin_key` spelling this build does not recognise), and
+/// writes nothing, so the file keeps the newer build's bytes.
+/// WHY: the downgrade guard; writing this build's view over the file would silently drop keys it
+/// cannot name (`src/config/config/migrate.rs` module docs).
 #[test]
 fn a_start_on_a_file_a_newer_build_wrote_reads_it_and_writes_nothing() {
     let file = ConfigFileAsItWas::take();
 
-    // A file the way a newer build leaves one: the settings of today's shape, the numbers of a build
-    // after this one, and a value of that build's own this one has no name for.
+    // Simulated newer-build file: current default settings, both stamps above this build's,
+    // and a multi-key pin_key spelling this build has no name for.
     let mut ini = AppConfig::default().to_ini();
     with(
         &mut ini,
@@ -320,8 +331,12 @@ fn a_start_on_a_file_a_newer_build_wrote_reads_it_and_writes_nothing() {
     );
 }
 
-/// And the same file seen by the watcher: the read happens, and what is on the disk afterwards is
-/// what was on the disk before it.
+/// `AppConfig::reload_from_disk` (the read path behind the watcher:
+/// `src/main.rs::watch_the_configuration` -> `reload_from_disk_keeping_our_own_levels`) reads a
+/// file with `config_version > CURRENT_VERSION` and writes nothing: reload has no `save` path, so
+/// the disk text is unchanged.
+/// GOTCHA: this file bumps only `config_version` (no `min_reader`), so `is_ahead_of_this_build()`
+/// is false and the in-memory copy still goes through `repair_older_lists`.
 #[test]
 fn a_watch_on_a_file_a_newer_build_wrote_reads_it_and_writes_nothing() {
     let file = ConfigFileAsItWas::take();
@@ -345,9 +360,10 @@ fn a_watch_on_a_file_a_newer_build_wrote_reads_it_and_writes_nothing() {
     );
 }
 
-/// A file of this build's own is one the start writes nothing over: what it holds is what `save`
-/// would write, and a write of a file that already says the same thing is a write that moves its
-/// mtime for nothing — which the watcher would read back, and write again.
+/// A file holding `ordered_text(&AppConfig::default().to_ini())` is byte-identical to what
+/// `AppConfig::save` writes: `AppConfig::load` finds current headings, a no-op migration, clean
+/// lists, no reset markers and `differs` false, so it leaves the file and its mtime untouched
+/// (`src/main.rs::watch_the_configuration` keys on mtime to detect manual edits).
 #[test]
 fn a_start_on_a_file_of_this_builds_own_leaves_it_exactly_as_it_stands() {
     let file = ConfigFileAsItWas::take();
@@ -364,9 +380,9 @@ fn a_start_on_a_file_of_this_builds_own_leaves_it_exactly_as_it_stands() {
     );
 }
 
-/// A file with a `pin_key` a build of the past shipped is brought up on the start that reads it, and
-/// the file on disk is what it was brought up to: the middle button beside the `space` that build
-/// shipped, and the numbers of this build written down beside it.
+/// `AppConfig::load` on an unstamped file with `pin_key=space`: `apply_pending` upgrades it to
+/// `mouse3,space` and stamps `CURRENT_VERSION`/`SELF_MIN_READER`; `differs` then sees the new
+/// value and `load` writes `pin_key=mouse3,space` plus both stamps to disk.
 #[test]
 fn a_start_brings_up_a_pin_key_an_older_build_shipped() {
     let file = ConfigFileAsItWas::take();

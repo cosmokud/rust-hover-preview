@@ -1,8 +1,10 @@
 use super::*;
 
-/// The one budget where an older build had two — each engine had a cache of its own. A file
-/// that still names either key is read once for the larger of the two, since one budget
-/// replaces both, and neither line is written again.
+/// Legacy merge into `document_cache_mb`: when `document_cache_mb` is absent or unparseable,
+/// `src/config/config/ini_mapping.rs::AppConfig::apply_ini` seeds it from `office_cache_mb`
+/// and/or `libre_cache_mb`, each clamped by `sanitize_document_cache_mb`, taking the larger.
+/// `to_ini` never writes either legacy key, so a file holding one differs and the rewrite drops
+/// it.
 #[test]
 fn one_document_cache_replaces_the_two_budgets_an_older_file_names() {
     let older = |keys: &[(&str, &str)]| {
@@ -44,9 +46,10 @@ fn one_document_cache_replaces_the_two_budgets_an_older_file_names() {
     );
 }
 
-/// A setting the file does not have is one the app has to write: the line was deleted, a
-/// whole section was, or the setting is one this build has and the file was written before
-/// it existed. A file that holds everything this build writes is one there is nothing to do.
+/// `AppConfig::differs` is true when any key of `AppConfig::to_ini()` is missing from the file or
+/// holds a different value: a hand-deleted line or section, or a key added to the build since the
+/// file was written. `written_file()` (exactly `to_ini()`'s keys and values, no extras) is not a
+/// reason to write.
 #[test]
 fn a_setting_the_file_does_not_have_is_a_reason_to_write_it() {
     let config = AppConfig::default();
@@ -64,9 +67,10 @@ fn a_setting_the_file_does_not_have_is_a_reason_to_write_it() {
     );
 }
 
-/// The file is what this app writes and nothing else: a key of the user's own, or a section
-/// of their own, is a difference like any other, and the write it asks for is what drops it.
-/// The one thing this does not touch is a comment, which is not a key and is not compared.
+/// `differs` compares both ways: any key in the file that `to_ini()` does not write (a user key
+/// or a user section) yields `true`, and the next `save` regenerates the text without it.
+/// Comments, blank lines and key order are not in the parsed `Ini` and are not compared;
+/// headings are checked separately against the raw text (`headings_are_old`).
 #[test]
 fn a_key_the_app_does_not_write_is_a_reason_to_write_it() {
     let mut ini = written_file();
@@ -89,11 +93,11 @@ fn a_key_the_app_does_not_write_is_a_reason_to_write_it() {
     );
 }
 
-/// A value the app cannot read is one it does not keep, and a file holding one is a file to
-/// write: what was written by hand — a tone map that is not one of them, a delay past the
-/// ceiling, a face of a collection past the last one there is — is replaced by the value the
-/// app is actually using, so the file says what the app does rather than what it could not
-/// read.
+/// Unreadable or out-of-range values are normalized on read and the file then `differs`: an
+/// unknown `hdr_tone_map` name keeps `DEFAULT_HDR_TONE_MAP` (`Curve::Reinhard`),
+/// `spinner_delay_ms` clamps to `MAX_SPINNER_DELAY_MS`, and `tick_ms` clamps to
+/// `MIN_TICK_MS..=MAX_TICK_MS` (`src/config/config/defaults.rs::sanitize_tick_ms`), so the next
+/// `save` writes back the value the app is actually using.
 #[test]
 fn a_value_the_app_cannot_read_is_written_back_as_the_one_it_uses() {
     let mut ini = written_file();
@@ -114,8 +118,7 @@ fn a_value_the_app_cannot_read_is_written_back_as_the_one_it_uses() {
         "and the file, which names no curve the app reads, is one to write"
     );
 
-    // And the same for a value a setting reduces: a delay past its ceiling is read as the
-    // ceiling, so a file asking for more than that is not one the app would write.
+    // Same for clamped values: spinner_delay_ms above MAX_SPINNER_DELAY_MS reads as the ceiling.
     let mut ini = written_file();
     ini.set(
         CONFIG_SECTION,
@@ -128,9 +131,8 @@ fn a_value_the_app_cannot_read_is_written_back_as_the_one_it_uses() {
     assert_eq!(config.spinner_delay_ms, MAX_SPINNER_DELAY_MS);
     assert!(config.differs(&ini));
 
-    // A tick is reduced too, at both ends: below the system's own clock the number
-    // asks for a wait nothing can honour, and past a second it says nothing that
-    // turning previews off does not say better.
+    // `tick_ms` clamps at both ends (`sanitize_tick_ms`: `MIN_TICK_MS..=MAX_TICK_MS`); `0` reads
+    // as `MIN_TICK_MS`.
     let mut ini = written_file();
     ini.set(CONFIG_SECTION, "tick_ms", Some("0".to_string()));
 
@@ -143,11 +145,14 @@ fn a_value_the_app_cannot_read_is_written_back_as_the_one_it_uses() {
     assert!(config.differs(&ini));
 }
 
-/// A file the app writes is a file it reads back as itself: reading the text `save` puts on
-/// disk gives the same settings, and writing those out again gives the same text. This is
-/// what the whole check rests on — a file that read back as something else would be written
-/// on every read, the watcher would see that write as a change, and the app would spend the
-/// rest of the run rewriting a file it had just written.
+/// Round-trip invariant for `AppConfig::to_ini`/`apply_ini`/`ordered_text`: for the default
+/// config and a config touching enums, scales, floats, budgets, paths and idle times,
+/// `ordered_text(&to_ini())` -> `Ini::read` -> `apply_ini` -> `ordered_text(&to_ini())` is
+/// byte-identical and `differs` is false.
+/// WHY: `AppConfig::load` rewrites the file when `differs` is true, so a value that did not
+/// round-trip would be rewritten on every start.
+/// XREF: `src/config/config/ini_mapping.rs::AppConfig::to_ini`, `apply_ini`, `differs`;
+/// `src/config/config/settings_io.rs::ordered_text`.
 #[test]
 fn a_file_the_app_wrote_is_one_it_reads_back_as_itself() {
     let config = AppConfig {
@@ -199,9 +204,10 @@ fn a_file_the_app_wrote_is_one_it_reads_back_as_itself() {
     }
 }
 
-/// The repair runs on every read, so a file it has already been through has to come out of
-/// it untouched: a file written every time it is read is a file whose mtime moves under the
-/// watcher, and the app would keep reading its own write back for as long as it ran.
+/// `src/formats/lists/list_store.rs::repair_older_lists` must be idempotent: it runs on every
+/// `AppConfig::load` and `reload_from_disk` and returns `true` only when it rewrote a list. A
+/// second pass on the repaired text returns `false` and leaves the text identical, so `load`
+/// does not see `repaired` and rewrite the file (mtime churn the watcher would read as an edit).
 #[test]
 fn a_file_the_repair_has_been_through_is_left_alone() {
     let mut ini = written_file();
@@ -229,11 +235,11 @@ fn a_file_the_repair_has_been_through_is_left_alone() {
     );
 }
 
-/// The cost of telling this app's own older lists from a user's by their entries, said out
-/// loud: an entry taken out of a list comes back where what is left is exactly a list this
-/// app shipped. `dds` is the entry to take out — the list without it is the one this app
-/// shipped before it was added — while a list with anything else changed is the user's and
-/// is kept, which the test above this one covers.
+/// `repair_older_lists` identifies app-written lists by exact entry set (`same_entries`,
+/// order-insensitive): a list whose entries equal any `before` snapshot is replaced with the
+/// current built-in. `IMAGE_EXTENSIONS_BEFORE_DDS` is the built-in list from before `dds` was
+/// added, so the read gains `dds`; any other edit keeps the user's list
+/// (`src/config/config/tests/extension_lists.rs::an_image_list_anyone_has_edited_is_kept_as_written`).
 #[test]
 fn an_entry_taken_out_of_a_list_can_come_back() {
     let mut ini = Ini::new();
@@ -251,9 +257,10 @@ fn an_entry_taken_out_of_a_list_can_come_back() {
     );
 }
 
-/// A marker is answered once and gone with the answer: what it asks for is applied by the
-/// load that finds it, so one left behind would be applied again on a later start, after
-/// the user had set something of their own.
+/// `src/config/config/settings_io.rs::take_reset_markers` returns `(settings, extensions)` for
+/// `reset-settings.marker` / `reset-extensions.marker` and deletes each file it finds: `load`
+/// applies `reset_to_recommended` / `reset_extension_lists` once and saves, so a marker left
+/// behind would re-apply on later starts after the user changed settings.
 #[test]
 fn a_reset_marker_is_taken_once_and_removed() {
     let folder = std::env::temp_dir().join("rust-hover-preview-marker-test");
@@ -287,9 +294,11 @@ fn a_reset_marker_is_taken_once_and_removed() {
     let _ = fs::remove_dir_all(&folder);
 }
 
-/// The picked mpv is the one setting that holds a path: it is written as it stands and read back
-/// the same, and a value written with spaces around it is trimmed rather than kept. An empty one
-/// is nobody's pick, which means the first install found (see `resolve_mpv`).
+/// `mpv_path` is one of eight engine `*_path` keys (`mpv`, `ffmpeg`, `f3d`, `libreoffice`,
+/// `onlyoffice`, `wordcraft`, `gridcraft`, `deckcraft`): `to_ini` writes it as held, `apply_ini`
+/// trims it with `sanitize_program_path`, and empty means no pick, so the resolver falls back to
+/// the first detected install (`src/formats/codecs.rs::resolve_mpv`,
+/// `src/config/config/defaults.rs::DEFAULT_MPV_PATH`).
 #[test]
 fn the_picked_mpv_path_round_trips_through_the_file() {
     let config = AppConfig {
@@ -333,9 +342,11 @@ fn the_picked_mpv_path_round_trips_through_the_file() {
     );
 }
 
-/// The picked FFmpeg folder is written as its `ffplay.exe` and read back the same, trimmed
-/// the way the picked mpv is; an empty one is nobody's pick, which means the first
-/// installation found.
+/// `ffmpeg_path` stores the picked install as its folder's `ffplay.exe` when all three programs
+/// exist (`src/formats/codecs.rs::ffmpeg_installation_of`); `to_ini` writes it as held,
+/// `apply_ini` trims it with `sanitize_program_path`, and empty means no pick, so the resolver
+/// falls back to the first detected install (`src/formats/codecs.rs::resolve_ffmpeg`,
+/// `src/config/config/defaults.rs::DEFAULT_FFMPEG_PATH`).
 #[test]
 fn the_picked_ffmpeg_path_round_trips_through_the_file() {
     let config = AppConfig {
@@ -379,14 +390,14 @@ fn the_picked_ffmpeg_path_round_trips_through_the_file() {
     );
 }
 
-/// The machine's own configuration file is one file, and the tests that reach it reach it
-/// one at a time — the turn is the folder of a test's own (`ConfigFolderOfItsOwn`).
+/// Test guard for the app's `config.ini`: holds a per-test folder from
+/// `src/config/config/settings_io.rs::ConfigFolderOfItsOwn` and the `config.ini` path inside it.
 ///
-/// A test's turn at the file is a folder of the test's own holding it, taken away when the
-/// guard is dropped: the app reaches the file by its own path (`config_path`), and a test
-/// build's own path is the folder of the test's rather than the machine's — a run of the app
-/// watches the machine's file every second and takes what it finds there, so a test that
-/// wrote it would change what that run had (see `ConfigFolderOfItsOwn`).
+/// CONTRACT: `ConfigFolderOfItsOwn::take` serializes guarded tests with `FILE_TURN`, points
+/// `AppConfig::config_path` at the per-test folder for the taking thread only, and removes the
+/// folder on drop. Test builds never resolve the machine's folder
+/// (`src/config/config/settings_io.rs::AppConfig::folder` under `cfg(test)`), so a test cannot
+/// disturb a running app that watches its own `config.ini`.
 pub(super) struct ConfigFileAsItWas {
     _folder: ConfigFolderOfItsOwn,
     pub(super) path: std::path::PathBuf,
@@ -403,8 +414,9 @@ impl ConfigFileAsItWas {
     }
 }
 
-/// What the app can read a file as: the settings section with a setting in it is what makes a
-/// file one of this app's, and a file without one is not read as a configuration at all.
+/// `read_ini` returns `None` when `Ini::read` fails or `[settings]` is missing/empty: empty
+/// text, `[settings]` alone, list-only files and text with no `[settings]` section are not
+/// configurations. CONTRACT: any key under `[settings]` makes the file readable.
 #[test]
 fn a_file_with_no_setting_of_its_own_is_not_one_this_app_reads() {
     assert!(read_ini("").is_none(), "a zero-length file says nothing");
@@ -426,11 +438,11 @@ fn a_file_with_no_setting_of_its_own_is_not_one_this_app_reads() {
     );
 }
 
-/// A zero-length file is what a write cut short leaves behind — the process ended while it
-/// was happening, which is what a build does to a running copy so it can link over its
-/// binary. It is a file with nothing in it to read, and both reads of the file say exactly
-/// that: neither the start nor the watcher's own read writes the defaults of a fresh
-/// installation over it, which is what used to put every setting back where the app starts.
+/// Zero-length `config.ini` (a cut-short write): `read_ini` returns `None`, so `AppConfig::load`
+/// leaves the file untouched (not a first run: the path exists) and `reload_from_disk` changes
+/// nothing and writes nothing; both keep defaults in memory
+/// (`pin_mode_audio_end_of_file == DEFAULT_PIN_MODE_AUDIO_END_OF_FILE`).
+/// WHY: writing defaults over an unreadable file would replace whatever was there.
 #[test]
 fn a_zero_length_file_is_not_written_over_by_either_read() {
     let file = ConfigFileAsItWas::take();
@@ -456,9 +468,11 @@ fn a_zero_length_file_is_not_written_over_by_either_read() {
     );
 }
 
-/// A save puts the whole of what the app holds on disk, and leaves nothing of its own beside
-/// the file: the text is written under a name of its own and moved over the file, so what is
-/// under the app's own name is the whole text or the file that was there.
+/// `AppConfig::save` stages `ordered_text(&to_ini())` at `Path::with_extension("ini.new")`,
+/// fsyncs it, then renames it over `config.ini`; on success no staged file remains and the
+/// content equals `ordered_text(&config.to_ini())`.
+/// GOTCHA: when the rename fails `save` removes the staged file and writes `config.ini` in place
+/// (`src/config/config/settings_io.rs::AppConfig::save`).
 #[test]
 fn a_save_leaves_the_whole_text_on_disk_and_no_copy_of_it_beside() {
     let file = ConfigFileAsItWas::take();
@@ -480,9 +494,11 @@ fn a_save_leaves_the_whole_text_on_disk_and_no_copy_of_it_beside() {
     );
 }
 
-/// A file carrying the stranded pin gate — `Both` with the hover-only target and the pin gate
-/// off — is repaired on the start that reads it, and the file is written with the pin gate back
-/// on; the hover gate keeps whatever it said.
+/// Stranded pin gate (`src/config/config/app_config.rs::AppConfig::pin_gate_is_stranded`:
+/// `preview_mode == Both`, `toggle_key_target == HoverOnly`, `pin_enabled == false`):
+/// `AppConfig::load` repairs it in memory (`repair_stranded_pin_gate` sets `pin_enabled = true`
+/// only), then `differs` is true and `load` writes `pin_enabled=true` back; `preview_enabled` is
+/// left as the file says for both values.
 #[test]
 fn a_start_restores_a_stranded_pin_gate_and_writes_it_back() {
     for preview_enabled in [true, false] {
@@ -517,8 +533,8 @@ fn a_start_restores_a_stranded_pin_gate_and_writes_it_back() {
     }
 }
 
-/// And the watcher's read repairs the same gate in what the app uses, leaving the file on disk
-/// exactly as it stood: a reload never writes.
+/// `AppConfig::reload_from_disk` calls `repair_stranded_pin_gate` on its in-memory copy and never
+/// writes: there is no `save` path in reload, so the file on disk stays byte-identical.
 #[test]
 fn a_watch_restores_a_stranded_pin_gate_without_writing_the_file() {
     let file = ConfigFileAsItWas::take();
@@ -550,8 +566,10 @@ fn a_watch_restores_a_stranded_pin_gate_without_writing_the_file() {
     );
 }
 
-/// A legitimate pin gate off is left alone by both reads: the both target and the pin-only
-/// target each have their own switch, and neither is stranded.
+/// `pin_enabled = false` under `toggle_key_target` `both` or `pin_only` is not stranded:
+/// `pin_gate_is_stranded` requires `preview_mode == Both` plus `toggle_key_target == HoverOnly`
+/// (`src/config/config/app_config.rs::AppConfig::pin_gate_is_stranded`), so `load` and
+/// `reload_from_disk` leave `pin_enabled` false and `load` writes nothing.
 #[test]
 fn a_start_and_a_watch_leave_a_legitimate_pin_gate_off_alone() {
     for target in ["both", "pin_only"] {
@@ -585,9 +603,9 @@ fn a_start_and_a_watch_leave_a_legitimate_pin_gate_off_alone() {
     }
 }
 
-/// And the file a save wrote is the one the next start reads back, which is the whole of what
-/// a setting being set means: the guard above only ever says no to a file that holds nothing
-/// of this app's own, so a whole one reads as itself, under whatever name it is held.
+/// `save` -> `load` round trip for non-default values (`pin_mode_audio_end_of_file`,
+/// `hover_delay_ms`): the saved file has a non-empty `[settings]`, so `read_ini` accepts it and
+/// `AppConfig::load` returns the same values.
 #[test]
 fn what_a_save_wrote_the_next_start_reads_back() {
     let _file = ConfigFileAsItWas::take();
@@ -605,9 +623,11 @@ fn what_a_save_wrote_the_next_start_reads_back() {
     assert_eq!(read_back.hover_delay_ms, 137);
 }
 
-/// The app's own save is not an edit: the watcher sees the file change, and the level it finds
-/// there is one a hand may have moved past since. A half the file holds at what this process
-/// last wrote is kept as the app has it, and is not reported as changed.
+/// `AppConfig::reload_from_disk_keeping_our_own_levels` compares the reloaded
+/// `(video_volume, audio_volume)` against `LAST_WRITTEN_LEVELS` (set by the last successful
+/// `save`, `src/config/config/settings_io.rs`): a half the file holds at the last written value
+/// keeps the in-memory value and is not reported changed. Here both levels moved in memory after
+/// `save`, so the reload returns `(false, false)` and `(21, 21)` stays.
 #[test]
 fn a_level_this_process_wrote_is_not_read_back_over_the_one_in_hand() {
     let _file = ConfigFileAsItWas::take();
@@ -634,8 +654,9 @@ fn a_level_this_process_wrote_is_not_read_back_over_the_one_in_hand() {
     );
 }
 
-/// A level written by something else is still an edit: the file holds one this process never
-/// wrote, so it is read and reported.
+/// A level in the file that differs from `LAST_WRITTEN_LEVELS` (written directly with `fs::write`,
+/// bypassing `save`) is taken from the reload and reported changed: both halves return `true` and
+/// `(88, 88)` replaces `(44, 44)`.
 #[test]
 fn a_level_written_by_something_else_is_still_read_back() {
     let file = ConfigFileAsItWas::take();
@@ -647,8 +668,8 @@ fn a_level_written_by_something_else_is_still_read_back() {
     };
     ours.save();
 
-    // Written straight to the file rather than through a save, which is what an edit by hand
-    // is: there is nobody's own write for the reload to recognise.
+    // Bypass save so LAST_WRITTEN_LEVELS stays at (44, 44); the reload sees (88, 88) as an
+    // outside edit.
     let edited = AppConfig {
         video_volume: 88,
         audio_volume: 88,
@@ -665,12 +686,10 @@ fn a_level_written_by_something_else_is_still_read_back() {
     assert_eq!((config.video_volume, config.audio_volume), (88, 88));
 }
 
-/// The folder a test has the app read and write is one of the test's own, and never the
-/// machine's. A run of the app watches the machine's file every second and takes what it finds
-/// in it, so a test that wrote there would change what that run had: the rest of what a start
-/// read back was put right by the next write, and the one setting the test had named stayed —
-/// a hover delay a hand had left at nothing holding a number no menu offers. This is the seam
-/// that keeps a test off it (`ConfigFolderOfItsOwn`), and the test that says it is still there.
+/// Test builds resolve `AppConfig::config_path` under `std::env::temp_dir()`
+/// (`src/config/config/settings_io.rs::test_folder`), never the machine's roaming profile; here
+/// it equals the `ConfigFileAsItWas` path. A live app watches the machine's `config.ini`
+/// (`src/main.rs::watch_the_configuration`), so a test writing there would alter its state.
 #[test]
 fn a_tests_own_configuration_file_is_never_the_machines() {
     let file = ConfigFileAsItWas::take();
@@ -686,11 +705,10 @@ fn a_tests_own_configuration_file_is_never_the_machines() {
     );
 }
 
-/// And that folder is handed to the thread that *took* it and to no other. The app is asked for its
-/// configuration from wherever the app is running, and in a test binary that is a test's own thread:
-/// an unguarded test — a tray menu, a chrome button, a save of its own — asking from its own thread
-/// must be answered with the tests' own folder rather than with the folder a guarded test is in the
-/// middle of a save and a read-back through.
+/// `src/config/config/settings_io.rs::HELD_FOLDER` records `(ThreadId, path)` and `test_folder`
+/// returns that path only to the thread that took the guard; every other thread gets the
+/// per-process `rust-hover-preview-tests-<pid>` folder. Keeps unguarded tests (tray, chrome,
+/// saves) off a guarded test's folder mid save/read-back.
 #[test]
 fn a_tests_own_folder_is_handed_to_the_thread_that_took_it_and_to_no_other() {
     let file = ConfigFileAsItWas::take();
@@ -724,11 +742,12 @@ fn a_tests_own_folder_is_handed_to_the_thread_that_took_it_and_to_no_other() {
     );
 }
 
-/// The two controls an engine used to have are one list now, and a file written by the build
-/// that had the pair is read as the item the pair meant: `Persistent` off — or not named at
-/// all — was the away timer, and on was whatever the TTL said, `Indefinitely` where the file
-/// names no time this build can read. A file with no switch is one this build wrote, so it says
-/// what its own TTL says.
+/// Legacy `*_persistent` truth table
+/// (`src/config/config/ini_mapping.rs::engine_idle_from_ini`), exercised for
+/// `office_engine_idle`/`office_engine_persistent` and `webview_idle`/`webview_persistent`:
+/// `persistent=false` -> `EngineIdle::Away` (ignores `*_idle`); `persistent=true` -> parsed
+/// `*_idle`, or `EngineIdle::Indefinite` when absent/unparseable; switch absent/unparseable ->
+/// parsed `*_idle`, or `EngineIdle::Away`.
 #[test]
 fn an_engine_persistent_switch_is_read_as_the_ttl_item_it_meant() {
     let cases = [
@@ -776,8 +795,10 @@ fn an_engine_persistent_switch_is_read_as_the_ttl_item_it_meant() {
     }
 }
 
-/// And the switch is not written again: a file that still carries one is a file to write, and
-/// what is written holds the item it was read as and no `*_persistent` line at all.
+/// `to_ini` never writes `office_engine_persistent`, `libreoffice_persistent` or
+/// `webview_persistent`: a file carrying any of them has extra keys for `differs` (true), and the
+/// rewrite keeps only the read item (`office_engine_idle=0` here, from
+/// `office_engine_persistent=true` plus `office_engine_idle=0`).
 #[test]
 fn a_file_written_after_the_switch_was_dropped_carries_no_persistent_line() {
     let persistent_keys = [
@@ -811,10 +832,11 @@ fn a_file_written_after_the_switch_was_dropped_carries_no_persistent_line() {
     assert!(written.contains("office_engine_idle=0"));
 }
 
-/// The two Office TTLs are one now, so a file written while there were two is read into
-/// the one setting: `libreoffice_idle` on its own is the time the shared setting starts
-/// at, and beside `office_engine_idle` it is not read — the key this build writes is
-/// Microsoft Office's, and the other is not written again.
+/// Legacy `libreoffice_idle` seeds the shared `office_engine_idle` only when neither
+/// `office_engine_idle` nor a parseable `office_engine_persistent` is present
+/// (`src/config/config/ini_mapping.rs::AppConfig::apply_ini`, where it pairs with legacy
+/// `libreoffice_persistent` through `engine_idle_from_ini`); otherwise `office_engine_idle` wins.
+/// `libreoffice_idle` is absent from `to_ini`, so a rewrite drops it.
 #[test]
 fn a_libreoffice_idle_from_before_the_one_office_ttl_reads_into_it() {
     let mut ini = Ini::new();
@@ -848,9 +870,11 @@ fn a_libreoffice_idle_from_before_the_one_office_ttl_reads_into_it() {
     assert!(written.contains("office_engine_idle=300"));
 }
 
-/// The mpv TTL is a setting of its own: read from its own key, written as what it holds, and
-/// `Away` until someone picks one — which is the same list the other three engines are offered,
-/// so a choice made in the menu is the choice the next read finds.
+/// `video_engine_idle` reads/writes its own key through `EngineIdle::from_str`/`as_str` and
+/// defaults to `EngineIdle::Away`. Every choice in `src/shell/tray/ids.rs::ENGINE_IDLE_CHOICES`
+/// round-trips through `apply_ini`/`to_ini` with `differs` false and no `*_persistent` key; the
+/// same choices are offered by the other idle rows (`office_engine_idle`, `webview_idle`,
+/// `webview_pdf_idle`, `f3d_idle` via `src/shell/tray/submenus.rs::append_engine_idle_menu`).
 #[test]
 fn the_mpv_ttl_is_read_from_its_own_key() {
     assert_eq!(AppConfig::default().video_engine_idle, EngineIdle::Away);
@@ -893,12 +917,12 @@ fn the_mpv_ttl_is_read_from_its_own_key() {
     }
 }
 
-/// The values that move a key whose own value a generic one cannot: a word from a fixed
-/// vocabulary — an enum's own spelling, a scale's — is turned away by the read when it is not one
-/// the setting keeps, so a word with something added to it changes nothing and the key reads as
-/// one nothing loads. Each of these names a value the read does accept, and the check below holds
-/// the setting to it the same way a switch or a number is held: an alternative that the setting
-/// keeps has to reach the setting.
+/// Explicit `(key, value)` alternatives used instead of `other_values`' generic mutants for the
+/// named keys; needed where the default is a fixed-vocabulary word (enum spelling, scale,
+/// background) or sits at a clamp ceiling so generic mutations are rejected or clamped back.
+/// Each entry must name a key `AppConfig::to_ini` writes and a value `apply_ini` accepts that
+/// changes `to_ini()` output; `every_key_the_file_writes_is_a_key_the_file_reads` uses the named
+/// value instead of `other_values` for that key. The list need not be minimal.
 const ANOTHER_VALUE: &[(&str, &str)] = &[
     ("audio_seek", "start"),
     ("avoid_mode", "off"),
@@ -951,9 +975,9 @@ const ANOTHER_VALUE: &[(&str, &str)] = &[
     ("zoom_background", "white"),
 ];
 
-/// The values tried on the keys not named above: a switch turned over, a number moved by one, and
-/// a word with something added to it. Any one of them is enough for the key to have been read —
-/// what is held here is that the setting moved, not where it moved to.
+/// Generic mutations tried on every written key not listed in `ANOTHER_VALUE`: flip `true`/
+/// `false`, `+1` for integers and floats, and `"rhn"` prepended and appended (deduplicated).
+/// Any one mutant that changes `to_ini()` output proves the key is read.
 fn other_values(value: &str) -> Vec<String> {
     let mut others = Vec::new();
 
@@ -975,24 +999,22 @@ fn other_values(value: &str) -> Vec<String> {
     others
 }
 
-/// Every key the file writes is a key the file reads: each one is given a value that is not the
-/// one this build writes, the text of the file is read back, and the configuration that comes out
-/// has to be one the default configuration is not.
-///
-/// This is the half the round trip above cannot see. That test holds a file written from a
-/// configuration against the configuration read back out of it, so a key that nothing reads
-/// passes it whenever the value it was written with was the value a fresh configuration starts at
-/// — which is every key the test does not set, and every key a later change adds. Such a key is a
-/// setting a user cannot set: the menu moves it, `to_ini` writes it, and the next load puts it
-/// back where it started with nothing red anywhere.
+/// Every key `AppConfig::to_ini` writes (all sections) must be read by `apply_ini`: each key is
+/// mutated to a non-default value in the default file text, and the resulting `to_ini()` text must
+/// differ from the default text.
+/// WHY: `a_file_the_app_wrote_is_one_it_reads_back_as_itself` cannot catch a write-only key
+/// whose written value equals the fresh default; such a key is settable in the menu and silently
+/// reset on the next load with no error. `KEYS_NOTHING_READS` and `ANOTHER_VALUE` handle the
+/// exceptions, and the loop asserts more than 100 keys were visited so a broken `to_ini` cannot
+/// pass vacuously.
 #[test]
 fn every_key_the_file_writes_is_a_key_the_file_reads() {
     let defaults = AppConfig::default().to_ini();
     let default_text = ordered_text(&defaults);
     let mut checked = 0;
 
-    // A name written down here that the file no longer holds is a line that moves nothing, and
-    // the key it used to stand for would be left to a generic value that changes nothing either.
+    // Guard against stale `ANOTHER_VALUE` entries: every named key must still exist in `to_ini`
+    // output, else the test fails asking for that dead entry to be removed.
     let written: Vec<&str> = defaults
         .get_map_ref()
         .values()
@@ -1012,13 +1034,15 @@ fn every_key_the_file_writes_is_a_key_the_file_reads() {
                 panic!("`{key}` is written with no value at all")
             };
 
-            // A number the file carries about itself is not a setting: nothing reads it into a
-            // field, and what reads it is `migrate` on the way past (see `KEYS_NOTHING_READS`).
+            // Skip `KEYS_NOTHING_READS` (`src/config/config/ini_mapping.rs`): the `config_version`
+            // and `min_reader` stamps are consumed by `migrate`, `custom_preset_order` by
+            // `custom_presets::read_all`; no `AppConfig` field holds them.
             if KEYS_NOTHING_READS.contains(&key.as_str()) {
                 continue;
             }
 
-            // The keys one of these moves are the ones a word of their own vocabulary answers.
+            // A key listed in `ANOTHER_VALUE` gets only its vocabulary value; all others get
+            // `other_values`' generic mutations.
             let others = match ANOTHER_VALUE
                 .iter()
                 .find(|(named, _)| *named == key.as_str())
