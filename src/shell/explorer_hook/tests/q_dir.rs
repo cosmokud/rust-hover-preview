@@ -7,8 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CHILD, WS_POPUP, WS_VISIBLE,
 };
 
-/// The cells one row of a Q-Dir pane is drawn with: the name, then the date and the kind its default
-/// columns put beside it — no folder, because the pane shows one folder.
+/// Cells of one Q-Dir row as `src/shell/explorer_hook/list_view.rs::row_of_list` returns them: cell 0 the display name, then the date and kind of the pane's default columns. Later cells are never a folder: the pane shows one folder, read from its address bar.
 fn a_row(name: &str) -> Vec<String> {
     vec![
         name.to_string(),
@@ -17,8 +16,8 @@ fn a_row(name: &str) -> Vec<String> {
     ]
 }
 
-/// **The pane's folder is the whole of what a row is joined onto**, and the file's own entry is what
-/// vouches for it — the name alone is a word the pane drew.
+/// The pane's folder is the whole of what a row is joined onto, and the file's own entry vouches for it (`src/shell/explorer_hook/locations.rs::normalize_media_path` reads the file): `row_file_in_folder(&row, folder)` == `normalize_media_path(folder.join(name))` for a relative cell 0.
+/// XREF: `src/shell/explorer_hook/q_dir.rs::row_file_in_folder`, `src/shell/explorer_hook/file_dialog.rs::item_path_in_folder`.
 #[test]
 fn a_name_joined_onto_the_panes_folder_is_the_file() {
     let folder = a_folder_of_our_own("q-dir-joined");
@@ -31,8 +30,8 @@ fn a_name_joined_onto_the_panes_folder_is_the_file() {
     );
 }
 
-/// A folder drawn in the pane is a row with nothing to preview, and a name no file answers is no file:
-/// `item_path_in_folder` refuses both.
+/// A folder row and a name with no file both answer `None` via `item_path_in_folder`: `folder.join(name).is_dir()` refuses the folder before any stem fallback; a missing file fails `normalize_media_path`, and its explicit extension refuses the stem search.
+/// XREF: `src/shell/explorer_hook/file_dialog.rs::item_path_in_folder`; `src/shell/explorer_hook/q_dir.rs::row_file_in_folder`.
 #[test]
 fn a_folder_row_and_a_name_no_file_has_answer_nothing() {
     let folder = a_folder_of_our_own("q-dir-refused");
@@ -52,9 +51,8 @@ fn a_folder_row_and_a_name_no_file_has_answer_nothing() {
     );
 }
 
-/// **An extensionless name is the shell's hidden-extension listing**, answered by the one media file of
-/// that stem — and refused where two files share it, because a name that belongs to two files belongs
-/// to neither.
+/// An extensionless cell 0 is the shell display name of a row drawn with hidden extensions: `item_path_in_folder` answers it with the sole previewable file whose stem matches ASCII-case-insensitively, and `None` when two previewable files share that stem (a name that belongs to two files belongs to neither).
+/// XREF: `src/shell/explorer_hook/file_dialog.rs::sole_media_file_of_stem`, `item_path_in_folder`; `src/shell/explorer_hook/q_dir.rs::row_file_in_folder`.
 #[test]
 fn an_extensionless_name_answers_through_the_one_file_of_that_stem() {
     let folder = a_folder_of_our_own("q-dir-stem");
@@ -74,15 +72,14 @@ fn an_extensionless_name_answers_through_the_one_file_of_that_stem() {
     );
 }
 
-/// A cell 0 that is a whole path is taken as the path it is, the way a row a shell hand-off names
-/// is: the pane's folder is not joined onto it.
+/// A cell 0 that is a whole path goes through `normalize_media_path` directly (`Path::new(name).is_absolute()` in `row_file_in_folder`): the pane's folder is not joined onto it. The test passes an unrelated folder and a canonicalized picture, so the answer can only be the absolute cell.
 #[test]
 fn a_cell_that_is_a_whole_path_is_the_file_it_names() {
     let folder = a_folder_of_our_own("q-dir-rooted");
     let picture = a_picture(&folder, "a-picture.png");
     let picture = std::fs::canonicalize(&picture).expect("the file the test made");
 
-    // A folder that is nothing of this file's: the answer cannot have come from the join.
+    // Unrelated folder: the answer cannot have come from joining onto it.
     let other = a_folder_of_our_own("q-dir-rooted-elsewhere");
     assert_eq!(
         row_file_in_folder(&a_row(&picture.to_string_lossy()), &other),
@@ -91,8 +88,7 @@ fn a_cell_that_is_a_whole_path_is_the_file_it_names() {
     );
 }
 
-/// A name is a name, whatever it is spelled in: Q-Dir draws the shell's display name and the join is
-/// the filesystem's.
+/// A Unicode display name round-trips: `row_file_in_folder` takes cell 0 as drawn (trimmed, not escaped or decoded) and joins it onto the pane folder on the filesystem; `normalize_media_path` canonicalizes the real file.
 #[test]
 fn a_unicode_name_resolves() {
     let folder = a_folder_of_our_own("q-dir-unicode");
@@ -105,9 +101,9 @@ fn a_unicode_name_resolves() {
     );
 }
 
-/// **A pane's address bar names a folder, or it names nothing.** It is trimmed and it is absolute and it
-/// is there; a placeholder, a URL, a bare relative name and an empty field are none of those, and a path
-/// on no drive of this machine is not one either.
+/// `pane_folder_from_edit_text(text)`: `Some(path)` iff the trimmed text is an absolute existing directory (`Path::is_absolute()` && `Path::is_dir()`); the result is the trimmed path as typed, not canonicalized.
+/// CONTRACT: whitespace-trimmed; a trailing separator compares equal as `Path`; `&Abbrechen` placeholder, empty/whitespace, URLs, relative names, drive-relative `C:`, and nonexistent absolute paths answer `None`.
+/// XREF: `src/shell/explorer_hook/q_dir.rs::pane_folder_from_edit_text` (fed by `the_address_edit`'s `WM_GETTEXT` read of the pane's address bar Edit).
 #[test]
 fn only_an_absolute_folder_that_is_there_is_the_panes_folder() {
     let folder = a_folder_of_our_own("q-dir-address");
@@ -147,10 +143,9 @@ fn only_an_absolute_folder_that_is_there_is_the_panes_folder() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A window of this test's own, in a class it names: the tests below are about a frame holding lists
-/// and about which of them answers for the keyboard, and not about a pixel of any of them.
-///
-/// Safety: the test puts every window it makes away, and none is ever shown.
+/// Test-owned window in `class`, created off-screen at `(-32000, -32000)` 320x240 with `WS_VISIBLE`.
+/// CONTRACT: `WS_CHILD` when `parent` is `Some`, else `WS_POPUP`; `WS_VISIBLE` is required because `src/shell/explorer_hook/list_view.rs::is_a_list_to_read` rejects an invisible list (`IsWindowVisible`); `visible` is only `debug_assert!`ed true. Off-screen placement keeps these windows off every display.
+/// SAFETY: caller must `DestroyWindow` the returned HWND (children die with their parent); `DefWindowProcW` answers messages this class never handles.
 fn a_window(class: windows::core::PCWSTR, parent: Option<HWND>, visible: bool) -> HWND {
     unsafe extern "system" fn an_empty_window(
         hwnd: HWND,
@@ -158,7 +153,7 @@ fn a_window(class: windows::core::PCWSTR, parent: Option<HWND>, visible: bool) -
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        // Safety: the default procedure answers a message this window's own class never handles.
+        // SAFETY: the default procedure answers a message this window's own class never handles.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
@@ -196,11 +191,9 @@ fn a_window(class: windows::core::PCWSTR, parent: Option<HWND>, visible: bool) -
     .expect("a window of the test's own")
 }
 
-/// The chain one pane is drawn in, as 12.83 draws it: the pane's own `WTL_XSplitterWindow`, its
-/// `#32770`, the three `ATL:` hosts, and the `SHELLDLL_DefView` the rows are in (see the note at the top
-/// of `q_dir`). Handed the frame, it answers the pane's list and every window on the way to it.
-///
-/// Safety: the caller puts every window it makes away, and none is ever shown.
+/// Builds one synthetic Q-Dir pane chain under `frame`: `WTL_XSplitterWindow` -> `#32770` -> two `ATL:` hosts -> `SHELLDLL_DefView` -> `SysListView32`; returns `(splitter, list)`.
+/// The chain matches `src/shell/explorer_hook/q_dir.rs`: `the_pane_container` finds `#32770` within `THE_PANE_ANCESTOR_LIMIT` parent hops above the list, and `a_list_under` finds the direct `SHELLDLL_DefView` child and its `SysListView32` child (the second `ATL:` host is the ancestor holding them).
+/// SAFETY: caller owns every HWND created under `frame` and must destroy them (the test destroys each list and pane splitter, then the frame); all are created off-screen with `WS_VISIBLE` and never appear on a display.
 fn a_pane_of(frame: HWND) -> (HWND, HWND) {
     let splitter = a_window(w!("WTL_XSplitterWindow"), Some(frame), true);
     let dialog = a_window(w!("#32770"), Some(splitter), true);
@@ -212,13 +205,10 @@ fn a_pane_of(frame: HWND) -> (HWND, HWND) {
     (splitter, list)
 }
 
-/// **The pane the keyboard is on is the one whose list is the focused window of Q-Dir's thread**, and a
-/// frame of four panes is why the question is asked at all: the panes beside it keep the row they were
-/// last left selected, and previewing the file of one of those is previewing a file the user did not
-/// pick (see `focused_list`).
-///
-/// The focus is put on the list by the test itself, which is Q-Dir's own arrangement: the pane the user
-/// last walked holds the keyboard, and the pane a click moved to is the one holding it since.
+/// `q_dir::focused_list` answers the list of the pane whose `SysListView32` is Q-Dir's thread focus (`GUITHREADINFO::hwndFocus` via `GetGUIThreadInfo`; `GetFocus` only answers the calling thread's queue). Other panes keep their last selected row, so focus — not selection — identifies the keyboard's pane.
+/// The test builds a two-pane synthetic `ATL:` frame (`publish_q_dir_previews(true)` is required by the `a_q_dir_is_previewed` gate; `q_dir_class_matches` needs `ATL:` + at least 8 hex digits) and moves `SetFocus` between the panes' lists, which is Q-Dir's arrangement (the last-walked pane's list holds the keyboard).
+/// CONTRACT: `focused_list(frame)` and `focused_list(that pane)` answer the focused list; an unfocused pane answers `None`; focus on the pane splitter (no list chain) answers `None`; the published `Q_DIR_PREVIEWS` value is restored.
+/// XREF: `src/shell/explorer_hook/q_dir.rs::focused_list`, `the_q_dir_list_of`, `a_list_under`; `src/app/seam.rs::publish_q_dir_previews`.
 #[test]
 fn the_pane_holding_the_focus_is_the_one_the_keyboard_is_on() {
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -226,13 +216,13 @@ fn the_pane_holding_the_focus_is_the_one_the_keyboard_is_on() {
     let was = crate::app::seam::q_dir_previews();
     crate::app::seam::publish_q_dir_previews(true);
 
-    // Safety: this test's own windows, made where no display is and shown never.
+    // SAFETY: this test's own windows, created off-screen with `WS_VISIBLE` (never on a display).
     let frame = a_window(w!("ATL:00000001401C5A80"), None, true);
     let (left_pane, left_list) = a_pane_of(frame);
     let (right_pane, right_list) = a_pane_of(frame);
 
     // The keyboard in the left pane: the frame answers that pane's list and nothing of the right
-    // pane's, which is the whole of the rule.
+    // pane's.
     let _ = unsafe { SetFocus(left_list) };
     assert_eq!(
         focused_list(frame),
@@ -250,7 +240,7 @@ fn the_pane_holding_the_focus_is_the_one_the_keyboard_is_on() {
         "a pane that holds no keyboard is no listing: its rows are the rows it was last left on"
     );
 
-    // The keyboard moving to the right pane answers the right pane, and never the pane it came from.
+    // The keyboard moving to the right pane answers the right pane, never the pane it came from.
     let _ = unsafe { SetFocus(right_list) };
     assert_eq!(
         focused_list(frame),
@@ -258,8 +248,7 @@ fn the_pane_holding_the_focus_is_the_one_the_keyboard_is_on() {
         "the pane the keyboard has moved to is the one it is in"
     );
 
-    // And a window of the frame that is no list draws no rows at all: the pane's chrome is not a
-    // listing, so no file is answered for it.
+    // Focus on the pane splitter (no list chain): no rows are answered, nothing is guessed at.
     let _ = unsafe { SetFocus(right_pane) };
     assert_eq!(
         focused_list(frame),
@@ -268,7 +257,8 @@ fn the_pane_holding_the_focus_is_the_one_the_keyboard_is_on() {
     );
 
     for window in [left_list, right_list, left_pane, right_pane, frame] {
-        // Safety: the windows are this test's own and are put away here.
+        // SAFETY: the windows are this test's own; list first, then its pane splitter (children
+        // cascade), then the frame.
         let _ = unsafe { DestroyWindow(window) };
     }
 

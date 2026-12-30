@@ -1,31 +1,30 @@
-//! The one row that asks the pin for something rather than writing a setting: the tray's
-//! `Restore Pin Mode Window` (see `ID_TRAY_PIN_RESTORE`).
+//! Tray row `Restore Pin Mode Window` (`ID_TRAY_PIN_RESTORE`): the one row that asks the
+//! standing pin for something instead of writing a setting.
 //!
-//! A pin is the preview thread's — its window, the band it stands in and the caret it answers keys
-//! with are all that thread's to ask — so the row sends the ask across the seam rather than reaching
-//! into the window itself (see `PreviewMessage::PinRestore` and `pin_lifecycle::restore_the_pin_from_the_tray`).
-//!
-//! It is behind the same catch as every other row (`tray_window_proc`), and it writes no setting:
-//! the row is a command, not a switch, which is why it hangs under the separator above `System`
-//! rather than inside `Pin Mode`.
+//! CONTRACT: the pin window, its band and its caret belong to the preview thread, so this row
+//! only sends `PreviewMessage::PinRestore` across the seam; the preview loop runs
+//! `src/ui/preview_window/pin_lifecycle.rs::restore_the_pin_from_the_tray`.
+//! XREF: appended by `src/shell/tray/menus.rs` only while `seam::the_pin_is_up()` is true, under
+//! the separator above `System` rather than inside `Pin Mode`; dispatched from `tray_window_proc`
+//! in `src/shell/tray/event_loop.rs` behind the same catch as every other row.
 
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
 use crate::app::seam::{send_preview, PreviewMessage};
 
-/// Bring the pin that is up back over everything it can be: out of its bubble or off the taskbar,
-/// up from the state the Shell left it in, and in front with the keyboard.
+/// Bring the standing pin back over everything it can (bubble/taskbar stand-in -> restore; up
+/// behind or down -> show, front, keyboard); a command, writes no setting.
 ///
-/// **The foreground is granted before the ask crosses.** The window is the preview's, and the
-/// preview is a process of its own whenever this run has a viewer (see `app::viewer`) — a process
-/// that did not just receive a click, so Windows refuses it the foreground for asking (see
-/// `pin_model::pin_take_focus`). What did receive the click is this one: the user answered a row of
-/// this app's own menu, and the foreground the press earned is handed on where the restore will be
-/// made. A refusal is still ordinary — the tray's own window may have lost the foreground between
-/// the menu closing and the message landing — and the restore answers it with the band instead.
+/// ORDER: `AllowSetForegroundWindow(ASFW_ANY)` is called before `send_preview(PinRestore)`: the
+/// click landed in the tray process, while the preview runs in a viewer process of its own when
+/// this run has one (`src/app/viewer.rs`), and a process that did not receive the click is
+/// refused the foreground for asking (`src/ui/preview_window/pin_model.rs::pin_take_focus`). The
+/// grant lets any process take the foreground that the press earned; a refusal is still ordinary
+/// (the tray window can lose the foreground between the menu closing and the message landing)
+/// and `restore_the_pin_from_the_tray` answers it with the band instead.
 pub(in super::super) fn restore_pin_mode() {
-    // Safety: asks the desktop to allow one process of this run to bring a window to the front,
-    // which is the grant the press that opened the menu earned rather than a call into anything.
+    // Safety: asks the desktop to allow a process of this run to take the foreground — the grant
+    // the press that opened the menu earned; touches no memory.
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }

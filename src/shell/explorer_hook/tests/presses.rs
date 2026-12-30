@@ -7,12 +7,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CHILD, WS_POPUP,
 };
 
-/// **A press outside every window of ours puts it behind the window it landed in**, and the press is the
-/// whole of the question: nothing here asks whether Explorer came to the front, which is the transition a
-/// press inside a listing never makes (see `a_press_puts_us_behind`).
-///
-/// The two halves are asserted apart because they answer different questions: the rule is about where a
-/// press landed, and `press_is_inside_ours` is about whether it landed on us.
+/// A press outside every window of ours lowers the standing window of ours behind the window it landed in.
+/// CONTRACT: `a_press_puts_us_behind(pressed, ours, ours_stands, always_on_top, the_listing_answers) = pressed && ours_stands && !always_on_top && !ours && !the_listing_answers`. The press alone decides: no check that Explorer came to the front (a press inside the already-active listing moves no foreground).
+/// The two halves are asserted apart: `press_is_inside_ours` answers whether the press landed on us (`HWND(0x3000)` is no viewer window, pin window, menu, or pin box, so `false`), and the lowering rule is about where it landed: `pressed` false or `Always On Top` true refuse it.
+/// XREF: `src/shell/explorer_hook/window_state.rs::a_press_puts_us_behind`, `press_is_inside_ours`.
 #[test]
 fn a_press_outside_our_windows_puts_us_behind_them() {
     let elsewhere = press_is_inside_ours(HWND(0x3000 as *mut _), POINT { x: 4, y: 4 });
@@ -35,14 +33,10 @@ fn a_press_outside_our_windows_puts_us_behind_them() {
     );
 }
 
-/// **And a press the pick road is going to answer is no press of this road's.** The press that lands in
-/// the listing behind a pin following that listing is a pick, and the file it named is offered to the pin
-/// a tick later, with the raise that comes of it — so the pin must not be put behind the listing first,
-/// which is the Explorer window the user sees flash over the pin and back (see `a_press_puts_us_behind`).
-///
-/// The two halves of the answer are asked here as they are asked on the press road: the class of the
-/// window is `the_pick_road_answers`'s own question and is asserted beside it, and the setting's answer is
-/// the published fact rather than the configuration, which a hook callback may not lock.
+/// A press the pick road answers never lowers the pin: `a_press_puts_us_behind` receives `the_listing_answers = true`.
+/// WHY: a press in the listing behind a pin that follows the listing is a pick — the picked file is offered to the pin a tick later and its raise is the answer; lowering first flashes Explorer over the pin (`src/app/seam.rs::PIN_FOLLOWS_THE_LISTING`).
+/// This test covers the published-setting half of `the_pick_road_answers`: `publish_the_pin_follows_the_listing(true)` makes `the_pin_follows_the_listing()` true and `a_press_puts_us_behind(..., the_listing_answers: true)` false; the class half (`the_pick_road_answers` on a `CabinetWClass` window) is covered by `a_press_in_explorer_puts_a_detached_window_behind_it`. The fact is published, never read from config, because hook callbacks may not lock.
+/// XREF: `src/shell/explorer_hook/window_state.rs::a_press_puts_us_behind`, `the_pick_road_answers`; `src/app/seam.rs::publish_the_pin_follows_the_listing`.
 #[test]
 fn a_press_the_pick_road_answers_does_not_put_us_behind() {
     let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -66,14 +60,11 @@ fn a_press_the_pick_road_answers_does_not_put_us_behind() {
     crate::app::seam::publish_the_pin_follows_the_listing(follows_before);
 }
 
-/// **A detached window is no pin following the listing, so a press in File Explorer puts it behind.**
-///
-/// A window of its own has left the pin's business — `PIN_UP` is cleared with the detach — and from then
-/// on a press in a listing names no file for it to follow. While the published fact still said it did
-/// (`Update Preview` on and a window standing, which was the old formula), the press road read the press
-/// as a pick: `the_pick_road_answers` answered the Explorer window, `the_listing_answers` suppressed the
-/// lowering, and the detached window stayed over the listing its arrival hold had just left it in front
-/// of (see `a_press_puts_us_behind` and `app::seam::PIN_FOLLOWS_THE_LISTING`).
+/// A detached window is no pin following the listing, so a press in File Explorer lowers it.
+/// The detach clears `PIN_UP` and publishes `PIN_FOLLOWS_THE_LISTING` false (`src/ui/preview_window/pin_detach.rs::detach_the_pinned_window`); every tick publishes `a_pin_follows_the_listings_picks = pin_up && updates && !detached` (`src/ui/preview_window/pin_lifecycle.rs`).
+/// WHY: the old formula (`Update Preview` on and a standing window) left the fact true for a detached window, so `the_pick_road_answers` answered Explorer, `the_listing_answers` suppressed lowering, and the detached window stayed in front of the listing its arrival hold left it over.
+/// The test drives seam facts directly: hidden `CabinetWClass` window, `THE_VIEWER` set to another pid (so `window_is_a_viewers` is `false`; `THE_VIEWER == 0` resolves to the current pid), `this_window_is_its_own()` (`src/app/detach.rs::this_window_is_its_own`), `publish_pin_key_owner(0xCD00, 0)`, `publish_pin_always_on_top(false)`. With the fact published true, `note_a_press_on` leaves `PIN_BEHIND_ASK` empty; with it false, the ask is the Explorer frame. Restores `owner`, `video`, `topmost`, `follows`, and `THE_VIEWER = 0`; the `Drop` guard calls `src/app/detach.rs::forget_this_window_is_its_own()`.
+/// XREF: `src/shell/explorer_hook/window_state.rs::the_pick_road_answers`, `a_press_puts_us_behind`; `src/shell/wheel_input.rs::note_a_press_on`; `src/app/seam.rs::PIN_FOLLOWS_THE_LISTING`, `PIN_BEHIND_ASK`, `take_the_pin_behind_ask`.
 #[test]
 fn a_press_in_explorer_puts_a_detached_window_behind_it() {
     let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -83,10 +74,10 @@ fn a_press_in_explorer_puts_a_detached_window_behind_it() {
     let topmost_before = crate::app::seam::PIN_KEYS_TOPMOST.load(Ordering::Acquire);
     let follows_before = crate::app::seam::the_pin_follows_the_listing();
 
-    // A hidden window of File Explorer's class. `THE_VIEWER` names another process while the press is
-    // read, because a window of this process's own is a viewer's while nobody is noted (see
-    // `app::seam::window_is_a_viewers`), and the press road asks whether the press landed in one of ours.
-    // Safety: the window is this test's own, made hidden where no display is, and put away below.
+    // Hidden `CabinetWClass` window. `THE_VIEWER` names another pid while the press is read, because
+    // `window_is_a_viewers` resolves `THE_VIEWER == 0` to the current pid, so a window of this process
+    // would read as a viewer's (see `src/app/seam.rs::window_is_a_viewers`).
+    // SAFETY: the window is this test's own, created off-screen and never shown; destroyed below.
     let explorer = unsafe { a_window(w!("CabinetWClass"), None) };
     crate::app::seam::note_the_viewer_process(std::process::id().wrapping_add(1));
     assert!(
@@ -94,9 +85,9 @@ fn a_press_in_explorer_puts_a_detached_window_behind_it() {
         "the press lands in File Explorer, not in a window of ours"
     );
 
-    // **The process is a window of its own, as the detach leaves it**, and `Update Preview` is on. The
-    // press road reads the published fact, never the configuration; `PIN_UP` is cleared with the detach,
-    // so the standing window is published through the key owner alone.
+    // The process is a detached window, as `detach_the_pinned_window` leaves it; `PIN_UP` is cleared
+    // with the detach, so the standing window is published through `PIN_KEYS_OWNER` alone. `Drop`
+    // guard below resets the process-wide detach state through `forget_this_window_is_its_own`.
     crate::app::detach::this_window_is_its_own();
     struct AWindowOfItsOwnNoLonger;
     impl Drop for AWindowOfItsOwnNoLonger {
@@ -108,8 +99,8 @@ fn a_press_in_explorer_puts_a_detached_window_behind_it() {
     crate::app::seam::publish_pin_key_owner(0xCD00, 0);
     crate::app::seam::publish_pin_always_on_top(false);
 
-    // The old publication — a window standing while `Update Preview` is on — read a press in Explorer as
-    // a pick and suppressed the lowering.
+    // Old publication (window standing while `Update Preview` is on): a press in Explorer reads as a
+    // pick, so `the_pick_road_answers` answers and `note_a_press_on` asks nothing to go behind.
     crate::app::seam::publish_the_pin_follows_the_listing(true);
     assert!(
         the_pick_road_answers(explorer),
@@ -126,8 +117,8 @@ fn a_press_in_explorer_puts_a_detached_window_behind_it() {
         "so the old fact asks nothing for a press in Explorer"
     );
 
-    // **The detached publication — the fact down, as the detach writes it and every tick keeps it** —
-    // leaves the press to the lowering road.
+    // Detached publication: the fact is down (written by the detach and kept down every tick), so the
+    // press takes the lowering road and asks for the Explorer frame.
     crate::app::seam::publish_the_pin_follows_the_listing(false);
     assert!(
         !the_pick_road_answers(explorer),
@@ -144,7 +135,7 @@ fn a_press_in_explorer_puts_a_detached_window_behind_it() {
         "the detached window is asked to go behind the Explorer window the press landed in"
     );
 
-    // Safety: the window is this test's own and is never shown.
+    // SAFETY: the window is this test's own and is never shown.
     unsafe {
         let _ = DestroyWindow(explorer);
     }
@@ -154,16 +145,10 @@ fn a_press_in_explorer_puts_a_detached_window_behind_it() {
     crate::app::seam::note_the_viewer_process(0);
 }
 
-/// **The pin key's own mouse button is the pin key, not a click on the listing.** The press bit
-/// of a mouse button is read only on a pinned tick, so the middle press that took a pin up is
-/// still standing on the first pinned tick after `PIN_UP`; read as a click it sends the pick road
-/// after the very press that raised the pin — the pin is lowered behind the listing, or its
-/// arrival hold is cut to a pick's grace (see `FocusMoveInput.clicked`, `PreviewMessage::PinPress`
-/// and `the_pin_keys_own_mouse_button_is_no_pick_click`).
-///
-/// The left and right buttons stay pick clicks whatever the pin key is, and a middle button is
-/// still a pick click when the pin key is bound to a key rather than to the mouse — the rule is
-/// the bound button's and not one list's.
+/// The pin key's bound mouse button is the pin key, never a pick click.
+/// CONTRACT: `a_press_is_a_pick_button(vk, pin_mouse_buttons)` is true iff `vk` is `VK_LBUTTON`/`VK_RBUTTON`/`VK_MBUTTON` and `vk.0 as i32` is not in `pin_mouse_buttons` (per-chord slots: `0` = unbound slot, never a button; empty slice = all three pick). Left and right always pick; a middle button still picks when no chord binds it.
+/// INVARIANT: mouse press bits are read only on a pinned tick (`src/shell/explorer_hook/input.rs::mouse_buttons`), so the button press that raised a pin can still be set on the first pinned tick after `PIN_UP`; read as a pick it sends `PreviewMessage::PinPress`/`PinNoPick` (`src/app/seam.rs::PreviewMessage`) after that same press (`FocusMoveInput.clicked`, `src/shell/explorer_hook/input.rs::FocusMoveInput`), lowering the pin behind the listing or cutting the arrival hold to a pick's grace. The mouse-hook click event already excludes a pin-key button.
+/// XREF: `src/shell/explorer_hook/input.rs::a_press_is_a_pick_button`, `src/shell/key_input.rs::a_mouse_button_is_the_pin_key`.
 #[test]
 fn the_pin_keys_own_mouse_button_is_no_pick_click() {
     let mouse3 = [VK_MBUTTON.0 as i32];
@@ -190,11 +175,9 @@ fn the_pin_keys_own_mouse_button_is_no_pick_click() {
     );
 }
 
-/// A press inside the pin's box is the pin's only while the pin stands over the window the
-/// hit test named: a window of ours by process or pin handle answers at once, and another
-/// program covering the pin's box leaves the pin behind it, so the press counts elsewhere and
-/// closes a pin that never held the focus (see `press_counts_elsewhere` and
-/// `a_press_elsewhere_closes_the_pin`).
+/// `press_is_ours_for_closing(is_our_window, in_pin_box, pin_stands_over_the_window) = is_our_window || (in_pin_box && pin_stands_over_the_window)`.
+/// A window of ours by process or pin handle answers at once. A point inside the pin's box is ours only while `a_pin_window_stands_over` finds the published owner (`PIN_KEYS_OWNER`) above the window the hit test named; another program covering the box makes `press_counts_elsewhere` true, which closes a pin that never held the focus under `Out of Focus -> Close` (`src/ui/preview_window/pin_lifecycle.rs::a_press_elsewhere_closes_the_pin`).
+/// XREF: `src/shell/explorer_hook/window_state.rs::press_is_ours_for_closing`, `press_counts_elsewhere`, `a_pin_window_stands_over`; `src/shell/wheel_input.rs::note_a_press_on`.
 #[test]
 fn a_press_in_the_pins_box_counts_as_ours_only_while_the_pin_stands_over_it() {
     assert!(
@@ -219,10 +202,10 @@ fn a_press_in_the_pins_box_counts_as_ours_only_while_the_pin_stands_over_it() {
     );
 }
 
-/// **A click inside a dead block's old pin box is still a pick.** The box a press is measured
-/// against is the standing pin's (`the_pin_block`), not a block that published a box and no pin:
-/// the stale rectangle a detached window left behind used to classify every click inside it as
-/// `on_the_pin`, refusing the pick for the rest of the run.
+/// A point inside a dead block's stale pin box is still a pick for the live pin.
+/// INVARIANT: `preview_window_rect()` and `pin_button_covers()` ask `the_pin_block()` (`PIN_UP` set) first, so a block that published a box with no pin up (a dead viewer block, or a viewer that left the ring with its detached window) cannot shadow the standing pin's box or buttons. Without that order every click inside the stale rectangle reads as `on_the_pin`, refusing the pick for the rest of the run.
+/// `with_a_stale_block_and_a_live_pin` puts the stale box/button in block 0 (dead owner) and the live box with `NO_REGION` buttons in block 1 (`PIN_UP` true); the press point is inside the stale box and outside the live one.
+/// XREF: `src/app/seam.rs::with_a_stale_block_and_a_live_pin`, `preview_window_rect`, `pin_button_covers`, `the_pin_block`; `src/shell/explorer_hook/window_state.rs::press_is_on_the_pin`, `press_is_the_pins_chrome`.
 #[test]
 fn a_click_inside_a_stale_blocks_pin_box_is_still_a_pick() {
     let stale = (100, 100, 300, 200);
@@ -259,8 +242,9 @@ fn a_click_inside_a_stale_blocks_pin_box_is_still_a_pick() {
     });
 }
 
-/// **A press on a window of ours is the pin being used**, not the listing behind it being worked in: the
-/// pin's own chrome, its bubble, its menu, its film's host, its page, its stand-in. Nothing is asked.
+/// A press on a window of ours is the pin being used, not the listing behind it: `ours = true` refuses `a_press_puts_us_behind` whatever `Always On Top` says.
+/// Windows answering `press_is_inside_ours`: the pin's own chrome, bubble, menu, film host, page, and taskbar stand-in (see `preview_window_is_at`, `is_our_own_window`, `press_is_inside_ours`).
+/// XREF: `src/shell/explorer_hook/window_state.rs::a_press_puts_us_behind`, `press_is_inside_ours`.
 #[test]
 fn a_press_inside_our_own_windows_asks_for_nothing() {
     assert!(
@@ -273,17 +257,11 @@ fn a_press_inside_our_own_windows_asks_for_nothing() {
     );
 }
 
-/// **And the answer to "inside one of ours" is the broad one.** A pin's film is drawn by mpv in a window
-/// of its own process, so the viewer's process alone answers no for it — and a press on the pin's own
-/// picture would then put the pin behind that picture. `is_our_own_window` is the listing's question and
-/// answers for a viewer's windows and for the browser's page inside the engine's; the pin's player window
-/// is the half beside it (see `the_pin_of_the_window`).
-///
-/// The `Always On Top` flag is the other fact the press road reads, and it is read from what the preview
-/// loop publishes rather than from the configuration, which a hook callback may not lock (see
-/// `our_window_stands_over_everything`).
-///
-/// One test for the three published facts, so that none of them is written while another is read.
+/// The press road reads three facts the preview loop publishes each tick, never the configuration (hook callbacks may not lock): `PIN_KEYS_OWNER`/`PIN_KEYS_VIDEO` (`a_window_of_ours_stands` = `PIN_KEYS_OWNER != 0`), `PIN_WINDOW_BOX` (`preview_window_rect`), and `PIN_KEYS_TOPMOST` (`our_window_stands_over_everything`).
+/// CONTRACT: `press_is_inside_ours` is the broad question. `is_our_own_window` answers for a viewer's windows and for a browser page inside `ENGINE_HWND` (`IsChild`); a pin's film is drawn by mpv in another process, so `the_pin_of_the_window` (`PIN_KEYS_VIDEO`) answers that half. A film host answers `HTTRANSPARENT` so `WindowFromPoint` over the pin's picture names the listing behind it; a point inside `PIN_WINDOW_BOX` answers instead.
+/// A detached window publishes `PIN_KEYS_OWNER` with `PIN_UP` false and still counts as standing, which is why the press road asks the owner and not `PIN_UP`; with no owner `note_a_press` (`src/shell/wheel_input.rs::note_a_press`) returns after one atomic (`!a_window_of_ours_stands()`).
+/// One test for all three facts so none is written while another is read (`the_room_to_itself`); saves and restores `PIN_KEYS_OWNER`/`PIN_KEYS_VIDEO`, `PIN_KEYS_TOPMOST`, `PIN_UP`, and `PIN_WINDOW_BOX`.
+/// XREF: `src/shell/explorer_hook/window_state.rs::press_is_inside_ours`, `is_our_own_window`, `a_window_of_ours_stands`, `our_window_stands_over_everything`; `src/app/seam.rs::PIN_WINDOW_BOX`, `PIN_KEYS_OWNER`, `PIN_KEYS_TOPMOST`, `ENGINE_HWND`, `the_pin_of_the_window`.
 #[test]
 fn the_press_road_reads_what_the_preview_loop_publishes() {
     let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -293,10 +271,9 @@ fn the_press_road_reads_what_the_preview_loop_publishes() {
     let topmost_before = crate::app::seam::PIN_KEYS_TOPMOST.load(Ordering::Acquire);
     let standing_before = crate::app::seam::PIN_UP.load(Ordering::Acquire);
 
-    // **A window of its own publishes a key owner and no pin of the run's**, which is why the press road
-    // asks the owner and not `PIN_UP`: a detached window has had `PIN_UP` cleared with the detach, and a
-    // gate written against it would ask nothing for the one window that is nobody's preview and still a
-    // window of ours standing over the desktop.
+    // A detached window publishes a key owner with `PIN_UP` false: `a_window_of_ours_stands()` asks
+    // `PIN_KEYS_OWNER`, not `PIN_UP`. A gate written against `PIN_UP` would ask nothing for the one
+    // window that is nobody's preview and still a window of ours standing over the desktop.
     crate::app::seam::publish_pin_key_owner(0xAB00, 0xAB01);
     crate::app::seam::PIN_UP.store(false, Ordering::Release);
     assert!(
@@ -313,10 +290,10 @@ fn the_press_road_reads_what_the_preview_loop_publishes() {
         "and it is a window of ours all the same: the press on the pin's film is the pin's"
     );
 
-    // **And the hit test under a pin is not what answers for it.** A film's host answers `HTTRANSPARENT`
-    // so the press reaches the pin's chrome, so the window `WindowFromPoint` names over the pin's own
-    // picture is the listing the pin was fitted over — read as that listing's, a press on the pin's
-    // picture puts the pin behind its own picture. The box the pin's window stands in answers instead.
+    // The hit test under a pin is not the answer: a film host answers `HTTRANSPARENT` so
+    // `WindowFromPoint` over the pin's picture names the listing behind it, and a press read as that
+    // listing's puts the pin behind its own picture. `PIN_WINDOW_BOX` (`preview_window_rect`) answers
+    // instead: `(150, 150)` inside the box is ours, `(350, 150)` outside is not.
     let box_before = crate::app::seam::preview_window_rect();
     crate::app::seam::PIN_WINDOW_BOX.publish(Some((100, 100, 300, 200)));
     assert!(
@@ -352,10 +329,8 @@ fn the_press_road_reads_what_the_preview_loop_publishes() {
     crate::app::seam::PIN_UP.store(standing_before, Ordering::Release);
 }
 
-/// A window of this test's own, shown nowhere: the tests below are about a tree of windows and not about a
-/// pixel of one.
-///
-/// Safety: the caller puts every window it makes away, and none is ever shown.
+/// Test-owned window in `class`, created off-screen at `(-32000, -32000)` 320x240 and never shown: `WS_CHILD` when `parent` is `Some`, else `WS_POPUP`.
+/// SAFETY: caller must `DestroyWindow` the returned HWND (children die with their parent); `DefWindowProcW` answers messages this class never handles.
 unsafe fn a_window(class: windows::core::PCWSTR, parent: Option<HWND>) -> HWND {
     unsafe extern "system" fn an_empty_window(
         hwnd: HWND,
@@ -363,7 +338,7 @@ unsafe fn a_window(class: windows::core::PCWSTR, parent: Option<HWND>) -> HWND {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        // Safety: the default procedure answers a message this window's own class never handles.
+        // SAFETY: the default procedure answers a message this window's own class never handles.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
@@ -396,15 +371,14 @@ unsafe fn a_window(class: windows::core::PCWSTR, parent: Option<HWND>) -> HWND {
     .expect("a window of the test's own")
 }
 
-/// **A page is drawn by the browser's own windows, which are nobody's preview's process.** The engine's
-/// window is the viewer's; a page inside it is the browser's, so the viewer's process alone answers no for
-/// it — and a press on a page the user is reading would be a press that puts the pin behind its own page
-/// (see `is_our_own_window`, which asks `IsChild` for exactly this).
+/// A page is drawn by the browser's own windows, not by a viewer process's: `is_our_own_window` answers for the engine window (`ENGINE_HWND`) and any `IsChild` of it, so a press on a page inside the engine is ours and does not lower the pin behind its own page.
+/// The test publishes `ENGINE_HWND` = a test-owned parent window, makes a `WS_CHILD` page under it (both class `rhp-press-road-test-window`), checks `IsChild(engine, page)`, asserts `press_is_inside_ours(page, ...)`, then restores `ENGINE_HWND` and destroys page then engine.
+/// XREF: `src/shell/explorer_hook/window_state.rs::is_our_own_window`, `press_is_inside_ours`; `src/app/seam.rs::ENGINE_HWND`.
 #[test]
 fn a_press_inside_the_page_we_draw_in_is_ours() {
     let before = crate::app::seam::ENGINE_HWND.load(Ordering::Acquire);
     let class = w!("rhp-press-road-test-window");
-    // Safety: every window here is this test's own, made where no display is, and put away below.
+    // SAFETY: every window here is this test's own, created off-screen, and destroyed below.
     let (engine, page) = unsafe {
         let engine = a_window(class, None);
         let page = a_window(class, Some(engine));
@@ -422,7 +396,7 @@ fn a_press_inside_the_page_we_draw_in_is_ours() {
     );
     crate::app::seam::ENGINE_HWND.store(before, Ordering::Release);
 
-    // Safety: the windows are this test's own and are never shown.
+    // SAFETY: the windows are this test's own and are never shown.
     unsafe {
         let _ = DestroyWindow(page);
         let _ = DestroyWindow(engine);

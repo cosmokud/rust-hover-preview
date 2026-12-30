@@ -1,32 +1,28 @@
-//! What a click on a row of the tray does.
+//! Command handlers for tray rows: re-export seam over the `commands/` submodules.
 //!
-//! One function per command the tray hands out, each of which writes one setting and then
-//! tells whatever else reads it. Most of them rebuild nothing: a setting whose truth lives
-//! somewhere other than the configuration file is told about the change directly, and one
-//! that is read per hover or per frame needs nothing said at all - the next hover answers
-//! for itself. The ones that do rebuild are the backdrops, where what stands behind a preview
-//! is part of the frame it was composited into, and `toggle_preview_type`, which takes the
-//! engine behind a kind of preview with it.
+//! - `commands/restore.rs` — `restore_pin_mode`: one-shot `PreviewMessage::PinRestore` ask to the
+//!   preview thread; writes no setting.
+//! - `commands/setters.rs` — rows that name a value or run a pin action (`set_*`, `browse_*`, `open_*`,
+//!   `merge_language_file`, `use_builtin_language`, resets, `toggle_loop`/`toggle_pin_*`/
+//!   `toggle_bypass_placement`/`toggle_custom_preview_enabled`), plus the four id-to-choice lookups
+//!   (`audio_seek_at`, `avoid_mode_at`, `bitmap_scale_at`, `timing_delay_at`); `PinShuffle` is its payload.
+//! - `commands/toggles.rs` — rows that flip a switch (`toggle_*`, startup/run-as-admin machine writes,
+//!   `toggle_by_the_toggle_key`, `toggle_pin_always_on_top`); `MetadataFamily` is its payload.
 //!
-//! The commands are split by which of the two shapes a row has, and this file is the seam
-//! between them rather than a list of its own:
-//!
-//! - `setters` — the rows that name a value, which turn the position an item was listed at
-//!   into the choice it stands for and write that. The four lookups that answer the question
-//!   the other way live beside them.
-//! - `toggles` — the rows that throw a switch, which read the setting and put it the other
-//!   way, from the machine itself where the machine is what keeps the truth.
-//!
-//! Both are re-exported here under the names they had before the split, so the window proc
-//! in `event_loop`, the submenu that opens a page, and the tests in `tray::tests` all reach
-//! the same paths they always did. The ids that name these are in `tray::ids`.
+//! Handlers mutate `CONFIG` through `config::commit_config`/`config::publish_config_change` and send
+//! follow-up `PreviewMessage`s where needed (`Refresh`, `RefreshTypes`, `PinChanged`, `TrimCaches`,
+//! `TrayVolume`, `ForgetVideoGeometry`, `StopEngines`, `HideHtmlPage`) directly or via seam helpers
+//! (`refresh_preview`, `refresh_preview_types`, `refresh_pin`, `refresh_render_html`, `trim_subtitle_cache`).
+//! Re-exported names are the import paths for `src/shell/tray/event_loop.rs` (window proc),
+//! `src/shell/tray/submenus.rs` (`open_link` user) and `src/shell/tray/tests.rs`; ids and menu tables
+//! live in `src/shell/tray/ids.rs`.
 
 mod restore;
 mod setters;
 mod toggles;
 
-// The one row that is a command rather than a setting: `Restore Pin Mode`, which asks the pin for
-// something and writes nothing (see `restore`).
+// The one row that is a command rather than a setting: `Restore Pin Mode` asks the preview to restore
+// the pin and writes nothing (`src/shell/tray/commands/restore.rs::restore_pin_mode`).
 pub(super) use restore::restore_pin_mode;
 
 #[allow(unused_imports)]
@@ -76,8 +72,9 @@ pub(super) use toggles::{
     toggle_video_hw_accel, toggle_video_subtitles, MetadataFamily,
 };
 
-// The four that turn an id back into the choice it was listed for. No window proc asks for
-// one of these — a submenu that lists a range of ids knows what its own range means — so the
-// only reader is `tray::tests`, which checks a listed table against what this answers with.
+// Lookups that turn a submenu id back into the choice it listed. No window proc asks for one — submenu
+// ranges are dispatched with their own base arithmetic (`src/shell/tray/event_loop.rs`) — so the only
+// external readers are the table-vs-lookup checks in `src/shell/tray/tests.rs`; the setters also call
+// them internally.
 #[cfg(test)]
 pub(super) use setters::{audio_seek_at, avoid_mode_at, bitmap_scale_at, timing_delay_at};

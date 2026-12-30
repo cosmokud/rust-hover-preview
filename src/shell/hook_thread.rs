@@ -1,9 +1,10 @@
-//! The thread a low-level hook lives on, shared by the watchers that install one.
+//! Thread owning a low-level hook (`SetWindowsHookExW`) and its message pump.
 //!
-//! The system calls a low-level hook procedure on the thread that installed it, so
-//! that thread must keep dispatching messages for the life of the process. The
-//! watchdog apps use has no other pump, and the message loop is the whole of what
-//! the thread does once the hook is in.
+//! WHY: the system calls a low-level hook procedure on the thread that installed it, so that
+//! thread must keep dispatching messages for the life of the process. Callers:
+//! `src/shell/key_input.rs::KEY_THREAD` (`WH_KEYBOARD_LL`) and
+//! `src/shell/wheel_input.rs::WHEEL_THREAD` (`WH_MOUSE_LL`); neither has another pump, and the
+//! message loop is all this thread does once the hook is in.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -15,14 +16,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HOOKPROC, MSG, PM_NOREMOVE, WINDOWS_HOOK_ID, WM_QUIT,
 };
 
-/// One hook thread's own two answers: the id of the thread that installs the hook, and whether a
-/// stop was asked for before that id was known.
+/// Per-thread hook state shared between the pump thread and its starter/stopper: the published
+/// thread id (0 until ready) and a stop flag covering the install-retry window.
 ///
-/// **A stop asked for while the install is still being retried is not lost.** The id is not
-/// published until the hook is in, so `request_stop` has nothing to post to during the retry
-/// window; the flag is what the thread reads once it has an id, before it enters the message
-/// loop. Without it a shutdown landing in that window could leave the thread parked in
-/// `GetMessageW` for ever while `main` waited to join it.
+/// INVARIANT: `thread_id` stays 0 until `SetWindowsHookExW` succeeded and the thread's message
+/// queue exists (`run`), so `spawn`'s wait cannot read a thread still retrying its install — or
+/// one that just gave up — as ready, and `request_stop` cannot post to a thread with no queue.
+/// INVARIANT: a stop asked for while `thread_id` was still 0 is not lost. `request_stop` stores
+/// `stop_requested` then loads `thread_id`; `run` stores `thread_id` then loads `stop_requested`
+/// (both `SeqCst`), so at least one side sees the other. Without it a shutdown in the retry
+/// window would leave the thread parked in `GetMessageW` forever while `main` joined it.
 pub(crate) struct HookThread {
     thread_id: AtomicU32,
     stop_requested: AtomicBool,
@@ -36,9 +39,11 @@ impl HookThread {
         }
     }
 
-    /// Starts the hook thread and waits until it is ready to be stopped, so a shutdown
-    /// racing with startup can still end it. `main` joins the returned handle after
-    /// `request_stop`.
+    /// Spawns `run` and waits until the hook thread is ready to be stopped, so a shutdown racing
+    /// startup still finds an id to post to.
+    /// CONTRACT: polls `thread_id != 0 || handle.is_finished()` every 5 ms for at most 200
+    /// iterations (~1 s), then returns the handle regardless; `main` calls `request_stop` then
+    /// joins it (`src/main.rs`).
     pub(crate) fn spawn(
         &'static self,
         hook: WINDOWS_HOOK_ID,
@@ -57,10 +62,11 @@ impl HookThread {
         handle
     }
 
-    /// Wakes the hook thread's message pump so `main` can join it.
+    /// Asks the hook thread to end: sets `stop_requested` (read by `run` before its message
+    /// loop), then posts `WM_QUIT` to `thread_id` when one is published, so `main` can join it.
     pub(crate) fn request_stop(&self) {
-        // The flag goes first: a thread that has not published its id yet reads it after
-        // publishing, and one that has reads the id below and is posted its quit message.
+        // ORDER: flag first, then id load: a thread that has not published its id yet reads the
+        // flag after publishing, and one that has is found here and posted its quit message.
         self.stop_requested.store(true, Ordering::SeqCst);
         let id = self.thread_id.load(Ordering::SeqCst);
         if id != 0 {
@@ -71,10 +77,11 @@ impl HookThread {
     }
 }
 
-/// How many times the install is attempted before the thread gives up, and the backoff between
-/// attempts in milliseconds times the attempt number. A failed `SetWindowsHookExW` used to end the
-/// thread on its first answer, with the thread id already published — so the readiness wait in
-/// `spawn` could pass for a hook that was never installed, and nothing ever retried it.
+/// Install attempts before the thread gives up, and the backoff base.
+/// UNIT: 5 attempts; sleep after failed attempt `n` (0-based) is 100 ms * (n + 1), none after the
+/// last (100/200/300/400 ms).
+/// WHY retry: a single failed `SetWindowsHookExW` used to end the thread after its id was
+/// published, so `spawn`'s readiness wait could pass for a hook that was never installed.
 const INSTALL_ATTEMPTS: u32 = 5;
 
 fn run(thread: &'static HookThread, hook_id: WINDOWS_HOOK_ID, proc: HOOKPROC, what: &str) {
@@ -104,14 +111,15 @@ fn run(thread: &'static HookThread, hook_id: WINDOWS_HOOK_ID, proc: HOOKPROC, wh
             return;
         };
 
-        // **The message queue exists before the id is published.** `PostThreadMessageW` fails on
-        // a thread that has not made one yet, so a stop arriving between the id being stored and
-        // `GetMessageW` would otherwise have nothing to post its quit message to.
+        // ORDER: `PeekMessageW(..., PM_NOREMOVE)` forces the thread's message queue to exist
+        // before the id is published; `PostThreadMessageW` fails on a thread that has no queue
+        // yet, so a stop arriving between the id store and `GetMessageW` would otherwise have
+        // nothing to post its quit message to.
         let mut queued = MSG::default();
         let _ = PeekMessageW(&mut queued, None, 0, 0, PM_NOREMOVE);
 
         // Published only once the hook is in: `spawn` waits on this id to call the thread ready
-        // (and `request_stop` posts to it), so a thread still retrying its install — or one that
+        // and `request_stop` posts to it, so a thread still retrying its install — or one that
         // has just given up — must not read as ready.
         thread
             .thread_id
@@ -125,6 +133,8 @@ fn run(thread: &'static HookThread, hook_id: WINDOWS_HOOK_ID, proc: HOOKPROC, wh
             return;
         }
 
+        // GOTCHA: `GetMessageW` returns -1 on error and `BOOL::as_bool` is `!= 0`, so an error
+        // keeps this loop spinning; 0 (only `WM_QUIT`, posted by `request_stop`) ends it.
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
 

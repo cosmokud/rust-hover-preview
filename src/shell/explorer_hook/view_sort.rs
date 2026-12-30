@@ -1,73 +1,96 @@
-//! How long the hook waits between looks, and the order a folder's listing is in.
+//! Hook pacing constants and the per-folder sort order remembered from Explorer's view.
 //!
-//! The sort is the shell's own answer to `GetSortColumns`, remembered per folder,
-//! because the pin's previous and next walk the files as the listing shows them: a
-//! listing walked in another order is a listing the pin walks wrongly (see
-//! `preview_window::pin_navigation`).
+//! CONTRACT: the sort is the shell view's own `GetSortColumns` answer, remembered per folder in
+//! `VIEW_SORT`; pin previous/next walk files in that order
+//! (`src/ui/preview_window/pin_navigation.rs::order`) — a listing walked in another order is a
+//! listing the pin walks wrongly.
 
 use super::*;
 
+/// TTL of `EXPLORER_WINDOW_CACHE` entries ("is this HWND a previewable listing?").
+/// UNIT: milliseconds; `focus_items::is_explorer_window` accepts entries `<=` this age.
 pub(super) const EXPLORER_WINDOW_CACHE_TTL_MS: u64 = 1000;
+/// Cap on `EXPLORER_LAST_REAL_FOLDERS` entries; when full, one arbitrary key is evicted
+/// (`locations::cache_explorer_real_folder`).
 pub(super) const EXPLORER_REAL_FOLDER_CACHE_MAX_ENTRIES: usize = 256;
+/// Folder/location probe cadence while a preview is active, and after navigation input.
+/// UNIT: milliseconds (`input::folder_probe_interval_ms`, `main_loop::run_explorer_hook`).
 pub(super) const FOLDER_PROBE_MS: u64 = 200;
+/// Folder/location probe cadence while no preview is active.
+/// UNIT: milliseconds.
 pub(super) const IDLE_FOLDER_PROBE_MS: u64 = 750;
+/// Window after a navigation trigger in which the folder probe stays at `FOLDER_PROBE_MS`.
+/// UNIT: milliseconds.
 pub(super) const FOLDER_PROBE_TRIGGER_MS: u64 = 400;
-/// How long the desktop is given to settle after a change before the hook resets
-/// itself: the displays a machine has, each one's scale, and which of them is the primary
-/// one (see `current_display_signature`). The tray window procedure marks the layout dirty on
-/// `WM_DISPLAYCHANGE` and work-area changes, so the normal path never polls for it.
+/// Post-change probe backoff: `main_loop::run_explorer_hook` resets the hook immediately on a
+/// changed display signature (display set, per-display DPI, primary flag; see
+/// `probe_trace::current_display_signature`) and passes this as
+/// `HookSession::reset_for_env_change`'s `backoff_ms` (`explorer_probe_backoff_until`). The tray
+/// wndproc marks the layout dirty on `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `SPI_SETWORKAREA`
+/// `WM_SETTINGCHANGE` (`src/shell/tray/event_loop.rs`), so the hook never polls for it.
+/// UNIT: milliseconds.
 pub(super) const DISPLAY_CHANGE_BACKOFF_MS: u64 = 1500;
+/// How long after keyboard navigation input keyboard-focus probing stays armed and a focus move
+/// counts as key-driven. UNIT: milliseconds (`probe_trace::should_probe_keyboard_focus`,
+/// `pin_watch::PinUpdateWatch::focus_moved_by_key`).
 pub(super) const KEYBOARD_FOCUS_INPUT_GRACE_MS: u64 = 500;
+/// How long after any user input the hover resolver still probes and idle backoff stays off.
+/// UNIT: milliseconds (`probe_trace::should_probe_hover_resolver`,
+/// `main_loop::hook_is_idle_for_backoff`).
 pub(super) const HOVER_RESOLVER_INPUT_GRACE_MS: u64 = 1500;
-/// How long a click a pinned preview never got to look at is held for before it is let go.
+/// How long an unresolved click is held for retry before release; held in
+/// `PinUpdateWatch::pending`.
 ///
-/// The press bit that says a click happened can only be read once, and the tick that reads it is
-/// the only tick it is on: a click that takes the focus away from the pinned window, and a click
-/// that gives it back to Explorer, are both asked about before UI Automation has caught up with
-/// the listing under the hand, and what is under the pointer is answered on a tick the hand has
-/// already moved on (see `PinUpdateWatch::follow`). Half a second is the same window the
-/// keyboard's own input is given to move something in, and a hand that clicks and then leaves has
-/// not asked for anything to be looked up on its behalf after that.
+/// WHY: the click press ticket can be read on one tick only, and Explorer/UI Automation may not
+/// yet answer the listing under the hand (the click took focus from the pin, or gave it back to
+/// Explorer). The hold is retried until it resolves, the pointer moves past the threshold, the
+/// listing under the point changes, or `now - at > PIN_CLICK_RETRY_MS` (strict).
+/// UNIT: milliseconds; same 500 ms window as `KEYBOARD_FOCUS_INPUT_GRACE_MS`.
 pub(super) const PIN_CLICK_RETRY_MS: u64 = 500;
-/// How often the item the keyboard is on is looked at, while a key is being pressed or while a
-/// preview is pinned and the pin follows the keyboard: the focus is read through UI Automation,
-/// which is a crossing into Explorer, so it is asked no faster than this — fast enough that a list
-/// walked with the arrow keys is read as being followed rather than as catching up.
+/// Minimum interval between UI Automation keyboard-focus probes while a key is pressed or a pin
+/// follows the keyboard. UNIT: milliseconds; the focus read is a crossing into Explorer, so it is
+/// throttled rather than polled every tick (`pin_watch::PinUpdateWatch::follow`).
 pub(super) const KEYBOARD_FOCUS_PROBE_MS: u64 = 30;
 
-/// The sleep each Explorer state is answered with, and how often the state is read again while it
-/// is being answered with (see `ExplorerState` and `explorer_pace`).
+/// Hover-loop sleep (`explorer_pace(state, tick_ms).0`) and state-recheck interval
+/// (`explorer_pace(state, tick_ms).1`) per `ExplorerState`
+/// (`src/shell/explorer_hook/window_state.rs::explorer_pace`).
 ///
-/// The active row is the `tick_ms` setting rather than a constant of its own — the one number that
-/// trades how soon a move is answered against what the app costs while it works — so a state is
-/// asked for its row rather than carrying its numbers.
-pub(super) const DEEP_SLEEP_MS: u64 = 1000; // No Explorer windows - check once per second
-pub(super) const LONG_SLEEP_MS: u64 = 500; // All minimized or hidden - check twice per second
-pub(super) const MEDIUM_SLEEP_MS: u64 = 150; // Visible but not focused - moderate checking
-pub(super) const STATE_RECHECK_DEEP_MS: u64 = 2000; // When no Explorer windows
-pub(super) const STATE_RECHECK_LONG_MS: u64 = 1000; // When minimized/hidden
-pub(super) const STATE_RECHECK_MEDIUM_MS: u64 = 300; // When visible but not focused
-pub(super) const STATE_RECHECK_ACTIVE_MS: u64 = 100; // When active
+/// UNIT: milliseconds. The active state's sleep is the `tick_ms` setting rather than a constant
+/// (it trades move response against CPU cost); its recheck is `STATE_RECHECK_ACTIVE_MS`.
+pub(super) const DEEP_SLEEP_MS: u64 = 1000; // NoExplorerWindows
+pub(super) const LONG_SLEEP_MS: u64 = 500; // AllMinimized / HiddenByForeground
+pub(super) const MEDIUM_SLEEP_MS: u64 = 150; // VisibleNotFocused
+pub(super) const STATE_RECHECK_DEEP_MS: u64 = 2000; // NoExplorerWindows
+pub(super) const STATE_RECHECK_LONG_MS: u64 = 1000; // AllMinimized / HiddenByForeground
+pub(super) const STATE_RECHECK_MEDIUM_MS: u64 = 300; // VisibleNotFocused
+pub(super) const STATE_RECHECK_ACTIVE_MS: u64 = 100; // ActiveFocus
 
-/// How long the preview loop may go without ticking before the engines it is holding
-/// are ended from here.
+/// How long the preview loop may go without ticking before the hook ends the engines it holds.
 ///
-/// The engines an idle tier keeps warm are the preview loop's to end, and a loop that
-/// has stopped answering cannot end anything: a document nothing is waiting on, held
-/// by a loop that is not running, is the leftover process this app exists not to leave
-/// behind (see `engine_processes`). What counts as stopped is the age of the loop's
-/// last tick, which it notes as it runs (`crate::app::seam::preview_stall_ms`) — its own
-/// waits are a sixteenth of a second with a preview up and a second and a half idle, so
-/// three seconds of quiet is not a wait but work that has not come back, or a loop
-/// that is gone.
+/// WHY: idle-tier engines are the preview loop's to end; a stalled loop cannot end them, leaving
+/// orphaned processes. `main_loop::run_explorer_hook` calls
+/// `probe_trace::end_engines_of_a_stalled_preview` once per stall when
+/// `crate::app::seam::preview_stall_ms() >= PREVIEW_STALL_MS`; that skips a showing WebView2
+/// document and otherwise calls `engine_processes::terminate_all_owned`. Stall age is the time
+/// since the preview loop's last tick (`seam::preview_stall_ms`); its waits top out at 1500 ms
+/// idle (`FRAME_WAIT_MS` is 16 ms with frames moving; static previews 150/50 ms — see
+/// `src/ui/preview_window/tick.rs`), so 3000 ms of quiet is stuck work or a dead loop, not a
+/// wait.
+/// UNIT: milliseconds.
 pub(super) const PREVIEW_STALL_MS: u64 = 3000;
-/// How far the pointer has to move before it counts as moved at all, in logical
-/// pixels — and the wider distance that counts while the keyboard owns the screen, so
-/// a pointer resting on a desk cannot cancel a keyboard preview. Logical distances,
-/// scaled by the display the pointer is on: a hand moves the same distance whatever
-/// the display it is over is scaled to.
+/// Base pointer-movement threshold before the pointer counts as moved at all.
+/// UNIT: logical pixels, scaled by `dpi / 96.0` and rounded
+/// (`resolver::KeyboardPointerPause::move_threshold_px`).
 pub(super) const MOUSE_MOVE_PIXELS: f32 = 5.0;
+/// Wider pointer-movement threshold while the keyboard owns the screen or the pointer is frozen,
+/// so a nudge cannot cancel a keyboard preview. UNIT: logical px (same scaling as
+/// `MOUSE_MOVE_PIXELS`).
 pub(crate) const KEYBOARD_POINTER_MOVE_TOLERANCE_PIXELS: f32 = 20.0;
+/// Deadline for `KeyboardPointerPause` to observe a stable preview box after a keyboard preview
+/// spawn; while pending, the pointer is frozen
+/// (`resolver::KeyboardPointerPause::watch_for_box`).
+/// UNIT: milliseconds.
 pub(super) const KEYBOARD_PREVIEW_BOX_WATCH_MS: u64 = 2500;
 pub(super) const VK_BACK_CODE: i32 = 0x08;
 pub(super) const VK_CONTROL_CODE: i32 = 0x11;
@@ -75,47 +98,52 @@ pub(super) const VK_MENU_CODE: i32 = 0x12;
 pub(super) const VK_T_CODE: i32 = 0x54;
 pub(super) const VK_LWIN_CODE: i32 = 0x5B;
 pub(super) const VK_RWIN_CODE: i32 = 0x5C;
-/// How far up from the element under the pointer the item that holds it is looked
-/// for. The item is the nearest list row or data item; what lies between it and
-/// the element under the pointer is the view's own chrome — an icon, a label, a
-/// row's text — so the walk is short by nature, and it is bounded here anyway.
+/// Parent-climb bound for the UIA element walks: `ui_elements::walk_to_item` checks the start
+/// element plus at most this many ancestors, and `ui_elements::view_bounds` skips at most this
+/// many consecutive `UIA_GroupControlTypeId` ancestors above the item's parent. Rows sit a few
+/// levels under the point's leaf (icon, label, row text); the bound stops a misbehaving provider
+/// from costing an unbounded walk.
 pub(super) const POINTER_ITEM_ANCESTOR_LIMIT: usize = 8;
-/// The most Shell windows that will be asked which one the pointer is in. A
-/// collection that reports more than this is not one to walk for every probe.
+/// Cap on `IShellWindows` registrations walked per view probe
+/// (`shell_views::folder_views_for_window` iterates `0..count.min(SHELL_WINDOW_LIMIT)`); a
+/// larger collection still walks only that prefix rather than all of it on every probe.
 pub(super) const SHELL_WINDOW_LIMIT: i32 = 64;
 
+/// HWND (`isize`) -> last usable real folder path; populated by
+/// `locations::cache_explorer_real_folder`, cleared by
+/// `probe_trace::clear_shell_view_probe_caches`, capped by `EXPLORER_REAL_FOLDER_CACHE_MAX_ENTRIES`.
 pub(super) static EXPLORER_LAST_REAL_FOLDERS: Lazy<Mutex<HashMap<isize, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+/// HWND (`isize`) -> (is previewable listing, read time); TTL `EXPLORER_WINDOW_CACHE_TTL_MS`,
+/// read/written by `focus_items::is_explorer_window`, cleared by `clear_shell_view_probe_caches`.
 pub(super) static EXPLORER_WINDOW_CACHE: Lazy<Mutex<HashMap<isize, (bool, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// What each folder was last seen sorted by, as the view that is drawing it said so.
+/// Folder path -> sort last read from the view drawing it (`ViewSort`).
 ///
-/// It is here rather than asked of the view on the far side of a click because a click on a
-/// caption button is the one moment nothing is hovering: the listing is not being read for a
-/// file, so the sort is whatever was read the last time a pointer was over something in it.
-/// A header click drops what the resolver holds of the item it was on (`forget_item`), and a
-/// sort is read per item, so what is here cannot outlive the sort it describes by more than
-/// the folder the pointer is not in.
+/// WHY cached rather than asked on click: a click on a column header is the one moment nothing is
+/// hovered; the sort is whatever was read while an item of that folder was last hovered
+/// (`note_view_sort` runs per anchored item read in `shell_views::item_file_path`). A header
+/// click drops the item memo (`ItemResolver::forget_item`, `main_loop.rs`), so the next item read
+/// refreshes the entry.
 ///
-/// The map is keyed by folder rather than by window because the window is not what the
-/// question is about: two windows on one folder are one listing's order, and a window with
-/// several folders open is several. A pin in a folder nothing has been hovered asks nothing
-/// and is walked in name order, which is the order a listing nobody has touched is in.
+/// Keyed by folder, not window: two windows on one folder share one listing order, and one window
+/// with several tabs is several folders. A folder never hovered has no entry;
+/// `src/ui/preview_window/pin_navigation.rs::order` then falls back to natural name order.
 pub(super) static VIEW_SORT: Lazy<Mutex<HashMap<PathBuf, ViewSort>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// How a view's own `Name` column compares two names, and whether a folder's sort can be
-/// read at all: a column the system defines and a view that draws items wherever they were
-/// dropped.
+/// A view's sort for a folder: the column key and its direction, passed from `view_sort_of` to
+/// `pin_navigation::order`; `None` means natural name order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ViewSort {
     pub(crate) key: SortKey,
     pub(crate) descending: bool,
 }
 
-/// The four columns a folder is ordered by that this app can reproduce, which are the four
-/// the pin's own buttons can walk in the order the listing shows.
+/// The four columns whose order pin previous/next can reproduce
+/// (`src/ui/preview_window/pin_navigation.rs::order`): `Name` (natural compare), `DateModified`,
+/// `Size`, and `FileType` (kind rank + name tie-break).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SortKey {
     Name,
@@ -124,30 +152,28 @@ pub(crate) enum SortKey {
     FileType,
 }
 
-/// The sort a folder was last seen in, if it was seen at all and if the view could name one.
-///
-/// Nothing is asked of a view that cannot be asked: no sort at all is what a `Details` or
-/// `List` view in an icon mode answers, and it is a normal answer rather than a failure, so
-/// the walk falls back to name order rather than to a guess.
+/// The `ViewSort` last remembered for `folder`, or `None` if none was seen or the lock is
+/// poisoned. `None` makes `pin_navigation::order` fall back to natural name order rather than
+/// guess a column.
 pub(crate) fn view_sort_of(folder: &Path) -> Option<ViewSort> {
     VIEW_SORT.lock().ok()?.get(folder).copied()
 }
 
-/// What a folder's sort is remembered as, and how many folders are remembered at once. A pin
-/// walks one folder, so the cap is generous rather than tight; it exists so a machine that
-/// sweeps the pointer across a drive cannot grow this without end.
+/// Maximum entries in `VIEW_SORT`; `remember_view_sort` evicts one arbitrary entry when full, so
+/// sweeping the pointer across a drive cannot grow the map without bound.
 pub(super) const VIEW_SORT_LIMIT: usize = 256;
 
+/// Store `sort` for `folder` in `VIEW_SORT` (no-op if the lock is poisoned): removes any existing
+/// entry for `folder`, drops one arbitrary key (`HashMap` iteration order) when `VIEW_SORT_LIMIT`
+/// would be exceeded, then inserts.
 pub(super) fn remember_view_sort(folder: PathBuf, sort: ViewSort) {
     let Ok(mut sorts) = VIEW_SORT.lock() else {
         return;
     };
 
-    // A header click is a new sort of a folder already in here, so it is written in place
-    // rather than added beside itself; and a folder is given up when the map is full, which
-    // is a list of folders a hand swept across rather than one it is working in. Which of
-    // them goes is whatever the map offers: a sort read again is a couple of crossings, and
-    // a listing walked again is a folder read, so neither is worth an order kept beside it.
+    // Replacing an existing folder is done with retain-then-insert, so a header click cannot grow
+    // the map with a duplicate key. Eviction takes whatever `HashMap::keys().next` yields:
+    // re-reading a sort costs a few Shell crossings, so no recency order is kept beside it.
     sorts.retain(|held, _| *held != folder);
     if sorts.len() >= VIEW_SORT_LIMIT {
         if let Some(dropped) = sorts.keys().next().cloned() {
@@ -157,10 +183,10 @@ pub(super) fn remember_view_sort(folder: PathBuf, sort: ViewSort) {
     sorts.insert(folder, sort);
 }
 
-/// The order a folder is in, asked of the view that is drawing it: how many sort columns it has,
-/// the first of them, and whether items are still in the order the sort puts them. Every one of
-/// those can say "no" without anything being wrong, and each "no" is an order there is nothing
-/// here to reproduce.
+/// Ask `view` for its sort: `GetSortColumnCount`, `GetCurrentFolderFlags`, and the first
+/// `SORTCOLUMN` from `GetSortColumns` (a one-element buffer); passes all three to
+/// `sort_from_columns`. Any failed call answers `None`, a normal "nothing reproducible" answer
+/// rather than an error.
 pub(super) fn read_view_sort(view: &IFolderView2) -> Option<ViewSort> {
     unsafe {
         let count = view.GetSortColumnCount().ok()?;
@@ -176,14 +202,14 @@ pub(super) fn read_view_sort(view: &IFolderView2) -> Option<ViewSort> {
     }
 }
 
-/// What a view's own answers mean, with the columns read separately so the two questions
-/// that can be asked without a view at all are the two that are tested without one.
-///
-/// * **No columns** is what an icon, tile, list or medium-icon view says, and it is a normal
-///   answer: there is nothing to reproduce, and the walk falls back to name order.
-/// * **Auto-arrange off** is a folder whose items are where the user put them. Its order is
-///   the order they were dragged into, which is not a column and not anything this app could
-///   work back out from a file's name, its date or its size.
+/// Whether a view's answers name a reproducible sort and, if so, which one.
+/// CONTRACT:
+/// - `count <= 0` -> `None`: icon/tile/list/medium-icon views report no sort columns (normal
+///   answer; the pin walk falls back to name order).
+/// - `flags & FWF_AUTOARRANGE == 0` -> `None`: auto-arrange off means items sit where the user
+///   dropped them, a drag order that is not a column this app can reproduce.
+/// - `column == None` or `sort_key_of(&propkey) == None` -> `None`; otherwise
+///   `descending = direction == SORT_DESCENDING`.
 pub(super) fn sort_from_columns(
     count: i32,
     flags: u32,
@@ -205,16 +231,19 @@ pub(super) fn sort_from_columns(
     })
 }
 
-/// The four columns a listing can be ordered by that this app walks, written out by their
-/// canonical keys rather than imported.
+/// The four column keys `sort_key_of` matches, written out instead of imported: the `windows`
+/// crate binds `PKEY_*` storage keys only under the `Win32_Storage_EnhancedStorage` feature,
+/// which this app does not enable (`Cargo.toml`).
 ///
-/// Every one of them is a property of the `System` property set, and the crate binds that
-/// set's keys only behind a further feature this app has no other use for — so the four this
-/// walk needs are written here, each with the property id Windows documents for it. The
-/// `Type` key is the one the crate does not bind at all.
+/// CONTRACT: compared whole (GUID + PID), never by a locale-printed column name, so an
+/// unsupported column is rejected in every language.
 ///
-/// They are compared as whole keys rather than matched on a name a locale prints, so a
-/// column this app cannot walk is recognised as one it cannot walk in every language.
+/// GOTCHA: `PKEY_ITEM_NAME_DISPLAY` (pid 10), `PKEY_SIZE` (pid 12), and `PKEY_DATE_MODIFIED`
+/// (pid 14) match Windows' `PKEY_ItemNameDisplay` / `PKEY_Size` / `PKEY_DateModified` in
+/// `FMTID_Storage` (`{B725F130-47EF-101A-A5F1-02608C9EEBAC}`). `PKEY_FILE_TYPE` uses pid 26, but
+/// Explorer's `Type` sort column reports `System.ItemTypeText` = `FMTID_Storage` pid 4
+/// (`PKEY_ItemTypeText`); `FMTID_Storage` pid 26 is not a defined Windows property key, so the
+/// pid-26 `FileType` mapping is suspect and likely a bug.
 pub(super) const PKEY_ITEM_NAME_DISPLAY: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
     pid: 10,
@@ -232,9 +261,9 @@ pub(super) const PKEY_FILE_TYPE: PROPERTYKEY = PROPERTYKEY {
     pid: 26,
 };
 
-/// The column a property key names, of the four this app walks, and nothing for any other:
-/// a folder sorted by its tags is a folder whose order there is no way to reproduce, and the
-/// name order is a better answer than a half-right one.
+/// Map a property key to the `SortKey` this app can reproduce, or `None` for any other column
+/// (e.g. tags or `Date created`): an unsupported column falls back to name order rather than a
+/// half-right order.
 pub(super) fn sort_key_of(key: &PROPERTYKEY) -> Option<SortKey> {
     if *key == PKEY_ITEM_NAME_DISPLAY {
         Some(SortKey::Name)
@@ -249,18 +278,12 @@ pub(super) fn sort_key_of(key: &PROPERTYKEY) -> Option<SortKey> {
     }
 }
 
-/// What a view's folder is sorted by, remembered against the folder — or deliberately not,
-/// for the two places where a position in the listing means something other than an order.
-///
-/// The first is a search. A `search-ms:` view holds the results of a query across as many
-/// folders as the query reached, and its order is how relevant each result is to what was
-/// typed. There is no column behind that, so what a folder's own sort is says nothing about
-/// the order the user is looking at, and remembering one would put the pin's buttons in an
-/// order no window on the desktop is showing.
-///
-/// The second is a view whose sort could not be read at all: no columns, or items where they
-/// were dropped. Whatever was remembered for the folder before is a sort of a listing that is
-/// not this one, so it is taken out rather than left to stand.
+/// Record `view`'s folder sort, or drop what was remembered for it.
+/// CONTRACT:
+/// - `view_folder_path` returns `None` (`search-ms:` view): nothing is remembered or removed.
+/// - folder known and `read_view_sort` returns `Some(sort)`: `remember_view_sort`.
+/// - folder known and `read_view_sort` returns `None` (no columns, auto-arrange off, unknown
+///   key): remove the folder's entry so a stale sort does not stand for a changed listing.
 pub(super) fn note_view_sort(view: &AnsweredView) {
     let folder = view_folder_path(view);
 
@@ -275,8 +298,9 @@ pub(super) fn note_view_sort(view: &AnsweredView) {
     }
 }
 
-/// The folder a view is showing, which is what a sort is remembered against — and nothing at
-/// all for a view opened on a search, since a search has results rather than a folder.
+/// The folder path `view` shows, for `VIEW_SORT`: `None` for a `search-ms:` location
+/// (`locations::is_search_ms_url`), or when `LocationURL` or
+/// `locations::get_shell_view_folder_path(&view.shell_view)` fails.
 pub(super) fn view_folder_path(view: &AnsweredView) -> Option<PathBuf> {
     unsafe {
         let url = view.browser.LocationURL().ok()?.to_string();
@@ -288,32 +312,32 @@ pub(super) fn view_folder_path(view: &AnsweredView) -> Option<PathBuf> {
     }
 }
 
-/// Explorer restarts seen, counted rather than flagged: the hook loop is the one
-/// that has to notice one, since it is the thread holding what a restart
-/// invalidates, and a count cannot be missed by a reset that would have landed
-/// between two of its ticks. Bumped by the tray thread from the `TaskbarCreated`
-/// broadcast the shell sends when its taskbar is built again.
+/// Monotonic count of Explorer restarts seen, bumped by the tray thread when the `TaskbarCreated`
+/// broadcast arrives (`src/shell/tray/event_loop.rs`). WHY a count, not a flag: the hook loop is
+/// the thread that must notice the restart and rebuild its Shell objects, and a reset flag could
+/// be set and cleared between two of its ticks; a count cannot miss an event.
 pub(super) static EXPLORER_RESTARTS: AtomicU64 = AtomicU64::new(0);
 
-/// How long a Shell collection that could not be built is left alone before it is
-/// built again. Building it fails while the shell is still coming up — at logon,
-/// and in the moment after a restart — and a collection left missing answers every
-/// later lookup the way a dead one does.
+/// Retry interval for building `IShellWindows` after a failed attempt; building fails while the
+/// shell is coming up (logon, just after restart), and a missing collection answers like a dead
+/// one. UNIT: milliseconds; `main_loop::run_explorer_hook` rebuilds when `shell_windows.is_none()`
+/// and this elapsed (`ItemResolver::rebuild_shell`).
 pub(super) const SHELL_COLLECTION_RETRY_MS: u64 = 1000;
 
-/// How long previews wait after Explorer has restarted: every window the pointer
-/// could be over is the new shell's, and it is still putting them up.
+/// Probe backoff after an Explorer restart: the hook resets immediately
+/// (`HookSession::reset_for_env_change` with `clear_focus_baseline = true`) and holds off probing
+/// while the new shell is still putting up its windows. UNIT: milliseconds; `main_loop.rs`.
 pub(super) const EXPLORER_RESTART_BACKOFF_MS: u64 = 1500;
 
-/// Note that Explorer is not the process it was. Every Shell object this app holds
-/// is served by explorer.exe, and the ones taken before a restart are proxies into
-/// the process that is gone. Called on the `TaskbarCreated` broadcast, which
-/// reaches every top-level window when the shell's taskbar is created again.
+/// Bump `EXPLORER_RESTARTS`. Called from the tray window procedure on the `TaskbarCreated`
+/// broadcast (Explorer restarted): every Shell object this app holds is an explorer.exe proxy
+/// into the dead process, so the hook rebuilds them on the count change.
 pub fn note_explorer_restart() {
     EXPLORER_RESTARTS.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Explorer restarts seen so far; the tray thread is the only writer.
+/// Current `EXPLORER_RESTARTS` count; only `note_explorer_restart` (tray thread) writes it, and
+/// the hook loop reads it each tick (`main_loop::run_explorer_hook`).
 pub(super) fn explorer_restart_count() -> u64 {
     EXPLORER_RESTARTS.load(Ordering::SeqCst)
 }

@@ -1,25 +1,24 @@
-//! The tray icon, and the menu it opens.
+//! The tray icon and the menu it opens: the app's main-thread message loop and every right-click
+//! row.
 //!
-//! This is the whole of what a user gets of this app by right-clicking one picture in Explorer:
-//! an icon in the notification area, a menu of every setting this build has, and a handler per
-//! row of it. It is also where the main thread spends the run (see `run_tray`), so the window
-//! behind the icon is the app's own message loop rather than something it shares with a thread.
+//! `src/shell/tray/event_loop.rs::run_tray` runs on the app's main thread (`src/main.rs`); the
+//! hidden window behind the icon owns the app's message loop.
 //!
-//! It is split into five parts by what each one is asked for:
+//! Submodules:
+//! - `ids` — command ids and the choice tables each menu lists (`define_tray_ids!` allocates
+//!   sequentially from 1001, so submenu ranges cannot overlap; a click compares `WM_COMMAND` ids
+//!   against these).
+//! - `submenus` — one builder per submenu, its item labels, and the `*_at` lookup that turns a
+//!   clicked id back into the listed value.
+//! - `menus` — builds the popup from those builders in user-visible order.
+//! - `commands` — click handlers: write a setting and notify its readers, plus non-setting
+//!   commands (`open_config_file`, `reset_lists_from_tray`, `reset_settings_from_tray`,
+//!   `restore_pin_mode`; `open_link` opens a Components page URL).
+//! - `event_loop` — the tray window procedure and its message loop.
 //!
-//! - `ids` — the command id every row carries, and the table each menu lists. A click is
-//!   answered by comparing against these, so a range that ran into another submenu's is a click
-//!   read as the wrong setting.
-//! - `submenus` — one builder per submenu, the words its items are written as, and the lookup
-//!   that turns an id back into the choice it was listed for.
-//! - `menus` — the popup itself, assembled from those builders in the order a user sees it.
-//! - `commands` — what a click on a row does: one function per command, each writing one setting
-//!   and telling whatever else reads it.
-//! - `event_loop` — the window procedure behind the icon, and the loop that runs it.
-//!
-//! The order a change goes through is the order of that list: a menu is built from a table of
-//! choices and a range of ids, a click names one of those ids, a handler turns it into a value
-//! the setting holds, and the window procedure is what reads the click in the first place.
+//! Data flows `ids` -> `submenus` -> `menus` when the popup is built; a click arrives at
+//! `event_loop` (`WM_COMMAND`), and the command id selects a handler in `commands` that writes
+//! the setting.
 
 mod commands;
 mod event_loop;
@@ -29,20 +28,25 @@ mod submenus;
 
 pub(crate) use commands::toggle_by_the_toggle_key;
 pub(crate) use commands::toggle_pin_always_on_top;
-// What an engine install, and an update the app put on without asking, say back to the tray
-// window: one `WM_APP`-style message onto the window that owns the loop it ends or settles (see
-// `app::winget`, `app::updates`).
+// Post a `WM_USER + n` message to `TRAY_HWND` (`WM_TRAY_LEAVE`, `WM_TRAY_INSTALL_FINISHED`,
+// `WM_TRAY_INSTALL_AWAITING`, `WM_TRAY_UPDATE_INSTALLED` — ids in `src/shell/tray/ids.rs`):
+// - `leave_the_tray`: `src/shell/tray/commands/toggles.rs::hand_over_to_the_successor`;
+// - `note_install_finished`: `src/app/winget.rs`;
+// - `note_install_awaited`: `src/app/updates.rs`;
+// - `note_update_installed`: `src/app/updates.rs`; waits up to 20 s for the tray window because a
+//   launch-time update check can start an installer before that window exists.
 pub(crate) use event_loop::{
     leave_the_tray, note_install_awaited, note_install_finished, note_update_installed,
 };
-// The sizes the tray's `Text → Font Size` submenu offers, which is also what a `Ctrl` and a wheel over
-// a pinned page step through: one list of sizes for the whole app rather than a copy per door (see
-// `text_size_after_notches`).
+// Main-thread entry: creates the hidden tray window and runs its message loop (`src/main.rs`).
 pub use event_loop::run_tray;
+// `(percent, command id)` pairs for the tray's `Text → Font Size` submenu
+// (`src/shell/tray/menus.rs`) and Ctrl+wheel text sizing on a pinned page
+// (`src/ui/preview_window/pointer.rs::text_size_after_notches`): one list for both doors.
 pub(crate) use ids::FONT_SIZE_CHOICES;
 
-// What the tests read through this module: the ids and tables each menu is built from, and the
-// names the submenus and commands answer a click with.
+// Test-only re-exports for `src/shell/tray/tests.rs` (which does `use super::*`): config types
+// and defaults, id tables, and submenu/command lookups the tests exercise.
 #[cfg(test)]
 #[allow(unused_imports)]
 use crate::config::config::{

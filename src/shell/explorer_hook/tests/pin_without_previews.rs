@@ -1,15 +1,14 @@
 use super::*;
 
-/// **The hover gate off is not the pin gate off.** The two gates are different settings, and what the tick
-/// does when no preview may be raised is the housekeeping a hover would have had — with the pin left
-/// standing, because that window is the user's, and with the file under the pointer still resolved, because
-/// the pin key names it (see `previews_are_held_back` and `publish_the_pointer_file`).
+/// Held-back tick gates: the hover gate and the pin gate are independent settings.
+/// CONTRACT:
+/// - `previews_are_held_back(previews_allowed, preview_enabled) = !previews_allowed || !preview_enabled`; `previews_allowed = !trigger_key_enabled || trigger_key_mode.allows_previews(trigger_key_down)`, `preview_enabled = AppConfig::hover_gate_allows` (`src/config/config/app_config.rs::AppConfig::hover_gate_allows`).
+/// - `a_pin_may_stand(pin_enabled) = pin_enabled`; the caller passes `HookConfigSnapshot::pin_gate_allows` (`src/shell/explorer_hook/hook_session.rs::HookConfigSnapshot`; `preview_mode.allows_pin() && pin_enabled`) and ANDs `!the_key_takes_the_pin_down` (`preview_enabled && !previews_allowed`).
+/// - `a_standing_pin_is_followed(pin_may_stand, pin_is_up) = pin_may_stand && pin_is_up`.
 ///
-/// What ends a pin is the pin gate closing (a mode away from pins, or the toggle key's pin gate
-/// turned off), its own close button, or its media going away — and nothing here may end it for
-/// the other gate. And what may stand and is up is followed on such a tick too:
-/// the pin's own tick below the held-back branch is where `Update Preview` lives, so a held-back
-/// tick that ended at that branch left the pin standing and deaf (see `a_standing_pin_is_followed`).
+/// INVARIANT: a held-back tick ends a standing pin only when `!pin_may_stand && pin_is_up` (`request_pin_end`); hover gate off alone leaves it standing — that window is the user's. A counted cold pin press resolves its file from the press-time snapshot only when `pin_may_stand` (`src/shell/explorer_hook/main_loop.rs::resolve_cold_pin_file`) and publishes it through `publish_the_pointer_file`.
+/// INVARIANT: a pin that may stand and is up is followed on a held-back tick by falling through to the pin tick, the only place `Update Preview`, `request_pin_menu_dismiss`, and `pinned_mouse_buttons` (`src/shell/explorer_hook/input.rs::pinned_mouse_buttons`) run; ending at the held-back branch left the pin standing and deaf.
+/// XREF: `src/shell/explorer_hook/main_loop.rs::previews_are_held_back`, `a_pin_may_stand`, `a_standing_pin_is_followed`; `src/app/seam.rs::publish_the_pointer_file`.
 #[test]
 fn a_run_with_no_previews_still_resolves_a_file_and_still_keeps_a_pin() {
     assert!(
@@ -55,10 +54,10 @@ fn a_run_with_no_previews_still_resolves_a_file_and_still_keeps_a_pin() {
     );
 }
 
-/// **A held-back tick's one-shot hide is dropped while a cold pin press is owed a promotion.**
-/// The press's synthetic hover is not torn down before it promotes; the reset that asks this
-/// still runs and spends the one-shot, so no hide is replayed later at the pin. Every other
-/// held-back tick hides a preview that was showing as before.
+/// Held-back one-shot hide: `a_hold_back_hide_is_taken(a_preview_was_showing, a_cold_pin_is_owed, a_pin_press_is_undrained) = a_preview_was_showing && !a_cold_pin_is_owed && !a_pin_press_is_undrained`.
+/// WHY: a cold pin press is owed a promotion through the synthetic hover it raised (`COLD_PIN_PROMOTION_OWED`, published by the preview loop's `publish_cold_pin_promotion_owed`); hiding now would take that hover down and bump `HIDDEN_EPOCH` before the pin settles.
+/// CONTRACT: `HookSession::reset_for_hold_back` runs on every held-back tick and returns whether a preview was showing, even when the hide is dropped; its one-shot is spent either way, so a dropped hide is not replayed later.
+/// XREF: `src/shell/explorer_hook/main_loop.rs::a_hold_back_hide_is_taken`, `src/shell/explorer_hook/hook_session.rs::HookSession::reset_for_hold_back`, `src/app/seam.rs::COLD_PIN_PROMOTION_OWED`.
 #[test]
 fn a_hold_back_hide_is_dropped_only_for_an_owed_cold_pin() {
     assert!(
@@ -79,10 +78,10 @@ fn a_hold_back_hide_is_dropped_only_for_an_owed_cold_pin() {
     );
 }
 
-/// **A counted pin press the viewer has not drained is a press still to be answered.** The hook
-/// can read the owed flag as false between the press being counted and the viewer publishing its
-/// promotion, so an undrained press drops the held-back one-shot hide exactly as an owed one
-/// does: the hover is kept for the synthetic hover the viewer is about to raise.
+/// A counted pin press the viewer has not drained also drops the held-back one-shot hide: `a_pin_press_is_undrained()` is `PIN_PRESSES != 0` (`src/app/seam.rs`), true between `note_a_pin_press_at` counting a press and the preview loop draining it.
+/// WHY: the hook can read `COLD_PIN_PROMOTION_OWED` as false before the viewer publishes its promotion, so the undrained press is the signal keeping the hover for the synthetic hover the viewer is about to raise.
+/// GOTCHA: the preview loop swaps `PIN_PRESSES` to `0` on drain (`src/app/seam.rs::take_presses`) and requeues it (`src/app/seam.rs::requeue_presses`) until the hook has answered the press.
+/// XREF: `src/shell/explorer_hook/main_loop.rs::a_hold_back_hide_is_taken`, `src/app/seam.rs::a_pin_press_is_undrained`, `PIN_PRESSES`.
 #[test]
 fn a_hold_back_hide_is_dropped_while_a_counted_pin_press_is_undrained() {
     assert!(
@@ -103,11 +102,11 @@ fn a_hold_back_hide_is_dropped_while_a_counted_pin_press_is_undrained() {
     );
 }
 
-/// **A held-back run sleeps on the Explorer state's ladder, floored at the long sleep.** `Pin Mode
-/// Only` and a run with `Enable Preview` off no longer poll the pointer every tick: a press wakes
-/// the hook's wait through `note_a_pin_press` (see `wake_tray`), so the wait between presses is the
-/// one the window state answers with — 500 ms while an Explorer window is reachable, minimized or
-/// hidden behind the window in front, and 1000 ms when no Explorer window is open at all.
+/// Held-back tick sleep when no standing pin is followed: `held_back_sleep_ms(state, tick_ms) = explorer_pace(state, tick_ms).0.max(LONG_SLEEP_MS)`; the pointer is not polled every tick.
+/// CONTRACT (UNIT: ms): `NoExplorerWindows` -> `DEEP_SLEEP_MS` 1000; `AllMinimized`/`HiddenByForeground` -> `LONG_SLEEP_MS` 500; `VisibleNotFocused` -> `MEDIUM_SLEEP_MS` 150 floored to 500; `ActiveFocus` -> `tick_ms` (clamped `8..=1000` by `src/config/config/defaults.rs::sanitize_tick_ms`, may exceed 500) floored to 500.
+/// GOTCHA: only the held-back early-continue branch (no followed standing pin) sleeps this; a followed standing pin falls through to the pin tick and sleeps `tick_ms`.
+/// WHY: pin presses (`src/app/seam.rs::note_a_pin_press_at`), trigger edges (`src/shell/key_input.rs::note_trigger_edge`), and config commits call `wake_tray`, waking `wait_for_the_tray`.
+/// XREF: `src/shell/explorer_hook/main_loop.rs::held_back_sleep_ms`, `src/shell/explorer_hook/window_state.rs::explorer_pace`.
 #[test]
 fn a_held_back_tick_sleeps_at_the_long_sleep_floor_or_the_deep_row() {
     for (state, expected) in [
@@ -136,8 +135,9 @@ fn a_held_back_tick_sleeps_at_the_long_sleep_floor_or_the_deep_row() {
     );
 }
 
-/// **The keyboard is the last action only when its ticket is newer than the mouse's.** Both zero is
-/// a run that has seen neither action, and it is the mouse's screen by default.
+/// `the_last_action_is_the_keyboard(kb, mouse)` (`src/app/seam.rs`): `kb > mouse` over the monotonic action tickets (`last_keyboard_action`, `last_mouse_action`).
+/// CONTRACT: ties (`kb == mouse`) and `(0, 0)` (neither action seen) answer `false` — the mouse's screen by default; `keyboard_was_the_last_action` compares the current tickets.
+/// XREF: `src/app/seam.rs::the_last_action_is_the_keyboard`, `keyboard_was_the_last_action`.
 #[test]
 fn the_last_action_is_the_keyboard_compares_the_two_tickets() {
     use crate::app::seam::the_last_action_is_the_keyboard;
@@ -162,9 +162,10 @@ fn the_last_action_is_the_keyboard_compares_the_two_tickets() {
     assert!(!the_last_action_is_the_keyboard(1, 2));
 }
 
-/// **A cold pin press reads the focused item while the keyboard is driving a listing in front**,
-/// even when the pointer is on empty space; `Prioritize Keyboard` refuses the pointer fallback,
-/// while a mouse-last press or a foreground that is not a listing reads the pointer.
+/// `cold_pin_choice(keyboard_last, explorer_fg, prioritize_keyboard)`: which item a cold pin press reads.
+/// CONTRACT: `keyboard_last && explorer_fg` -> `KeyboardOnly` when `prioritize_keyboard`, else `KeyboardThenPointer`; every other combination -> `Pointer`.
+/// `explorer_fg` is `is_foreground_explorer()` (a previewable listing in front via `src/shell/explorer_hook/focus_items.rs::is_explorer_window`); keyboard-last over a listing reads the focused item even with the pointer on empty space. `KeyboardOnly` refuses the pointer fallback when nothing is focused; a mouse-last press or a non-listing foreground reads the pointer.
+/// XREF: `src/shell/explorer_hook/main_loop.rs::cold_pin_choice`, `ColdPinChoice`; `src/shell/explorer_hook/window_state.rs::is_foreground_explorer`.
 #[test]
 fn a_cold_pin_press_reads_the_keyboard_or_the_pointer_by_the_last_action() {
     use ColdPinChoice::*;
@@ -202,9 +203,9 @@ fn a_cold_pin_press_reads_the_keyboard_or_the_pointer_by_the_last_action() {
     assert_eq!(cold_pin_choice(false, false, false), Pointer);
 }
 
-/// **A pin only follows the pointer's hover where hovers themselves are enabled.** With previews
-/// switched off (`Pin Mode Only`, or `Both` with `Enable Preview` off) a pin still updates on a
-/// click or key through `follow_selection`, but scrolling under a parked pointer never follows.
+/// `pin_update_follows_hover(pin_update_on_hover, preview_enabled) = pin_update_on_hover && preview_enabled`; `preview_enabled` is the hover gate (`AppConfig::hover_gate_allows`: hover mode allows hover && the `Enable Preview` row, evaluated into `HookConfigSnapshot`).
+/// With hovers off (`Pin Mode Only`, or `Both Mode` with `Enable Preview` off) a pin still updates on a click or key through `PinUpdateWatch::follow_selection` while `pin_update_enabled` is on, but a wheel notch under a parked pointer is not a selection witness, so it never follows.
+/// XREF: `src/shell/explorer_hook/main_loop.rs::pin_update_follows_hover`, `src/shell/explorer_hook/pin_watch.rs::PinUpdateWatch::follow_selection`, `src/config/config/app_config.rs::hover_gate_allows`.
 #[test]
 fn a_pin_only_follows_a_hover_where_hovers_are_enabled() {
     assert!(
@@ -222,11 +223,12 @@ fn a_pin_only_follows_a_hover_where_hovers_are_enabled() {
     assert!(!pin_update_follows_hover(false, false));
 }
 
-/// **A cold press answers from the snapshot taken when the key was pressed.** A wheel that moved
-/// the list after the press must not turn a keyboard-last press into the scrolled pointer row, nor
-/// let a pointer-last press resolve a fresh row that scrolled under the hand; a wheel that had
-/// already moved the list before the press is forgotten and the pressed point read afresh (see
-/// `cold_pin_press_plan`).
+/// `cold_pin_press_plan(keyboard_last, explorer_fg, press_wheel_tick, wheel_ticks_now, prioritize_keyboard)` answers from the press-time snapshot (`src/app/seam.rs::pin_press_snapshot`: `keyboard_last`, `explorer_fg`, `point`, `wheel_tick`), never from the live row under the hand.
+/// CONTRACT:
+/// - wheel after the press (`wheel_ticks_now != press_wheel_tick`): `forget_item = false`; `read = KeyboardOnly` when `keyboard_last && explorer_fg`, else `PreScrollMemoOnly` (only the `resolver.item_under` memo at the pressed point, never a fresh row). `prioritize_keyboard` is not consulted after a post-press wheel.
+/// - no post-press wheel: `forget_item = true` (drops any item memo a pre-press scroll may have left stale); `read` maps `cold_pin_choice(...)` to `KeyboardOnly` / `KeyboardThenPointer` / `Pointer`.
+///
+/// XREF: `src/shell/explorer_hook/main_loop.rs::cold_pin_press_plan`, `ColdPinPressPlan`, `ColdPinRead`, `resolve_cold_pin_file`.
 #[test]
 fn a_cold_press_plan_reads_the_press_time_snapshot() {
     use ColdPinRead::*;
