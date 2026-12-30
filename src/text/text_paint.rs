@@ -1,16 +1,12 @@
-//! The GDI painting layer the previews that draw their own page share.
+//! Shared GDI painting layer for previews and chrome that draw their own page (text, archive
+//! listing, audio card, pin chrome). A page is runs of text on the theme background painted into a
+//! top-down 32-bit DIB and returned as an opaque BGRA frame (`DibSurface::pixels`) — the same frame
+//! shape a decoded image arrives in, so downstream layers (layered surface, spinner, hover generation
+//! check) are unchanged.
 //!
-//! A text preview and an archive listing are the same kind of thing to the
-//! renderer: a page made of runs of text drawn on the theme's own background,
-//! painted into a top-down 32-bit DIB section and handed back as a BGRA frame —
-//! the frame shape a decoded image arrives in, so everything downstream (the
-//! layered surface, the spinner, the hover generation check) is unchanged.
-//!
-//! What lives here is exactly that: the surface, the font metrics and the fonts
-//! grown from them, the color helpers the themes are read through, and the two
-//! functions that put text and rectangles on the surface. What a page *is* —
-//! documents, windows and selections for text, a tree for an archive — stays
-//! with the module that owns it.
+//! Owns `DibSurface`, `TextMetrics`/`LEVEL_METRICS`, `FontCache`/`RunPainter`, `paint_run`/`fill_rect`
+//! and theme color helpers; page models stay in `src/text/text_preview/`, `src/text/archive_preview.rs`
+//! and `src/text/audio_preview/`.
 
 use crate::config::config::sanitize_text_font_scale_percent;
 use once_cell::sync::Lazy;
@@ -27,54 +23,56 @@ use windows::Win32::Graphics::Gdi::{
     FIXED_PITCH, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_TT_PRECIS, TEXTMETRICW, TRANSPARENT,
 };
 
-/// Size steps the document model uses: body text, four heading levels.
+/// Size level count: `0` = body, `1..=4` = heading sizes (`src/text/text_preview/markdown.rs::heading_size_level` maps h1..h6 to `1..=4`).
 pub(crate) const SIZE_LEVELS: usize = 5;
+/// Font cell height per level. UNIT: logical px at scale 1.0 (`scaled(LEVEL_FONT_PIXELS[level], scale)`).
 pub(crate) const LEVEL_FONT_PIXELS: [i32; SIZE_LEVELS] = [13, 20, 17, 15, 14];
+/// Extra leading added to `tmHeight + tmExternalLeading` per level. UNIT: logical px at scale 1.0.
 pub(crate) const LEVEL_EXTRA_LEADING: [i32; SIZE_LEVELS] = [0, 8, 6, 3, 0];
+/// Body-text size level (`0`); headings use `1..=4`.
 pub(crate) const BODY_LEVEL: u8 = 0;
 
+/// Page margin. UNIT: logical px at scale 1.0 (scaled into `TextMetrics::padding`).
 pub(crate) const PADDING_PIXELS: f32 = 12.0;
+/// Block-quote bar width. UNIT: logical px at scale 1.0 (scaled into `TextMetrics::quote_bar`).
 pub(crate) const QUOTE_BAR_PIXELS: i32 = 4;
 
-/// The scrollbar drawn when a document is longer than the frame: a thin groove
-/// near the right edge, and the room kept clear for it.
+/// Scrollbar for documents longer than the frame: groove width and right-edge margin kept clear. UNIT: logical px at scale 1.0 (`TextMetrics::scrollbar_space`).
 pub(crate) const SCROLLBAR_WIDTH_PIXELS: i32 = 6;
 pub(crate) const SCROLLBAR_MARGIN_PIXELS: i32 = 4;
 
-/// Consolas ships with Windows, is fixed pitch, and carries the box-drawing
-/// characters NFO art is made of; bold and italic keep the same advance, which
-/// is what lets a layout measure a line by counting characters.
-///
-/// **Only for the characters the face itself carries.** Consolas has no CJK
-/// glyphs, and GDI draws those out of another font it links in — at a width of
-/// its own, which a count of characters does not know. A run holding one is
-/// measured instead (see [`character_advances`]).
+/// Default face (`plain_style`/`text_style`): Consolas — ships with Windows, fixed pitch, box-drawing
+/// glyphs for NFO art, same advance across bold/italic so `chars * advance` works for glyphs the face
+/// carries. GOTCHA: no CJK glyphs — GDI substitutes a linked fallback at widths of its own, so
+/// non-ASCII runs are measured via `character_advances`.
 pub(crate) const FONT_FACE: &str = "Consolas";
 
+/// Display DPI clamp for `TextMetrics::new`. UNIT: DPI (96 = 100%).
 pub(crate) const MIN_DPI: u32 = 48;
 pub(crate) const MAX_DPI: u32 = 480;
 
-/// Bounds on the combined display and font scale, so a hand-edited font size
-/// cannot ask for glyphs larger than a screen or smaller than a pixel.
+/// Combined display/font scale bounds (`TextMetrics::new`, `for_screen_height`); UNIT: dimensionless
+/// (1.0 = 96 DPI or 1080 px at 100%). WHY: hand-edited percent (`1..=1000`) * DPI (`48..=480`) would ask GDI for useless glyph sizes.
 pub(crate) const MIN_SCALE: f32 = 0.25;
 pub(crate) const MAX_SCALE: f32 = 16.0;
 
-/// The screen height a text preview's font size is anchored to: 1920×1080, which
-/// is the display the 100% size was written for. A text preview's glyphs are a
-/// share of the display's own pixel height rather than of the display's DPI, so
-/// the same **Font Size** percentage takes the same fraction of the screen on a
-/// 1440p monitor and on a 4K one — more pixels on the taller display, which is
-/// what keeps the page the same apparent size on both.
+/// Anchor screen height for text/archive font size: the 1920×1080 display's height the 100% size was
+/// designed for. Scale = `screen_height / TEXT_FONT_REFERENCE_HEIGHT * percent / 100`, so the same
+/// Preview Settings → Text → Font Size percentage takes the same fraction of any monitor's pixel
+/// height regardless of DPI scaling (taller display = more pixels, not a larger page).
 pub(crate) const TEXT_FONT_REFERENCE_HEIGHT: u32 = 1080;
 
+/// Convert a syntect `Color` to `[r, g, b]` 8-bit channels (not GDI `COLORREF`; see `colorref`).
 pub(crate) fn rgb(color: Color) -> [u8; 3] {
     [color.r, color.g, color.b]
 }
 
+/// Rec. 709 luma on sRGB-encoded bytes: `(0.2126 r + 0.7152 g + 0.0722 b) / 255`; `> 0.5` = light page. NOT WCAG relative luminance (see `relative_luminance`/`contrast_ratio`).
 pub(crate) fn luminance(color: [u8; 3]) -> f32 {
     (0.2126 * color[0] as f32 + 0.7152 * color[1] as f32 + 0.0722 * color[2] as f32) / 255.0
 }
 
+/// Per-channel linear mix: `amount` 0.0 -> `base`, 1.0 -> `other` (rounded to `u8`); UNIT: `amount` 0.0..=1.0.
 pub(crate) fn blend(base: [u8; 3], other: [u8; 3], amount: f32) -> [u8; 3] {
     let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
     [
@@ -84,7 +82,9 @@ pub(crate) fn blend(base: [u8; 3], other: [u8; 3], amount: f32) -> [u8; 3] {
     ]
 }
 
-/// Pull a color away from the page until it can be read on it.
+/// Pull `color` toward black on a light page (`luminance(background) > 0.5`) or white on a dark one
+/// until `|luminance(result) - luminance(background)| >= 0.45` (<=8 steps of 25% blend); luminance
+/// difference floor, not WCAG — use `readable_contrast` for ratio floors.
 pub(crate) fn readable(color: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     let on_light_page = luminance(background) > 0.5;
     let limit = 0.45;
@@ -106,7 +106,7 @@ pub(crate) fn readable(color: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     result
 }
 
-/// The WCAG relative luminance of a color: each sRGB channel linearised and weighted.
+/// WCAG 2.x relative luminance: sRGB channels linearised (`<= 0.04045` -> `/12.92`, else `((v+0.055)/1.055)^2.4`), weighted 0.2126/0.7152/0.0722; UNIT: 0.0..=1.0.
 fn relative_luminance(color: [u8; 3]) -> f32 {
     fn channel(value: u8) -> f32 {
         let value = value as f32 / 255.0;
@@ -119,17 +119,18 @@ fn relative_luminance(color: [u8; 3]) -> f32 {
     0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
 }
 
-/// The WCAG contrast ratio between two colors, from 1.0 for the same color to 21.0 for black on
-/// white. It is what a person reads text against a page by, so the chrome chooses its inks with
-/// it rather than with `luminance`'s plain average (see `readable_contrast`).
+/// WCAG contrast ratio `(Lmax + 0.05) / (Lmin + 0.05)` from `relative_luminance`; UNIT: ratio 1.0..=21.0
+/// (same color = 1.0, black on white = 21.0). Used by `readable_contrast` for info-panel ink floors
+/// (`src/text/pin_chrome/primitives.rs::INFO_PANEL_CAPTION_CONTRAST`/`INFO_PANEL_VALUE_CONTRAST`).
 pub(crate) fn contrast_ratio(one: [u8; 3], other: [u8; 3]) -> f32 {
     let (a, b) = (relative_luminance(one), relative_luminance(other));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// Pull a color away from the page until its WCAG contrast against it reaches `minimum`,
-/// blending toward black on a light page and toward white on a dark one. A color that already
-/// reads at that contrast is returned unchanged, so a theme's own well-chosen ink keeps its hue.
+/// Pull `color` toward black on a light page (`luminance(background) > 0.5`) or white on a dark one
+/// until its WCAG contrast against `background` reaches `minimum` (UNIT: ratio 1.0..=21.0). CONTRACT:
+/// returns `color` unchanged if it already clears `minimum` (theme ink keeps its hue); else the least
+/// clearing blend from 12-step bisection, or the full target if even that misses `minimum`.
 pub(crate) fn readable_contrast(color: [u8; 3], background: [u8; 3], minimum: f32) -> [u8; 3] {
     if contrast_ratio(color, background) >= minimum {
         return color;
@@ -140,8 +141,8 @@ pub(crate) fn readable_contrast(color: [u8; 3], background: [u8; 3], minimum: f3
         [255, 255, 255]
     };
 
-    // The contrast rises as the color approaches the target, so a binary search finds the least
-    // blend that clears the floor rather than a fixed step that overshoots it.
+    // Contrast rises as the blend approaches `toward`: bisection finds the least clearing blend (no fixed
+    // step overshoot); 12 steps resolve within 1/4096.
     let (mut low, mut high) = (0.0f32, 1.0f32);
     for _ in 0..12 {
         let middle = (low + high) / 2.0;
@@ -154,8 +155,7 @@ pub(crate) fn readable_contrast(color: [u8; 3], background: [u8; 3], minimum: f3
     blend(color, toward, high)
 }
 
-/// How one run of text is drawn: its color, its decorations, its size level and
-/// the face it is set in.
+/// One run's drawing style: RGB ink, optional background, decoration flags, size level and face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TextStyle {
     pub(crate) foreground: [u8; 3],
@@ -164,6 +164,7 @@ pub(crate) struct TextStyle {
     pub(crate) italic: bool,
     pub(crate) underline: bool,
     pub(crate) strike: bool,
+    /// Size level into `LEVEL_FONT_PIXELS`; must be `< SIZE_LEVELS` (`character_advances` indexes directly; `TextStyleKey::of` clamps its own copy).
     pub(crate) level: u8,
     pub(crate) face: &'static str,
 }
@@ -194,42 +195,35 @@ pub(crate) fn text_style(style: &Style, level: u8) -> TextStyle {
     }
 }
 
+/// Scale a logical pixel length and round to nearest, flooring at 1 so sizes never vanish.
 pub(crate) fn scaled(pixels: i32, scale: f32) -> i32 {
     ((pixels as f32) * scale).round().max(1.0) as i32
 }
 
 // ------------------------------------------------------------- character cells
 
-/// How many distinct runs' character cells are held. A screenful of a page with Chinese in it is a
-/// few hundred, and what is held is what a scroll, a caret and a drag ask for again with no new
-/// text between them.
+/// Capacity of the per-thread LRU `CHARACTER_ADVANCES` cache; a screenful of mixed CJK is a few hundred runs and scroll/caret/drag re-ask for the same runs.
 const CHARACTER_ADVANCES_MAX_ENTRIES: usize = 2048;
 
-/// What a run's character cells are held by: the face and the size it is drawn at, and the run
-/// itself.
+/// Cache key: drawn pixel height, `TextStyleKey` (face, clamped level, decorations) and full run text; ink and raw `scale` excluded.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct AdvanceKey {
-    /// The font's own pixel size, which is what a glyph's advance is drawn at: two scales that
-    /// round to the same size are one answer.
+    /// Font cell height in pixels (`scaled(LEVEL_FONT_PIXELS[level], scale)`): two scales rounding to the same height share an entry.
     pixels: i32,
     style: TextStyleKey,
     text: String,
 }
 
 thread_local! {
-    /// A 1x1 surface to measure on, made once per thread: `GetTextExtentExPointW` is asked of a
-    /// device context rather than of a font.
+    /// Per-thread 1x1 `DibSurface` for measuring (`GetTextExtentExPointW` needs a DC, not a font); lazily rebuilt after `release_measure_surface`.
     static MEASURE_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
 
     static CHARACTER_ADVANCES: RefCell<crate::cache::BoundedCache<AdvanceKey, Arc<[i32]>>> =
         RefCell::new(crate::cache::BoundedCache::new(CHARACTER_ADVANCES_MAX_ENTRIES));
 }
 
-/// Give back the character advances measured on this thread, which is what the away flush asks
-/// for once nobody is at the keyboard to show a page (see `app::away_flush`).
-///
-/// It is thread-local like the cache itself: the preview thread's own map is the one a flush on
-/// that thread empties, and a caller on another thread clears only its own.
+/// Empty this thread's `CHARACTER_ADVANCES` cache; called by `src/ui/preview_window.rs::clear_idle_caches` (away/idle flush via `src/app/away_flush.rs::flush_the_caches`).
+/// Thread-local: only the calling thread's map is cleared; the next measured run re-measures.
 pub(crate) fn clear_character_advances() {
     CHARACTER_ADVANCES.with(|held| {
         if let Ok(mut cache) = held.try_borrow_mut() {
@@ -238,8 +232,8 @@ pub(crate) fn clear_character_advances() {
     });
 }
 
-/// Give back the 1x1 surface this thread measures text on, once nothing of this app's is on screen
-/// (see `release_idle_surfaces`). The next measurement makes it again.
+/// Drop this thread's 1x1 `MEASURE_SURFACE`; called by `src/ui/preview_window.rs::release_idle_surfaces` (away/idle flush) once nothing is on screen.
+/// The next `measure_character_advances` recreates it.
 pub(crate) fn release_measure_surface() {
     MEASURE_SURFACE.with(|surface| {
         if let Ok(mut surface) = surface.try_borrow_mut() {
@@ -248,22 +242,16 @@ pub(crate) fn release_measure_surface() {
     });
 }
 
-/// The advance of each character of `text`, in the face and at the size `style` is drawn in.
+/// Per-`char` advance widths for `text` at `style`/`scale`, or `None` for ASCII-only text / GDI failure.
 ///
-/// **A fixed-pitch face is one number a character — for the characters it carries.** Consolas
-/// carries the Latin, the box-drawing and the symbols NFO art is made of, and no CJK at all: a
-/// Chinese glyph is drawn out of a font the system links in, at a width of its own, which is a
-/// width `count * advance` cannot know. A run that is not measured is laid out shorter than it is
-/// drawn: the run after it is placed inside its ink and the tail of it is clipped, which is the
-/// overlap and the eaten text this answers (see `text_preview::layout`).
-///
-/// Only a run holding a character outside ASCII is measured. Everything ASCII is one cell a
-/// character in every style and at every size Consolas is drawn at, so the common page of source
-/// or prose keeps the arithmetic it had and pays nothing for this.
-///
-/// `GetTextExtentExPointW` answers one column per UTF-16 code unit; the units of a character are
-/// folded into the one column that character ends at, so what comes back is one entry per
-/// character and not per code unit — which is what a layout, a caret and a selection count in.
+/// ASCII fast path: every ASCII glyph is one cell at every Consolas size/style, so layout keeps
+/// `chars * advance`. Non-ASCII may hit a GDI-linked fallback face (Consolas has no CJK) at widths of
+/// its own; counted as one cell per char it lays out shorter than drawn, putting the next run inside
+/// its ink and clipping the tail (see `src/text/text_preview/layout.rs`). CONTRACT: one entry per `char`
+/// (not per UTF-16 code unit) — `GetTextExtentExPointW` reports columns per code unit and
+/// `measure_character_advances` folds a char's units into its end column. Cached per thread by
+/// `AdvanceKey` (successful measurements only). GOTCHA: indexes `LEVEL_FONT_PIXELS[style.level]`
+/// directly, so `style.level < SIZE_LEVELS` must hold (`TextStyleKey::of` clamps only its own copy).
 pub(crate) fn character_advances(style: &TextStyle, text: &str, scale: f32) -> Option<Arc<[i32]>> {
     if text.is_ascii() {
         return None;
@@ -287,14 +275,9 @@ pub(crate) fn character_advances(style: &TextStyle, text: &str, scale: f32) -> O
     Some(advances)
 }
 
-/// The width of a run of text at a style, measured where a count of characters is not the whole
-/// of it.
-///
-/// A page laid out as `characters × advance` is a page laid out for the characters the face carries.
-/// A run holding one it does not — a Chinese glyph, a kana, an emoji — is drawn out of the font the
-/// system links in, at a width of its own, so the run is measured instead (see
-/// [`character_advances`]). Everything ASCII takes the count, which is the arithmetic every page of
-/// source or prose has always had.
+/// Width in pixels of `text` at `style`: sum of measured per-`char` advances when `character_advances`
+/// returns `Some` (non-ASCII), else `chars().count() * advance.max(1)` (ASCII or failed measurement);
+/// `advance` is `TextMetrics::advance` in pixels, floored at 1.
 pub(crate) fn run_width(style: &TextStyle, text: &str, advance: i32, scale: f32) -> i32 {
     match character_advances(style, text, scale) {
         Some(advances) => advances.iter().sum(),
@@ -302,12 +285,11 @@ pub(crate) fn run_width(style: &TextStyle, text: &str, advance: i32, scale: f32)
     }
 }
 
-/// `text` cut to `room` pixels at a style, with an ellipsis where it was cut — measured, so a name
-/// of Chinese is cut where its own glyphs run out rather than where a count of Latin ones would.
-///
-/// A run that does not fit at all comes back empty rather than as an ellipsis on its own, which is
-/// what the callers that cut names rely on: a mark with no room is a mark that would be drawn over
-/// what stands beside it.
+/// Cut `text` to `room` pixels at `style`, appending `…`; uses `run_width`, so CJK is cut on measured
+/// advances, not Latin cell counts. CONTRACT: unchanged if it fits; `""` when `room <= 0` or no non-empty
+/// prefix + `…` fits (callers rely on dropping a roomless name rather than drawing a lone ellipsis over
+/// the neighbour). Result is the longest prefix with `run_width(prefix) + run_width("…") <= room`, found
+/// by bisection over `char` boundaries.
 pub(crate) fn fit_to_width(
     style: &TextStyle,
     text: &str,
@@ -328,8 +310,7 @@ pub(crate) fn fit_to_width(
         return String::new();
     }
 
-    // The longest prefix that fits, found by bisection over the character boundaries: both
-    // measures only grow with the text, so the answer is one boundary and no walk is needed.
+    // Bisect char boundaries for the longest prefix fitting `budget`: `run_width` only grows with the prefix.
     let boundaries: Vec<usize> = text.char_indices().skip(1).map(|(at, _)| at).collect();
     let (mut low, mut high) = (0usize, boundaries.len());
     while low < high {
@@ -347,7 +328,8 @@ pub(crate) fn fit_to_width(
     }
 }
 
-/// One measurement of one run, through the thread's own scratch surface.
+/// Measure one run through the thread's 1x1 `MEASURE_SURFACE` (own font, not `FontCache`):
+/// `GetTextExtentExPointW` cumulative end columns -> per-`char` advances; `None` on empty/DC/font/GDI failure.
 fn measure_character_advances(style: &TextStyle, text: &str, scale: f32) -> Option<Arc<[i32]>> {
     let wide: Vec<u16> = text.encode_utf16().collect();
     if wide.is_empty() {
@@ -371,6 +353,8 @@ fn measure_character_advances(style: &TextStyle, text: &str, scale: f32) -> Opti
 
         let mut partial = vec![0i32; wide.len()];
         let mut extent = SIZE::default();
+        // SAFETY: `wide`/`partial`/`extent` are live and length-matched; the created font is selected
+        // and restored around the measure and deleted before returning.
         let measured = unsafe {
             let previous = SelectObject(surface.dc, font);
             let measured = GetTextExtentExPointW(
@@ -392,8 +376,8 @@ fn measure_character_advances(style: &TextStyle, text: &str, scale: f32) -> Opti
             return None;
         }
 
-        // A character's own advance is the column it ends at less the column the one before it
-        // ended at, and a character outside the basic plane is two code units folded into one.
+        // `partial[units - 1]` is this char's last UTF-16 unit end column; delta from the previous end is its
+        // advance (non-BMP chars are 2 units -> 1 entry).
         let mut advances = Vec::with_capacity(text.chars().count());
         let mut units = 0usize;
         let mut before = 0i32;
@@ -410,11 +394,10 @@ fn measure_character_advances(style: &TextStyle, text: &str, scale: f32) -> Opti
 
 // -------------------------------------------------------------------- metrics
 
-/// Advance and line height for each size level at one scale. Answering costs a
-/// font created and deleted per level, and the answer depends on nothing but the
-/// scale, so a display scale and font size are measured once and kept.
+/// Capacity of the global LRU `LEVEL_METRICS` cache keyed by `MetricsKey`; a miss creates/deletes one font and one bold-ink DIB per level.
 const LEVEL_METRICS_MAX_ENTRIES: usize = 16;
 
+/// Per-level GDI metrics at one scale: advance, line height and bold-ink band rows relative to line top (`ink_top`/`ink_bottom`).
 #[derive(Clone, Copy)]
 struct LevelMetrics {
     advance: [i32; SIZE_LEVELS],
@@ -423,10 +406,9 @@ struct LevelMetrics {
     ink_bottom: [i32; SIZE_LEVELS],
 }
 
-/// What a metrics entry was measured for. A display's DPI and a display's screen
-/// height are two different scales — the audio card is drawn by the first, a page
-/// of text by the second — so an entry measured for one is never answered for the
-/// other even when the two numbers happen to be equal.
+/// Cache key for `LEVEL_METRICS`: `Dpi` for audio cards (`TextMetrics::new`), `ScreenHeight` for
+/// text/archive pages (`TextMetrics::for_screen_height`). INVARIANT: variants never collide — equal
+/// numbers (96 dpi vs 96 px) derive different scales. Fields are post-clamp/post-sanitize.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MetricsKey {
     Dpi(u32, u32),
@@ -436,18 +418,15 @@ enum MetricsKey {
 static LEVEL_METRICS: Lazy<Mutex<crate::cache::BoundedCache<MetricsKey, LevelMetrics>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(LEVEL_METRICS_MAX_ENTRIES)));
 
-/// Give the font metrics measured for each display scale back, which is what the away timer asks
-/// for (see `app::away_flush`): the next card or page measures them again.
+/// Empty `LEVEL_METRICS`; called by `src/app/away_flush.rs::flush_the_caches` (away flush); next card/page paint re-measures.
 pub(crate) fn clear_level_metrics() {
     if let Ok(mut cache) = LEVEL_METRICS.lock() {
         cache.clear();
     }
 }
 
-/// Font metrics for one display scale and font scale, taken from GDI once per
-/// scale and font size. The ink rows are the rows of a line box the level's
-/// bold face fills with ink, measured as drawn rather than as the box is
-/// laid out, because a layout that centres a line centres the ink itself.
+/// Scaled font metrics for one `MetricsKey`, cached in `LEVEL_METRICS`; every pixel field is already scaled.
+/// `ink_top`/`ink_bottom`: first/last rows of a line box filled by the level's bold face (as drawn; layouts centre ink, not box).
 pub(crate) struct TextMetrics {
     pub(crate) scale: f32,
     pub(crate) padding: i32,
@@ -459,34 +438,28 @@ pub(crate) struct TextMetrics {
 }
 
 impl TextMetrics {
-    /// Metrics for a card drawn at a display's own DPI: the audio card's size is a
-    /// share of the display's work area and its font follows the display's scale.
-    ///
-    /// `dpi` is the display's own scale and `font_scale_percent` the configured
-    /// text size on top of it. They multiply into one scale, so the glyphs, the
-    /// line spacing and the card's margin all grow together.
+    /// Metrics for an audio card at the display's `dpi` (card size is a share of the display work
+    /// area; font follows display scale). `font_scale_percent` is the card's text percent on top of
+    /// DPI (`src/ui/preview_window/dimensions.rs::audio_font_scale_percent`); both multiply into one
+    /// scale, so glyphs/line spacing/padding/quote bar grow together. Clamps: `dpi` `MIN_DPI..=MAX_DPI`,
+    /// percent `sanitize_text_font_scale_percent`, scale `MIN_SCALE..=MAX_SCALE`. Key: `MetricsKey::Dpi(dpi, percent)`.
     pub(crate) fn new(dc: HDC, dpi: u32, font_scale_percent: u32) -> Option<Self> {
         let dpi = dpi.clamp(MIN_DPI, MAX_DPI);
         let font_scale_percent = sanitize_text_font_scale_percent(font_scale_percent);
         let font_scale = font_scale_percent as f32 / 100.0;
-        // A preview is still a preview: past this the config is asking for a
-        // handful of characters per screen, which GDI font sizes stop being
-        // useful for.
+        // WHY MAX_SCALE: past ~16x the config asks for a handful of glyphs per screen, where GDI font sizes stop being useful.
         let scale = (dpi as f32 / 96.0 * font_scale).clamp(MIN_SCALE, MAX_SCALE);
 
         Self::measured(dc, MetricsKey::Dpi(dpi, font_scale_percent), scale)
     }
 
-    /// Metrics for a page of text, whose glyphs are a share of the display's own
-    /// pixel height rather than of its DPI: `screen_height` is the full height of
-    /// the monitor in machine pixels and `font_scale_percent` is the tray's
-    /// **Text → Font Size** row.
-    ///
-    /// The percentage is anchored at [`TEXT_FONT_REFERENCE_HEIGHT`] (1080 pixels),
-    /// so `125%` is the same fraction of the screen on every monitor whatever
-    /// Windows scaling each one runs at — the taller display gets more pixels for
-    /// its glyphs, never a larger share of the page. Glyphs, line spacing and the
-    /// page margin still grow together from that one scale.
+    /// Metrics for a text/archive page: glyphs follow the display's full pixel `screen_height` (machine
+    /// pixels, `src/ui/preview_window/displays.rs::Display::screen_height`), not DPI; `font_scale_percent`
+    /// is the Preview Settings → Text → Font Size value (`config.text_font_scale_percent`). Scale =
+    /// `screen_height / TEXT_FONT_REFERENCE_HEIGHT * percent / 100`, anchored at 1080 px, so `125%` takes
+    /// the same share of every monitor whatever Windows DPI scaling (taller display = more pixels, not a
+    /// larger page). Clamps: `screen_height` >= 1, percent `sanitize_text_font_scale_percent`, scale
+    /// `MIN_SCALE..=MAX_SCALE`. Key: `MetricsKey::ScreenHeight(screen_height, percent)`.
     pub(crate) fn for_screen_height(
         dc: HDC,
         screen_height: u32,
@@ -523,18 +496,19 @@ impl TextMetrics {
         characters as i32 * self.advance[BODY_LEVEL as usize]
     }
 
-    /// Room the scrollbar and its margin take from the right edge of the text.
+    /// Horizontal pixels kept clear at the right edge for scrollbar + margin: `scaled(SCROLLBAR_WIDTH_PIXELS + SCROLLBAR_MARGIN_PIXELS, scale)`.
     pub(crate) fn scrollbar_space(&self) -> i32 {
         scaled(SCROLLBAR_WIDTH_PIXELS + SCROLLBAR_MARGIN_PIXELS, self.scale)
     }
 
+    /// Scaled scrollbar groove width in pixels, floored at 1.
     pub(crate) fn scrollbar_width(&self) -> i32 {
         scaled(SCROLLBAR_WIDTH_PIXELS, self.scale).max(1)
     }
 }
 
-/// The five levels at `scale`, from the cache when this display scale (or screen
-/// height) and font size have been measured before.
+/// `LevelMetrics` for `key` at `scale` from `LEVEL_METRICS`, or measure + insert on a miss. Lock is
+/// dropped across `measure_levels` (no GDI under mutex); a poisoned lock skips the cache.
 fn level_metrics(dc: HDC, key: MetricsKey, scale: f32) -> Option<LevelMetrics> {
     if let Ok(mut cache) = LEVEL_METRICS.lock() {
         if let Some(cached) = cache.get(&key) {
@@ -551,9 +525,9 @@ fn level_metrics(dc: HDC, key: MetricsKey, scale: f32) -> Option<LevelMetrics> {
     Some(measured)
 }
 
-/// Measure the five size levels against `dc`, leaving no font behind: each
-/// level is created, asked for its advance and line height, and deleted
-/// again, and each level's bold face is asked where its ink stands.
+/// Measure all `SIZE_LEVELS` against `dc`, leaving no font behind: per level create/select plain font,
+/// read `TEXTMETRICW` (`tmHeight + tmExternalLeading + scaled(LEVEL_EXTRA_LEADING)`), sample `'0'` cell
+/// advance (`GetTextExtentPoint32W`), restore/delete, then `bold_ink_band`. `None` on failure or `extent.cx <= 0`.
 fn measure_levels(dc: HDC, scale: f32) -> Option<LevelMetrics> {
     let mut advance = [0i32; SIZE_LEVELS];
     let mut line_height = [0i32; SIZE_LEVELS];
@@ -574,8 +548,7 @@ fn measure_levels(dc: HDC, scale: f32) -> Option<LevelMetrics> {
             let mut metrics = TEXTMETRICW::default();
             let measured = GetTextMetricsW(dc, &mut metrics).as_bool();
 
-            // The advance of one character is the whole measurement a fixed
-            // pitch face needs.
+            // Fixed-pitch face: one `'0'` cell advance is the run advance at this level.
             let sample = [b'0' as u16];
             let mut extent = SIZE::default();
             let sampled = GetTextExtentPoint32W(dc, &sample, &mut extent).as_bool();
@@ -609,22 +582,15 @@ fn measure_levels(dc: HDC, scale: f32) -> Option<LevelMetrics> {
     })
 }
 
-/// The rows of a line box that a level's bold face fills with ink: where
-/// the ink of its tallest glyphs — a capital and an ascender — begins and
-/// ends, counted from the line's own top. The box around ink is not the
-/// ink: the leading above the glyphs and the room the descent leaves
-/// below the baseline are not ink, and a layout that centres a line
-/// centres the ink itself. The ink is measured as it is drawn, by
-/// rendering the glyphs into a bitmap and scanning the rows they stand
-/// in, because the face's own metrics say where the box is, not where
-/// the ink stands in it. The bold face is the one measured, because the
-/// name line a layout centres is the bold face of its level.
+/// Rows of a line box filled by `level`'s bold face relative to the line top (`ink_top`/`ink_bottom`):
+/// span of tallest glyphs `H`/`l`, not the GDI cell box (leading/descent are not ink; layouts centre
+/// ink). Method: black-clear a `DibSurface`, draw white `Hl` at y=`line_height` in the bold face, scan
+/// non-zero RGB rows, subtract margin. WHY: GDI metrics locate the cell box, not the ink; the name line is bold.
 fn bold_ink_band(level: u8, scale: f32, advance: i32, line_height: i32) -> Option<(i32, i32)> {
-    // A capital and an ascender: the tallest glyphs a line stands in.
+    // Capital `H` + ascender `l`: tallest glyphs a line stands in.
     let sample = [b'H' as u16, b'l' as u16];
     let width = advance * sample.len() as i32 + 2;
-    // The sample is drawn a line's own height into the bitmap, so its
-    // ink stands well inside it whatever the face does above its box.
+    // Draw one line-height down in a 3-line-tall bitmap so ink stays inside whatever the face's ascent.
     let margin = line_height;
     let height = line_height * 3;
 
@@ -639,15 +605,12 @@ fn bold_ink_band(level: u8, scale: f32, advance: i32, line_height: i32) -> Optio
 
     let mut band = None;
     unsafe {
-        // The bitmap's own bits are nothing until the glyphs stand
-        // in them, so they are cleared to black first: the ink is
-        // told apart from the page by being white.
+        // Clear DIB bits to black; text is drawn white (`0x00FF_FFFF`), so non-zero RGB marks ink.
         let stride = width as usize * 4;
         std::ptr::write_bytes(surface.bits, 0, stride * height as usize);
 
         let previous_font = SelectObject(surface.dc, font);
-        // Only the glyphs' own ink is asked about, so nothing
-        // under them is painted.
+        // TRANSPARENT background: only glyph ink is written, nothing underneath is painted.
         SetBkMode(surface.dc, TRANSPARENT);
         SetTextColor(surface.dc, COLORREF(0x00FF_FFFF));
         let drawn = TextOutW(surface.dc, 0, margin, &sample).as_bool();
@@ -679,8 +642,8 @@ fn bold_ink_band(level: u8, scale: f32, advance: i32, line_height: i32) -> Optio
 
 // ------------------------------------------------------------------ painting
 
-/// A memory DC with a top-down 32-bit DIB section selected into it: the surface
-/// GDI draws a preview page on before it is read back as a frame.
+/// Memory DC (`CreateCompatibleDC`) with a top-down 32-bit `BI_RGB` DIB selected in: the surface GDI
+/// paints preview pages on before `DibSurface::pixels` returns opaque BGRA. `bits`: `width * height * 4` bytes, top-down, byte order B,G,R,A.
 pub(crate) struct DibSurface {
     pub(crate) dc: HDC,
     bitmap: HBITMAP,
@@ -691,6 +654,7 @@ pub(crate) struct DibSurface {
 }
 
 impl DibSurface {
+    /// Create a `width` x `height` top-down 32-bit surface (`biHeight = -height`); `None` on DC/DIB/bit-pointer failure (handles released).
     pub(crate) fn create(width: u32, height: u32) -> Option<Self> {
         let dc = unsafe { CreateCompatibleDC(None) };
         if dc.0.is_null() {
@@ -739,19 +703,14 @@ impl DibSurface {
         })
     }
 
-    /// The painted surface as BGRA. GDI writes color but not alpha, so the alpha
-    /// byte is forced opaque here: a page is a page, and the layers above it
-    /// composite it as one.
+    /// Copy the surface out as opaque BGRA (`width * height * 4` bytes): GDI writes color but not alpha,
+    /// so every pixel's alpha byte is forced to 255 — layers above composite the page as opaque.
     pub(crate) fn pixels(&self) -> Vec<u8> {
         let length = self.width as usize * self.height as usize * 4;
         let mut pixels = unsafe { std::slice::from_raw_parts(self.bits, length) }.to_vec();
-        // Two pixels at a time, because a pixel is four bytes and the alpha is one of them: what is
-        // OR-ed in is two alphas in the two words' own places, so the bytes a pixel is made of are
-        // never shifted — the same operation on a little-endian machine and a big-endian one. GDI
-        // leaves the alpha alone where it draws text over the page colour and writes zero into the
-        // inside of a ClearType glyph, which is why every pixel is said to be there rather than
-        // trusted. The byte loop this was cost 1.1 ms of a screenful's 6.8, on every frame of every
-        // hover.
+        // OR two alpha bytes per u64 word: `from_ne_bytes` puts 255 in byte 3 of each pixel in memory on
+        // either endianness with no shifting. GOTCHA: GDI leaves alpha untouched over the page colour and
+        // writes 0 inside a ClearType glyph, so force every pixel opaque. WHY words: byte loop cost 1.1 ms of 6.8 ms/hover frame.
         let alpha = u64::from_ne_bytes([0, 0, 0, 255, 0, 0, 0, 255]);
         let pairs = length / 8;
         let words =
@@ -759,6 +718,7 @@ impl DibSurface {
         for word in words.iter_mut() {
             *word |= alpha;
         }
+        // Odd width*height leaves one 4-byte tail pixel: set its alpha directly.
         if !length.is_multiple_of(8) {
             for pixel in pixels[length - 4..].as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
@@ -767,14 +727,15 @@ impl DibSurface {
         pixels
     }
 
+    /// Raw top-down BGRA DIB bits (`width * height * 4` bytes), valid until drop. No Rust slice into
+    /// them may overlap a GDI draw on `dc` (see `src/text/pin_chrome/primitives.rs::surface_pixels`).
     pub(crate) fn bits(&self) -> *mut u8 {
         self.bits
     }
 
-    /// The bitmap itself, for a caller that has to hand the surface to something other than a
-    /// device context — an image list takes a bitmap rather than a DC to read an icon out of.
-    ///
-    /// It is borrowed and not given away: the surface still owns it, and deletes it when it goes.
+    /// Underlying `HBITMAP` for bitmap-only callers (`src/ui/preview_window/pin_taskbar_buttons.rs::icon_list`,
+    /// `src/ui/preview_window/pin_taskbar_mirror.rs::answer_the_thumbnail_request`/`answer_a_live_preview_ask`)
+    /// — borrowed, not transferred: `DibSurface::drop` deletes it; do not delete it.
     pub(crate) fn bitmap(&self) -> HBITMAP {
         self.bitmap
     }
@@ -782,6 +743,7 @@ impl DibSurface {
 
 impl Drop for DibSurface {
     fn drop(&mut self) {
+        // ORDER: restore previous bitmap before `DeleteObject` (GDI cannot delete selected objects), then delete DC.
         unsafe {
             let _ = SelectObject(self.dc, self.previous_bitmap);
             let _ = DeleteObject(self.bitmap);
@@ -790,12 +752,14 @@ impl Drop for DibSurface {
     }
 }
 
-/// Fonts are created per style and size, once per paint, and deleted with this
-/// holder. The DC is handed back its original object before they go.
+/// Owns the `HFONT`s created for one paint, keyed by `TextStyleKey`; `Drop` deletes all. INVARIANT: one
+/// scale per cache (key omits `scale`). ORDER: DC must be handed back its previous font before fonts
+/// drop (`RunPainter::drop`; `DeleteObject` fails while a font is selected into a DC).
 pub(crate) struct FontCache {
     fonts: Vec<(TextStyleKey, HFONT)>,
 }
 
+/// Font-selection key: face, level clamped to `0..SIZE_LEVELS`, bold/italic/underline/strike; color/background and raw scale excluded.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct TextStyleKey {
     face: &'static str,
@@ -807,6 +771,7 @@ pub(crate) struct TextStyleKey {
 }
 
 impl TextStyleKey {
+    /// Font key for `style`, clamping `level` to `0..SIZE_LEVELS` (unlike `character_advances`, which indexes directly).
     pub(crate) fn of(style: &TextStyle) -> Self {
         Self {
             face: style.face,
@@ -824,6 +789,9 @@ impl FontCache {
         Self { fonts: Vec::new() }
     }
 
+    /// Cached `HFONT` for `style` at `scale`, created on first use. CONTRACT: owned by this cache until
+    /// drop — caller must not `DeleteObject` it and must deselect it first. GOTCHA: `scale` applies only
+    /// on creation (key omits it), so one cache = one scale. SAFETY: no precondition beyond `&mut self`; `unsafe` marks the raw GDI handle boundary.
     pub(crate) unsafe fn get(&mut self, style: &TextStyle, scale: f32) -> HFONT {
         let key = TextStyleKey::of(style);
         if let Some((_, font)) = self.fonts.iter().find(|(cached, _)| *cached == key) {
@@ -847,6 +815,8 @@ impl Drop for FontCache {
     }
 }
 
+/// Create a GDI font at `pixels` cell height for `style` (ClearType, fixed-pitch modern, face `style.face`).
+/// CONTRACT: caller owns the `HFONT` and must `DeleteObject` it after deselecting.
 pub(crate) fn create_font(pixels: i32, style: &TextStyle) -> HFONT {
     let face: Vec<u16> = style
         .face
@@ -874,25 +844,23 @@ pub(crate) fn create_font(pixels: i32, style: &TextStyle) -> HFONT {
     }
 }
 
+/// `[r, g, b]` -> GDI `COLORREF` (`0x00BBGGRR`: red low byte, green middle, blue high byte).
 fn colorref(color: [u8; 3]) -> COLORREF {
     COLORREF(color[0] as u32 | ((color[1] as u32) << 8) | ((color[2] as u32) << 16))
 }
 
-/// Draw one piece of a run into `rect`, filling that rectangle with its
-/// background as it goes, so a piece of a selected run carries the highlight
-/// instead of the page. The text starts at `origin` and is clipped to `rect`:
-/// a run's box is the room it was given, and nothing of it has any business
-/// outside. The two are one corner for every run of this app but one — the name
-/// of a sound's card, which is drawn whole under a box that does not move while
-/// its own origin does (see `audio_preview`).
+/// Draw one piece of a run on `surface` via `ExtTextOutW(ETO_OPAQUE | ETO_CLIPPED)`: fills `rect` with
+/// `background` (selected pieces carry the highlight) and clips glyphs to it; text starts at x=`origin`,
+/// y=`rect.top`, so `rect` is the clip box. `origin` != `rect.left` for scrolled/clipped runs
+/// (`src/text/audio_preview/page.rs::PageRun::origin`; `src/text/pin_chrome/playlist.rs::paint_playlist`
+/// marquee rows) and inset/centred callers (`src/text/pin_chrome/caption.rs::paint_title_in` passes
+/// `rect.left + 1`); y is always `rect.top`.
 ///
-/// `advances` is the width of each character where the face draws them at widths of its own — a
-/// Chinese glyph is drawn out of a font the system links in — and the text is then placed at the
-/// columns the run was laid out with rather than at the ones this piece happens to ask for on its
-/// own: a piece is a run cut at a mark, and GDI lays a piece out from its first character, which is
-/// a column or two away from where the whole run had it (see `character_advances`). Nothing is
-/// passed for a run of a fixed-pitch face's own glyphs, which GDI places where it always did.
-#[allow(clippy::too_many_arguments)] // The piece, its box, its two inks and its columns are one drawing.
+/// `advances` (non-ASCII only): one width per `char` in whole-run columns, expanded to one `lpDx` entry
+/// per UTF-16 code unit, so a mark-cut piece stays at the run's columns (see `character_advances`);
+/// `None` for ASCII/fixed-pitch runs; a short slice degrades to `None`. SAFETY: no live Rust slice into
+/// `surface.bits()` across the call (GDI writes the DIB via `surface.dc`).
+#[allow(clippy::too_many_arguments)] // WHY: surface, piece, origin, clip box, two inks and column table are one draw call.
 pub(crate) unsafe fn paint_run(
     surface: &DibSurface,
     text: &str,
@@ -911,8 +879,8 @@ pub(crate) unsafe fn paint_run(
     SetBkColor(surface.dc, colorref(background));
     SetBkMode(surface.dc, OPAQUE);
 
-    // `lpDx` is one entry per UTF-16 code unit, so a character outside the basic plane carries its
-    // own width on its first unit and nothing on the second.
+    // `lpDx` takes one entry per UTF-16 code unit: a non-BMP character puts its advance on its first
+    // unit and 0 on the trailing surrogate(s).
     let columns = advances.and_then(|advances| {
         let mut expanded = Vec::with_capacity(wide.len());
         let mut counted = advances.iter();
@@ -935,9 +903,10 @@ pub(crate) unsafe fn paint_run(
     );
 }
 
-/// Draws runs onto one surface, selecting each run's font as the style changes
-/// and putting the surface's own object back when it is dropped — so the fonts
-/// can be deleted without a DC still using one.
+/// Draws text runs into one `DibSurface`: selects a font per `TextStyleKey` change via `FontCache`,
+/// remembers the DC's previous font and restores it on drop before `FontCache` deletes fonts
+/// (ORDER: GDI cannot delete a font selected into a DC). GOTCHA: the DC is shared by every painter on
+/// the surface — after another painter selects a font, call `forget_the_face`.
 pub(crate) struct RunPainter<'a> {
     surface: &'a DibSurface,
     fonts: FontCache,
@@ -957,11 +926,9 @@ impl<'a> RunPainter<'a> {
         }
     }
 
-    /// Draw a run of text from `origin` into `rect`, with its own background,
-    /// which is also what fills the part of the rectangle the glyphs do not
-    /// reach. The origin is the rectangle's own corner for a run that is drawn
-    /// where it belongs, and left of it for one that is being scrolled under its
-    /// box (see `paint_run`).
+    /// Draw `text` from x=`origin` into clip box `rect` with `style`, `foreground` ink and `background`
+    /// fill (also covers the part of `rect` glyphs do not reach; see `paint_run`). `origin` is the text x
+    /// — usually `rect.left`, shifted for scrolled/clipped runs and inset/centred by some callers; y is `rect.top`.
     pub(crate) fn draw(
         &mut self,
         text: &str,
@@ -974,9 +941,8 @@ impl<'a> RunPainter<'a> {
         self.draw_at(text, origin, rect, style, foreground, background, None);
     }
 
-    /// `draw` with the columns the run's characters were laid out at, for a piece whose glyphs the
-    /// face would otherwise place at widths of its own (see `paint_run`).
-    #[allow(clippy::too_many_arguments)] // The piece, its box, its two inks and its columns are one drawing.
+    /// `draw` plus `advances`: per-`char` column widths for a non-ASCII run (see `paint_run`/`character_advances`); `None` for ASCII/fixed-pitch runs.
+    #[allow(clippy::too_many_arguments)] // WHY: piece, origin, clip box, style, two inks and column table are one draw call.
     pub(crate) fn draw_at(
         &mut self,
         text: &str,
@@ -1016,11 +982,9 @@ impl<'a> RunPainter<'a> {
         }
     }
 
-    /// Forget which face this painter last put on the surface's DC.
-    ///
-    /// The DC is one object shared by every painter drawing the same surface, so a face another
-    /// painter selected is this one's cache gone: a painter that does not own the DC alone has to
-    /// say so rather than trust what it last selected.
+    /// Clear the cached `selected` face without restoring the DC font. Call after another `RunPainter`
+    /// sharing this surface's DC selected a font (e.g. `painter`/`small_painter` in
+    /// `src/text/pin_chrome/playlist.rs::paint_playlist`), so the next `draw` re-selects. INVARIANT: `previous_font` is kept, so `Drop` still restores the DC's original object.
     pub(crate) fn forget_the_face(&mut self) {
         self.selected = None;
     }
@@ -1036,6 +1000,7 @@ impl Drop for RunPainter<'_> {
     }
 }
 
+/// Fill `rect` in `surface` with RGB `color`, clamped to surface bounds (empty/outside is a no-op); writes BGRA alpha 255.
 pub(crate) fn fill_rect(surface: &DibSurface, rect: RECT, color: [u8; 3]) {
     let width = surface.width as i32;
     let height = surface.height as i32;
@@ -1047,10 +1012,9 @@ pub(crate) fn fill_rect(surface: &DibSurface, rect: RECT, color: [u8; 3]) {
         return;
     }
 
-    // A row at a time, as words: the surface is BGRA and one pixel is one `u32`, so the four bytes a
-    // pixel carries are one value and a row is a `fill` rather than four stores per pixel. The byte
-    // loop this was took 5.0 ms of a screenful's 6.8 ms — a page scrolled a line, and every frame of
-    // a hover, paid it for a colour that is not the surface's own.
+    // Fill rows as `u32` words: memory byte order B,G,R,A (`from_ne_bytes([b, g, r, 255])`), so each row
+    // slice is one `fill` instead of 4 stores/pixel. WHY words: per-byte loop cost 5.0 ms of a screenful's
+    // 6.8 ms on every scrolled frame for a non-page colour.
     let pixel = u32::from_ne_bytes([color[2], color[1], color[0], 255]);
     let words = unsafe {
         std::slice::from_raw_parts_mut(surface.bits() as *mut u32, (width * height) as usize)
@@ -1071,7 +1035,7 @@ mod tests {
         assert!((luminance([255, 255, 255]) - 1.0).abs() < 1e-6);
         assert_eq!(blend([0, 100, 200], [100, 200, 0], 0.5), [50, 150, 100]);
 
-        // Low-contrast text on light/dark backgrounds is pulled to readable contrast.
+        // `readable` pulls low-contrast inks away from light/dark pages until |luminance - page luminance| >= 0.45.
         let on_light = readable([240, 240, 240], [255, 255, 255]);
         assert!((luminance(on_light) - luminance([255, 255, 255])).abs() >= 0.45);
 
@@ -1084,8 +1048,7 @@ mod tests {
         assert!((contrast_ratio([0, 0, 0], [255, 255, 255]) - 21.0).abs() < 0.01);
         assert!((contrast_ratio([50, 60, 70], [50, 60, 70]) - 1.0).abs() < 1e-6);
 
-        // Atom One Light's numbers' ink is under the floor on its own page and is pulled toward
-        // black until it clears it, keeping its own hue rather than turning into plain black.
+        // Atom One Light (#FAFAFA page, #986801 numbers; `assets/themes/atom-one-light.tmTheme`) is under 5.5:1, pulled toward black until it clears 5.5 keeping hue (!= black).
         let page = [250, 250, 250];
         let number = [152, 104, 1];
         assert!(contrast_ratio(number, page) < 5.5);
@@ -1094,18 +1057,16 @@ mod tests {
         assert_ne!(readable, number);
         assert_ne!(readable, [0, 0, 0], "the hue is kept rather than blackened");
 
-        // One Dark Pro's numbers' ink already clears the floor and is returned as it is.
+        // One Dark Pro (#282C34 page, #D19A66 numbers; `assets/themes/one-dark-pro.tmTheme`) already clears 5.5:1 and is returned unchanged.
         let dark_page = [40, 44, 52];
         let dark_number = [209, 154, 102];
         assert!(contrast_ratio(dark_number, dark_page) >= 5.5);
         assert_eq!(readable_contrast(dark_number, dark_page, 5.5), dark_number);
     }
 
-    /// A page of text's font size is a share of the display's own height rather than of
-    /// its DPI: the same percentage takes the same share of a 1440p screen and a 4K one,
-    /// with the 4K display drawing more pixels for it. At the anchor height (1080) the
-    /// text page's metrics are what 96 DPI always gave, which is what keeps the 100% size
-    /// written for a 1080p display meaningful.
+    /// Text-page font size follows screen height, not DPI: at 125%, 2160 px scales 1.5x 1440 px (same
+    /// share of height, more pixels) and 1080 px equals 96 DPI (both scale 1.25), keeping the 100% size
+    /// for 1080p meaningful. XREF: `TextMetrics::for_screen_height`, `TextMetrics::new`.
     #[test]
     fn a_text_font_size_is_a_share_of_the_screen_height_not_the_display_dpi() {
         let dc = unsafe { CreateCompatibleDC(None) };
@@ -1146,7 +1107,7 @@ mod tests {
     fn scaled_and_dib_surface_fill_rect_clip_safely() {
         assert_eq!(scaled(10, 1.0), 10);
         assert_eq!(scaled(10, 1.5), 15);
-        assert_eq!(scaled(0, 2.0), 1); // scaled clamps minimum to 1
+        assert_eq!(scaled(0, 2.0), 1); // scaled floors at 1
 
         let surface = DibSurface::create(4, 4).expect("4x4 dib");
         fill_rect(
@@ -1160,13 +1121,14 @@ mod tests {
             [0x11, 0x22, 0x33],
         );
         let px = surface.pixels();
-        // Top-left (0,0) is filled BGRA = [0x33, 0x22, 0x11, 0xff]; bottom-right (3,3) stays black (opaque readback).
+        // Rect (-2,-2,2,2) clips to (0..2,0..2) = BGRA [0x33, 0x22, 0x11, 0xff]; (3,3) stays black, alpha forced 255.
         assert_eq!(&px[0..4], &[0x33, 0x22, 0x11, 0xff]);
         assert_eq!(&px[px.len() - 4..], &[0, 0, 0, 255]);
     }
 
-    /// The away flush gives every memo and surface text painting keeps between hovers back: the
-    /// level metrics and the 1x1 measure surface are rebuilt lazily by the next paint.
+    /// Away-flush hooks for text paint: `clear_level_metrics` empties `LEVEL_METRICS` and
+    /// `release_measure_surface` drops the thread-local 1x1 DIB; next paint rebuilds both.
+    /// (`CHARACTER_ADVANCES` is flushed by `src/ui/preview_window.rs::clear_idle_caches`, not exercised here.)
     #[test]
     fn the_away_flush_clears_level_metrics_and_releases_the_measure_surface() {
         let dc = unsafe { CreateCompatibleDC(None) };

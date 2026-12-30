@@ -8,7 +8,7 @@ use super::*;
 use crate::readers::audio_track::{self, Player, Track};
 use crate::text::audio_preview::{Fact, FactKind};
 
-/// A band of a display's own scale at 96 dpi, which is what every number below is counted in.
+/// UNIT: 96 DPI (`DpiScale::from_factor(1.0)`); every layout number in this file is physical px at this scale.
 const SCALE: f32 = 1.0;
 
 fn a_row(name: &str) -> PlaylistRow {
@@ -28,9 +28,10 @@ fn a_row(name: &str) -> PlaylistRow {
     }
 }
 
-/// The band's two columns: a name and its facts held to the left of the row, and the length
-/// right-aligned in a column of its own at the right — so that a name is never drawn under a
-/// clock, whether it is a name of four characters or of forty.
+/// Row columns: name + facts on the left, clock right-aligned in its own column at the right.
+/// INVARIANT: `facts_right < clock_left`; `name_right` is cut from the widest drawn clock's left
+/// edge (`clock_origin` of `CLOCK_REFERENCE`), not the clock column edge, so no name runs under a
+/// clock. `clock_right = width - pad` (390 at 400 px); 2 rows in a 5-row band leave `track: None`.
 #[test]
 fn the_rows_are_two_columns_and_the_clock_is_the_second() {
     let layout = playlist_layout(400, 240, SCALE, 2);
@@ -56,9 +57,8 @@ fn the_rows_are_two_columns_and_the_clock_is_the_second() {
         "two rows in a band that holds five of them are not a band that scrolls"
     );
 
-    // A band with more rows than fit keeps the scrollbar's room off its right as well, and the
-    // rows are narrowed by exactly that. The bar itself is a mark on the window's own edge: it is
-    // held two pixels off it, which is the whole of the margin it is given.
+    // Scrolling (`rows > visible`): right margin becomes `width - track_left + gap` = TRACK_MARGIN (2)
+    // + bar (4) + gap (6) = 12 (vs `pad` 10), narrowing rows by 2 px; track = `[width - 2 - 4, width - 2)`.
     let scrolling = playlist_layout(400, 240, SCALE, 40);
     let (left, right) = scrolling
         .track
@@ -87,9 +87,10 @@ fn the_rows_are_two_columns_and_the_clock_is_the_second() {
     );
 }
 
-/// The name's cut is measured against the length as it is drawn rather than against the column the
-/// length is right-aligned in: at the widest shape a length is ever set in the two are the scaled
-/// gap apart, and a shorter clock only moves the ink, never the cut.
+/// `name_right` is cut against the widest clock (`CLOCK_REFERENCE` `"0:00:00"`) as drawn by
+/// `clock_origin`, not the clock column's left edge: `clock_origin` of the measured `"0:00:00"`
+/// minus `name_right` == `NAME_GAP_PIXELS * SCALE` (5 px); a shorter clock shifts only the ink
+/// right, never `name_right`.
 #[test]
 fn the_name_column_stops_five_pixels_short_of_the_drawn_clock() {
     let layout = playlist_layout(400, 240, SCALE, 2);
@@ -118,8 +119,9 @@ fn the_name_column_stops_five_pixels_short_of_the_drawn_clock() {
     );
 }
 
-/// A press lands on the row its row of the band holds, and on nothing in the pad or below the
-/// last row: the band's press is answered by the same numbers its own rows were drawn with.
+/// `playlist_row_at` returns position `scroll + step`, `step = (y - rows_top) / row_height`:
+/// `None` outside `[rows_top, rows_bottom)`, for `step >= visible`, or for `scroll + step >= rows`.
+/// CONTRACT: returns a position into `shown` (caller maps through `shown`), not a row index.
 #[test]
 fn a_press_lands_on_the_row_its_rows_of_the_band_hold() {
     let layout = playlist_layout(400, 240, SCALE, 40);
@@ -156,8 +158,9 @@ fn a_press_lands_on_the_row_its_rows_of_the_band_hold() {
     );
 }
 
-/// What a band can scroll to: every row that does not fit, and none at all where they all do, and
-/// a notch never scrolls past either end.
+/// `playlist_scroll_max(rows, visible) = rows.saturating_sub(visible)` (0 when all rows fit).
+/// The loop mirrors `src/ui/preview_window/pin_playlist.rs::step_the_notches`:
+/// `scroll = (scroll - signed_rows).clamp(0, max)` with `signed_rows = notches * WHEEL_ROWS / WHEEL_DELTA`.
 #[test]
 fn the_scroll_stops_at_the_last_row_that_fits() {
     assert_eq!(playlist_scroll_max(40, 5), 35);
@@ -167,8 +170,8 @@ fn the_scroll_stops_at_the_last_row_that_fits() {
         "a band whose rows all fit has nowhere to scroll to"
     );
 
-    // A notch up is the list come back toward its first row and a notch down is it going on, and
-    // neither end is stepped past: what the band can scroll to is the last row that fits.
+    // Signed step: positive = wheel up = toward row 0 (`scroll - rows`), negative = down; each end
+    // clamps to `0..=max`. The loop uses the same clamp expression as `step_the_notches`.
     let max = playlist_scroll_max(40, 5) as i32;
     for (from, rows, expected) in [
         (max, 3, max - 3),
@@ -182,8 +185,9 @@ fn the_scroll_stops_at_the_last_row_that_fits() {
     }
 }
 
-/// The thumb is the share of the rows the band shows, and its place is the share it has scrolled
-/// by: at the first row it is at the top of the track, and at the last it is at its bottom.
+/// `playlist_thumb` height = `room * visible / total` (clamped to `max(row_height / 2, 2)..=room`),
+/// `top = rows_top + travel * scroll / max` (`max = scroll_max(rows, visible).max(1)`), so
+/// `scroll = 0` puts the thumb at `rows_top` and `scroll = max` puts its bottom at `rows_bottom`.
 #[test]
 fn the_thumb_is_the_share_the_band_shows() {
     let layout = playlist_layout(400, 240, SCALE, 40);
@@ -194,8 +198,8 @@ fn the_thumb_is_the_share_the_band_shows() {
         top, layout.rows_top,
         "a band at its first row has its thumb at the top of the track"
     );
-    // The thumb is the share of the rows the band shows, and never thinner than half a row — a bar
-    // a hand cannot see is a bar a hand cannot carry (see `playlist_thumb`).
+    // Min thickness is `(row_height / 2).max(2)` px in `playlist_thumb` (22 px here, below the
+    // bare share 220 * 5 / 40 = 27 px).
     assert_eq!(
         bottom - top,
         (room * layout.visible / 40).max(layout.row_height / 2)
@@ -211,15 +215,17 @@ fn the_thumb_is_the_share_the_band_shows() {
         "and a band at its last row has it at the bottom"
     );
 
-    // A list short enough to fit draws a thumb as long as the track rather than none at all:
-    // nothing calls this for one, and a thumb that is nowhere is what a share of nothing gives.
+    // Degenerate path: `rows = 1` clamps `total = rows.max(visible)` to `visible`, so height == room
+    // and the thumb fills the track. Paint never calls this for a fitting list (`layout.track` is
+    // `None` when `rows <= visible`).
     let (top, bottom) = playlist_thumb(&layout, 0, 1);
     assert_eq!((top, bottom), (layout.rows_top, layout.rows_bottom));
 }
 
-/// The band's two edges are the window's two edges, and no row is ever drawn under either: the pad
-/// below the last row is wider than the edge is tall, and the pad above the first row is the same
-/// on the other side.
+/// `playlist_edge_at(top, height, scale, y)`: `Top` = window rows `0..edge`, `Bottom` = window rows
+/// `top + height - edge..top + height`, where `edge = scaled(EDGE_PIXELS=6).max(1)`.
+/// GOTCHA: `Top` ignores `top` (always window rows `0..edge`, the card's button strip);
+/// `PAD_PIXELS` (10) > `EDGE_PIXELS` (6) keeps rows out of both edge strips.
 #[test]
 fn the_edges_are_the_windows_and_never_a_row() {
     let layout = playlist_layout(400, 240, SCALE, 40);
@@ -264,9 +270,10 @@ fn the_edges_are_the_windows_and_never_a_row() {
     );
 }
 
-/// A row says what the file says: the format, the rate, the channels and the bitrate the probe
-/// answered for, and the room the file takes — joined with the separator the card's facts line is
-/// joined with, and with the extension in capitals where nothing has probed the file.
+/// `playlist_row`: name = `file_stem`; facts from `audio_preview::facts_of` when `probed` is
+/// `Probed::Track` (`Format`/`Reading`/`Note` kinds, same order and inks the card uses), else
+/// extension uppercase (`Format`) + size (`Note`); clock = `audio_preview::clock(duration)`.
+/// XREF: `src/text/pin_chrome/playlist.rs::playlist_row`, `src/text/audio_preview/card.rs::facts_of`.
 #[test]
 fn a_row_says_what_the_file_says_and_who_long_it_is() {
     let root = scratch("playlist-row");
@@ -307,8 +314,8 @@ fn a_row_says_what_the_file_says_and_who_long_it_is() {
     );
     assert_eq!(row.clock.as_deref(), Some("1:02:03"));
 
-    // A file nothing has probed says only what it can be read to say without one: the extension
-    // it carries, in the capitals a codec's name is written in, and the room it takes.
+    // Unprobed fallback: extension uppercase (`Format`) + size (`Note`), no rate/channels/bitrate,
+    // and `clock: None` when no duration is known.
     let bare = root.join("unknown.ape");
     std::fs::write(&bare, vec![0u8; 1024 * 1024]).expect("a written file");
     let row = playlist_row(&bare);
@@ -327,10 +334,10 @@ fn a_row_says_what_the_file_says_and_who_long_it_is() {
     );
 }
 
-/// A row whose facts are gone is a row whose file can never be previewed again, because the read
-/// that found nothing was held as the answer: the row and the card both ask the memo, and an
-/// emptiness held tells them nothing more is coming until the app is restarted (see
-/// `audio_track::remember`).
+/// Unprobed rows fall back to extension + size; a read that found nothing is never memoized:
+/// `probed` returns `Probed::NotAsked` both before any read and after a failed one, so the next
+/// sweep re-asks. Once `remember` stores a `Track`, `playlist_row` switches to `facts_of`.
+/// XREF: `src/readers/audio_track.rs::{Probed, probed, remember}`, `src/text/pin_chrome/playlist.rs::playlist_row`.
 #[test]
 fn a_row_of_a_file_no_read_could_answer_for_says_what_the_folder_says_and_takes_the_facts_a_read_lands(
 ) {
@@ -352,8 +359,8 @@ fn a_row_of_a_file_no_read_could_answer_for_says_what_the_folder_says_and_takes_
         "a row nothing read is the extension and its size"
     );
 
-    // The sweep's read of this file answers with nothing — the case a FLAC takes where nothing in
-    // this process decodes it — and the next sweep is owed the file again.
+    // No `Track` memoized: `Probed::NotAsked` covers both "not asked" and "a read found nothing
+    // usable" (see `src/readers/audio_track.rs::Probed`), so the row stays on extension + size.
     assert_eq!(
         audio_track::probed(&probed),
         audio_track::Probed::NotAsked,
@@ -365,7 +372,7 @@ fn a_row_of_a_file_no_read_could_answer_for_says_what_the_folder_says_and_takes_
         "and the row it did not answer for is the row it was"
     );
 
-    // The read the sweep after it takes lands, and the row is redrawn from it.
+    // `remember` stores the `Track`; the row now reads `audio_preview::facts_of` + clock.
     audio_track::remember(
         &probed,
         Track {
@@ -384,9 +391,9 @@ fn a_row_of_a_file_no_read_could_answer_for_says_what_the_folder_says_and_takes_
     );
 }
 
-/// A name with room is a name that never moves; one without travels the width it overruns by, at
-/// the advance of its own font — and a row with no room at all is a row with no travel to give,
-/// because there is nothing a marquee could show of it.
+/// `name_travel(name, room, scale)` returns `Some((travel, advance))` only when
+/// `travel = measured_width - room > 0`: `advance = (measured_width / char_count).max(1)` px
+/// (average per char, not the font's nominal advance); `None` when `room <= 0`, `name` empty, or it fits.
 #[test]
 fn a_name_too_wide_for_its_row_has_a_travel() {
     let (travel, advance) = name_travel("a mixdown of a very long name indeed", 60, SCALE)
@@ -402,9 +409,9 @@ fn a_name_too_wide_for_its_row_has_a_travel() {
     assert_eq!(name_travel("short", 0, SCALE), None);
 }
 
-/// The band is painted opaque the whole of its box down, which is what makes a press on it the
-/// pin's rather than the listing's behind it, and the row the pin is showing carries the accent
-/// stripe at its own left edge.
+/// `paint_playlist` seals every pixel in its box to alpha 255 (GOTCHA: a layered window is
+/// hit-tested by pixel alpha, so a transparent band pixel would fall through to the listing behind);
+/// the `PlaylistBand::showing` row carries an accent stripe at band-local x `0..STRIPE_PIXELS` (3 px).
 #[test]
 fn the_band_claims_its_whole_box_and_stripes_the_row_it_shows() {
     let palette = ChromePalette::current().expect("a theme to paint in");
@@ -435,7 +442,7 @@ fn the_band_claims_its_whole_box_and_stripes_the_row_it_shows() {
     let pixels =
         unsafe { std::slice::from_raw_parts(surface.bits(), (width * height * 4) as usize) };
 
-    // Every pixel of the band is a pixel the window claims, the row the pin is showing included.
+    // INVARIANT: alpha 255 on every band pixel; GDI runs leave alpha 0 and are sealed in `paint_playlist`.
     for y in 0..height as usize {
         for x in 0..width as usize {
             let alpha = pixels[(y * width as usize + x) * 4 + 3];
@@ -443,7 +450,8 @@ fn the_band_claims_its_whole_box_and_stripes_the_row_it_shows() {
         }
     }
 
-    // The stripe is the accent, at the second row's own left edge.
+    // Stripe pixel: x = 1 on row 1's first scanline; premultiplied BGRA at alpha 255, so bytes are
+    // `[accent.2, accent.1, accent.0]` (B, G, R).
     let second_top = layout.rows_top + layout.row_height;
     let stripe = pixels[(second_top as usize * width as usize + 1) * 4..][..3].to_vec();
     assert_eq!(
@@ -453,8 +461,9 @@ fn the_band_claims_its_whole_box_and_stripes_the_row_it_shows() {
     );
 }
 
-/// A thumb dragged down the track is the scroll that row means, and the two are one arithmetic: a bar
-/// drawn from one and answered by the other would drift out from under the hand that is carrying it.
+/// `playlist_scroll_at` is the rounded inverse of `playlist_thumb`: `(carried * max + travel / 2) /
+/// travel` with `carried = (top - rows_top).clamp(0, travel)`; 0 when `travel <= 0` or `max == 0`.
+/// CONTRACT: `scroll -> thumb top -> scroll` round trip lands within 1 row across the whole travel.
 #[test]
 fn a_thumb_dragged_down_the_track_is_the_scroll_it_means() {
     let layout = playlist_layout(400, 240, SCALE, 40);
@@ -472,8 +481,7 @@ fn a_thumb_dragged_down_the_track_is_the_scroll_it_means() {
         "and the bottom of it is the last"
     );
 
-    // The two are inverses over the whole of the travel: where the bar draws the thumb is the row a
-    // drag to that place comes back to.
+    // Round trip over 21 samples 0..=max: integer division/rounding allows at most 1 row of drift.
     for step in 0..=20 {
         let scrolled = max * step / 20;
         let (top, _) = playlist_thumb(&layout, scrolled, 40);
@@ -486,9 +494,9 @@ fn a_thumb_dragged_down_the_track_is_the_scroll_it_means() {
     }
 }
 
-/// A press on the bar takes hold of the part of the thumb it landed on, and of the middle of it where
-/// it landed on the track: a thumb that jumped to put its top under the hand is a list that jumped
-/// the moment it was touched.
+/// `playlist_thumb_grab`: `y - thumb_top` when `y` is inside `thumb_top..thumb_bottom`, else the
+/// thumb's midpoint `(bottom - top) / 2` — a track press re-centres the thumb on the pointer while
+/// keeping the grabbed offset, so the list does not jump the moment it is touched.
 #[test]
 fn a_press_on_the_bar_takes_hold_of_the_thumb_it_found() {
     let layout = playlist_layout(400, 240, SCALE, 40);
@@ -505,8 +513,9 @@ fn a_press_on_the_bar_takes_hold_of_the_thumb_it_found() {
         "and a press on the track above it took the middle"
     );
 
-    // And the bar is grabbed by the room it is the mark in rather than by its own four pixels: from
-    // the length's last column to the window's own right edge, and nowhere left of that.
+    // `playlist_track_holds` = `track.is_some()` && `x in [clock_right - 1, width)` &&
+    // `y in [rows_top, rows_bottom)`: the hit zone covers `clock_right - 1` (last clock column),
+    // the gap, the 4 px bar and `TRACK_MARGIN_PIXELS` (2).
     let (left, right) = layout.track.expect("a band that scrolls has a track");
     assert!(playlist_track_holds(&layout, right - 1, layout.rows_top));
     assert!(
@@ -528,12 +537,13 @@ fn a_press_on_the_bar_takes_hold_of_the_thumb_it_found() {
     );
 }
 
-/// The arrows step the highlight a row at a time inside the band and hold at both ends: a step off
-/// the top does not come back on at the bottom, and the first press with nothing picked starts on
-/// the row the sound on screen is on, or on the band's first row in sight where it has none.
+/// `playlist_step_pick(picked, showing, scroll, rows, visible, direction, to_the_end=false)`:
+/// `from = picked.or(showing).unwrap_or(scroll).min(rows - 1)`; `picked` steps by `direction`
+/// clamped to `0..=rows - 1` (no wrap); `scroll` keeps the pick in sight:
+/// `scroll.min(picked).max((picked + 1).saturating_sub(visible.max(1)))`. `rows == 0` -> `None`.
 #[test]
 fn the_arrows_step_a_row_and_hold_at_either_end() {
-    // Nothing picked and nothing playing: the first press starts where the band is looking.
+    // Nothing picked, nothing showing: `from = scroll` (0).
     assert_eq!(
         playlist_step_pick(None, None, 0, 40, 5, -1, false),
         Some((0, 0))
@@ -543,8 +553,8 @@ fn the_arrows_step_a_row_and_hold_at_either_end() {
         Some((1, 0))
     );
 
-    // A first press on a pin that is playing starts on the sound's own row and carries the band to
-    // it: the row it steps from is one the band has scrolled to rather than one it can see.
+    // Nothing picked, `showing = Some(7)`: `from = 7`, so the step starts at the sound's own row and
+    // scroll follows it (`picked + 1 - visible` = 4 or 2).
     assert_eq!(
         playlist_step_pick(None, Some(7), 0, 40, 5, 1, false),
         Some((8, 4))
@@ -554,7 +564,7 @@ fn the_arrows_step_a_row_and_hold_at_either_end() {
         Some((6, 2))
     );
 
-    // Either end holds rather than wraps.
+    // Both ends clamp instead of wrapping (0 stays 0; last stays last at `scroll_max`).
     assert_eq!(
         playlist_step_pick(Some(0), None, 0, 40, 5, -1, false),
         Some((0, 0))
@@ -564,12 +574,13 @@ fn the_arrows_step_a_row_and_hold_at_either_end() {
         Some((39, 35))
     );
 
-    // And a band of no rows has no row to step to.
+    // `rows == 0`: `checked_sub(1)` returns `None` (no row to pick).
     assert_eq!(playlist_step_pick(None, None, 0, 0, 5, 1, false), None);
 }
 
-/// `Home` and `End` are the band's two ends rather than the two rows beside the hand: the first row
-/// and the last is what they ask for, from wherever the pick stands (see `pin_playlist::jump_the_pick`).
+/// `to_the_end = true` (`Home`/`End` via `src/ui/preview_window/pin_playlist.rs::jump_the_pick`):
+/// `direction >= 0` jumps to `rows - 1` (End), `direction < 0` to 0 (Home), from any pick/scroll;
+/// scroll becomes `scroll_max` on End and 0 on Home; `rows == 0` -> `None`.
 #[test]
 fn the_ends_of_the_band_are_its_first_row_and_its_last() {
     let (rows, visible) = (40usize, 5usize);
@@ -604,14 +615,15 @@ fn the_ends_of_the_band_are_its_first_row_and_its_last() {
     );
 }
 
-/// A highlight stepped out of the rows in sight is carried back into them by the scroll, which is
-/// the band's own unit: a whole row, so that no row is ever drawn half of one — and every row the
-/// arrows can land on is one the paint draws from the scroll they leave.
+/// INVARIANT after any step: `scroll <= picked < scroll + visible.max(1)` (scroll is in whole-row
+/// position units and only moves when the pick leaves `[scroll, scroll + visible)`), so the rows
+/// painted from the returned scroll always contain the picked row.
 #[test]
 fn a_stepped_row_is_scrolled_back_into_sight() {
     let (rows, visible) = (40usize, 5usize);
 
-    // Down out of the last row in sight, and up out of the first: the band follows it one row.
+    // Stepping down past the last visible row (row 4 at scroll 0, visible 5) scrolls by 1; stepping
+    // up past the first (row 1 at scroll 1) scrolls back to 0.
     assert_eq!(
         playlist_step_pick(Some(4), None, 0, rows, visible, 1, false),
         Some((5, 1))
@@ -621,7 +633,7 @@ fn a_stepped_row_is_scrolled_back_into_sight() {
         Some((0, 0))
     );
 
-    // The last row of the list is the last row the band can scroll to, and the first is its first.
+    // Last row of the list: scroll clamps to `rows - visible` (35).
     let last = rows - 1;
     assert_eq!(
         playlist_step_pick(
@@ -636,13 +648,13 @@ fn a_stepped_row_is_scrolled_back_into_sight() {
         Some((last, last + 1 - visible))
     );
 
-    // A step inside the rows in sight moves nothing of the scroll.
+    // A step inside `[scroll, scroll + visible)` leaves scroll untouched.
     assert_eq!(
         playlist_step_pick(Some(5), None, 2, rows, visible, 1, false),
         Some((6, 2))
     );
 
-    // And whatever the row it lands on, it is one of the rows the paint draws.
+    // Sweep every pick and both directions: the invariant holds for all.
     for picked in 0..rows {
         for direction in [-1, 1] {
             let (to, scroll) =
@@ -656,10 +668,12 @@ fn a_stepped_row_is_scrolled_back_into_sight() {
     }
 }
 
-/// Both rows of a band are drawn at the one size: the second row is the first row's own painting,
-/// name and facts line alike. Two painters share one surface's DC and the face each remembers is
-/// only its own — the second row is where a face the other left behind shows (see
-/// `RunPainter::forget_the_face`).
+/// Two identical 400x150 rows (name, facts, clock) paint byte-for-byte identically.
+/// GOTCHA: `paint_playlist` keeps two `RunPainter`s (`painter` at band scale, `small_painter` at
+/// `facts_scale`) on the same surface DC; each caches its last `TextStyleKey` selection (and owns its
+/// own HFONTs), so a row must end with both `RunPainter::forget_the_face()` calls
+/// (`src/text/text_paint.rs::RunPainter::forget_the_face`) or row 2 is drawn in the face the other
+/// painter left selected.
 #[test]
 fn a_row_is_drawn_exactly_as_the_row_above_it() {
     let palette = ChromePalette::current().expect("a theme to paint in");
@@ -669,8 +683,8 @@ fn a_row_is_drawn_exactly_as_the_row_above_it() {
     assert_eq!(layout.visible, 2, "two rows in the room of two");
     let name = "a name of the one length";
     let mut rows = [a_row(name), a_row(name)];
-    // A length as well, so that the row's right column is drawn in the same test: it is the one run
-    // of a row that is set at the body level rather than at either of the two above it.
+    // Clock set too: the one run drawn at full-scale body size (`facts_style()` on `painter`, 13 px),
+    // unlike `NAME_LEVEL` (15 px) and the facts runs at `facts_scale` (12 px).
     for row in &mut rows {
         row.clock = Some("1:02:03".to_string());
     }
@@ -710,10 +724,12 @@ fn a_row_is_drawn_exactly_as_the_row_above_it() {
     );
 }
 
-/// The search field is a constant of the layout: it sits at the band's bottom whatever band it is
-/// given, and a band taller or shorter than another gives the rows above it what it took rather than
-/// stretching the field. A field that moved with the band would be a field the hand had to find again
-/// on every drag of the height.
+/// Pill height is fixed `SEARCH_PIXELS` (24 px) and anchored to the band bottom:
+/// `search_top = search_field_top(height, scale) = (height - pad - search).max(pad.min(height))`,
+/// `search_bottom = (search_top + search).min(rows_bottom).max(search_top)`. Rows take the room
+/// (`rows_top..rows_bottom` = `pad..height - pad`); `search_left = pad.min(width)` and
+/// `rows_top = pad.min(height)` (both `pad` here); a taller band only grows the rows. Pill rows
+/// clear the bottom resize strip (`playlist_edge_at` -> `None`).
 #[test]
 fn the_search_field_sits_at_the_bands_bottom_whatever_its_height() {
     let tall = playlist_layout(400, 400, SCALE, 40);
@@ -759,8 +775,7 @@ fn the_search_field_sits_at_the_bands_bottom_whatever_its_height() {
         "the field is anchored to the band's bottom rather than to its top"
     );
 
-    // The rows are the room the field leaves: every pixel a band is dragged taller is a pixel the
-    // rows above the field are taller by.
+    // Rows band = `pad..height - pad`: every extra pixel of band height is an extra pixel of rows.
     let rows = |layout: &PlaylistLayout| layout.rows_bottom - layout.rows_top;
     assert_eq!(
         rows(&tall) - rows(&short),
@@ -768,9 +783,8 @@ fn the_search_field_sits_at_the_bands_bottom_whatever_its_height() {
         "a band dragged a hundred and sixty pixels taller gives the rows that many"
     );
 
-    // A band too short for even one row still has its field: the rows are nothing and the field is
-    // the field.
-    // The field and one pad above and below it, and not a pixel more.
+    // Squeezed band = `pill height + 2 * pad` (24 + 10 + 10 = 44): `visible == 0` but the pill keeps
+    // its full height.
     let squeezed = playlist_layout(400, height + 2 * short.rows_top, SCALE, 40);
     assert_eq!(squeezed.visible, 0, "no row fits above the field there");
     assert_eq!(
@@ -779,8 +793,8 @@ fn the_search_field_sits_at_the_bands_bottom_whatever_its_height() {
         "and the field it draws is the one every other band draws"
     );
 
-    // The bottom of the band is the window's own drag handle, and the field is held clear of it: a
-    // press on the field is a caret and never a height being pulled.
+    // Bottom resize strip = window rows `top + band - edge..top + band` (edge 6 < pad 10): every pill
+    // row (`search_top..search_bottom`) is clear of it, so `playlist_edge_at` returns `None` there.
     let top = 300;
     let band = squeezed.search_bottom + squeezed.rows_top;
     for y in squeezed.search_top..squeezed.search_bottom {
@@ -797,17 +811,17 @@ fn the_search_field_sits_at_the_bands_bottom_whatever_its_height() {
     );
 }
 
-/// **The search field floats over the last rows of the list.** A band is a list to its own bottom pad:
-/// the rows reach it, and the pill is drawn over the last of them while it is in sight — a field that
-/// held a strip of the band back from the rows is a band that ends in a row of nothing.
-///
-/// What is drawn under the last whole row is a row peeking only where the band is not a whole number of
-/// rows: a band snapped to its rows (see `snapped_playlist_height`) has none at all.
+/// `rows_bottom == height - pad` and `search_bottom == rows_bottom`: the pill floats over the last
+/// visible rows instead of reserving a strip. A band not snapped to whole rows
+/// (`snapped_playlist_height` rounds `room = height - 2*pad` to the nearest row, min 1) leaves
+/// `0 < rows_bottom - rows_top - visible*row_height < row_height` for the peek row; a snapped band
+/// ends exactly on its last whole row + pad.
 #[test]
 fn the_field_floats_over_the_rows_and_they_reach_the_bands_own_pad() {
     let pad = 10;
     let row = playlist_row_height(SCALE);
-    // A band a row and a half tall: four whole rows, and a row peeking under them.
+    // Unsnapped height = `2*pad + 4*row + row/2` (218): `visible == 4` and a 22 px peek remains
+    // below row 3.
     let unsnapped = 2 * pad + 4 * row + row / 2;
     let layout = playlist_layout(400, unsnapped, SCALE, 40);
 
@@ -826,8 +840,7 @@ fn the_field_floats_over_the_rows_and_they_reach_the_bands_own_pad() {
         "the pill is drawn over the last rows the list draws rather than over a row of page"
     );
 
-    // A band snapped to whole rows has nothing left under the last of them, and the field over the last
-    // row of the list rather than a row of page.
+    // Snapped to 4 whole rows: `rows_top + visible*row_height + pad == snapped`; no peek remains.
     let snapped = snapped_playlist_height(unsnapped - 3, SCALE);
     let layout = playlist_layout(400, snapped, SCALE, 40);
     assert_eq!(
@@ -841,8 +854,10 @@ fn the_field_floats_over_the_rows_and_they_reach_the_bands_own_pad() {
     );
 }
 
-/// A point of the field is the field's, from the pad it begins at to the pad it ends short of — and a
-/// point above it is the rows', which is what keeps a press on a row off the field.
+/// `search_field_holds` = `x in [search_left, search_right)` && `y in [search_top, search_bottom)`
+/// (half-open; `search_left = pad`, `search_right = width - pad`). Left of `search_left` is rows,
+/// right of `search_right - 1` is the scrollbar hit zone, above `search_top` is rows, and
+/// `y == search_bottom` is outside.
 #[test]
 fn a_point_of_the_field_is_the_fields_and_the_rows_above_it_are_not() {
     let layout = playlist_layout(400, 240, SCALE, 40);
@@ -866,10 +881,12 @@ fn a_point_of_the_field_is_the_fields_and_the_rows_above_it_are_not() {
     assert!(!search_field_holds(&layout, 200, bottom));
 }
 
-/// **The clear button is the field's right-hand mark and the query stops before it.** The pill is a
-/// field and a control in one, so the × that puts the query back to nothing is held the same pad off
-/// the right edge that the magnifier keeps off the left, and the last column the query may reach is
-/// the gap before it — a press on the × clears the field, and a press in the text sets a caret in it.
+/// Clear × geometry: `search_close_right = search_right - search_pad` (the same pad the mark keeps
+/// off `search_left`), `search_close_left = search_close_right - SEARCH_CLOSE_PIXELS`,
+/// `search_text_right = (search_close_left - mark_gap).max(search_text_left)`.
+/// `search_close_holds` widens the × hit zone to `[search_close_left, search_right)` inside the pill;
+/// `src/ui/preview_window/pin_playlist.rs::press` calls `clear_the_query` there and places a caret
+/// from `search_index_at` elsewhere in the field.
 #[test]
 fn the_clear_button_stands_at_the_fields_right_and_the_query_stops_before_it() {
     let layout = playlist_layout(400, 240, SCALE, 0);
@@ -913,7 +930,9 @@ fn the_clear_button_stands_at_the_fields_right_and_the_query_stops_before_it() {
     );
 }
 
-/// A paint of a band of no rows, so that the field's own pixels are the only ones inside its box.
+/// Paint a 400x240 band with `rows = []` and `search = Some(search)`; returns the surface and the
+/// pill box `(search_left..search_right, search_top..search_bottom)`. Inside the box only the pill
+/// is painted (band page + top hairline are outside it).
 fn a_band_of_the_field(search: PlaylistSearch) -> (DibSurface, RECT) {
     let palette = ChromePalette::current().expect("a theme to paint in");
     let (width, height) = (400u32, 240u32);
@@ -950,14 +969,14 @@ fn a_band_of_the_field(search: PlaylistSearch) -> (DibSurface, RECT) {
     (surface, box_)
 }
 
-/// The field draws the placeholder where the query is nothing, the query where it is something, and
-/// the caret only while it has the focus — and every pixel of it is opaque, because the band is and a
-/// layered window is hit-tested by the shape of its pixels.
+/// `paint_search`: placeholder (`pin.playlist.search`) when `text.is_empty()`, query runs otherwise;
+/// caret only when `focused && caret_lit`. Every pixel inside the pill box must be alpha 255
+/// (GOTCHA: layered windows are hit-tested by pixel alpha; GDI runs are sealed in `paint_playlist`).
 #[test]
 fn the_field_draws_its_placeholder_its_query_and_its_caret() {
     let palette = ChromePalette::current().expect("a theme to paint in");
     let page = palette.background;
-    // The field's own fill: what a field with nothing in it draws and nothing else does.
+    // Pill plate = `blend(page, foreground, SEARCH_INK)` (0.07); what the empty pill is filled with.
     let fill = text_paint::blend(page, palette.foreground, 0.07);
 
     let pixels_of = |surface: &DibSurface| unsafe {
@@ -970,7 +989,7 @@ fn the_field_draws_its_placeholder_its_query_and_its_caret() {
         let at = (y as usize * width + x as usize) * 4;
         [pixels[at + 2], pixels[at + 1], pixels[at]]
     };
-    // How much of the field was inked by something that is neither its own fill nor the page under it.
+    // Count pixels inside `box_` that are neither band page nor pill plate (placeholder/caret/query ink).
     let inked = |surface: &DibSurface, box_: RECT| {
         let pixels = pixels_of(surface);
         let width = surface.width as usize;
@@ -1009,8 +1028,8 @@ fn the_field_draws_its_placeholder_its_query_and_its_caret() {
         inked(&focused, box_) > placeholder,
         "a focused field draws a caret the unfocused one has none of"
     );
-    // The caret is a bar rather than a mark: it inks a column of the field's text down the whole
-    // height of a run, which is what tells it from the placeholder's glyphs beside it.
+    // Caret is a vertical bar: count columns with >= 10 inked pixels (the caret is ~12 px tall;
+    // placeholder glyphs beside it never fill a column that far).
     let pixels = pixels_of(&focused);
     let column = (box_.left..box_.right)
         .filter(|x| {
@@ -1055,8 +1074,10 @@ fn the_field_draws_its_placeholder_its_query_and_its_caret() {
     }
 }
 
-/// The place a press on the field names: before the first character at its own left edge, after the
-/// last at its right — the two ends of a query of any length.
+/// `search_index_at`: measures `text` in `facts_style()` at `facts_scale(scale)` into prefix columns,
+/// maps column `x` via `find_bar::index_at_column` from `search_text_left` to a char index, then
+/// converts to a byte offset (`text.char_indices().nth(i)`, past-end -> `text.len()`).
+/// `search_left` -> 0; `search_right` -> `text.len()`.
 #[test]
 fn a_press_on_the_field_names_a_place_in_the_query() {
     let layout = playlist_layout(400, 240, SCALE, 0);
@@ -1078,8 +1099,9 @@ fn a_press_on_the_field_names_a_place_in_the_query() {
     );
 }
 
-/// The rows a query lets through are a case-insensitive substring of the file's own name and never a
-/// word of its facts line: a hand looking for a track is naming a track, not a format or a rate.
+/// `playlist_shown`: `needle = query.trim().to_lowercase()`; empty -> all indices; else
+/// `row.name.to_lowercase().contains(&needle)` in input order. Matches `name` only — never `facts`
+/// or `clock` (format, size and rate are not searchable).
 #[test]
 fn the_query_lets_through_the_names_that_hold_it_and_keeps_their_order() {
     let rows = [
@@ -1128,8 +1150,9 @@ fn the_query_lets_through_the_names_that_hold_it_and_keeps_their_order() {
     assert!(names("nothing here").is_empty());
 }
 
-/// What a field's pixel is, read back out of the surface in the order the palette keeps its colours:
-/// the page under it where nothing was drawn, or the ink that was.
+/// Read the surface back as `[r, g, b]` per pixel (source is premultiplied BGRA, `width * 4` stride;
+/// alpha dropped) so results compare directly with `ChromePalette`/`text_paint::blend` arrays.
+/// UNIT: channel order R, G, B; rows top-down.
 fn field_pixels(surface: &DibSurface) -> Vec<[u8; 3]> {
     let width = surface.width as usize;
     let pixels =
@@ -1143,9 +1166,9 @@ fn field_pixels(surface: &DibSurface) -> Vec<[u8; 3]> {
         .collect()
 }
 
-/// The field is a **pill**: the plate it is filled with is rounded to half its height, so the four
-/// pixels in its corners are the band's page rather than the plate, and the two in the middle of its
-/// sides are the plate. A square box of the same colour would be the one shape this is not.
+/// Pill = `fill_round_rect` + `stroke_round_rect` with radius `pill_height / 2` (full capsule):
+/// box corners stay band page, the mid-left/right pixel carries the `palette.hover(SEARCH_EDGE_INK)`
+/// stroke and the next pixel inward is the `plate`. A square box would differ at the corners.
 #[test]
 fn the_field_is_a_pill_rather_than_a_box() {
     let palette = ChromePalette::current().expect("a theme to paint in");
@@ -1167,8 +1190,7 @@ fn the_field_is_a_pill_rather_than_a_box() {
         corner != page && corner != plate
     };
 
-    // The corners are off the pill, so what is there is the band's page and not the plate: the radius
-    // takes the corner of the box the layout gave it.
+    // Radius = half pill height: the box corners fall outside the rounded rect and stay band page.
     assert_eq!(
         at(box_.left, box_.top),
         page,
@@ -1180,8 +1202,8 @@ fn the_field_is_a_pill_rather_than_a_box() {
         "and so is the bottom-right one"
     );
 
-    // The middle of each side is inside it, which is the same box read where the pill is whole: the
-    // pill's own edge carries its hairline there and the pixel past it is the plate.
+    // Mid-height: `left` / `right - 1` are the pill's stroke (`SEARCH_EDGE_INK`); one pixel inward
+    // is the plate.
     let middle = (box_.top + box_.bottom) / 2;
     assert_ne!(
         at(box_.left, middle),
@@ -1204,16 +1226,17 @@ fn the_field_is_a_pill_rather_than_a_box() {
         "and the pixel inside that edge is the plate"
     );
 
-    // The corner is the page and the pixel a row in from it is on the curve rather than on the
-    // plate, which is what a radius of half the height does to the box the layout gave the field.
+    // `(left + 2, top + 1)` lies on the rounded corner (neither page nor plate): the outline is a
+    // curve, not a square box.
     assert!(
         !corner_ink(box_.left + 2, box_.top + 1),
         "the pill's own edge is a curve, not a stair of whole pixels"
     );
 }
 
-/// The mark is a magnifier at the pill's left — a ring and a handle, in the muted ink, inside the
-/// square the layout kept for it — and the query is set after it rather than over it.
+/// `paint_search_mark`: ring + 45-degree handle in `muted` ink inside the square starting at
+/// `search_mark` (`scaled(SEARCH_MARK_PIXELS)` = 11 px); `search_text_left = search_mark + mark +
+/// mark_gap` (17 px at 96 DPI), so the query starts past the mark and never overlaps it.
 #[test]
 fn the_field_draws_its_mark_at_its_left_and_sets_the_query_after_it() {
     let palette = ChromePalette::current().expect("a theme to paint in");
@@ -1241,21 +1264,20 @@ fn the_field_draws_its_mark_at_its_left_and_sets_the_query_after_it() {
             .count()
     };
 
-    // The mark's own square is the one the layout names, and it is the square the mark is inked in.
+    // Inked count over `[search_mark, search_text_left)` (mark square + mark gap) must be > 0.
     let mark = layout.search_mark;
     let side = layout.search_text_left - mark;
     assert!(side > 0, "the query begins past the mark");
 
-    // The mark is a ring and a handle rather than a solid square of ink: the middle of its square is
-    // the hole of the ring, which carries the plate rather than the mark.
+    // Ring interior: a column inside `(search_mark + 1 .. search_text_left - 1)` whose 3 rows around
+    // the pill mid-line are all plate or page proves the ring has a hole, not solid ink.
     let centre = (box_.top + box_.bottom) / 2;
     assert!(
         inked(mark, layout.search_text_left) > 0,
         "the mark's square carries ink"
     );
 
-    // Its centre is the ring's hole, so the mark is a shape rather than a block: the hole's own
-    // pixels are the plate the pill was filled with.
+    // Same hole scan counted: proves the centre carries `plate`/`page`, not mark ink.
     let hole = (mark + 1..layout.search_text_left - 1)
         .filter(|x| {
             (centre - 1..=centre + 1).all(|y| {
@@ -1269,20 +1291,19 @@ fn the_field_draws_its_mark_at_its_left_and_sets_the_query_after_it() {
         "the mark's middle is a hole rather than a block of ink"
     );
 
-    // And the query begins at the column the layout kept for it, past the mark's own square: the
-    // field's text and the mark never share a pixel.
+    // `search_text_left = search_mark + scaled(SEARCH_MARK_PIXELS) + scaled(SEARCH_MARK_GAP_PIXELS)`
+    // (20 + 11 + 6 = 37) > `mark + side / 2` (28.5): text starts past the mark square and its midpoint.
     assert!(
         layout.search_text_left > mark + side / 2,
         "the query begins past the middle of the mark, not on it"
     );
 }
 
-/// The × at the field's right is drawn, and it is drawn in the muted ink the magnifier beside it is
-/// drawn in rather than in the query's own brightness — a control about the text is not text of its
-/// own, and the query is the one bright thing in the field.
-///
-/// The query is painted too, and the same question is asked of it: nothing of a query is inked under
-/// the ×, which is what the layout's own last column for it keeps.
+/// `draw_cross` is painted unconditionally in `muted` (`MUTED_INK` 0.45 over page), centred in
+/// `[search_close_left, search_close_right)` with stroke `(SEARCH_CLOSE_STROKE * scale).max(1)`,
+/// never in `palette.foreground` (the query ink). Query/placeholder runs stop at
+/// `search_text_right = (search_close_left - mark_gap).max(search_text_left)`, so no foreground
+/// query pixel lands under the × hit square.
 #[test]
 fn the_field_draws_its_clear_button_in_the_muted_ink_at_its_right() {
     let palette = ChromePalette::current().expect("a theme to paint in");
@@ -1294,7 +1315,8 @@ fn the_field_draws_its_clear_button_in_the_muted_ink_at_its_right() {
     let (left, right) = (layout.search_close_left, layout.search_close_right);
     assert!(right > left, "the field keeps a square for its ×");
 
-    // What the button's own square carries, over and above the plate the pill is filled with.
+    // Non-plate/non-page pixels inside `[search_close_left, search_close_right)` across the pill
+    // height, for a given query text.
     let button_ink = |text: &str| {
         let (surface, box_) = a_band_of_the_field(PlaylistSearch {
             text,
@@ -1324,8 +1346,8 @@ fn the_field_draws_its_clear_button_in_the_muted_ink_at_its_right() {
         "and the × is inked in the muted gray the magnifier beside it is drawn in"
     );
 
-    // The query is painted to the last column the layout gives it, and none of it reaches the button:
-    // the × is a control a hand presses rather than a mark drawn over the text beside it.
+    // Query text must not be inked in the × square: the run box ends at `search_text_right`
+    // (`close_left - mark_gap`), a gap short of the button.
     for at in button_ink("a query with room to spare in the field") {
         assert_ne!(
             at, palette.foreground,
@@ -1334,13 +1356,12 @@ fn the_field_draws_its_clear_button_in_the_muted_ink_at_its_right() {
     }
 }
 
-/// **A selection is washed between its two ends**, in the ink the find bar washes its own query with,
-/// and it is the field's only while the field holds the caret: a wash the keys have walked away from
-/// is a range nothing on the window acts on.
-///
-/// The query painted here is a run of spaces, so that the field's own plate is the only thing under the
-/// wash and the count below is the wash's and nothing else's — a glyph's antialiasing has no ink to
-/// land in a range of nothing.
+/// Selection wash = `blend(plate, foreground, SEARCH_SELECTION_WASH=0.25)` (same 0.25 fraction as
+/// `src/text/pin_chrome/find_bar.rs::FIND_BAR_SELECTION_WASH`, different base), drawn only while
+/// `search.focused` and `from != to` (char indices from `find_bar::char_index`, clamped to
+/// `cut.chars().count()`); fills columns `[text_left + columns[from], text_left + columns[to])`.
+/// Query is 5 spaces, so no glyph ink mixes with the wash: the test counts columns holding an exact
+/// `wash` pixel.
 #[test]
 fn a_selection_is_washed_between_its_two_ends() {
     let palette = ChromePalette::current().expect("a theme to paint in");
@@ -1348,8 +1369,7 @@ fn a_selection_is_washed_between_its_two_ends() {
     let plate = text_paint::blend(page, palette.foreground, 0.07);
     let wash = text_paint::blend(plate, palette.foreground, 0.25);
 
-    // The columns of the field a paint washes, which is what a selection is: the two ends name a range
-    // and the wash fills the columns between them rather than the run's whole box.
+    // Count columns of the painted band that contain at least one pixel equal to `wash`.
     let washed = |selection: Option<(usize, usize)>, focused: bool| {
         let (surface, _) = a_band_of_the_field(PlaylistSearch {
             text: "     ",
@@ -1394,13 +1414,11 @@ fn a_selection_is_washed_between_its_two_ends() {
     );
 }
 
-/// The caret is the size of the face the query is set in rather than the height of the line box: a
-/// bar taller than the characters it stands between reads as a column of the field, not as a place
-/// the next character lands.
-///
-/// The two fields painted here are one query with the caret in it and the same query without it, so
-/// every pixel they disagree on is the caret's — which is the exact question, a bar of an accent that
-/// is blended over the plate cannot be found by its own colour.
+/// Caret bar height = `cell = scaled(LEVEL_FONT_PIXELS[facts_style().level], facts_scale(scale)).max(1)`
+/// (12 px at 96 DPI: the query face's font size, not the line box), centered on the pill; width
+/// `scaled(CARET_PIXELS=1.5).max(1)`, `palette.accent` at 0.9 coverage.
+/// Test paints the same query focused (`caret_lit: true`) vs unfocused with matching `slide`; every
+/// differing pixel is the caret's (accent blended over plate cannot be matched by colour).
 #[test]
 fn the_caret_is_the_height_of_the_letter_it_stands_between() {
     let with = a_band_of_the_field(PlaylistSearch {
@@ -1426,7 +1444,7 @@ fn the_caret_is_the_height_of_the_letter_it_stands_between() {
     let width = with.width as usize;
     let height = with.height as usize;
 
-    // The tallest column the two disagree on, which is the caret's own.
+    // Height of the tallest differing column = the caret bar's pixel height.
     let column = (0..width)
         .map(|x| {
             (0..height)
@@ -1436,8 +1454,8 @@ fn the_caret_is_the_height_of_the_letter_it_stands_between() {
         .max()
         .unwrap_or_default();
 
-    // The face's own pixels, which is what a caret between characters is as tall as — the line box
-    // the query is laid out in is taller than that, and a bar drawn its height stands in the leading.
+    // Test bound `cell = scaled(LEVEL_FONT_PIXELS[level], SCALE)` = 13 px (`level = BODY_LEVEL 0`,
+    // `LEVEL_FONT_PIXELS[0] = 13`); the painted caret cell is 12 px at `facts_scale`, hence `cell/2..=cell`.
     let level = facts_style().level as usize;
     let cell = text_paint::scaled(text_paint::LEVEL_FONT_PIXELS[level], SCALE) as usize;
 
@@ -1452,10 +1470,9 @@ fn the_caret_is_the_height_of_the_letter_it_stands_between() {
     );
 }
 
-/// **The caret is drawn blinking rather than always**: a field holding it is painted with its bar for one
-/// half of a blink and without it for the other, and the half without it is the field as it is when
-/// nothing holds the caret at all — a bar that never went dark would be a mark of the field rather than a
-/// caret in it.
+/// Caret is drawn only when `focused && caret_lit` (`paint_search`); query/placeholder/selection are
+/// unaffected by `caret_lit`. `focused = true, caret_lit = false` must equal the unfocused field
+/// pixel-for-pixel.
 #[test]
 fn the_caret_is_drawn_only_in_the_half_of_its_blink_it_is_lit_in() {
     let paint = |focused: bool, caret_lit: bool| {
@@ -1486,9 +1503,8 @@ fn the_caret_is_drawn_only_in_the_half_of_its_blink_it_is_lit_in() {
     );
 }
 
-/// **The field is shorter than a row.** It is a control a hand reaches for in a list, not a bar the
-/// band is built around: a pill the height of a row is a pill that reads as a row of the list, and
-/// the rows above it are what the band is for.
+/// Pill height `SEARCH_PIXELS` (24 px) < `ROW_PIXELS` (44 px) and > half a row at 96 DPI: the pill
+/// is a control floating over the list, not a row-sized element.
 #[test]
 fn the_field_is_shorter_than_a_row_of_the_list() {
     let layout = playlist_layout(400, 400, SCALE, 40);
@@ -1505,10 +1521,11 @@ fn the_field_is_shorter_than_a_row_of_the_list() {
     );
 }
 
-/// **The pill's border runs the whole length of the one straight part of its top and bottom**, and
-/// the query inside it never paints over either: the row a run of text is handed is the pill's own
-/// inside, a hairline short of its edge, and the two rows of the border are the fill's last and the
-/// stroke's first.
+/// Pill outline = 1 px (scaled `SEARCH_EDGE_PIXELS`) `stroke_round_rect` on rows `field.top` and
+/// `field.bottom - 1`; the query/placeholder run box is inset by `edge` top/bottom (`run.top >=
+/// field.top + edge`, `run.bottom <= field.bottom - edge`) so GDI's opaque run fill never repaints
+/// the border. Test scans the straight span `search_left + ceil(radius) .. search_right - ceil(radius)`
+/// (radius = pill height / 2) on both border rows for any non-plate ink.
 #[test]
 fn the_field_border_runs_the_whole_straight_part_of_the_pill() {
     let palette = ChromePalette::current().expect("a theme to paint in");
@@ -1551,9 +1568,11 @@ fn the_field_border_runs_the_whole_straight_part_of_the_pill() {
     }
 }
 
-/// **A press names a place in the query as it is drawn.** The query is set at the facts line's scale
-/// rather than at the band's own, so the columns a press is measured against are that face's: a press
-/// measured at the band's scale would name a character several of them away from the one under it.
+/// `search_index_at` measures through `search_index_at_with`, which scales by `facts_scale(scale)`
+/// at `facts_style()` (BODY_LEVEL 0, 12 px at 96 DPI), not the band's name/header faces — a press
+/// must be mapped in the columns the query is drawn in. Caller passes the band `scale`.
+/// The test calls it twice at `SCALE` (identical args -> equal result), checks the query cell (13 px
+/// level-0 table entry) < level-1 header cell (20 px), and a `search_left` press names 0.
 #[test]
 fn a_press_on_the_field_is_measured_at_the_size_the_query_is_drawn() {
     let layout = playlist_layout(400, 240, SCALE, 0);
@@ -1566,9 +1585,8 @@ fn a_press_on_the_field_is_measured_at_the_size_the_query_is_drawn() {
         "one press names one place in the query, whatever the band's own scale is"
     );
 
-    // The face the query is drawn in is narrower than the one the band draws its rows in, so the
-    // whole of a query fits in a field the band's own face would have cut: a press at the field's
-    // right edge is past the last of its characters rather than part way through them.
+    // Query face is `facts_style()` (BODY_LEVEL) at `facts_scale`: 13 px table entry vs 20 px at
+    // level 1; the painted cell is 12 px. (`search_index_at` applies `facts_scale` itself.)
     let cell_of_query = text_paint::scaled(
         text_paint::LEVEL_FONT_PIXELS[facts_style().level as usize],
         SCALE,
@@ -1589,12 +1607,12 @@ fn a_press_on_the_field_is_measured_at_the_size_the_query_is_drawn() {
     );
 }
 
-/// **The room under the last whole row is a row peeking rather than a band of empty page, and the pill
-/// is drawn over the rows rather than a strip being cut out of them.** A band is a list to its own
-/// bottom pad: a page under the last whole row is a band that reads as a list which ended above its own
-/// bottom, so the next row is drawn into the room and cut at the pad — and the field floats over the
-/// last rows while it is in sight, which is where a hand reaching for it finds it (see
-/// `snapped_playlist_height`, which is what keeps a band from being caught between two rows at all).
+/// Unsnapped band (400x230, 6 rows, visible 4): `rows_bottom - (rows_top + visible*row_height)` =
+/// 34 px; `paint_playlist` draws the next shown row into that room clipped at `rows_bottom`
+/// (`peek_floor`), so row ink appears in the leftover. With `slide = 0.0` the pill is parked below
+/// `search_bottom` and rows keep their ink inside the pill's band; with `slide = 1.0` the pill covers
+/// them (zero foreground pixels in its straight span). `snapped_playlist_height` rounds toggle/drag
+/// heights to whole rows; the leftover is nonzero only mid-drag or height-clamped short.
 #[test]
 fn the_room_under_the_last_row_is_a_row_peeking_and_the_pill_floats_over_the_rows() {
     let palette = ChromePalette::current().expect("a theme to paint in");
@@ -1612,7 +1630,7 @@ fn the_room_under_the_last_row_is_a_row_peeking_and_the_pill_floats_over_the_row
         .collect();
     let shown: Vec<usize> = (0..rows.len()).collect();
 
-    // A band caught most of a row past its last whole one, which is the shape the peek is for.
+    // 230 px band: 4 whole rows + 34 px leftover (0 < leftover < row_height 44).
     let (width, height) = (400u32, 230u32);
     let layout = playlist_layout(width as i32, height as i32, SCALE, rows.len());
     let leftover = layout.rows_bottom - (layout.rows_top + layout.visible * layout.row_height);
@@ -1656,8 +1674,8 @@ fn the_room_under_the_last_row_is_a_row_peeking_and_the_pill_floats_over_the_row
         field_pixels(&surface)
     };
 
-    // The room under the last whole row, in the columns a row's name is drawn in: a row's ink there is
-    // the row peeking, and a band of page is the empty row this is not.
+    // Foreground pixels in the leftover rows, inside `text_left..name_right`: proves the peek row is
+    // drawn (would be 0 for a band of empty page).
     let peeked = |pixels: &[[u8; 3]]| {
         let top = layout.rows_top + layout.visible * layout.row_height;
         (top..layout.rows_bottom)
@@ -1670,9 +1688,8 @@ fn the_room_under_the_last_row_is_a_row_peeking_and_the_pill_floats_over_the_row
         "the row under the last whole one is drawn into the room the band has left"
     );
 
-    // And the field is drawn over the rows: inside the pill's own straight part there is no row's ink
-    // while it is in sight, because the pill's plate is what a hand sees there — the row is under the
-    // field rather than cut away for it.
+    // Foreground pixels inside the pill's straight span: > 0 with the pill parked (`slide = 0.0`,
+    // rows untouched), == 0 with the pill in sight (`slide = 1.0`, plate covers the rows).
     let over_the_rows = |pixels: &[[u8; 3]]| {
         let radius = (layout.search_bottom - layout.search_top) as f32 / 2.0;
         ((layout.search_top)..layout.search_bottom)
@@ -1695,10 +1712,10 @@ fn the_room_under_the_last_row_is_a_row_peeking_and_the_pill_floats_over_the_row
     );
 }
 
-/// **The row a right-click named is washed a shade, and a shade under a pick.** The semi-highlight is
-/// what says which file the card's own menu is about, so it has to be a mark a hand can see and a mark
-/// it can tell from the pick on the row above it: the band blends the row by half of a pick's own lift
-/// rather than the same lift, and a row that is both stays a pick (see `PlaylistBand::named`).
+/// `paint_playlist` under-row wash: `picked -> palette.hover(ROW_WASH=0.10)`, else `named ->
+/// palette.hover(ROW_NAMED_WASH=0.05)` (half the pick lift), else page; picked wins when both match
+/// the same row. Reads a left-pad pixel column (x = 2, clear of text) at row top + 2.
+/// XREF: `src/text/pin_chrome/playlist.rs::PlaylistBand::named`.
 #[test]
 fn the_row_a_menu_named_is_washed_a_shade_and_under_a_pick() {
     let palette = ChromePalette::current().expect("a theme to paint in");
@@ -1707,9 +1724,8 @@ fn the_row_a_menu_named_is_washed_a_shade_and_under_a_pick() {
     assert_eq!(layout.visible, 5, "five rows in the room of five");
     let rows = [a_row("one"), a_row("two"), a_row("three")];
 
-    // The page, the shade a named row is washed, and the wash a picked row takes: three answers about
-    // the same three rows, drawn one after the other so that the difference between them is the whole
-    // of what this test is asking.
+    // Sample row 1 (row 0 and row 2 stay page): `named` = wash with `named = Some(1)`, `picked` =
+    // wash with `picked = Some(1)`.
     let painted = |picked: Option<usize>, named: Option<usize>| {
         let surface = DibSurface::create(width, height).expect("a surface");
         paint_playlist(
@@ -1732,8 +1748,7 @@ fn the_row_a_menu_named_is_washed_a_shade_and_under_a_pick() {
         );
         let pixels =
             unsafe { std::slice::from_raw_parts(surface.bits(), (width * height * 4) as usize) };
-        // A column of the band's own pad, left of the text: what is read is the wash a row is drawn
-        // in, and nothing a name or a fact is set over.
+        // x = 2 (inside band pad, left of `text_left` = 19): reads the row wash only.
         let column = 2usize;
         let row = |index: usize| {
             let top = (layout.rows_top + index as i32 * layout.row_height) as usize + 2;

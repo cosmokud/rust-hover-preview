@@ -1,9 +1,7 @@
 use super::*;
 
-/// The bar as these tests ask for it: the room the clock before the track is given is the width
-/// of its own digits, and none of these tests is about the clock — so every call below reads the
-/// bar through the room a bar with no length in it would have, and the tests that are about the
-/// clock ask `clock_width` themselves.
+/// Test bar fixture: `clock` fixed to `clock_width(None, dpi)` (room for "--:--"), not the
+/// duration under test; clock tests build `BarShape` and call `clock_width` themselves.
 fn a_bar(width: i32, height: i32, dpi: u32, interactive: bool, animated: bool) -> BarShape {
     BarShape {
         width,
@@ -26,8 +24,8 @@ fn transport_layout(
     a_bar(width, height, dpi, interactive, animated).layout()
 }
 
-/// The same bar, with the button this app's own hold is on it: what a picture that plays carries
-/// (see `BarShape::controllable`).
+/// Test bar fixture for a picture that plays: `animated: true`, `interactive: false`,
+/// `controllable: true` (own hold button; `src/text/pin_chrome/transport.rs::BarShape::controllable`).
 fn picture_bar(width: i32, height: i32, dpi: u32) -> BarShape {
     BarShape {
         width,
@@ -67,10 +65,10 @@ fn volume_popup_layout(width: i32, strip_top: i32, strip_height: i32, dpi: u32) 
     super::volume_popup_layout(width, strip_top, strip_height, dpi, clock_width(None, dpi))
 }
 
-/// The popup the transport bar's own button opens, and the same panel hung from that button
-/// given directly, are one panel and not two: a sound's card opens the very same one from a
-/// button drawn on its own row, so a level that was placed one way there and another way on
-/// the bar would be a level that moves as the file it is playing changes.
+/// `volume_popup_layout` (strip-relative) and `volume_popup_from_button` (window-relative) must
+/// give identical panel/track rects — a sound card opens the same panel through
+/// `pinned_volume_panel`/`pinned_volume_button` (`src/ui/preview_window/pin_input.rs`), so
+/// placement must not drift.
 #[test]
 fn the_popup_hung_from_a_button_is_the_one_the_transport_bar_opens() {
     for (width, height, top) in [(600, 30, 0), (600, 40, 200), (320, 30, 55)] {
@@ -114,12 +112,11 @@ fn the_popup_hung_from_a_button_is_the_one_the_transport_bar_opens() {
             };
             assert_eq!(groove, hung, "{width}x{height} at dpi {dpi}");
 
-            // And the panel is still where it belongs: centered on the button it
-            // belongs to, above it, and inside the window it belongs to.
+            // Panel stays within `0..=width`.
             assert!(panel.panel.right <= width && panel.panel.left >= 0);
-            // And it floats above the button rather than over it — unless the window is too
-            // short for that, which is what the panel's own floor is for: a level that cannot
-            // be aimed at is worse than one drawn a little high.
+            // ORDER: panel above button (`bottom <= button.top`) unless `button.top - gap < panel_height`,
+            // where `popup_from_button`'s floor pins `panel.top == 0`.
+            // GOTCHA: the height assert compares a value captured from the same rect (dead check).
             let panel_height = panel.panel.bottom - panel.panel.top;
             assert!(
                 panel.panel.bottom <= button.top || panel.panel.top == 0,
@@ -139,8 +136,8 @@ fn a_clock_is_written_the_way_a_player_writes_one() {
     assert_eq!(clock_text(Some(62.0)), "1:02");
     assert_eq!(clock_text(Some(3723.0)), "1:02:03");
 
-    // A file whose container says nothing, and one whose length is nonsense, are the same
-    // answer: a bar with no length to draw a playhead against.
+    // CONTRACT: `clock_text` maps `None`, NaN and negative seconds to "--:--"; positive seconds
+    // round to whole seconds (`M:SS`, or `H:MM:SS` past an hour).
     assert_eq!(clock_text(None), "--:--");
     assert_eq!(clock_text(Some(f64::NAN)), "--:--");
     assert_eq!(clock_text(Some(-1.0)), "--:--");
@@ -150,9 +147,9 @@ fn a_clock_is_written_the_way_a_player_writes_one() {
 fn the_buttons_sit_against_the_right_edge_in_the_order_windows_has_them() {
     let buttons = button_boxes(600, 30, 96, true, false);
 
-    // The walk comes first in the run and the window's three after it, because the
-    // window's are the ones against the right edge and the walk hangs off them. The detach
-    // stands at the seam: the road out of being a pin, packed with the window's own.
+    // ORDER (`src/text/pin_chrome/caption.rs::caption_button_kinds`, maximizable=true,
+    // full_mode_offered=false): Previous, Next, OpenWith, OpenWithList, AlwaysOnTop, Detach,
+    // Minimize, Maximize, Close. Right-packed suffix; Detach sits at the window-control seam.
     assert_eq!(buttons.len(), 9);
     assert_eq!(buttons[0].kind, CaptionButton::Previous);
     assert_eq!(buttons[1].kind, CaptionButton::Next);
@@ -168,10 +165,8 @@ fn the_buttons_sit_against_the_right_edge_in_the_order_windows_has_them() {
     }
     assert_eq!(buttons[8].rect.right, 600);
 
-    // The window's three keep the widths and the places they have always had: 46 pixels
-    // each at 100%, packed to 600, which is what a hand has been reaching for on every
-    // window it has ever had — and the detach takes the slot the always-on-top gave up when
-    // it stopped being the leftmost of the window's own.
+    // Indices 5..=8 (Detach, Minimize, Maximize, Close): 46 px boxes at 96 dpi, lefts
+    // 416/462/508/554. Detach (416) took the slot AlwaysOnTop held before it was inserted.
     for (index, left) in [416, 462, 508, 554].into_iter().enumerate() {
         assert_eq!(
             buttons[index + 5].rect,
@@ -185,8 +180,7 @@ fn the_buttons_sit_against_the_right_edge_in_the_order_windows_has_them() {
         );
     }
 
-    // And the walk is the same width as the buttons beside it, laid end to end and
-    // touching the group rather than leaving a gap in it.
+    // OpenWithList (3) abuts AlwaysOnTop (4) with no gap; every caption box is 46 px wide.
     assert_eq!(buttons[3].rect.right, buttons[4].rect.left);
     for button in &buttons {
         assert_eq!(
@@ -196,7 +190,7 @@ fn the_buttons_sit_against_the_right_edge_in_the_order_windows_has_them() {
         );
     }
 
-    // And a point is on the button it looks like it is on, or on none of them.
+    // `button_at`: `Close` at `left + 1` hits; (1, 5) and (close.left + 1, 40) hit nothing.
     let close = buttons[8].rect;
     assert_eq!(
         button_at(close.left + 1, 5, 600, 30, 96, true, false),
@@ -219,18 +213,16 @@ fn a_transport_bar_is_taken_hold_of_where_it_was_pressed() {
         "the middle of the bar is half of it"
     );
 
-    // A press past either end is the end it is past, which is what keeps a drag from asking
-    // for a second of a file that is not there.
+    // CONTRACT: `transport_share_at` clamps to `0.0..=1.0` (x <= `bar.left` -> 0.0, x >=
+    // `bar.right` -> 1.0); a drag past an end cannot ask for an out-of-range second.
     assert_eq!(transport_share_at(0, 800, 30, 96, true, false), 0.0);
     assert_eq!(transport_share_at(800, 800, 30, 96, true, false), 1.0);
 }
 
-/// A thumb is drawn where the bar *draws* the playhead, and a press is read against the bar the
-/// *bar itself* is: the two layouts are the same arithmetic, so the share a press is turned into
-/// and the pixel the thumb lands on are one number read twice. A layout built from a different
-/// height than the one the bar is drawn at is not that, and it fails at the two ends and nowhere
-/// else — the middle of a wrongly-laid-out bar is the middle of the right one by accident, which
-/// is exactly why a bar that is right in the middle reads as right.
+/// CONTRACT: every column `x` in `bar.left..bar.right` round-trips through `transport_share_at`
+/// and the `paint_transport` thumb formula (`bar.left + round(bar_span * share)`). WHY: a
+/// layout built at another height re-derives play-button width and track bounds — it diverges
+/// at both ends while still agreeing at the centre.
 #[test]
 fn a_press_puts_the_thumb_under_the_hand_wherever_it_landed() {
     for (width, height, dpi) in [(800, 30, 96), (640, 40, 144), (480, 30, 96)] {
@@ -239,7 +231,7 @@ fn a_press_puts_the_thumb_under_the_hand_wherever_it_landed() {
 
         for x in layout.bar.left..layout.bar.right {
             let share = transport_share_at(x, width, height, dpi, true, false);
-            // Where `paint_transport` draws the thumb for that share.
+            // Mirrors `paint_transport`'s thumb row: `bar.left + round(bar_span(bar) * filled)`.
             let thumb = layout.bar.left + (f64::from(span) * share).round() as i32;
 
             assert_eq!(
@@ -249,8 +241,8 @@ fn a_press_puts_the_thumb_under_the_hand_wherever_it_landed() {
             );
         }
 
-        // And the last column of the track is the end of the file rather than a step short of it:
-        // a press there is the one place a hand means the file's last frame.
+        // Last column (`bar.right - 1`) maps to share 1.0 (`bar_span = right - left - 1`), not a step
+        // short: the last frame must be reachable there.
         assert_eq!(
             transport_share_at(layout.bar.right - 1, width, height, dpi, true, false),
             1.0,
@@ -259,17 +251,16 @@ fn a_press_puts_the_thumb_under_the_hand_wherever_it_landed() {
     }
 }
 
-/// The volume button is the last thing on the bar and it answers a press whatever the player
-/// behind the bar can be told: a level is this app's own, and FFmpeg's player takes one as well
-/// as the media engine does — by being started again at it.
+/// Volume is the far-end control on non-animated bars and answers presses regardless of
+/// `interactive` (`transport_part_at` checks `!animated && inside(layout.volume)` before the
+/// readout early-return; when `!animated`, `transport_layout` puts `volume` at `last`).
 #[test]
 fn the_volume_button_answers_on_a_bar_with_no_other_controls() {
     let live = transport_layout(800, 30, 96, true, false);
     let readout = transport_layout(800, 30, 96, false, false);
 
-    // It keeps its own box at the right edge of the strip, and it is the same box whether or
-    // not the bar carries a play button: a control that moved because the engine changed would
-    // be one a hand has to look for.
+    // INVARIANT: `live.volume == readout.volume` (`last` box independent of `interactive`);
+    // right edge is `width - scaled(10, scale)`, left of `total`.
     assert_eq!(live.volume, readout.volume);
     assert_eq!(
         live.volume.right,
@@ -293,22 +284,22 @@ fn the_volume_button_answers_on_a_bar_with_no_other_controls() {
         "and on a bar whose player cannot be told anything"
     );
 
-    // What the button did not take is not the track's: the room it occupies comes off the end
-    // the clocks were drawn at.
+    // ORDER: `bar.right <= total.left` and `total.right <= volume.left`.
     assert!(readout.total.right <= readout.volume.left);
     assert!(readout.bar.right <= readout.total.left);
 }
 
-/// The popup hangs over the button that opened it, inside the window it belongs to, and its
-/// groove is what the level is measured against: the bottom of it is nothing and the top of it
-/// is everything.
+/// Volume popup geometry: panel centered over its button inside the window, groove centered in
+/// the panel with knob-collar clearance; `volume_share_at` maps `track.bottom` -> 0.0 and
+/// `track.top` -> 1.0. UNIT: level share `0.0..=1.0`, bottom-up.
 #[test]
 fn a_volume_popup_is_placed_over_its_button_and_read_bottom_up() {
     let (width, strip_top, strip_height) = (800, 400, 30);
     let popup = volume_popup_layout(width, strip_top, strip_height, 96);
     let button = transport_layout(width, strip_height, 96, true, false).volume;
 
-    // Above the bar, centered on the button that opened it, and clear of the button itself.
+    // Panel center == button center; bottom == `strip_top + button.top - VOLUME_PANEL_GAP`;
+    // top >= 0; width == `VOLUME_PANEL_WIDTH`.
     assert_eq!(
         (popup.panel.left + popup.panel.right) / 2,
         (button.left + button.right) / 2,
@@ -325,9 +316,8 @@ fn a_volume_popup_is_placed_over_its_button_and_read_bottom_up() {
         "the panel is the width a level is drawn in"
     );
 
-    // The groove is inside the panel and centered in it, with the room the knob takes at either
-    // end: a level of everything is a knob that is still whole. The room is the knob's own
-    // radius, and it is asked for with the collar the knob is drawn with rather than tightly.
+    // Groove strictly inside panel and centered; ends inset by `VOLUME_PANEL_INSET` (14 logical
+    // px), asserted `>= collar = ceil(VOLUME_THUMB_RADIUS + VOLUME_COLLAR_PIXELS)` (10 at 96 dpi).
     assert!(popup.track.left > popup.panel.left && popup.track.right < popup.panel.right);
     assert_eq!(
         (popup.track.left + popup.track.right) / 2,
@@ -341,17 +331,15 @@ fn a_volume_popup_is_placed_over_its_button_and_read_bottom_up() {
         "the groove is held off each end of the panel by the knob and its collar"
     );
 
-    // And the panel is kept close around the knob: it is a strip of glass over somebody else's
-    // picture, so what it is wider than the knob and its collar by is a couple of pixels and no
-    // more, at either side and at both ends.
+    // Panel hugs the knob: `beside = (panel_width - 2 * collar) / 2` in `1..=4` px (2 at 96 dpi);
+    // top gap `ends` in `collar..=collar + 8` (14 at 96 dpi).
     let beside = (popup.panel.right - popup.panel.left - collar * 2) / 2;
     assert!(
         (1..=4).contains(&beside) && ends <= collar + 8,
         "the panel hugs the knob: {beside} beside it, {ends} past its ends"
     );
 
-    // A point on the groove is the share of the level it is at, and a point past either end is
-    // the end it is past.
+    // `volume_share_at`: bottom -> 0.0, top -> 1.0, midpoint ~0.5; off-track y clamps.
     assert_eq!(volume_share_at(popup.track.bottom, popup.track), 0.0);
     assert_eq!(volume_share_at(popup.track.top, popup.track), 1.0);
     let middle = (popup.track.top + popup.track.bottom) / 2;
@@ -359,16 +347,14 @@ fn a_volume_popup_is_placed_over_its_button_and_read_bottom_up() {
     assert_eq!(volume_share_at(0, popup.track), 1.0);
     assert_eq!(volume_share_at(strip_top + strip_height, popup.track), 0.0);
 
-    // And what is drawn at a level is drawn where it was read from: the knob of 100% is at the
-    // top of the groove, the knob of nothing is at the bottom, and the two are inside it.
+    // `volume_thumb_row`: 100% -> `track.top`, 0% -> `track.bottom`; 50% row < 25% row.
     assert_eq!(volume_thumb_row(popup.track, 100), popup.track.top);
     assert_eq!(volume_thumb_row(popup.track, 0), popup.track.bottom);
     assert!(volume_thumb_row(popup.track, 50) < volume_thumb_row(popup.track, 25));
 }
 
-/// The panel a volume button opens is centered on that button's own middle, at every scale
-/// the display runs at and every width the window is given: a hand aims at the button, and
-/// the level answers from the middle of it rather than off one edge of it.
+/// Panel centered on its button's midpoint and inside `0..=width` for the 96/144 dpi
+/// `volume_popup_layout` fixtures and two standalone button rects via `volume_popup_from_button`.
 #[test]
 fn a_volume_popup_is_centered_on_its_button() {
     for (width, height, strip_top, dpi) in [
@@ -386,8 +372,7 @@ fn a_volume_popup_is_centered_on_its_button() {
 
         let popup = volume_popup_layout(width, strip_top, height, dpi);
 
-        // The panel's middle is the button's middle, and the whole of the panel is
-        // inside the window it belongs to.
+        // Panel center == button center; panel within `0..=width`.
         assert_eq!(
             (popup.panel.left + popup.panel.right) / 2,
             (button.left + button.right) / 2,
@@ -399,8 +384,7 @@ fn a_volume_popup_is_centered_on_its_button() {
         );
     }
 
-    // And the same centering for a button drawn somewhere else — a sound's card is
-    // one such place — not only the transport bar's.
+    // Same contract for a standalone button box (the path a sound card's volume button takes).
     for (button, width, dpi) in [
         (
             RECT {
@@ -434,10 +418,9 @@ fn a_volume_popup_is_centered_on_its_button() {
     }
 }
 
-/// A window narrow beside the panel is not a popup drawn off the side of it: the panel is
-/// kept inside the window it belongs to, centered on the button when the window is wide
-/// enough and held at its edge when it is not, where the hand that opened it can still
-/// reach it.
+/// Narrow-window fixture (width 30 at 96 dpi, panel width 24): panel stays inside `0..=width`
+/// and non-empty, track inside the panel with `track.bottom > track.top`.
+/// GOTCHA: `popup_from_button` clamps `left` only — `width < panel_width` still overflows right.
 #[test]
 fn a_volume_popup_is_kept_inside_a_narrow_window() {
     let width = 30;
@@ -465,14 +448,16 @@ fn the_parts_of_a_transport_bar_are_hit_where_they_are_drawn() {
         Some(TransportPart::Seek)
     );
 
-    // Nothing is hit where nothing is drawn.
+    // (2, 2) is left padding before `play` (`scaled(10, scale)`): nothing drawn, `None`.
     assert_eq!(transport_part_at(2, 2, 800, 30, 96, true, false), None);
 }
 
-/// A bar whose player cannot be told anything is a read-out: FFmpeg's player reports no
-/// position, takes no pause, and can only be "seeked" by being ended and begun again at a
-/// second — so its bar carries no button and nothing to drag, and the two clocks begin where
-/// the strip does rather than after a control that is not there.
+/// Read-out bar fixture (`interactive: false, animated: false, controllable: false`): no button
+/// slot, clocks start at `scaled(10, scale)` padding, track is longer by the missing button, and
+/// `transport_part_at` returns `None` for the film-play slot and the track.
+/// GOTCHA: no production pin has this shape — `src/ui/preview_window/pin_model.rs::pin_transport_live`
+/// is true for `Video` and `NativeVideo`; animated pictures are `interactive: false`,
+/// `controllable: true`.
 #[test]
 fn a_bar_with_no_controls_has_none_to_press() {
     let dead = transport_layout(800, 30, 96, false, false);
@@ -485,15 +470,15 @@ fn a_bar_with_no_controls_has_none_to_press() {
         "a bar with a button begins after it"
     );
 
-    // The track is longer by the room the button does not take, so a playhead drawn against
-    // it is drawn against the same file rather than against a bar with a hole in it.
+    // Without the button slot the elapsed clock starts at padding and the track spans wider;
+    // shares still normalize over `bar_span(bar)` (`0.0..=1.0`), so the same file maps to any width.
     assert!(dead.bar.left < live.bar.left);
     assert!(
         dead.bar.right - dead.bar.left > live.bar.right - live.bar.left,
         "the space a button does not take is the track's"
     );
 
-    // And neither the button's place nor the track answers a press.
+    // Read-out: `None` at the film play center and dead track center; live bar answers `Play`.
     let play = (live.play.left + live.play.right) / 2;
     let bar = (dead.bar.left + dead.bar.right) / 2;
     assert_eq!(transport_part_at(play, 15, 800, 30, 96, false, false), None);
@@ -504,17 +489,15 @@ fn a_bar_with_no_controls_has_none_to_press() {
     );
 }
 
-/// The play mark and the two step marks are the marks a bar draws with an edge that runs across
-/// the pixel grid: the pixels their slanted edges cross are some of the ink and some of what is
-/// behind it, and a painter that gives each of them the one or the other is a staircase — which
-/// is the one thing a triangle nine pixels across is good at showing (see `draw_play_glyph` and
-/// `draw_track_step`).
+/// CONTRACT: `draw_play_glyph` and `draw_track_step` (both directions) antialias slanted edges
+/// via `fill_triangle` coverage blending — >10 partial pixels (`0 < channel < 255`) per mark; a
+/// binary painter would show a staircase. XREF: `src/text/pin_chrome/transport.rs::draw_play_glyph`,
+/// `draw_track_step`; `src/text/pin_chrome/primitives.rs::fill_triangle`.
 #[test]
 fn the_marks_with_a_slanted_edge_carry_a_share_of_the_ink() {
     const W: i32 = 32;
     const H: i32 = 24;
-    // The ink is black and the button under it is white, so the byte a pixel keeps says which
-    // share of the mark is in it: 0 is all of it, 255 is none of it, and a share is neither.
+    // Fixture: white 255 background, black `[0, 0, 0]` ink. UNIT: 0 = full ink, 255 = none.
     let ink = [0u8, 0, 0];
 
     let mut play = vec![255u8; (W * H * 4) as usize];
@@ -540,28 +523,23 @@ fn the_marks_with_a_slanted_edge_carry_a_share_of_the_ink() {
     }
 }
 
-/// The four marks a bar's own button and a card's row carry — a play, a pause, a step each way —
-/// at both scales, on the bar's own colour: the design under review.
-///
-/// A row of marks is judged as a row: the play mark is read against the pause mark it alternates
-/// with and against the two steps beside it, and those three are the ones with an edge that runs
-/// across the pixel grid (see `draw_play_glyph`, `draw_track_step`). One of them drawn a whole
-/// column at a time, or drawn a size that is not its own, is what a row shows and a test on the
-/// ink of one mark at a time cannot.
+/// Render-only visual fixture (no assertions): writes play/pause/back/forward marks to
+/// `scratch("transport-marks")` as `marks-{96dpi,192dpi}.png` (+ 4x `-x4.png` at 96 dpi via
+/// `zoom` in `src/text/pin_chrome/tests.rs`) at the nominal sizes of
+/// `src/text/pin_chrome/transport.rs::paint_card_control` (`size_in(..., 9)` play/pause, 12 steps).
+/// WHY: marks are judged as a row — a wrong size or column-stepped corner shows beside neighbours.
 #[test]
 fn draws_the_marks_of_a_bar() {
     let dir = scratch("transport-marks");
-    // The strip's own colour and ink, as a dark theme's are: the marks are the theme's foreground
-    // on the strip the bar paints (`paint_transport`).
+    // Dark-theme fixture: background [24, 26, 32], ink [240, 240, 240] (what `paint_transport`
+    // fills and draws with).
     let background = [24u8, 26, 32];
     let ink = [240u8, 240, 240];
 
     for (dpi, tag) in [(96u32, "96dpi"), (192u32, "192dpi")] {
         let scale = dpi as f32 / 96.0;
-        // The room the bar gives a button, which is the size the marks are measured in: a mark
-        // drawn at a size of its own would be a mark that moves beside the ones here. The strip is
-        // the one the bar is given at this scale, so that the marks hold the room they hold on the
-        // bar rather than all of it.
+        // `side` = play-button height of a 600x30 logical bar at this dpi (22 px at 96, 44 at 192):
+        // clamp bound for `size_in` and cell side of the `4 * side` strip.
         let side = {
             let layout = transport_layout(
                 text_paint::scaled(600, scale),
@@ -637,10 +615,9 @@ fn draws_the_marks_of_a_bar() {
     }
 }
 
-/// The clock beside the track is the width of its own digits and written against the track: a box
-/// of a fixed width is a clock either held a label's worth of nothing away from the track or pushed
-/// off the strip's own padding, and both of those are one read-out with a gap in it (see
-/// `clock_width`).
+/// CONTRACT: `clock_width` = GDI-measured text width + `scaled(1, scale)` (fallback
+/// `estimated_clock_width` when 0) and clocks sit one `strip_gap(scale)` from the track. WHY: a
+/// fixed-width box leaves a gap before the track or pushes the run off the strip padding.
 #[test]
 fn a_clock_is_given_the_room_of_its_own_digits() {
     for dpi in [96, 144, 192] {
@@ -648,9 +625,8 @@ fn a_clock_is_given_the_room_of_its_own_digits() {
         let surface = DibSurface::create(320, 40).expect("a surface to measure on");
         let style = caption_style([255, 255, 255]);
 
-        // Every length a clock is written at, held and measured: the room is never less than the
-        // run (a room short of it clips the hours off the front of a film) and never much more
-        // (a room wider than it is the gap this exists to remove).
+        // Sample durations (None, 5 s, 65 s, 600 s, 3725 s, 7325 s -> "--:--", M:SS, H:MM:SS):
+        // assert `measured <= room <= measured + scaled(3, scale)`; actual slack is `scaled(1)`.
         for seconds in [
             None,
             Some(5.0),
@@ -672,8 +648,8 @@ fn a_clock_is_given_the_room_of_its_own_digits() {
             );
         }
 
-        // And the track is laid out around the room of the clock run in it: one gap between the
-        // run's own end and the track, at every width a strip is drawn at.
+        // Track layout around the clock room at `scaled(800, scale)`: `elapsed.left ==
+        // scaled(10, scale)`, `elapsed`/`total` == `clock`, `strip_gap(scale)` on both sides of track.
         for seconds in [Some(5.0), Some(7_325.0)] {
             let clock = clock_width(seconds, dpi);
             let width = text_paint::scaled(800, scale);
@@ -700,10 +676,9 @@ fn a_clock_is_given_the_room_of_its_own_digits() {
     }
 }
 
-/// The pace's button is the far end of the bar a picture that plays carries, and the level's is the
-/// far end of every other bar: a file of frames has no sound for a level to be a level of, so the
-/// two are never on one strip — a second control beside a picture that plays would be a button that
-/// does nothing (see `TransportPart::Volume`).
+/// INVARIANT (`src/text/pin_chrome/transport.rs::transport_layout`): `animated` swaps the one
+/// far-end slot — `fps == last` / zero-width `volume` on a picture that plays, `volume == last` /
+/// zero-width `fps` otherwise; never both hit-testable.
 #[test]
 fn a_picture_that_plays_carries_one_control_at_the_far_end_and_never_two() {
     for (width, height) in [(320, 30), (600, 30), (600, 40), (1920, 48), (220, 26)] {
@@ -711,8 +686,7 @@ fn a_picture_that_plays_carries_one_control_at_the_far_end_and_never_two() {
             let picture = transport_layout(width, height, dpi, true, true);
             let film = transport_layout(width, height, dpi, true, false);
 
-            // One square, at the strip's own right edge, and the same square the level's button is
-            // on a film's bar: a hand finds the far control where it always was.
+            // `picture.fps == film.volume` (same `last` square, right-aligned to `width - padding`).
             assert_eq!(
                 picture.fps, film.volume,
                 "at {width}x{height} dpi {dpi} the pace is not where the level was"
@@ -730,8 +704,7 @@ fn a_picture_that_plays_carries_one_control_at_the_far_end_and_never_two() {
                 "at {width}x{height} dpi {dpi} the pace's button is off the bar"
             );
 
-            // And nothing on a picture's bar is the level: every column of it, and every row wide
-            // enough to hold the square, is answered by something else or by nothing at all.
+            // No column of an animated bar resolves to `Volume` at top/middle/bottom row.
             for x in 0..width {
                 for y in [0, height / 2, height - 1] {
                     assert_ne!(
@@ -745,8 +718,8 @@ fn a_picture_that_plays_carries_one_control_at_the_far_end_and_never_two() {
     }
 }
 
-/// A point on the FPS button is answered before anyone else's, and a bar drawn without one has
-/// nothing of the pace's at that point at all.
+/// `transport_part_at` resolves the far-end square to `Fps` before `Play`/`Seek`; on a film bar
+/// the same column is `Volume`, and `fps.left` is never `Seek`.
 #[test]
 fn the_fps_button_is_hit_where_it_is_drawn() {
     let layout = transport_layout(800, 30, 96, true, true);
@@ -756,25 +729,22 @@ fn the_fps_button_is_hit_where_it_is_drawn() {
         transport_part_at(middle, 15, 800, 30, 96, true, true),
         Some(TransportPart::Fps)
     );
-    // A film's bar has no pace to set, and the same column of it is the level's button - one
-    // control at the far end, whichever bar it is on.
+    // Film bar: same column is `Volume` — one far-end control per bar.
     assert_eq!(
         transport_part_at(middle, 15, 800, 30, 96, true, false),
         Some(TransportPart::Volume),
         "a film's bar has a level where a picture's has a pace"
     );
 
-    // And the track stops short of the button, so a press near the end of the strip is a control
-    // rather than a seek.
+    // `fps.left` resolves to `Fps`, not `Seek`: the seek band ends at `bar.right`.
     assert_ne!(
         transport_part_at(layout.fps.left, 15, 800, 30, 96, true, true),
         Some(TransportPart::Seek)
     );
 }
 
-/// The pace's slider reads one frame a second at the bottom of its groove and the ceiling at the
-/// top, and every whole frame in between: a groove whose ends were not those two would be a slider
-/// a hand cannot reach either end of.
+/// CONTRACT (`src/text/pin_chrome/transport.rs::fps_at` / `fps_thumb_row`): groove bottom = 1 fps,
+/// top = `max` (here `DEFAULT_ANIMATED_FPS_MAX`), linear between, rounded; off-groove clamps.
 #[test]
 fn the_pace_slider_reads_one_frame_a_second_up_to_the_ceiling() {
     let layout = transport_layout(800, 30, 96, true, true);
@@ -788,8 +758,9 @@ fn the_pace_slider_reads_one_frame_a_second_up_to_the_ceiling() {
         96,
     );
     let track = popup.track;
-    // The top this app's own setting names, which is the ceiling the slider is read against
-    // rather than a second one of its own (see `animated_fps_max`).
+    // Compile-time `DEFAULT_ANIMATED_FPS_MAX` (asserted 180; `src/config/config/defaults.rs`), not
+    // the user's `AppConfig::animated_fps_max`; runtime ceiling is
+    // `src/ui/preview_window/engine_render.rs::current_animated_fps_max`.
     let max = DEFAULT_ANIMATED_FPS_MAX;
 
     assert_eq!(max, 180, "the pace this app opens at is a setting");
@@ -805,20 +776,19 @@ fn the_pace_slider_reads_one_frame_a_second_up_to_the_ceiling() {
         "a quarter of the way up is a quarter of the pace above one, and not all of it: {quarter}"
     );
 
-    // And a point off the groove is held at its ends rather than read past them.
+    // Off-groove y clamps: `bottom + 500` -> 1, `top - 500` -> `max`.
     assert_eq!(fps_at(track.bottom + 500, track, max), 1);
     assert_eq!(fps_at(track.top - 500, track, max), max);
 
-    // The knob is drawn where the pace it holds is: the two ends of the groove again, and a pace
-    // in between the row between them.
+    // `fps_thumb_row`: 1 -> `track.bottom`, `max` -> `track.top`; `max / 2` strictly between.
     assert_eq!(fps_thumb_row(track, 1, max), track.bottom);
     assert_eq!(fps_thumb_row(track, max, max), track.top);
     assert!(fps_thumb_row(track, max / 2, max) < track.bottom);
     assert!(fps_thumb_row(track, max / 2, max) > track.top);
 
-    // The panel is the level's own across as well: the figure is written *over* the groove rather
-    // than beside it, so the room it needs is the room the panel already has above its groove (see
-    // `fps_popup_from_button` and `fps_popup_text_rect`).
+    // Panel/groove widths equal `volume_popup_from_button`'s (`VOLUME_PANEL_WIDTH`,
+    // `VOLUME_TRACK_WIDTH` in `popup_from_button`); `fps_popup_text_rect` is `panel.left + 1 ..
+    // panel.right - 1` and fits `measure_text("180")`.
     let volume = volume_popup_from_button(
         RECT {
             top: layout.fps.top + 400,
@@ -851,14 +821,11 @@ fn the_pace_slider_reads_one_frame_a_second_up_to_the_ceiling() {
     );
 }
 
-/// The pace's panel is the level's own panel across — the figure is written over its groove rather
-/// than beside it — and what its taller top buys is two gaps: one over the figures and one under
-/// them, so that a run of ink is not butted against either the panel's edge or the groove's (see
-/// `fps_popup_text_rect`).
-///
-/// The groove is the level's in every other way, inset off the panel's own ends and never shorter
-/// than half of it: the room above it is taken out of the groove's top rather than added to it, so
-/// a pace's slider is a shorter slider rather than a taller panel.
+/// INVARIANT: pace panel box equals the volume panel's (top/width/height); only `track.top` is
+/// lowered by `top_inset_extra` (`fps_popup_from_button`), so the groove is shorter — never
+/// `< half` the panel (`track_span * 2 >= panel_span`). `fps_popup_text_rect` keeps two gaps:
+/// `over = text.top - panel.top` in `1..=gap`, `under = track.top - text.bottom >= gap - 1`,
+/// text height in `1..=cell.max(gap)`.
 #[test]
 fn the_pace_is_written_between_two_gaps_over_a_groove_of_the_levels_own_width() {
     let button = RECT {
@@ -907,7 +874,7 @@ fn the_pace_is_written_between_two_gaps_over_a_groove_of_the_levels_own_width() 
         );
         assert!(over > 0 && under > 0, "both gaps are there at {dpi} dpi");
 
-        // Never taller than one line of the strip's own text, and never squeezed to none.
+        // Text height in `1..=cell.max(gap)` px, never zero.
         assert!(
             text.bottom - text.top <= cell.max(gap),
             "the figures are one line at {dpi} dpi"
@@ -923,15 +890,12 @@ fn the_pace_is_written_between_two_gaps_over_a_groove_of_the_levels_own_width() 
     }
 }
 
-/// The pace is written over its own panel in blue and with nothing of the page behind it: the
-/// figures are ink on a flat panel, and the panel's own alpha byte is handed back under them (see
-/// `paint_fps_popup_text`).
+/// CONTRACT for `src/text/pin_chrome/transport.rs::paint_fps_popup_text`: `ChromePalette::blue`
+/// ink over flat `fps_panel_colour` (`palette.hover(0.06)`), only glyph pixels inside the text
+/// rect change, and the panel alpha GDI zeroes is restored.
 ///
-/// It is judged on the strip a layered window carries rather than on the figure alone, because the
-/// two faults it is written against are faults of what is *under* the figure: a run whose
-/// background came from the caption's page instead of the panel is a patch of another colour around
-/// a number, and a run that left GDI's zero alpha behind it is a number cut out of the panel it is
-/// read on.
+/// WHY: judged on the painted strip (`volume_popup_bounds`), because both faults are about what
+/// is under the figure — a page-coloured background repaints the box; alpha 0 is a hole.
 #[test]
 fn the_pace_is_written_in_blue_with_no_panel_of_its_own_behind_it() {
     let shift = |rect: RECT, by: (i32, i32)| RECT {
@@ -962,8 +926,7 @@ fn the_pace_is_written_in_blue_with_no_panel_of_its_own_behind_it() {
         )
     };
 
-    // The strip a pace's panel is painted into, with or without the figures written over it, so
-    // that what the figures did to the panel can be told apart from the panel itself.
+    // Paint panel strip bare vs with `paint_fps_popup_text`, to diff the text's pixel delta.
     let painted = |figures: bool| {
         let palette = ChromePalette {
             background: [24, 26, 32],
@@ -984,7 +947,7 @@ fn the_pace_is_written_in_blue_with_no_panel_of_its_own_behind_it() {
             paint_fps_popup(pixels, strip_width, &palette, &popup, 180, 180, false);
         }
 
-        // The panel's own alpha byte under the figures, before they are written over it.
+        // Snapshot panel alpha over `text` before the text draw, for the restore check below.
         let under = alphas(surface.bits(), strip_width, text, height);
         if figures {
             paint_fps_popup_text(&surface, &palette, &popup, 180, 96);
@@ -997,10 +960,9 @@ fn the_pace_is_written_in_blue_with_no_panel_of_its_own_behind_it() {
     let (bare, _) = painted(false);
     let (page, under) = painted(true);
 
-    // **Nothing of the run is a panel of its own.** What it writes is the figure and the figure
-    // only: the pixels it leaves alone are still the panel's, and none of them is outside the room
-    // the pace is written in — a run whose background came from the page would be a rectangle of
-    // another colour around a number, and every pixel of its box would have changed.
+    // CONTRACT: `paint_fps_popup_text` changes only pixels inside `text`, and not all
+    // (`0 < changed < room`): untouched pixels keep the panel's bytes (a page-coloured
+    // background would change the whole text box).
     let box_ = |x: i32, y: i32| ((y * strip_width + x) * 4) as usize;
     let mut changed = 0;
     for y in 0..height {
@@ -1023,16 +985,15 @@ fn the_pace_is_written_in_blue_with_no_panel_of_its_own_behind_it() {
         "the run filled its box with a background of its own: {changed} of {room} pixels changed"
     );
 
-    // And the panel's alpha is handed back under the figures rather than left at the zero GDI draws
-    // through: a strip carries per-pixel alpha, so a run that sealed it would be a hole in the panel.
+    // Alpha restore: `paint_fps_popup_text` saves alpha over the measured `box_` and writes it
+    // back after GDI left alpha 0; pre-text alpha over `text` must equal post-text alpha.
     assert_eq!(
         under,
         alphas(page.as_ptr(), strip_width, text, height),
         "the run hands the panel's own alpha back"
     );
 
-    // And the figure is the theme's blue: the bluest pixel of the room leans to it by a wide margin
-    // over the panel it is written on, which no run in the panel's own colour could be.
+    // Blue ink: max `B - R` over `text` > 60 (BGRA; [97, 175, 239] RGB -> 142 vs near-neutral panel).
     let bluest = (text.top.max(0)..text.bottom.min(height))
         .flat_map(|y| (text.left.max(0)..text.right.min(strip_width)).map(move |x| (x, y)))
         .map(|(x, y)| page[box_(x, y)..][..4].to_vec())
@@ -1044,7 +1005,8 @@ fn the_pace_is_written_in_blue_with_no_panel_of_its_own_behind_it() {
     );
 }
 
-/// The alpha byte of every pixel in `rect`, row by row, off a strip's own premultiplied BGRA.
+/// Alpha bytes for `rect` (row-major) from a premultiplied BGRA strip. CONTRACT: clips `rect`
+/// to `0..width` x `0..height`; stride `width`, alpha at +3, `width >= 1`.
 fn alphas(bits: *const u8, width: i32, rect: RECT, height: i32) -> Vec<u8> {
     let pixels =
         unsafe { std::slice::from_raw_parts(bits, (width.max(1) * height.max(1) * 4) as usize) };
@@ -1057,10 +1019,9 @@ fn alphas(bits: *const u8, width: i32, rect: RECT, height: i32) -> Vec<u8> {
     found
 }
 
-/// The count of frames under a hand is written over the track's own beginning, is written only
-/// while a hand is on the track, and is not written where the thumb is: the strip has no room
-/// beside the clock that a drag may take, so the run is drawn where the track begins and the track
-/// is whole again when the hand lets go (see `paint_frame_count`).
+/// CONTRACT (`src/text/pin_chrome/transport.rs::paint_frame_count`): frame count in
+/// `palette.number` over the track's first columns while `TransportState::frames` is `Some`,
+/// skipped when the thumb is inside the count's room. WHY: no spare room beside the clock.
 #[test]
 fn the_frames_under_a_hand_are_written_over_the_track_until_the_hand_lets_go() {
     let palette = ChromePalette {
@@ -1113,12 +1074,12 @@ fn the_frames_under_a_hand_are_written_over_the_track_until_the_hand_lets_go() {
     let quiet = paint(None, 10.0);
     let dragging = paint(Some((212, 1021)), 10.0);
 
-    // The run stands in the track's own first columns, in the ink this app writes numbers in.
+    // Count at `bar.left + scaled(6, scale)` in `palette.number`; scan first 60 px, ±6 per channel.
     let numbered = (0..height)
         .flat_map(|y| (left..(left + 60).min(right)).map(move |x| (x, y)))
         .any(|(x, y)| {
             let pixel = &dragging[at(x, y)..];
-            // A strip is premultiplied BGRA, and the ink here is the theme's digits.
+            // Opaque premultiplied BGRA strip; `palette.number` is RGB, compared reversed.
             let ink = [palette.number[2], palette.number[1], palette.number[0]];
             pixel[..3]
                 .iter()
@@ -1134,8 +1095,7 @@ fn the_frames_under_a_hand_are_written_over_the_track_until_the_hand_lets_go() {
         "the count is written whether or not a hand is on the track"
     );
 
-    // And a hand at the very start of a file is a thumb rather than a mark written under it: with
-    // the thumb in the room the run would take, nothing is written at all.
+    // position 0.0: thumb at `bar.left` is inside the count's room, so count is skipped.
     assert_eq!(
         paint(Some((1, 1021)), 0.0),
         paint(None, 0.0),
@@ -1143,8 +1103,8 @@ fn the_frames_under_a_hand_are_written_over_the_track_until_the_hand_lets_go() {
     );
 }
 
-/// The pace's panel is the volume panel, hung from a button of its own: inside the window, over the
-/// media rather than over the button that opened it, and with a groove to drag.
+/// `fps_popup_from_button` panel within `0..=width`, non-degenerate track; above its button
+/// unless the floor pins `panel.top == 0` (see below).
 #[test]
 fn the_pace_popup_is_inside_the_window_and_floats_above_its_button() {
     for (width, height) in [(600, 30), (320, 30), (1920, 48)] {
@@ -1158,9 +1118,9 @@ fn the_pace_popup_is_inside_the_window_and_floats_above_its_button() {
             let popup = fps_popup_from_button(button, width, dpi);
 
             assert!(popup.panel.left >= 0 && popup.panel.right <= width);
-            // The panel floats over the media rather than over the button that opened it — unless
-            // the window is too short to hold it above the button, which is where the panel's own
-            // floor puts it at the window's top edge instead (see `volume_popup_from_button`).
+            // `bottom = (button.top - gap).max(panel_height)`: above the button unless the floor pins
+            // `panel.top == 0` — with these fixtures (`button.top = fps.top + height <= 56` vs panel
+            // height >= 98) only the floor branch is taken.
             assert!(
                 popup.panel.bottom <= button.top || popup.panel.top == 0,
                 "the panel covers the button that opened it"
@@ -1170,12 +1130,11 @@ fn the_pace_popup_is_inside_the_window_and_floats_above_its_button() {
     }
 }
 
-/// **A picture that plays carries a button at the start of its bar, and it is this app's own hold.**
-///
-/// The button is the one a film's bar has, in the same place and the same size, and the mark it
-/// shows is the pause while the frames are being walked — a picture nobody has paused is a picture
-/// that is playing, and there is no player behind it to say either way (see
-/// `BarShape::controllable` and `the_picture_is_paused`).
+/// A picture that plays carries a button at its bar's start: this app's own hold
+/// (`BarShape::controllable`), same box and `Play` hit-test as a film's button, same clock/track
+/// layout. Mark is pause while playing (`pin_is_playing` = `!the_picture_is_paused()` for
+/// animations). XREF: `src/text/pin_chrome/transport.rs::BarShape::controllable`,
+/// `src/ui/preview_window/pin_playback.rs::the_picture_is_paused`.
 #[test]
 fn a_picture_that_plays_carries_a_button_at_the_start_of_its_bar() {
     let picture = picture_bar(600, 30, 96).layout();
@@ -1192,13 +1151,12 @@ fn a_picture_that_plays_carries_a_button_at_the_start_of_its_bar() {
         "and it is the button a press on it finds"
     );
 
-    // The clock and the track begin after it, exactly as they do on a film's bar: a strip whose
-    // controls were laid out two ways would be a track that moves when the file changes kind.
+    // `picture.elapsed == film.elapsed` and `picture.bar == film.bar`: same button slot, same layout.
     assert_eq!(picture.elapsed, film.elapsed);
     assert_eq!(picture.bar, film.bar);
 
-    // And a bar nobody can press anything on — no player and no hold — carries no button at all,
-    // which is the read-out every other kind is drawn as.
+    // Read-out fixture: `button` false, `elapsed.left == scaled(10, 1.0)` == 10 (`0.96 + 0.04` is
+    // unit scale), and the film play center resolves `None`.
     let read_only = a_bar(600, 30, 96, false, false).layout();
     assert_eq!(read_only.elapsed.left, text_paint::scaled(10, 0.96 + 0.04));
     assert_eq!(
