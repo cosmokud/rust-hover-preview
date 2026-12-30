@@ -1,172 +1,151 @@
-//! The shapes a preview arrives in: what a message asks for, what kind of file it is, the
-//! frames a decoded picture is made of, and the geometry a film was probed at.
+//! Preview data shapes shared by the preview window: `MediaType` (gate/road classification),
+//! `ImageFrame` and streaming-animation state, pinned text-page/find-bar state, probed video and
+//! subtitle geometry, and animation pacing helpers.
 
 use super::*;
 
-/// Budget for the frames one animation keeps decoded. An animation that fits is
-/// decoded once and loops from memory; a larger one plays through a sliding
-/// window and its decoder starts over when the animation wraps.
+/// Retained-frames budget for one animation, UNIT: bytes.
+/// Default `MediaData::retained_room()` for non-pinned (hover) runs; pinned animations instead use
+/// `animated_webp_budget_bytes() - pin_index::held_bytes()` (`media_data.rs::retained_room`).
+/// Startup fills and JXL whole-file decode over this -> `None` -> still path (`animated.rs`); HEIF
+/// uses its own `heif_sequence::RETAINED_BYTES`; streaming GIF/APNG/WebP runs over their room
+/// release played frames behind the playhead and replay on wrap (`release_played_frames`).
 pub(super) const ANIMATION_RETAINED_BYTES: usize = 128 * 1024 * 1024;
-/// Frames the streaming decoder may keep queued ahead of playback before it
-/// waits, so decoding can never run away from what is on screen.
+/// Max frames a streaming animation decoder (GIF/APNG/WebP) may keep queued ahead of playback
+/// before blocking, UNIT: frames (`animated.rs::await_frame_queue_room`).
 pub(super) const ANIMATION_QUEUE_FRAMES: usize = 6;
-/// How much already-played footage piles up behind the playhead before it is
-/// released. Releasing in blocks keeps the sliding window from moving per frame.
+/// Played frames held behind the playhead that trigger a release, UNIT: bytes. Non-starved path
+/// only: a starved playhead releases regardless of this threshold. Releasing in blocks keeps the
+/// sliding window from moving per frame (`media_data.rs::release_played_frames`).
 pub(super) const ANIMATION_RELEASE_BYTES: usize = 16 * 1024 * 1024;
-/// Floor for an animation frame's own delay: a file saying zero — or a still
-/// timebase, which is zero too — is a frame the playhead would advance through
-/// as fast as the message pump allows, spinning the render loop on a picture
-/// that never appears to change. 16 ms lets authored-60fps files play at speed;
-/// anything slower is untouched.
+/// Frame-delay floor for animations, UNIT: ms (16 = ~60 fps). A zero hold (authored 0 or zero
+/// timebase) would advance one frame per message-pump iteration and spin the render loop on an
+/// unchanging picture. INVARIANT: kept in sync with `src/formats/animation_frames.rs::FRAME_DELAY_FLOOR_MS`
+/// (16, not compile-linked).
 pub(super) const MIN_ANIMATION_FRAME_DELAY_MS: u32 = 16;
-/// Frames an animation is given before it is handed over.
+/// Frames the streaming startup fill decodes before the preview opens.
 ///
-/// Two, rather than a startup buffer: the frame the preview opens on is the first
-/// one, and holding a buffer before showing anything is a delay the user reads as
-/// the preview not appearing. The decoder runs on ahead of playback once it has
-/// been handed over, so it is the queue depth that keeps playback fed, not this —
-/// and every frame still reaches the screen, because the handover only decides
-/// when the preview opens, not how much of the animation is played.
+/// Two: the first frame is what the preview opens on, and a larger startup buffer delays first
+/// paint. Two is also the minimum keeping the `reached_end` EOF branch unreachable
+/// (`animated.rs`, `keep_animation_place`). Handover only decides when the preview opens, not how
+/// much plays: the decoder keeps filling the queue ahead of playback.
 pub(super) const ANIMATION_STARTUP_FRAMES: usize = 2;
+/// UNIT: ms. Cap on the streaming spinner overlay: shown only while streaming, at most one frame
+/// held, and within this elapsed time since `loading_start`
+/// (`media_data.rs::should_draw_streaming_overlay`).
 pub(super) const STREAMING_SPINNER_MAX_MS: u64 = 1500;
 pub(crate) use crate::app::seam::PreviewMessage;
 
-/// Represents different types of media we can display
+/// Kind of loaded preview media; drives gate mapping (`kind`), drawing road (`is_engine`,
+/// `draws_in_a_window_of_its_own`, `is_painted`, `is_native_video`), bubble art/mark and relayout rules.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum MediaType {
     StaticImage,
-    /// A `.dds` texture, which is a still picture decoded by this app and drawn by this
-    /// window like any other — a kind of its own for the one thing about it that differs:
-    /// what a preview is drawn over. A texture's alpha channel is as often a mask, a
-    /// height or a channel a tool never filled in as it is transparency, so its backdrop
-    /// is the tray's own setting rather than a picture's (see the `Background` submenu and
-    /// `dds_image`).
+    /// A `.dds` texture: still picture decoded by this app and drawn by this window like any other.
+    /// Own kind only for its backdrop: DDS alpha is often a mask, height or unfilled channel rather
+    /// than transparency, so it is drawn over `dds_background` (tray `Background` submenu), not
+    /// `image_background` (`src/readers/dds_image.rs`, `DEFAULT_DDS_BACKGROUND`).
     Dds,
-    /// An SVG document the engine draws in a window of its own. This side holds no
-    /// frame for one: the kind is what the preview loop reads to hand the hover over,
-    /// and the media it comes in arrives with nothing in it. It is a kind of its own
-    /// rather than a static image because a document is composited over a backdrop of
-    /// its own (see the tray's `Background` submenu) — a backdrop the engine is given
-    /// rather than one this app composes.
+    /// SVG document, or an engine-drawn HTML page (`html_is_engine_drawn`), drawn by WebView2 in a
+    /// window of its own. This side holds no frame: the loader returns the kind with an empty
+    /// `frames` (`media_data.rs::engine_svg_media`), and the install path hands the hover over to
+    /// the engine. Own kind rather than `StaticImage` because the engine composites the page over
+    /// its own backdrop (`vector_background` / `html_background` in the tray `Background` submenu).
     EngineSvg,
-    /// A font the engine draws a specimen of in a window of its own, the same shape as a
-    /// document: this side holds no frame for one, and what it answers about a font — the
-    /// lines the file's own character map covers, and the face a collection is drawn by —
-    /// comes from `font_preview`. It is a kind of its own for the reason above it, and
-    /// because what it is drawn over is a page of its own rather than a document's.
+    /// Font specimen drawn by WebView2 in a window of its own; same no-frame shape as `EngineSvg`
+    /// (`media_data.rs::engine_font_media`). Coverage-checked specimen lines and TTC face selection
+    /// come from `src/readers/font_preview.rs`; backdrop is `font_background` (a page of its own).
     EngineFont,
     AnimatedGif,
     AnimatedApng,
     AnimatedWebP,
-    /// An AVIF or HEIF image sequence, played frame by frame out of the media engine
-    /// Windows has and fed through the same queue every other animation is (see
-    /// `heif_sequence`).
+    /// AVIF/HEIF image sequence decoded whole through Media Foundation (`IMFSourceReader`) into a
+    /// frame list (`src/readers/heif_sequence.rs`); no streaming queue. Bounded by
+    /// `heif_sequence::RETAINED_BYTES` (64 MiB) and `MAX_FRAMES`; failure -> still path.
     AnimatedHeif,
-    /// An animated JPEG XL, read by `jxl-oxide` (see `jxl_image`).
+    /// Animated JPEG XL decoded whole by `jxl-oxide` (`src/readers/jxl_image.rs::Animation`); no queue,
+    /// bounded by `ANIMATION_RETAINED_BYTES` (over budget -> still path).
     AnimatedJxl,
-    /// A video played by `ffplay`, whose own window is the preview while it is up.
+    /// Video played by an external player (`mpv` or `ffplay`): the player's own window is the
+    /// preview while up. Assigned for `VideoRoute::{Mpv, Ffplay}` (`load.rs::load_video_thumbnail`).
     Video,
-    /// A video the media engine Windows has decodes and this window draws — the kind of
-    /// video preview a machine without FFmpeg gets (see `video_player`).
-    ///
-    /// It is a kind of its own rather than a difference inside `Video` because the two are
-    /// drawn by different things: the player's window is the preview for one, and the
-    /// layered window this app owns is the preview for the other, which is the one
-    /// question `render_layered_preview_at` asks of a frame.
+    /// Video decoded by the Windows media engine and drawn into this window's own surface
+    /// (`VideoRoute::MediaEngine`; chosen by engine choice/size rule, not only when FFmpeg is
+    /// absent — see `video_hw.rs::resolve_video_engine`, `src/readers/video_player.rs`). Separate
+    /// from `Video` because `render_layered_preview_at` draws this kind's frames while `Video`'s
+    /// picture is the player's window.
     NativeVideo,
-    /// A sound: a card of what the file holds, painted into this window's own frame like an
-    /// archive's page, with the sound itself played by one of the two engines behind it (see
-    /// `audio_preview`). Nothing of the player is drawn — the card is the whole of what is on
-    /// screen — which is why a sound is a kind of its own here rather than a video with no
-    /// frames in it.
+    /// A sound: card painted into this window's frame like an archive page
+    /// (`src/text/audio_preview.rs`), audio played by the Windows media engine or `ffplay`
+    /// (`src/readers/audio_track.rs`). Nothing of the player is drawn; own kind because the card is
+    /// a painted frame with a live clock/bar, not a video without frames.
     Audio,
+    /// A PDF page: page-one raster drawn by this app in Preview Mode, Chromium's viewer in a Full
+    /// Mode pin (`pin_lifecycle.rs::the_pinned_document_is_full`). Shares the `Ebook` gate; not
+    /// wheel-zoomable (see `is_zoomable_picture`).
     Pdf,
     Text,
     Archive,
-    /// An archive an installed PeaZip listed for this app — a cabinet file, an iso, a disk image,
-    /// a Linux package, a single-stream `.gz` or `.zst` — drawn as the same page an archive this
-    /// app read itself is drawn as, because that is what it is: a list of what the file holds,
-    /// painted by this window into a frame of its own.
-    ///
-    /// It is a kind of its own for the gate alone, the way the picture an image converter develops
-    /// is: the switch over these is not the switch for archives, so a user who wants their isos
-    /// left alone is not asking for their zips to be left alone. See `peazip_formats` and
-    /// `peazip_render`.
+    /// Archive listed by an installed PeaZip (cab, iso, disk image, Linux package, single-stream
+    /// `.gz`/`.zst`), drawn as the same listing page as an in-app archive
+    /// (`load.rs::load_archive_preview`). Own kind for routing/rendering
+    /// (`Content::Kind(PreviewType::Peazip)`), NOT for a separate gate: `PreviewType::Peazip`
+    /// shares `archive_preview_enabled` with `Archives` (no own tray row; see
+    /// `src/config/config/setting_types.rs::PreviewType::enabled_in`, `src/formats/peazip_formats.rs`,
+    /// `src/engines/peazip_render.rs`).
     Peazip,
     Office,
-    /// A design document, previewed from the picture its own format keeps of the whole
-    /// thing: the merged image at the end of a Photoshop file, or the flattened
-    /// document a project container holds beside its layers. It is a kind of its own
-    /// for the reason the texture above is — the gate over it is not the gate over
-    /// pictures, so a user who wants none of them has a switch that is not the switch
-    /// for images — while what draws one is this window, into a frame composed like
-    /// any other.
+    /// Design document previewed from the format's merged/flattened picture (PSD merged image, or
+    /// the flattened document a project container holds beside its layers), drawn into this
+    /// window's frame. Own gate (`design_preview_enabled`) and backdrop (`design_background`), so
+    /// it cannot share `StaticImage` (see `load.rs::load_design_preview`).
     Design,
-    /// A vector drawing: Windows' metafiles, and the preview an encapsulated PostScript
-    /// file carries. It is a kind of its own — drawn into this window's frame like a
-    /// picture, but drawn by the drawing layer rather than decoded, and composited over a
-    /// backdrop of its own — and what makes it worth a kind of its own is the size: the
-    /// records are replayed at whatever box the preview is shown at, so a drawing is
-    /// sharp at any size the display has.
+    /// Vector drawing: Windows metafiles (EMF/WMF) and an EPS file's embedded preview
+    /// (`src/readers/eps_image.rs`), drawn into this window's frame (SVG arrives as `EngineSvg`).
+    /// Metafile records replay at the target box (sharp at any size); an EPS TIFF preview is
+    /// resampled like a picture (`load.rs::load_vector_preview`). Own gate (`vector_preview_enabled`)
+    /// and backdrop (`vector_background`).
     Vector,
-    /// A document drawn by a render engine rather than read here — CorelDRAW above all:
-    /// what comes back is a page, which is sharp at whatever size the preview is shown at,
-    /// and what such a file keeps of itself is a thumbnail this app does not show. See
-    /// `libre_formats` and `libreoffice_render`.
+    /// Document drawn by an installed LibreOffice renderer (CorelDRAW above all, plus formats with
+    /// no in-app reader): comes back as a page rendered at whatever box is asked. Engine half of
+    /// `Document`, shares `document_preview_enabled`; see `src/formats/libre_formats.rs`,
+    /// `src/engines/libreoffice_render.rs`.
     Libre,
-    /// A picture an installed ImageMagick developed for this app — a camera raw above all:
-    /// what comes back is a PNG, which is decoded and drawn like the picture it is, over the
-    /// backdrop a picture is drawn over and at the share of its own size a picture is drawn
-    /// at. It is the picture kind's second half, and the switch over it is the switch for
-    /// pictures; see `magick_formats` and `imagemagick_render`.
+    /// Picture developed by an installed ImageMagick (camera raw and other formats no in-app reader
+    /// decodes): output PNG is drawn like any other picture, with picture backdrop/scale. Engine
+    /// half of `Images`, shares `image_preview_enabled`; see `src/formats/magick_formats.rs`,
+    /// `src/engines/imagemagick_render.rs`.
     Magick,
-    /// A page an installed Calibre converted a book into — a Kindle or Mobipocket file, an EPub,
-    /// a FictionBook, a scanned book — drawn exactly as a PDF page is: a frame of this app's own,
-    /// made from the first page of the PDF the engine wrote that says anything about the book, at
-    /// the share of the display a book is drawn over. It is the book kind's second half, and the
-    /// switch over it is the switch for books; see `calibre_formats` and `calibre_render`.
-    ///
-    /// It is a kind of its own rather than `Pdf` because the two are gated apart: the switch a user
-    /// throws over a book the app drew itself is not the switch over one an engine had to convert,
-    /// and only one of the two costs a conversion to show.
+    /// Book converted by an installed Calibre (Kindle/Mobipocket, EPUB, FB2, scanned books, etc.)
+    /// into a PDF, drawn as a PDF page at the book's display share and cached in
+    /// `src/engines/document_cache.rs`. Own kind rather than `Pdf` because the conversion
+    /// road/cache differs, NOT for a separate gate: it is the engine half of `Ebook` and shares
+    /// `ebook_preview_enabled` (no own tray row; see `src/formats/calibre_formats.rs`,
+    /// `src/engines/calibre_render.rs`).
     Calibre,
-    /// The first plate of a comic book, read out of the container it is filed in — a `.cbz`, a
-    /// `.cbr` or a `.cbc`: a plate is decoded the way a picture is, and then drawn the way a page
-    /// is, at the share of the display a book is drawn over. It is the book kind's *other* half,
-    /// and what it has in common with the two above is the whole of why it is here: what a hover on
-    /// a book shows is a page, whichever reader drew one. See `ebook_formats` and `comic_preview`,
-    /// and note that what draws it is this window rather than an engine — there is nothing to wait
-    /// for and nothing to keep.
+    /// First plate of a comic container (`.cbz`, `.cbr`, `.cbc`): decoded like a picture, then drawn
+    /// like a page at the book's display share by this window (no engine wait). Shares the `Ebook`
+    /// gate with `Pdf`/`Calibre`; see `src/formats/ebook_formats.rs`, `src/readers/comic_preview.rs`.
     Comic,
-    /// A model drawn by an installed f3d: a mesh, a CAD exchange document, a point cloud, a
-    /// scientific dataset. Nothing of the scene is a frame of this app's — the picture is f3d's own
-    /// window, shown in-place for a hover and through a host's thumbnail for a pin, the way a film's
-    /// player's window is (see `f3d_player`) — and what this app draws behind it is the box it would
-    /// be drawn in.
-    ///
-    /// It is a kind of its own rather than the picture kind's second half: the switch over it is
-    /// its own, because an engine a user did not install is a setting worth being able to reach,
-    /// and because nothing else here opens a model at all.
+    /// Model drawn by an installed f3d (mesh, CAD exchange, point cloud, scientific dataset). The
+    /// picture is always f3d's window — in place for a hover, through a host thumbnail for a pin
+    /// (`src/ui/preview_window/f3d_player.rs`); this app draws only the box behind it. Own kind and
+    /// own gate (`f3d_preview_enabled`, `PreviewType::Models`).
     Model,
-    /// A file the pin was shown and its player could not draw, standing as the cross
-    /// `pin_chrome::paint_failure_mark` draws. It is a kind of its own because it has to be:
-    /// the whole of what it is for is that `pin_media_is_alive` reads it as *there* — a frame
-    /// this app holds is a frame nothing outside this thread can take away, and that is the
-    /// answer a window standing over this mark wants — and because a file that was tried and
-    /// failed must stay distinguishable from a file that was never previewable, whose pin keeps
-    /// the file it already had and shows nothing of the new one at all.
-    ///
-    /// Its own kind rather than a still image of the cross, which is the cheaper arrangement and
-    /// the dishonest one: everything that keys on `StaticImage` would answer about this file as
-    /// though the cross were its picture — the image gates, the animated-image handling, the
-    /// cache key it would be held under — and a file that fails must never be cached as the
-    /// mark that stood in for it (see `unplayable_media`).
+    /// A file the pin was shown and its player could not draw: the cross
+    /// `pin_chrome::paint_failure_mark` paints (`pin_walk.rs::unplayable_media`). Own kind, not
+    /// `StaticImage`, because: `pin_media_is_alive` reads it as present (a held frame nothing
+    /// external can take away); it must stay distinct from a never-previewable file (whose pin
+    /// keeps its previous media); and keying on `StaticImage` would subject the cross to image
+    /// gates, animation handling and image-cache keys.
     Unplayable,
     Loading,
 }
 
 impl MediaType {
-    /// The kind of preview this media is, as the tray's gates name them.
+    /// Preview gate (`PreviewType`) this media maps to; `None` for `Loading`/`Unplayable` (no
+    /// gate). Engine halves (`Peazip`, `Libre`, `Magick`, `Calibre`) map to their own `PreviewType`
+    /// variants, which share their base kind's gate (`src/config/config/setting_types.rs::PreviewType::enabled_in`).
     pub(super) fn kind(&self) -> Option<PreviewType> {
         match self {
             Self::StaticImage
@@ -175,105 +154,89 @@ impl MediaType {
             | Self::AnimatedWebP
             | Self::AnimatedHeif
             | Self::AnimatedJxl => Some(PreviewType::Images),
-            // A texture is a picture as far as the gates go: the list a `.dds` is in is the
-            // image list, and the switch for pictures is the switch for it.
+            // DDS is in the image list and uses the Images gate.
             Self::Dds => Some(PreviewType::Images),
             Self::EngineSvg => Some(PreviewType::Vector),
             Self::EngineFont => Some(PreviewType::Fonts),
             Self::Video | Self::NativeVideo => Some(PreviewType::Videos),
-            // A sound is its own kind in the tray as well as here: the switch over it is the
-            // switch over the sound list, not the video's.
+            // Own gate: Audio (`PreviewType::Audio`), not Videos.
             Self::Audio => Some(PreviewType::Audio),
             Self::Text => Some(PreviewType::Text),
             Self::Pdf => Some(PreviewType::Ebook),
             Self::Archive => Some(PreviewType::Archives),
-            // And an archive an engine listed: the page is an archive's page in every way that
-            // matters — a frame of this app's own, painted from a listing — and the switch over
-            // it is the archive switch, because what a user turns off is archives.
+            // Gated with Archives: `PreviewType::Peazip` shares `archive_preview_enabled`.
             Self::Peazip => Some(PreviewType::Peazip),
             Self::Office => Some(PreviewType::Document),
-            // A design document is drawn into a frame like any picture, and the switch
-            // over it is its own: the picture *is* what the file keeps of the document,
-            // but a user who wants none of them is not asking for pictures to be off.
+            // Own gate `Design` (`design_preview_enabled`): merged picture, but a switch apart from Images.
             Self::Design => Some(PreviewType::Design),
-            // The same for a document an engine drew, at the gate over the document kind.
+            // Engine half of Document: `Libre` shares `document_preview_enabled`.
             Self::Libre => Some(PreviewType::Libre),
-            // And for a picture one developed: it is a picture in every way that matters —
-            // a frame of this app's own, drawn like any other — and the switch over it is the
-            // switch for pictures, because what a user turns off is pictures.
+            // Engine half of Images: `Magick` shares `image_preview_enabled`.
             Self::Magick => Some(PreviewType::Magick),
-            // And a book an engine converted: a page like any other, at the gate over books,
-            // because what a user turns off is books.
+            // Engine half of Ebook: `Calibre` shares `ebook_preview_enabled`.
             Self::Calibre => Some(PreviewType::Calibre),
-            // And a comic, which is the same kind of preview as a PDF — a page of a book — drawn by
-            // a reader of this app's own rather than by an engine, so the switch over it is the
-            // switch for books and nothing else.
+            // Comic page read in-app (no engine): shares the Ebook gate with `Pdf`.
             Self::Comic => Some(PreviewType::Ebook),
             Self::Vector => Some(PreviewType::Vector),
-            // A model is its own kind in the tray as well as here: what a user turns off is the
-            // switch over the model list, and nothing else of this app's draws one.
+            // Own gate `Models` (`f3d_preview_enabled`); nothing else opens a model.
             Self::Model => Some(PreviewType::Models),
-            // The mark a failed file stands as is this app's own answer rather than a preview of
-            // the file's kind, so it is behind no gate: turning a kind off is a statement about
-            // what the pointer is offered, and a window already standing over a file it could not
-            // draw does not become a file that can be hidden the moment the user hides films.
+            // No gate: the failure cross is this app's own state, not a gated preview kind; a
+            // standing pin must not vanish when the user switches a kind off.
             Self::Unplayable => None,
             Self::Loading => None,
         }
     }
 
-    /// Whether this is the spinner standing in for a preview that is not ready.
+    /// Whether this is the spinner standing in for a preview not yet loaded (`MediaType::Loading`).
     pub(super) fn is_loading(&self) -> bool {
         matches!(self, Self::Loading)
     }
 
-    /// Whether this is a document the engine draws rather than a frame this app holds.
-    /// The preview loop asks before it reaches for a frame, because there is none.
+    /// Whether the engine draws this rather than this app holding a frame: `EngineSvg` (SVG or
+    /// engine-drawn HTML) or `EngineFont` (specimen). Preview/paint code asks this before reaching
+    /// for a frame (`event_loop.rs`, `paint.rs::render_layered_preview_at`, `pin_chrome_layout.rs`).
     pub(super) fn is_engine(&self) -> bool {
         matches!(self, Self::EngineSvg | Self::EngineFont)
     }
 
-    /// Whether this is a video the media engine decodes and this window draws, which is
-    /// what the tick asks before it pulls a frame.
+    /// Whether the Windows media engine decodes this video and this window draws its frames
+    /// (`VideoRoute::MediaEngine`, `src/readers/video_player.rs`); the tick asks this before pulling
+    /// a frame (`src/ui/preview_window/tick.rs`).
     pub(super) fn is_native_video(&self) -> bool {
         matches!(self, Self::NativeVideo)
     }
 
-    /// Whether this kind's picture is a window of its own — another process's window standing
-    /// behind the pin's band — rather than a frame this window draws.
+    /// Whether the picture filling the band is another window's (a player's, f3d's or the engine's)
+    /// rather than a frame this app draws in the band.
     ///
-    /// It is the question a park is asked, and the whole of it: what a drag puts away is the
-    /// window behind the band, so a band this app fills itself has nothing to put away, and the
-    /// flat fill would be laid over a picture the engine is drawing — a frame of this app's own,
-    /// blanked for the length of a drag and answered with a stray decode. The browser that draws an
-    /// engine document is one of them; a film at a pin that stands in a window of its own is drawn
-    /// through the pin's host, so it never reaches the paint at all (see
-    /// `pin_film_host::the_film_is_shown_in_a_host`), and the media engine's video is drawn into
-    /// this window's own surface like any other frame.
+    /// XREF: `src/ui/preview_window/pin_taskbar_mirror.rs::mirror_source` (the only production
+    /// caller) uses it to choose the mirror-source HWND: engine `document` window vs `player` window.
     ///
-    /// **A film's answer is the route of the film it is showing now**, rather than the window the
-    /// pin was taken up in: an engine row can change under a pin that is already up, and the pin is
-    /// not taken up again for it (see `video_route`). Where the pin does not stand in a window of
-    /// its own, the film is the player's window over the preview's, whatever draws it.
+    /// `Video`: the player's window over the preview, UNLESS the pin stands in a window of its own
+    /// (`pin_lifecycle.rs::pin_is_its_own_window`) AND the live route (`video_hw.rs::video_route`)
+    /// is `Mpv` or `Ffplay` — then the film is shown through the pin's film host
+    /// (`pin_film_host.rs::the_film_is_shown_in_a_host`), not a desktop window. Route is read live
+    /// because an engine-row change under a standing pin is not re-taken up.
+    /// `Model`: always true (f3d's window: in-place hover or host thumbnail; `f3d_player.rs`).
+    /// Engine kinds (`is_engine`): true. Everything else: false.
     pub(super) fn draws_in_a_window_of_its_own(&self, path: &Path) -> bool {
         match self {
             Self::Video => {
                 !(pin_is_its_own_window()
                     && matches!(video_route(path), VideoRoute::Mpv | VideoRoute::Ffplay))
             }
-            // **A model is drawn by f3d on every road there is**: a pin at it shows the renderer's
-            // window through its host, and a hover shows the window itself (see `f3d_player`).
+            // Model: f3d window on every road (hover in place, pin via host thumbnail).
             Self::Model => true,
+            // SVG/HTML/font specimen: WebView2 window.
             _ => self.is_engine(),
         }
     }
 
-    /// Whether this kind is a file that *plays*: GIF, APNG, animated WebP, a HEIF or AVIF
-    /// sequence and an animated JPEG XL, each decoded frame after frame into the one queue.
-    ///
-    /// What it answers is asked by a relayout above all: a decode of one of these begins the file
-    /// at its first frame, so a frame installed over a playing animation is the animation started
-    /// again rather than the same picture laid out another size (see `relayout_pinned_media`).
+    /// Whether this kind plays frame by frame: GIF, APNG, WebP, HEIF/AVIF, animated JXL.
+    /// GIF/APNG/WebP stream via `StreamedFrames` (decoder thread + bounded queue); HEIF and JXL
+    /// decode whole into `MediaData::frames`. Relayout asks this: a decode restarts at frame 0, so
+    /// re-decoding over a playing animation restarts it (see `relayout_pinned_media`,
+    /// `PinRelayoutRoad::Zoom`).
     pub(super) fn is_animation(&self) -> bool {
         matches!(
             self,
@@ -285,15 +248,16 @@ impl MediaType {
         )
     }
 
-    /// Whether this is a sound, whose card is the one painted preview that changes while it is
-    /// on screen: the clock and the bar under it are drawn from a player that is running.
+    /// Whether this is a sound (`MediaType::Audio`): its painted card is the one painted preview
+    /// whose frame keeps changing while on screen — clock and bar are repainted from the running
+    /// player (`src/ui/preview_window/media_data.rs::refresh_audio_card`).
     pub(super) fn is_audio(&self) -> bool {
         matches!(self, Self::Audio)
     }
 
-    /// Whether this preview's appearance is painted into its own frame rather
-    /// than recomposited from shared pixels, which is what decides whether a
-    /// theme switch means rebuilding it.
+    /// Whether the rendered frame bakes in theme colours/fonts (`Text | Archive | Peazip | Audio`),
+    /// so a theme/Refresh switch must rebuild it from the show record rather than recomposite
+    /// shared pixels (`media_data.rs::current_media_is_painted`, `event_loop.rs` Refresh arm).
     pub(super) fn is_painted(&self) -> bool {
         matches!(
             self,
@@ -301,10 +265,10 @@ impl MediaType {
         )
     }
 
-    /// Whether this kind has a picture for the round bubble a collapsed pin becomes. The
-    /// kinds whose frame *is* a picture have one; a page of text, an archive's listing and a
-    /// sound's card are layouts of text, which at a bubble's size is a grey smear rather than
-    /// a picture of anything, so they are drawn as a mark instead (see `pin_chrome`).
+    /// Whether the kind's held frame is a picture a collapsed pin's round bubble can show (cut to a
+    /// circle, `pin_bubble.rs::bubble_art`). `Text`, `Archive`, `Peazip` and `Audio` are text
+    /// layouts that read as a grey smear at bubble size, so they show `bubble_mark` instead.
+    /// `Unplayable` is included so a failed file's cross shows as the picture.
     pub(super) fn has_bubble_picture(&self) -> bool {
         matches!(
             self,
@@ -323,33 +287,28 @@ impl MediaType {
                 | Self::Office
                 | Self::Libre
                 | Self::Calibre
-                // The cross is a frame like any other, so a bubble collapsed over a file that
-                // failed shows the failure rather than a mark standing in for a picture.
+                // Cross is a frame like any other: the bubble shows the failure, not a generic mark.
                 | Self::Unplayable
         )
     }
 
-    /// Whether a pinned window of this kind is a picture the wheel zooms.
+    /// Whether a pinned window of this kind gets a `PinZoom` view (`pin_install.rs` take-up) and
+    /// can be wheel-zoomed.
     ///
-    /// It is the kinds whose frame is a picture rather than a layout: still ones, the five
-    /// animation kinds whose next frame is another picture of the same file, a texture, the picture
-    /// a design document or a vector drawing is previewed from, the picture an image converter
-    /// developed, and a page this app rasterizes — a comic's plate, a book's, and the page a
-    /// document previewer or a render engine drew. A page is the file rasterized at whatever box it
-    /// is asked for, so a zoom past the box it is drawn at is the same file laid out again at the
-    /// size the picture is drawn at, sharp as the source allows, rather than a stretched copy of the
-    /// last frame (see `box_is_covered` and `PinRelayoutRoad::Zoom`).
+    /// Covers still pictures, `Dds`, the five animation kinds, `Design`, `Vector`, `Magick`, and the
+    /// rasterized page kinds `Comic`, `Office`, `Libre`, `Calibre`. A zoom past the held frame's box
+    /// re-rasterizes at the picture's size (`PinRelayoutRoad::Zoom`, `box_is_covered`) — except an
+    /// animation, which never re-decodes on zoom and is stretched into the zoomed box instead
+    /// (`pin_install.rs::relayout_pinned_media`).
     ///
-    /// **A PDF is deliberately not one of these, and that is a question about who draws it.** A
-    /// pinned PDF's band is Chromium's own viewer (`engines::pdf_viewer`), and the wheel over it is
-    /// the document's — a scroll, and `Ctrl` with a notch for the document's own zoom — so a notch
-    /// this app counted instead would be a pin's window growing and moving around a page that never
-    /// moved at all (see `PIN_ZOOM_REGION` and "The two PDF roads"). Nothing else about a PDF
-    /// changes here: the raster the pin is taken up on is still page one.
-    ///
-    /// A video is the other refusal, and for the opposite reason: its picture is sharp at any size
-    /// too, but it belongs to a player of somebody else's, whose window is under the band rather
-    /// than drawn into it (see `draws_in_a_window_of_its_own`).
+    /// `Pdf` is deliberately excluded: in Full Mode the pinned band is Chromium's viewer
+    /// (`src/engines/pdf_viewer.rs`), whose wheel does its own scroll/Ctrl-zoom, and a Preview Mode
+    /// PDF pin keeps the single page-one raster; either way `pin.zoom` stays `None`, so
+    /// `PIN_ZOOM_REGION` never covers a PDF band and notches over a viewer are posted to Chromium
+    /// (`src/shell/wheel_input.rs::wheel_hook_proc`; `ARCHITECTURE.md` "The two PDF roads").
+    /// `Video`/`NativeVideo` are excluded too: films follow their box through the host/player
+    /// (`relayout_pinned_media`), so there is no zoom view. Layout kinds (text, archives, audio
+    /// card, engine pages, models) are not pictures.
     pub(super) fn is_zoomable_picture(&self) -> bool {
         matches!(
             self,
@@ -370,12 +329,10 @@ impl MediaType {
         )
     }
 
-    /// The mark the bubble carries when there is no picture to stand in for one.
-    ///
-    /// What a bubble stands for is asked of the kind and the *playback* together, because the mark
-    /// is the answer to both and there is no bubble to ask on a tick later: a film and a sound
-    /// carry the glyph of what they are doing at the moment the pin collapsed, where a page is a
-    /// page whether or not anything is being read from it.
+    /// Mark a bubble shows when no art is drawn (and, for Play/Pause, over art too; see
+    /// `src/text/pin_chrome/bubble.rs::BubbleMark`). `playing` is read per paint
+    /// (`pin_bubble.rs::bubble_is_playing`): `Video`/`NativeVideo`/`Audio` -> Play/Pause;
+    /// `Text`/`Archive`/`Peazip` -> Page; others -> Picture.
     pub(super) fn bubble_mark(&self, playing: bool) -> pin_chrome::BubbleMark {
         match self {
             Self::Video | Self::NativeVideo | Self::Audio => {
@@ -391,45 +348,33 @@ impl MediaType {
     }
 }
 
-/// A single frame of image data
+/// One decoded frame. `UNIT`/`CONTRACT`: `pixels` is straight-alpha (non-premultiplied) BGRA,
+/// top-down, `width * height * 4` bytes; `compose_preview_row` premultiplies into the band
+/// (`src/ui/preview_window/pixels.rs`).
 #[derive(Clone)]
 pub(super) struct ImageFrame {
     pub(super) pixels: Vec<u8>,
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) delay_ms: u32, // Delay before next frame (for animations)
-    /// The frame's index from the file's first frame, which is what the place a picture that plays
-    /// has got to is a place *in*: the frames of such a file are one ordered run, and a playhead
-    /// moves through that run rather than through the frames in hand — the player gives back the
-    /// frames it has played, and a decode may be begun part-way through the file, so a frame's
-    /// index among the frames in hand is not the same number (see `release_played_frames` and
-    /// `current_frame_of_file`).
-    ///
-    /// Every frame of a file that does not play is `0`: a picture, a page, a card and a film's
-    /// thumbnail are each the whole of what they show, and there is no run to be part of.
+    pub(super) delay_ms: u32, // UNIT: ms hold before next frame (animations); 0 for stills.
+    /// 0-based index of this frame in its file: the place a playing picture's playhead lives in.
+    /// Frames in hand can omit released frames or start part-way through the file, so list index
+    /// != file index (`release_played_frames`, `MediaData::current_frame_of_file`,
+    /// `keep_animation_place`). Always `0` for non-playing kinds (picture, page, card, thumb).
     pub(super) file_index: usize,
-    /// Whether every pixel of the frame has an alpha of 255, which is what lets a repaint
-    /// copy the frame instead of blending it pixel by pixel.
+    /// True iff every pixel has alpha 255, allowing a repaint to copy the frame instead of
+    /// blending per pixel (`compose_preview_pixels_into`; display-sized video/animation savings).
     ///
-    /// A frame that is opaque everywhere is the surface it is drawn on already, whatever the
-    /// backdrop behind it is, so composing it is a copy of its bytes — and at the size of a
-    /// display that is the difference between a few gigabytes a second and a few hundred
-    /// megabytes, on every frame of a video or an animation (see
-    /// `compose_preview_pixels_into`).
-    ///
-    /// It is asked where the pixels are made, off the thread that draws them, and never
-    /// guessed: a frame whose producer has not asked keeps the blend, which is the same
-    /// picture by a longer road. `false` is therefore always safe and `true` never is — the
-    /// one producer that says so without asking is the video path, which forces the alpha of
-    /// every pixel it writes (see `copy_locked`).
+    /// CONTRACT: computed at frame creation (`ImageFrame::new`/`set_pixels`); `false` is always
+    /// safe, `true` must be proven. The only producer forcing `true` without a scan is the native
+    /// video path, which writes alpha 255 for every pixel
+    /// (`media_data.rs::take_native_video_frame`, `video_player::copy_locked`/`copy_row_opaque`).
     pub(super) opaque: bool,
 }
 
 impl ImageFrame {
-    /// A frame of `pixels`, with its opacity asked of the pixels themselves.
-    ///
-    /// The question is a pass over the frame, which is why it is asked here rather than by
-    /// whoever composes it: a pass per repaint would cost what the copy it enables saves.
+    /// Build a frame from `pixels`, computing `opaque` in one scan here (off the paint thread) so
+    /// repaints never re-scan (see `ImageFrame::opaque`).
     pub(super) fn new(pixels: Vec<u8>, width: u32, height: u32, delay_ms: u32) -> Self {
         let opaque = pixels_are_opaque(&pixels);
 
@@ -443,15 +388,15 @@ impl ImageFrame {
         }
     }
 
-    /// Replace the pixels of a frame, with the opacity asked of them again.
+    /// Replace `pixels` and recompute `opaque`.
     pub(super) fn set_pixels(&mut self, pixels: Vec<u8>) {
         self.opaque = pixels_are_opaque(&pixels);
         self.pixels = pixels;
     }
 }
 
-/// Whether every pixel of a frame is opaque, which is what a repaint copies rather than
-/// blends (see `ImageFrame`).
+/// Whether every 4-byte pixel has alpha 255 (trailing <4 bytes ignored); the `opaque` test for
+/// `ImageFrame`. Full scan: call at frame creation, never per repaint.
 pub(super) fn pixels_are_opaque(pixels: &[u8]) -> bool {
     pixels
         .as_chunks::<4>()
@@ -460,256 +405,219 @@ pub(super) fn pixels_are_opaque(pixels: &[u8]) -> bool {
         .all(|pixel| pixel[3] == 255)
 }
 
-/// Frames an animated preview streams while it plays. The decoder appends to the
-/// queue and the player drains it; `released` records that the player gave back
-/// frames it already showed, after which the animation can no longer loop from
-/// memory and the decoder has to start the file over.
-///
-/// The two are read and written under this one lock, and that is what makes the
-/// arrangement sound: a pass that ends with nothing given back leaves every frame
-/// in the player's hands and the file needs no decoder again (`decoded`), while a
-/// pass that ends after frames were given back is a pass to run again. Settling
-/// both under the same lock is what keeps a release and the end of a decode from
-/// passing each other, which is a player left holding the last frame of an
-/// animation whose decoder has already gone.
+/// Shared state of a streaming animation decoder (GIF/APNG/WebP; `src/ui/preview_window/animated.rs`):
+/// the decoder appends to `queue`, the player drains it.
+/// INVARIANT: the decoder's end-of-pass decision and `MediaData::release_played_frames` both
+/// settle under this one mutex, so a release cannot pass a pass end; otherwise the player could
+/// hold the last frame of an animation whose decoder is already gone. A pass ending with nothing
+/// given back sets `decoded` (run holds the whole file, loops from memory); a pass ending after
+/// frames were given back (`released`, sticky) replays from frame 0.
 pub(super) struct StreamedFrames {
     pub(super) queue: VecDeque<ImageFrame>,
+    /// Sticky: the player gave back played frames (`release_played_frames`); playback then follows
+    /// the decoder's replay queue instead of looping from memory.
     pub(super) released: bool,
-    /// Whether a pass was decoded whole with nothing given back, so the player
-    /// holds the file entire and loops it from memory. Nothing is released after
-    /// this: a frame dropped out of a file the decoder is done with could never be
-    /// decoded again.
+    /// True once a pass ended with nothing given back and the run holds the whole file, so it can
+    /// loop from memory. INVARIANT: nothing is released after this (or after `finished`); a dropped
+    /// frame could never be decoded again (`release_played_frames` early return).
     pub(super) decoded: bool,
-    /// Whether the decoder thread has left — the whole file or not, on a cancel or a
-    /// panic as much as on a pass that finished — so a player that is waiting for frames
-    /// stops waiting for a thread that is gone (see `MediaData::stream_has_finished`).
-    ///
-    /// It is a separate fact from `decoded` and from the media's `all_frames_loaded`
-    /// because the three answer different questions: a run whose head pass was cancelled
-    /// holds the file's tail and nothing else, and reading its thread's end as "the file is
-    /// whole" is a picture that plays its tail and then holds it for ever (see
-    /// `MediaData::frame_of_file_start`).
+    /// True once the decoder thread has exited (EOF pass, cancel, error or caught panic; set by
+    /// `animated.rs::FrameStreamFinished` drop guard); waiting players stop waiting for frames
+    /// (`MediaData::stream_has_finished`). Distinct from `decoded` and `all_frames_loaded`: a
+    /// cancelled head pass can leave only the file's tail, which has no index-0 frame to wrap to
+    /// (`MediaData::frame_of_file_start`).
     pub(super) finished: bool,
-    /// How many frames the file has, once a pass has read it to its end — the length a player is
-    /// told before the pass that answers the file's head has run at all, so a run that already
-    /// holds every place of the file may play round while that pass is still sharpening it (see
-    /// `MediaData::known_frame_count` and `has_all_file_frames`).
-    ///
-    /// A pass that was cancelled or failed says nothing here: it stopped short of the file it was
-    /// reading, so the count it reached is the count of a fragment (see `decoded`).
+    /// Total frame count once a non-cancelled pass reached the file's end; `None` until then and
+    /// for cancelled/failed passes (their count would be a fragment's). Read by
+    /// `MediaData::known_frame_count` so a run already holding every place can wrap before the
+    /// head pass finishes sharpening it (`has_all_file_frames`).
     pub(super) total_frames: Option<usize>,
 }
 
-/// What a text preview on screen keeps so that it can be worked with: where it is
-/// scrolled to, what is selected in it, and the numbers a press is tested against.
-///
-/// A text preview in full mode always has one of these, whether or not the
-/// document is longer than the frame — a selection needs somewhere to live even
-/// when there is nothing to scroll. Without full mode a text preview keeps none of
-/// it: nothing scrolls, nothing is selected, and a pointer over it dismisses it the
-/// way any other preview is dismissed.
+/// Mutable page state of a pinned text preview (`load.rs::painted_text_media`, created only when
+/// `options.full_mode`): scroll position, selection/caret, find bar and hit-test geometry. A
+/// full-mode page keeps one even when it fits its box (selection needs a home); without full mode
+/// there is no state — nothing scrolls or selects and the hover dismisses like any other kind.
 pub(super) struct TextPreviewState {
     pub(super) path: PathBuf,
     pub(super) options: TextPreviewOptions,
     pub(super) dpi: u32,
-    /// The full pixel height of the display this page was drawn for: text glyphs are a
-    /// share of this height rather than of `dpi`, and laying the page out again keeps it.
+    /// Full pixel height of the display this page was drawn for; glyph size is a share of this
+    /// height, not of `dpi`, and re-layout keeps it (`TextMetrics::for_screen_height`).
     pub(super) screen_height: u32,
     pub(super) width: u32,
     pub(super) height: u32,
-    /// Document line the frame starts at, and how many it shows.
+    /// First document line shown, and how many lines the frame holds.
     pub(super) first_line: usize,
     pub(super) visible_lines: usize,
-    /// Lines the preview can reach, which is also the range its scrollbar is
-    /// drawn and dragged in.
+    /// Document lines the preview can reach; the range the scrollbar maps and drags in.
     pub(super) scrollable_lines: usize,
-    /// The bar drawn in the frame, kept so a drag can be tested against it.
+    /// Scrollbar geometry painted into the frame, kept for drag hit-testing
+    /// (`pointer.rs::text_scroll_drag_target`).
     pub(super) scrollbar: Option<text_preview::ScrollBar>,
-    /// Whether the pointer is currently dragging the thumb.
+    /// Whether the pointer is dragging the scrollbar thumb (`pointer.rs::is_text_scroll_dragging`).
     pub(super) dragging: bool,
-    /// The painted lines, each carrying the document line it belongs to, which is what a press is
-    /// turned back into a place in the document against.
+    /// Painted rows (`text_preview::FrameLine`); each carries `source` = `(document line, char
+    /// offset)` for the row's start, mapping a frame point back to a document place
+    /// (`text_preview::position_in`, `word_in`, `line_in`).
     pub(super) lines: Vec<text_preview::FrameLine>,
-    /// What is selected in the page, as places in its own document, and whether a drag is
-    /// extending it.
+    /// Page selection in document coordinates, and whether a drag is extending it.
     pub(super) selection: Option<text_preview::Selection>,
     pub(super) selecting: bool,
-    /// Whether the page has the reader's focus: the caret is drawn and the caret's keys are answered
-    /// only while it does. A page is drawn unfocused and takes the focus from a press in its body,
-    /// and loses it to a press on the pin's caption — and nothing else about the page is touched
-    /// either way, so a page pressed into again comes back to the caret it was left at (see
-    /// `text_caret::page_has_focus`).
+    /// Whether the page has keyboard focus: only then is the caret drawn and are caret keys
+    /// answered. Starts `false`; a press in the page body sets it (`begin_text_selection`), a
+    /// press on the pin caption clears it (`text_caret::unfocus_page`); nothing else touches it,
+    /// and focus loss keeps caret/selection (`text_caret::page_has_focus`).
     pub(super) focused: bool,
-    /// Where the page's caret stands, and the column a vertical move is aimed at.
-    ///
-    /// The page is a document the reader moves through rather than a box they scroll, so the caret
-    /// is the page's own mark and outlives a key that did not move it. `caret` is `None` until a key
-    /// or a press has put one down: a page that has just been drawn has no caret to blink, which is
-    /// what keeps a pinned page from looking like a field nobody has clicked into. `goal` is the
-    /// column the last vertical move aimed at, dropped by every move that is not one — a `←` after a
-    /// `↓` over a short line is a caret the reader put somewhere, and the next `↓` aims from there
-    /// (see `text_preview::Motion::is_vertical`).
+    /// Caret position, or `None` until a key or press places one (a fresh page draws no caret).
+    /// `caret_goal` is the column a vertical move aims at: `Some` only across a run of vertical
+    /// moves, dropped (`None`) by any non-vertical move (`text_preview::moved`,
+    /// `text_preview::Motion::is_vertical`).
     pub(super) caret: Option<text_preview::Place>,
     pub(super) caret_goal: Option<usize>,
-    /// The caret's blink: whether it is drawn this half of its phase and when that turns over. A
-    /// caret goes solid on every move and on a selection, and only a phase change asks for a repaint
-    /// (see `text_find_field::CaretBlink`).
+    /// Caret blink phase; solid after any move/press/selection, and only a phase flip requests a
+    /// repaint (`text_find_field::CaretBlink`, `text_caret::the_caret_turned`).
     pub(super) caret_blink: text_find_field::CaretBlink,
-    /// The caret moves the page was told while the message that brought them was being delivered,
-    /// in the order they were pressed: a window procedure may not read a document and may not paint
-    /// one, so the move is written down here and run by the tick (see `text_caret::settle`).
+    /// Caret moves queued by the window procedure in arrival order for the tick
+    /// (`text_caret::settle`): a window procedure may not read or paint the document.
     pub(super) pending_caret: Vec<text_caret::CaretMove>,
-    /// The word a double press took, kept for as long as the drag that followed it runs: a drag is
-    /// grown by whole runs of characters while this is set, and by the character under the hand
-    /// otherwise (see `begin_text_selection` and `extend_word_selection`).
+    /// Word taken by a double press while its drag runs: the drag grows by whole runs
+    /// (`text_preview::extend_word_selection`) while set, by characters otherwise
+    /// (`begin_text_selection`).
     pub(super) word_drag: Option<text_preview::Selection>,
-    /// When and where the pointer last pressed on the page, and how many presses of that place have
-    /// run together into the gesture they are read as: one press is a caret where it landed, the
-    /// second is the word under it, and the third is the whole line that word is on. A press that
-    /// landed outside the time or the box the machine reads a double click in begins the count
-    /// again (see `begin_text_selection`).
+    /// `(time, point, count)` of the last press on the page: press 1 = caret at point, 2 = word
+    /// under it, 3+ = whole line; a press outside double-click time/box restarts at 1
+    /// (`begin_text_selection`).
     pub(super) click_run: Option<(Instant, (i32, i32), u8)>,
-    /// Where the pointer last was while a drag was growing a selection, in the frame's own
-    /// coordinates, or nothing while no drag is running. A drag carried past the edge of the box is
-    /// one the page has to follow, and where the pointer is is the whole of what says so (see
-    /// `text_drag_step`).
+    /// Last pointer point, in frame coordinates, while a selection drag runs; a drag carried past
+    /// the box edges scrolls and extends toward the edge (`pointer.rs::text_drag_step`).
     pub(super) drag_pointer: Option<(i32, i32)>,
-    /// The find bar over the page: whether it is up, the query it holds, the two switches under it
-    /// and where that query was found (see `text_find`).
+    /// Find bar state over the page (`FindState`, `text_find.rs`).
     pub(super) find: FindState,
 }
 
-/// What a pinned page's find bar holds, and what has been asked of it since the tick last looked.
+/// State of a pinned page's find bar: open flag, query field, switches, matches and edits queued
+/// for the tick (`src/ui/preview_window/text_find.rs`).
 ///
-/// The query outlives the bar — a bar closed with `Esc` and opened again comes back at the query it
-/// was left with, and `Ctrl`+`F` over an open bar is a bar asked for rather than a query thrown
-/// away — while the matches do not: a bar that is not up draws no highlights, so closing it clears
-/// the places it had found and reopening searches for them again (see `text_find::settle`).
+/// The query outlives the bar (`Close` keeps it; reopening comes back at it), except `Esc` on a
+/// non-empty query empties it first and a second `Esc` closes. Matches do not outlive the bar:
+/// close clears `matches`/`current`, and reopening queues `SearchAgain` (`text_find::settle`).
 #[derive(Default)]
 pub(super) struct FindState {
-    /// Whether the bar is up and owns the keyboard.
+    /// Whether the bar is up and owns the keyboard (the keyboard hook stands down while it is).
     pub(super) open: bool,
-    /// The query, the caret in it and the selection between the caret and its anchor, with the
-    /// undo and redo the field keeps: every edit is written down in the field rather than in a
-    /// bare string, because an append-only box is not a text field a hand can correct (see
-    /// `text_find_field`).
+    /// Query field: text, caret, selection and undo/redo (`text_find_field::Field`).
     pub(super) field: text_find_field::Field,
-    /// Whether the search minds case, and whether it takes only whole words. Both are off as the
-    /// bar opens, which is the ordinary find every reader expects.
+    /// Whether the search is case-sensitive; defaults `false`, persists across close/reopen.
     pub(super) case_sensitive: bool,
+    /// Whether the search matches whole words only; defaults `false`, persists across close/reopen.
     pub(super) whole_word: bool,
-    /// Every place the query is found, in document order, and which of them the reader is on. The
-    /// current one is an index into `matches`, and nothing while the query is empty or found nowhere.
+    /// Every match of the query in document order; `current` indexes into `matches` and is `None`
+    /// when the query is empty or matches nothing.
     pub(super) matches: Vec<text_preview::Selection>,
     pub(super) current: Option<usize>,
-    /// What the bar was told while the message that brought it was being delivered, kept in the
-    /// order it arrived for the tick that can run the search it asks for: a window procedure may not
-    /// style a document, and a low-level hook may not take a lock at all (see `text_find::settle`).
+    /// `FindEdit`s queued in arrival order by the window procedure/press for the tick to apply
+    /// (`text_find::settle`): a window procedure may not style the document; the keyboard hook
+    /// stands down while the bar is open so keys arrive as `WM_KEYDOWN`/`WM_CHAR`.
     pub(super) pending: Vec<FindEdit>,
-    /// The card's control the pointer is over and the one a press is holding, which is what draws a
-    /// button lit and stepped in (see `text_find::hover` and `text_find::press`).
+    /// Card control under the pointer and the one a press is holding (drawn lit/pressed;
+    /// `text_find::hover`, `text_find::press`).
     pub(super) hovered: Option<pin_chrome::FindBarPart>,
     pub(super) pressed: Option<pin_chrome::FindBarPart>,
-    /// The repeat a chevron held down owes, or nothing while none is held (see `Hold`).
+    /// Repeat owed by a held chevron, or `None` (`Hold`).
     pub(super) hold: Option<Hold>,
-    /// Whether a press in the field is being dragged, which is what keeps the pointer captured until
-    /// the release and what grows the selection while the hand moves (see `text_find::drag`).
+    /// Whether a press in the field is being dragged (pointer stays captured until release;
+    /// `text_find::drag`).
     pub(super) dragging: bool,
-    /// When and where the pointer last pressed in the field, and how many presses of that place have
-    /// run together: the second one takes the word under the pointer (see `text_find::press`).
+    /// `(time, point, count)` of the last press in the field; count >= 2 takes the word under the
+    /// pointer (`text_find::press`; a one-line field has no line step).
     pub(super) click_run: Option<(Instant, (i32, i32), u8)>,
-    /// Whether the caret is drawn at this moment, and when its blink turns over (see `CaretBlink`).
+    /// Field caret blink phase (`CaretBlink`).
     pub(super) blink: text_find_field::CaretBlink,
-    /// Which surface the keyboard is aimed at, which is what a `Ctrl`+`C` under the bar copies from
-    /// (see `FindFocus` and `text_find::copy_target`).
+    /// Last focused surface; decides which selection `Ctrl`+`C` copies (`FindFocus`,
+    /// `text_find::copy_target`).
     pub(super) focused: FindFocus,
-    /// Which query of the run's history the field is showing, or nothing while it is showing what the
-    /// reader is typing, and the query they were typing before the history was walked — what `↓` comes
-    /// back to (see `text_find::step_the_history`).
+    /// Index into the run's query history being shown (`None` while showing the typed draft), and
+    /// the draft saved before stepping back (`↑`/`↓`; `text_find::step_the_history`).
     pub(super) history_at: Option<usize>,
     pub(super) history_draft: Option<String>,
 }
 
-/// The two surfaces a pinned page with a find bar over it has, and which of them was focused last.
+/// Which of a pinned page's two surfaces with a find bar was focused last.
 ///
-/// **Focus follows the hand, and the bar opens with the field focused.** A click in the query is the
-/// field, a click in the page under the bar is the page — that is a selection made in the page, and
-/// it is made whether or not a bar is up — and `Ctrl`+`F` over either is the bar asking for its
-/// field. What it decides is which selection a `Ctrl`+`C` copies: a reader who selected a word in
-/// the page and then clicked into the query to search for it is copying the query, and one who typed
-/// a query and then clicked into the page is copying the page.
+/// Focus follows the hand: opening the bar and `Ctrl`+`F` focus the query (`Field`); a press in
+/// the page body focuses the page (`Page`, `begin_text_selection`). Decides which selection
+/// `Ctrl`+`C` copies (`text_find::copy_target`): page selection then click in query -> query;
+/// typed query then click in page -> page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum FindFocus {
-    /// The bar's query.
+    /// The bar's query (default).
     #[default]
     Field,
     /// The page under the bar.
     Page,
 }
 
-/// A step button of the find bar held down: which one it is, the way it steps, and when the next step
-/// is due.
-///
-/// The press itself is a step of its own, so this is only ever the one after it: a hand that lets go
-/// inside the delay has stepped once, and one that stays has stepped again on the tick that comes
-/// after it (see `text_find::settle` and `text_find::release`).
+/// A find-bar step chevron held down: step direction (`delta`, ±1) and when the next repeat step
+/// is due. The initial press already queued one step (`FindEdit::Step`); `due` fires first after
+/// `HOLD_DELAY_MS` (350 ms), then every `HOLD_REPEAT_MS` (90 ms) (`text_find::take_the_press`,
+/// `text_find::step_the_hold`; cleared by `text_find::release`).
 pub(super) struct Hold {
     pub(super) delta: i32,
     pub(super) due: Instant,
 }
 
-/// One thing a find bar was told, in the order it was told it (see `FindState::pending`).
+/// One find-bar edit queued in arrival order (`FindState::pending`), applied by `text_find::settle`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum FindEdit {
-    /// A character typed into the query at the caret, replacing whatever is selected.
+    /// Character typed at the caret, replacing the selection.
     Typed(char),
-    /// The selection, or the character before the caret, taken back out of the query.
+    /// Delete selection, or character before caret.
     Backspace,
-    /// The selection, or the character after the caret, taken out of the query.
+    /// Delete selection, or character after caret.
     DeleteForward,
-    /// The selection, or the word before the caret, taken out of the query.
+    /// Delete selection, or word before caret.
     DeleteWordLeft,
-    /// The selection, or the word after the caret, taken out of the query.
+    /// Delete selection, or word after caret.
     DeleteWordRight,
-    /// The caret moved, extending the selection rather than collapsing it where the flag is set.
+    /// Move caret; `true` extends selection instead of collapsing it.
     Move(text_find_field::Motion, bool),
-    /// The whole query selected: `Ctrl`+`A`, and `Ctrl`+`F` over a bar that is already up.
+    /// Select the whole query (`Ctrl`+`A`; `Ctrl`+`F` calls `Field::select_all` directly —
+    /// `text_find::open_text_find`).
     SelectAll,
-    /// The selection put on the clipboard, which is `Ctrl`+`C` and nothing where nothing is selected.
+    /// Copy focused surface's selection (`Ctrl`+`C`; falls back to the other surface when the
+    /// focused one has none — `text_find::copy_target`).
     Copy,
-    /// The selection put on the clipboard and taken out of the query: `Ctrl`+`X`.
+    /// Cut the query selection to the clipboard (`Ctrl`+`X`).
     Cut,
-    /// The clipboard pasted at the caret: `Ctrl`+`V`, one line of it (see `sanitize_pasted`).
+    /// Paste clipboard at caret, sanitized to one line (`Ctrl`+`V`,
+    /// `text_find_field::sanitize_pasted`).
     Paste,
-    /// The last edit put back: `Ctrl`+`Z`.
+    /// Undo last field edit (`Ctrl`+`Z`).
     Undo,
-    /// The edit an undo took away put back: `Ctrl`+`Y` and `Ctrl`+`Shift`+`Z`.
+    /// Redo (`Ctrl`+`Y`, `Ctrl`+`Shift`+`Z`).
     Redo,
-    /// The reader stepped forward or back through the matches, wrapping at either end.
+    /// Step matches by `delta` (+1/-1), wrapping at both ends; also commits the query to history.
     Step(i32),
-    /// The reader stepped back through the queries this run has searched (`-1`), or forward again to
-    /// the one they were typing (`1`): what `↑` and `↓` ask of a find field, the widget an editor
-    /// answers them in (see `text_find::step_the_history`).
+    /// Step query history: `-1` = older query from the run's history, `1` = forward toward the
+    /// saved draft (`↑`/`↓`; `text_find::step_the_history`).
     History(i32),
-    /// The case switch flipped, and the search is to run again under it (see `text_find::press`).
+    /// Flip `case_sensitive` and re-run the search.
     ToggleCase,
-    /// The whole-word switch flipped, and the search is to run again under it.
+    /// Flip `whole_word` and re-run the search.
     ToggleWholeWord,
-    /// The bar was opened over a query it already held: nothing changed, and the document is to be
-    /// searched for that query again from the line the reader is on.
+    /// Re-run the search for the bar's current query from `first_line` (`Ctrl`+`F` / reopen).
     SearchAgain,
-    /// `Esc`: a query with text is emptied and the bar left standing, and a query already empty is
-    /// the bar going away (see `text_find::settle`).
+    /// `Esc`: non-empty query -> commit to history and clear; empty query -> close the bar.
     ClearOrClose,
-    /// The bar is to be put away outright, with the page left exactly where it is: the cross, and
-    /// nothing `Esc` does to a query that still has something in it.
+    /// Close the bar with the page unchanged (cross button); keeps the query, does not clear it.
     Close,
 }
 
 impl FindState {
-    /// What a frame is to draw of the bar: every place its query was found, and which of them the
-    /// reader is on — or nothing while the bar is down, or while the query was found nowhere, which is
-    /// a page with no highlights on it (see `text_preview::FindHighlights`).
+    /// Matches + current index to draw as highlights, or `None` when the bar is down or has no
+    /// matches (`text_preview::FindHighlights`; owned clone so the page lock can be released before
+    /// layout).
     pub(super) fn highlights(&self) -> Option<text_preview::FindHighlights> {
         (self.open && !self.matches.is_empty()).then(|| text_preview::FindHighlights {
             matches: self.matches.clone(),
@@ -723,20 +631,17 @@ impl TextPreviewState {
         self.scrollable_lines.saturating_sub(self.visible_lines)
     }
 
-    /// The line a scroll of `lines` from here lands on, kept inside the document.
+    /// Line reached by scrolling `lines` from `first_line`, clamped to the document.
     pub(super) fn scrolled_by(&self, lines: i64) -> usize {
         (self.first_line as i64 + lines).clamp(0, self.max_first_line() as i64) as usize
     }
 
-    /// The line the page is to be scrolled to so that `caret` is on screen, or `None` where it
-    /// already is.
+    /// Line to scroll to so `caret` is visible, or `None` if it already is.
     ///
-    /// **The page moves only to keep the caret in view.** A move that lands inside the screenful
-    /// draws no scroll at all, and one that leaves it takes the page just far enough that the caret
-    /// is a couple of lines clear of the edge — the same lead a find gives the line it found (see
-    /// `FIND_LEAD_LINES`), and the same rule a text editor's own caret keeps. Without the lead a
-    /// caret walked down the page would sit on the very last row, which is a line the reader cannot
-    /// see what comes after.
+    /// The page scrolls only to keep the caret visible, with a lead of
+    /// `2.min(visible_lines.saturating_sub(1))` lines — the `FIND_LEAD_LINES` lead
+    /// `src/ui/preview_window/text_selection.rs::show_found_in_text_preview` gives a match — so a
+    /// caret on the bottom row still shows what follows.
     pub(super) fn scroll_to_show(&self, caret: text_preview::Place) -> Option<usize> {
         let lead = 2usize.min(self.visible_lines.saturating_sub(1));
         let line = caret.0;
@@ -745,8 +650,7 @@ impl TextPreviewState {
             return Some(line.saturating_sub(lead).min(self.max_first_line()));
         }
 
-        // The last line the frame shows is one before its first plus the lines it holds: a caret on
-        // the row past that is a caret the reader cannot see.
+        // Last row the frame shows; a caret past it is off-screen.
         let last = self.first_line + self.visible_lines.saturating_sub(1);
         if line > last {
             let wanted = line + lead + 1 - self.visible_lines;
@@ -761,6 +665,8 @@ impl TextPreviewState {
     }
 }
 
+/// Crop rectangle inside the raw frame, in raw frame pixels (`VideoGeometry::crop`; see
+/// `video_probe::parse_cropdetect_line`).
 #[derive(Clone, Copy)]
 pub(super) struct VideoCrop {
     pub(super) width: u32,
@@ -769,91 +675,78 @@ pub(super) struct VideoCrop {
     pub(super) y: u32,
 }
 
-/// Not `Copy`, and that is the sidecar's doing: it is a path rather than a number, so an answer
-/// read out of the cache is cloned rather than taken by value (see `video_probe`).
+/// A film's probed geometry and subtitle state, cached per file version (`media_data.rs::ProbedGeometry`,
+/// `video_probe.rs::cached_video_geometry`). Not `Copy` because `sidecar`/`derived` hold paths, so
+/// cache reads clone (see `video_probe`).
 #[derive(Clone)]
 pub(super) struct VideoGeometry {
-    /// The shape the preview is placed at: the crop where the probe settled on one, and the
-    /// frame itself where it did not.
+    /// Displayed preview shape (pixel aspect applied by `video_player::displayed_shape`): the crop
+    /// shape when cropdetect settled on one, else the whole frame.
     pub(super) width: u32,
     pub(super) height: u32,
-    /// The frame that shape was read from, which is the whole the crop is a part of: what the
-    /// engine's own source rectangle is normalized over (see `video_player::Crop`).
+    /// Raw frame size the shape and crop were read from; the engine's crop rectangle is normalized
+    /// over this (`src/readers/video_player/playback.rs::Crop::frame_width`).
     pub(super) frame_width: u32,
     pub(super) frame_height: u32,
+    /// Crop rectangle in raw frame pixels; `None` when cropdetect settled on none
+    /// (`video_probe::best_valid_crop`).
     pub(super) crop: Option<VideoCrop>,
-    /// How long the file plays, where the probe read it: what a pinned preview's transport bar
-    /// is drawn against. Neither engine hands a length over — FFmpeg's player reports nothing at
-    /// all, and the media engine's duration is only known once it is playing — so the probe that
-    /// measures the file is asked for this at the same time it is asked for the shape.
+    /// Duration in seconds from the probe (`ffprobe` format duration on the FFmpeg route,
+    /// `video_player::header` on engine/mpv routes); `None` when unmeasured. A pinned mpv film with
+    /// `None` asks the player once (`pin_playback.rs::settle_pin_duration`).
     pub(super) duration: Option<f64>,
-    /// How many subtitle streams the file carries and which of them the player would reach for
-    /// by itself — the whole of what a track choice is made of here (see `video_subtitles`).
+    /// Subtitle stream count + player-default stream index (`SubtitleStreams`; read via
+    /// `dimensions.rs::video_subtitles`). Zeroed by the probe when the Subtitles switch is off.
     pub(super) subtitles: SubtitleStreams,
-    /// The subtitle file lying beside the film, where the folder holds one — the whole of
-    /// that file, which is why the filter beside it names no track (see `subtitle_filter`).
-    ///
-    /// It is here rather than looked for at the launch because looking for it is a walk of the
-    /// film's whole folder, and this struct is what the launch reads instead of reading the
-    /// directory (see `video_sidecar`).
+    /// Sidecar subtitle file found beside the film (`.srt`/`.ass`/`.ssa`), read once on the probe
+    /// thread (`video_launch.rs::sidecar_for`) because it reads the film's folder; held here so
+    /// launches never touch the directory. `subtitle_filter` names it with no `si=`: the whole file
+    /// is one subtitle stream. `None` when subtitles are off, on native/mpv routes, or none found.
     pub(super) sidecar: Option<PathBuf>,
-    /// The small files this app's own extraction copied the film's subtitle tracks into, with
-    /// the container's fonts that came out beside them, where the extraction has answered (see
-    /// `subtitle_files`). `None` while nothing has been extracted yet, which is the state the
-    /// first hover of a film is answered in.
-    ///
-    /// A hover that draws one of these opens a few-dozen-kilobyte file rather than the film,
-    /// which is the whole of the difference the extraction exists to make — measured, a cold
-    /// 1.4 GB film drawn from its extracted `.ass` came up in 492 ms against 14 904 ms with the
-    /// film's own embedded track, which streams the whole container before the first frame (see
-    /// `video_launch::subtitle_filter`).
+    /// Extracted subtitle copies + dumped container fonts when `subtitle_files::resolve` found a
+    /// finished folder; `None` before first extraction, when subtitles are off, or on native/mpv
+    /// routes (`video_probe.rs::probe_video_geometry`). A hover drawing a derived file opens a
+    /// small file instead of streaming the film: measured 492 ms vs 14 904 ms cold on a 1.4 GB film
+    /// (`src/ui/preview_window/subtitle_files.rs` module doc; `video_launch.rs::subtitle_filter`).
     pub(super) derived: Option<DerivedSubtitles>,
-    /// The codec name of every subtitle stream, by subtitle-relative index, and of every
-    /// attachment in the container's own order: the two lists the extraction's one command is
-    /// built from, held beside the answer so that the launch which asks for the pass needs no
-    /// second read of the header (see `subtitle_files::request_extraction`).
+    /// Codec name per subtitle stream, by subtitle-relative index; half of the extraction command
+    /// (`subtitle_files.rs::extraction_args`) carried on the geometry so the launch needs no second
+    /// header read (`subtitle_files.rs::request_extraction`).
     pub(super) subtitle_codecs: Vec<String>,
+    /// Codec name per container attachment in container stream order (`-dump_attachment:t:<n>`
+    /// index); only `ttf`/`otf` are dumped as fonts (`subtitle_files.rs::extraction_args`).
     pub(super) attachment_codecs: Vec<String>,
-    /// Whether the one extraction pass has failed, which is the flag that keeps it from being
-    /// asked for again: the film is then drawn *without* subtitles and stays fast, because the
-    /// film's own embedded track is never named (see `video_launch::subtitle_filter`).
+    /// True once the one extraction pass failed; `request_extraction` then never re-asks for this
+    /// file version, so the film plays without subtitles and is never streamed for its embedded
+    /// track (`subtitle_files.rs::finish`, `video_launch.rs::subtitle_filter`).
     pub(super) subtitle_extraction_failed: bool,
 }
 
-/// The small files this app copied a film's own subtitle tracks into, with the fonts
-/// that came out of the container beside them (see `subtitle_files`).
+/// Extracted subtitle track copies for one film plus its dumped container fonts
+/// (`src/ui/preview_window/subtitle_files.rs`).
 #[derive(Clone, Default)]
 pub(super) struct DerivedSubtitles {
-    /// By subtitle-relative index: the file for that track, or `None` for one that
-    /// could not be copied (a codec with no small form).
+    /// Per subtitle-relative index: copied file path, or `None` when that codec has no small form.
     pub(super) tracks: Vec<Option<PathBuf>>,
-    /// The folder the container's attached fonts were dumped into, where any were.
+    /// Folder holding dumped container fonts; `Some` only when at least one file was dumped.
     pub(super) fonts: Option<PathBuf>,
 }
 
 impl DerivedSubtitles {
-    /// The copied file for one subtitle-relative track, where that track was copied at all: a
-    /// track whose codec has no small form has no file, and its slot is `None` rather than a
-    /// path to something that is not there (see `subtitle_files`).
+    /// Copied file for subtitle-relative `index`, or `None` when that track was not copied.
     pub(super) fn track(&self, index: usize) -> Option<&Path> {
         self.tracks.get(index).and_then(|track| track.as_deref())
     }
 }
 
-/// A file's subtitle streams, counted and ordered the way FFmpeg's `-sst s:` specifier orders
-/// them: from zero, counting only subtitle streams, whichever numbers the video and audio
-/// streams around them happen to carry.
+/// A film's subtitle streams ordered as FFmpeg's `-sst s:<i>` counts them: 0-based among subtitle
+/// streams only, independent of the container's stream numbers (`video_probe.rs::parse_subtitle_streams`).
 ///
-/// Both numbers are needed and neither is enough alone. The count is what a next-track press
-/// wraps within, so a key pressed on a one-track file is a key that does nothing rather than a
-/// track that does not exist; the first is what a relaunch is given before the user has chosen
-/// anything, which is the player's own choice written down rather than this app's guess at it —
-/// and writing it down is the point, because a relaunch that left it unnamed would be a relaunch
-/// that let the player's own default stand in for a choice this app had forgotten to keep.
-///
-/// The default is *no* streams rather than one, because "the header was never read" and "the
-/// header said there are none" are the same answer to every question here — which is not the same
-/// thing as reading the tracks out of it.
+/// `count`: what a next-track press wraps within (0 or 1 stream -> press is a no-op).
+/// `first`: player's default subtitle stream (first marked default, else 0), recorded so a
+/// relaunch passes it back rather than letting the player re-decide.
+/// Default `count: 0, first: 0`: "header unread" and "no subtitles" answer identically here;
+/// reading the tracks is a separate question (`dimensions.rs::video_subtitles`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) struct SubtitleStreams {
     pub(super) count: usize,
@@ -861,15 +754,14 @@ pub(super) struct SubtitleStreams {
 }
 
 impl SubtitleStreams {
-    /// What a relaunch is told when nothing has been chosen: the player's own first choice,
-    /// written down so that it survives the relaunch, and nothing at all for a file with no
-    /// subtitles — where naming a track is a track in a file that has none.
+    /// Subtitle-relative track a relaunch is given when the user has not chosen: `Some(first)`
+    /// when `count > 0`, else `None` (never name a track for a file with none).
     pub(super) fn chosen(&self) -> Option<usize> {
         (self.count > 0).then_some(self.first)
     }
 }
 
-/// The file a hover message is about.
+/// Path of a hover message (`Show`/`ShowKeyboard`); `None` for every other message, including `Pin`.
 pub(super) fn show_path(show: &PreviewMessage) -> Option<&PathBuf> {
     match show {
         PreviewMessage::Show(path, ..) | PreviewMessage::ShowKeyboard(path, ..) => Some(path),
@@ -877,8 +769,8 @@ pub(super) fn show_path(show: &PreviewMessage) -> Option<&PathBuf> {
     }
 }
 
-/// The file a pin command is about, if this message is one. A pin is no show: asking for its
-/// file through `show_path` answers nothing, and a check that did so would never promote.
+/// Path of `PreviewMessage::Pin`, if this is a pin request. CONTRACT: `show_path` returns `None`
+/// for a `Pin`; pin-request matches must use this (`event_loop.rs` owed-press match).
 pub(super) fn pin_request_path(request: &PreviewMessage) -> Option<&PathBuf> {
     match request {
         PreviewMessage::Pin { path, .. } => Some(path),
@@ -886,21 +778,16 @@ pub(super) fn pin_request_path(request: &PreviewMessage) -> Option<&PathBuf> {
     }
 }
 
-/// A hover about to be replayed, anchored where it belongs now.
+/// A hover about to be replayed, re-anchored to the current pointer position.
 ///
-/// A mouse hover is replayed where the pointer is rather than where the hover opened:
-/// what is being put back is the preview of the file under the hand, and the display
-/// it is being put back on is the one the pointer is on now — the point it opened from
-/// resolves the display it came from, which is the one that is gone. A keyboard hover
-/// is the item's own place and is replayed as it came.
-///
-/// It is asked of every mouse hover the loop takes up, and not only of the ones being
-/// replayed. The point a `Show` arrives with is one the Explorer hook sampled at the top
-/// of its own tick — ahead of a walk through the shell and of the look for the `Avoid`
-/// region the layout is placed by — so the better part of a frame has passed by the time
-/// anything is laid out from it, and a fast hand covers dozens of pixels in that time. The
-/// one thing the layout does with the point is keep the box clear of it, which is worth
-/// something only while the point is still the hand's.
+/// Only `Show` is re-anchored: a mouse hover's point is where the hand is now, while the
+/// original point was sampled at the top of the Explorer hook's tick — before the shell walk
+/// (`get_file_under_cursor`) and the `Avoid` look (`avoid_box_under_cursor`) — so layout (which
+/// keeps the box clear of the point) needs the current cursor. On replay the old point can also
+/// resolve a display that is gone; the current point picks the display the preview belongs on now.
+/// `ShowKeyboard` carries the item's own place and is returned unchanged.
+/// Called for every mouse hover the loop takes up, not only replays
+/// (`event_loop.rs::run_preview_window`).
 pub(super) fn replay_where_the_pointer_is(show: Option<PreviewMessage>) -> Option<PreviewMessage> {
     match (show, cursor_position()) {
         (Some(PreviewMessage::Show(path, _, _, avoid)), Some(cursor)) => {
@@ -910,20 +797,15 @@ pub(super) fn replay_where_the_pointer_is(show: Option<PreviewMessage>) -> Optio
     }
 }
 
-/// Whether a hover message is one the loop may act on, given whether a preview is pinned.
+/// Whether the loop may act on a message given whether a preview is pinned; hover `Show`/
+/// `ShowKeyboard` are refused while pinned, all other messages pass.
 ///
-/// A pinned preview is the whole of what this app is showing, and the hover machinery is refused
-/// at three doors for it: the Explorer hook's `show_preview` and `show_preview_keyboard`, which
-/// answer nothing while a pin is up, and this one. It is asked here as well because the hook is
-/// not the only thing a hover comes from — what is on screen is recorded as a hover message
-/// whoever put it there, so an answer that lands for the file the *pin* is showing (a box
-/// measured, a video probed, a page drawn, a setting changed in the tray, a hover that was in
-/// flight when the pin came up) is replayed out of that record as a hover, and one acted on would
-/// stop the pin's media and put a hover where the window was (see the swap's own record and the
-/// gate in `run_preview_window`).
-///
-/// What a pin answers for itself is not a hover: a take-up, a box and a take-down go on to the
-/// match as they always did.
+/// CONTRACT: hovers are refused at three doors: `src/ui/preview_window/requests.rs::show_preview`
+/// and `show_preview_keyboard` (the hook's senders) return early while pinned, and this gate in
+/// `event_loop.rs::run_preview_window` also drops hovers replayed from the hover record
+/// (`hover_session.rs::current_show`) — a box measured, video probed, page drawn, tray setting
+/// changed or in-flight hover can re-enter as a hover for a pinned file and would otherwise stop
+/// the pin's media and put a hover where the pin is. Pin-owned messages (take-up, box, hide) pass.
 pub(super) fn hover_is_shown(message: &PreviewMessage, pinned: bool) -> bool {
     !pinned
         || !matches!(
@@ -932,34 +814,33 @@ pub(super) fn hover_is_shown(message: &PreviewMessage, pinned: bool) -> bool {
         )
 }
 
-/// Whether the preview of `path` is a text preview — the form a caller with no hover of its own
-/// asks, which is one entry read rather than the three this used to make.
+/// Test-only helper: whether `path` previews as text (`HoverFacts::read(path).is_text()`).
 #[cfg(test)]
 pub(super) fn is_text_preview(path: &Path) -> bool {
     HoverFacts::read(path).is_text()
 }
 
-/// Whether a preview of `path` is painted into the box it is given rather than scaled within it.
+/// Whether `path`'s preview is painted into its given box rather than scaled within it
+/// (`HoverFacts::is_painted_page`; used by the `Show` arm of `event_loop.rs::run_preview_window`).
 pub(super) fn page_is_painted(path: &Path) -> bool {
     HoverFacts::read(path).is_painted_page()
 }
 
-/// The pace a picture that plays is played at: the pace the file itself keeps, read out of its
-/// own frame delays, and the pace a hand asked for at the pin's FPS control.
-///
-/// The file's own pace is what the control opens at and what a picture plays at until a hand
-/// moves it — a preview nobody has touched plays the file the way its author paced it.
+/// Playback pacing of a picture that plays: the file's own pace (from its frame timeline) and the
+/// pace a hand asked for at the pin's FPS control. Until `wanted` is `Some`, the file plays at
+/// `detected`, which the FPS control also opens at.
 #[derive(Clone, Copy, Default)]
 pub(super) struct AnimationPlayback {
-    /// The pace the file itself keeps, in frames a second, as its own delays are read — `0` for a
-    /// file whose timeline was not walked, which is a pace nothing can be measured against.
+    /// File's own pace in frames/second from `animation_frames::timeline(path).rate()`, UNIT: fps;
+    /// `0.0` when the timeline was not walked (non-walked family/over budget), meaning no pace to
+    /// scale against (`delay_scale` -> 1.0).
     pub(super) detected: f64,
-    /// The pace a hand asked for, and nothing while the file plays at its own.
+    /// Pace asked for at the FPS control, UNIT: fps; `None` = play at `detected`.
     pub(super) wanted: Option<u32>,
 }
 
 impl AnimationPlayback {
-    /// What a picture loaded from `path` plays at: its own pace, and no pace asked for yet.
+    /// Load a picture's own pace from `path`'s frame timeline; `wanted` starts `None`.
     pub(super) fn detected(path: &Path) -> Self {
         Self {
             detected: crate::formats::animation_frames::timeline(path)
@@ -969,12 +850,9 @@ impl AnimationPlayback {
         }
     }
 
-    /// How much longer or shorter each frame of the file is held than the file has it.
-    ///
-    /// A pace of twice the file's own halves every delay and leaves the relationship between
-    /// them where the author put it — a frame authored to wait twice as long as the one before
-    /// it still waits twice as long, where a pace that rewrote every delay to one figure would
-    /// flatten the file's own pacing.
+    /// Delay multiplier vs the file's own pace: `detected / wanted` (>1 when the requested pace is
+    /// slower). CONTRACT: `1.0` when `wanted` is `None` or `detected <= 0.0`. Scaling every delay
+    /// by one factor preserves per-frame pacing relationships rather than flattening them.
     pub(super) fn delay_scale(&self) -> f64 {
         let Some(wanted) = self.wanted else {
             return 1.0;
@@ -987,12 +865,14 @@ impl AnimationPlayback {
     }
 }
 
-/// How long one frame of a picture that plays is held, from the delay the file gives it.
+/// Frame hold in ms for one frame of a playing picture, from `source_delay_ms` (UNIT: ms).
 ///
-/// The AnimatedWebP clamp the file's own setting asks for is the floor the last of this module's
-/// hands, and a pace a hand chose at the FPS control is the floor that wins over it: the control
-/// is asked for a frame a second and the setting is asked for at most one, so a hand that asked
-/// for a faster picture than the setting allows is a hand whose answer is what plays.
+/// `AnimatedWebP` first clamps `source_delay_ms` up to the config floor
+/// `max(1000 / current_webp_playback_fps(), 1)` (`engine_render.rs`). Then `delay_scale()` scales
+/// it; if scale == 1.0 the clamped delay is returned. With a requested pace the result is floored
+/// at `min(1000 / wanted, source_delay_ms)`: never shorter than one frame at the requested pace
+/// (the FPS control overrides the WebP config floor), yet a frame authored shorter than that is
+/// not stretched past its own delay.
 pub(super) fn effective_frame_delay_ms(
     media_type: &MediaType,
     source_delay_ms: u32,
@@ -1012,9 +892,8 @@ pub(super) fn effective_frame_delay_ms(
     }
 
     let scaled = (f64::from(source_delay_ms) * scale).round() as u32;
-    // A pace asked for is a pace whose own frame is the floor under what is drawn: the delay a
-    // file gives a frame, scaled down by the pace, is the shortest a picture can be held and
-    // still be one frame of the pace that was asked for.
+    // Floor = one frame at the requested pace, capped at the (possibly WebP-clamped) source delay
+    // so a short authored frame is not stretched; the wanted pace overrides the WebP config floor.
     let floor = match playback.wanted {
         Some(fps) => 1000 / fps.max(1),
         None => 0,

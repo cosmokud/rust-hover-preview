@@ -1,35 +1,29 @@
-//! The page a pin frames, drawn into the pin by the Shell's own thumbnail of the page's window.
+//! Draws a pinned engine page into the pin through `DwmRegisterThumbnail` of the page window's
+//! client area; the page window is an invisible, click-through DWM source, never a window in front
+//! of the pin.
 //!
-//! **What a page's band has to be is a picture, and the pin's window is a layered one.** The band is a
-//! hole in the pin's surface, so the page's window is what fills it — and a window of somebody else's
-//! that is *in front of* the pin is a band that lags a drag (it is carried by a cross-process
-//! `SetWindowPos` that lands after the pixels do), a window that eats the press the pin's own drag needs,
-//! and a window that raises itself over the pin's band. That is the film road's problem, and this is the
-//! film road's answer, one picture at a time: the page is a *source* on the desktop — invisible at one
-//! part in 255 and click-through, lowered once, placed at the band once and only moved — and the pin
-//! draws it through `DwmRegisterThumbnail` of the source's client area, into the band.
+//! WHY a DWM source and not the page window in front: a foreign window in front of the layered pin
+//! lags a drag (a cross-process `SetWindowPos` lands after the pixels do), eats the press the pin's
+//! own drag needs, and can raise itself over the band. The source instead is a desktop window at
+//! `SOURCE_ALPHA` (1/255) with `WS_EX_TRANSPARENT`, lowered to `HWND_BOTTOM` once, placed at the
+//! band once and only moved after that (`src/engines/webview_preview/host.rs::put_window`).
 //!
-//! **And the registration is what makes the pin's taskbar hover a page rather than a hole.** The Shell
-//! pictures a window from what the compositor composed for it, so a pin whose band is a hole is a peek
-//! with nothing in it. A registration composed *into* the pin is part of what is composed for it, so the
-//! peek is the page — live while the pin is up, and the last thing the Shell composed for it once it is
-//! put away. Nothing here takes a picture of the screen or asks the Shell for an iconic thumbnail: those
-//! roads are the ones a layered window answers with black (see `pin_taskbar_mirror`, and the film road's
-//! table of them in `ARCHITECTURE.md`).
+//! The registration also makes the pin's taskbar hover show the page rather than a hole: the Shell
+//! pictures a window from what the compositor composed for it, and a thumbnail composed into the pin
+//! is part of that (live while the pin is up, last composed frame once it is put away). No screen
+//! capture or iconic-bitmap road here — a layered window answers those with black (see
+//! `src/ui/preview_window/pin_taskbar_mirror.rs`; film-road table in `ARCHITECTURE.md`).
 //!
-//! **The destination is the pin itself, and the caption over the band rides in a window of its own.**
-//! The Shell composes a thumbnail **over its destination window's own content, child windows included**
-//! (`ARCHITECTURE.md`), so nothing this app draws into a child of the pin can stand over the picture —
-//! which is why the caption is a popup owned by the pin rather than a strip inside it (see
-//! `pin_chrome_strips`). Cropping the source instead is not an option: the Shell ignores `DWM_TNP_RECTSOURCE`
-//! here and flattens the page by the rows it was asked to cut (measured; see `ac91362`). Nothing is
-//! cropped and nothing is scaled: the destination is the band in the pin's client coordinates and the
-//! source is the page's whole client.
+//! Destination is the pin itself; the caption over the band rides in a popup of its own
+//! (`src/ui/preview_window/pin_chrome_strips.rs`) because the Shell composes a thumbnail over the
+//! destination window's own content, child windows included. Cropping the source is not an option:
+//! the Shell ignores `DWM_TNP_RECTSOURCE` here and flattens the page by the rows cut (measured).
+//! Nothing is cropped or scaled: destination = band in pin client coordinates, source = the page's
+//! whole client (`DWM_TNP_SOURCECLIENTAREAONLY`).
 //!
-//! **A drag re-points nothing at all.** The source's client is a constant for as long as it is the
-//! pin's picture (the one placement, see `webview_preview`'s `put_window`), and the band is placed in the
-//! pin's *client* coordinates, which move with the pin: a band that moves on the screen is the same
-//! rectangle in its pin, and the Shell is handed the same pair either way.
+//! A drag re-points nothing: the source's client is constant while it is the pin's picture (the one
+//! placement, `Host::put_window`), and the band is in the pin's *client* coordinates, which move
+//! with the pin, so a band moving on screen is the same rectangle handed to the Shell.
 
 use super::*;
 
@@ -44,22 +38,25 @@ use windows::Win32::Graphics::Dwm::{
     DWM_TNP_VISIBLE,
 };
 
-/// The band a registration is pointed at: `left, top, width, height` in the client coordinates of the
-/// pin the Shell draws into.
+/// `(left, top, width, height)` in the client coordinates of the pin window the Shell draws into.
 type Band = (i32, i32, i32, i32);
 
-/// The registration standing, the two windows it was made for and the band it was last handed:
-/// `NOTHING` while no page is drawn.
+/// Standing registration state: the pin/page pair it was made for, the DWM registration handle and
+/// the last band handed; `Held::NOTHING` while no page is drawn.
+///
+/// GOTCHA: a poisoned lock makes every road here return early without touching the registration.
 static PAGE_THUMBNAIL: Mutex<Held> = Mutex::new(Held::NOTHING);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Held {
-    /// The pin window the Shell draws into, and the page window it draws.
+    /// Pin window the Shell draws into.
     pin: isize,
+    /// Page (source) window the Shell draws.
     page: isize,
+    /// DWM thumbnail registration handle; `0` while none.
     registration: isize,
-    /// The band last handed, in the pin's client coordinates: a placement that asks for the same
-    /// rectangle and page is the Shell asked nothing (see `the_page_was_placed`).
+    /// Band last handed, in the pin's client coordinates; an identical band is not re-sent to the
+    /// Shell (`the_page_was_placed`).
     shown: Option<Band>,
 }
 
@@ -72,13 +69,12 @@ impl Held {
     };
 }
 
-/// Draw the pin's page into it, for `content` — the media band the pin is showing, in screen
-/// coordinates — or let the registration go where the pin has no page in its band.
+/// Draw the pin's page into it for the band `content` (screen coordinates `left, top, right,
+/// bottom`), or release the registration where the pin has no page in its band.
 ///
-/// It is asked wherever the band moves or changes (see `pin_lifecycle::place_pinned_siblings`) and it is
-/// cheap to ask: a page that is not the pin's picture is a registration let go of, and a pair that did not
-/// change hands the Shell nothing at all — **which is every step of a drag**, the destination riding the
-/// pin's own client coordinates rather than the screen.
+/// Asked wherever the band moves or changes (`pin_lifecycle::place_pinned_siblings`). Cheap: no
+/// page -> registration released; same pair and same band -> Shell told nothing, which is every
+/// drag step because the destination rides the pin's client coordinates rather than the screen.
 pub(super) fn the_page_was_placed(content: Option<ScreenRegion>) {
     let Some((pin, page, band)) = content.and_then(the_pair) else {
         let_registration_go("the pin has no page in its band");
@@ -89,9 +85,9 @@ pub(super) fn the_page_was_placed(content: Option<ScreenRegion>) {
         return;
     };
 
-    // **A registration is for one pair of windows**, so another pin, or a page the engine has replaced,
-    // is the picture given up and made again rather than a rectangle re-pointed at a window the Shell
-    // was never asked about.
+    // A registration belongs to one (pin, page) pair: another pin, or a page window the engine
+    // replaced, drops the old registration and makes a new one rather than re-pointing it at a
+    // window the Shell was never asked about.
     if held.registration != 0 && (held.pin != pin.0 as isize || held.page != page) {
         let registration = held.registration;
         *held = Held::NOTHING;
@@ -100,14 +96,12 @@ pub(super) fn the_page_was_placed(content: Option<ScreenRegion>) {
     held.pin = pin.0 as isize;
     held.page = page;
 
-    // **A registration made against a page that has not been drawn is a band the Shell pictures with
-    // the source's own icon** — the default application pictogram, stretched — until the page presents
-    // something. So the Shell is not asked until the page is on the screen (see
-    // `pin_lifecycle::the_pins_page_is_on_the_screen`).
+    // Registering against a page that has not presented yet makes the Shell picture the band with
+    // the source's own default icon (stretched) until it does, so a new registration waits for
+    // `pin_lifecycle::the_pins_page_is_on_the_screen`.
     //
-    // A registration already standing is never dropped for this: a walk between two pages keeps the page
-    // it is showing up until the next one commits, exactly as the PDF viewer's walk does (see
-    // `engines::pdf_viewer::a_walk_between_documents_keeps_the_viewer`).
+    // A standing registration is never dropped for this: a walk between two pages keeps showing the
+    // current page until the next commits (`engines::pdf_viewer::a_walk_between_documents_keeps_the_viewer`).
     if !registration_is_owed(
         held.registration == 0,
         pin_lifecycle::the_pins_page_is_on_the_screen(),
@@ -120,8 +114,9 @@ pub(super) fn the_page_was_placed(content: Option<ScreenRegion>) {
         match unsafe { DwmRegisterThumbnail(pin, HWND(page as *mut _)) } {
             Ok(registration) => held.registration = registration,
             Err(error) => {
-                // The Shell refuses a source that has made its window and not yet presented one, and
-                // nothing here asks a second time: the next placement of the band does (see above).
+                // The Shell refuses a source that has a window but has not presented yet. No retry
+                // here: the next tick's `the_band_is_owed_a_page` sees `registration == 0` and
+                // re-places (`src/ui/preview_window/event_loop.rs`).
                 *held = Held::NOTHING;
                 note_pin_trace!("page band: register refused {error:?}");
                 return;
@@ -129,8 +124,7 @@ pub(super) fn the_page_was_placed(content: Option<ScreenRegion>) {
         }
     }
 
-    // A band already handed is the Shell asked nothing, and the hand-over's own line is
-    // `point_the_thumbnail`'s.
+    // Same band as last handed: the Shell is asked nothing; trace only.
     if held.shown == Some(band) {
         note_pin_trace!(
             "page band: unchanged {}x{}+{}+{}",
@@ -145,11 +139,12 @@ pub(super) fn the_page_was_placed(content: Option<ScreenRegion>) {
     point_the_thumbnail(&mut held, band);
 }
 
-/// Hand the Shell the band to draw into, and keep it. False where the Shell refused: nothing here asks
-/// a second time, so the registration is let go (see `the_page_was_placed`).
+/// Point the registration at `band` (`DWM_TNP_RECTDESTINATION` + `DWM_TNP_SOURCECLIENTAREAONLY` +
+/// `DWM_TNP_VISIBLE`) and record it; on Shell refusal drop the registration (`Held::NOTHING` +
+/// unregister) and return `false` (see `the_page_was_placed`).
 fn point_the_thumbnail(held: &mut Held, band: Band) -> bool {
-    // The whole client of the source, and never a rectangle of it: the Shell's source crop is ignored
-    // and flattens the picture (see the module note).
+    // Destination only, never a source crop (`DWM_TNP_RECTSOURCE` omitted): the Shell ignores the
+    // crop and flattens the picture (module doc). Source = the page's whole client.
     let properties = DWM_THUMBNAIL_PROPERTIES {
         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_VISIBLE,
         rcDestination: RECT {
@@ -160,8 +155,8 @@ fn point_the_thumbnail(held: &mut Held, band: Band) -> bool {
         },
         opacity: 255,
         fVisible: true.into(),
-        // The page is its client area and nothing around it: the window is a popup a browser draws in,
-        // and a frame sampled with it would be a page drawn off its own box by the frame's width.
+        // The page window is a browser popup; sampling its frame would draw the page shifted by the
+        // frame's width, so only its client area is sampled.
         fSourceClientAreaOnly: true.into(),
         ..Default::default()
     };
@@ -195,17 +190,19 @@ fn point_the_thumbnail(held: &mut Held, band: Band) -> bool {
     true
 }
 
-/// Whether the pin frames an engine page the Shell is not drawing into it: a page in the band whose
-/// registration is missing, made for another pair, or never pointed at a band.
+/// Whether the pin frames an engine page the Shell is not drawing into it: registration missing
+/// (`0`), never pointed at a band (`shown == None`), or made for another pin/page pair.
 ///
-/// **A refused registration is a page that never asks again unless this is asked**: the failure is
-/// the Shell's answer to a source that has not presented, which the next placement would answer —
-/// and a pin that is not moved, resized or swapped makes no next placement. The tick reads this and
-/// asks (see `place_pinned_siblings`, and `pin_lifecycle::show_pinned_window` for the take-up).
+/// Also the place that notices the page window went away: unregisters and returns `false` when
+/// `webview_preview::showing_hwnd() == 0`, so no registration outlives the page window it drew.
+///
+/// WHY the tick asks: a refused registration is never retried by a stationary pin (no new
+/// placement), so without this ask the band would stay empty. The loop calls
+/// `place_pinned_siblings` when this is true (`src/ui/preview_window/event_loop.rs`; see
+/// `pin_lifecycle::show_pinned_window` for the take-up).
 pub(super) fn the_band_is_owed_a_page() -> bool {
-    // **A registration outlives the page window it drew** unless it is let go here: the tick is
-    // what notices the page has gone, and a registration left pointing at a dead handle is a
-    // Shell resource nothing else would answer for.
+    // The tick is what notices the page has gone; a registration left pointing at a dead handle
+    // is a Shell resource nothing else would release.
     let page = webview_preview::showing_hwnd();
     if page == 0 {
         let_registration_go("the page window is gone");
@@ -226,12 +223,16 @@ pub(super) fn the_band_is_owed_a_page() -> bool {
         || held.page != page
 }
 
-/// Let the registration go, keeping the pin and the page it was made for: what a pin going down, a pin
-/// swapping the page for a picture, and a pin whose band no longer holds a page all owe the Shell.
+/// Release any standing registration and clear all `Held` state (pin/page included); `reason` is
+/// traced when a registration was actually released.
+///
+/// Callers: `pin_bubble::hide_pinned_siblings`, `pin_swap::take_down_pinned_media`.
 pub(super) fn forget_the_page_thumbnail_because(reason: &str) {
     let_registration_go(reason);
 }
 
+/// Unregister `Held::registration` if nonzero and reset the record to `Held::NOTHING`; traces only
+/// when a registration was actually released.
 fn let_registration_go(reason: &str) {
     let Ok(mut held) = PAGE_THUMBNAIL.lock() else {
         return;
@@ -243,8 +244,10 @@ fn let_registration_go(reason: &str) {
     }
 }
 
-/// The pin window the Shell draws into, the page window it draws, and the band's rectangle in the pin's
-/// own client coordinates — or nothing where either window or the band is not there.
+/// Resolve `(pin, page, band)` for `content`: `None` when no page window is showing
+/// (`webview_preview::showing_hwnd() == 0`), no real pin window exists
+/// (`pin_real_window::real_pin_window`), or either window's client geometry cannot be read
+/// (`client_origin`/`client_size`).
 fn the_pair(content: ScreenRegion) -> Option<(HWND, isize, Band)> {
     let page = webview_preview::showing_hwnd();
     if page == 0 {
@@ -252,17 +255,18 @@ fn the_pair(content: ScreenRegion) -> Option<(HWND, isize, Band)> {
     }
     let pin = pin_real_window::real_pin_window()?;
 
-    // The pin's client origin and area, which are the coordinates the band is placed in: a dragged pin
-    // moves its client and the band together, so the rectangle handed over does not move at all.
+    // Pin client origin and area are the coordinate space the band is placed in: a dragged pin
+    // moves its client and the band together, so the handed rectangle does not move.
     let origin = unsafe { pin_film_thumbnail::client_origin(pin) }?;
     let client = unsafe { pin_film_thumbnail::client_size(pin) }?;
 
     Some((pin, page, the_band_in_the_client(content, origin, client)))
 }
 
-/// A band, in the client coordinates of the window that draws it: the pin's own rectangle of itself, cut
-/// to the client so that a band a display change has left stale is a rectangle inside the window rather
-/// than one reaching past the surface the Shell samples.
+/// Convert `content` (screen `left, top, right, bottom`) into the pin client's
+/// `(left, top, width, height)`, clamped to the client (`origin`/`client` in pixels; minimum 1x1).
+/// A stale band from a display change becomes a rectangle inside the window rather than one
+/// reaching past the surface the Shell samples.
 fn the_band_in_the_client(content: ScreenRegion, origin: (i32, i32), client: (i32, i32)) -> Band {
     let (client_width, client_height) = (client.0.max(1), client.1.max(1));
     let left = (content.0 - origin.0).clamp(0, client_width);
@@ -273,9 +277,9 @@ fn the_band_in_the_client(content: ScreenRegion, origin: (i32, i32), client: (i3
     (left, top, (right - left).max(1), (bottom - top).max(1))
 }
 
-/// Whether the Shell is owed a registration this time: a *new* one (`held_registration_is_zero`) waits
-/// for the page it is to draw, and a standing one is kept whatever the answer is (see
-/// `the_page_was_placed`).
+/// Whether the Shell is owed a registration this time: a new one (`held_registration_is_zero`)
+/// waits for the page to be on screen (`page_is_on_the_screen`); a standing one is kept whatever
+/// the answer is (see `the_page_was_placed`).
 fn registration_is_owed(held_registration_is_zero: bool, page_is_on_the_screen: bool) -> bool {
     !held_registration_is_zero || page_is_on_the_screen
 }
@@ -284,8 +288,8 @@ fn registration_is_owed(held_registration_is_zero: bool, page_is_on_the_screen: 
 mod tests {
     use super::*;
 
-    /// A fresh registration waits for the page it is to draw, and a standing one is kept: the Shell pictures
-    /// a source that has presented nothing with its window's icon (see `registration_is_owed`).
+    /// A fresh registration waits for the page to be on screen; a standing one is kept (the Shell
+    /// pictures a source that has presented nothing with its window's icon; see `registration_is_owed`).
     #[test]
     fn a_registration_waits_for_the_page_and_a_standing_one_is_kept() {
         assert!(
@@ -303,9 +307,9 @@ mod tests {
         assert!(registration_is_owed(false, true), "nor for one that has");
     }
 
-    /// **The band is the same rectangle in the pin's client coordinates wherever the pin stands**, which
-    /// is the whole of why a drag costs the Shell nothing: the band and the client move together. And a
-    /// band is never a rectangle reaching past the client the Shell samples (see `the_band_in_the_client`).
+    /// The band is the same rectangle in the pin's client coordinates wherever the pin stands (band
+    /// and client move together, so a drag re-points nothing), and never reaches past the client
+    /// the Shell samples (`the_band_in_the_client`).
     #[test]
     fn a_band_is_the_same_rectangle_wherever_its_pin_stands() {
         let content = (500, 400, 1140, 700);
@@ -313,23 +317,22 @@ mod tests {
         let placed = the_band_in_the_client(content, (500, 400), (client.2, client.3));
         assert_eq!(placed, (0, 0, 640, 300), "the band is the pin's own client");
 
-        // The same pin carried a hundred pixels each way: the band and the client moved together, so
-        // the rectangle the Shell is handed did not move at all.
+        // Same pin carried 100 px each way: band and client moved together, so the handed
+        // rectangle is unchanged.
         assert_eq!(
             the_band_in_the_client((600, 500, 1240, 800), (600, 500), (client.2, client.3)),
             placed,
             "a drag re-points nothing"
         );
 
-        // A pin's caption above the band: the band is the rectangle below it, in the client's units.
+        // Caption above the band: band is the rectangle below it in client units.
         assert_eq!(
             the_band_in_the_client((500, 428, 1140, 728), (500, 400), (640, 300)),
             (0, 28, 640, 272),
             "the chrome above the band is the pin's own pixels"
         );
 
-        // A band the geometry has left outside the window is cut to the client rather than handed to the
-        // Shell as a rectangle sampled past the surface it is sampling.
+        // Band left outside the window is clamped to the client, never sampled past the surface.
         assert_eq!(
             the_band_in_the_client((560, 400, 1180, 712), (500, 400), (640, 300)),
             (60, 0, 580, 300),
@@ -337,8 +340,8 @@ mod tests {
         );
     }
 
-    /// A registration is for one pair of windows and one band: a band already handed is the Shell asked
-    /// nothing, and a pair that changed is the picture given up rather than a rectangle re-pointed.
+    /// Registration state is keyed by `(pin, page)` and last band: an identical band is not re-sent,
+    /// a changed band or pair is (`Held`; `the_page_was_placed`).
     #[test]
     fn a_pair_is_re_pointed_only_where_it_changed() {
         let held = Held {
@@ -364,12 +367,12 @@ mod tests {
         );
     }
 
-    /// A standing registration is let go once the page window it drew is gone: the tick's
-    /// question answers for a handle the Shell can no longer draw from.
+    /// A standing registration is released once the page window it drew is gone
+    /// (`the_band_is_owed_a_page` answers `false` and clears `Held`).
     #[test]
     fn a_gone_page_window_lets_a_standing_registration_go() {
         if webview_preview::showing_hwnd() != 0 {
-            return; // a page is on screen in this process; nothing to stand for its absence
+            return; // a page is on screen in this process: nothing to stand for its absence
         }
         let _room = super::super::tests::the_room_to_itself();
         if let Ok(mut held) = PAGE_THUMBNAIL.lock() {
