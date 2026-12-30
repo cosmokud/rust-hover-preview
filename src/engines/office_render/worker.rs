@@ -22,25 +22,30 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::engines::{end_owned_office, wait_for_exit, Engine, Engines};
 use super::renderers::{render_target, slide_export_width, take_render, PreparedSource};
 
-/// The message a request is announced with on the worker's own thread queue.
+/// Thread-queue message (`WM_APP + 3`) posted by `request`, `request_whole` and `wake`; the payload
+/// is empty — the work itself lives in `REQUEST` / `WHOLE_REQUESTS`.
 const WM_OFFICE_RENDER: u32 = WM_APP + 3;
 
-/// How long a file that refused a page is left alone. Office refused it for a
-/// reason — a password, a repair dialog, a document in Protected View — and the
-/// answer will not be different a moment later, so the wait is the user's. It is
-/// short enough that a refusal that was really the machine's — an Office that would
-/// not start, a license that had to be sorted out — is tried again before long.
+/// Refusal backoff window.
+/// UNIT: seconds (120). `request` skips a source whose `Failure` matches its current metadata
+/// (`modified`, `len`) and is younger than this; `worker_main` calls `remember_failure` for a
+/// `RenderOutcome::Refused` only while the worker is current and `enabled()`.
+/// WHY: a refusal is usually the document's (password, repair dialog, Protected View) and will not
+/// change within seconds; `RenderOutcome::NoEngine` (Office would not start) is never remembered.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(120);
-/// How long a queued request is still worth running. A render can take seconds,
-/// and by the time a long one is done the pointer has moved on.
+/// Expiry for a queued hover request.
+/// UNIT: seconds (30). `worker_main` drops a taken `REQUEST` whose `requested` is older than this
+/// before rendering: a render can take seconds, and by then the pointer has moved on.
 const REQUEST_STALE_SECS: u64 = 30;
 
-/// How long the worker may be inside one piece of work before it is given up on.
-/// Files remembered as having refused a page. The map is cleared wholesale when it
-/// is full, the way the app's other memories are: what a refusal costs is a wait,
-/// so a few of them are worth remembering and a list of them is not.
+/// Capacity of the in-memory refusal cache `FAILURES` (`crate::cache::BoundedCache`: true LRU,
+/// evicts the oldest entry when full; never persisted). WHY 64: a refusal costs only a wait before
+/// the file is asked again, so 64 entries bound memory without losing useful marks.
 const FAILURE_CACHE_MAX_ENTRIES: usize = 64;
 
+/// One hover render ask. `source` stays the original document even when the engine is fed a
+/// condensed copy (`render_request`); `generation` is echoed back in
+/// `preview_window::notify_office_render`.
 pub(super) struct RenderRequest {
     pub(super) source: PathBuf,
     pub(super) width: u32,
@@ -49,43 +54,57 @@ pub(super) struct RenderRequest {
     pub(super) requested: Instant,
 }
 
-/// What failed, the version of the file that failed, and when. Held in memory
-/// only: a failure is not a property of the file worth keeping across runs. What
-/// Office said about it is kept beside this, in the diagnostic below.
+/// One remembered refusal: the source version it was seen for (`modified`, `len`) and when.
+/// In memory only (`FAILURES`) — a refusal is not a property of the file worth keeping across runs.
+/// The failed COM call itself is recorded separately, test-only, by
+/// `src/engines/office_render/com.rs::last_failure` (`LAST_FAILURE`, thread-local).
 struct Failure {
     modified: Option<SystemTime>,
     len: u64,
     at: Instant,
 }
 
+/// Newest hover request, newest-wins: each `request` overwrites this single cell (no queue);
+/// `worker_main` takes it once per pass and drops it if older than `REQUEST_STALE_SECS`.
 static REQUEST: Lazy<Mutex<Option<RenderRequest>>> = Lazy::new(|| Mutex::new(None));
-/// Whole-document conversions asked for by pins, kept apart from the hover's page
-/// slot: a hover request is newest-wins and short-lived, while a pin waiting on its
-/// whole document has asked for that file by name and must not have its request
-/// replaced by another hover. Entries are deduplicated; the worker takes the oldest.
+/// FIFO queue of whole-document conversions requested by pins, deduplicated, kept apart from the
+/// hover's newest-wins `REQUEST`: a pin asks for a file by name and its conversion must not be
+/// replaced by a later hover. `take_whole_request` pops the oldest; `request_whole` refuses a
+/// duplicate.
 static WHOLE_REQUESTS: Lazy<Mutex<VecDeque<PathBuf>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
-/// The whole document this worker is exporting now, with the generation that took it.
-/// What abandonment and switching the tier off read to end a pin's wait with a refusal
-/// rather than leaving it polling for a conversion no worker will finish.
+/// Whole document the current worker is exporting: `(generation, source)`.
+/// Read by `request_whole` (skips a duplicate ask for the active source), written/cleared by
+/// `take_whole_request` / `finish_whole` for its generation, and taken by
+/// `refuse_the_whole_in_flight` to end the pin's wait with a refusal when abandonment or
+/// switch-off means no worker will finish.
 static WHOLE_ACTIVE: Lazy<Mutex<Option<(u64, PathBuf)>>> = Lazy::new(|| Mutex::new(None));
+/// Remembered refusals keyed by source path; see `FAILURE_BACKOFF` and
+/// `FAILURE_CACHE_MAX_ENTRIES`.
 static FAILURES: Lazy<Mutex<crate::cache::BoundedCache<PathBuf, Failure>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(FAILURE_CACHE_MAX_ENTRIES)));
 static WORKER_HANDLE: Lazy<Mutex<Option<WorkerHandle>>> = Lazy::new(|| Mutex::new(None));
+/// Serializes `start_worker`'s check-and-spawn; the spawned thread publishes `WORKER_THREAD`
+/// itself, so this lock alone does not guarantee a single worker (see `worker_main`).
 static WORKER_STARTING: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-/// Which worker is the current one.
-///
-/// A worker that has been given up on keeps running — nothing can stop a COM call
-/// — and this is what keeps it from being mistaken for the worker that replaced
-/// it, including when it finally returns and cleans up.
+/// Current worker generation; bumped on worker start (`worker_main`), on abandonment
+/// (`abandon_generation`) and on `shutdown`.
+/// INVARIANT: every exit action and state write by a worker is gated on
+/// `is_current_worker(generation)`. A worker given up on keeps running (a COM call cannot be
+/// cancelled) and must never be mistaken for its replacement.
 pub(super) static WORKER_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Live worker thread id for `PostThreadMessageW(WM_OFFICE_RENDER)`, or `0` when there is no
+/// worker to post to (callers then `start_worker`). Written by `worker_main` before COM init;
+/// cleared by `abandon_generation`, `shutdown` and `WorkerRegistration::drop` (current generation
+/// only).
 static WORKER_THREAD: AtomicU32 = AtomicU32::new(0);
 
-/// How long shutdown waits for a worker that is finishing on its own before ending its
-/// Office processes and leaving the stuck thread behind.
+/// Grace `shutdown` gives a worker that is finishing on its own.
+/// UNIT: seconds (4); past it the worker's Office processes are ended and the stuck thread is
+/// detached.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
 
-/// The latch that says this process is shutting down: once set, no late hover or pin
-/// tick may begin an engine worker or queue a request for one.
+/// Process-wide shutdown latch (never cleared outside tests): once `begin_shutdown` sets it,
+/// `request` / `request_whole` refuse to queue work and `start_worker` refuses to spawn.
 struct ShutdownLatch {
     flag: AtomicBool,
 }
@@ -119,11 +138,11 @@ fn shutting_down() -> bool {
 /// What the proactive watchdog should do next.
 #[derive(Debug, PartialEq, Eq)]
 enum WatchdogStep {
-    /// Nothing is busy: wait on the condvar with no timeout, zero polling.
+    /// Nothing busy: wait on `WorkTracker::changed` with no timeout (zero polling).
     Idle,
-    /// Wait at most this long before checking the elapsed time again.
+    /// Wait at most this long for the give-up deadline, then re-check elapsed time.
     Wait(Duration),
-    /// This generation has exceeded the give-up bound: abandon it.
+    /// This generation has reached the give-up bound: abandon it.
     Abandon(u64),
 }
 
@@ -139,11 +158,11 @@ fn watchdog_step(busy: Option<(u64, Instant)>, now: Instant, give_up: Duration) 
     }
 }
 
-/// The work a worker is inside, and which generation of worker is inside it. Every
-/// step that can block is done inside this marker — the render, and the engine
-/// being ended — so "the worker is stuck" is a question about the whole thread
-/// rather than about one call in it. The condvar is what the proactive watchdog waits
-/// on, so nothing polls while no work is in flight.
+/// What a worker is inside and which generation is inside it: `busy = Some((generation, started))`
+/// while a blocking step runs (renders/`Engine::create` via `render_request` and
+/// `render_whole_request`, and engine drops/wait-for-exit), so "the worker is stuck" is a question
+/// about the whole thread rather than one call in it. The condvar lets `watchdog_main` sleep when
+/// idle (zero polling) and is notified on every begin/end.
 struct WorkTracker {
     busy: Mutex<Option<(u64, Instant)>>,
     changed: Condvar,
@@ -187,8 +206,9 @@ impl WorkTracker {
             .0
     }
 
-    /// Mark `generation` busy, if it is still current and no newer worker already owns
-    /// the marker. `true` when the marker changed.
+    /// Mark `generation` busy if it is current (checked before and under the lock) and the marker is
+    /// empty or this generation's; a different generation's marker is never overwritten.
+    /// `true` when the marker was set.
     fn begin(&self, generation: u64, is_current: bool) -> bool {
         if !is_current {
             return false;
@@ -257,6 +277,8 @@ impl WorkerHandle {
     }
 }
 
+/// Drop guard for the worker thread: sets `WorkerHandle::done` and notifies `shutdown`'s
+/// `wait_finished`, so a finished worker is joined rather than detached.
 struct WorkerFinishSignal(Arc<(Mutex<bool>, Condvar)>);
 
 impl Drop for WorkerFinishSignal {
@@ -267,78 +289,74 @@ impl Drop for WorkerFinishSignal {
     }
 }
 
-/// Whether the render tier may run at all: the `Document` gate in the tray's
-/// `Preview Types` submenu.
-///
-/// A cache budget of nothing is not a switch. An Office document has no other
-/// source for its preview, so a page still has to be rendered to be shown — it is
-/// simply not kept once the hover that asked for it is over.
+/// Whether the Office render tier may run: the `Document` gate (`PreviewType::Document.enabled()`,
+/// the tray's `Preview Types -> Document` row).
+/// A zero document-cache budget is not a switch: an Office document has no other preview source,
+/// so its page is still rendered to be shown — it is simply not kept once the hover ends
+/// (`hover_ended` -> `document_cache::hover_ended`).
 pub(crate) fn enabled() -> bool {
     PreviewType::Document.enabled()
 }
 
-/// The page held for this document, if one has been drawn for it.
-///
-/// What the page *is* is not asked here: whether a page can actually be read out of the file it
-/// is kept as is a question for the side that draws it (`office_preview`), whose threads may
-/// talk to the PDF engine — this one is apartment-threaded for Office, and a WinRT call waited
-/// on from here would deadlock.
+/// Kept first page for `source`, if one has been drawn (`document_cache::page` with
+/// `OfficeEngine::MicrosoftOffice`).
+/// CONTRACT: lookup only — file validation/parsing is deliberately not done here; that is
+/// `src/readers/office_preview.rs::usable_page`'s job on MTA threads
+/// (`src/readers/pdf_preview.rs::initialize_apartment` is `COINIT_MULTITHREADED`). This is the
+/// Office STA worker; blocking it on a WinRT/PDF call would deadlock.
 pub(crate) fn held_page(source: &Path) -> Option<Page> {
     document_cache::page(source, OfficeEngine::MicrosoftOffice.as_str())
 }
 
-/// The cache name a whole document exported by this tier is kept under: the same
-/// `-full` name the ranged engines use, side by side with the hover's first page
-/// (see `document_cache::whole_engine`).
+/// Cache engine name for this tier's whole-document export:
+/// `document_cache::whole_engine("microsoft_office")` -> `<engine>-full`, so the whole document
+/// and the hover's first page get separate keys in the same folder.
 fn whole_key() -> String {
     document_cache::whole_engine(OfficeEngine::MicrosoftOffice.as_str())
 }
 
-/// Whether this tier exports a whole document for `source` as well as a first page.
-///
-/// Every family Office draws has a whole-document export: Word and PowerPoint write
-/// all pages or slides, and Excel lays every printable sheet out into one workbook
-/// PDF (through its print pipeline, so a machine with no printer refuses it and the
-/// pin keeps the first page).
+/// Whether this tier exports a whole document for `source` as well as a hover page: `true` for
+/// every family `app_for` recognises (Word, Excel, PowerPoint).
+/// Word and PowerPoint write all pages/slides as one PDF; Excel prints every printable sheet into
+/// one PDF through the print pipeline, so on a machine with no printer
+/// `renderers::render_excel_whole` returns `false`, the whole export is marked refused and the pin
+/// keeps the hover's first page.
 pub(crate) fn whole_supported(source: &Path) -> bool {
     app_for(source).is_some()
 }
 
-/// The whole document held for this document, if one has been exported: the PDF a
-/// pin hands to Chromium in Full Mode (see `pdf_viewer::viewer_pdf_for`).
+/// Kept whole document for `source`, if exported: the `-full` PDF a Full Mode pin hands to
+/// Chromium (`src/engines/pdf_viewer.rs::viewer_pdf_for` -> `office_preview::whole_page_for`).
 pub(crate) fn held_whole_page(source: &Path) -> Option<Page> {
     document_cache::page(source, &whole_key())
 }
 
-/// Whether this tier has turned down the whole document for this version of `source`:
-/// a pin waiting on that conversion reads it as the conversion not coming and keeps
-/// the hover's first page it already has.
+/// Whether the whole document for this version of `source` was marked refused under the `-full`
+/// key (`document_cache::refused`). A pin waiting on the conversion reads it as not coming and
+/// keeps the hover's first page (`src/engines/pdf_viewer.rs::whole_pdf_is_owed`).
 pub(crate) fn whole_refused(source: &Path) -> bool {
     document_cache::refused(source, &whole_key())
 }
 
-/// Mark a whole conversion refused when no whole page has landed for it: ending a
-/// pin's wait is what the mark is for, and a page that did land is never marked over.
+/// Mark the whole conversion refused unless a whole page already landed: the mark ends a pin's
+/// wait, and a page that did land is never marked over.
 fn refuse_whole_if_missing(source: &Path) {
     if held_whole_page(source).is_none() {
         document_cache::refuse(source, &whole_key());
     }
 }
 
-/// Whether the page held for this document is narrower than one rendered for a box `width` wide
-/// would be.
-///
-/// It is a question about a raster a family exported *for the box*: a slide is exported at the
-/// width it is asked for, so a deck that was first previewed on a smaller display holds a page
-/// that a larger one would draw softer than it could — worth replacing, which is what this
-/// answers — and one already exported at the cap is not, which is what keeps asking for it from
-/// being a loop. The one other raster Office draws for this app is the picture a workbook is
-/// answered with where no page can be exported, and it is not exported for the box at all: it is
-/// the used range at the range's own size, bounded by the picture's own limits, so a second
-/// render of it would write the same picture again — asking for one would be a render paid on
-/// every hover (see `page_is_workbook_picture`). Every other family's page is a PDF the size its
-/// document makes it, whatever box the render was asked for. What the held page's own width is,
-/// is read from the page itself (see `document_cache::size`).
+/// Whether the kept page for `source` is narrower than one rendered for a box `width` wide would be:
+/// `PageKind::Png`, not a workbook picture, and the cached export width (`document_cache::size`,
+/// read from the page file's header) `< slide_export_width(width)`.
+/// WHAT: only PowerPoint's slide export (PNG at `slide_export_width(width)`, clamped 640..=1920) is
+/// drawn for the box; a deck first previewed on a smaller display holds a page a larger box would
+/// show softer than it could — worth replacing; one already exported at the cap is not, which is
+/// what stops the ask from looping.
+/// NOT: the workbook used-range picture is not exported for the box at all
+/// (`renderers::copy_used_range_picture`, bounded by `PICTURE_MAX_*`), so a second render would
+/// write the same pixels — hence the `page_is_workbook_picture` exclusion. Word's page and Excel's
+/// printed page are PDFs sized by the document, whatever box was asked for.
 pub(crate) fn page_is_narrower_than(source: &Path, page: &Page, width: u32) -> bool {
     page.kind == PageKind::Png
         && !page_is_workbook_picture(source, page)
@@ -346,47 +364,48 @@ pub(crate) fn page_is_narrower_than(source: &Path, page: &Page, width: u32) -> b
             .is_some_and(|(export_width, _)| export_width < slide_export_width(width))
 }
 
-/// Whether the page held for this document is the picture a workbook is answered with where no
-/// page can be exported, rather than a page drawn for the document.
-///
-/// It is the one thing about a page that the kind it is kept under no longer says: a workbook's
-/// picture is a PNG now, exactly as a slide's export is (see `copy_used_range_picture`), and the
-/// two are told apart by the family the document belongs to — which is the file's own answer,
-/// read here the same way the render tier reads it before it draws anything. What the question is
-/// asked for: a picture is only as good as the pixels it holds, so it is placed as a bitmap
-/// rather than enlarged to the display (`office_preview::SourceKind`), and a display larger than
-/// it is not a reason to render it again. A `.bmp` answers as a picture whatever family it is
-/// kept for, since that is the only thing that ever wrote one.
+/// Whether the kept page for `source` is the used-range picture a workbook is answered with where no
+/// page can be exported (`renderers::copy_used_range_picture`), not a page drawn for the document.
+/// WHY family test: the picture is now a PNG like a PowerPoint slide (`renderers::write_png`), so
+/// `PageKind` no longer distinguishes them; `app_for(source) == Some(OfficeApp::Excel)` does, read
+/// here the same way the render tier reads it. A legacy `PageKind::Bmp` always answers as a
+/// workbook picture — only the old used-range code ever wrote one.
+/// CALLERS: `src/readers/office_preview.rs::source_kind` places it as `SourceKind::Raster` (never
+/// enlarged to the display), and `page_is_narrower_than` skips it so a larger display never asks for
+/// a re-render.
 pub(crate) fn page_is_workbook_picture(source: &Path, page: &Page) -> bool {
     matches!(page.kind, PageKind::Png | PageKind::Bmp)
         && (page.kind == PageKind::Bmp || app_for(source) == Some(OfficeApp::Excel))
 }
 
-/// The hover a page was drawn for is over: it is no longer being waited on, so at a budget of
-/// nothing it is given up now rather than lingering until the next render happens to make room.
+/// The hover a page was drawn for is over (`document_cache::hover_ended`): at a zero cache budget
+/// the held page is released and pruned now rather than lingering until the next render trims.
 pub(crate) fn hover_ended(source: &Path) {
     document_cache::hover_ended(source);
 }
 
-/// Ask for a page to be rendered, unless one is already waiting or the file has
-/// just refused to give one.
+/// Queue a hover render for `source`; newest wins (overwrites any request still waiting in
+/// `REQUEST`) and returns immediately — the outcome arrives through
+/// `preview_window::notify_office_render`.
+/// Refuses when the tier is off or shutting down. A source refused within `FAILURE_BACKOFF`
+/// answers failure at once; a stuck worker is abandoned first; otherwise `WM_OFFICE_RENDER` is
+/// posted to `WORKER_THREAD` or `start_worker` is called.
 pub(crate) fn request(source: &Path, width: u32, height: u32, generation: u64) {
     if !enabled() || shutting_down() {
         return;
     }
 
     if failed_recently(source) {
-        // Nothing to wait for: the preview is told at once so the spinner it may
-        // be showing comes down rather than timing out.
+        // Nothing to wait for: report failure at once so the preview's spinner comes down instead
+        // of timing out (`preview_window::notify_office_render`).
         preview_window::notify_office_render(source, generation, false);
         return;
     }
 
-    // A worker that has been inside one piece of work for longer than any of them
-    // takes is not coming back — a dialog inside Office holds a COM call for good
-    // — so it is left where it is, the Office process it started is ended with it,
-    // and the request goes to a worker that can answer it. This is what keeps one
-    // stuck document, or one stuck quit, from costing every document after it.
+    // A worker past the give-up bound inside one piece of work is not coming back — a modal
+    // Office dialog holds a COM call forever — so it is abandoned in place (its owned Office
+    // processes are ended) and the request is answered by a fresh worker; one stuck document or
+    // stuck quit does not wedge every document after it.
     if work_is_stuck() {
         abandon_worker();
     }
@@ -412,14 +431,14 @@ pub(crate) fn request(source: &Path, width: u32, height: u32, generation: u64) {
     start_worker();
 }
 
-/// Ask for the whole document for `source`, for a pin that will open it in the PDF
-/// viewer: the original file is exported whole, kept under the `-full` name, and never
-/// condensed (see `office_render::render_whole_request`).
-///
-/// Separate from `request`, which serves a hover's first page: a pin's whole
-/// conversion must not be replaced by a later hover's page request, and a hover's
-/// cached page is not the whole document. Nothing is waited on here; the caller polls
-/// `pdf_viewer::whole_pdf_is_owed` until the conversion lands or is refused.
+/// Queue a whole-document export for `source` for a pin that will open it in the PDF viewer: the
+/// original file is exported whole and stored under the `-full` key (`whole_key`), never condensed
+/// (`render_whole_request`).
+/// Separate from `request` (hover first page, newest-wins) so a later hover cannot replace a pin's
+/// conversion, and a hover's cached page is never the whole document. The queue is FIFO and
+/// deduplicated (`WHOLE_REQUESTS`); an in-flight duplicate (`WHOLE_ACTIVE`) is skipped.
+/// Nothing waits here; a pin polls `src/engines/pdf_viewer.rs::whole_pdf_is_owed` until the
+/// conversion lands or is refused.
 pub(crate) fn request_whole(source: &Path) {
     if !enabled() || shutting_down() || !whole_supported(source) {
         return;
@@ -459,8 +478,10 @@ pub(crate) fn request_whole(source: &Path) {
     start_worker();
 }
 
-/// Take the next whole-document request and record it as this generation's active
-/// work, so abandonment can end the right pin's wait.
+/// Pop the oldest queued whole-document request and record it as `WHOLE_ACTIVE` for `generation`,
+/// so abandonment can end the right pin's wait.
+/// GOTCHA: if this worker stopped being current after the pop, the source is pushed back to the
+/// FRONT of the queue (preserves FIFO order).
 fn take_whole_request(generation: u64) -> Option<PathBuf> {
     if !is_current_worker(generation) {
         return None;
@@ -478,7 +499,7 @@ fn take_whole_request(generation: u64) -> Option<PathBuf> {
     Some(source)
 }
 
-/// Clear the active whole document if it is still this generation's.
+/// Clear `WHOLE_ACTIVE` if it is still `(generation, source)`; a newer worker's entry is untouched.
 fn finish_whole(generation: u64, source: &Path) {
     if let Ok(mut active) = WHOLE_ACTIVE.lock() {
         if active
@@ -499,9 +520,10 @@ fn has_whole_requests() -> bool {
         .is_some_and(|requests| !requests.is_empty())
 }
 
-/// End the pin wait for the whole document the worker is inside: called when the
-/// worker is given up on or the tier is switched off, where the COM call cannot be
-/// cancelled and no completion will reach a live worker.
+/// End the pin's wait for the whole document the worker is inside: called when the worker is
+/// abandoned (`abandon_generation`) or the tier is switched off (`stop_engines`, and the worker's
+/// own `switched_off` pass), where the COM call cannot be cancelled and no completion will reach a
+/// live worker. Takes `WHOLE_ACTIVE` and marks the source refused if no whole page landed.
 fn refuse_the_whole_in_flight() {
     let source = WHOLE_ACTIVE
         .lock()
@@ -512,8 +534,9 @@ fn refuse_the_whole_in_flight() {
     }
 }
 
-/// End every queued whole conversion's pin wait and drop the queue: a tier being
-/// switched off will not run them.
+/// Mark every queued whole conversion refused and drop the queue: the tier is being switched off
+/// (`stop_engines` / the worker's `switched_off` pass) and will not run them. A poisoned lock
+/// leaves the queue untouched.
 fn refuse_queued_whole_requests() {
     let queued: Vec<PathBuf> = match WHOLE_REQUESTS.lock() {
         Ok(mut requests) => requests.drain(..).collect(),
@@ -524,8 +547,8 @@ fn refuse_queued_whole_requests() {
     }
 }
 
-/// Remember that this version of the file produced no page, so the next hover
-/// does not ask again.
+/// Remember that this version of `source` produced no page (`modified` + `len` + `at`) in
+/// `FAILURES`, so `request` skips it for `FAILURE_BACKOFF`.
 pub(crate) fn remember_failure(source: &Path) {
     let metadata = std::fs::metadata(source).ok();
     let failure = Failure {
@@ -541,15 +564,14 @@ pub(crate) fn remember_failure(source: &Path) {
     }
 }
 
-/// Stop the worker, waiting for it for a bounded grace period and joining it only when
-/// it has finished on its own: a COM call into Office cannot be cancelled, and waiting
-/// on one would hold the app's exit for as long as Office takes.
-///
-/// The shutting-down latch is set first, so no late request can spawn a worker once
-/// this begins. When the grace period runs out, what the worker started is ended here
-/// and the stuck thread is detached: it goes with the process. Those are this app's own
-/// Office processes and nobody else's: an instance the user is working in is not one
-/// this app created, and is never one of these.
+/// Stop the tier: latch shutdown (no late request can spawn a worker), wake and join the watchdog,
+/// and wait up to `SHUTDOWN_GRACE` for the worker to finish on its own before joining it.
+/// ORDER: latch -> notify/watchdog join -> take `WORKER_HANDLE` -> end owned Office processes if
+/// work is in flight -> wait `SHUTDOWN_GRACE` -> join, or end processes + bump
+/// `WORKER_GENERATION` + clear `WORKER_THREAD` + detach; always remove this run's state file.
+/// WHY detach a stuck worker: a COM call into Office cannot be cancelled, and waiting on it would
+/// hold app exit for as long as Office takes. `end_owned_office` ends only processes this app
+/// started (recorded in `engine_processes`), never an instance the user is working in.
 pub(crate) fn shutdown() {
     SHUTDOWN_LATCH.begin_shutdown();
     WORK_TRACKER.notify_all();
@@ -584,8 +606,8 @@ pub(crate) fn shutdown() {
         return;
     }
 
-    // The worker is still inside a call that cannot be cut short — a modal Word dialog
-    // during Quit, say. End what it started, mark its generation stale and detach it.
+    // The worker is still inside a call that cannot be cut short — a modal Word dialog during Quit,
+    // say. End what it started, mark its generation stale and detach it (it dies with the process).
     end_owned_office();
     WORKER_GENERATION.fetch_add(1, Ordering::AcqRel);
     let thread = WORKER_THREAD.load(Ordering::Acquire);
@@ -594,17 +616,17 @@ pub(crate) fn shutdown() {
     crate::app::engine_processes::remove_own_state_file();
 }
 
-/// Let go of every engine at once, for a preview kind that has been switched off.
-///
-/// The processes are ended from here rather than waited for on the worker: what the
-/// worker is asked for is the tidy half — its slots cleared, the COM objects released
-/// on the apartment that made them — and a worker that is inside a call it cannot cut
-/// short would hold a process nothing can be previewed from for good. So it is told
-/// to look at the gate now, and the processes go whether it looks or not.
-///
-/// Called from the preview loop, which is where the tray's ask for it arrives: the
-/// processes are this process's children, so a tray that ended them would end nothing.
-/// Every call here is a request and none waits.
+/// Let go of every Office engine at once when the Office tier is switched off: mark the in-flight
+/// and queued whole conversions refused, end owned Office processes (`end_owned_office`), and wake
+/// the worker to clear its slots.
+/// WHY processes are ended here, not by the worker: they are this process's children, and the tray
+/// is another process (`src/app/seam.rs::PreviewMessage::StopEngines`, handled in
+/// `src/ui/preview_window/event_loop.rs`) — a tray that ended them would end nothing. The worker's
+/// `drop_all` pass is the tidy half (slots cleared, COM objects released on the apartment that
+/// made them); a worker stuck inside an uncuttable call would hold a process forever, so the
+/// processes go whether it looks or not. Bounded wait: `end_owned_office` -> `end_recorded`
+/// terminates each recorded Office process and waits up to `PROCESS_GONE_WAIT` (2 s) per image; no
+/// COM call is made.
 pub(crate) fn stop_engines() {
     refuse_the_whole_in_flight();
     refuse_queued_whole_requests();
@@ -612,11 +634,12 @@ pub(crate) fn stop_engines() {
     wake();
 }
 
-/// Wake the worker so it looks at its slots and its kept engines' clocks again: what a new
-/// request, a changed setting, a local preview going and a shutdown all ask for.
-///
-/// Nothing is put down for it — what changed is read by the worker itself when it looks —
-/// and a worker that is not running has nothing to wake.
+/// Wake the worker so it re-reads its slots and its kept engines' idle clocks: called on a config
+/// reload (`src/ui/preview_window/event_loop.rs::apply_config_reload_diff`), a local preview
+/// changing (`requests.rs::note_the_shown_hover`, `pin_window.rs`) and in `shutdown`; `request` /
+/// `request_whole` post the same message themselves.
+/// Nothing is put down for it — the worker reads state itself — and a worker that is not running
+/// has nothing to wake. Posts `WM_OFFICE_RENDER` to `WORKER_THREAD`.
 pub(crate) fn wake() {
     let thread = WORKER_THREAD.load(Ordering::Acquire);
     if thread != 0 {
@@ -630,30 +653,32 @@ fn work_in_flight() -> bool {
     WORK_TRACKER.busy().is_some()
 }
 
-/// Whether the worker has been inside one piece of work for longer than the give-up
-/// bound (`engine_give_up_seconds` in `config.ini`, 60 s by default): the work that can
-/// block is not only the render — quitting an engine is another COM call, and a dialog
-/// inside Office holds any of them for as long as it is up.
+/// Whether the worker has been inside one work marker longer than the give-up bound
+/// (`config::config::engine_give_up` from `engine_give_up_seconds` in `config.ini`, default 60 s,
+/// clamped 1..=3600). Blocking work is not only renders: quitting an engine is another COM call,
+/// and an Office dialog holds any of them until dismissed.
 fn work_is_stuck() -> bool {
     WORK_TRACKER.is_stuck(engine_give_up())
 }
 
-/// Stop counting on the worker that is inside a piece of work, and end the Office
-/// process it started.
-///
-/// The thread itself is left where it is: it is inside a COM call nothing can
-/// cancel, and what it holds is one document's render, which is not worth the
-/// tier. Its generation is moved on so that everything it does on the way out —
-/// clearing the thread id, ending an engine — is conditional on it still being the
-/// current worker, which it no longer is.
+/// If a worker is busy, stop counting on that generation: `abandon_generation(generation, true)`
+/// claims it only if it is past the give-up bound, then ends the Office processes it started.
+/// The thread itself is left where it is: it is inside a COM call nothing can cancel, and what it
+/// holds is one document's render, which is not worth the tier. Its generation is moved on so
+/// everything it does on the way out (clearing the thread id, dropping engines) is gated on
+/// `is_current_worker`, which is now false.
 fn abandon_worker() {
     if let Some(generation) = WORK_TRACKER.busy_generation() {
         abandon_generation(generation, true);
     }
 }
 
-/// Abandon `generation`, once — only if it is still the current worker and, when
-/// `only_if_stuck` is set, still past the give-up bound. `true` when it was claimed.
+/// Abandon `generation` once: only when it is the busy generation, is the current worker, and (if
+/// `only_if_stuck`) is past `engine_give_up()`.
+/// Claims by moving `WORKER_GENERATION` to `generation + 1`, clearing `WORKER_THREAD` if it still
+/// holds the old tid and clearing the busy marker, then refusing the in-flight whole export and
+/// ending owned Office processes. Returns `true` only when claimed; a busy marker whose generation
+/// is no longer current is just cleared, `false`.
 fn abandon_generation(generation: u64, only_if_stuck: bool) -> bool {
     {
         let mut busy = WORK_TRACKER.lock();
@@ -693,6 +718,7 @@ fn abandon_generation(generation: u64, only_if_stuck: bool) -> bool {
     true
 }
 
+/// Spawn `watchdog_main` unless shutting down or the existing handle is still running.
 fn ensure_watchdog() {
     if shutting_down() {
         return;
@@ -706,9 +732,9 @@ fn ensure_watchdog() {
     *slot = Some(std::thread::spawn(watchdog_main));
 }
 
-/// The proactive stuck-worker watchdog: waits on the work tracker's condvar with zero
-/// polling while nothing is busy, and with one timed wait to the give-up deadline while
-/// a worker is inside work. It exits as soon as shutdown raises the latch.
+/// Proactive stuck-worker watchdog: sleeps on `WorkTracker::changed` with no timeout while idle and
+/// one timed wait to the give-up deadline while a worker is inside work (`watchdog_step`). Exits
+/// once `shutting_down()` (`shutdown` notifies the condvar after latching).
 fn watchdog_main() {
     loop {
         let mut busy = WORK_TRACKER.lock();
@@ -730,6 +756,8 @@ fn watchdog_main() {
     }
 }
 
+/// Whether `source` is in `FAILURES` for its current metadata (`modified` + `len`) and the mark is
+/// younger than `FAILURE_BACKOFF`.
 fn failed_recently(source: &Path) -> bool {
     let metadata = std::fs::metadata(source).ok();
     let modified = metadata
@@ -749,22 +777,24 @@ fn failed_recently(source: &Path) -> bool {
 
 // --------------------------------------------------------------- the worker
 
-/// What one request came to.
-///
-/// The difference between the last two matters: a document that refused a page is
-/// worth leaving alone for a while, while an engine that would not start is the
-/// machine's problem and says nothing about the document — so only a refusal is
-/// remembered against the file.
+/// Outcome of one render request (`render_request` / `render_whole_request`).
+/// Only `Refused` is remembered against the source (`worker_main` -> `remember_failure` when the
+/// worker is current and the tier enabled): a refusal is the document's, while `NoEngine` is the
+/// machine's and says nothing about the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RenderOutcome {
-    /// The page is in the cache.
+    /// The page is in the cache (`document_cache::store`).
     Rendered,
-    /// Office was asked and gave no page.
+    /// Office was asked and gave no page (or a pre-render gate refused the file).
     Refused,
-    /// There was no engine to ask: Office would not start, or the family has none.
+    /// No engine could be asked: the family has none, Office would not start, an old family process
+    /// would not end, or this worker is no longer current.
     NoEngine,
 }
 
+/// Spawn the worker thread and store its `WorkerHandle` (join handle + finish signal), unless
+/// shutting down or `WORKER_THREAD` already names a worker. `WORKER_STARTING` serializes
+/// concurrent callers; the new thread publishes `WORKER_THREAD` itself (see `worker_main`).
 fn start_worker() {
     if !SHUTDOWN_LATCH.allows_start(WORKER_THREAD.load(Ordering::Acquire) != 0) {
         return;
@@ -788,48 +818,40 @@ fn start_worker() {
     *slot = Some(WorkerHandle { handle, done });
 }
 
-/// The engine thread: an apartment-threaded COM thread with a message pump.
-///
-/// Office automation is OLE automation, and OLE automation is apartment-bound:
-/// the calls marshal back into this thread, which has to be pumping messages for
-/// them to be delivered. That is why this thread is apartment-threaded and
-/// pumped — the opposite of every other worker in this app, which initializes a
-/// multithreaded apartment for WinRT.
+/// The engine thread: an apartment-threaded COM thread (`COINIT_APARTMENTTHREADED`) with a message
+/// pump.
+/// WHY STA: Office automation is OLE automation, and OLE automation is apartment-bound — calls
+/// marshal back into this thread, which must pump messages for them to be delivered. Contrast the
+/// WinRT PDF reader threads, initialized `COINIT_MULTITHREADED`
+/// (`src/readers/pdf_preview.rs::initialize_apartment`).
 fn worker_main() {
     if shutting_down() {
         return;
     }
 
-    // Which worker this is. One that has been given up on is still running, and
-    // everything it does on the way out is conditional on this still being the
-    // current generation, so it cannot take the place of its replacement.
+    // Which worker this is. A worker given up on keeps running; every exit action is gated on
+    // `is_current_worker(generation)`, so it cannot take the place of its replacement.
     let generation = WORKER_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
 
-    // The thread makes itself known before anything expensive happens in it. What
-    // the id is for is answering whether there is a worker to post to, and a worker
-    // that is still initializing is one: publishing it after the apartment had been
-    // initialized left a window — the whole of `CoInitializeEx`, which loads DLLs —
-    // in which this thread existed but reported itself absent, so a request arriving
-    // in it started a second worker beside this one. Two workers are not a lost
-    // render either way, because the request is in the slot and whichever worker is
-    // there takes it on its next wake; what they do cost is the race to store their
-    // own ids, where the loser can leave a dead thread's id in the slot for every
-    // request after it.
+    // Publish the thread id before any expensive init: `request` / `request_whole` / `wake` read
+    // `WORKER_THREAD` to choose post-vs-spawn. Publishing after `CoInitializeEx` (which loads DLLs)
+    // left a window where this thread existed but reported absent, so a request in it started a
+    // second worker. Two workers do not lose the render (the request waits in its slot), but they
+    // race to store their ids, and the loser can leave a dead thread's id in the slot.
     unsafe {
         WORKER_THREAD.store(GetCurrentThreadId(), Ordering::Release);
 
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // The thread's message queue has to exist before another thread can post
-        // to it, and it only exists once something has asked for it. A post that
-        // arrives before this is refused by the system and costs nothing: the
-        // request it announced is already in the slot, waiting to be taken.
+        // The thread's message queue must exist before another thread can post to it, and it exists
+        // only once something has asked for it. A post arriving before this is refused by the
+        // system and costs nothing: the request it announced is already in `REQUEST` /
+        // `WHOLE_REQUESTS`, taken on this loop.
         let mut message = MSG::default();
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_REMOVE);
     }
 
-    // The thread id is handed back however this thread ends, a panic included:
-    // losing it would leave every later request posted to a thread that is gone,
-    // which is a render tier that never answers again.
+    // The thread id is handed back however this thread ends, a panic included: a stale id would
+    // keep later requests posted to a thread that is gone, leaving the tier never answering again.
     let _registration = WorkerRegistration { generation };
 
     let mut engines = Engines::new();
@@ -846,8 +868,8 @@ fn worker_main() {
             }
 
             begin_work(generation);
-            // A panic inside one document's render is that document's failure, not
-            // the tier's: the thread goes on to the next hover.
+            // A panic inside one document's render is that document's failure, not the tier's: map
+            // it to `Refused` and keep the thread alive for the next hover.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 render_request(&mut engines, &request, generation)
             }))
@@ -855,20 +877,17 @@ fn worker_main() {
             end_work(generation);
 
             match outcome {
-                // The page is already held: storing it is what trimmed the cache.
+                // Page stored and cache trimmed by `document_cache::store`; nothing to remember.
                 RenderOutcome::Rendered => {}
-                // A refusal is the document's, and is remembered against it so the
-                // next hover does not ask again straight away. An engine that would
-                // not start is not: that is the machine's business, and the file is
-                // worth asking about again — and neither is a refusal met while the
-                // tier was switched off, where it was the engines being ended under
-                // the render that refused it, which would otherwise leave the file
-                // unprompted for minutes over a switch.
+                // Remembered against the source so the next hover skips it for `FAILURE_BACKOFF` —
+                // unless this worker is stale or the tier was switched off (a refusal there came
+                // from engines being ended under the render, not from the document).
                 RenderOutcome::Refused => {
                     if is_current_worker(generation) && enabled() {
                         remember_failure(&request.source);
                     }
                 }
+                // Machine-side failure: not remembered, the next hover asks again.
                 RenderOutcome::NoEngine => {}
             }
 
@@ -901,18 +920,15 @@ fn worker_main() {
             }
         }
 
-        // Nothing to do. An engine that has gone long enough without a page is let
-        // go, each on its own clock — so the family asked for most recently is the
-        // one that outlives the others — and this thread ends with the last of
-        // them: an app left alone should end up with no Office process and no
-        // polling thread. Letting an engine go is a COM call of its own, so it
-        // happens inside the marker like the rest.
+        // Nothing to do. Let go of any engine past its own idle clock (`idle_since` per family, so the
+        // most recently asked family outlives the others) and end this thread with the last of them:
+        // an app left alone keeps no Office process and no polling thread. Dropping an engine is a
+        // COM call (`Quit`), so it runs inside the work marker like the rest.
         //
-        // Every engine goes at once when the tier is switched off, which is what
-        // clears these slots: a process ended from outside — which is what the tray
-        // does, for a worker too stuck to look — leaves this side holding COM objects
-        // over a process that is gone, and the hover that would have been answered
-        // from one is never even asked for, since the gate is what asks.
+        // When the tier is switched off every engine goes at once (`drop_all`), which is also what
+        // clears these slots after `stop_engines` ended the processes from outside — otherwise this
+        // side would hold COM objects over dead processes. A hover would not ask again anyway:
+        // `request` checks `enabled()` before queueing.
         let switched_off = !enabled();
         if switched_off && is_current_worker(generation) {
             refuse_the_whole_in_flight();
@@ -937,10 +953,10 @@ fn worker_main() {
         wait_for_the_next_idle_expiry(engines.next_idle_in());
     }
 
-    // Whatever engines are left are let go the same way, inside the marker. An
-    // abandoned worker still lets its own engines drop — with abandonment semantics,
-    // so their processes are ended and their COM objects released — but must not touch
-    // the busy marker or anything the worker that replaced it owns.
+    // Whatever engines are left are let go the same way, inside the work marker. An abandoned worker
+    // still drops its own engines with abandonment semantics (`Engines::abandon_and_drop_all`:
+    // `Engine::abandon` ends owned processes; attached instances are only restored) but must not
+    // touch the busy marker or any state the replacement worker owns.
     if !engines.is_empty() {
         if is_current_worker(generation) {
             begin_work(generation);
@@ -951,10 +967,10 @@ fn worker_main() {
         }
     }
 
-    // A request that arrived while this thread was shutting down would otherwise
-    // sit in the slot with nobody to run it — and only the worker that is still
-    // the current one may hand it on, since an abandoned thread starting a worker
-    // would leave two of them running.
+    // A request that arrived while this thread was winding down would otherwise sit in its slot
+    // with nobody to run it. Only the current worker may hand it on — an abandoned thread calling
+    // `start_worker` would race its replacement — so it clears `WORKER_THREAD`, re-checks
+    // `REQUEST` / `WHOLE_REQUESTS`, and starts a worker while `crate::RUNNING` and not shutting down.
     if is_current_worker(generation) {
         WORKER_THREAD.store(0, Ordering::Release);
         let hover_waiting = REQUEST.lock().ok().is_some_and(|slot| slot.is_some());
@@ -976,8 +992,8 @@ fn is_current_worker(generation: u64) -> bool {
     WORKER_GENERATION.load(Ordering::Acquire) == generation
 }
 
-/// Hands the worker's thread id back when the thread stops being the current one,
-/// whether it ends normally or unwinds out of something unexpected.
+/// Clears `WORKER_THREAD` on drop when `generation` is still the current worker (normal exit or
+/// unwind); a stale worker must not clear its replacement's id.
 struct WorkerRegistration {
     generation: u64,
 }
@@ -1004,9 +1020,9 @@ fn take_request() -> Option<RenderRequest> {
     REQUEST.lock().ok().and_then(|mut slot| slot.take())
 }
 
-/// Take every message off this thread's queue. There is no window to dispatch
-/// to, so a message is consumed by being retrieved; what the pump is for is the
-/// COM calls that Office makes back into this thread while it waits.
+/// Drain every message from this thread's queue (`PeekMessageW(PM_REMOVE)`, `TranslateMessage`,
+/// `DispatchMessageW`). There is no window to dispatch to; the pump exists so COM callbacks that
+/// Office makes back into this thread are delivered while it waits.
 pub(super) fn pump_messages() {
     unsafe {
         let mut message = MSG::default();
@@ -1021,8 +1037,10 @@ pub(super) fn wait_for_message(milliseconds: u32) {
     wait_for_message_for(Some(milliseconds));
 }
 
-/// Wait until a message arrives or until `milliseconds` have passed; `None` waits for a
-/// message alone.
+/// Wait until a message arrives or `milliseconds` have passed; `None` waits untimed
+/// (`u32::MAX` ms).
+/// GOTCHA: `MWMO_INPUTAVAILABLE` makes messages already in the queue count; `QS_ALLINPUT` covers
+/// posted and sent messages.
 pub(super) fn wait_for_message_for(milliseconds: Option<u32>) {
     unsafe {
         let _ = MsgWaitForMultipleObjectsEx(
@@ -1034,19 +1052,21 @@ pub(super) fn wait_for_message_for(milliseconds: Option<u32>) {
     }
 }
 
-/// Wait until the next kept engine may be let go, or untimed when nothing is owed — a new
-/// request, a changed setting, a local preview going and a shutdown all wake this thread
-/// through its message queue.
+/// Wait until the next kept engine may be let go, or untimed when nothing is owed
+/// (`Engines::next_idle_in`, capped at `u32::MAX - 1` ms). A new request, a changed setting, a local
+/// preview changing and shutdown all post `WM_OFFICE_RENDER` to wake this wait.
 fn wait_for_the_next_idle_expiry(next: Option<Duration>) {
     let wait = next.map(|left| left.as_millis().min((u32::MAX - 1) as u128) as u32);
     wait_for_message_for(wait);
 }
 
-/// Let go of an engine that failed a render, and wait out every process it recorded.
-///
-/// `true` when the next instance may be started — an attached user instance is the
-/// user's, and an owned engine with nothing recorded is an activation whose process is
-/// still starting, so starting a new one beside it would be a duplicate Office.
+/// Abandon an engine that failed a render and wait out every process it recorded.
+/// `Engine::abandon` ends owned processes via `engine_processes::terminate_owned` instead of
+/// calling COM `Quit`; an attached user instance is only restored (`Engine::drop`).
+/// CONTRACT: `true` when a new instance may be started — attached (the user's own), or every
+/// recorded owned pid exited within `wait_for_exit` (2 s each). `false` when an owned engine has no
+/// recorded pid/start time (activation still starting or unreadable) or a process outlives the
+/// wait: starting a second engine beside it would be a duplicate Office.
 fn abandon_and_wait(engine: Engine) -> bool {
     let owned = !engine.attached;
     let identities: Vec<(u32, Option<u64>)> = engine
@@ -1081,16 +1101,14 @@ pub(super) fn render_request(
         return RenderOutcome::NoEngine;
     };
 
-    // The gate every loader asks before it reads: a document whose content is
-    // still in the cloud would be downloaded by the open, and the engine is not an
-    // exception to that.
+    // The gate every loader asks before it reads: a document whose content is still in the cloud
+    // would be downloaded by opening it, and this engine is no exception.
     if cloud_files::needs_download(&request.source) {
         return RenderOutcome::Refused;
     }
 
-    // What the file is *called* is what got it here; what it *is* is its own
-    // header's answer, and a file that is not a document at all is not worth an
-    // Office start.
+    // The name got the file here; the header decides what it is. A file that is not a zip-OOXML or
+    // OLE container is not worth an Office start (`src/formats/office_formats.rs::container_kind`).
     if container_kind(&request.source).is_none() {
         return RenderOutcome::Refused;
     }
@@ -1104,21 +1122,11 @@ pub(super) fn render_request(
         return RenderOutcome::Refused;
     };
 
-    // An instance that gives no page is given up on and the render is tried once
-    // more on a new one, whether it was made for this request or kept warm from the
-    // last: an Office that is still starting, or one whose license has run out —
-    // which answers for a while and then refuses the copy with "the license to use
-    // this application has expired", an answer about the instance rather than about
-    // the document — refuses work for reasons that have nothing to do with the
-    // file, and a fresh instance answers where the old one would not. The failed
-    // instance is dropped rather than asked again, since a warm one is exactly
-    // where a license runs out. Once, so that a document which will never render is
-    // not asked for twice on every hover.
-    // A hover's page is drawn from a condensed first-pages copy of an Office document
-    // when one can be made in process; the engine renders that small document instead of
-    // opening the whole file. The original source stays the document every cache key,
-    // failure and notification names. If the condensed copy cannot be drawn, the
-    // original is asked in its place before the document is given up on.
+    // A hover's page is drawn from a condensed first-pages copy of the document when
+    // `office_condense::prepare_for_hover` can make one in process; the engine opens that small
+    // copy instead of the whole file. The original `request.source` remains the name for every
+    // cache key, failure mark and notification. If the condensed copy cannot be drawn, the original
+    // is tried in its place on the same engine before the document is refused.
     let condensed =
         crate::engines::office_condense::family_of(&request.source).and_then(|family| {
             crate::engines::office_condense::prepare_for_hover(
@@ -1132,23 +1140,26 @@ pub(super) fn render_request(
         .map(|path| crate::engines::supervisor::TempFileGuard::new(path.clone()));
     let mut use_condensed = condensed.is_some();
 
+    // A failed instance is given up on and the render retried once on a fresh one, whether it was
+    // made for this request or kept warm: a refusal can belong to the instance rather than the
+    // document (still starting, license expired mid-session, lost automation state — see
+    // `Engine::abandon`), and a fresh instance answers where the old would not. The failed instance
+    // is abandoned (owned processes ended, no `Quit`) rather than asked again. Once only, so a
+    // document that can never render is not retried on every hover.
     let mut retried = false;
     loop {
-        // A worker that has been given up on starts nothing. Its own engines have
-        // already been ended, and a process started here would be a second engine
-        // for this family beside the one the worker that replaced it is starting —
-        // which is the one thing the tier does not do. What is given up for it is
-        // one document's render, which is not worth a duplicate Office.
+        // A worker given up on starts nothing: its engines were already ended, and a process started
+        // here would be a second engine of this family beside the replacement worker's — the one
+        // thing the tier avoids. What a stale worker loses is one document's render.
         if !is_current_worker(generation) {
             return RenderOutcome::NoEngine;
         }
 
         if engines.get(app_kind).is_none() {
-            // One engine per family, and never a second beside one that is still
-            // going: whatever this app started for this family and has not seen end
-            // is ended here and waited out. A process that will not end is a preview
-            // that does not render this time, which is nothing next to two Office
-            // processes on the machine.
+            // One engine per family, never a second beside one still running: whatever this app
+            // started for this family and has not seen exit is ended and waited out
+            // (`engine_processes::end_recorded`, up to `PROCESS_GONE_WAIT` 2 s). A process that will
+            // not end means no render this time — better than two Office processes on the machine.
             if !engine_processes::end_recorded(app_kind.image_name()) {
                 return RenderOutcome::NoEngine;
             }
@@ -1174,19 +1185,16 @@ pub(super) fn render_request(
             let width = request.width.max(1);
             let height = request.height.max(1);
             let rendered = engine.render(&source.path, &target, width, height, retried);
-            // The engine that was just asked is the one that was just used, so it
-            // is that engine's own clock that starts again.
+            // The engine just asked is the one just used: restart that engine's own idle clock.
             engine.idle_since = Instant::now();
             source.cleanup();
             rendered
         };
 
-        // What the renderer wrote is the answer, whatever it chose to write: the
-        // file it left behind is read here and deleted, and the page is kept where
-        // both engines' documents are drawn from (see `document_cache`). Reading it
-        // whatever the render reported is also what keeps the scratch folder empty —
-        // a file a failed export left behind is not one the next attempt is allowed
-        // to find.
+        // `take_render` reads and deletes every candidate file the renderer could have written
+        // (`.pdf`, `.png`, leftover `.png.writing`) whether or not `rendered` reported success, so
+        // nothing a failed export left behind is found by the next attempt; the page is stored in
+        // the shared document cache (`src/engines/document_cache.rs`) only when `rendered` is true.
         let page = take_render(&target);
         if !is_current_worker(generation) {
             return RenderOutcome::NoEngine;
@@ -1201,8 +1209,8 @@ pub(super) fn render_request(
             return RenderOutcome::Rendered;
         }
         if attempted_condensed {
-            // The synthetic copy is our input, not the document's: fall back to the
-            // original on the same engine before deciding the document refused.
+            // The condensed copy is this app's synthetic input, not the document: fall back to the
+            // original on the same engine before deciding the document was refused.
             use_condensed = false;
             drop(condensed_guard.take());
             continue;
@@ -1211,13 +1219,12 @@ pub(super) fn render_request(
             return RenderOutcome::Refused;
         }
 
-        // The instance that failed is let go — ended rather than asked to quit,
-        // which is another call it may not answer, made worse by the wait that
-        // follows an unanswered quit — and the next pass asks a new one.
+        // Let the failed instance go by ending it (`Engine::abandon` -> `terminate_owned`) rather
+        // than asking it to `Quit`, another COM call it may not answer; the next pass creates a
+        // fresh one.
         if let Some(engine) = engines.slot(app_kind).take() {
-            // What is started next is not started beside it: every process it
-            // recorded is waited out, and one that outlasts the wait is not
-            // replaced at all.
+            // Do not start the next one beside it: every process it recorded is waited out, and one
+            // that outlives the wait means no replacement at all (`NoEngine`).
             if !abandon_and_wait(engine) {
                 return RenderOutcome::NoEngine;
             }
@@ -1226,15 +1233,14 @@ pub(super) fn render_request(
     }
 }
 
-/// Export the whole document for a pin's Full Mode viewer and keep it under the
-/// `-full` cache name.
-///
-/// The original source is what Office opens, never the hover's condensed first-pages
-/// copy: a whole document is the one thing the condensed copy deliberately is not.
-/// The engine slot and the give-up rule are the same as a hover page's — one engine
-/// per family and one retry on a fresh instance — and the PDF is stored only when
-/// the worker is still the current one, so a worker given up on part-way cannot
-/// replace a newer one's state.
+/// Export the whole document for a pin's Full Mode viewer and store it under the `-full` key
+/// (`whole_key`).
+/// Opens the original `source` only, never the hover's condensed first-pages copy (a whole
+/// document is exactly what the condensed copy is not), and stores only `PageKind::Pdf` bytes
+/// starting with `%PDF-`.
+/// The engine slot and retry rule match `render_request`: one engine per family and one retry on a
+/// fresh instance. The store happens only when the worker is still current after `take_render`, so
+/// a worker abandoned mid-export cannot overwrite a newer one's state.
 fn render_whole_request(engines: &mut Engines, source: &Path, generation: u64) -> RenderOutcome {
     let Some(app_kind) = app_for(source) else {
         return RenderOutcome::NoEngine;

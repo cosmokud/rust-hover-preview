@@ -14,26 +14,26 @@ use crate::engines::webview_host::{pump_messages, StaApartment};
 use crate::config::config::{EngineIdle, PreviewType};
 use crate::CONFIG;
 
-/// What the preview thread asks the engine's thread to do.
+/// Commands sent to the engine thread's channel (`Engine::sender`).
 pub(super) enum Command {
-    /// Draw what is wanted, as the want made under this generation: the document itself
-    /// travels in `WANTED`, and the generation is what says whether this ask is still the
-    /// newest one by the time the engine's thread takes it up (see `WANTED`).
+    /// Draw the newest want if it is still the one made under `generation`: the document travels
+    /// in `WANTED`; `WANTED.generation` is what tells the engine thread whether this ask is still
+    /// newest when it gets to it (see `WANTED`).
     Show {
         generation: u64,
     },
-    /// Move the window of a document the engine is already holding, to the newest box
-    /// published in `PLACED`.
-    ///
-    /// The box is not carried in the command and that is the whole of it: a drag asks for a
-    /// box on every pointer move, so carrying one per command would queue a move per move for
-    /// a thread that takes one command per pass. The box travels in the cell instead, where
-    /// asking again replaces what was there, so a drag of any length is answered by one move
-    /// to where the hand ended up rather than by a backlog of where it was (see `PLACED`).
+    /// Carry out the newest placement published in `PLACED` (`carry_out_placement`): move the held
+    /// document's window, or rewrite the page via `Host::show` when the backdrop changed
+    /// (`Host::needs_page`).
+    /// WHY no box in the command: a drag publishes a box per pointer move, so carrying one per
+    /// command would queue one move per move for a thread that takes one command per pass. The box
+    /// lives in the `PLACED` cell instead, where each ask replaces the last, so a drag of any
+    /// length is answered by one move to where the hand ended up (see `PLACED`, `PLACE_ASKED`).
     Place,
+    /// Hide the engine window and suspend the browser (`Host::hide`); resets `idle_since`.
     Hide,
-    /// Look at the kept browser's TTL clock again after a configuration change: the wait is a
-    /// deadline rather than a poll, so a setting that moved has to wake the thread to re-arm it.
+    /// Re-read the kept browser's TTL clock after a configuration change: the wait is a deadline,
+    /// not a poll, so a setting that moved must wake the thread to re-arm it (`pages::wake`).
     Wake,
     Shutdown,
 }
@@ -43,7 +43,8 @@ pub(super) struct Engine {
     pub(super) thread: std::thread::JoinHandle<()>,
 }
 
-/// Set once `shutdown` has begun, so a late `show` cannot start a thread or a browser behind it.
+/// Set once `pages::shutdown` begins (`begin_shutting_down`): a late `pages::show` or
+/// `Engine::start` must not begin a thread or a browser behind it.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Whether the engine is shutting down and must begin nothing new.
@@ -51,7 +52,8 @@ pub(super) fn shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::Acquire)
 }
 
-/// Begin shutting down: no later `Engine::start` or engine-thread host creation may run.
+/// Latch shutdown: `Engine::start` returns `None` and `pages::show` returns without publishing a
+/// want; the engine thread breaks at its next loop-top `shutting_down()` check.
 pub(super) fn begin_shutting_down() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
 }
@@ -63,9 +65,9 @@ pub(super) fn reset_shutdown_latch_for_test() {
 }
 
 impl Engine {
-    /// Start the engine's thread. Nothing is created until the first document is asked
-    /// for: a machine that never hovers one never starts a browser. A shutdown that has
-    /// already begun starts no thread at all.
+    /// Spawn the engine's thread. No browser is created until the first `Command::Show` creates
+    /// its `Host`, so a machine that never hovers an SVG/font/HTML page never starts one. Returns
+    /// `None` once `begin_shutting_down` has latched.
     pub(super) fn start() -> Option<Self> {
         if shutting_down() {
             return None;
@@ -78,15 +80,14 @@ impl Engine {
     }
 }
 
-/// Whether the browser has been kept for as long as its TTL setting says.
-///
-/// It is read from the configuration each time rather than captured, so an edit applies to
-/// the engine that is already warm. Which clock decides is the setting's own answer through the
-/// shared [`crate::app::afk::engine_is_idle`]: `Away` is the AFK timer or the browser's own idle
-/// time reaching it, a time is the browser's own idle time, and `Indefinite` never expires.
+/// Whether the kept browser has been held as long as `webview_idle` allows. The setting is read
+/// from `CONFIG` on each call (never captured), so an edit applies to a warm engine; the clock rule
+/// is `crate::app::afk::engine_is_idle`: `Away` = run away or browser idle >= `afk_timer_seconds`,
+/// `Seconds(n)` = browser idle >= n s, `Indefinite` = never.
 fn idle_expired(idle_since: Instant) -> bool {
-    // Read before the question is asked: `Away` reads the configuration itself, and holding this
-    // lock across that read is a thread waiting on a lock it owns.
+    // Read the setting before asking: `engine_is_idle` for `Away` locks `CONFIG` itself, and
+    // holding this lock across that read is a thread waiting on a lock it owns (`std::sync::Mutex`
+    // is not reentrant).
     let idle = CONFIG
         .lock()
         .map(|config| config.webview_idle)
@@ -94,10 +95,10 @@ fn idle_expired(idle_since: Instant) -> bool {
     crate::app::afk::engine_is_idle(idle, idle_since.elapsed())
 }
 
-/// How long until the kept browser is due to be let go, or `None` when its setting keeps it until
-/// a command comes for it: `Indefinite` never expires, while `Seconds` counts from its last
-/// document and `Away` is whichever comes first of the run going away and the browser itself
-/// having stood by for the away timer (see `idle_expired`).
+/// Time until the kept browser is due to be let go, or `None` when its setting holds it until a
+/// command: `Indefinite` never expires; `Seconds(n)` deadline = `idle_since + n`; `Away` = earlier
+/// of `crate::app::afk::until_away()` (`now + left`, `None` before any activity) and
+/// `idle_since + afk::timer_duration()`, saturating at zero (see `idle_expired`).
 fn idle_time_left(idle: EngineIdle, idle_since: Instant) -> Option<Duration> {
     let now = Instant::now();
     let deadline = match idle {
@@ -112,10 +113,9 @@ fn idle_time_left(idle: EngineIdle, idle_since: Instant) -> Option<Duration> {
     deadline.map(|deadline| deadline.saturating_duration_since(now))
 }
 
-/// Write one line to the trace file when `RHP_WEBVIEW_TRACE` is set, for the same
-/// reason the probes exist: an engine that does not come up says nothing on its own,
-/// and this is what it says. Nothing is written when the variable is not set, so an
-/// ordinary run leaves no file anywhere.
+/// Append one line to `rhp-webview-trace.log` under `std::env::temp_dir()` when
+/// `RHP_WEBVIEW_TRACE` is set. WHY: an engine that fails to come up is otherwise silent.
+/// No variable -> nothing is written and no file is created, so an ordinary run leaves no trace.
 pub(crate) fn trace(message: &str) {
     if std::env::var_os("RHP_WEBVIEW_TRACE").is_none() {
         return;
@@ -135,9 +135,9 @@ fn engine_thread(commands: Receiver<Command>) {
     let _sta = StaApartment::enter();
     ENGINE_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
 
-    // No placement is owed by a thread that has only just begun: whatever was published before
-    // it was aimed at a window this engine has not made, and a flag left set by a previous
-    // engine's thread would stop the next box from ever being asked for (see `PLACE_ASKED`).
+    // A fresh engine thread owes no placement: anything published before it was aimed at a window
+    // this engine has not made, and a `PLACE_ASKED` left true by a previous thread would freeze all
+    // later placements (see `PLACE_ASKED`, `drop_placement`).
     drop_placement();
 
     let mut host: Option<Host> = None;
@@ -148,12 +148,11 @@ fn engine_thread(commands: Receiver<Command>) {
             break;
         }
 
-        // While a document is up the wait is a poll of the message queue, because a browser
-        // needs the thread that made it to keep retrieving messages. A kept browser off screen
-        // waits until its TTL deadline, which is the setting's own clock; with no deadline — an
-        // indefinite setting, or no browser at all — the thread sleeps on its channel until a
-        // command wakes it: a document, a hide, a placement, a configuration change or the
-        // shutdown.
+        // While a document is on screen the wait is a 5 ms poll of the message queue, because the
+        // browser needs the thread that made it to keep retrieving messages (`pump_messages`). A
+        // kept browser off screen waits to its TTL deadline (`idle_time_left`, the setting's own
+        // clock); with no deadline — `Indefinite`, or no host — the thread blocks on its channel
+        // until a command wakes it (document, hide, placement, config change, shutdown).
         let wait = if SHOWING.load(Ordering::Acquire) {
             Some(Duration::from_millis(5))
         } else if host.is_some() {
@@ -177,11 +176,10 @@ fn engine_thread(commands: Receiver<Command>) {
             }
             Ok(Command::Place) => carry_out_placement(&mut host),
             Ok(Command::Show { generation }) => {
-                // What was asked for here may have been asked for after: the pointer moves
-                // while a document is on its way, and the file this is about is then one
-                // it has left. Such a want is not taken up at all — nothing is navigated
-                // to, and nothing is shown — which is what keeps a folder of documents
-                // from being drawn one after another at the speed of the hand crossing it.
+                // This show may already be superseded: a newer want advances `WANTED_GENERATION`
+                // and replaces `WANTED`, and the pointer can cross files while a navigation runs. A
+                // generation mismatch is dropped without navigating or showing, so a folder is not
+                // drawn one file per hand movement.
                 let ask = wanted().filter(|wanted| wanted.generation == generation);
 
                 if ask.is_none() {
@@ -196,9 +194,12 @@ fn engine_thread(commands: Receiver<Command>) {
                     if host.is_none() {
                         host = Host::create();
 
-                        // An engine that could not be had is noted, so that hovers stop
-                        // opening a box nothing will be drawn into until the folder it
-                        // could not have is free again.
+                        // A host that cannot be created is recorded by `note_failure` (stands the
+                        // engine down for `api::ENGINE_RETRY_AFTER` = 60 s and sets the failure
+                        // notice so the waiting hover ends); success clears the standdown via
+                        // `note_engine_up`. `Host::create` can fail at window creation, profile
+                        // folder, environment, controller retries (`HOST_CREATION_TIMEOUT` = 20 s)
+                        // or `CoreWebView2`.
                         if host.is_some() {
                             note_engine_up();
                         } else {
@@ -212,12 +213,11 @@ fn engine_thread(commands: Receiver<Command>) {
                         trace(&format!("engine: shown: {}", is_showing()));
                     }
 
-                    // A navigation the browser never answered is not a document to
-                    // hand another one to: it stops answering rather than failing, and
-                    // what it would put up next is the file before this one — so it is
-                    // let go of here and begun again by the next document, which is
-                    // what the app does with an engine that has stopped answering
-                    // wherever else one is kept.
+                    // A navigation the browser never answered is not a host to hand another
+                    // document to: it stops answering rather than failing, and what it would put up
+                    // next is the file before this one (`Host::is_hung`, set on `Arrival::TimedOut`
+                    // after `NAVIGATION_TIMEOUT` 15 s). Drop it here; the next document creates a
+                    // fresh host (`Host::show`).
                     if host.as_ref().is_some_and(Host::is_hung) {
                         trace("engine: let go, the browser stopped answering");
 
@@ -234,18 +234,13 @@ fn engine_thread(commands: Receiver<Command>) {
 
         pump_messages();
 
-        // The engine draws three kinds, and every gate that could reach one switched off is a
-        // browser held for nothing: while none can be shown no hover can be answered with a
-        // document, a specimen or a page at all, so there is nothing warm to keep. It is read
-        // here rather than being told because a gate can be closed either way — in the tray,
-        // or in `config.ini` for the watcher to reload — and because the thread that would be
-        // told is this one, parked on its channel. The browser's own children are its
-        // business: ending it ends them.
-        //
-        // The text gate is one of them, but only while it asks for pages: a page of HTML is
-        // a text file, so the kind's gate is what switches the browser off — and with the
-        // kind on by default and the switch for pages off by default, the gate alone would
-        // hold a browser for everyone who never previews a page (see `draws`).
+        // The engine draws three kinds: SVG (`PreviewType::Vector`), font specimens
+        // (`PreviewType::Fonts`) and HTML pages only while the `Text` gate is on and `render_html`
+        // asks for pages (`renders_html`, off by default). With every gate that could reach one of
+        // them off, the kept browser is warm for nothing — no hover can be answered from it — so
+        // close the host. Read here rather than pushed because a gate can be closed from the tray
+        // or from `config.ini` (config watcher reload) and the thread that would be told is this
+        // one, parked on its channel. Ending the browser ends its own child processes.
         if host.is_some()
             && !PreviewType::Vector.enabled()
             && !PreviewType::Fonts.enabled()
@@ -259,20 +254,15 @@ fn engine_thread(commands: Receiver<Command>) {
             idle_since = Instant::now();
         }
 
-        // A document that has been off screen for as long as the engine is kept for is one
-        // the engine is let go of, browser process and all.
+        // A document off screen for as long as the engine is kept for is let go, host and browser
+        // with it. Which clock applies is `webview_idle` through `crate::app::afk::engine_is_idle`
+        // (`idle_expired`): `Seconds(n)` counts from `idle_since`; `Away` (the default) is the run
+        // away or the browser idle for `afk_timer_seconds`.
         //
-        // Which question is asked is the TTL setting through the shared
-        // `afk::engine_is_idle` helper. A time is how long the browser is kept after its last
-        // document, exactly as it was before there was a list of them; `Away` — the way this
-        // starts — is either the run having gone the away timer without activity or the browser
-        // itself having stood by that long while the user stays at the keyboard.
-        //
-        // The thread is not let go of with it, and that is the whole of it: the channel
-        // it holds is the one a hover sends into, and a thread that ended here would
-        // leave every document after the first idle timeout with a message nobody reads.
-        // What the app would show is no document at all — the engine's window is the
-        // whole of an SVG preview — for the rest of the run.
+        // The thread itself stays: the channel it holds is what hovers send into, so a thread that
+        // ended here would leave every later document with no reader. The app would show no
+        // document at all — the engine window is the whole of an SVG preview — for the rest of the
+        // run.
         let expired = match host.as_ref() {
             None => false,
             // A document on screen is the engine earning its keep: the window is the
@@ -294,13 +284,12 @@ fn engine_thread(commands: Receiver<Command>) {
         host.close();
     }
 
-    // The thread is going away, so nothing is posted to it any more: a want published after
-    // this is one the next engine's thread takes up (see `ENGINE_THREAD`).
+    // The thread is exiting, so `ENGINE_THREAD` goes back to 0: no more `PostThreadMessageW` wakes
+    // from `wake_engine_thread`, and a later want starts a new engine thread (see `ENGINE_THREAD`).
     ENGINE_THREAD.store(0, Ordering::Release);
 }
 
-/// Receive the next command, waiting up to `wait` or, where there is no deadline, until one
-/// arrives.
+/// Receive the next command: `Some(d)` = `recv_timeout(d)`, `None` = blocking `recv()`.
 fn receive(
     commands: &Receiver<Command>,
     wait: Option<Duration>,
@@ -311,20 +300,17 @@ fn receive(
     }
 }
 
-/// Carry out the placement the engine's thread has been asked for, if it still belongs to a
-/// window this engine has.
-///
-/// The box in hand is the newest one rather than the one the command was sent for: a drag
-/// publishes a box per pointer move and only the last of them is a place worth putting the
-/// window in (see `PLACED`).
+/// Carry out the newest placement (`take_placement`), if it still belongs to a document this
+/// engine holds (`Host::holds`) and that is still the wanted document (`WANTED.path`).
+/// The box in hand is the newest one, not the one the command was sent for: a drag publishes a box
+/// per pointer move and only the last is worth putting the window in (see `PLACED`).
 fn carry_out_placement(host: &mut Option<Host>) {
     let Some(placement) = take_placement() else {
         return;
     };
 
-    // A placement for a document the engine no longer holds is a drag of a
-    // window that has been swapped or closed since, and moving that window
-    // would put somebody else's document where the hand let go.
+    // A placement for a document the engine no longer holds (window swapped or closed since)
+    // would put somebody else's document where the hand let go: drop it.
     if !host
         .as_ref()
         .is_some_and(|host| host.holds(&placement.path))
@@ -336,15 +322,17 @@ fn carry_out_placement(host: &mut Option<Host>) {
         return;
     }
 
+    // The want has moved on to another document (or there is none): nothing to place and no rewrite
+    // to trigger.
     let Some(ask) = wanted().filter(|ask| ask.path == placement.path) else {
         return;
     };
 
-    // A backdrop is the page's as well as the controller's, so a box
-    // published under a backdrop the page was not written for is a page to
-    // write again rather than a window to move — which is what `show` is
-    // for, and it is asked for once rather than per pointer move, because
-    // every box of a drag carries the backdrop that is on record.
+    // Backdrop is part of the page identity (`Host::current` holds path, background, face;
+    // `Host::needs_page` compares background), so a box published under a backdrop the page was
+    // not written for is a page to rewrite via `Host::show`, not a window move. It is asked once:
+    // every box of the drag carries the same recorded backdrop, and after the show `Host::current`
+    // matches again so later placements are moves.
     if host
         .as_ref()
         .is_some_and(|host| host.needs_page(&placement))
@@ -356,9 +344,8 @@ fn carry_out_placement(host: &mut Option<Host>) {
         return;
     }
 
-    // And a move: nothing navigates, nothing is woken and nothing is
-    // re-shown, all of which describe a document arriving rather than a
-    // window being carried (see `Host::place`).
+    // Pure move: `Host::place` does not navigate, wake, re-show or re-assert visibility — those
+    // describe a document arriving, not a window being carried (see `Host::place`).
     if let Some(host) = host.as_mut() {
         host.place(&placement);
     }

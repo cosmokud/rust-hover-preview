@@ -1,69 +1,59 @@
-//! A pinned PDF shown by the viewer the WebView2 runtime already carries.
+//! Pinned-document Chromium viewer: a WebView2 PDF view hosted in the pin's band (Full Mode pins).
 //!
-//! The hover's PDF road reads a raster of page one (`readers::pdf_preview`), and it stays that
-//! road: a hover is a card the pointer is on, and one page of it is the whole of what a card can
-//! say. A *pin* is the other thing — a document somebody works in — so a pinned PDF is handed to
-//! Chromium instead: the runtime's own PDF viewer, pointed at the file itself, which is what makes
-//! pages, continuous scroll, zoom, thumbnails, search and text selection Chromium's rather than
-//! this app's (see ARCHITECTURE.md, "The two PDF roads").
+//! Hover PDFs stay on the page-one raster road (`src/readers/pdf_preview.rs`). A pin standing in
+//! Full Mode hands its band to Chromium's viewer pointed at the file (or its cached whole-document
+//! PDF, `viewer_pdf_for`), so pages, continuous scroll, zoom, thumbnails, search and selection are
+//! Chromium's; a Preview Mode pin is not this module's and keeps the single raster page. See
+//! ARCHITECTURE.md, "The two PDF roads".
 //!
-//! **Shape: one thread, one environment, one controller per viewer.** WebView2 wants the thread that
-//! made a controller to keep retrieving messages for it, so every ask about a controller is made
-//! here and nowhere else, and the rest of the app talks to this module rather than to a controller.
-//! A viewer's window is a plain popup of this app's — no layered surface and no alpha, which is the
-//! one visual difference from a picture pin and is deliberate: Chromium's pixels are the window's
-//! own, and the Shell's DWM look comes for free. It is *owned* by the pin's window, so it stands
-//! above it, is hidden and minimized with it, and needs no placement road of its own beyond the box
-//! the pin's content band has.
+//! Shape: one viewer thread; one shared WebView2 environment at a time (kept warm per
+//! `webview_pdf_idle`); one controller + owned popup HWND per viewer.
+//! INVARIANT: WebView2 requires the thread that created a controller to keep pumping its messages,
+//! so every controller call runs on that thread and the app talks to this module, not a controller.
+//! The viewer window is a plain `WS_POPUP` (no layered surface or alpha), owned by the pin HWND
+//! (`Some(owner_window)` in `Host::create`): it stands above the pin, hides/minimizes with it, and
+//! needs no placement road beyond the pin's content band.
 //!
-//! **Nothing here is the hover engine's.** `SHOWING`, `ENGINE_HWND`, `SHOWING_RECT` and
-//! `webview_idle` describe the one hover page and are left alone: a PDF pin has its own refcount and
-//! its own keep time, `webview_pdf_idle` (`Engine → WebView2 PDF TTL`). The last pin closed closes
-//! its controller and host window; the one browser environment stays warm under that setting, so
-//! the next Full Mode pin begins without a browser start while it is still kept, and is let go of
-//! once the setting's clock runs out (see `warm_expired`).
+//! Nothing here uses the hover engine's state: `SHOWING`, `ENGINE_HWND`, `SHOWING_RECT`
+//! (`src/engines/webview_preview/api.rs`) and `webview_idle` describe the one hover page. A PDF
+//! pin has its own ask list (`ASKED`) and keep time `webview_pdf_idle` (tray
+//! `Engine → WebView2 PDF TTL`). Closing the last viewer closes its controller and HWND
+//! (`Host::close`); the environment stays warm until `warm_expired` says the TTL elapsed, so the
+//! next Full Mode pin skips the browser start while it is still kept.
 //!
-//! **A viewer that never arrives shows nothing.** The window is created hidden and revealed only
-//! when `NavigationCompleted` says the document loaded, so a pin is never a white window: what stands
-//! in the band until a page is up is the pin's own frame, and a viewer the engine or the navigation
-//! refuses is closed and leaves that frame standing (see `paint::the_document_holds_the_band`). No
-//! raster of page one is read for a pin at all — the page is Chromium's to draw, and the decode that
-//! filled the band with one was the two-loads flicker a walk read as (see `media_data::a_documents_media`).
+//! A viewer that never arrives shows nothing: the host window starts hidden (no `WS_VISIBLE` in
+//! `create_host_window`) and is revealed only when `NavigationCompleted` reports success AND a
+//! placement box has been recorded since creation (`Life::navigated` with
+//! `PlacementSync::placed`). A refused engine/navigation closes the viewer and leaves the pin's
+//! frame standing (`src/ui/preview_window/paint.rs::the_document_holds_the_band`); no page-one
+//! raster is composed for a Full Mode pin whose media is `MediaType::Pdf`
+//! (`src/ui/preview_window/media_data.rs::a_documents_media`).
 //!
-//! **And it is revealed at a box that came with it.** The box an ask is made with is the band that
-//! stood when the file was picked, and a pin taken up on another file moves its band after that: a
-//! document that arrived at the box it was created with is a second window standing beside its pin
-//! until the next box change snaps it in. So a viewer is `Arriving` until both the document has
-//! arrived *and* a box has been published for its pin since it was created (see `Life::navigated`),
-//! and the pin's roads keep publishing one while it is arriving (see `is_arriving_for`).
+//! Reveal requires a box published since the ask: the ask's `area` is the band at pick time, so
+//! if the pin moves while `Arriving`, the newest box must be recorded or the viewer would reveal
+//! at its creation box beside the pin. `is_arriving_for` makes the preview loop republish a box
+//! every tick while a viewer is arriving.
 //!
-//! **One pin holds one document, and a walk between two of them is a navigation.** A file asked for
-//! in a pin that was showing another *kind* takes the standing viewer down before the new one is
-//! made, so a walk of two files can never leave two windows in one band (see `Seat::replaced_by`).
-//! Two pages are the other road: the standing browser is navigated onto the file that arrived, and it
-//! keeps the page it was showing up until the new one commits — so a step of a walk is one document
-//! replacing another rather than a band emptied and filled again (see `Host::navigates_to`, and
-//! `a_walk_between_documents_keeps_the_viewer` for the pair the answer is asked of).
+//! One pin holds one document. A walk between two Chromium-drawable documents in one pin normally
+//! navigates the standing browser (`Host::navigates_to`; kept only when `Seat::a_walk_keeps_it` /
+//! `a_walk_between_documents_keeps_the_viewer` agree: same owner, different path, `Life::Shown`,
+//! `chromium_draws` both sides in the pin's `full` mode); the old page stays up until commit. Any
+//! other step closes the standing host first (`Seat::replaced_by`) and creates a new viewer, so
+//! two viewers never stand in one band.
 //!
-//! **And the document holds the caret, because the wheel is the document's.** A viewer is a window
-//! the keyboard is not in until something puts it there, and a wheel turned over a window that is
-//! not the one the caret is in is delivered elsewhere — so the controller is asked for the focus at
-//! the reveal and at every resume (`Host::take_the_caret`), and from then on a notch over the page
-//! scrolls it rather than being posted here and there by the seam. The seam's posting is what a
-//! desktop without that focus falls back on, and the pin publishes no wheel box of its own for a
-//! document at all (see ARCHITECTURE.md, "The two PDF roads").
+//! Caret/wheel: the viewer is not the keyboard window until `Host::take_the_caret` asks the
+//! controller for focus (`MoveFocus(PROGRAMMATIC)`) at reveal and resume, gated by
+//! `pdf_autofocus` (`Document → Pin Mode → Get Focused`); with that focus the page owns wheel,
+//! `Ctrl` zoom, arrows and `Ctrl+F`. The wheel seam posts notches over a viewer directly to
+//! Chromium's child under the point (`src/shell/wheel_input.rs::wheel_hook_proc` ->
+//! `the_window_under` -> `post_a_notch`) and swallows them; a PDF pin publishes no zoom region
+//! (`pin.zoom` is `None`; `is_zoomable_picture` is false for `MediaType::Pdf`).
 //!
-//! **Two windows, one box, and one frame.** The viewer stands in the band of a window this thread does
-//! not own, so nothing but both moves landing inside one frame makes them one window to the eye: a box
-//! is published into a cell per pin rather than queued as a command per pointer move (see
-//! `PLACED_BOXES`), and a pin whose document is on the screen waits for that box to be taken up before
-//! it goes on with the rest of its move (see `place`, `wait_for_the_take`).
-//!
-//! **And the frame around the document owes a paint the moment the document stands up.** What the pin
-//! fills the band with is the document's frame on every road (`paint::the_document_holds_the_band`),
-//! but a page *committing* is still a band whose pixels have just changed — and the viewer thread is the
-//! one that learns it, and the preview loop's thread the one that paints it (see
-//! `the_band_owes_a_repaint`).
+//! Two windows, one box, one frame: placement boxes travel in per-pin cells (`PLACED_BOXES`), not
+//! one command per pointer move, and a pin whose viewer is up waits for the take-up (`place` ->
+//! `wait_for_the_take`) so pin and viewer move in one frame. Repaint: the viewer thread learns a
+//! page revealed/suspended/resumed or a list change and raises `BAND_REPAINT_OWED`; the preview
+//! loop's thread spends it (`take_the_band_repaint`) and repaints the frame around the document.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -98,33 +88,34 @@ use crate::engines::webview_preview::trace;
 use crate::formats::{calibre_formats, libre_formats, office_formats};
 use crate::readers::office_preview;
 
-/// The window class every viewer window is made of. It is asked of the desktop by the wheel seam
-/// (see `the_window_under`), which may take no lock, so the answer is a class name rather than a
-/// table: one `GetClassNameW` on the root above the point.
+/// Window class for every viewer popup (`register_class` -> `webview_host::register_host_class`
+/// with `window_proc`). Hook-side checks (`class_is_the_viewers`, called by `the_window_under`
+/// and `a_documents_window`) answer from the class name with one `GetClassNameW` on the root
+/// (`GA_ROOT`), because the keyboard/wheel hooks may take no lock.
 const VIEWER_CLASS: PCWSTR = w!("RhpPdfViewer");
 
-/// What the browser is given: the hover engine's promise that nothing a document names is ever
-/// fetched — a PDF may name a remote resource as readily as a page may, and this app reads the file
-/// under the pointer and nothing else — **not** its `--hide-scrollbars`, which would take the
-/// scrollbar out of a document the user is meant to scroll, and a 32 MiB disk cache so a kept
-/// viewer's profile folder stays bounded.
+/// Chromium arguments for the pin viewer: block all host resolution (a PDF may reference remote
+/// resources; this app reads only the local file) and cap the disk cache at 32 MiB
+/// (`--disk-cache-size=33554432`) so a kept viewer's profile stays bounded.
+/// CONTRACT: omits the hover engine's `--hide-scrollbars` (a document needs its scrollbar);
+/// elevated runs append `--no-sandbox` in `webview_host::create_environment`.
+/// XREF: hover args `src/engines/webview_preview/api.rs::BROWSER_ARGUMENTS`.
 const BROWSER_ARGUMENTS: &str =
     "--host-resolver-rules=\"MAP * ~NOTFOUND\" --disk-cache-size=33554432";
 
-/// Whether the placement road writes itself down, which `RHP_PDF_TRACE` asks for.
+/// Placement trace gate: on iff `RHP_PDF_TRACE` is set in the environment (`Lazy<bool>`).
 ///
-/// **The one question a viewer that tails its pin is answered by** is where the time between the
-/// pin's ask and the viewer's `SetWindowPos` went, and the two are a thread apart with a browser
-/// between them: the ask, the pass that takes it up, and the two calls that pass makes are each
-/// stamped here, so one reproduction reads as a timeline rather than as an argument. The stamp is
-/// epoch milliseconds, the clock `pin_trace`'s own file keeps, so the two can be read against each
-/// other.
+/// `note` writes the timeline of one carried pin: the ask (`place`), the pass take-up
+/// (`viewer_thread`), and `Host::place`'s `SetWindowPos`/bounds timings. Stamp is wall-clock
+/// epoch milliseconds (`SystemTime::now()` since UNIX_EPOCH) written to
+/// `<temp>/rhp-pdf-trace.log`; GOTCHA: `src/ui/preview_window/pin_trace.rs::write` stamps
+/// `<epoch_secs>.<ms>` (seconds), so the two logs share a clock but not a numeric scale.
 ///
-/// Nothing is written unless the variable is set, and a run that does not set it pays one read of a
-/// `Lazy` at each of those points.
+/// Nothing is written unless the variable is set; a run with it unset pays one `Lazy` deref per
+/// `note` call.
 static TRACING: Lazy<bool> = Lazy::new(|| std::env::var_os("RHP_PDF_TRACE").is_some());
 
-/// One line of that timeline, or nothing at all where the run did not ask for one.
+/// Append `<epoch_ms:.3> <message>` to `<temp>/rhp-pdf-trace.log`; no-op unless `TRACING`.
 fn note(message: &str) {
     if !*TRACING {
         return;
@@ -145,156 +136,152 @@ fn note(message: &str) {
     }
 }
 
-/// How long a viewer may take to arrive before the pin is read as one that will not: a local PDF
-/// through the runtime's own reader is a browser start and a file read, so what is past this is a
-/// navigation that is not coming (see `Host::settle`).
+/// Navigation deadline: bounds environment/controller creation (`viewer_thread`, `Host::create`)
+/// and how long a viewer may stay `Arriving` before `Host::settle` closes it as a navigation that
+/// will not arrive; reset on every `Host::navigates_to`.
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How often a viewer that is on the screen is polled for its messages: a browser needs the thread
-/// that made it to keep retrieving messages, and a document that is being scrolled or drawn is polled
-/// at the frame cadence.
+/// Poll interval for the viewer thread while any host is not `Life::Suspended` (`Arriving` or
+/// `Shown`): WebView2 requires the creating thread to keep pumping messages, and an on-screen
+/// document scrolling/drawing is pumped at this cadence (5 ms).
 const VIEWER_POLL: Duration = Duration::from_millis(5);
 
-/// How often a viewer that is hidden or suspended is polled: it is drawing nothing and its pin is
-/// off the screen, so the thread only has to notice the pin coming back — and a placement, open or
-/// wake command wakes the channel sooner than this. A quarter of a second is a backoff from the
-/// frame cadence rather than a spin: a settled hidden host costs four wakeups a second instead of
-/// fifty.
+/// Poll interval for the viewer thread when all hosts are `Life::Suspended` (hidden/minimized,
+/// drawing nothing): 4 wakeups/s instead of 200/s at `VIEWER_POLL`; `Place`, `Open`, `Wake` and the
+/// other commands wake `recv_timeout` sooner. Backoff, not a spin.
 const HIDDEN_VIEWER_POLL: Duration = Duration::from_millis(250);
 
-/// How long the browser is given to answer a suspend before the viewer reads it as having stopped
-/// rather than answered (the hover engine's own bound).
+/// Timeout for the browser's `TrySuspend` answer before the viewer treats it as unanswered
+/// (same 250 ms bound as the hover engine, `src/engines/webview_preview/host.rs::SUSPEND_TIMEOUT`).
 const SUSPEND_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// The pins that hold a viewer which is on the screen — revealed, or suspended with its window off
-/// it — as the pin windows that own them.
+/// Owners (`isize` HWND) whose viewer is up: `Life::is_up()` = `Shown | Suspended`.
 ///
-/// A set of owners rather than one flag, because two pins are two documents: a pin whose viewer
-/// never arrived keeps painting its static raster, and what another pin's live viewer says about
-/// that pin's band is nothing at all (see `is_up_for`).
+/// A set, not a flag: one pin's live viewer says nothing about another pin's band. Read through
+/// `is_up_for` (gated by `ANY_VIEWER_UP`) and written by `publish_the_live_owners` once a pass
+/// and at thread exit.
 static LIVE_OWNERS: Lazy<Mutex<Vec<isize>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// Whether any viewer at all is on the screen, which is the fast path: a paint of a kind that is
-/// not a PDF — and of a PDF with no viewer — takes no lock, which is the shape `SHOWING` has for
-/// the hover page.
+/// Fast-path copy of `!LIVE_OWNERS.is_empty()`: false lets `is_up_for`/paint/input paths on a
+/// desktop with no viewer answer without locking. Published after the list with `Release`;
+/// `is_up_for` loads it with `Acquire` before locking.
 static ANY_VIEWER_UP: AtomicBool = AtomicBool::new(false);
 
-/// The pins whose viewer is still on its way, beside the ones it is up for (see `is_arriving_for`).
+/// Owners whose viewer is still `Life::Arriving`; read via `is_arriving_for`, published after
+/// `LIVE_OWNERS` in the same `viewer_thread` pass (`publish_the_arriving_owners`).
 static ARRIVING_OWNERS: Lazy<Mutex<Vec<isize>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// Whether any viewer at all is still on its way, for the same reason `ANY_VIEWER_UP` exists: a pin
-/// that is up and owes nothing pays one read rather than a lock.
+/// Fast-path copy of `!ARRIVING_OWNERS.is_empty()`: a pin with no pending arrival pays one atomic
+/// read instead of locking `ARRIVING_OWNERS`.
 static ANY_VIEWER_ARRIVING: AtomicBool = AtomicBool::new(false);
 
-/// Whether a pin's band owes a paint because what stands in it has changed — a document revealed in it,
-/// or one let go of — which is the one fact the pin's colour there turns on (see `the_band_owes_a_repaint`).
+/// Set when what stands in a pinned document's band changed (viewer revealed/suspended/resumed,
+/// live or arriving list changed): the preview loop's thread spends it via `take_the_band_repaint`
+/// and repaints the pin frame.
 static BAND_REPAINT_OWED: AtomicBool = AtomicBool::new(false);
 
-/// The box each pin's viewer is **standing at**, as the pass that took it up recorded it.
+/// `(owner, area)` boxes `Life::Shown` hosts stand at, published each pass after `Host::settle`
+/// from `the_boxes_the_viewers_stand_at` (hosts' `PlacementSync::area()`).
 ///
-/// It is what makes a placement free where nothing about it has changed: a road that places a box and
-/// then places it again — the pin's own commit followed by the band's — would otherwise be two
-/// round trips to another thread and two `SetWindowPos` calls for one box. Written by the take-up
-/// pass rather than by the caller, because the box a viewer really stands at is the one it was *taken*
-/// up at and not the one it was last asked for (see `a_viewer_stands_at`).
+/// Lets `place` skip a repeat box for a viewer already standing at it (`a_viewer_stands_at`);
+/// `Arriving`/`Suspended` hosts have no entry, so a returning or revealing pin is placed again.
 static STANDING_BOXES: Lazy<Mutex<Vec<(isize, Area)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// The engine: the thread and the channel into it, begun by the first `open` and kept for the
-/// run; the browser environment it holds is let go of after the last viewer under
-/// `webview_pdf_idle` (see `viewer_thread`).
+/// Viewer thread handle + command sender, created lazily by the first `open`.
+/// INVARIANT: the thread lives for the run unless its receiver disconnects (`open`/`release`
+/// drop the dead `Engine`); `shutdown` takes and joins it. The WebView2 environment lives inside
+/// the thread and is released by `webview_pdf_idle` (`viewer_thread`).
 static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
 
-/// Set once `shutdown` has begun: no late `open` may start a viewer thread or a browser behind it.
+/// Latch set by `shutdown` before it takes `ENGINE`: a late `open` (checked before and again
+/// under the `ENGINE` lock) or queued `Command::Open` refuses to start a thread/browser.
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 fn shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::Acquire)
 }
 
-/// Reset the shutdown latch for a test that stands the shutdown up and then lets it go.
+/// Test-only: clear `SHUTTING_DOWN` so a test can exercise shutdown and let the latch go.
 #[cfg(test)]
 pub(super) fn reset_shutdown_latch_for_test() {
     SHUTTING_DOWN.store(false, Ordering::SeqCst);
 }
 
-/// The channel into the viewer thread and the thread's own handle: the browser environment the
-/// thread holds is bound by `webview_pdf_idle`, and `shutdown` joins the thread at exit so the
-/// browser this app started is closed with the app.
+/// Viewer thread's command channel and join handle. Thread owns the environment (kept warm per
+/// `webview_pdf_idle`); `shutdown` joins so the browser tree and run profile are reaped with the app.
 struct Engine {
     sender: Sender<Command>,
     thread: std::thread::JoinHandle<()>,
 }
 
-/// The newest box each pin has published for its viewer, and whether a command saying one is owed is
-/// already on its way to the thread.
+/// Newest placement box per pin (`(owner, area)`), one cell replaced by `publish_a_box`.
 ///
-/// **One cell per pin rather than a queue, and one command rather than a command per box.** A hand
-/// carrying the pin publishes a box per pointer move, and only the box it ends in is one to be in: what
-/// a queue of them buys is a viewer that falls further behind the window it stands in for as long as
-/// the hand keeps moving, and then goes on moving after the hand has stopped until it has drained —
-/// which reads as the document tailing the pin rather than standing in it. The cell is what lets the
-/// engine's thread decide how many moves a drag costs, and the flag is what makes a drag of a thousand
-/// publishes one command to a thread that is a browser already busy.
+/// GOTCHA: one cell per pin, not a queue, and `Command::Place` is only a wake: a drag publishes a
+/// box per pointer move, and draining a queue would make the document trail the pin after the hand
+/// stops. Cell + `PLACE_ASKED` collapse a thousand publishes into one pass. Drained whole by
+/// `take_the_boxes` (which clears `PLACE_ASKED` first); cleared at thread start and on `Release`.
 static PLACED_BOXES: Lazy<Mutex<Vec<(isize, Area)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// Whether a command saying a box is published has been sent and not yet taken up (see `PLACED_BOXES`).
+/// True while a `Command::Place` wake is in flight or boxes await take-up (`PLACED_BOXES`);
+/// `ask_for_a_pass` swaps it false -> true to send one wake, `take_the_boxes` clears it before
+/// draining. Cleared on thread start, failed ask, and `Release`.
 static PLACE_ASKED: AtomicBool = AtomicBool::new(false);
 
-/// How many boxes the viewer thread has taken up, and the signal a pin waits on for one (see
-/// `wait_for_the_take`).
-///
-/// A count rather than a flag, because a hand carrying a pin publishes a box per pointer move and each
-/// of them is owed a take-up of its own: a flag would be cleared by the take-up of the box before it,
-/// and the pin would be answered for a move that had not been made.
+/// Count of box take-ups (`a_box_was_taken` increments + `notify_all`) and the condvar
+/// `wait_for_the_take` waits on.
+/// WHY count, not flag: a drag publishes one box per pointer move and each is owed its own
+/// take-up; a flag cleared by the previous take would release a pin for a move not yet taken.
 static TAKES: Lazy<(Mutex<u64>, Condvar)> = Lazy::new(|| (Mutex::new(0), Condvar::new()));
 
-/// How long a pin waits for its viewer to take up the box it has just published: a frame of the fastest
-/// display this app is likely to meet (240 Hz is 4.17 ms), and never more than one.
-///
-/// The wait is the pin's own thread — the one that draws it and pumps its window — so it is bounded by
-/// what a frame is worth: a viewer in the middle of a navigation may not reach its pass for as long as
-/// that takes, and a pin stopped for it would be a window that answers nothing while a browser thinks.
+/// Maximum wait for `wait_for_the_take`: one frame of a 240 Hz display (4.17 ms), never more
+/// than a frame at the fastest likely refresh.
+/// WHY bounded: the wait runs on the pin/preview-loop thread; a viewer mid-navigation may not
+/// reach its pass in time, and a blocked pin would stop answering.
 const VIEWER_CATCH_UP: Duration = Duration::from_millis(4);
 
-/// What the app asks of a viewer.
+/// Commands from the app to `viewer_thread`.
 enum Command {
     Open {
         path: PathBuf,
-        /// The pin's window as a number: the viewer's owner, and the window whose content band the
-        /// viewer fills. A handle rather than the type because this crosses a thread.
+        /// Pin HWND as `isize` (`open` rejects `0`): the viewer's owner window (owned popup)
+        /// and the band the viewer fills; raw handle because this crosses a thread.
         owner: isize,
+        /// Creation box in screen pixels (`Area`). Not the reveal box: reveal waits for a box
+        /// recorded since creation (`PlacementSync::placed`), which may equal this area.
         area: Area,
-        /// The mode this pin stands in (see `open`): carried so a walk asks it of the seat
-        /// rather than of the setting, which is only where a pin's mode starts.
+        /// Pin's own document mode at ask time; stored on `Seat.full` so a walk asks the seat
+        /// rather than config (`pdf_full_mode` is only where the mode starts).
         full: bool,
     },
-    /// **That a box is published for a viewer, and the box itself travels in the cells beside the
-    /// channel**: a drag asks on every pointer move and only the last one is a box to be in (see
-    /// `PLACED_BOXES`). The command is the wake and nothing else, so that a pass asleep in `recv_timeout`
-    /// takes the newest box up at once rather than at the end of its wait. The owner is carried by the
-    /// cell, because two pins are two boxes and a box of one is no box of the other.
+    /// Wake the viewer thread to take (`PLACED_BOXES`) up; the box travels in the per-pin cells,
+    /// not here. `recv_timeout` returns at once; owner is keyed in the cell.
     Place,
-    /// One pin's viewer for one file, and never another pin's of the same name.
+    /// Close this owner's viewer for this exact `(path, owner)` (both resolved keys); another
+    /// pin's viewer for the same file is untouched.
     Close { path: PathBuf, owner: isize },
-    /// Let go of every viewer and keep the browser environment: what a pin's end and a run's
-    /// teardown ask for, so the browser a Full Mode pin started stays warm under
-    /// `webview_pdf_idle` (see `close_all`).
+    /// Close every viewer and keep the WebView2 environment warm under `webview_pdf_idle`.
+    /// Asked by a pin's end (`src/ui/preview_window/pin_lifecycle.rs::end_pin_state`) and by
+    /// `src/ui/preview_window/pin_swap.rs::take_down_pinned_media` when no owner HWND is valid.
     CloseAll,
-    /// Let go of every viewer **and** the browser environment, without ending the thread for the
-    /// rest of the run: what a resume from sleep asks for, since the browser does not survive a
-    /// suspend in any state worth keeping (see `release`).
+    /// Close every viewer AND drop the environment/browser PIDs without ending the thread:
+    /// resume-from-sleep branch of `src/ui/preview_window/event_loop.rs::run_preview_window`
+    /// (hover release already ended this process's browser trees; see `release`).
     Release,
-    /// Look at the kept environment's TTL clock again after a configuration change: the wait is
-    /// a deadline rather than a poll, so a setting that moved has to wake the thread to re-arm it.
+    /// Re-evaluate the kept environment's TTL/away deadline after a config reload
+    /// (`src/ui/preview_window/event_loop.rs::apply_config_reload_diff` calls `wake`); the wait is
+    /// a deadline, not a poll.
     Wake,
-    /// End the viewer thread and the browser it holds: what the app's exit asks for (see
-    /// `shutdown`).
+    /// Break `viewer_thread` and join it: app exit (`shutdown`).
     Shutdown,
 }
 
-/// Whether a viewer stands in **this pin's** band, which is what stops that pin painting the raster
-/// it still holds underneath it. Asked of the pin window rather than of the app: one pin's live
-/// viewer says nothing about another pin's band.
+/// Whether `owner` pin has a viewer up: `owner != 0`, `ANY_VIEWER_UP` fast path, then membership
+/// in `LIVE_OWNERS` (`Life::is_up()` = `Shown | Suspended`; a hidden suspended viewer counts).
+/// CONTRACT: per-pin list membership; another pin's viewer says nothing about this band; no
+/// window calls. Callers: `a_placement_is_owed`/`a_move_is_owed`, `place` pairing, press routing
+/// (`src/ui/preview_window/pin_input.rs::a_documents_press`), keyboard-return suppression
+/// (`src/ui/preview_window/pin_chrome_layout.rs::pin_ask_keyboard_back` via
+/// `src/ui/preview_window/paint.rs::a_documents_band_is_the_viewers`).
 pub(crate) fn is_up_for(owner: isize) -> bool {
     if owner == 0 || !ANY_VIEWER_UP.load(Ordering::Acquire) {
         return false;
@@ -306,9 +293,10 @@ pub(crate) fn is_up_for(owner: isize) -> bool {
         .unwrap_or(false)
 }
 
-/// Publish the pins a viewer is on the screen for. Written by the viewer thread once a pass, in
-/// that order — the list first and the fast path after it — so a reader that sees the flag sees a
-/// list that already names its own pin.
+/// Publish owners with a viewer up (`LIVE_OWNERS`, then `ANY_VIEWER_UP`, then the run fact via
+/// `src/app/seam.rs::publish_a_document_viewer_is_up`). Once per `viewer_thread` pass and at exit.
+/// ORDER: update `LIVE_OWNERS` under its lock first, then store `ANY_VIEWER_UP` with `Release`
+/// (`is_up_for` loads `Acquire` then locks); raise band repaint debt only when the list changed.
 fn publish_the_live_owners(owners: Vec<isize>) {
     let any = !owners.is_empty();
     let changed = match LIVE_OWNERS.lock() {
@@ -321,45 +309,44 @@ fn publish_the_live_owners(owners: Vec<isize>) {
     };
 
     ANY_VIEWER_UP.store(any, Ordering::Release);
-    // And the run's copy of the same answer, for the hooks of the tray's process: a window class
-    // is the desktop's own, but this flag is this process's and the hook that reads it is not
-    // (see `app::seam::A_DOCUMENT_VIEWER_IS_UP` and `a_documents_window`).
+    // Run-wide copy for other processes' hooks: window classes are desktop-wide, but this
+    // process's `ANY_VIEWER_UP` is not; `a_documents_window` reads it via `any_viewer_is_up`.
+    // XREF: `src/app/seam.rs::A_DOCUMENT_VIEWER_IS_UP`, `publish_a_document_viewer_is_up`.
     crate::app::seam::publish_a_document_viewer_is_up(any);
 
-    // **A band whose middle is Chromium's owes a paint the moment a page commits in it.** What the pin
-    // fills that band with is the document's frame whatever this list says (see
-    // `paint::the_document_holds_the_band`) — what this list changes is which of the browser's windows
-    // stands in the middle of it, and a frame drawn before a reveal is a frame with nothing in it that
-    // has just become a frame with a page in it, which nothing on the pin's own tick asks for again.
-    // So the pass a viewer is revealed in — and the one it is let go of in, where the frame is what is
-    // left — is a paint owed to the pin whose answer just changed.
+    // WHY repaint on list change: the pin's frame around the document is painted by the preview
+    // loop (`src/ui/preview_window/paint.rs::the_document_holds_the_band`), while the viewer
+    // thread is the one that learns a viewer appeared/was let go of. Raise the debt only when the
+    // list changed so a standing viewer does not ask for a repaint every pass.
     if changed {
         the_band_owes_a_repaint();
     }
 }
 
-/// Owe the pins whose answer changed one paint of their band, and wake the loop that paints them.
+/// Raise `BAND_REPAINT_OWED` and wake the preview loop's thread
+/// (`src/app/seam.rs::wake_preview_loop`) so
+/// it repaints the pin frame (`src/ui/preview_window/event_loop.rs` spends the debt via
+/// `take_the_band_repaint`). Called from `publish_the_live_owners`/`publish_the_arriving_owners`
+/// on list change and from `Host::{reveal,suspend,wake}`.
 ///
-/// The viewer thread is the one that learns a document has stood up or been let go of, and the preview
-/// loop's own thread is the one that paints the frame around it — so the debt is a flag and the wake is
-/// the channel's event. A reveal left to the loop's own tick would be a document standing in the white
-/// of the page it was taken up with for as long as that tick is away (see `take_the_band_repaint`).
+/// WHY flag + wake: the viewer thread learns a document stood up or went away; the preview loop
+/// thread paints. Without the wake the frame would wait for that loop's next wait/tick.
 pub(crate) fn the_band_owes_a_repaint() {
     BAND_REPAINT_OWED.store(true, Ordering::Release);
     crate::app::seam::wake_preview_loop();
 }
 
-/// Take the band's repaint debt, if one is owed: the preview loop's tick spends it (see
-/// `the_band_owes_a_repaint`).
+/// Consume the band repaint debt: `swap(false, AcqRel)`; true once per raised debt. Called by
+/// `src/ui/preview_window/event_loop.rs` to trigger a layered re-render of the pin.
 pub(crate) fn take_the_band_repaint() -> bool {
     BAND_REPAINT_OWED.swap(false, Ordering::AcqRel)
 }
 
-/// Publish the pins whose viewer has not arrived yet, written the same way and in the same pass as
-/// the live list above.
-/// **It is what keeps a reveal off a box change the user has to cause**: a pin in this list is one
-/// the preview loop publishes a box for on every tick, so the box a document arrives at is the one
-/// its pin has now rather than the one the ask was made with (see `is_arriving_for`).
+/// Publish owners whose viewer has not arrived yet (`ARRIVING_OWNERS`, then
+/// `ANY_VIEWER_ARRIVING`), same pass and order as `publish_the_live_owners`; raises the band
+/// repaint debt when the list changed.
+/// WHY: `is_arriving_for` makes the preview loop republish a box on every tick while a viewer is
+/// arriving (`event_loop` -> `place_pinned_siblings`), so reveal uses the pin's current band.
 fn publish_the_arriving_owners(owners: Vec<isize>) {
     let arriving = !owners.is_empty();
 
@@ -374,17 +361,16 @@ fn publish_the_arriving_owners(owners: Vec<isize>) {
 
     ANY_VIEWER_ARRIVING.store(arriving, Ordering::Release);
 
-    // **And what the band is painted from has changed with it.** A document that has just been asked
-    // for is one whose arrival is a frame to paint around once it commits, and a document that arrived
-    // is the page the middle of that frame now holds — the same debt `publish_the_live_owners` leaves on
-    // its own change (see `is_arriving_for`).
+    // WHAT changed: the arriving set describes what stands in the band (new ask's frame; arrival
+    // or failed arrival removes the wait state). Same repaint debt rule as the live list above.
     if changed {
         the_band_owes_a_repaint();
     }
 }
 
-/// Whether this pin is still waiting for its viewer, which is what the loop asks before publishing
-/// a box for it (see `pin_lifecycle::place_pinned_siblings`).
+/// Whether this pin's viewer is still `Life::Arriving` (`owner != 0`, `ANY_VIEWER_ARRIVING` fast
+/// path, then `ARRIVING_OWNERS` membership). The preview loop asks it before republishing a box:
+/// `src/ui/preview_window/event_loop.rs` -> `place_pinned_siblings`.
 pub(crate) fn is_arriving_for(owner: isize) -> bool {
     if owner == 0 || !ANY_VIEWER_ARRIVING.load(Ordering::Acquire) {
         return false;
@@ -396,14 +382,14 @@ pub(crate) fn is_arriving_for(owner: isize) -> bool {
         .unwrap_or(false)
 }
 
-/// The asks outstanding, one per file per pin: a viewer is one per pin, and a second ask for the
-/// same file in the same pin is nothing. The list is the refcount of viewers — the thread lives
-/// for the run once begun, and the browser environment it holds is bound by `webview_pdf_idle`
-/// rather than by this list (see `viewer_thread`).
+/// Outstanding asks as `(resolved_path, owner)` pairs; at most one per owner (`open` drops the
+/// owner's old ask before inserting). A pair present means a viewer is owed or standing; the
+/// viewer thread itself lives for the run (`ENGINE`), not per ask.
+/// Cleared/removed by `close`, `close_the_pin`, `close_all`, `release`, failed create/send.
 static ASKED: Lazy<Mutex<Vec<(PathBuf, isize)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// Whether this ask is the first for this file in this pin, which is what makes it one owed viewer
-/// rather than another placement of the same one (see `open`).
+/// Return true and push `(path, owner)` when absent; return false when already asked (no push).
+/// CONTRACT: mutates `asks`; `open` relies on the push to make the pair owed and dedup repeat asks.
 fn the_ask_is_the_first(asks: &mut Vec<(PathBuf, isize)>, path: &Path, owner: isize) -> bool {
     if asks
         .iter()
@@ -416,19 +402,21 @@ fn the_ask_is_the_first(asks: &mut Vec<(PathBuf, isize)>, path: &Path, owner: is
     true
 }
 
-/// Let go of this file's ask in this pin, and answer how many asks are left: the same document
-/// pinned twice is two viewers, and one pin closing says nothing about the other (see `close`).
+/// Remove the exact `(path, owner)` ask and return asks left. A same-file pin in another owner
+/// is untouched (`owner` is part of the key).
 fn let_go_of_the_ask(asks: &mut Vec<(PathBuf, isize)>, path: &Path, owner: isize) -> usize {
     asks.retain(|(asked, asked_owner)| !(asked == path && *asked_owner == owner));
     asks.len()
 }
 
-/// Ask for a viewer on `path`, in the pin `owner`, at `area`, counting one more viewer owed.
-///
-/// The ask is taken as soon as there is a thread to take it: what it becomes is a browser start and
-/// a navigation, both of which are the viewer thread's and neither of which the caller waits for.
-/// A second ask for the file already asked for is nothing at all — the placement road asks on every
-/// box change, and a viewer is one thing per pin rather than one per move.
+/// Ask for a viewer on `path` in pin `owner`, at creation box `area`, with the pin's `full`
+/// mode; return whether a viewer is owed/queued.
+/// CONTRACT: false without recording an ask when shutting down, `path` empty, `owner == 0`, or
+/// `viewer_pdf_for(path)` is None (poisoned `ENGINE` lock also returns false, after recording);
+/// true when the ask already exists (no send) or `Command::Open` was sent. On a new ask, drops
+/// any previous ask of this owner (one pin = one document) and
+/// spawns the viewer thread lazily; a send failure drops the dead `Engine` and the ask.
+/// Ask/seat/command are keyed on the resolved file (`viewer_pdf_for`), not the source name.
 pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
     if shutting_down() {
         return false;
@@ -438,29 +426,24 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
         return false;
     }
 
-    // **The file asked for is the file Chromium opens, which is not always the file asked about.**
-    // A document an engine converted whole (see `viewer_pdf_for`) is asked for by its source name
-    // everywhere in the pin and opened by its cached PDF here, so the ask and the seat are keyed on
-    // the resolved file: a walk's navigation then compares resolved files with resolved files.
-    //
-    // **Nothing is opened where there is no resolved file.** A pin anticipated as a document
-    // while its whole conversion is still owed (a cold pin's stand-in) reaches this ask with the
-    // document's own name: opening that would hand Chromium the presentation itself, so the ask
-    // answers no and leaves no ask behind — the placement road asks again on its tick once the
-    // whole document has landed, which is what `a_placement_is_owed` is for (see
+    // Resolved file is the key: whole-converted documents are asked for by source name but
+    // opened/navigated as their cached PDF (`viewer_pdf_for`), so ask, Seat and walk compare
+    // resolved paths.
+    // No resolved file: a cold Full Mode pin whose whole conversion is still owed asks with the
+    // source name; opening that would hand Chromium the presentation itself. Return false with no
+    // ask; the placement tick retries once the artifact lands (`a_placement_is_owed` ->
     // `whole_pdf_is_owed`).
     let Some(resolved) = viewer_pdf_for(path) else {
         return false;
     };
     let path = resolved.as_path();
 
-    // The placement road asks on every box change, and one pin's placement asks nothing of another
-    // pin's file: the pair is what says whether a viewer is owed (see `the_ask_is_the_first`).
+    // Key is `(resolved path, owner)`: repeat placement asks for the same pair are no-ops, while
+    // another pin's ask for the same file is distinct (`the_ask_is_the_first`).
     match ASKED.lock() {
         Ok(mut asked) => {
-            // **One pin holds one document**, so the ask for the file it was showing is the ask this
-            // one replaces: let go of here rather than left behind, where it would be a browser kept
-            // alive for a file nothing is showing (see `let_go_of_the_ask`).
+            // One pin holds one document: drop this owner's ask for the previous file before
+            // recording the new one, so the ask list cannot keep an old viewer owed.
             asked.retain(|(asked_path, asked_owner)| *asked_owner != owner || asked_path == path);
 
             if !the_ask_is_the_first(&mut asked, path, owner) {
@@ -476,8 +459,8 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
     };
 
     if engine.is_none() {
-        // Checked under the lock as well as before it: a shutdown that set its latch while this
-        // call waited has already taken the engine, and no thread is spawned after it.
+        // Re-checked under the ENGINE lock: shutdown sets SHUTTING_DOWN before taking ENGINE, so
+        // an open that waited on the lock refuses and spawns no thread behind it.
         if shutting_down() {
             if let Ok(mut asked) = ASKED.lock() {
                 let_go_of_the_ask(&mut asked, path, owner);
@@ -504,8 +487,8 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
     });
 
     if !taken {
-        // The viewer thread is gone: a channel with nobody at its end is no engine a later open
-        // can reach, so it is let go here and the next open begins another thread.
+        // Send failed (viewer thread gone): drop the dead Engine so the next open starts a fresh
+        // thread, and remove the ask.
         engine.take();
 
         if let Ok(mut asked) = ASKED.lock() {
@@ -516,21 +499,21 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
     taken
 }
 
-/// Move **this pin's** viewer to `area` — the pin's content band less the margin the viewer is inset
-/// by, which is the whole of what a viewer is placed by. A drag of one pin is no ask at all for the
-/// window of another (see `Place`).
+/// Publish `area` (screen-pixel `Area`, pin content band inset by `PIN_DOCUMENT_MARGIN_PIXELS`;
+/// `src/ui/preview_window/pin_lifecycle.rs::the_documents_area`) for `owner`'s viewer.
+/// CONTRACT: no-op when `a_viewer_is_owed(owner)` is false. A box is published for arriving and
+/// up viewers alike; only an up viewer (`is_up_for`) is waited on (`wait_for_the_take`), because
+/// a viewer not yet on screen has no window to pair with.
 ///
-/// **A box is published for a viewer that is still arriving as well as for one that is up.** The rect
-/// a viewer is created with is never the rect it is shown at, so the box that answers an ask is the
-/// newest one its pin has rather than the one that came with the ask (see `Seat::place`) — which is why
-/// the arriving half is published and not waited on: there is no window on the screen to pair with yet.
+/// Shortcut: when up, no box in flight for this owner (`a_box_is_not_in_flight`) and
+/// `a_viewer_stands_at(owner, area)`, return: a repeated box (pin commit then band) costs no
+/// second thread hop/`SetWindowPos`. Never skip an arriving viewer: its reveal needs a box
+/// recorded since creation, and a pending in-flight box may differ from `area`.
 ///
-/// **And a pin whose document is on the screen waits for it to arrive at the box.** The viewer is a
-/// window of another thread's, so a box sent to it is a `SetWindowPos` made a thread-hop later, while
-/// the pin's own window is put at that box in this one: a viewer that catches up afterwards is seen
-/// standing where the pin was, one frame behind the frame the hand is watching — a document tailing the
-/// window it stands in rather than being carried with it. What the wait buys is both moves committing
-/// in the same frame, which is what makes the two read as one window (see `wait_for_the_take`).
+/// ORDER: `taken_before = boxes_taken()` BEFORE `publish_a_box` (the take awaited is after this
+/// publish). Then `publish_a_box` and `ask_for_a_pass()` (always called; false when no engine or
+/// the send failed); wait up to `VIEWER_CATCH_UP` only when that returned true AND `pairing`
+/// (`is_up_for(owner)`).
 pub(crate) fn place(owner: isize, area: Area) {
     if !a_viewer_is_owed(owner) {
         return;
@@ -544,36 +527,26 @@ pub(crate) fn place(owner: isize, area: Area) {
         pairing as u8, area.width, area.height, area.x, area.y
     ));
 
-    // **A box a viewer already stands at is a box owed nothing.** A road that places and then places
-    // again — the pin's own commit at the new box followed by the band's, which is what a centring, a
-    // maximize and a step of the walk all do — is otherwise two round trips to another thread and two
-    // `SetWindowPos` calls for one rectangle, and the second of them is a frame waited on with nothing
-    // to wait for (see `STANDING_BOXES`, `wait_for_the_take`).
-    //
-    // **The arriving half is never skipped.** A viewer that has not arrived owes a *place* of its own:
-    // the box it is created with is the band that stood before its pin was taken up on the file, and a
-    // reveal waits for one published since (see `Seat::placed` and `Life::navigated`). So the shortcut
-    // is asked only where a window is on the screen already.
-    //
-    // **And a box already on its way is not a box to skip either**, which is the one case the record
-    // of where a viewer stands cannot see: a hand that carries a pin out and back inside one pass has
-    // left a box in the cell that is not the one asked for now, and skipping the ask would leave the
-    // viewer at the box the hand passed through rather than at the one it came home to.
+    // Shortcut: viewer up, no pending box for owner, standing box == area -> no-op. A prior
+    // commit + band place for one rectangle otherwise costs two hops and two SetWindowPos calls
+    // (STANDING_BOXES, wait_for_the_take).
+    // Never skip an arriving viewer: it owes a place recorded since creation (`Seat::place`,
+    // `PlacementSync::placed`, `Life::navigated`).
+    // Never skip when a box is in flight: a hand out and back inside one pass left a different
+    // box in the cell; skipping would let that pending box move the viewer away from `area`.
     if pairing && a_box_is_not_in_flight(owner) && a_viewer_stands_at(owner, area) {
         note("place owed nothing: the viewer stands at that box");
         return;
     }
 
-    // Read before the publish, so that the take the wait is for is one this box is inside of: a take
-    // that has already happened is a box carried out before this one was published (see
-    // `wait_for_the_take`).
+    // Read before publish: any take counted after `taken_before` belongs to this or a later box
+    // (`wait_for_the_take`).
     let taken_before = boxes_taken();
 
     publish_a_box(owner, area);
 
-    // And a box nothing is going to take up is not a box to wait on: a thread that has gone leaves the
-    // channel it was reading alive but deaf, and a pin waiting on it would pay the bound on every step
-    // of a drag for a move that is never coming (see `ask_for_a_pass`).
+    // `ask_for_a_pass` false (no engine / send failed) means no pass will take the box; waiting
+    // would burn `VIEWER_CATCH_UP` every drag step for a move never coming.
     if ask_for_a_pass() && pairing {
         let caught_up = wait_for_the_take(taken_before);
 
@@ -585,30 +558,21 @@ pub(crate) fn place(owner: isize, area: Area) {
     }
 }
 
-/// Whether this pin's viewer is on the screen and stands somewhere other than `area`, which is a move
-/// owed rather than one already made (see `a_viewer_stands_at`).
-///
-/// **It is the question a tick asks, and the whole of what a placement that never reached the take-up
-/// is repaired by.** The pin's window and the document standing in it are two windows of two threads,
-/// and every road that re-boxes a pin asks their placement separately: a centring, a maximize, a step
-/// of a walk and a display change all move the pin's window and then publish the box for the viewer,
-/// and each of them is a hop into a thread that may be in the middle of a navigation. A placement that
-/// is lost on that road leaves a document standing beside its pin with nothing of the pin's left to ask
-/// again — until the next box change, which is the box the hand has to cause.
-///
-/// Asked of two facts and no window: whether a viewer is up for this pin, and whether the box it stands
-/// at is this one. A tick where they agree pays two reads of a list.
-///
-/// A box still on its way is not asked for again, and that is what keeps the question from being asked
-/// on every tick of a thread that is slow to reach its pass: the take-up that carries it out is the
-/// answer to this question, so an ask already in the cell is a reason to wait for it rather than a
-/// reason to ask a second time (see `a_box_is_not_in_flight`).
+/// Whether this pin's viewer is up, stands somewhere other than `area`, and has no box already
+/// in flight: the move/placement repair asked each preview-loop tick through
+/// `a_placement_is_owed` (`src/ui/preview_window/pin_lifecycle.rs::the_pins_document_is_not_where_it_belongs`).
+/// CONTRACT: `is_up_for(owner) && a_box_is_not_in_flight(owner) && !a_viewer_stands_at(owner, area)`.
+/// Reads only published lists/atomics (`LIVE_OWNERS`, `PLACED_BOXES`, `STANDING_BOXES`); no window
+/// calls. A lost/hop-delayed placement is repaired by the tick rather than waiting for the next
+/// hand-driven box change.
+/// WHY in-flight suppression: the take-up carrying the pending box is the answer; re-asking every
+/// tick while the viewer thread is slow would flood cells and wake it needlessly.
 pub(crate) fn a_move_is_owed(owner: isize, area: Area) -> bool {
     is_up_for(owner) && a_box_is_not_in_flight(owner) && !a_viewer_stands_at(owner, area)
 }
 
-/// Whether this pin's viewer already stands at `area` — the box its last take-up carried out (see
-/// `STANDING_BOXES`).
+/// Whether `STANDING_BOXES` contains an exact `(owner, area)` entry (published from `Life::Shown`
+/// hosts each pass). Poisoned lock -> false.
 fn a_viewer_stands_at(owner: isize, area: Area) -> bool {
     STANDING_BOXES
         .lock()
@@ -620,10 +584,9 @@ fn a_viewer_stands_at(owner: isize, area: Area) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether this pin has no box in the cells waiting to be taken up (see `PLACED_BOXES`).
-///
-/// A box nothing has taken yet is the viewer still on its way to one, so where a viewer *stands* says
-/// nothing about where it is about to be: the shortcut above is only safe over a quiet cell.
+/// Whether `PLACED_BOXES` has no pending cell for `owner`. A pending box means the viewer is on
+/// its way to a box, so the standing record cannot answer the shortcut in `place`. Poisoned
+/// lock -> true.
 fn a_box_is_not_in_flight(owner: isize) -> bool {
     PLACED_BOXES
         .lock()
@@ -631,25 +594,20 @@ fn a_box_is_not_in_flight(owner: isize) -> bool {
         .unwrap_or(true)
 }
 
-/// Publish the boxes the viewers stand at, out of the state the pass that just ran has settled on.
-///
-/// Written once a pass rather than on each placement, because what a viewer *really* stands at is the
-/// box a pass last took it up to and the box it was revealed at — a placement asked for before the
-/// document arrived is a box the window was created at and not one it is ever shown at (see
-/// `Life::navigated`).
-///
-/// **A viewer that is not on the screen stands nowhere.** It is suspended with its window hidden (see
-/// `suspend`), so a pin brought back up is owed a placement of the box it comes up at — the box it went
-/// down in may be another one, and a window put up at a stale box after a display change or a maximize
-/// fixed while it was away is a document standing beside its pin.
+/// Replace `STANDING_BOXES` with `boxes` (from `the_boxes_the_viewers_stand_at`, called once per
+/// `viewer_thread` pass after `Host::settle`). Poisoned lock -> no-op.
+/// INVARIANT: only `Life::Shown` hosts are published (`the_boxes_the_viewers_stand_at`); a
+/// suspended/arriving viewer stands nowhere here, so a pin returning to screen is placed again
+/// (`a_placement_is_owed`). Written per pass so a pre-arrival placement is not recorded as
+/// standing before reveal (`Life::navigated`).
 fn publish_the_standing_boxes(boxes: Vec<(isize, Area)>) {
     if let Ok(mut standing) = STANDING_BOXES.lock() {
         *standing = boxes;
     }
 }
 
-/// The boxes of the viewers a pass has just settled: what `publish_the_standing_boxes` is handed (see
-/// `a_viewer_stands_at`).
+/// `(owner, placement.area())` for each host whose `Life == Shown`; fed to
+/// `publish_the_standing_boxes` every pass.
 fn the_boxes_the_viewers_stand_at(hosts: &[Host]) -> Vec<(isize, Area)> {
     hosts
         .iter()
@@ -658,8 +616,8 @@ fn the_boxes_the_viewers_stand_at(hosts: &[Host]) -> Vec<(isize, Area)> {
         .collect()
 }
 
-/// Publish this pin's newest box for the engine's thread to move its viewer into (see `PLACED_BOXES`).
-/// The cell is replaced rather than added to, so a hand that has moved a hundred times has left one box.
+/// Publish/replace `owner`'s cell in `PLACED_BOXES` with `area` (first-seen owner order kept);
+/// other pins' cells untouched. Poisoned lock -> no-op.
 fn publish_a_box(owner: isize, area: Area) {
     if let Ok(mut boxes) = PLACED_BOXES.lock() {
         match boxes.iter_mut().find(|(asked, _)| *asked == owner) {
@@ -669,12 +627,10 @@ fn publish_a_box(owner: isize, area: Area) {
     }
 }
 
-/// Ask the engine's thread for a pass, once however many boxes have been published, and answer whether one
-/// is owed (see `PLACE_ASKED`).
-///
-/// A send that finds no engine, or one whose thread has gone, is a box nothing will take up, so the flag
-/// is given back rather than left owed: a flag left owed is a viewer that stops following the hand for
-/// the rest of the run.
+/// Request one viewer-thread pass for pending boxes: return true if a wake is already owed/sent
+/// (`PLACE_ASKED` swap false -> true) or `Command::Place` was sent.
+/// CONTRACT: on no engine, poisoned lock or send failure, clears `PLACE_ASKED` and returns false
+/// so later asks still send (a flag left true would freeze all future placement wakes).
 fn ask_for_a_pass() -> bool {
     if PLACE_ASKED.swap(true, Ordering::AcqRel) {
         return true;
@@ -694,8 +650,9 @@ fn ask_for_a_pass() -> bool {
     }
 }
 
-/// The boxes the engine's thread is to move its viewers into, taken out of the cells whole — the flag
-/// released with them, because a flag left owed over an empty cell is a viewer that never moves again.
+/// Drain `PLACED_BOXES` whole and return its boxes. ORDER: clear `PLACE_ASKED` BEFORE draining so
+/// a box published concurrently after the clear triggers a fresh `Place` wake rather than being
+/// stranded without one. Poisoned lock -> empty.
 fn take_the_boxes() -> Vec<(isize, Area)> {
     PLACE_ASKED.store(false, Ordering::Release);
 
@@ -705,12 +662,12 @@ fn take_the_boxes() -> Vec<(isize, Area)> {
         .unwrap_or_default()
 }
 
-/// How many boxes the engine's thread has taken up (see `TAKES`).
+/// Current `TAKES` count (`0` on poisoned lock).
 fn boxes_taken() -> u64 {
     TAKES.0.lock().map(|taken| *taken).unwrap_or(0)
 }
 
-/// Note that a box has been taken up, which is what a pin waiting on one is woken for.
+/// Increment `TAKES` and wake all `wait_for_the_take` waiters; poisoned lock -> no-op.
 fn a_box_was_taken() {
     if let Ok(mut taken) = TAKES.0.lock() {
         *taken += 1;
@@ -718,19 +675,12 @@ fn a_box_was_taken() {
     }
 }
 
-/// Wait for the take that carries the box published after `taken_before` was read, and answer whether it
-/// came inside `VIEWER_CATCH_UP`.
-///
-/// **It is the whole of what makes a carried pin and its document one window.** A pinned document is a
-/// window of the viewer thread's standing in the band of a window of this thread's, and the two moves
-/// are one `SetWindowPos` each: the pin's is made in the pass that asks, and the viewer's is made by the
-/// take-up that ask asked for, a thread-hop later. Nothing but both landing before the compositor's own
-/// cut makes them travel together, so the pin waits for exactly that take — never for the browser, and
-/// never for anything the document is doing.
-///
-/// Bounded, because this is the pin's thread: a viewer whose browser is busy may not reach its pass
-/// inside the bound, and a step that passes without a take is the pair one frame apart for that step
-/// rather than a pin stopped.
+/// Wait for `TAKES` to exceed `taken_before` within `VIEWER_CATCH_UP`; true on take, false on
+/// timeout. Recovers poisoned lock (`into_inner`).
+/// WHY: pin HWND move happens on the preview-loop thread, viewer HWND move on the viewer thread
+/// one hop later; waiting for the take-up (raised right after `Host::place`'s `SetWindowPos`,
+/// before `settle`/pump) lets both land in one frame; never waits for the browser/document.
+/// Bounded so a busy browser never blocks the pin thread; a missed take is one frame apart.
 fn wait_for_the_take(taken_before: u64) -> bool {
     let mut taken = TAKES.0.lock().unwrap_or_else(|held| held.into_inner());
     let deadline = Instant::now() + VIEWER_CATCH_UP;
@@ -748,8 +698,8 @@ fn wait_for_the_take(taken_before: u64) -> bool {
             .unwrap_or_else(|held| held.into_inner());
         taken = guard;
 
-        // A wake at the very end of the bound is a take that did happen: it is read before the bound
-        // rather than after it.
+        // GOTCHA: wait_timeout may report timeout with a take landing at the deadline; only
+        // `timed_out() && *taken <= taken_before` is a miss (re-check count before deciding).
         if waited.timed_out() && *taken <= taken_before {
             return false;
         }
@@ -758,8 +708,8 @@ fn wait_for_the_take(taken_before: u64) -> bool {
     true
 }
 
-/// Whether this pin has a viewer owed or standing: an ask is what makes a box meaningful, and an ask
-/// outlives the arrival it is about (see `open` and `place`).
+/// Whether `owner != 0` has an entry in `ASKED` (viewer owed or standing; ask outlives arrival).
+/// Called by `place` and `a_placement_is_owed`; reads no window state. Poisoned lock -> false.
 fn a_viewer_is_owed(owner: isize) -> bool {
     owner != 0
         && ASKED
@@ -768,18 +718,14 @@ fn a_viewer_is_owed(owner: isize) -> bool {
             .unwrap_or(false)
 }
 
-/// Let go of **this pin's** viewer for `path`: its controller and host window close, and the
-/// browser environment stays warm under `webview_pdf_idle` until that setting's clock runs out
-/// (see `viewer_thread`). The same document pinned twice is two viewers, and one pin closing says
-/// nothing about the other (see `Close`).
-///
-/// **The file is resolved the way `open` resolved it.** An ask is keyed on the file the viewer was
-/// opened on — the cached PDF an engine converted, not the document it was converted from — so a
-/// close asked for by the document's own name (see `take_down_pinned_media`) is let go of under
-/// the resolved name, or it lets go of nothing and leaves the viewer standing over the file that
-/// replaced it. Where the resolved artifact is no longer there to resolve to (given up, or past
-/// the cache's budget), the owner's asks are let go of whole: one pin holds one document, so the
-/// ask that is not this file's name is still this pin's viewer to close.
+/// Let go of this pin's viewer for `path`: close its controller/HWND (environment stays warm per
+/// `webview_pdf_idle`, `viewer_thread`) by sending one `Command::Close` per ask matched.
+/// CONTRACT: resolves `path` with `viewer_pdf_for` first (asks are keyed on the resolved file, as
+/// `open` keys them), so a close by source name
+/// (`src/ui/preview_window/pin_swap.rs::take_down_pinned_media`) removes the ask opened on its
+/// cached PDF; if the resolved pair is absent (artifact gone), drops and closes all asks of
+/// `owner` (one pin holds one document). Poisoned lock -> return; no engine -> asks already
+/// removed, no command sent.
 pub(crate) fn close(path: &Path, owner: isize) {
     let resolved = viewer_pdf_for(path).unwrap_or_else(|| path.to_path_buf());
 
@@ -816,9 +762,10 @@ pub(crate) fn close(path: &Path, owner: isize) {
     }
 }
 
-/// Let go of every viewer at once, keeping the browser environment warm under `webview_pdf_idle`:
-/// the run is ending, or a pin went away without naming a file, and what the environment's own
-/// clock decides is when the browser is let go of (see `viewer_thread`).
+/// Clear `ASKED` and send `Command::CloseAll`: close every host, keep the environment warm under
+/// `webview_pdf_idle` (viewer thread starts the warm clock when hosts empty). Poisoned lock /
+/// no engine -> no command sent. Callers: `end_pin_state` (pin end) and
+/// `take_down_pinned_media` when no valid owner HWND exists.
 pub(crate) fn close_all() {
     if let Ok(mut asked) = ASKED.lock() {
         asked.clear();
@@ -834,16 +781,15 @@ pub(crate) fn close_all() {
     }
 }
 
-/// Let go of the kept browser environment and every standing viewer **without latching the engine
-/// shut for the rest of the run**: the next PDF pinned begins a fresh environment on the viewer
-/// thread, which stays alive for the rest of the run.
-///
-/// This is what a resume from sleep asks for. The browser does not survive a suspend in any state
-/// worth keeping, and the hover engine's own resume release ends every browser child of this
-/// process (`webview_preview::release` -> `end_our_browsers`) — a PDF viewer that kept its
-/// environment across that would hold a browser that is already gone and fail every controller it
-/// tried to make on it until its TTL ran out (for good under `Indefinite`). The asks are cleared
-/// too so a pin that still stands re-asks and begins a viewer on the fresh environment.
+/// Clear `ASKED` and send `Command::Release`: close every viewer, drop the WebView2 environment,
+/// end this thread's recorded browser PIDs and clear placement cells, WITHOUT setting
+/// `SHUTTING_DOWN` or ending the thread; the next pin creates a fresh environment.
+/// WHY: resume-from-sleep path (`src/ui/preview_window/event_loop.rs::run_preview_window`);
+/// `webview_preview::release()` has already ended every browser child of this process via
+/// `engine_processes::end_our_browsers`, and the environment cannot survive that (controllers
+/// would fail until TTL, forever under `Indefinite`). Clearing asks makes a standing pin re-ask.
+/// CONTRACT: send failure drops the dead `Engine` (`ENGINE = None`) so the next `open` spawns a
+/// fresh thread; no engine -> no-op.
 pub(crate) fn release() {
     if let Ok(mut asked) = ASKED.lock() {
         asked.clear();
@@ -856,9 +802,8 @@ pub(crate) fn release() {
 
     if let Some(sender) = sender {
         if sender.send(Command::Release).is_err() {
-            // The viewer thread is gone (a panic in a browser callback, say): a channel with
-            // nobody at its end cannot draw a later document, so the dead engine goes and the
-            // next `open` begins another thread rather than failing for the rest of the run.
+            // Viewer thread gone (e.g. panic in a browser callback): drop the dead Engine so the
+            // next open spawns a new thread.
             if let Ok(mut engine) = ENGINE.lock() {
                 *engine = None;
             }
@@ -866,9 +811,10 @@ pub(crate) fn release() {
     }
 }
 
-/// Wake the viewer thread so it looks at the kept environment's TTL clock again: what a
-/// configuration change asks for when a setting that moved — an engine TTL, the away timer — was
-/// waiting on a deadline rather than on a poll.
+/// Send `Command::Wake` so `viewer_thread` re-evaluates its kept-environment deadline
+/// (`warm_time_left` for `webview_pdf_idle`/away timer; the wait is a deadline, not a poll).
+/// Called on every config reload (`src/ui/preview_window/event_loop.rs::apply_config_reload_diff`).
+/// No engine / poisoned lock -> no-op.
 pub(crate) fn wake() {
     let Ok(engine) = ENGINE.lock() else {
         return;
@@ -879,8 +825,13 @@ pub(crate) fn wake() {
     }
 }
 
-/// Let the viewer thread go, window, browser and thread together. Called when the app ends, so
-/// nothing of the browser outlives the app (see `webview_preview::shutdown`).
+/// Shut down the viewer: set `SHUTTING_DOWN` (SeqCst), take `ENGINE`, send `Command::Shutdown`
+/// and join the viewer thread (closes hosts/env and this thread's recorded browser PIDs); then
+/// `end_our_browsers` for any of this process's browsers left and `remove_profile_for_pid` for
+/// this run's profile folders.
+/// ORDER: latch is set before taking `ENGINE` so a racing `open` sees it (it also re-checks under
+/// the `ENGINE` lock). CONTRACT: safe with no engine; called at app exit (`src/main.rs`).
+/// XREF: mirrors `src/engines/webview_preview/pages.rs::shutdown`.
 pub(crate) fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let engine = ENGINE.lock().ok().and_then(|mut engine| engine.take());
@@ -890,23 +841,27 @@ pub(crate) fn shutdown() {
         let _ = engine.thread.join();
     }
 
-    // The browser the environment started is the runtime's process rather than one this thread
-    // gets to assume about, so any of this process's browsers left behind are ended here as they
-    // are by the hover engine's own shutdown.
+    // GOTCHA: WebView2 browser processes belong to the runtime, so reap any of this process's
+    // browser children left behind (`engine_processes::end_our_browsers`, same as hover shutdown)
+    // and remove this run's profile folders (`webview_preview::remove_profile_for_pid`).
     crate::app::engine_processes::end_our_browsers();
     crate::engines::webview_preview::remove_profile_for_pid(std::process::id());
 }
 
-/// What a viewer is apart from its window: the file it shows, the pin it stands in, the box that pin
-/// has published for it, and how far the document has got.
+/// One viewer's non-window state: resolved file, owner pin, pin's `full` mode (walk eligibility),
+/// reveal state `life`, placement tracker, and the `NavigationCompleted` arrival flag.
 struct Seat {
+    /// Resolved file Chromium was given (`viewer_pdf_for` output), not the source name.
     path: PathBuf,
     owner: isize,
-    /// The pin's own document mode when this seat was asked for (see `Command::Open`): a walk
-    /// keeps the viewer only where the pin stands whole on both sides of the step.
+    /// Pin's own document mode at ask time (`Command::Open`): `a_walk_keeps_it` requires `full`
+    /// on both sides; `pdf_full_mode` is only the starting value.
     full: bool,
     life: Life,
+    /// Latest recorded box + `placed` flag; `Life::navigated` requires `placed()` since creation
+    /// or navigation.
     placement: PlacementSync,
+    /// Latched `NavigationCompleted::IsSuccess` answer; reset by `Host::navigates_to`.
     arrived: bool,
 }
 
@@ -938,20 +893,31 @@ impl Seat {
     }
 }
 
-/// One viewer: the seat above, its shared WebView2 host surface, and navigation state.
+/// One viewer host: `Seat` plus the shared `WebView2Host` surface, navigation handler/channel,
+/// deadline and suspend flag.
 struct Host {
     seat: Seat,
     surface: WebView2Host,
+    /// Deadline (`NAVIGATION_TIMEOUT`) for the current navigation wait (`settle`); reset by
+    /// `navigates_to`.
     deadline: Instant,
     answer: Receiver<bool>,
+    /// Registered handler + token. CONTRACT: handler must stay alive and be removed with its
+    /// token (`webview_host::register_navigation_completed`); dropping it alone does not
+    /// unsubscribe. `Host::navigates_to` removes the previous token.
     navigation: Option<(
         ICoreWebView2NavigationCompletedEventHandler,
         EventRegistrationToken,
     )>,
+    /// True only after the browser confirmed `TrySuspend` (`Some(true)`); refusal/unanswered
+    /// leaves false so `settle` retries while off screen.
     suspended: bool,
 }
 
 impl Host {
+    /// Create the hidden popup owned by `owner` pin + controller + navigation handler + initial
+    /// `Navigate`; `None` cleans partial state. `NAVIGATION_TIMEOUT` bounds controller creation
+    /// and the `settle` navigation wait.
     fn create(
         environment: &ICoreWebView2Environment,
         path: &Path,
@@ -1025,6 +991,12 @@ impl Host {
         })
     }
 
+    /// Advance this host one pass: while `Arriving`, read the `NavigationCompleted` answer (no
+    /// answer and past `deadline` -> close; disconnected -> close) and apply `Life::navigated`
+    /// (reveal only when arrived && a box recorded since creation -> `reveal`; failure -> close).
+    /// Then, if `life.is_up()`, reconcile `Shown`/`Suspended` with `the_document_is_on_the_screen()`:
+    /// `Suspended` and off screen with `suspended == false` retries `suspend`; `Step::Suspend`/
+    /// `Resume` call `suspend`/`wake`.
     fn settle(&mut self) {
         if self.seat.life.is_arriving() {
             if !self.seat.arrived {
@@ -1071,8 +1043,8 @@ impl Host {
 
         let running = self.the_document_is_on_the_screen();
 
-        // A suspend that was refused or went unanswered left the flag clear so it is asked again
-        // on a later pass, while the pin is still off the screen.
+        // Retry path: `life` is already `Suspended` but `suspended == false` means `TrySuspend`
+        // was refused/unanswered; ask again on this pass while the pin stays off screen.
         if !running && self.seat.life == Life::Suspended && !self.suspended {
             self.suspend();
             return;
@@ -1085,6 +1057,14 @@ impl Host {
         }
     }
 
+    /// Navigate the standing WebView to `path` (walk kept by `Seat::a_walk_keeps_it`). Removes the
+    /// previous handler token, registers a new `NavigationCompleted` channel, calls `Navigate`,
+    /// and on success resets deadline/path/`arrived`/`placement.placed()`/`life = Arriving` so
+    /// reveal waits for a fresh box.
+    /// CONTRACT: false on bad URL/handler/Navigate failure leaves `seat.life`/`answer` unchanged;
+    /// caller (`viewer_thread`) then closes this host via `Seat::replaced_by` and creates a new
+    /// one. GOTCHA: old handler token is removed before re-registering; on a later failure the
+    /// just-registered handler is dropped without `remove_NavigationCompleted` (host closes).
     fn navigates_to(&mut self, path: &Path) -> bool {
         let Some(url) = file_url(path) else {
             return false;
@@ -1158,6 +1138,8 @@ impl Host {
         );
     }
 
+    /// Called from `settle` on `Arriving -> Shown`: restore memory target, move/bounds/show HWND +
+    /// controller, raise band repaint debt, take caret.
     fn reveal(&mut self) {
         if !self.surface.restore_memory_target() {
             trace("pdf: the browser memory target was not restored");
@@ -1186,17 +1168,13 @@ impl Host {
             return;
         }
 
-        // **A reveal that lands on a pin sitting behind the listing asks for a caret in a
-        // window nobody can see, and gets nothing.** `MoveFocus` on an inactive host does
-        // not bring it forward, and the ordinary band is the one band Windows will not let a
-        // background process raise a window into (`HWND_TOP` is refused to a process that is
-        // not in the foreground) — so the pin is put over the listing first, the way the
-        // pin's own raise puts it there: the topmost band taken and given straight back
-        // leaves it at the front of the ordinary band whatever the foreground lock says, and
-        // the foreground is then asked for in case Windows grants it. The late reveal is the
-        // ordinary one for a document still owed its whole conversion at the take-up — a
-        // deck converted whole arrives long after the press that pinned it, where a cached
-        // whole document reveals under that press with the pin already in front.
+        // GOTCHA: `MoveFocus` on an inactive host takes nothing, and the ordinary band cannot be
+        // raised over the listing by a background process (`HWND_TOP` refused to a non-foreground
+        // process). Flip the owner over the listing first, as the pin's own raise does:
+        // `HWND_TOPMOST` then `HWND_NOTOPMOST` (no move/size/activate) leaves it at the front of
+        // the ordinary band; then ask foreground (`SetForegroundWindow`) in case Windows grants it.
+        // WHY needed most on late reveals: a whole-converted deck arrives long after the pin's
+        // press, while a cached whole document reveals under the press with the pin already front.
         let owner = self.owner();
         let foreground = unsafe { GetForegroundWindow() };
         if !owner.0.is_null()
@@ -1239,6 +1217,9 @@ impl Host {
         }
     }
 
+    /// Record `area` on the seat first (`Seat::place` sets `PlacementSync::placed`, required by
+    /// `Life::navigated`). Only `life.is_up()` hosts (`Shown`/`Suspended`, not `Arriving`) move
+    /// the HWND and re-bound the controller; a not-up host keeps the box for its reveal.
     fn place(&mut self, area: Area) {
         self.seat.place(area);
 
@@ -1268,6 +1249,9 @@ impl Host {
         ));
     }
 
+    /// Hide controller + HWND, raise band repaint debt, `TrySuspend` (wait up to `SUSPEND_TIMEOUT`).
+    /// Only `Some(true)` lowers the memory target and sets `suspended`; refusal/timeout/error/no
+    /// `ICoreWebView2_3` leave it false so `settle` retries while off screen.
     fn suspend(&mut self) {
         if self.suspended {
             return;
@@ -1294,13 +1278,12 @@ impl Host {
             }
         }
 
-        // The flag is set only when the browser answered that it suspended: a refusal or an
-        // unanswered ask is retried on a later pass while the pin stays off the screen.
+        // `suspended` latches only on `Some(true)`: refusal/timeout leaves it false so `settle`
+        // retries `suspend` on a later pass while the pin stays off screen.
         match wait_for_suspend(&receiver) {
             Some(true) => {
-                // The hidden browser is asked to lower its memory target as well as to stop
-                // rendering: a suspended viewer still holds its working set at the normal target
-                // while its pin is off the screen.
+                // Lower the hidden browser's memory target too: a suspended viewer otherwise keeps
+                // its working set at the normal level while its pin is off screen.
                 if !self.surface.lower_memory_target() {
                     trace("pdf: the browser memory target was not lowered");
                 }
@@ -1316,9 +1299,11 @@ impl Host {
         }
     }
 
+    /// Resume a suspended viewer: restore memory target first, then `Resume`, show controller +
+    /// window, take caret, raise repaint debt. No move/bounds here: `Host::place` already moved
+    /// the hidden window (`Life::is_up()` includes `Suspended`).
     fn wake(&mut self) {
-        // The viewer is about to be put back to work, so its memory target goes back to normal
-        // before its window is shown.
+        // Restore the memory target before the window is shown again (lowered in `suspend`).
         if !self.surface.restore_memory_target() {
             trace("pdf: the browser memory target was not restored");
         }
@@ -1343,6 +1328,7 @@ impl Host {
         trace(&format!("pdf: resumed {}", self.seat.path.display()));
     }
 
+    /// Idempotent via `Life::closed`; first call closes controller then destroys HWND.
     fn close(&mut self) {
         if self.seat.life.closed() == Step::Nothing {
             return;
@@ -1353,21 +1339,21 @@ impl Host {
     }
 }
 
-/// Wait for the browser to answer a suspend, pumping the thread's messages while it does.
+/// Wait for the browser's suspend answer while pumping this thread's messages.
 ///
-/// Bounded by `SUSPEND_TIMEOUT`, and answered `None` when the browser gave nothing inside the
-/// bound or the queue is gone.
+/// CONTRACT: bounded by `SUSPEND_TIMEOUT`; returns `None` on timeout or when the queue is gone
+/// (`pump_until` `Err(TimedOut | Gone)`). `SUSPEND_TIMER` (2) is the `pump_until` timer id.
 fn wait_for_suspend(receiver: &Receiver<bool>) -> Option<bool> {
     const SUSPEND_TIMER: usize = 2;
 
     pump_until(SUSPEND_TIMEOUT, SUSPEND_TIMER, || receiver.try_recv().ok()).ok()
 }
 
-/// The browser's own furniture for a document to be worked in: the developer tools, the status bar
-/// and the messages a page could reach this app's threads through are all taken away, and nothing
-/// else is. The context menu, the accelerators (`Ctrl+F`, `Ctrl+wheel`, `Ctrl+C`) and the zoom stay
-/// Chromium's, because the whole point of this road is that the document is used as a document (see
-/// the module docs).
+/// Strip Chromium's document furniture: dev tools, status bar and page web messages off.
+///
+/// CONTRACT: only `SetAreDevToolsEnabled(false)`, `SetIsStatusBarEnabled(false)` and
+/// `SetIsWebMessageEnabled(false)` are called; context menu, `Ctrl+F`/`Ctrl+wheel`/`Ctrl+C`
+/// accelerators and zoom remain Chromium defaults (module docs: the document is used as a document).
 fn configure(webview: &ICoreWebView2) {
     unsafe {
         if let Ok(settings) = webview.Settings() {
@@ -1378,10 +1364,11 @@ fn configure(webview: &ICoreWebView2) {
     }
 }
 
-/// Whether a reveal that asks for the caret must first put its owner in front of the
-/// listing: the row is on, the pin stands in the ordinary band rather than the topmost
-/// one (which nothing can cover), and the foreground window is not the pin's (see
-/// `Host::take_the_caret`).
+/// Whether a caret-asking reveal must first raise its owner: autofocus on, ordinary band (not
+/// always-on-top) and the pin not already foreground.
+///
+/// Caller `Host::take_the_caret` checks `pdf_autofocus()` first and passes `true`; the raise is
+/// `HWND_TOPMOST` then `HWND_NOTOPMOST` on the owner before `SetForegroundWindow`/`MoveFocus`.
 fn a_reveal_must_raise_its_owner(
     autofocus: bool,
     always_on_top: bool,
@@ -1390,18 +1377,19 @@ fn a_reveal_must_raise_its_owner(
     autofocus && !always_on_top && !owner_is_the_foreground
 }
 
-/// Whether a pin stands in the topmost band — `Pin Mode → Always On Top` (see
-/// `DEFAULT_PIN_ALWAYS_ON_TOP`), read the way `pdf_autofocus` is read.
+/// Whether a pin stands in the topmost band: delegates to
+/// `crate::ui::preview_window::pin_always_on_top` (config `pin_always_on_top`, tray
+/// `Always on Top → Enable`, default `DEFAULT_PIN_ALWAYS_ON_TOP`; detached pins may use their own
+/// value unless `pin_always_on_top_affect_detached_window` is on).
 fn pin_always_on_top() -> bool {
     crate::ui::preview_window::pin_always_on_top()
 }
 
-/// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings → Document →
-/// Pin Mode → Get Focused`, on where the app starts (see `DEFAULT_PDF_AUTOFOCUS`).
+/// Whether a pinned viewer takes the caret on reveal and resume (`Preview Settings → Document →
+/// Pin Mode → Get Focused`; default `true`, `DEFAULT_PDF_AUTOFOCUS`).
 ///
-/// Read where a viewer is revealed and where one is resumed, and nowhere else: it is a question about
-/// the keyboard of a window that is about to be put on the screen, so a row moved while a viewer is
-/// up is answered by the next reveal rather than by this one.
+/// CONTRACT: read live only by `Host::take_the_caret` (called from `reveal` and `wake`); a row
+/// moved while a viewer stands applies at the next reveal/resume. Poisoned `CONFIG` -> `true`.
 pub(crate) fn pdf_autofocus() -> bool {
     crate::CONFIG
         .lock()
@@ -1409,16 +1397,13 @@ pub(crate) fn pdf_autofocus() -> bool {
         .unwrap_or(true)
 }
 
-/// Whether a walk from the document a pin is showing to the document it is about to show is a
-/// navigation of the browser standing in the band rather than a browser taken down and another
-/// begun — which is the whole of what makes a step of a walk read as one document replacing another
-/// rather than as a band emptied and filled again (see `Host::navigates_to`).
+/// Whether a walk from `showing` to `coming` in one pin keeps the standing browser as a
+/// navigation instead of closing it and making a new viewer (`Host::navigates_to`).
 ///
-/// **Both files, and both modes.** The viewer is kept only where the *next* file is one this app hands to
-/// Chromium and the one it is showing is one too, in the pin's own mode on both sides of the
-/// step: a step off a document onto a picture is a browser that has to go, and the file arriving is
-/// the pin's own window from there. A band that is not a document's at all (the pin standing as the
-/// page) holds no viewer for a walk to keep.
+/// CONTRACT: `chromium_draws` with the pin's own `full` mode on both sides — both files must be
+/// Chromium-drawable (PDF or resolved whole artifact) and both full mode. Caller
+/// `Seat::a_walk_keeps_it` additionally requires same owner, a different path and `Life::Shown`;
+/// any other step closes the viewer and creates one for the coming file (`Seat::replaced_by`).
 pub(crate) fn a_walk_between_documents_keeps_the_viewer(
     showing: &Path,
     coming: &Path,
@@ -1428,26 +1413,27 @@ pub(crate) fn a_walk_between_documents_keeps_the_viewer(
     chromium_draws(showing, showing_full) && chromium_draws(coming, coming_full)
 }
 
-/// The file Chromium is given for `path`, where this app hands a pin to its viewer: the file
-/// itself for a page, and the whole-document PDF an engine already cached for a document or a
-/// book one converted. Nothing is started and nothing is waited on here — the answer is a read
-/// of the document cache, so a file whose conversion has not landed answers `None` and is pinned
-/// the way it was pinned before this road existed (its engine's one page, drawn here).
+/// The file Chromium is given for `path`, if any: the PDF itself, or a whole-document artifact
+/// already in the document cache.
 ///
-/// Only engines that convert whole are asked: LibreOffice and the command-line converters
-/// (ONLYOFFICE and the ArtCraft trio) for an Office document, LibreOffice for its own list,
-/// and the book engine for a book. Microsoft Office is asked for Word, Excel and PowerPoint,
-/// whose tier exports the whole document under the `-full` name for a pin (Excel through its
-/// print pipeline). A page another engine drew is never opened as this engine's work, so an
-/// Office document in Microsoft Office's hands answers `None` where only another engine's
-/// converted PDF sits in the cache.
+/// CONTRACT: cache reads only, no engine or conversion started and nothing waited on; `None`
+/// when no whole artifact has landed (callers fall back to the hover page or wait on
+/// `whole_pdf_is_owed`).
 ///
-/// **An engine whose hover is a ranged first page resolves its whole document, not its
-/// hover.** LibreOffice and the ArtCraft trio convert a first page for a hover and keep the
-/// whole document apart under the `-full` name (see `document_cache::whole_engine`), so the
-/// hover's artifact — one page, however whole-looking it is — is never the file Chromium is
-/// given: a pin of a document whose whole conversion has not landed answers `None` here and
-/// stands on the hover's page while it is waited for (see `whole_pdf_is_owed`).
+/// Arms, in order: `pdf_preview::is_pdf_file` -> `path`; Office document
+/// (`office_formats::page_engine`): `MicrosoftOffice` -> `whole_supported(path)` then
+/// `whole_page_for`; `ranges_hover()` engines (LibreOffice, ArtCraft trio) -> `whole_page_for`;
+/// non-ranged (`ONLYOFFICE`) -> `engine_page_for` (its single conversion); LibreOffice's own list
+/// (`libre_formats::engine_page_kind == Some(PreviewType::Libre)`) -> `whole_page_for(LibreOffice)`;
+/// Calibre (`calibre_formats::is_engine_ebook`) -> `calibre_render::rendered_page` only when
+/// `pdf_preview::page_dimensions` parses it.
+///
+/// GOTCHA: the cache key includes the engine name, so another engine's artifact never opens as
+/// this engine's work (Microsoft Office reads only its own `-full` key). GOTCHA: a ranged engine's
+/// hover artifact (plain engine key, page 1) is never returned; the pin gets the `-full` artifact
+/// (`document_cache::whole_engine`) or `None` until it lands. Microsoft Office whole export covers
+/// Word/Excel/PowerPoint (`office_formats::app_for`); Excel uses its print pipeline and is refused
+/// on a machine with no printer.
 pub(crate) fn viewer_pdf_for(path: &Path) -> Option<PathBuf> {
     if crate::readers::pdf_preview::is_pdf_file(path) {
         return Some(path.to_path_buf());
@@ -1455,13 +1441,11 @@ pub(crate) fn viewer_pdf_for(path: &Path) -> Option<PathBuf> {
 
     if let Some(engine) = office_formats::page_engine(path) {
         return match engine {
-            // Microsoft Office exports a whole document for a pin for every family it draws:
-            // the `-full` artifact is the only one its pins may open.
+            // Microsoft Office: only its own `-full` export may open, only for a family `app_for` knows.
             OfficeEngine::MicrosoftOffice => crate::engines::office_render::whole_supported(path)
                 .then(|| office_preview::whole_page_for(path, engine))
                 .flatten(),
-            // An engine whose hover is one ranged page: the whole document, kept apart under
-            // the `-full` name, is the only artifact a pin may open.
+            // Ranged hover engine (LibreOffice, ArtCraft trio): only the `-full` artifact, never the hover page.
             engine if engine.ranges_hover() => office_preview::whole_page_for(path, engine),
             engine => office_preview::engine_page_for(path, engine),
         };
@@ -1481,12 +1465,12 @@ pub(crate) fn viewer_pdf_for(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The engine whose whole document a pin of `path` opens in the viewer: one whose hover
-/// is a ranged first page and keeps the whole apart under `-full` (LibreOffice and the
-/// ArtCraft trio for an Office document, LibreOffice for its own lists), or Microsoft
-/// Office for an Office document (whose tier exports the whole document under the same
-/// `-full` name on pin demand for Word, Excel and PowerPoint). Nothing for ONLYOFFICE,
-/// whose one conversion is already whole, or a book, whose conversion is whole already.
+/// The engine whose whole document a pin of `path` can open, if any.
+///
+/// CONTRACT: Office document -> its `ranges_hover()` engine (LibreOffice, WordCraft/GridCraft/
+/// DeckCraft) or `MicrosoftOffice` when `office_render::whole_supported(path)`; LibreOffice's own
+/// list (`libre_formats::engine_page_kind == Some(PreviewType::Libre)`) -> LibreOffice; `None` for
+/// ONLYOFFICE (one whole conversion already), Calibre books (whole already) and PDFs.
 fn whole_conversion_engine_for(path: &Path) -> Option<OfficeEngine> {
     if let Some(engine) = office_formats::page_engine(path) {
         if engine.ranges_hover() {
@@ -1504,10 +1488,12 @@ fn whole_conversion_engine_for(path: &Path) -> Option<OfficeEngine> {
         .then_some(OfficeEngine::LibreOffice)
 }
 
-/// Whether the whole document under the `-full` name is there, asked at the header only:
-/// what a wait polls (see `whole_pdf_is_owed`), where a dimensions parse per poll is a price
-/// nothing reads — the document is read for real where the viewer is asked for it
-/// (`viewer_pdf_for`).
+/// Whether the `-full` whole artifact for `path` is present, cheaply for polling
+/// (`whole_pdf_is_owed`).
+///
+/// CONTRACT: LibreOffice/CLI `usable` reads the 5-byte `%PDF-` header; MicrosoftOffice only asks
+/// `office_render::held_whole_page` (cache lookup/stat). No `page_dimensions` parse here — the
+/// real check is `office_preview::whole_page_for` in `viewer_pdf_for`; unknown engine -> `false`.
 fn whole_pdf_is_present(path: &Path, engine: OfficeEngine) -> bool {
     match engine {
         OfficeEngine::MicrosoftOffice => {
@@ -1523,9 +1509,8 @@ fn whole_pdf_is_present(path: &Path, engine: OfficeEngine) -> bool {
     }
 }
 
-/// Whether the whole conversion for `path` was turned down: the mark under the `-full` name,
-/// which is what ends a pin's wait for it with the hover's page standing (see
-/// `whole_pdf_is_owed`).
+/// Whether the whole conversion for `path` was refused: the refusal mark under the engine's
+/// `-full` key, ending `whole_pdf_is_owed`'s wait so the pin keeps the hover's page.
 fn whole_pdf_was_refused(path: &Path, engine: OfficeEngine) -> bool {
     match engine {
         OfficeEngine::MicrosoftOffice => crate::engines::office_render::whole_refused(path),
@@ -1535,19 +1520,19 @@ fn whole_pdf_was_refused(path: &Path, engine: OfficeEngine) -> bool {
     }
 }
 
-/// Whether a pin of `path` is still owed the whole document: `full` — the mode that pin
-/// itself stands in, which is the setting at its take-up and its menu's to turn over since
-/// (see `the_pinned_document_is_full`) — a ranged engine draws the file, and its whole
-/// conversion is neither landed nor turned down. Asked with the pin's mode rather than the
-/// setting's, so a pin switched whole from its own menu commissions the conversion it is
-/// owed however the setting stands, and one switched back to the page does not wait on one.
+/// Whether a pin of `path` still owes its whole document.
 ///
-/// This is the wait behind a pin of such a file — a settled take-up stands on the hover's
-/// first page, a cold pin or a walk stands on what it had, and the whole conversion runs
-/// behind the pin load until this answers no (see `pin_media_load`): landed, the pin swaps
-/// its page for the document in one step; turned down, it keeps the page and the wait comes
-/// down, because a document whose whole conversion failed is still a document the hover
-/// could show.
+/// CONTRACT: `full` is the pin's own mode
+/// (`src/ui/preview_window/pin_lifecycle.rs::the_pinned_document_is_full`, or
+/// `the_take_ups_document_mode` while a pin is being built), not `pdf_full_mode`: `full` false ->
+/// `false`; else `whole_conversion_engine_for` must resolve an engine and its `-full` artifact must
+/// be neither present (`whole_pdf_is_present`) nor refused (`whole_pdf_was_refused`). Microsoft
+/// Office additionally requires `office_render::enabled()` (`PreviewType::Document` gate).
+///
+/// This is the wait behind a pin of such a file:
+/// `src/ui/preview_window/pin_install.rs::wait_for_the_whole_document` polls it (`WHOLE_PDF_POLL`,
+/// inside `pin_media_load`) and starts the conversion via `request_the_whole_pdf`. Landed -> the
+/// pin swaps to the whole document; refused -> it keeps the hover's first page and the wait ends.
 pub(crate) fn whole_pdf_is_owed(path: &Path, full: bool) -> bool {
     full && whole_conversion_engine_for(path).is_some_and(|engine| {
         if engine == OfficeEngine::MicrosoftOffice && !crate::engines::office_render::enabled() {
@@ -1557,9 +1542,12 @@ pub(crate) fn whole_pdf_is_owed(path: &Path, full: bool) -> bool {
     })
 }
 
-/// Ask the engine for the whole document for `path`, where a pin is owed one
-/// (see `whole_pdf_is_owed`): the conversion runs on the engine's own thread, and a whole
-/// already landed or already turned down asks for nothing.
+/// Ask the engine for the whole document where a pin is owed one (`whole_pdf_is_owed`).
+///
+/// CONTRACT: routes by `whole_conversion_engine_for`: MicrosoftOffice -> `office_render::request_whole`,
+/// LibreOffice -> `libreoffice_render::request_whole`, CLI engine (`OfficeEngine::is_cli`) ->
+/// `cli_office_render::request_whole`; each is a no-op when the artifact is already present or
+/// refused and converts on the engine's own worker thread. Unknown -> no-op.
 pub(crate) fn request_the_whole_pdf(path: &Path) {
     match whole_conversion_engine_for(path) {
         Some(OfficeEngine::MicrosoftOffice) => crate::engines::office_render::request_whole(path),
@@ -1571,33 +1559,27 @@ pub(crate) fn request_the_whole_pdf(path: &Path) {
     }
 }
 
-/// Whether this file is one a pin hands to Chromium's viewer: a file `viewer_pdf_for` resolves,
-/// and `full` — the pin's own mode, the setting at its take-up and its menu's to turn over
-/// since. Asked with the pin's mode rather than the setting's, so a pin switched whole from
-/// its own menu walks as a reader however the setting stands.
+/// Whether a pin hands `path` to Chromium's viewer: the pin's own `full` mode is on and
+/// `viewer_pdf_for(path)` resolves a file.
 ///
-/// Read where a walk asks whether its browser is kept, on the viewer thread, which is the
-/// road that has no pin of its own to ask: the mode travels with the ask (`Command::Open`)
-/// and stands on the seat it made.
+/// CONTRACT: `full` is the pin's own mode, not the setting, so a pin switched whole from its menu
+/// is Chromium-drawn however `pdf_full_mode` stands. Read by
+/// `a_walk_between_documents_keeps_the_viewer` on the viewer thread, whose mode travels with
+/// `Command::Open` and lives on the `Seat`.
 pub(crate) fn chromium_draws(path: &Path, full: bool) -> bool {
     full && viewer_pdf_for(path).is_some()
 }
 
-/// Whether a placement is owed for this pin's band rather than one already made — the one question the
-/// preview loop's tick asks of a pinned document (see `place_pinned_siblings`).
+/// Whether this pin's band is owed a placement or a close: the preview loop's tick question
+/// (`src/ui/preview_window/pin_lifecycle.rs::the_pins_document_is_not_where_it_belongs`).
 ///
-/// Three answers in one, because they are three states of the same pair:
+/// CONTRACT: `owner == 0` -> `false`. `the_band_is_a_documents == false` -> `true` when this pin
+/// has a viewer up, arriving or asked for (caller `place_pinned_siblings` closes it with
+/// `close_the_pin`); else `false`. `the_band_is_a_documents == true`: viewer up -> `a_move_is_owed`;
+/// no viewer up -> `true` unless one is arriving or already asked for (no second ask).
 ///
-/// * **The band is not a document's** (the pin's own mode says the page, or the file is not a page): a
-///   viewer standing in it, or one on its way, is a document to let go of (`close_the_pin`).
-/// * **The band is a document's and one stands in it**: a move is owed where it stands somewhere other
-///   than the band (see `a_move_is_owed`).
-/// * **The band is a document's and nothing stands in it**: a document to ask for, unless one is
-///   already on its way — a viewer arriving and a viewer asked for are both a document that is coming,
-///   and asking again would be a second browser for the same band.
-///
-/// Asked of four published lists and no window, so a tick where the answer is no pays a handful of
-/// reads.
+/// Reads the published lists (`ASKED`, `LIVE_OWNERS`, `ARRIVING_OWNERS`, `STANDING_BOXES`,
+/// `PLACED_BOXES`) and `ANY_VIEWER_*` atomics; no window calls.
 pub(crate) fn a_placement_is_owed(owner: isize, area: Area, the_band_is_a_documents: bool) -> bool {
     if owner == 0 {
         return false;
@@ -1614,9 +1596,11 @@ pub(crate) fn a_placement_is_owed(owner: isize, area: Area, the_band_is_a_docume
     !(is_arriving_for(owner) || a_viewer_is_owed(owner))
 }
 
-/// Let go of every document this pin holds or is owed, and answer nothing: one close per file the pin
-/// asked for, which is one for a pin (see `close`). The browser environment stays warm under
-/// `webview_pdf_idle` when the last viewer has gone (see `viewer_thread`).
+/// Close every viewer this pin holds or is owed; browser environment stays warm (`viewer_thread`).
+///
+/// CONTRACT: drains this owner's `ASKED` entries and sends one `Command::Close` per file to the
+/// viewer thread. No-op for `owner == 0`, poisoned `ASKED`/`ENGINE`, or no engine. Per-path
+/// `close` resolves the path first; this fn trusts the asks' resolved keys.
 pub(crate) fn close_the_pin(owner: isize) {
     if owner == 0 {
         return;
@@ -1657,19 +1641,17 @@ fn register_class() {
     webview_host::register_host_class(&REGISTERED, VIEWER_CLASS, Some(window_proc));
 }
 
-/// Whether an environment kept after its last viewer has been warm as long as `Engine → WebView2
-/// PDF TTL` says.
+/// Whether an environment kept after its last viewer has been warm as long as the TTL setting
+/// says; delegates to `crate::app::afk::engine_is_idle`.
 ///
-/// The clock is the setting's own answer through the shared [`crate::app::afk::engine_is_idle`],
-/// read from the configuration each time so a changed time applies to the environment already
-/// kept: `Away` is the run's last hover/preview/pin activity (`app::afk`) or the environment's
-/// own idle time reaching that timer, a time counts from the last viewer closing, and `Indefinite`
-/// keeps the environment for the life of the run.
+/// CONTRACT: `Away` = run away (`afk::until_away`) OR `idle_for >= afk::timer_duration()`;
+/// `Seconds(n)` at `idle_for >= n` (0 immediate); `Indefinite` never. Config read live each call,
+/// so a changed timer applies to an already warm environment.
 fn warm_expired_for(idle: EngineIdle, idle_for: Duration) -> bool {
     crate::app::afk::engine_is_idle(idle, idle_for)
 }
 
-/// [`warm_expired_for`] of the setting in force.
+/// `warm_expired_for` of `CONFIG.webview_pdf_idle` in force; poisoned lock -> `EngineIdle::Away`.
 fn warm_expired(idle_for: Duration) -> bool {
     let idle = crate::CONFIG
         .lock()
@@ -1679,10 +1661,12 @@ fn warm_expired(idle_for: Duration) -> bool {
     warm_expired_for(idle, idle_for)
 }
 
-/// How long until the kept environment is due to be let go, or `None` when its setting keeps it
-/// until a command comes for it: `Indefinite` never expires, while `Seconds` counts from the last
-/// viewer closing and `Away` is whichever comes first of the run going away and the environment
-/// itself having stayed warm for the away timer (see `warm_expired_for`).
+/// Time left until the kept environment is due to be let go, or `None` while its setting keeps it
+/// until a command (`Indefinite`).
+///
+/// CONTRACT: `Seconds(n)` = `since + n`; `Away` = min(`since + timer_duration()`,
+/// `now + until_away()` when activity was recorded, else `since + timer_duration()`); returned as
+/// `deadline.saturating_duration_since(now)` (never negative, `0` when expired).
 fn warm_time_left(idle: EngineIdle, since: Instant, now: Instant) -> Option<Duration> {
     let deadline = match idle {
         EngineIdle::Indefinite => None,
@@ -1696,9 +1680,11 @@ fn warm_time_left(idle: EngineIdle, since: Instant, now: Instant) -> Option<Dura
     deadline.map(|deadline| deadline.saturating_duration_since(now))
 }
 
-/// Let go of the browsers the kept environment brought up: dropping the environment usually takes
-/// the browser with it, and one that does not is still a process this app started and recorded, so
-/// it is ended here and its record dropped (see `webview_preview::host`'s own drop).
+/// End the browser processes this thread's environment spawned and drop their records.
+///
+/// CONTRACT: drains `browser_pids`; running -> `engine_processes::terminate_owned` (verifies image
+/// and start time, forgets when gone); not running -> `forget`. Mirrors
+/// `src/engines/webview_preview/host.rs::Host::drop` (`end_browsers`).
 fn let_go_of_the_browsers(browser_pids: &mut Vec<u32>) {
     for pid in browser_pids.drain(..) {
         if crate::app::engine_processes::is_running(pid) {
@@ -1709,8 +1695,10 @@ fn let_go_of_the_browsers(browser_pids: &mut Vec<u32>) {
     }
 }
 
-/// A viewer window answers nothing of its own: the pin that owns it is the window with the buttons,
-/// and every click, key and drag inside the document is Chromium's (see the module docs).
+/// Viewer windows handle no messages of their own: `DefWindowProcW` only.
+///
+/// Caption/buttons and framing belong to the owning pin window; clicks, keys and drags in the
+/// document band go to Chromium's child window (module docs).
 extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -1723,18 +1711,17 @@ extern "system" fn window_proc(
 fn viewer_thread(commands: Receiver<Command>) {
     let _sta = StaApartment::enter();
 
-    // **No box is owed by a thread only just begun.** Whatever was published before this thread existed
-    // aimed at windows it has never made, and a flag left set by a thread that has gone would stop the
-    // next box from being asked for at all (see `PLACE_ASKED`).
+    // INVARIANT: a new viewer thread starts with `PLACE_ASKED` clear and `PLACED_BOXES` empty —
+    // boxes/flag left by a dead thread aim at windows this thread never made, and a set
+    // `PLACE_ASKED` makes `ask_for_a_pass` return `true` without sending.
     PLACE_ASKED.store(false, Ordering::Release);
     if let Ok(mut boxes) = PLACED_BOXES.lock() {
         boxes.clear();
     }
 
-    // A folder of its own for this thread, beside the hover engine's: one folder is one browser at a
-    // time, and a viewer begun while the last one is still closing is a second browser (see
-    // `webview_preview::user_data_folder`). The run's number is the name it begins with, so the
-    // sweep that ends a crashed run's browsers and clears its folders reaches it either way.
+    // Per-thread profile folder `<pid>-pin-<instance>` under the run's profile root: one folder is
+    // one browser at a time (`src/engines/webview_preview/environment.rs::a_pins_profile_folder`),
+    // and the leading pid lets `remove_profile_for_pid`/`stale_profile_pids` sweep it with the run.
     static INSTANCES: AtomicUsize = AtomicUsize::new(0);
     let instance = INSTANCES.fetch_add(1, Ordering::AcqRel) as u32;
     let folder = crate::engines::webview_preview::a_pins_profile_folder(instance);
@@ -1743,15 +1730,15 @@ fn viewer_thread(commands: Receiver<Command>) {
     let mut environment: Option<ICoreWebView2Environment> = None;
     let mut hosts: Vec<Host> = Vec::new();
     let mut warm_since: Option<Instant> = None;
-    // The browser processes this thread's environment started, and only those: the hover engine's
-    // browser is a different one and is not this thread's to end (see `new_browser_pids`).
+    // Browser PIDs spawned by THIS thread's environment creation (diffed under
+    // `ENVIRONMENT_CREATION`, `src/engines/webview_host.rs::create_environment_and_new_browsers`),
+    // recorded in `engine_processes` and ended with the environment; never the hover engine's.
     let mut browser_pids: Vec<u32> = Vec::new();
 
     loop {
-        // **A kept environment is let go of by its own clock.** With no viewer standing the browser
-        // environment stays warm under `webview_pdf_idle` — every controller and window has already
-        // closed with its pin — and once the setting's clock runs out it is dropped so the browser
-        // behind it ends (see `warm_expired`).
+        // CONTRACT: with no hosts standing, a kept environment is let go once `warm_expired` says
+        // its TTL elapsed; dropping it ends its spawned browsers (`let_go_of_the_browsers`).
+        // `warm_since` starts here on first sight; cleared whenever a host stands or env is gone.
         if hosts.is_empty() {
             if environment.is_some() {
                 let since = *warm_since.get_or_insert_with(Instant::now);
@@ -1768,15 +1755,13 @@ fn viewer_thread(commands: Receiver<Command>) {
             warm_since = None;
         }
 
-        // While a document is up the thread polls, because a browser needs the thread that made it
-        // to keep retrieving messages — at the frame cadence while a viewer is on screen, and at a
-        // relaxed one while every host is hidden or suspended. While only an environment is kept
-        // the wait runs to its own TTL deadline, and with no deadline (an indefinite setting) or
-        // nothing open the thread sleeps on its channel until a command wakes it.
+        // Wait selection: any host not `Life::Suspended` -> `VIEWER_POLL` (message pump needed
+        // while arriving/shown); all suspended -> `HIDDEN_VIEWER_POLL`; only a warm environment ->
+        // `warm_time_left` deadline (`Command::Wake` re-arms it); `Indefinite` or no environment ->
+        // `None` = block in `recv()` until a command.
         let wait = if !hosts.is_empty() {
-            // Only a viewer that is arriving or shown is polled at the frame cadence; one
-            // suspended or hidden behind its pin is on the relaxed clock, and a placement or open
-            // command wakes the thread sooner when the pin comes back.
+            // Only `Arriving`/`Shown` hosts need the frame cadence; `Life::Suspended`
+            // (hidden/minimized) is on the relaxed clock. `Place`/`Open`/`Wake` wake the channel.
             if hosts.iter().any(|host| host.seat.life != Life::Suspended) {
                 Some(VIEWER_POLL)
             } else {
@@ -1815,8 +1800,9 @@ fn viewer_thread(commands: Receiver<Command>) {
                 environment = None;
                 warm_since = None;
                 let_go_of_the_browsers(&mut browser_pids);
-                // A box or a standing place left from the environment that has gone belongs to
-                // no viewer the next one will make: the next open publishes its own.
+                // `Release` dropped the environment, its spawned browsers and all box state
+                // (`PLACE_ASKED`, `PLACED_BOXES`, `STANDING_BOXES`): boxes left in the cells aim at
+                // viewers gone with it; the next open publishes fresh ones.
                 PLACE_ASKED.store(false, Ordering::Release);
                 if let Ok(mut boxes) = PLACED_BOXES.lock() {
                     boxes.clear();
@@ -1835,12 +1821,10 @@ fn viewer_thread(commands: Receiver<Command>) {
                     break;
                 }
 
-                // **A walk between two documents is a navigation rather than a newborn viewer.** The
-                // standing browser is stepped onto the file that arrived and the band is never empty
-                // in between: what the pin shows while the next page comes is the page before it (see
-                // `Host::navigates_to` and `a_walk_between_documents_keeps_the_viewer`). Every other
-                // ask is the road it always was — the pin's other document goes before this one is
-                // made (see `Seat::replaced_by`).
+                // ORDER/INVARIANT: when a standing host matches `Seat::a_walk_keeps_it` (same
+                // owner, different path, `Life::Shown`, both sides `a_walk_between_documents_keeps_the_viewer`),
+                // navigate it (`Host::navigates_to`) instead of creating a viewer: the browser stays
+                // up and keeps the old page until the new one commits; otherwise fall through below.
                 let stepped = {
                     match hosts
                         .iter_mut()
@@ -1852,11 +1836,9 @@ fn viewer_thread(commands: Receiver<Command>) {
                 };
 
                 if !stepped {
-                    // **The pin's other document goes before this one is made.** A walk asks for the
-                    // file it steps onto in the pin that was showing the file it stepped off, and one
-                    // pin holds one document: the outgoing window is destroyed here, before the
-                    // incoming one exists to be revealed, so a walk can never leave two windows
-                    // standing in one band (see `Seat::replaced_by` and `Command::Close`).
+                    // INVARIANT: one pin holds one document — close every host of this owner showing
+                    // another path (`Seat::replaced_by`) BEFORE creating the incoming one, so two
+                    // viewer windows never stand in one band (`Host::close` destroys the window).
                     for host in hosts
                         .iter_mut()
                         .filter(|host| host.seat.replaced_by(&path, owner))
@@ -1891,18 +1873,17 @@ fn viewer_thread(commands: Receiver<Command>) {
 
                     if host.is_none() {
                         trace(&format!("pdf: no viewer for {}", path.display()));
-                        // A transient failure must not blank the pin for good: drop the ask so
-                        // the placement road asks again rather than a recorded ask standing for
-                        // a viewer that was never made.
+                        // CONTRACT: a failed `Host::create` drops this ask (`let_go_of_the_ask`) so
+                        // the placement road (`a_placement_is_owed`) asks again; a recorded ask
+                        // would stand for a viewer that was never made.
                         if let Ok(mut asked) = ASKED.lock() {
                             let_go_of_the_ask(&mut asked, &path, owner);
                         }
-                        // **And an environment that could not make a viewer is let go with it.**
-                        // The usual cause is a browser that has died (a suspend, a crash), and an
-                        // environment over a dead browser refuses every controller asked of it:
-                        // keeping it would leave the placement road asking again into the same
-                        // nothing until the TTL ran out. Dropping it makes the next ask begin a
-                        // fresh browser.
+                        // WHY: an environment that could not make a viewer is dropped too — usually
+                        // its browser died (suspend/crash) and every later controller request on it
+                        // fails, which would leave the placement road re-asking into the same
+                        // nothing until the TTL. Dropping it (and its spawned browsers) makes the
+                        // next ask create a fresh environment.
                         environment = None;
                         warm_since = None;
                         let_go_of_the_browsers(&mut browser_pids);
@@ -1913,10 +1894,8 @@ fn viewer_thread(commands: Receiver<Command>) {
                     }
                 }
             }
-            // The box travels in the cells beside the channel rather than in the command, so this arm
-            // has nothing of its own to say: the command's whole job is to bring back the wait
-            // `recv_timeout` is in, and the pass below takes every cell up with the rest of its work
-            // (see `take_the_boxes`).
+            // `Command::Place` only wakes `recv_timeout`: boxes travel in `PLACED_BOXES` cells and
+            // the pass below drains them (`take_the_boxes`) before settling hosts; this arm is empty.
             Ok(Command::Place) => {}
             Ok(Command::Close { path, owner }) => {
                 for host in hosts
@@ -1930,12 +1909,10 @@ fn viewer_thread(commands: Receiver<Command>) {
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        // **A box published while this pass was asleep is taken up before anything else the pass owes.**
-        // It is the window a hand is carrying, and the pin that published it is waiting on this take
-        // (see `wait_for_the_take`): a placement made after a navigation has been begun is a placement
-        // made a document late, and one made after the pass's own settlement is a frame late. Only the
-        // pin the box belongs to is moved — a drag of one pin is no box of another — and an arriving
-        // viewer is given the box rather than moved to it (see `Seat::place`).
+        // ORDER: take up published boxes BEFORE `host.settle()`: a box is the window a hand is
+        // carrying and the pin waits on this take (`wait_for_the_take`); settling first would
+        // reveal at the old box. Only hosts of that owner are touched; a host not up yet records
+        // the box for its reveal (`Host::place` -> `Seat::place`), an up host moves and re-bounds.
         let boxes = take_the_boxes();
 
         if !boxes.is_empty() {
@@ -1962,13 +1939,13 @@ fn viewer_thread(commands: Receiver<Command>) {
 
         hosts.retain(|host| !host.seat.life.is_closed());
 
-        // What the viewers stand at, out of the state this pass has settled on: a box already taken up
-        // is a box the next one asked for is owed nothing for (see `a_viewer_stands_at`).
+        // Publish where `Life::Shown` hosts stand (`the_boxes_the_viewers_stand_at`): owner +
+        // placement area; `a_viewer_stands_at` makes the next identical place a no-op.
         publish_the_standing_boxes(the_boxes_the_viewers_stand_at(&hosts));
 
-        // What the paint and placement roads read, published from the state the pass just settled:
-        // the pins whose documents are on the screen and the pins still waiting for one, and no
-        // others.
+        // Publish the settled ownership for paint/placement: `LIVE_OWNERS` = `Life::is_up()`
+        // (`Shown | Suspended`), `ARRIVING_OWNERS` = `Life::Arriving`. Each publisher raises the
+        // band repaint debt only when its list changed.
         publish_the_live_owners(
             hosts
                 .iter()
@@ -1984,9 +1961,8 @@ fn viewer_thread(commands: Receiver<Command>) {
                 .collect(),
         );
 
-        // **The clock a kept environment is counted by starts when its last viewer goes.** A pass
-        // with a viewer standing clears it; one that has just let the last host go sets it here,
-        // where the host list has been settled for this pass.
+        // Warm-clock start: when the last host has just gone and an environment is kept,
+        // `warm_since` starts now (if unset); any standing host resets it to `None`.
         if hosts.is_empty() {
             if environment.is_some() && warm_since.is_none() {
                 warm_since = Some(Instant::now());
@@ -2009,13 +1985,12 @@ fn viewer_thread(commands: Receiver<Command>) {
     publish_the_arriving_owners(Vec::new());
 }
 
-/// The window a notch over a viewer is posted to: Chromium's own child of it, or the viewer window
-/// itself where the point is on its furniture.
+/// The window a wheel notch over a viewer is posted to: the window under `point` (Chromium's
+/// child, which scrolls) when its `GA_ROOT` ancestor has class `VIEWER_CLASS`.
 ///
-/// Asked by the wheel hook, which may take no lock and runs for every wheel message on the desktop:
-/// the answer is one `WindowFromPoint`, one `GetAncestor` and one class name, and nothing is kept in
-/// a table this side would have to be told about. A window of another class is three calls and a
-/// comparison, which is what a notch over anything else costs.
+/// CONTRACT: lock-free for the wheel hook (`src/shell/wheel_input.rs::wheel_hook_proc`, called
+/// per wheel message after `any_viewer_is_up()`): one `WindowFromPoint`, one `GetAncestor(GA_ROOT)`
+/// and one class name; no side table. `None` for an invalid or foreign-class window.
 pub(crate) fn the_window_under(point: POINT) -> Option<HWND> {
     unsafe {
         let window = WindowFromPoint(point);
@@ -2027,8 +2002,8 @@ pub(crate) fn the_window_under(point: POINT) -> Option<HWND> {
         let root = GetAncestor(window, GA_ROOT);
         let root = if root.is_invalid() { window } else { root };
 
-        // Chromium's child is the window that scrolls: a notch posted to the container would be a
-        // message nobody in the browser is listening for.
+        // Chromium's child under the point is the window that scrolls; posting to the viewer
+        // container would be a message the browser does not act on.
         class_is_the_viewers(root).then_some(window)
     }
 }
@@ -2046,23 +2021,24 @@ unsafe fn class_is_the_viewers(window: HWND) -> bool {
     name == VIEWER_CLASS.as_wide()
 }
 
-/// Whether any document viewer is standing, in this process or in another viewer of the run: one
-/// atomic read before the window calls a hook would otherwise make for every desktop event.
+/// Whether any document viewer is up in this process (`ANY_VIEWER_UP`) or anywhere in the run
+/// (`crate::app::seam::a_document_viewer_is_up`, for other processes' hooks).
+///
+/// Fast path: one atomic read; a desktop with no viewer never makes Win32 calls.
 pub(crate) fn any_viewer_is_up() -> bool {
     ANY_VIEWER_UP.load(Ordering::Acquire) || crate::app::seam::a_document_viewer_is_up()
 }
 
-/// Whether `window` is a document's: a viewer's own window, or Chromium's child of one.
+/// Whether `window` is a document's: its `GA_ROOT` ancestor has class `VIEWER_CLASS` — the
+/// viewer itself or any Chromium child (find box, page, scrollbar; child class irrelevant).
 ///
-/// **The root above the window is what answers it.** Chromium's furniture — the find box, the page,
-/// the scrollbar — is a tree of children whose classes are Chromium's, and a child of a viewer is the
-/// document's exactly as the viewer is. So a key typed into a document's search box, and a press
-/// anywhere in the document, are answered by the browser and claimed by nothing of this app's: our
-/// chrome claims input only on its own strips, the caption row and the frame margin (see
-/// `key_input::key_hook_proc` and `pin_input::press_the_pin`).
-///
-/// One atomic read before the two calls, because it is asked for every key typed on the desktop, and
-/// the calls are what a desktop with no live viewer never pays for.
+/// CONTRACT: false for an invalid HWND or when `!any_viewer_is_up()`; the fast check precedes the
+/// two Win32 calls (`GetAncestor`, `GetClassNameW`). Asked by `src/shell/key_input.rs::key_hook_proc`
+/// (stand down in a document window), `src/shell/wheel_input.rs::wheel_hook_proc`, the explorer
+/// hook's background check (`src/shell/explorer_hook/main_loop.rs`) and the preview loop. App chrome
+/// claims input only on its own strips (caption/border/margin);
+/// `src/ui/preview_window/pin_input.rs::a_documents_press` applies the same rule to presses via
+/// `is_up_for` + `the_documents_area`.
 pub(crate) fn a_documents_window(window: HWND) -> bool {
     if window.is_invalid() || !any_viewer_is_up() {
         return false;
@@ -2076,12 +2052,12 @@ pub(crate) fn a_documents_window(window: HWND) -> bool {
     }
 }
 
-/// Post one wheel notch to `window`, which is Chromium's, at `point` in screen coordinates.
+/// Post one wheel notch to `window` (Chromium's) at screen point `point`.
 ///
-/// The message is the one Windows would have handed the viewer had the keyboard been in it: a notch
-/// is `WHEEL_DELTA` a line, and the point is in the message because that is what the document
-/// scrolls under (`WM_MOUSEWHEEL`'s `lParam` is screen, not client). `message` is either wheel: a
-/// document may be scrolled either way, and both are named here rather than by the caller.
+/// `message` is `WM_MOUSEWHEEL` or `WM_MOUSEHWHEEL` (the hook passes `wparam.0`); `notches` are
+/// wheel notches of `WHEEL_DELTA` each. `wparam` carries the signed delta in its high word,
+/// `lparam` the screen point (`WM_MOUSEWHEEL` `lParam` is screen, not client). Returns
+/// `PostMessageW` success.
 pub(crate) fn post_a_notch(window: HWND, message: u32, notches: i32, point: POINT) -> bool {
     let wparam = WPARAM(a_notch_wparam(notches));
     let lparam = LPARAM(a_notch_lparam(point));
@@ -2089,12 +2065,14 @@ pub(crate) fn post_a_notch(window: HWND, message: u32, notches: i32, point: POIN
     unsafe { PostMessageW(window, message, wparam, lparam).is_ok() }
 }
 
-/// The delta a notch message carries, in the high word: what Windows itself puts there.
+/// `wParam` for a notch message: `notches * WHEEL_DELTA` truncated to `i16` in the high word,
+/// low word 0 (`UNIT: signed 16-bit delta, WHEEL_DELTA = 120`).
 fn a_notch_wparam(notches: i32) -> usize {
     ((((notches * WHEEL_DELTA as i32) as i16 as u16) as u32) << 16) as usize
 }
 
-/// The screen point a notch message carries, in the packed form Windows uses.
+/// `lParam` for a notch message: low 16 bits `x`, high bits `y` (screen pixels, the
+/// `MAKELPARAM(point.x, point.y)` packing).
 fn a_notch_lparam(point: POINT) -> isize {
     (point.y as u32 as isize) << 16 | (point.x as u16 as isize)
 }
@@ -2104,8 +2082,8 @@ mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::WS_CHILD;
 
-    /// The viewers' published lists are one set for the whole process, so the tests that write them
-    /// run one at a time (see `publish_the_live_owners`).
+    /// Serializes tests that read/write the process-global viewer lists (`LIVE_OWNERS`,
+    /// `ARRIVING_OWNERS`, `STANDING_BOXES`, `ASKED`, `PLACED_BOXES`, `ANY_VIEWER_*`).
     static THE_VIEWERS_ROOM: Mutex<()> = Mutex::new(());
 
     fn the_viewers_room() -> std::sync::MutexGuard<'static, ()> {
@@ -2114,10 +2092,9 @@ mod tests {
             .unwrap_or_else(|held| held.into_inner())
     }
 
-    /// The kept browser environment is let go of by `Engine → WebView2 PDF TTL`: `Away` follows
-    /// the run's activity or the environment's own idle time reaching the away timer, a time
-    /// counts from the last viewer closing, `Never (0 seconds)` drops it straight away, and
-    /// `Indefinite` never lets go.
+    /// TTL matrix for `warm_expired_for`/`afk::engine_is_idle`: `Away` = run away OR own warm time
+    /// at or over `afk_timer_seconds`; `Seconds(30)` boundaries 29/30; `Seconds(0)` immediate;
+    /// `Indefinite` never. Seeds `afk_timer_seconds` = 60 and activity, restores both.
     #[test]
     fn a_warm_environment_is_let_go_by_the_ttl_setting_or_the_away_timer() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -2168,9 +2145,8 @@ mod tests {
         crate::app::afk::reset_activity_for_test();
     }
 
-    /// The road a pin's PDF is on may not become a white window: a viewer that never arrived is
-    /// closed, and the pin's static raster is what stays on screen — with or without a box of its
-    /// pin's in hand.
+    /// `RevealState::navigated(arrived = false, placed)` -> `Close`/`Closed` for either `placed`:
+    /// a viewer that never arrived is never Shown (no white window; the pin's frame stays).
     #[test]
     fn a_viewer_that_never_arrives_is_closed_and_never_revealed() {
         for placed in [false, true] {
@@ -2182,9 +2158,8 @@ mod tests {
         }
     }
 
-    /// A page resolves to itself, and a document or a book nothing has converted yet resolves
-    /// to nothing: the resolver starts nothing, so the second answer is a cache that holds no
-    /// whole PDF for the file under either name — the pin then stays on its engine's one page.
+    /// `viewer_pdf_for`: a PDF resolves to itself; `.docx`/`.epub`/`.wpd` with no cached whole
+    /// artifact resolve to `None` (cache reads only, nothing started); the pin keeps its engine's page.
     #[test]
     fn a_page_resolves_to_itself_and_an_unconverted_document_to_nothing() {
         let page = Path::new("report.pdf");
@@ -2204,19 +2179,18 @@ mod tests {
         }
     }
 
-    /// A one-page PDF a dimensions probe can read: what a stored whole document is made of
-    /// in the test below, whose xref offsets are this byte string's own.
+    /// Minimal one-page PDF that `pdf_preview::page_dimensions` accepts (xref offsets match this
+    /// exact byte string), used as a stored whole-document artifact in the tests below.
     const ONE_PAGE_PDF: &str = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /ProcSet [/PDF] >> >>\nendobj\n4 0 obj\n<< /Length 21 >>\nstream\nq 0 0 612 792 re f Q\nendstream\nendobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000235 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n305\n%%EOF\n";
 
-    /// A hover's first page is never the whole document a pin opens: where an engine ranges
-    /// its hover, the resolver asks the `-full` artifact only, a hover page alone in the
-    /// cache resolves to nothing (the pin stands on that page and is owed the whole
-    /// conversion), and the whole conversion landed — or turned down — ends the owing.
+    /// Hover page vs pin whole document (`.wpd` on the LibreOffice list): a hover page under the
+    /// plain engine key resolves to `None` and is still owed (`whole_pdf_is_owed`); the `-full`
+    /// artifact resolves via `viewer_pdf_for`; a refusal mark under `-full` ends the owing.
     #[test]
     fn a_hover_first_page_is_not_the_whole_document_a_pin_opens() {
         use crate::engines::document_cache;
 
-        // The dimensions probe is WinRT, which this thread takes the way a loader does.
+        // WinRT dimensions probe needs an initialized apartment on this thread (as load workers do).
         crate::readers::pdf_preview::initialize_apartment();
 
         let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
@@ -2227,8 +2201,8 @@ mod tests {
         let libre = OfficeEngine::LibreOffice.as_str();
         let whole = document_cache::whole_engine(libre);
 
-        // The hover's page is in hand and the whole conversion has not been asked for: the
-        // pin is owed it, and the resolver holds nothing to open.
+        // Hover page cached under the plain engine key, no `-full` artifact and no refusal: owed,
+        // but `viewer_pdf_for` has nothing to open.
         document_cache::store(
             &source,
             libre,
@@ -2246,8 +2220,8 @@ mod tests {
             "the hover's one page is never opened as the whole document"
         );
 
-        // The whole conversion lands: the resolver answers it, and nothing is owed. The
-        // hover's page beside it is untouched — it is what a hover reads.
+        // Whole artifact lands under `-full`: resolves, nothing owed; hover page untouched
+        // (`libreoffice_render::rendered_page` accepts both keys).
         let kept = document_cache::store(
             &source,
             &whole,
@@ -2273,8 +2247,8 @@ mod tests {
         document_cache::forget(&source, libre);
         let _ = std::fs::remove_file(&source);
 
-        // Turned down, the owing ends the same way: a pin told the whole conversion is not
-        // coming keeps the hover's page rather than waiting on it for good.
+        // Refusal mark under `-full` ends the owing; `viewer_pdf_for` still returns `None` (pin
+        // keeps the hover page rather than waiting).
         let refused = folder.join("pin-viewer-whole-refused.wpd");
         std::fs::write(&refused, b"a document").expect("a written document");
         assert!(
@@ -2292,37 +2266,33 @@ mod tests {
         let _ = std::fs::remove_file(&refused);
     }
 
-    /// The whole conversion is owed to the pin's own mode, however the setting stands: with
-    /// `Document → Pin Mode → Full Mode` off a pin switched whole from its own menu is owed
-    /// the conversion its viewer will open, and with it on a pin switched back to the page
-    /// is owed nothing — for a ranged LibreOffice or ArtCraft document (`.docx`, `.doc`,
-    /// `.pptx`, `.xlsx` and the render engine's own list alike) exactly as for a page.
+    /// `whole_pdf_is_owed`, `viewer_pdf_for` and `chromium_draws` follow the pin's own `full` flag,
+    /// not `config.pdf_full_mode`: a pin standing whole is owed the conversion at the setting off or
+    /// on (`.wpd` on the LibreOffice list); a pin standing as the page is owed nothing.
     ///
-    /// What a kind resolves to once the whole conversion has landed is per kind and is the
-    /// rest of the matrix: a ranged engine's whole document under the `-full` name, a
-    /// cached-whole engine's (ONLYOFFICE's one conversion, a book engine's) under its own,
-    /// a page to itself — and Microsoft Office, whose tier exports one page by design, to
-    /// nothing in either mode, so a pin standing whole on such a document holds its flag
-    /// and its menu row and no viewer, exactly as it does with the setting on.
+    /// Full matrix over engines in force (MicrosoftOffice, LibreOffice, OnlyOffice, ArtCraft for
+    /// `.docx`/`.doc`/`.pptx`/`.xlsx`, setting off): owed where `ranges_hover()` or Microsoft
+    /// Office's `whole_supported` export; resolved from the engine's own key — ranged engines and
+    /// Microsoft Office from `-full`, ONLYOFFICE from its single conversion key; another engine's
+    /// artifact never resolves (`microsoft_office` vs `libreoffice-full`). A PDF is owed nothing and
+    /// Chromium draws it only in full mode; an unconverted EPUB is owed nothing and resolves `None`.
     #[test]
     fn the_whole_conversion_is_owed_to_the_pins_mode_not_the_settings() {
         use crate::engines::document_cache;
 
-        // The choice and the setting this test seeds are process-wide ones other tests
-        // read — the latched engine choice above all — so it takes the suite's room like
-        // the window tests that seed them do: one at a time with every test that stands a
-        // pin or seeds the configuration (see `preview_window::tests::the_room_to_itself`).
+        // `pdf_full_mode`, `office_engine` and the latched engine choice are process-wide; takes
+        // the suite room (`src/ui/preview_window/tests.rs::the_room_to_itself`) like other tests
+        // that seed the configuration or stand a pin.
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
 
-        // The dimensions probe is WinRT, which this thread takes the way a loader does:
-        // a stored whole document resolves only where the probe can read it (see
-        // `a_hover_first_page_is_not_the_whole_document_a_pin_opens`).
+        // WinRT dimensions probe: a cached whole artifact resolves only if `page_dimensions` can
+        // read it (`office_preview::whole_page_for` forgets the unreadable artifact); see
+        // `a_hover_first_page_is_not_the_whole_document_a_pin_opens`.
         crate::readers::pdf_preview::initialize_apartment();
 
-        // The setting and the engine choice, put where this test asks and put back when it
-        // is done: the setting because the pin's mode must not be read from it, the choice
-        // because `office_formats::page_engine` answers from the latched one (see
-        // `libre_formats`'s own seeding of the same pair).
+        // Seed and restore `pdf_full_mode`/`office_engine` and re-latch: `office_formats::page_engine`
+        // reads the latched `office_engine_in_effect`/`office_fallback_in_effect`
+        // (`src/formats/libre_formats.rs::an_office_document_is_one_engine_or_the_others` seeds the same pair).
         let (setting_was, engine_was) = {
             let config = crate::CONFIG.lock().expect("the configuration");
             (config.pdf_full_mode, config.office_engine)
@@ -2351,8 +2321,8 @@ mod tests {
         let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
         std::fs::create_dir_all(&folder).expect("a test folder");
 
-        // A ranged document of the render engine's own list: owed exactly when the pin
-        // stands whole, at the setting either way.
+        // `.wpd` on the LibreOffice list (ranged engine): owed exactly when the pin stands whole,
+        // at `pdf_full_mode` off or on.
         let ranged = folder.join("pin-viewer-mode-owed.wpd");
         std::fs::write(&ranged, b"a document").expect("a written document");
         forget_every_engine(&ranged);
@@ -2370,10 +2340,9 @@ mod tests {
         forget_every_engine(&ranged);
         let _ = std::fs::remove_file(&ranged);
 
-        // The Office families, under every engine the choice can name: owed where the
-        // engine in effect ranges its hover, and for Microsoft Office's whole-document export,
-        // at the setting off — the forced-whole pin this is for — and never where the pin
-        // stands as the page.
+        // Office families across engines in force, setting off: owed where the engine ranges its
+        // hover (`ranges_hover`) or Microsoft Office's `whole_supported` export covers the family;
+        // never when the pin stands as the page.
         for name in [
             "mode-owed.docx",
             "mode-owed.doc",
@@ -2405,11 +2374,11 @@ mod tests {
                     "{name} under {engine:?}: a pin standing as the page is owed nothing"
                 );
 
-                // What the pin resolves to once a whole PDF is in the cache, per kind.
+                // Resolution once a whole artifact is cached, per engine in effect.
                 match in_effect {
                     Some(OfficeEngine::MicrosoftOffice) => {
-                        // A page another engine drew is never opened as this engine's work,
-                        // however the pin stands.
+                        // Microsoft Office ignores another engine's artifact: LibreOffice's `-full`
+                        // PDF does not resolve for it and Chromium does not draw the file.
                         let other =
                             document_cache::whole_engine(OfficeEngine::LibreOffice.as_str());
                         document_cache::store(
@@ -2488,8 +2457,8 @@ mod tests {
                         );
                     }
                     Some(OfficeEngine::OnlyOffice) => {
-                        // No page selection to ask for: the one conversion is whole already
-                        // and is kept under the engine's own name, owed nothing.
+                        // ONLYOFFICE has no page selection: its single conversion is both hover page
+                        // and whole (`cli_office_render::rendered_page`), owed nothing.
                         let kept = document_cache::store(
                             &source,
                             OfficeEngine::OnlyOffice.as_str(),
@@ -2510,8 +2479,8 @@ mod tests {
             let _ = std::fs::remove_file(&source);
         }
 
-        // The kinds that are whole already owe nothing in either mode: a page resolves to
-        // itself, and a book nothing has converted yet resolves to nothing.
+        // Kinds already whole: a PDF is owed nothing and Chromium draws it only in full mode; an
+        // unconverted EPUB is owed nothing and resolves `None`.
         put(false, engine_was);
         let page = Path::new("mode-owed-page.pdf");
         assert!(
@@ -2540,9 +2509,9 @@ mod tests {
         put(setting_was, engine_was);
     }
 
-    /// It is revealed exactly once, and only by a document that arrived **at a box its pin published
-    /// after the viewer was created**: the box it was created with is the band that stood before the
-    /// pin was taken up on this file, and a window put up there is a second window beside the pin.
+    /// `RevealState::navigated(true, placed)`: arrived with no box (`placed == false`) -> `Nothing`,
+    /// still `Arriving`; arrived with a box -> `Reveal`/`Shown` once; later calls -> `Nothing`.
+    /// (Revealing at the creation box would be a second window beside the pin.)
     #[test]
     fn a_viewer_is_revealed_once_by_a_document_that_arrived_at_a_box() {
         let mut life = Life::Arriving;
@@ -2558,12 +2527,11 @@ mod tests {
         assert!(life.is_up());
     }
 
-    /// A reveal that lands while its pin is behind the listing must put the pin in front
-    /// before it asks for the caret: the ask is made on an inactive host and takes
-    /// nothing, and a pin left behind the listing is a document nobody can see. The late
-    /// reveal is the ordinary one for a document still owed its whole conversion at the
-    /// take-up — a deck converted whole arrives long after the press that pinned it put
-    /// this process in front, where a cached whole document reveals under that press.
+    /// `a_reveal_must_raise_its_owner` truth table: raise only with autofocus on, ordinary band
+    /// (not always-on-top) and the owner not already foreground; otherwise false.
+    /// WHY: `MoveFocus` on an inactive host takes nothing, and an ordinary-band pin cannot raise
+    /// over the listing without the topmost flip; late reveals (whole conversion still owed) are
+    /// the common case.
     #[test]
     fn a_late_reveal_raises_its_owner_before_asking_for_the_caret() {
         assert!(
@@ -2584,8 +2552,8 @@ mod tests {
         );
     }
 
-    /// A pin whose window goes off the screen is suspended rather than closed, and a pin that comes
-    /// back is resumed: the document is kept, which is the whole of what a pin is for.
+    /// `RevealState::settle`: `Shown` + off-screen -> `Suspend`/`Suspended`; `Suspended` + on-screen
+    /// -> `Resume`/`Shown`; repeats `Nothing`; `is_up()` stays true while suspended.
     #[test]
     fn a_viewer_the_user_leaves_is_suspended_and_the_one_they_return_to_is_resumed() {
         let mut life = Life::Arriving;
@@ -2598,8 +2566,8 @@ mod tests {
         assert!(life.is_up());
     }
 
-    /// Nothing is suspended before it is up, and a viewer is closed exactly once however many roads
-    /// reach the close.
+    /// `RevealState`: `Arriving` never suspends (`settle(false)` -> `Nothing`); `closed()` returns
+    /// `Close` once from `Suspended` and `Nothing` thereafter, setting `Closed`.
     #[test]
     fn nothing_is_suspended_before_it_is_up_and_a_close_is_owed_once() {
         let mut life = Life::Arriving;
@@ -2611,8 +2579,8 @@ mod tests {
         assert!(life.is_closed());
     }
 
-    /// A viewer is up for the pin that owns it and for no other: two pins are two documents, and a
-    /// pin whose window went off the screen is still that pin's viewer, suspended rather than gone.
+    /// `is_up_for` follows the published `LIVE_OWNERS` list: pins in it are up, a pin with no
+    /// viewer or removed from it is not; the empty list also clears `ANY_VIEWER_UP`.
     #[test]
     fn a_viewer_is_up_for_the_pin_that_owns_it_and_for_no_other() {
         let _room = the_viewers_room();
@@ -2623,8 +2591,8 @@ mod tests {
         assert!(is_up_for(second));
         assert!(!is_up_for(9_100_003), "a pin with no viewer of its own");
 
-        // The second pin put away: its viewer is suspended, so it is still on the screen for its
-        // own pin and says nothing about the first's.
+        // Second pin removed from the live list: `is_up_for(second)` is false while the first
+        // stays up — the list is per-pin, not one flag.
         publish_the_live_owners(vec![first]);
         assert!(is_up_for(first));
         assert!(
@@ -2632,20 +2600,17 @@ mod tests {
             "a viewer let go of is not up for its pin"
         );
 
-        // And the last one closed: nothing is up at all, which is what the paint's fast path reads.
+        // Empty list: no pin is up and `ANY_VIEWER_UP` is false (paint fast path).
         publish_the_live_owners(Vec::new());
         assert!(!is_up_for(first));
         assert!(!ANY_VIEWER_UP.load(Ordering::Acquire));
     }
 
-    /// **A band whose middle is Chromium's owes a paint the moment that answer changes, and not one
-    /// before it.**
-    ///
-    /// What the pin fills the band with is the document's frame on every road (`paint::the_document_holds_the_band`
-    /// in the preview's own paint), so the pass a document is revealed in is the pass the pin is owed a
-    /// paint by — the middle of that frame has just come to hold a page. A pass that published the same
-    /// list it published before changed nothing of what the band holds, and asks for none: a paint a tick
-    /// for a document standing still is a frame nobody asked for (see `the_band_owes_a_repaint`).
+    /// `publish_the_live_owners` raises the band repaint debt only when the list changes: reveal or
+    /// close -> one `take_the_band_repaint` true, same list -> false, empty after -> true (the
+    /// arriving publisher has the same debt rule). WHY: the pin paints the document's frame on every
+    /// road (`crate::ui::preview_window::paint::the_document_holds_the_band`), so only a change in
+    /// what stands in the middle of it is a paint owed; a standing viewer asks for none.
     #[test]
     fn a_band_owes_a_paint_when_the_viewer_in_it_comes_or_goes() {
         let _room = the_viewers_room();
@@ -2681,12 +2646,9 @@ mod tests {
         );
     }
 
-    /// **A box is published into a cell rather than queued, and a hand that has moved a hundred times
-    /// has left one.**
-    ///
-    /// It is what keeps a viewer from tailing the window it stands in: the pin publishes a box per
-    /// pointer move and every one of them is replaced by the one after it, so what a take-up carries
-    /// out is where the hand has got to rather than where it has been (see `PLACED_BOXES`).
+    /// `publish_a_box` replaces one cell per pin (`PLACED_BOXES`), so a drag leaves only its latest
+    /// box: three publishes for one pin + one for another -> `take_the_boxes` returns
+    /// `[(first, latest), (second, ...)]` in first-seen order and empties the cells.
     #[test]
     fn a_drag_leaves_the_box_the_hand_is_at_now_rather_than_a_backlog() {
         let (first, second) = (9_100_005, 9_100_006);
@@ -2697,18 +2659,18 @@ mod tests {
             height: 480,
         };
 
-        // A thread only just begun owes no box of a run before it (see `viewer_thread`).
+        // Mirrors `viewer_thread` startup: clear `PLACE_ASKED` and `PLACED_BOXES` before publishing.
         PLACE_ASKED.store(false, Ordering::Release);
         if let Ok(mut boxes) = PLACED_BOXES.lock() {
             boxes.clear();
         }
 
-        // A hand carrying one pin: three boxes published, and the cell holds the last.
+        // Three boxes for one pin: the cell holds the last (`publish_a_box` replaces by owner).
         publish_a_box(first, area(10));
         publish_a_box(first, area(20));
         publish_a_box(first, area(30));
 
-        // And a second pin's box is a cell of its own — one pin's move is no box of another.
+        // A second pin gets its own cell: moving one pin does not overwrite another's box.
         publish_a_box(second, area(50));
 
         let taken = take_the_boxes();
@@ -2726,14 +2688,14 @@ mod tests {
         );
     }
 
-    /// **A fact that decides whether a pin holds a document at all is answered as a placement**, so the
-    /// four states a pair can be in are read here: a band owed a document with none, a document on its
-    /// way, one that stands at the band, one that stands somewhere else, and a band that is not a
-    /// document's any more with a viewer still in it.
+    /// `a_placement_is_owed` matrix (five states): (1) band is a document's, nothing up/arriving/
+    /// asked -> true (ask); (2) viewer arriving or asked -> false; (3) up at the band -> false;
+    /// (4) up elsewhere -> true (move); (5) band not a document's -> true when a viewer is up,
+    /// arriving or asked (close), else false.
     ///
-    /// It is the whole of what the preview loop's tick asks (`place_pinned_siblings`,
-    /// `the_pins_document_is_not_where_it_belongs`), and the pin's own mode both ways arrives at it as
-    /// an answer rather than as a road of its own.
+    /// This is the preview loop's tick question
+    /// (`src/ui/preview_window/pin_lifecycle.rs::the_pins_document_is_not_where_it_belongs` /
+    /// `place_pinned_siblings`); the pin's own mode arrives as the band bool.
     #[test]
     fn a_band_and_the_document_in_it_are_placed_by_one_question() {
         let _room = the_viewers_room();
@@ -2744,7 +2706,7 @@ mod tests {
             width: 640,
             height: 480,
         };
-        // An ask is one viewer owed a pin, which is what a band with no viewer up is answered by.
+        // `an_ask(asked)`: seed/clear this pin's `ASKED` entry (one viewer owed).
         let an_ask = |asked: bool| {
             if let Ok(mut asks) = ASKED.lock() {
                 asks.retain(|(_, owner)| *owner != pin);
@@ -2765,8 +2727,8 @@ mod tests {
             "a band owed a document with none on the screen is a document to ask for"
         );
 
-        // And a document that is on its way is the answer to that ask rather than a reason to ask a
-        // second time — the arriving list is the viewer thread's own word for it.
+        // Arriving list word (published by the viewer thread): a viewer on its way answers the
+        // ask, so it is not asked for again.
         an_ask(true);
         publish_the_arriving_owners(vec![pin]);
         assert!(
@@ -2774,8 +2736,7 @@ mod tests {
             "a document already on its way is not asked for twice"
         );
 
-        // A document standing at its band is owed nothing at all, and one standing somewhere else is
-        // owed the move (see `a_move_is_owed`).
+        // Up at `area(10)` -> nothing owed; `area(200)` -> move owed (`a_move_is_owed`).
         an_ask(true);
         publish_the_arriving_owners(Vec::new());
         publish_the_live_owners(vec![pin]);
@@ -2786,9 +2747,8 @@ mod tests {
             "a document that stands somewhere else is one to move"
         );
 
-        // **The row off is the same question answered the other way.** A viewer standing in a band that
-        // is no longer a document's is a document to let go of, and so is one still on its way; a band
-        // that holds no document and owes none asks nothing.
+        // Band not a document's (`the_band_is_a_documents == false`): viewer up/ask/arriving ->
+        // true (to close; `place_pinned_siblings` calls `close_the_pin`); none -> false.
         assert!(
             a_placement_is_owed(pin, area(10), false),
             "a viewer in a band that is not a document's any more is one to let go of"
@@ -2806,13 +2766,11 @@ mod tests {
         an_ask(false);
     }
 
-    /// **A box a viewer already stands at is owed nothing, and a box it does not is owed a move.**
-    ///
-    /// The whole of why maximizing and centring a pinned document were a frame behind the pin: a road
-    /// that places twice — the pin's own commit at the new box, then the band's — asked for two round
-    /// trips to another thread and two `SetWindowPos` calls for one rectangle. The box a viewer stands
-    /// at is the one a pass took it up at, so the second ask is answered without a pass at all (see
-    /// `a_viewer_stands_at`).
+    /// `a_viewer_stands_at` matches exact `(owner, area)` in `STANDING_BOXES`; only `Life::Shown`
+    /// hosts are published by `the_boxes_the_viewers_stand_at`, so a suspended/arriving viewer
+    /// stands nowhere and a returning pin is placed again. WHY: a road that places twice for one
+    /// rectangle (pin commit + band) would otherwise ask two thread hops; the recorded standing box
+    /// answers the second ask with no pass.
     #[test]
     fn a_box_a_viewer_stands_at_is_owed_no_second_move() {
         let pin = 9_100_007;
@@ -2835,10 +2793,9 @@ mod tests {
             "and one pin's box is no box of another"
         );
 
-        // **A viewer that is not on the screen stands nowhere.** It is suspended with its window
-        // hidden, so a pin brought back up is owed a placement of the box it comes back at — which is
-        // the filter `the_boxes_the_viewers_stand_at` puts on what a pass publishes, read here the way
-        // that function reads a pass's hosts.
+        // `the_boxes_the_viewers_stand_at` filter: only `Life::Shown` hosts are published as
+        // standing (a suspended viewer hides its window, an arriving one has no visible window
+        // yet); this mirrors that filter over `(owner, life)` pairs.
         let seats = [
             (pin, Life::Shown),
             (pin + 1, Life::Suspended),
@@ -2859,8 +2816,9 @@ mod tests {
         assert!(!a_viewer_stands_at(pin, area(100)));
     }
 
-    /// An ask is one viewer per file per pin: the same document pinned twice is two viewers, a
-    /// second ask in the same pin is nothing, and one pin closing takes its own ask and no other.
+    /// Asks are keyed `(resolved path, owner)`: `the_ask_is_the_first` dedups that exact pair and
+    /// pushes otherwise; `let_go_of_the_ask` removes exactly that pair and returns the count left.
+    /// Same file for another owner, and another file for the same owner, are distinct asks.
     #[test]
     fn an_ask_is_one_viewer_per_file_per_pin() {
         let mut asks = Vec::new();
@@ -2894,12 +2852,11 @@ mod tests {
         );
     }
 
-    /// Closing by a document's own name lets go of the viewer opened on its converted PDF:
-    /// an ask is keyed on the resolved file (`open`), so a close asked for by the source
-    /// name — the take-down a swap makes when the incoming file is a film or a picture —
-    /// resolves the same way, or it lets go of nothing and leaves the viewer standing
-    /// over the file that replaced the document. Where the artifact is gone, the owner's
-    /// asks go whole.
+    /// `close(path, owner)` resolves `path` via `viewer_pdf_for` first, matching how `open` keys
+    /// `ASKED` (on the converted PDF), so a close by the source name — the swap take-down
+    /// (`src/ui/preview_window/pin_swap.rs::take_down_pinned_media`) — lets go of the viewer opened
+    /// on its artifact. If no ask matches the resolved path (artifact cannot resolve), all of that
+    /// owner's asks are dropped and closed instead.
     #[test]
     fn closing_by_the_documents_name_lets_go_of_its_viewer() {
         use crate::engines::document_cache;
@@ -2926,7 +2883,7 @@ mod tests {
             "the document resolves to its converted PDF, as at `open`"
         );
 
-        // The ask stands under the resolved name, as `open` left it.
+        // Ask keyed under the resolved PDF path, as `open` leaves it.
         ASKED
             .lock()
             .expect("the asks")
@@ -2944,8 +2901,8 @@ mod tests {
             "closing by the document's name let go of the ask on its PDF"
         );
 
-        // And where the artifact is no longer there to resolve to, the owner's ask goes
-        // whole rather than standing.
+        // `close` on a path that resolves to no ask (different file, no cached artifact): falls
+        // back to dropping this owner's asks whole.
         let gone = folder.join("viewer-close-artifact-gone.wpd");
         std::fs::write(&gone, b"a document").expect("a written document");
         ASKED
@@ -2968,10 +2925,9 @@ mod tests {
         let _ = std::fs::remove_file(&gone);
     }
 
-    /// Nothing is opened where there is no resolved file: a document whose whole conversion
-    /// has not landed — a cold pin anticipated as a document before its page exists whole —
-    /// answers no and leaves no ask behind, rather than handing Chromium the document
-    /// itself to open. The placement road asks again once the whole document lands.
+    /// `open` refuses when `viewer_pdf_for` returns `None` (unconverted ranged document / cold pin
+    /// with no whole artifact yet): returns `false`, records no ask; the placement road retries
+    /// once the artifact lands (`a_placement_is_owed`).
     #[test]
     fn nothing_is_opened_without_a_resolved_file() {
         let owner = 0xC105F;
@@ -3002,23 +2958,16 @@ mod tests {
         );
     }
 
-    /// **Two PDFs walked in one pin leave one viewer, standing in the inset band.**
-    ///
-    /// The ask that steps onto the second file names the band that stood when it was made, and the pin
-    /// is taken up at the box of the document it shows now *after* that: a viewer revealed at the box it
-    /// was created with is a window of its own beside the pin until a box change snaps it in. So the box
-    /// a document arrives at is the last one its pin published, and exactly one viewer is left (see
-    /// `Life::navigated`, `Seat::place` and `Seat::replaced_by`).
-    ///
-    /// And **the file a walk left is not taken down: it is stepped onto**, which is the whole of what
-    /// keeps the band from being emptied between the two documents — the same browser navigated, with the
-    /// page it was showing standing until the next one commits (see `Seat::a_walk_keeps_it` and
-    /// `Host::navigates_to`).
+    /// Two PDFs walked in one pin leave one `Seat`, standing at the inset band: the second ask
+    /// names the pre-walk band, then the pin publishes the band it now has, so the seat is revealed
+    /// there. A walk from a `Shown` seat of the same owner to another Chromium-drawable file in
+    /// full mode retargets the same seat to `Arriving` (`Seat::a_walk_keeps_it`/`Host::navigates_to`:
+    /// browser navigated, old page stands until commit); a file not Chromium-drawable (`.png`)
+    /// replaces the seat via `replaced_by` instead.
     #[test]
     fn a_walk_of_two_pdfs_leaves_one_viewer_in_the_band() {
         let pin = 9_100_011;
-        // The band of the page the pin was showing, and the band of the page it shows now: the second
-        // is what the pin publishes once it is taken up on the file the walk stepped onto.
+        // Band of the file the pin showed, then the band published after the pin took up the new file.
         let the_band_before = Area {
             x: 100,
             y: 140,
@@ -3032,9 +2981,9 @@ mod tests {
             height: 284,
         };
 
-        // What the thread's `Command::Open` answers, in that order: what the standing viewer is stepped
-        // onto, or — where it is not one the walk keeps — the pin's other document let go of and this
-        // one created at the box the ask named.
+        // Model of `Command::Open` + pass: step the standing seat when `a_walk_keeps_it`; otherwise
+        // drop seats `replaced_by` and create one at `area`. Simplified: does not reset
+        // `placement.placed()` as `Host::navigates_to` does.
         fn open(seats: &mut Vec<Seat>, path: &str, owner: isize, area: Area) -> bool {
             let stepped = seats
                 .iter_mut()
@@ -3054,7 +3003,7 @@ mod tests {
             false
         }
 
-        // What the pass answers once the document has arrived and the box has come with it.
+        // Model of `Host::settle`'s navigation step: mark arrived, feed `navigated(arrived, placed)`.
         fn arrive(seat: &mut Seat) -> Step {
             seat.arrived = true;
             seat.life.navigated(seat.arrived, seat.placement.placed())
@@ -3062,8 +3011,8 @@ mod tests {
 
         let mut seats = Vec::new();
 
-        // **A document that arrived before its pin's box did is not shown**: the box it was created with
-        // is the band of the file before it.
+        // Arrived with `placed == false` (only the creation box): `Nothing`, still `Arriving`, not
+        // up; after `place(inset)` -> `Reveal` at the inset band.
         assert!(!open(&mut seats, "a.pdf", pin, the_band_before));
         assert_eq!(
             arrive(&mut seats[0]),
@@ -3079,9 +3028,9 @@ mod tests {
             "the box it arrived at is its pin's"
         );
 
-        // **And the walk is a navigation of that same viewer**, which is the whole of why the band is
-        // never emptied between the two documents: the seat is kept, it is arriving again, and the page
-        // it was showing stands until the next one arrives.
+        // Walk keeps the same seat (len 1), retargets it to `b.pdf`, puts it back `Arriving`; after
+        // the new band is placed, arrival reveals it there. (Production `Host::navigates_to`
+        // navigates the existing WebView2; the old page stands until commit.)
         assert!(
             open(&mut seats, "b.pdf", pin, the_band_before),
             "a step onto another page is the standing viewer navigated"
@@ -3099,9 +3048,8 @@ mod tests {
         );
         assert!(seats[0].life.is_up());
 
-        // **A step onto a file that is not a page of Chromium's is not one it keeps.** The viewer is
-        // taken down and another document asked for, which is the road a walk off a document onto a
-        // picture has always been.
+        // `.png` is not Chromium-drawable (`chromium_draws`/`viewer_pdf_for` false): `a_walk_keeps_it`
+        // fails and the old seat is replaced by a new one at the ask's band.
         let mut seats = vec![Seat::create(Path::new("b.pdf"), pin, the_inset_band, true)];
         seats[0].life = Life::Shown;
         assert!(!open(&mut seats, "c.png", pin, the_band_before));
@@ -3112,17 +3060,18 @@ mod tests {
         );
         assert_eq!(seats[0].path, Path::new("c.png"));
 
-        // Another pin's document is another document, and no file of this pin's takes it down.
+        // `replaced_by`: same owner + different path only; another pin's seat is never replaced,
+        // and the same path is never replaced.
         let other = Seat::create(Path::new("b.pdf"), 9_100_012, the_inset_band, true);
         assert!(!other.replaced_by(Path::new("c.pdf"), pin));
         assert!(!other.replaced_by(Path::new("b.pdf"), other.owner));
         assert!(other.replaced_by(Path::new("c.pdf"), other.owner));
     }
 
-    /// **Our chrome claims input only on its own strips.** A viewer's window — or Chromium's own child
-    /// of it, its find box and its page included — is the document's, and the app claims nothing it is
-    /// sent there; a window of the pin's own, and a desktop with no viewer on it, are what they always
-    /// were (see `a_documents_window`).
+    /// `a_documents_window`: true when `window`'s `GA_ROOT` ancestor has class `VIEWER_CLASS` and
+    /// `any_viewer_is_up()`; the child's own class does not matter (Chromium's find box/page/
+    /// scrollbar all count). A pin window (`STATIC`), invalid HWND or a desktop with no viewer ->
+    /// false.
     #[test]
     fn a_viewer_window_and_its_chromium_child_are_the_documents() {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
@@ -3130,8 +3079,8 @@ mod tests {
         register_class();
 
         unsafe {
-            // A viewer, a child of it of another class — what Chromium's own furniture is, at whatever
-            // class a browser spells it — and a window of the pin's own.
+            // Viewer (`VIEWER_CLASS`) with a `STATIC` child standing in for a Chromium child, and a
+            // `STATIC` window standing in for the pin's own.
             let viewer = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 VIEWER_CLASS,
@@ -3178,7 +3127,7 @@ mod tests {
             )
             .expect("a window of the pin's own");
 
-            // A desktop with no viewer up claims nothing, whatever the window is.
+            // No live owner published: neither window is a document's.
             publish_the_live_owners(Vec::new());
             assert!(
                 !a_documents_window(viewer),
@@ -3213,8 +3162,9 @@ mod tests {
         }
     }
 
-    /// The notch a viewer is handed is the message Windows would have made: the delta in the high
-    /// word of `wParam`, and the point in screen coordinates in `lParam`.
+    /// Notch packing: `a_notch_wparam` puts signed `notches * WHEEL_DELTA` in the high word
+    /// (`>> 16` as `i16`); `a_notch_lparam` puts `point.x` in the low word and `point.y` in the high
+    /// word (screen point).
     #[test]
     fn a_notch_carries_its_delta_and_the_point_it_was_turned_at() {
         let point = POINT { x: 300, y: 200 };
@@ -3233,8 +3183,9 @@ mod tests {
         assert_eq!((packed >> 16) as i16, 200);
     }
 
-    /// **Once shutdown has begun a late open starts no thread and records no ask.** The latch
-    /// is set before the engine lock is taken, so an open that raced it sees it and refuses.
+    /// Shutdown latch: with `SHUTTING_DOWN` set, `open` returns `false`, spawns no viewer thread and
+    /// records no ask. `shutdown` sets the latch before taking `ENGINE`, so an open racing it sees
+    /// the latch (also re-checked under the `ENGINE` lock) and refuses.
     #[test]
     fn a_shutdown_latch_stops_a_late_open() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -3271,8 +3222,8 @@ mod tests {
         assert!(!shutting_down());
     }
 
-    /// A resume release clears the asks and leaves the engine able to begin again: it must not
-    /// latch the run shut the way `shutdown` does.
+    /// `release` clears `ASKED` and leaves `SHUTTING_DOWN` unset and `ENGINE` `None` (no thread
+    /// started from nothing); unlike `shutdown`, it does not latch the run shut.
     #[test]
     fn a_release_clears_the_asks_without_latching_shutdown() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();

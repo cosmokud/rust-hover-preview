@@ -16,10 +16,12 @@ use crate::app::engine_processes;
 use crate::config::config::TransparentBackground;
 use crate::engines::webview_host::{self, Area};
 
-/// The window the engine draws into: a popup of its own, topmost, tool-windowed and
-/// refusing activation to begin with. The refusal is put on here rather than answered here
-/// alone because it is the style that makes a click refuse as well, and it comes off for the
-/// one document that runs (see `ex_style_for`).
+/// Create the engine's host popup (`webview_host::create_host_window`: `WS_POPUP`, no
+/// `WS_VISIBLE`, hidden until shown) with `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`,
+/// class `WEBVIEW_CLASS`, 1x1 at (0,0), no owner.
+/// CONTRACT: `WS_EX_NOACTIVATE` here is only the initial refusal; `Host::put_the_page_style` in
+/// `src/engines/webview_preview/host.rs` recomputes the ex-style per document via `ex_style_for`
+/// (off for a running HTML page, on otherwise).
 pub(super) fn create_host_window() -> Option<HWND> {
     webview_host::create_host_window(
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -40,10 +42,10 @@ pub(super) fn register_class() {
     webview_host::register_host_class(&REGISTERED, WEBVIEW_CLASS, Some(window_proc));
 }
 
-/// A preview never takes the keyboard by itself: the pointer may be over it, but what is
-/// being worked in is Explorer — unless the thing on screen is a page that runs, which is
-/// the one document whose whole reading is a script answering keys, and a page that is
-/// never activated is a page nothing can be typed into (see `mouse_activate_answers`).
+/// Host window procedure: answers `WM_MOUSEACTIVATE` with
+/// `mouse_activate_answers(RUNNING_DOCUMENT)` (Acquire), everything else to `DefWindowProcW`.
+/// `RUNNING_DOCUMENT` is stored as `page_runs(path)` by `Host::show`
+/// (`src/engines/webview_preview/host.rs`); only a running HTML page may be activated on click.
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -57,16 +59,12 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-/// What a click into the engine's window is answered with, given what the window is showing.
-///
-/// Two answers, because a preview is two things. A document and a specimen are looked at, and
-/// the pointer being over one of them says nothing about the user having left the window they
-/// are working in, so a click is refused activation and the caret stays where it was. A page
-/// of HTML that runs is interacted with, and a click that refused to activate it would leave
-/// a page on screen that no key could reach, which is a page the user is looking at a picture
-/// of. So the one document that is a program rather than a picture takes the keyboard, and it
-/// takes it only on a click — showing it is still `SW_SHOWNOACTIVATE`, so a hover never
-/// steals the caret from what the hand is on.
+/// `WM_MOUSEACTIVATE` answer for the engine window given `runs` (a running HTML page).
+/// CONTRACT: `MA_ACTIVATE` (1) when `runs`, else `MA_NOACTIVATE` (3).
+/// WHY: a looked-at document/specimen never takes focus on click (the caret stays in Explorer);
+/// a running HTML page is a program and must be reachable by keyboard. Showing never activates
+/// either way: `WebView2Host::show_window` (`src/engines/webview_host.rs`) uses
+/// `SW_SHOWNOACTIVATE`.
 pub(super) fn mouse_activate_answers(runs: bool) -> LRESULT {
     const MA_ACTIVATE: LRESULT = LRESULT(1);
     const MA_NOACTIVATE: LRESULT = LRESULT(3);
@@ -78,23 +76,19 @@ pub(super) fn mouse_activate_answers(runs: bool) -> LRESULT {
     }
 }
 
-/// The window's extended style as it is for a document that runs, or for one that is only
-/// looked at: `WS_EX_NOACTIVATE` off for the first and on for the second.
-///
-/// The style is the standing part of the refusal — a window that carries it cannot be
-/// activated by anything, the click included, which is why it has to come off before
-/// `WM_MOUSEACTIVATE` can answer `MA_ACTIVATE` for a page that runs. Nothing else in the
-/// style is touched: the window stays a tool window so it is nothing in the taskbar or on
-/// the alt-tab, and stays topmost, since it is a preview the pointer is on top of. A style
-/// that has come off for a page is put back for the next document, which is not one — so the
-/// refusal is the default and the allowance is the exception made and taken away again.
-///
-/// **`source` is the pin's picture in a window that is nobody's window of the desktop's**, and
-/// it is the film road's own pair instead (see `pin_film_thumbnail::source_ex_style`):
-/// `WS_EX_LAYERED` at one part in 255 is a window that keeps drawing — and so keeps being a
-/// thumbnail — while nothing of it reaches the screen, and `WS_EX_TRANSPARENT` is a press
-/// falling through it to the pin whose band it fills. It is never a page that runs: that one
-/// is clicked into, and a click into a window no hand can reach is a page nobody can use.
+/// Extended style for the document on screen: `WS_EX_NOACTIVATE` removed when `runs`, set
+/// otherwise; `WS_EX_LAYERED | WS_EX_TRANSPARENT` added when `source` (the pin's thumbnail
+/// picture), removed otherwise. All other bits are left untouched (`WS_EX_TOOLWINDOW` /
+/// `WS_EX_TOPMOST` from `create_host_window` stay).
+/// WHY: `WS_EX_NOACTIVATE` refuses activation by anything, clicks included, so it must be off
+/// for a running page before `WM_MOUSEACTIVATE` can answer `MA_ACTIVATE`. Re-applied on every
+/// show and placement (`Host::put_the_page_style`, `src/engines/webview_preview/host.rs`), so the
+/// allowance is removed again for the next looked-at document.
+/// CONTRACT: `source` is never a running page (`Host::the_page_is_a_source`:
+/// `pinned() && !page_runs(path)`). `WS_EX_LAYERED` at alpha `SOURCE_ALPHA` keeps the Shell
+/// drawing the thumbnail while nothing reaches the screen; `WS_EX_TRANSPARENT` lets presses fall
+/// through to the pin. XREF: the film road's pair is
+/// `src/ui/preview_window/pin_film_thumbnail.rs::source_ex_style`.
 pub(super) fn ex_style_for(style: isize, runs: bool, source: bool) -> isize {
     let noactivate = WS_EX_NOACTIVATE.0 as isize;
     let invisible = WS_EX_LAYERED.0 as isize | WS_EX_TRANSPARENT.0 as isize;
@@ -112,25 +106,22 @@ pub(super) fn ex_style_for(style: isize, runs: bool, source: bool) -> isize {
     }
 }
 
-/// The alpha a source is composited at, one part in 255: a window the Shell draws the pin's picture from
-/// while nothing of it reaches the screen itself (see `ex_style_for`, and
-/// `pin_film_thumbnail::INVISIBLE_ALPHA`, which is the same number for the same reason).
+/// Alpha a pin's source window is composited at (`SetLayeredWindowAttributes` in
+/// `Host::put_the_page_style`, `src/engines/webview_preview/host.rs`).
+/// UNIT: 1 of 255 — lowest nonzero alpha; keeps the Shell drawing the thumbnail while nothing of
+/// the window reaches the screen. Same value for the same reason as
+/// `src/ui/preview_window/pin_film_thumbnail.rs::INVISIBLE_ALPHA`.
 pub(super) const SOURCE_ALPHA: u8 = 1;
 
-/// The folder the engine keeps its own state in — under the local profile, because a
-/// browser profile is not something to synchronize between machines.
-///
-/// One folder is one browser at a time, and that is the whole reason this is a folder
-/// *per run* rather than one folder for the app. An environment pointed at a folder
-/// another browser is already holding is answered with `ERROR_INVALID_STATE` when it
-/// asks for its controller, and the browser that holds it may be one left behind by a
-/// run that ended badly — a zombie whose app is gone and which holds the folder for as
-/// long as it lives, which can be indefinitely. A run that keeps its state in a folder
-/// of its own cannot be blocked by any of that: the worst a leftover can do is take up
-/// space, and the next start clears it away.
-///
-/// `RHP_WEBVIEW_PROFILE` names a folder for one run of the probes, so that a probe can
-/// run beside a running app without either of them noticing the other.
+/// Per-run WebView2 user data folder: `profile_root()/<std::process::id()>`, or the folder named
+/// by `RHP_WEBVIEW_PROFILE` when set (probes run beside a live app without sharing its folder).
+/// WHY per run: one user data folder supports one browser at a time; pointing a second
+/// environment at a folder a live browser holds fails (WebView2 `ERROR_INVALID_STATE`), and the
+/// holder can be a zombie browser left by a crashed run, alive indefinitely. A per-run folder
+/// cannot be blocked by any earlier browser; a leftover only costs disk space and is swept at the
+/// next start (`clear_stale_profiles`).
+/// CONTRACT: under the local profile (`profile_root`: portable `data_root()/webview` or
+/// `data_local_dir()/rust-hover-preview/webview`), never roamed.
 pub(super) fn user_data_folder() -> PathBuf {
     if let Some(folder) = std::env::var_os("RHP_WEBVIEW_PROFILE") {
         return PathBuf::from(folder);
@@ -139,30 +130,30 @@ pub(super) fn user_data_folder() -> PathBuf {
     profile_root().join(std::process::id().to_string())
 }
 
-/// The runs that left a profile folder behind.
-///
-/// Every folder under the browser's profile root is named for the run that made it,
-/// so a folder that is not this run's names a run whose browser may still be holding
-/// it — which is what reaches a browser left by a version of this app that wrote no
-/// record of it. Read at startup, before this run has a folder of its own.
+/// Run pids that left a folder under `profile_root()`, via `engine_processes::stale_run_pids`:
+/// leading number of each folder name (`<pid>`, `<pid>-pin-<n>`), own pid excluded, unparsable
+/// names ignored, sorted + deduped.
+/// Caller: `src/main.rs` startup sweep -> `engine_processes::end_browsers_started_by(pid)` (ends
+/// browser children only when the run is not confirmed live). Reaches browsers left by a version
+/// that wrote no state record; called before this run creates any profile folder.
 pub(crate) fn stale_profile_pids() -> Vec<u32> {
     engine_processes::stale_run_pids(&profile_root())
 }
 
-/// The folder a *pin's* PDF viewer keeps its state in: a folder of its own under the run's own
-/// root, because one folder is one browser at a time and the hover engine already holds the run's
-/// (see `user_data_folder`). It is named for the run it belongs to, so the sweep that ends a crashed
-/// run's browsers and clears its folders reaches it by the same road (`app::engine_processes::stale_run_pids`,
-/// `clear_stale_profiles`).
+/// Profile folder for a pin's PDF viewer instance: `profile_root()/<pid>-pin-<instance>`.
+/// WHY its own folder: one folder is one browser at a time, and the hover engine already holds
+/// `<pid>` (`user_data_folder`); `src/engines/pdf_viewer.rs` creates one per viewer instance.
+/// CONTRACT: leading `<pid>` before `-` is the run pid, so `stale_profile_pids` /
+/// `clear_stale_profiles_in` sweep it on the same terms as `<pid>`.
 pub(crate) fn a_pins_profile_folder(instance: u32) -> PathBuf {
     profile_root().join(format!("{}-pin-{instance}", std::process::id()))
 }
 
-/// The folder the per-run folders live in.
-///
-/// A test build keeps its runs' folders in one of the tests' own, never the machine's:
-/// the root a run of the app somebody is actually running holds its profiles in, which
-/// its next start clears and this one must not write into.
+/// Root of all per-run profile folders.
+/// CONTRACT: `#[cfg(test)]` builds use `test_folder()` (per-test-process temp dir), never the
+/// machine's real root; non-test builds use `crate::paths::data_root()/webview` when a portable
+/// `.portable` marker exists beside the exe, else
+/// `BaseDirs::data_local_dir()/rust-hover-preview/webview`, else `std::env::temp_dir()`.
 fn profile_root() -> PathBuf {
     #[cfg(test)]
     {
@@ -182,8 +173,8 @@ fn profile_root() -> PathBuf {
     }
 }
 
-/// Where a test build keeps its profiles while a test does not name a folder of its
-/// own: one folder of the tests' own, never the machine's.
+/// Per-test-process profile root: `<temp>/rust-hover-preview-tests-<pid>/webview`; never the
+/// machine's real root.
 #[cfg(test)]
 fn test_folder() -> PathBuf {
     std::env::temp_dir()
@@ -191,14 +182,13 @@ fn test_folder() -> PathBuf {
         .join("webview")
 }
 
-/// Clear away the folders earlier runs left, which nothing is using any more.
-///
-/// **A folder whose run is still alive is left alone, whatever its pid is.** A viewer process of
-/// this same run — the one that has just started beside this tray — keeps its profile under its
-/// own pid, and a sweep that skipped only the tray's own pid would delete a live viewer's browser
-/// state out from under it. A folder a browser is still holding is left where it is as well: it
-/// cannot be removed while it is open. What is left is taken by the next start, once whatever
-/// held it is gone. Called once, before anything can create a folder of this run's own.
+/// Startup sweep of dead runs' profile folders under `profile_root()`, using
+/// `engine_processes::is_running` as the liveness answer.
+/// Caller: `src/main.rs` housekeeping thread, started after `app::viewer::begin_the_viewer()` so
+/// a newly begun viewer's folder (its own pid) reads live and is skipped.
+/// GOTCHA: never removes a folder named for a live pid, even when that pid is not this tray's —
+/// a viewer process keeps its profile under its own pid. A folder still locked by a browser fails
+/// to remove and the error is ignored (`let _ = remove_dir_all`), left for the next start.
 pub(crate) fn clear_stale_profiles() {
     clear_stale_profiles_in(
         &profile_root(),
@@ -207,7 +197,11 @@ pub(crate) fn clear_stale_profiles() {
     );
 }
 
-/// The sweep above over one root and one answer for whether a pid is alive.
+/// `clear_stale_profiles` over one root and liveness predicate (testable).
+/// ORDER per entry: skip names `== own_pid` or starting `own_pid-` (this run's own folders:
+/// `<pid>` and `<pid>-pin-<n>`); else parse the leading `-`-separated number as a run pid and
+/// skip when `is_alive(pid)`; every other directory (including unparsable names) is removed.
+/// Non-directories are never touched.
 fn clear_stale_profiles_in(root: &Path, own_pid: u32, is_alive: impl Fn(u32) -> bool) {
     let ours = own_pid.to_string();
 
@@ -216,16 +210,16 @@ fn clear_stale_profiles_in(root: &Path, own_pid: u32, is_alive: impl Fn(u32) -> 
     };
 
     for entry in entries.flatten() {
-        // This run's own folders are its own however they are suffixed: `1234` is the hover engine's
-        // and `1234-pin-0` is a pin's viewer's (see `a_pins_profile_folder`).
+        // This run's own folders, whatever the suffix: `<pid>` is the hover engine's,
+        // `<pid>-pin-<n>` is a pin viewer's (`a_pins_profile_folder`).
         let name = entry.file_name().to_string_lossy().to_string();
 
         if name == ours || name.starts_with(&format!("{ours}-")) {
             continue;
         }
 
-        // Folder names begin with the run that made them; a run whose process is still alive is
-        // not this sweep's to clear.
+        // Leading number before `-` is the run pid; a live process's folder is not this sweep's to
+        // clear (includes a viewer process of this run, which has its own pid).
         if let Some(pid) = name
             .split('-')
             .next()
@@ -242,17 +236,19 @@ fn clear_stale_profiles_in(root: &Path, own_pid: u32, is_alive: impl Fn(u32) -> 
     }
 }
 
-/// Remove the profile folders of the process `pid` — `<pid>` and every `<pid>-pin*` — inside the
-/// profiles root and nowhere else.
-///
-/// A browser that is still holding a folder keeps it locked, and that failure is ignored: the
-/// folder is a cache that the next start's `clear_stale_profiles` may take once the browser is
-/// gone. Called after `end_our_browsers` at shutdown and after a dead viewer is reaped.
+/// Remove profile folders of process `pid` inside `profile_root()` and nowhere else: `<pid>` and
+/// every `<pid>-pin*` (`remove_profile_for_pid_in`).
+/// CONTRACT: a folder a browser still holds is locked on Windows; the removal error is ignored —
+/// it is a cache the next start's `clear_stale_profiles` may take once the browser is gone.
+/// Callers: `src/engines/webview_preview/pages.rs::shutdown` and
+/// `src/engines/pdf_viewer.rs::shutdown` (after `engine_processes::end_our_browsers`), and
+/// `src/app/viewer.rs::reap_the_dead_viewer` (after `reap_run` + `end_browsers_started_by_run`).
 pub(crate) fn remove_profile_for_pid(pid: u32) {
     remove_profile_for_pid_in(&profile_root(), pid);
 }
 
-/// The removal above over one root.
+/// `remove_profile_for_pid` over one root; `pid == 0` is a no-op (removes nothing); removes only
+/// directories named `<pid>` or starting `<pid>-pin` (not `1234-other`, not `12345`).
 fn remove_profile_for_pid_in(root: &Path, pid: u32) {
     if pid == 0 {
         return;
@@ -276,20 +272,21 @@ fn remove_profile_for_pid_in(root: &Path, pid: u32) {
     }
 }
 
-/// How long the engine may take to be had at all — the environment and the controller
-/// together — before the attempt is read as one that will not answer.
+/// Bound on one engine creation attempt (`Host::create` in
+/// `src/engines/webview_preview/host.rs`): one deadline covers environment creation and all
+/// controller retries (`create_environment_and_new_browsers`, `create_controller`).
+/// UNIT: seconds (20). WHY one shared deadline: a silent runtime spends it once rather than
+/// getting a fresh timeout per retry.
 pub(super) const HOST_CREATION_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) use crate::engines::webview_host::{create_controller, file_url, remaining, wide};
 
-/// The browser's own furniture, all of it taken away: the context menu, the tools, the zoom,
-/// the status bar, the web messages a page could reach this app's threads through, and the
-/// accelerator keys a browser answers for itself — a find bar, a print dialog — which belong
-/// to no preview.
-///
-/// None of these says anything about the document. Whether it runs is not decided here, and
-/// that is the one setting of the browser's that is not the same for every document this
-/// engine is given (see `set_scripts`).
+/// Strip WebView2 browser UI and page-to-app channels from `webview`: default context menus,
+/// DevTools, zoom control, status bar, web messages (`SetIsWebMessageEnabled(false)`), and
+/// browser accelerator keys (`ICoreWebView2Settings3::SetAreBrowserAcceleratorKeysEnabled(false)`,
+/// e.g. find bar/print dialog).
+/// CONTRACT: script execution is the one document-dependent setting and is not set here; it is
+/// set per navigation via `set_scripts`. Errors from each setter are ignored.
 pub(super) fn configure(webview: &ICoreWebView2) {
     unsafe {
         if let Ok(settings) = webview.Settings() {
@@ -300,8 +297,6 @@ pub(super) fn configure(webview: &ICoreWebView2) {
             let _ = settings.SetIsWebMessageEnabled(false);
         }
 
-        // The keys a browser answers for itself — a find bar, a print dialog — belong
-        // to no preview.
         if let Ok(settings3) = webview.Settings().and_then(|settings| {
             settings.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3>()
         }) {
@@ -310,23 +305,24 @@ pub(super) fn configure(webview: &ICoreWebView2) {
     }
 }
 
-/// Whether the engine is to run the code in the document it is pointed at: the one setting of
-/// the browser's that is a property of the document in it rather than of the engine, and so is
-/// made as the document is pointed at (see `Host::navigate`).
+/// Enable or disable script execution in `webview` (`SetIsScriptEnabled`).
+/// CONTRACT: must run before `Navigate`; `Host::navigate`
+/// (`src/engines/webview_preview/host.rs`) sets `page_runs(path)` right before navigating because
+/// the document is read as it loads.
+/// WHY per document: it is the one browser setting that is a property of the document (running
+/// HTML page vs looked-at SVG/font picture), not of the engine.
 pub(super) fn set_scripts(webview: &ICoreWebView2, on: bool) {
     if let Ok(settings) = unsafe { webview.Settings() } {
         let _ = unsafe { settings.SetIsScriptEnabled(on) };
     }
 }
 
-/// A file's version: when it was last written, in milliseconds since the epoch, and
-/// nothing at all when that cannot be read.
-///
-/// It goes into the URL the document is drawn by, so an edited file is a different URL
-/// and the browser's cache cannot answer a hover with the document as it was. A version
-/// that cannot be read is a URL a hover shares with the previous one, which is no worse
-/// than not asking: what comes back is the cache's copy of a document that has not been
-/// changed as far as this app can tell.
+/// `path`'s modification time as milliseconds since the Unix epoch, or `0` when metadata/mtime is
+/// unreadable.
+/// WHY: embedded in the page URL (`?v=<version>`; `pages.rs::write_page`, `frame_html`,
+/// `html_page`) so an edited file is a different URL and the browser cache cannot answer with
+/// the old document; `0` is cached like any other unchanged version.
+/// UNIT: milliseconds since `UNIX_EPOCH`, `u64`; `0` sentinel for unreadable.
 pub(super) fn file_version(path: &Path) -> u64 {
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())
@@ -336,8 +332,11 @@ pub(super) fn file_version(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// The engine's background, which is what the preview's own backdrop setting means to a
-/// window that composites for itself.
+/// Map `TransparentBackground` to the controller's `COREWEBVIEW2_COLOR` (`SetDefaultBackgroundColor`
+/// in `Host::show`, `src/engines/webview_preview/host.rs`).
+/// UNIT: RGBA bytes; transparent `A=0`; black/white opaque; checkerboard `A=255, R=G=B=184` (184
+/// is the average of the page's `#e0e0e0` / `#909090` squares), standing behind the page until
+/// `src/engines/webview_preview/pages.rs::frame_page` paints the squares.
 pub(super) fn background_color(background: TransparentBackground) -> COREWEBVIEW2_COLOR {
     match background {
         TransparentBackground::Transparent => COREWEBVIEW2_COLOR {
@@ -358,11 +357,9 @@ pub(super) fn background_color(background: TransparentBackground) -> COREWEBVIEW
             G: 255,
             B: 255,
         },
-        // A checkerboard is the one backdrop the engine cannot be given: it is drawn by
-        // whatever composites the frame, and this window composites its own. The page
-        // paints it instead — see `frame_page` — so what this colour is is what stands
-        // behind the page until it has been drawn: mid grey, which is what the squares
-        // average to.
+        // Checkerboard is the one backdrop the controller cannot be given (it takes one colour);
+        // the page paints the squares (`pages.rs::frame_page`), so mid grey 184 stands behind
+        // them until painted — average of `#e0e0e0` and `#909090`.
         TransparentBackground::Checkerboard => COREWEBVIEW2_COLOR {
             A: 255,
             R: 184,
@@ -385,8 +382,8 @@ mod profile_tests {
         root
     }
 
-    /// A folder whose run is still alive is never removed by a startup sweep, whoever that run
-    /// is; a folder whose run is gone is.
+    /// Startup sweep (`clear_stale_profiles_in`): folders named for a live pid are kept, including
+    /// live pids other than `own_pid` and their `-pin-*` folders; a dead pid's folder is removed.
     #[test]
     fn clear_stale_profiles_leaves_every_live_pid_alone() {
         let root = a_root("clear-stale");
@@ -406,7 +403,8 @@ mod profile_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Removing one pid's profiles touches only `<pid>` and `<pid>-pin*` inside the root.
+    /// `remove_profile_for_pid_in` removes only `<pid>` and `<pid>-pin*` under the root: another
+    /// suffix (`1234-other`), a longer pid (`12345`), other pids, and `pid == 0` are untouched.
     #[test]
     fn remove_profile_for_pid_is_scoped_to_that_pid_and_its_pin_profiles() {
         let root = a_root("remove-for-pid");

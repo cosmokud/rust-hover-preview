@@ -36,21 +36,36 @@ use crate::formats::font_formats;
 use crate::formats::text_formats;
 use crate::readers::font_preview;
 
-/// Everything one engine is: the shared host surface, the environment, and domain state.
+/// One hover engine instance: the shared `WebView2Host` surface, the WebView2 environment, and
+/// the held-document state.
 pub(super) struct Host {
     surface: WebView2Host,
     environment: ICoreWebView2Environment,
+    /// Held document `(path, background, face)`: set only on `Arrival::Arrived` in `show`; cleared
+    /// on superseded/failed/timed-out navigation and in `close`.
     current: Option<(PathBuf, TransparentBackground, usize)>,
+    /// Last box asked for (`PlacementSync`): `record` reports whether the size changed, which
+    /// decides the resize-only `SetBounds` in `place`.
     placement: PlacementSync,
+    /// Whether the last `put_window` placed the window as the pin's source (layered, click-through,
+    /// bottom of z-order; size never changed again); `place` skips `SetBounds` while true.
     a_source: bool,
-    /// Every browser process this attempt started, recorded and owned by this host.
+    /// Browser PIDs spawned by this host's creation attempt (recorded in `engine_processes` by
+    /// `SpawnedBrowsers::new`): ended by `Host::drop` via `end_browsers`, or early by `close` when
+    /// `hung`.
     browser_pids: Vec<u32>,
+    /// Set by `show` on `Arrival::TimedOut`; `is_hung` is read by `engine_thread`
+    /// (`src/engines/webview_preview/engine.rs::engine_thread`) to close this host.
     hung: bool,
+    /// True only when `TrySuspendCompleted` answered success in `suspend`; cleared in `wake` before
+    /// `Resume`. A refused or timed-out suspend leaves it false so the next `hide` retries.
     suspended: bool,
 }
 
-/// Destroys the host window when an attempt to create a `Host` returns early before the
-/// `WebView2Host` owns it.
+/// RAII guard for a `Host::create` attempt's host HWND: `Drop` calls `DestroyWindow` while armed,
+/// i.e. on an early `?` return (environment/controller/`CoreWebView2`) before `WebView2Host::new`
+/// takes ownership. Disarmed right after `WebView2Host::new`; `WebView2Host::close` destroys the
+/// HWND from then on.
 struct PendingHostWindow {
     hwnd: HWND,
     armed: bool,
@@ -61,6 +76,7 @@ impl PendingHostWindow {
         Self { hwnd, armed: true }
     }
 
+    /// Hand HWND ownership to `WebView2Host`; `WebView2Host::close` destroys it from now on.
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -68,6 +84,7 @@ impl PendingHostWindow {
 
 impl Drop for PendingHostWindow {
     fn drop(&mut self) {
+        // Only an attempt that never disarmed still owns its window here.
         if self.armed {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -76,8 +93,11 @@ impl Drop for PendingHostWindow {
     }
 }
 
-/// Ends the browser processes one failed creation attempt spawned: a browser started during an
-/// attempt that returned nothing would otherwise outlive the engine it was started for.
+/// Drain `pids`: still-running processes are ended with `engine_processes::terminate_owned`, dead
+/// ones forgotten with `engine_processes::forget`.
+/// WHY: a browser spawned by a failed creation attempt, or one that outlived its controller, would
+/// otherwise outlive the engine/app it was started for (ending the browser ends its own
+/// children). Callers: `SpawnedBrowsers::drop`, `Host::close` (hung hosts only), `Host::drop`.
 fn end_browsers(pids: &mut Vec<u32>) {
     for pid in pids.drain(..) {
         if engine_processes::is_running(pid) {
@@ -88,7 +108,9 @@ fn end_browsers(pids: &mut Vec<u32>) {
     }
 }
 
-/// Records the browser PIDs a `Host` attempt spawned and ends them if the attempt returns early.
+/// Owns the browser PIDs a `Host::create` attempt spawned: `new` calls
+/// `engine_processes::record(BROWSER_IMAGE, pid)` for each; `take` hands them to the `Host`;
+/// `Drop` calls `end_browsers` on whatever remains (early return before `take`).
 struct SpawnedBrowsers {
     pids: Vec<u32>,
 }
@@ -117,6 +139,13 @@ impl Drop for SpawnedBrowsers {
 }
 
 impl Host {
+    /// Create a host: register the window class, create the hidden host HWND, then within one
+    /// `HOST_CREATION_TIMEOUT` deadline create the WebView2 environment
+    /// (`create_environment_and_new_browsers`: `ENVIRONMENT_CREATION` lock shared with the PDF
+    /// viewer), create the controller (retries below), obtain `CoreWebView2`, apply
+    /// `environment::configure`, and publish `LAST_TIMINGS`/`HOST_HWND`/`BROWSER_PID`.
+    /// CONTRACT: `None` on any failure; `PendingHostWindow`/`SpawnedBrowsers` clean up the window
+    /// and spawned browsers on early return. `trace` writes only when `RHP_WEBVIEW_TRACE` is set.
     pub(super) fn create() -> Option<Self> {
         register_class();
 
@@ -132,14 +161,16 @@ impl Host {
         let hwnd = window?;
         let mut window_guard = PendingHostWindow::new(hwnd);
 
-        // One deadline for the whole attempt at having an engine: what is waited on is the
-        // runtime answering at all, and one that has not answered by then is not going to
-        // (see `HOST_CREATION_TIMEOUT`).
+        // Single deadline for the whole creation attempt
+        // (`src/engines/webview_preview/environment.rs::HOST_CREATION_TIMEOUT`, 20 s from now):
+        // `create_environment_and_new_browsers` and every `create_controller` call bound their
+        // async wait by `remaining(deadline)`; a runtime that has not answered by then is absent.
         let deadline = Instant::now() + HOST_CREATION_TIMEOUT;
 
-        // What the browser is running as before this engine is begun, and the new PIDs it starts
-        // during environment creation, are taken under the process-wide creation lock so a PDF
-        // pin's browser starting beside this one cannot be attributed to either engine wrongly.
+        // ORDER: `create_environment_and_new_browsers` snapshots existing browser child PIDs,
+        // creates the environment, and diffs new PIDs under the process-wide
+        // `ENVIRONMENT_CREATION` lock (`src/engines/webview_host.rs`), so a PDF pin's browser
+        // (`src/engines/pdf_viewer.rs`) starting beside this one cannot be attributed wrongly.
         let started = Instant::now();
         let (environment, spawned_browsers) =
             create_environment_and_new_browsers(&folder, deadline, BROWSER_ARGUMENTS);
@@ -153,18 +184,13 @@ impl Host {
         let environment_ms = started.elapsed().as_millis() as u64;
 
         let started = Instant::now();
-        // A controller is refused while the folder this engine keeps its state in is
-        // held by another browser — which is what a browser left behind by an earlier
-        // run looks like, and it is usually gone within a moment. Asking again a few
-        // times is worth more than the wait it costs the engine's own thread, and the
-        // caller falls back to this app's reader if even that comes to nothing. A
-        // browser that is *silent* rather than refusing spends the deadline of the
-        // attempt instead of being asked again on a fresh clock, which is why the
-        // deadline is one of its own and not a per-call timeout.
-        //
-        // The first ask is made whatever the deadline says, since `create_controller` is
-        // what spends it; the ones after it are put off a quarter of a second further
-        // each time, and never past the end of the attempt, up to four asks.
+        // A controller is refused with `ERROR_INVALID_STATE` while another browser holds this
+        // run's profile folder (`environment::user_data_folder`; usually a leftover from an
+        // earlier run, gone shortly). Up to 4 asks total: the first immediately (it is
+        // `create_controller` that spends the deadline), retries after `250 * asked` ms sleeps
+        // (250/500/750 ms), each capped at `remaining(deadline)`. A silent browser consumes the
+        // shared deadline instead of getting a fresh per-call clock, so retries stop at the same
+        // point; if all fail, `engine_thread` calls `note_failure` and stands the engine down.
         let mut controller = create_controller(environment.clone(), hwnd, deadline);
         let mut asked = 1;
 
@@ -194,11 +220,11 @@ impl Host {
         };
         configure(&webview);
 
-        // The browser is the runtime's, but the process is this app's: the loader
-        // started it here, which is what makes it findable by its parent, and what it
-        // is put in the job and written down for is the same thing the Office engines
-        // are — a process that must not outlive the app that started it, however the
-        // app ends.
+        // The WebView2 loader starts the browser as a child of this process
+        // (`processes_named_by_parent`), so it is attributed to this host and recorded in
+        // `engine_processes` by `SpawnedBrowsers::new` (kill-on-close job + persisted run state)
+        // like the Office engines. GOTCHA: it must not outlive the app however the app ends.
+        // `BROWSER_PID` below publishes the first PID for hit tests.
         let browser_pid = spawned_browsers.first();
         let browser_pids = spawned_browsers.take();
         trace(&format!("host: browser {browser_pid}"));
@@ -227,34 +253,36 @@ impl Host {
             suspended: false,
         };
 
-        // The window a hit test compares against, for the preview loop and the Explorer
-        // hook: it is the window a document is drawn in, so it is the one the pointer
-        // touches when it is taken onto a document's preview.
+        // Publish the HWND (`api::HOST_HWND` aliases the cross-process seam fact
+        // `src/app/seam.rs::ENGINE_HWND`): hit tests compare it with the window under the pointer
+        // and its children (`src/ui/preview_window/pin_drag.rs::engine_window_is_at`).
+        // `BROWSER_PID` covers browser-owned windows outside the HWND tree. Both are cleared to 0
+        // in `close`/`Drop`.
         HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
         BROWSER_PID.store(browser_pid, Ordering::Release);
 
         Some(host)
     }
 
-    /// Draw the document this want names in the box it asks for, or move the window to it
-    /// where the engine already holds that document.
+    /// Draw the document `wanted` names in its box, or move the window to that box when `current`
+    /// already holds the same `(path, background, face)`.
     ///
-    /// A file the engine is not already holding, or one whose backdrop or face has changed,
-    /// is navigated to *before* the window is put up: a window shown first would be the file
-    /// before it, and what is on screen a moment ago belongs to another hover. What the
-    /// navigation ends with is the whole of what happens next — the four ways it can end are
-    /// [`Arrival`], and three of them put nothing up at all:
+    /// A document not held — or one whose backdrop or face changed — is navigated to before the
+    /// window is put up (`wake` -> controller background + initial bounds -> `navigate`); a window
+    /// shown first would still hold the previous file. The four `Arrival` outcomes:
     ///
-    /// - the page arrived, and the window is put up in the box the *newest* want asks for,
-    ///   which is where a wait that followed the pointer ended up rather than where it
-    ///   started;
-    /// - a newer want took this one's place while the page was on its way: a file the
-    ///   pointer has left is not shown, and the window comes down, because what the window
-    ///   holds is the file before it and the loop is waiting for another one;
-    /// - the page could not be written or the engine would not navigate: the engine is fine
-    ///   and the hover waiting on this one has nothing left to wait for;
-    /// - the browser never answered at all, which is the one that leaves the engine unfit to
-    ///   be handed the next document (see `NAVIGATION_TIMEOUT`).
+    /// - `Arrived`: timings recorded, `current` updated; the window is put up in the newest box
+    ///   for this generation (`wanted_area`, updated in place by `pages::wanted_here` while the
+    ///   pointer moves) — where a wait that followed the pointer ended, not where it started;
+    /// - `Superseded`: a newer want displaced this one; nothing of the navigated page goes on
+    ///   screen, `current` is cleared (the page file just written may have overwritten the held
+    ///   document's), and this returns without touching visibility — the window keeps whatever it
+    ///   showed until a `Hide` or the next `Arrived` show replaces it;
+    /// - `Failed`: page not written, `register_navigation_completed` failed, `Navigate` failed, or
+    ///   the message queue is gone; the engine stays usable and `note_document_failed` ends the
+    ///   pending wait;
+    /// - `TimedOut`: the browser stopped answering (`NAVIGATION_TIMEOUT`, 15 s); `hung` is set so
+    ///   `engine_thread` drops this host, `current` cleared, pending wait ended.
     pub(super) fn show(&mut self, wanted: &Wanted) {
         let Wanted {
             generation,
@@ -264,29 +292,27 @@ impl Host {
         } = wanted;
         let (background, area) = (*background, *area);
 
-        // Which face of a collection a specimen of this file is drawn from, read here rather
-        // than inside the page: it is part of what the engine is holding, so a setting changed
-        // between two hovers of one file is a page to write and navigate to again. A file that
-        // is not a font is drawn from no face at all.
+        // Which face of a font collection the specimen is read at
+        // (`font_preview::configured_face`, `src/readers/font_preview/specimen.rs`; `0` for
+        // non-fonts). Part of the held-document key `(path, background, face)`, so a setting
+        // changed between two hovers of one file forces a re-navigation.
         let face = if font_formats::is_font_file(path) {
             font_preview::configured_face()
         } else {
             0
         };
 
-        // A browser that was told to stop when the last document was taken down is put back
-        // to work here: before anything is navigated to, and before the controller is told
-        // it is on screen, which is the order the runtime documents for a resume. Either of
-        // those two would wake it anyway — a `Navigate` resumes a suspended WebView, and so
-        // does making it visible — so nothing about the document turns on the order. The
-        // resume is made explicitly rather than left to either of them so that the state this
-        // app keeps is the state the browser is in, and the flag on `Host` cannot come to
-        // disagree with it (see `suspend`, `wake`).
+        // Resume a browser suspended by the last `hide` before anything navigates or becomes
+        // visible. ORDER: runtime-documented resume -> visible; `wake` also clears `suspended` so
+        // `Host` cannot disagree with the browser. GOTCHA: `Navigate` and `SetIsVisible(true)`
+        // each resume a suspended WebView anyway; the explicit resume exists for that state flag.
         self.wake();
 
         unsafe {
-            // The background is a setting of the controller rather than of the page,
-            // and it belongs to the interface that added it.
+            // `ICoreWebView2Controller2::SetDefaultBackgroundColor`
+            // (`environment::background_color`): controller-level colour, not page-level;
+            // `Checkerboard` is mid-grey behind the page-painted squares
+            // (`src/engines/webview_preview/environment.rs::background_color`).
             if let Ok(controller) = self
                 .surface
                 .controller()
@@ -295,21 +321,17 @@ impl Host {
                 let _ = controller.SetDefaultBackgroundColor(background_color(background));
             }
 
-            // The box the page is rendered in, set before it is navigated to: a document
-            // is drawn at this size, so what arrives is what the layout asked for rather
-            // than something drawn small and resized after the fact. It is set again
-            // below from the box the *newest* want asks for, which is where a wait that
-            // followed a moving hand ended up.
+            // ORDER: set controller bounds before `Navigate` so the document lays out at the
+            // target size instead of being drawn small and resized after; set again below from
+            // `wanted_area(generation)`. `WebView2Host::set_bounds` ignores x/y (client-relative).
             self.set_bounds(area);
         }
 
         if self.current.as_ref() != Some(&(path.clone(), background, face)) {
-            // What the window is holding is *kept* while the next document is on its way:
-            // a window taken down first would be a preview that vanishes and comes back,
-            // which is worse than the file before it standing there for the few
-            // milliseconds a navigation takes — and the file before it is one the pointer
-            // has left only if the hook has said so, which is a hide of its own that
-            // arrives here and takes the window down without waiting for this navigation.
+            // WHY the old page stays up during navigation: hiding first would make the preview
+            // vanish and come back. The previous document is left only when the hook's own `Hide`
+            // arrives (`src/engines/webview_preview/pages.rs::hide` -> `Host::hide`), which takes
+            // the window down without waiting for this navigation.
             let started = Instant::now();
             let arrival = self.navigate(path, background, face, *generation);
             trace(&format!(
@@ -327,24 +349,24 @@ impl Host {
                     self.current = Some((path.clone(), background, face));
                 }
                 Arrival::Superseded => {
-                    // Another want has taken this one's place, so what was navigated to is
-                    // a file the pointer has left: nothing of it goes on screen. What the
-                    // engine holds is nothing either — the page this navigation was made
-                    // against has been written over with another document's — so the next
-                    // want is navigated to rather than moved to.
+                    // Superseded: the newer want displaced this one; nothing of the navigated
+                    // page goes on screen. `current` is cleared because the page file this
+                    // navigation wrote may have overwritten the held document's (same
+                    // kind/backdrop filename), so the next want must navigate rather than move.
                     self.current = None;
                     return;
                 }
                 Arrival::Failed => {
+                    // Failed: engine still usable; `note_document_failed` ends the pending hover
+                    // wait (`FAILURE_NOTICE`, `api.rs::take_failure_notice`).
                     self.current = None;
                     note_document_failed();
                     return;
                 }
                 Arrival::TimedOut => {
-                    // A browser that never answered the navigation is not a browser to
-                    // hand the next document to: the hover waiting on this one is answered
-                    // with nothing, and the engine is let go of and begun again (see
-                    // `NAVIGATION_TIMEOUT` and `is_hung`).
+                    // TimedOut: browser stopped answering (`NAVIGATION_TIMEOUT`, 15 s). Mark
+                    // `hung` so `engine_thread` closes this host and the next document creates a
+                    // fresh one; end the waiting hover with nothing (`note_document_failed`).
                     self.hung = true;
                     self.current = None;
                     note_document_failed();
@@ -353,31 +375,31 @@ impl Host {
             }
         }
 
-        // The box the *newest* want asks for, which is the one the wait has ended up in:
-        // a wait that followed a moving pointer keeps following it, and a document that
-        // takes a moment to be drawn lands where the hand is rather than where it was.
+        // Prefer the newest box for this generation (`wanted_area`; `pages::wanted_here`
+        // updates it in place while the pointer moves) so a slow document lands where the hand
+        // is now, falling back to the box this `show` was called with.
         let area = wanted_area(*generation).unwrap_or(area);
 
-        // What the window is being asked to show decides what it may be activated for: a
-        // page of HTML that runs is a program the user clicks into, and every other
-        // document is a picture the caret is not to be taken out of for. The style is set
-        // here rather than at the window's making, because the window is made once and
-        // drawn in for every document this engine is given — and it is set before the
-        // window is put up, so a click that lands on the first frame already has the
-        // answer it is going to get.
+        // Publish whether the shown document runs (`page_runs`: HTML while `render_html` is
+        // on). Read by `window_proc` (`WM_MOUSEACTIVATE` -> `mouse_activate_answers`) and by
+        // `put_the_page_style` -> `ex_style_for` (`src/engines/webview_preview/environment.rs`):
+        // a running page may activate (`MA_ACTIVATE`, `WS_EX_NOACTIVATE` cleared); every other
+        // document is `MA_NOACTIVATE`. Stored before the window is shown so a click on the first
+        // frame sees the right answer. Not cleared on hide/close (`api::the_shown_page_runs` ANDs
+        // `SHOWING`); the next `show` overwrites it.
         let runs = page_runs(path);
         RUNNING_DOCUMENT.store(runs, Ordering::Release);
 
-        // The bounds this window was given are recorded, so that a box which only moves from
-        // here is not also re-laid-out (see `place`).
+        // Record the box so a later `place` whose box only moved gets `resized == false`
+        // (`PlacementSync::record`) and skips `SetBounds`.
         self.placement.record(area);
 
-        // The client the window really has, read rather than taken from the record above: what a
-        // source window's client is the surface the pin's band samples, and the record is the box
-        // last *asked for*. A band maximized without resizing this window — which is what `place`
-        // does, a source being laid out once — leaves the record at one box and the client at the
-        // smaller one before it, and the swap that follows would skip the resize that is the whole
-        // of what puts the band right (see `the_window_takes_the_area`).
+        // Read the window's real client instead of trusting the `placement` record above: the
+        // record is the box last *asked for*, while a pin-drawn source is sampled at its actual
+        // client. A maximize can move the band without resizing this window (`place` never
+        // resizes a source), so record == `area` while the client is still the old, smaller box;
+        // comparing the record would skip the `move_window` resize below
+        // (`the_window_takes_the_area`).
         let mut client = RECT::default();
         let client = unsafe { GetClientRect(self.surface.hwnd(), &mut client) }
             .ok()
@@ -388,10 +410,10 @@ impl Host {
 
             self.surface.set_visible(true);
 
-            // A source window's client is the surface the pin's band samples, so a document
-            // arriving at a size the window's client is not is the *window's* box to take,
-            // and it is taken before the browser is told the box to lay the page out at: the
-            // client is one box, and the page is laid out at the same one.
+            // ORDER: for a pin source, resize the HWND (`move_window`) BEFORE `set_bounds` tells
+            // the controller/browser the box: the client is the surface the pin's band samples
+            // and must equal the page layout box (`the_window_takes_the_area`). The ex-style is
+            // applied by `put_the_page_style` above, before `set_visible(true)`/`show_window(true)`.
             if self.the_page_is_a_source() && the_window_takes_the_area(client, area) {
                 self.surface
                     .move_window(area, HWND::default(), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -402,8 +424,8 @@ impl Host {
             self.put_window(area);
         }
 
-        // The box asked for beside the client the window really has: a page the pin draws is sampled
-        // at its client, so the two disagreeing is a band drawn off its source.
+        // Trace area + actual client: a pin-drawn page is sampled at its client, so a mismatch
+        // means a band drawn off its source.
         trace(&format!(
             "show client {client:?} area {}x{}+{}+{} source={} runs={runs}",
             area.width, area.height, area.x, area.y, self.a_source
@@ -412,12 +434,15 @@ impl Host {
         publish(Some((path.clone(), area)));
     }
 
-    /// Whether the page this window is holding is the pin's *picture*: the pin draws it through the
-    /// Shell's thumbnail of this window, so the window is the film road's source — placed once,
-    /// lowered once, never raised — rather than a window of the desktop's in front of the pin.
+    /// Whether the held page (`current`) is the pin's picture: `preview_window::pinned()`
+    /// (`src/ui/preview_window/requests.rs::pinned`) is true and the held document is not a
+    /// running page (`!page_runs(path)`).
     ///
-    /// A page that runs is never one: it is clicked into, and a click into an invisible window is a
-    /// page nobody can use (see `ex_style_for`, `pin_page_thumbnail`).
+    /// CONTRACT: a source window is layered at `SOURCE_ALPHA` (1/255), click-through
+    /// (`WS_EX_TRANSPARENT`) and bottom of the z-order (`put_window`, `environment::ex_style_for`),
+    /// sampled by the pin through the Shell thumbnail
+    /// (`src/ui/preview_window/pin_page_thumbnail.rs::the_page_was_placed`). A running page is
+    /// never a source: it is clicked into, and an invisible window cannot be used.
     fn the_page_is_a_source(&self) -> bool {
         crate::ui::preview_window::pinned()
             && self
@@ -426,13 +451,15 @@ impl Host {
                 .is_some_and(|(path, _, _)| !page_runs(path))
     }
 
-    /// Put the style the document on screen asks for on this window, and the invisibility a pin's
-    /// source is looked at through (see `ex_style_for`).
+    /// Apply the extended style the shown document needs (`environment::ex_style_for`) and, for a
+    /// pin's source, the layered alpha `SOURCE_ALPHA` (1/255).
     ///
-    /// It is asked of every placement as well as of every show, because a pin taken up over a page
-    /// already on screen never navigates again: the page becomes the pin's picture by a placement,
-    /// and a style that only a show puts on would leave it a window of the desktop's in front of the
-    /// pin it is the picture of.
+    /// WHY called from `show` and every `place`: a pin taken up over an already-shown page never
+    /// re-navigates, so a style applied only on show would leave the page as a normal window in
+    /// front of the pin it pictures.
+    ///
+    /// SAFETY: only this host's own HWND is touched; `SetLayeredWindowAttributes` is valid because
+    /// `WS_EX_LAYERED` was just set by `ex_style_for(..., source = true)`.
     unsafe fn put_the_page_style(&self) {
         let Some((path, _, _)) = self.current.as_ref() else {
             return;
@@ -446,8 +473,8 @@ impl Host {
                 let _ = SetWindowLongPtrW(self.surface.hwnd(), GWL_EXSTYLE, style);
             }
             if source {
-                // Safety: the alpha is this app's own to give a window of its own, and the style above
-                // is what makes it one that is composited at all (see `SOURCE_ALPHA`).
+                // SAFETY: this app's own window; `WS_EX_LAYERED` was set above by `ex_style_for`,
+                // which is what makes the alpha composited (`SOURCE_ALPHA`).
                 let _ = SetLayeredWindowAttributes(
                     self.surface.hwnd(),
                     COLORREF(0),
@@ -458,33 +485,31 @@ impl Host {
         }
     }
 
-    /// Put the window in `area`, in the band the preview holds, and without ever activating it.
+    /// Place the host window in `area` without ever activating it (`SWP_NOACTIVATE` always).
     ///
-    /// The placement never activates, whatever the document is: a hover is not a click, and a
-    /// preview that appeared over a window being named would put the caret somewhere else
-    /// than where it was. The band is the pin's when a pin is showing the page, and the topmost one
-    /// everywhere else (see `pin_holds_the_front`).
+    /// Two modes, keyed by `the_page_is_a_source()` (`page_runs` drives both this and the pin's
+    /// chrome decision, `src/ui/preview_window/pin_chrome_layout.rs::pin_overlay_chrome`):
     ///
-    /// **A page is put in front of the pin, not behind it — the one thing it does not share with a
-    /// film.** A film behind the pin is a picture the band's hole is seen through, and a pass of the
-    /// compositor over a video surface costs nothing a hand can feel. A browser's surface is not
-    /// that: standing behind a layered window it is blended through the band's transparent pixels
-    /// on every frame the window is presented, which is a resize that goes black and stutters where
-    /// the same page in front of the pin resizes smoothly. So the page holds the band the pin is
-    /// in and the pin stands under it, and what the pin loses by it is the presses that land on the
-    /// page — which are the pin's own and raise it anyway (see `settle_pinned_press`).
+    /// - Source (pin's picture): first placement `move_window(area, HWND_BOTTOM, SWP_NOACTIVATE |
+    ///   SWP_SHOWWINDOW)`; later placements `SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE` — moved,
+    ///   never resized, reordered or raised (`a_source` latches this). INVARIANT: a source is laid
+    ///   out once; its client is the surface the Shell thumbnail samples
+    ///   (`src/ui/preview_window/pin_page_thumbnail.rs::the_page_was_placed`), so the client box is
+    ///   constant while the page is the picture.
+    /// - Normal: `raises(pinned, holds_front)` (`src/ui/preview_window/requests.rs::pinned`,
+    ///   `src/ui/preview_window/pin_lifecycle.rs::pin_holds_the_front`) — always `HWND_TOPMOST`,
+    ///   plus a second `HWND_NOTOPMOST` call when `pinned && !holds_front` to land at the top of
+    ///   the ordinary band.
     ///
-    /// **Which of the two a document gets is `page_runs`, and it is the pin's own chrome decision as
-    /// well**: a page the pin draws is a picture, so the caption floats over it, and a page that runs
-    /// keeps the pin's caption in a band of its own above it, because a caption painted in the band a
-    /// running page holds would be a caption underneath it (see `pin_overlay_chrome`).
+    /// WHY the page stands in front of the pin, not behind it: a browser surface behind a layered
+    /// window is composited through the band's transparent pixels every frame (black/stuttering
+    /// resize); in front it resizes smoothly. The pin loses presses that land on the page, but a
+    /// press on the page raises the pin anyway (`src/ui/preview_window/pin_drag.rs::settle_pinned_press`).
     ///
-    /// **A page the pin draws is not a window of the desktop's at all, and it is the film road's own
-    /// one placement** (see `pin_film_thumbnail::place_the_source`): invisible at one part in 255 and
-    /// click-through, at the bottom of the order, placed at the band once and only *moved* after that.
-    /// What the pin shows of it is the Shell's thumbnail of this window, so the surface it samples —
-    /// this window's client — is a constant for as long as the page is the picture, and a drag step is
-    /// one `SetWindowPos` that changes nothing of the picture the band draws (see `pin_page_thumbnail`).
+    /// WHY source mode mirrors the film road's one-placement rule
+    /// (`src/ui/preview_window/pin_film_thumbnail.rs::place_the_source`): invisible at one part in
+    /// 255 and click-through at the bottom of the z-order, placed at the band once and only moved
+    /// after that; a drag step is one `SetWindowPos` that changes nothing of the picture sampled.
     pub(super) fn put_window(&mut self, area: Area) {
         if self.the_page_is_a_source() {
             let placed = std::mem::replace(&mut self.a_source, true);
@@ -521,68 +546,65 @@ impl Host {
         }
     }
 
-    /// Tell the controller the box the page is rendered in, which is what the browser lays the
-    /// page out at: a page is drawn at the size of the window it is drawn in, so this is owed
-    /// by a box that changed *size* and by nothing else (see `place`).
+    /// Tell the controller the box the page is rendered in (`WebView2Host::set_bounds`:
+    /// client-relative `(0, 0, width, height)`, x/y ignored); the browser lays the page out at
+    /// this size. CONTRACT: `place` calls it only when `PlacementSync::record` reports a size
+    /// change and `!a_source`; `show` calls it before navigation and again from `wanted_area`.
     pub(super) fn set_bounds(&self, area: Area) {
         self.surface.set_bounds(area);
     }
 
-    /// Whether the document this host is holding is `path`, which is what a placement is
-    /// answered for: a box published for a document the engine has since swapped away from
-    /// belongs to no window it has, and moving whatever window it does have would put a
-    /// document the pointer has left where the hand let go.
+    /// Whether `current` holds `path` (ignores backdrop/face). `engine.rs::carry_out_placement`
+    /// drops a placement published for a document the engine has since swapped away from; moving
+    /// the window anyway would put a document the pointer left where the hand let go.
     pub(super) fn holds(&self, path: &Path) -> bool {
         self.current
             .as_ref()
             .is_some_and(|(held, _, _)| held == path)
     }
 
-    /// Whether a placement under this backdrop is a page to write again rather than a window
-    /// to move.
+    /// Whether a `Placement` under a different backdrop than `current`'s is a page rewrite
+    /// (`Host::show`) instead of a window move (`Host::place`); `engine.rs::carry_out_placement`
+    /// branches on it.
     ///
-    /// Three of the four backdrops are partly the page's own — the checkerboard's squares, a
-    /// specimen's ink — and the page is what the browser caches, so a backdrop the page was
-    /// not written for is a different page and a different URL rather than a different colour
-    /// on the window. A placement is published with whatever backdrop is on record at the time
-    /// it is asked for, so a tray switch behind a pin arrives here as one placement that is a
-    /// page to write, and as a move for every pointer move after it.
+    /// WHY: all three page builders embed `background.as_str()` in the page filename
+    /// (`frame-{bg}.html`, `html-{bg}-{hash}.html`, `font-{bg}-{face}.html`), and two of the four
+    /// backdrops are partly page-drawn — checkerboard squares (`pages::checkerboard_style`) and
+    /// specimen ink (`pages::specimen_ink`). The browser caches by URL, so a backdrop the page was
+    /// not written for is a different page, not just a controller colour. A tray switch behind a
+    /// pin arrives as one `Placement` carrying the new background (one rewrite); later pointer
+    /// moves carry the same background (moves).
     pub(super) fn needs_page(&self, placement: &Placement) -> bool {
         self.current
             .as_ref()
             .is_some_and(|(_, held, _)| *held != placement.background)
     }
 
-    /// Move the window of the document already on screen into a box that changed under it.
+    /// Move the window of the held document to a box that changed under it — pin drag, resize,
+    /// maximize, restore or display move (`src/ui/preview_window/pin_geometry.rs::apply_pin_drag`;
+    /// `src/engines/webview_preview/pages.rs::place` -> `ask_place` -> `Command::Place`).
     ///
-    /// This is deliberately the *whole* of what a moved box costs, and the difference from
-    /// `show` is the point of it. A `show` is a document being put up: it wakes a suspended
-    /// browser, sets the controller's colour, sets its bounds, tells it the window is on
-    /// screen and shows the window. A drag of a pinned window asked for that on every pointer
-    /// move, and the engine's thread takes one command per pass — so the queue of full shows
-    /// grew faster than it could be drained and never was. A document that animates is what
-    /// made that fatal rather than merely slow: its compositor is already working, so the
-    /// thread fell so far behind that the drawing stopped following the window, and then
-    /// stopped answering at all.
+    /// WHY this is not `show`: a drag publishes a box per pointer move while the engine thread
+    /// takes one command per pass; full `show`s (wake, controller colour, bounds, visible, window)
+    /// queued faster than they drained, and an animating page's compositor fell behind until
+    /// drawing stopped following the window and then stopped answering (`NAVIGATION_TIMEOUT`,
+    /// `Host::is_hung`).
     ///
-    /// So a box that merely moved costs one `SetWindowPos` and nothing else, which is all a
-    /// window being carried has ever cost on this side (see `apply_pin_drag` in
-    /// `preview_window`). `SetBounds` is owed only by a box that changed *size*, because a
-    /// page is laid out at the size of the window it is drawn in; and nothing here wakes,
-    /// re-shows or re-asserts visibility, all of which describe a document arriving rather
-    /// than a window being carried. The window is kept above the pin's own, which is what a
-    /// drag needs — the pin is raised on every move and would otherwise cover the drawing it
-    /// is carrying.
+    /// CONTRACT: a moved box costs `placement.record`, `put_the_page_style`, `put_window` (one
+    /// `SetWindowPos`, two when `pinned && !holds_front`) and `publish_rect`. `SetBounds` runs only
+    /// when the size changed and `!a_source`. No `wake`, `set_visible`, `show_window` or
+    /// navigation (the raise flags still carry `SWP_SHOWWINDOW`, a no-op on a shown window). The
+    /// window stays above the pin's own: the pin is raised on every move and would otherwise cover
+    /// the drawing it carries.
     pub(super) fn place(&mut self, placement: &Placement) {
         let resized = self.placement.record(placement.area);
 
-        // The pin may have been taken up over this very page, which is a style to put on and not a
-        // navigation: a document already on screen is never shown again for it (see `put_the_page_style`).
+        // A pin taken up over this page is a style change, not a navigation
+        // (`put_the_page_style`).
         unsafe { self.put_the_page_style() };
 
-        // **A pin's picture is laid out once**: the client area of a page placed as a source is the
-        // surface the Shell samples, so a resize of the pin is the destination rectangle's and never
-        // this window's (see `put_window`).
+        // INVARIANT: a source is laid out once — never `SetBounds`/resize this window while
+        // `a_source` (the Shell samples its client; resizing belongs to the thumbnail destination).
         if resized && !self.a_source {
             self.set_bounds(placement.area);
         }
@@ -591,69 +613,61 @@ impl Host {
         publish_rect(Some(placement.area));
     }
 
-    /// Whether the browser has stopped answering, which is a host to be let go of rather
-    /// than one to hand another document to.
+    /// Whether a navigation timed out (`Arrival::TimedOut`, set in `show`); `engine_thread`
+    /// (`src/engines/webview_preview/engine.rs::engine_thread`) closes and drops such a host, and
+    /// the next document creates a fresh one.
     pub(super) fn is_hung(&self) -> bool {
         self.hung
     }
 
-    /// Take the window down, and tell the browser that nothing is looking at it.
+    /// Take the window down and tell the browser nothing is looking at it:
+    /// `show_window(false)` (`ShowWindow(SW_HIDE)`), `set_visible(false)`
+    /// (`ICoreWebView2Controller::SetIsVisible`), `publish(None)`, `drop_placement()`, then
+    /// `suspend()`.
     ///
-    /// `ShowWindow(SW_HIDE)` is only half of what a window leaving the screen means to a
-    /// browser: a controller still told that it is on screen keeps the compositor making
-    /// frames for it, and a document that runs goes on running at it for the rest of the
-    /// session, so the browser is asked to suspend as well (see `suspend`). That is asked
-    /// of every kind of document and not only of a page of HTML, because the frames are
-    /// the browser's rather than the page's: an animated SVG is composited just as hard.
+    /// WHY `suspend` even when the window was never shown: `show` calls `wake()` before navigating,
+    /// so a navigation ending `Superseded`/`Failed`/`TimedOut` returns before `set_visible(true)`
+    /// and leaves an awake browser with a hidden window; nothing else would suspend it because the
+    /// engine is kept warm between documents. `show_window(false)` on a hidden window is a cheap
+    /// no-op and `suspend`'s `suspended` guard keeps repeat hides cheap.
     ///
-    /// There is deliberately no check of whether the window was ever put up, because a
-    /// browser can be awake with its window hidden: a `show` that puts the browser back to
-    /// work and then ends as a navigation that was superseded or failed returns before the
-    /// controller is told it is on screen, so what is left is a browser drawing a window
-    /// nobody is looking at (see `show`). A hide that took the absence of a visible window
-    /// as an answer to the question of what the browser is doing would skip the one ask
-    /// that stops it, and the engine is kept warm between documents, so nothing else would
-    /// ever come along and do it. What not guarding costs is two Win32 calls and the one
-    /// `Interface::cast` in `suspend`.
+    /// WHY `publish(None)` before `suspend()`: `suspend` can wait up to `SUSPEND_TIMEOUT` (250 ms)
+    /// while the preview loop reads `is_showing`/`showing_path`/`screen_rect` as the preview still
+    /// being up; publishing first avoids reporting a preview that is already taken down.
+    ///
+    /// WHY `drop_placement()`: the window is off screen, so the last drag box must not be applied
+    /// to a window that is no longer showing; it also clears `PLACE_ASKED` (`api::drop_placement`).
     pub(super) fn hide(&mut self) {
         self.surface.show_window(false);
         self.surface.set_visible(false);
 
-        // These are what the preview loop reads as the preview still being there — through
-        // `is_showing`, `showing_path` and `screen_rect` — so they are published before the
-        // ask rather than after it: `suspend` waits, and can wait for up to
-        // `SUSPEND_TIMEOUT`, and publishing first is what keeps a window in which the
-        // preview has been taken down and the app is still reporting one under the pointer.
+        // Publish before suspending: `is_showing`, `showing_path` and `screen_rect` are what the
+        // preview loop reads as the preview still being up, and `suspend` can block up to
+        // `SUSPEND_TIMEOUT` (250 ms); publishing first avoids reporting a preview already taken down.
         publish(None);
 
-        // The window is off screen, so the box a drag last asked for is a box nothing is in:
-        // taking it back is what stops a placement published before this hide being carried out
-        // against a window that is no longer showing, and it is the same reason the publishes
-        // above happen first.
+        // The window is off screen: discard the last drag box (`drop_placement` clears `PLACED`
+        // and `PLACE_ASKED`) so a placement published before this hide cannot be applied to a
+        // window that is no longer showing.
         drop_placement();
 
         self.suspend();
     }
 
-    /// Ask the browser to stop working while nothing is looking at its window.
+    /// Ask the browser to stop rendering while its window is off screen
+    /// (`ICoreWebView2_3::TrySuspend`), so the warm engine between documents (see
+    /// `src/engines/webview_preview.rs` module docs) spends no CPU/GPU on an invisible window;
+    /// also lowers the memory target (`WebView2Host::lower_memory_target`, `ICoreWebView2_19`).
     ///
-    /// What this is for is the engine being kept warm between documents (see the module
-    /// docs): the browser is there to be pointed at the next one, and a browser left
-    /// rendering a window that is off screen spends CPU and GPU on a picture no one is
-    /// seeing. `TrySuspend` is the runtime's own answer to that — it halts rendering and
-    /// throttles the page's script timers, which is what a page that runs needs, and it
-    /// does it for an animated document as much as for a page.
+    /// ORDER: `hide` hides the controller (`set_visible(false)`) before this. Runtimes without
+    /// `ICoreWebView2_3` skip suspension (trace): `SetIsVisible(false)` alone stops frame
+    /// production. The `TrySuspendCompleted` answer is awaited up to `SUSPEND_TIMEOUT`
+    /// (`wait_for_suspend`).
     ///
-    /// The ask is waited for, and waited for within `SUSPEND_TIMEOUT`, rather than left to
-    /// complete whenever it completes (see `wait_for_suspend`). A runtime older than
-    /// suspension is answered by leaving the controller hidden and doing nothing else —
-    /// `SetIsVisible(false)` has already stopped the frames, and that half is the one that
-    /// is not optional.
-    ///
-    /// It is called on every hide rather than only on a hide of something on screen, so the
-    /// guard at the top of it is what keeps that cheap: a browser that has already been asked
-    /// to stop is asked nothing further, however many hides arrive behind it and whether or
-    /// not a window was ever put up in between.
+    /// INVARIANT: `suspended` becomes true ONLY on `Some(true)` from `wait_for_suspend`; a refusal
+    /// (`Some(false)`) or timeout (`None`) leaves it false so the next `hide` asks again (e.g. a
+    /// transient refusal such as an open script dialog). `if self.suspended { return; }` makes
+    /// repeat hides cheap.
     pub(super) fn suspend(&mut self) {
         if self.suspended {
             return;
@@ -668,10 +682,8 @@ impl Host {
         let (sender, receiver) = mpsc::channel::<bool>();
 
         unsafe {
-            // The handler is let go of when this returns, and that is safe: the browser
-            // holds a reference of its own to it, so an answer that arrives after the wait
-            // has given up goes into a channel nobody is reading, and a send into a
-            // receiver that has been dropped is the error this ignores.
+            // The handler drops at exit; safe because the browser holds its own reference. A late
+            // answer (after the wait gave up) sends into a dropped `Receiver`; that error is ignored.
             let handler =
                 TrySuspendCompletedHandler::create(Box::new(move |_code, is_successful| {
                     let _ = sender.send(is_successful);
@@ -684,17 +696,15 @@ impl Host {
             }
         }
 
-        // The hidden browser is asked to lower its memory target as well as to stop rendering:
-        // a suspended WebView still holds its working set at the normal target, and the hover
-        // engine is kept warm through this state.
+        // A suspended WebView still holds its normal working set; lower it (`ICoreWebView2_19`,
+        // `COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW`) since the engine stays warm suspended.
+        // `wake` restores it unconditionally.
         if !self.surface.lower_memory_target() {
             trace("host: the browser memory target was not lowered");
         }
 
-        // The WebView is recorded as suspended only when the browser said yes. A refusal or an
-        // unanswered ask leaves the flag clear so the next hide asks again — a browser that
-        // refused because of something transient — a script dialog left open, say — is quite
-        // likely to say yes the next time it is asked (see `wake`).
+        // Record suspended only on `Some(true)`; `Some(false)`/`None` leave `suspended == false` so
+        // the next `hide` retries (see `wake` for the inverse).
         match wait_for_suspend(&receiver) {
             Some(true) => {
                 trace("host: the browser is suspended");
@@ -705,28 +715,23 @@ impl Host {
         }
     }
 
-    /// Put the browser back to work, which is what a page that runs needs before the next
-    /// document is drawn: a resume rather than a browser begun again, and a page that picks
-    /// up where it left off rather than an engine thrown away and started (see `suspend`).
+    /// Put the browser back to work before the next document: `restore_memory_target` (called even
+    /// when not suspended, because `suspend` lowers the target before it knows the answer), then
+    /// clear `suspended` and `resume` if it was set (`ICoreWebView2_3::Resume`).
     ///
-    /// The order it is called in — resume first, and the controller told it is on screen
-    /// after it — is the runtime's documented one, and nothing turns on it here: `Navigate`
-    /// resumes a suspended WebView of its own accord, and so does making it visible. The
-    /// resume is made explicitly rather than left to either of those so that the state this
-    /// app keeps is the state the browser is in, and the flag on `Host` cannot come to
-    /// disagree with it (see `show`).
+    /// ORDER: `show` calls this before `Navigate` and before `set_visible(true)` (the runtime's
+    /// documented resume order). GOTCHA: `Navigate` and making the view visible each resume a
+    /// suspended WebView anyway; the explicit resume keeps `Host.suspended` in agreement with the
+    /// browser's real state.
     ///
-    /// The flag is cleared before the call rather than after it, so a runtime with nothing to
-    /// resume cannot leave the host believing it has a suspended WebView to wake before every
-    /// document — and a resume of a WebView that was never suspended is harmless, its result
-    /// being ignored either way.
+    /// WHY clear `suspended` before `resume`: a runtime lacking `ICoreWebView2_3` makes `resume` a
+    /// no-op (`WebView2Host::resume` ignores errors) and must not leave the host thinking a wake
+    /// is owed before every document; resuming a non-suspended WebView is harmless.
     ///
-    /// Nothing asserts that order: `suspend`, this and `wait_for_suspend` all need a live
-    /// COM object to be asked against, so the invariant is on whoever changes this next rather
-    /// than on the suite.
+    /// CONTRACT: no test asserts `suspend`/`wake`/`wait_for_suspend` order — they need a live COM
+    /// object — so the invariant is on the maintainer.
     pub(super) fn wake(&mut self) {
-        // The browser is about to be put back to work for a document, so its memory target goes
-        // back to normal before it is navigated to or shown.
+        // Restore before navigating or showing; runs even when `!suspended` (see doc above).
         if !self.surface.restore_memory_target() {
             trace("host: the browser memory target was not restored");
         }
@@ -739,42 +744,44 @@ impl Host {
         self.surface.resume();
     }
 
+    /// Tear down the host: `hide` (publishes `None`, drops placement, suspends), clear `current`,
+    /// end `browser_pids` early only when `hung`, close controller + HWND (`WebView2Host::close`,
+    /// controller first), clear published HWND/PID. `Drop` still runs afterwards, ending any
+    /// remaining PIDs via `end_browsers`.
     pub(super) fn close(&mut self) {
         self.hide();
         self.current = None;
 
+        // Hung browser: end it before `surface.close()`; a healthy browser is ended by `Drop`
+        // (`end_browsers` still drains `browser_pids` there).
         if self.hung && !self.browser_pids.is_empty() {
             end_browsers(&mut self.browser_pids);
         }
 
         self.surface.close();
 
-        // The window is gone, so nothing under the pointer is this engine's any more: a
-        // hit test that still held the handle would be reading a window that was destroyed.
+        // After `surface.close()` the window is destroyed; clear the published HWND/PID so hit
+        // tests (`src/ui/preview_window/pin_drag.rs::engine_window_is_at`) do not read a stale handle.
         HOST_HWND.store(0, Ordering::Release);
         BROWSER_PID.store(0, Ordering::Release);
 
-        // The environment goes with the host when it is dropped, and the browser
-        // process it owns goes with the last controller over it.
+        // Keep `environment` alive until `Host` drops; the browser normally exits with the last
+        // controller over it (see `Drop` for the survivor path).
         let _ = &self.environment;
     }
 
-    /// Point the engine at `path` and wait for the page to arrive, pumping the thread's
-    /// messages while it does.
+    /// Point the webview at `path` through a generated page of this app's and wait for
+    /// `NavigationCompleted`, pumping thread messages while waiting.
     ///
-    /// What it is pointed at is a page of this app's rather than the file itself, and which
-    /// page is what the file is: a document's is the document as an image, which is what makes
-    /// it the size of the window, a font's is the font in the page with its own lines under
-    /// it — read at `face`, which is which of a collection's faces is written out; see
-    /// `frame_page` and `font_page`. A page of HTML is the third of those kinds of document:
-    /// its page is a frame of its own around the file, so the page is laid out by the browser
-    /// rather than drawn by the app, and what it asks for is whatever box it is given (see
-    /// `html_page`).
+    /// Page kind by path: font -> `pages::font_page` (specimen; `face` selects which face of a
+    /// collection is written out), HTML -> `pages::html_page` (own-origin sandboxed iframe; runs),
+    /// anything else -> `pages::frame_page` (`<img>` of the document filling the page; non-scripted,
+    /// non-interactive). `file_version(path)` is appended as `?v=` to bust the browser cache on edit.
     ///
-    /// The wait is asked under the generation this navigation was made for, and it ends on one
-    /// of the four [`Arrival`]s: the page arriving, a newer want taking this one's place, the
-    /// browser not answering within `NAVIGATION_TIMEOUT`, or the navigation not being made at
-    /// all. What is *not* done is waiting without a bound — see `wait_for_navigation`.
+    /// CONTRACT: `set_scripts(webview, page_runs(path))` runs BEFORE `Navigate` (the document is
+    /// read as it loads); `register_navigation_completed`'s handler stays alive until
+    /// `remove_NavigationCompleted(token)` after the wait; returns one of the four `Arrival`s and
+    /// never waits unbounded (`NAVIGATION_TIMEOUT`, `wait_for_navigation`).
     pub(super) fn navigate(
         &self,
         path: &Path,
@@ -803,10 +810,9 @@ impl Host {
         let url = wide(&url);
         let (sender, receiver) = mpsc::channel();
 
-        // Whether the browser runs what it is about to be given is settled here, before the
-        // navigation rather than after it, because the document is read as it loads: a page
-        // that draws itself would be a blank canvas by the time a setting asked for after
-        // the fact could reach it (see `set_scripts`).
+        // ORDER: `set_scripts` BEFORE `Navigate`: the document is read as it loads, so scripts
+        // must be enabled (HTML when `page_runs`) or disabled beforehand; a setting applied after
+        // the fact would reach a page that has already drawn itself blank.
         set_scripts(self.surface.webview(), page_runs(path));
 
         let Some((_handler, token)) =
@@ -832,69 +838,65 @@ impl Host {
     }
 }
 
-/// Whether a document arriving at `area` is the *window's* box to take, or only the picture of it.
+/// Whether a document arriving at `area` must resize the window (`true`) or only moves it
+/// (`false`): compares the real client size against `area`'s.
 ///
-/// A page a pin samples is its window's *client*, and that client is also the box the browser lays
-/// the document out at (see `show`), so a document arriving at a size the client is not is a page of
-/// one box drawn in a surface of another: the Shell fits whatever client the window has into the
-/// band, which is the page small or squashed with the desktop showing in the band around it. A box
-/// that only *moved* is the same client elsewhere and changes no side of it.
+/// A pin-drawn source is sampled at the window's real *client* (`GetClientRect`), which is also
+/// the box the browser lays the page out at; if the client size differs, the Shell stretches the
+/// wrong-sized client into the band (page small/squashed with desktop showing around it), so the
+/// HWND must take the box (`show` -> `move_window`). A pure move keeps the same client size.
 ///
-/// What is compared is the client the window has *now* rather than the box it was last asked for: a
-/// band that moved without resizing this window — a maximize, which `place` never resizes a source
-/// for — leaves a record of one box beside a client of another, and the swap that follows at the
-/// recorded box would otherwise skip the resize and leave the band sampling the older, smaller
-/// client as a magnified page.
+/// WHY the caller passes the *actual* client, not `PlacementSync::record`: the record is the last
+/// box asked for; a maximize can move the band without resizing this window (`place` never resizes
+/// a source), leaving the record equal to `area` while the client is still the old, smaller box —
+/// comparing the record would skip the resize and leave a magnified page sampled.
 ///
-/// `None` is a window with no client yet, which is the first box's to take.
+/// `None` (`GetClientRect` failed) counts as taking the area (first box).
 fn the_window_takes_the_area(client: Option<(i32, i32)>, area: Area) -> bool {
     client != Some((area.width, area.height))
 }
 
-/// How a navigation ended, as the four things `Host::show` does something about.
+/// How a navigation ended; `Host::show` branches on the four outcomes.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Arrival {
-    /// The page arrived: the document is the one the engine is holding.
+    /// The page arrived: the document is the one the engine now holds (`current` updated).
     Arrived,
-    /// The page could not be written, or the engine would not navigate at all.
+    /// Page could not be written, `register_navigation_completed`/`Navigate` failed, or the
+    /// message queue is gone (`Unanswered::Gone`).
     Failed,
-    /// A newer want took this one's place while the navigation ran: what is being navigated
-    /// to is a file the pointer has left, so nothing of it goes up.
+    /// A newer want took this one's place while the navigation ran: what was navigated to is a
+    /// file the pointer left, so nothing of it goes up and `current` is cleared.
     Superseded,
-    /// The browser stopped answering: the navigation was given longer than any document
-    /// takes and nothing came back (see `NAVIGATION_TIMEOUT`).
+    /// The browser stopped answering: no `NavigationCompleted` within `NAVIGATION_TIMEOUT`
+    /// (`pump_until` `TimedOut`).
     TimedOut,
 }
 
-/// How long a navigation may run before the browser is read as having stopped answering.
+/// How long a navigation may wait for `NavigationCompleted` before the browser is treated as hung.
+/// UNIT: 15 s.
 ///
-/// What the wait is for is `NavigationCompleted`, and that event is the one thing in this
-/// module with no bound of its own: a navigation it never fires for leaves the engine's
-/// thread waiting on it for the rest of the run, with every document after it queued behind
-/// a wait that never ends, the idle timeout unable to fire because the thread that holds it
-/// is the thread that is waiting, and the window standing there with the file before this
-/// one on it. A page of this app's own is a file on the machine and a document a browser has
-/// to lay out — milliseconds warm, a few hundred with the browser being begun — so what is
-/// past this is not a document still being drawn: it is a browser that has stopped
-/// answering, and it is let go of and begun again by the next document.
+/// WHY bounded: `NavigationCompleted` is the one wait in this module with no built-in bound; a
+/// never-firing event would block the engine thread forever, queue every later document behind
+/// it, block the idle TTL timeout (same thread), and leave the previous document on screen. Own
+/// local page + local file lands in ms warm / a few hundred ms cold; past this the browser is hung
+/// and `Host::show` sets `hung` so `engine_thread` closes it.
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long the browser is given to answer a suspend before the engine reads it as having
-/// stopped rather than as having answered.
+/// How long `wait_for_suspend` waits for `TrySuspendCompleted` before giving up on the answer.
+/// UNIT: 250 ms.
 ///
-/// What the wait is for is `TrySuspendCompleted`, which the runtime calls as soon as it has
-/// stopped, so a quarter of a second is longer than a suspend takes on any machine and short
-/// enough that a pointer moving on over a document never notices it. A browser that does not
-/// answer is recorded as suspended anyway — the answer is what says it has stopped, not the
-/// asking — and a resume of a WebView that is not suspended is harmless (see `pump_until`).
+/// WHY short: the runtime calls the handler as soon as the WebView stops, so this is ample and
+/// short enough not to stall a pointer moving on. GOTCHA: an unanswered or refused suspend is NOT
+/// recorded as suspended — `suspend` leaves `suspended == false` so the next hide asks again; a
+/// resume of a non-suspended WebView is harmless (`pump_until`).
 const SUSPEND_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Wait for the page to arrive, pumping the thread's messages while it does, and ending on
-/// one of the three things that can end the wait.
-///
-/// The three are the page arriving, a want that is no longer this one — which
-/// `wake_engine_thread` brings this thread back to look at — and a browser that has not
-/// answered within `NAVIGATION_TIMEOUT` (see `pump_until`).
+/// Wait for `NavigationCompleted` (`receiver`), pumping thread messages (`pump_until`):
+/// `Some(())` -> `Arrived`; `!is_wanted(generation)` -> `Superseded` (woken by
+/// `wake_engine_thread`); `pump_until` `TimedOut` after `NAVIGATION_TIMEOUT` -> `TimedOut`;
+/// `pump_until` `Gone` (`GetMessageW <= 0`, queue gone) -> `Failed`.
+/// GOTCHA: `NAVIGATION_TIMER` (1) and `SUSPEND_TIMER` (2) must stay distinct nonzero `SetTimer`
+/// ids on this thread (`src/engines/webview_host.rs::pump_until`).
 fn wait_for_navigation(receiver: &Receiver<()>, generation: u64) -> Arrival {
     const NAVIGATION_TIMER: usize = 1;
 
@@ -913,12 +915,10 @@ fn wait_for_navigation(receiver: &Receiver<()>, generation: u64) -> Arrival {
     }
 }
 
-/// Wait for the browser to answer a suspend, pumping the thread's messages while it does.
-///
-/// The wait is a `GetMessage` for the reason the one in `wait_for_navigation` is (see
-/// `pump_until`). The answer is `Some` when the browser gave one, and `None` when it gave
-/// nothing before `SUSPEND_TIMEOUT` or when the queue is gone, both of which the caller reads
-/// as the same thing (see `suspend`).
+/// Wait up to `SUSPEND_TIMEOUT` for the `TrySuspendCompleted` answer, pumping thread messages
+/// (`pump_until`). `Some(success)` when the browser answered; `None` on timeout or message queue
+/// gone (`Unanswered::Gone`) — `suspend` treats both `None` cases as not suspended (only the
+/// trace differs). A `GetMessageW` pump for the same reason as `wait_for_navigation`.
 fn wait_for_suspend(receiver: &Receiver<bool>) -> Option<bool> {
     const SUSPEND_TIMER: usize = 2;
 
@@ -927,36 +927,36 @@ fn wait_for_suspend(receiver: &Receiver<bool>) -> Option<bool> {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // Clear the published preview (`publish(None)` clears `SHOWN`/`SHOWING`/`SHOWING_RECT`)
+        // and the seam atomics.
         publish(None);
         HOST_HWND.store(0, Ordering::Release);
         BROWSER_PID.store(0, Ordering::Release);
 
-        // Closing the engine drops the environment, and the browser goes with the
-        // last controller over it — usually. A browser that does not is the leftover
-        // the profile folders are named for, still holding the folder of a run whose
-        // app is gone, so the process is asked about here and ended if it is still
-        // there: it is one this app started, and nothing of it should outlive the
-        // app. Its own children are its business — ending it ends them.
+        // End any browser still running: normally it exits with the last controller over it, but a
+        // leftover keeps holding this run's profile folder (`environment::user_data_folder` names
+        // folders per run for that reason). `end_browsers` terminates running PIDs
+        // (`terminate_owned`) or forgets dead ones; ending the browser ends its own children.
         end_browsers(&mut self.browser_pids);
     }
 }
 
-/// One `SetWindowPos` a placement makes: the band it inserts after, and the flags that carry it.
-///
-/// The box is passed to every call; `SWP_NOMOVE|SWP_NOSIZE` is what makes a call ignore it.
+/// One `SetWindowPos` a placement makes: `insert_after` (z-order band) and `flags`.
+/// The box is passed to every call; `SWP_NOMOVE | SWP_NOSIZE` in `flags` makes a call ignore it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Raise {
     pub(super) insert_after: HWND,
     pub(super) flags: SET_WINDOW_POS_FLAGS,
 }
 
-/// The calls that put the page in front, in the order they are made, absent where there is none.
+/// Ordered `SetWindowPos` calls for a non-source placement; `None` where no call is made.
 ///
-/// `HWND_NOTOPMOST` is a no-op on a window that is not already topmost, so it does not raise a
-/// pinned page with Always On Top off — measured: the pin reached the foreground and the page
-/// stayed under Explorer. Claiming topmost and then giving it up is the pair a background process
-/// may make, and the second call is what drops the window to the *top* of the ordinary band
-/// instead of leaving it where it was.
+/// `topmost` is always issued (`HWND_TOPMOST`, `SWP_NOACTIVATE | SWP_SHOWWINDOW`). When
+/// `pinned && !holds_front`, a second call with `HWND_NOTOPMOST` (`SWP_NOMOVE | SWP_NOSIZE |
+/// SWP_NOACTIVATE`) follows: `HWND_NOTOPMOST` alone is a no-op on a non-topmost window (so it did
+/// not raise a pinned page with Always On Top off — measured: the pin reached the foreground and
+/// the page stayed under Explorer); claiming topmost then releasing drops the window to the TOP of
+/// the ordinary band instead of leaving it where it was.
 pub(super) fn raises(pinned: bool, holds_front: bool) -> [Option<Raise>; 2] {
     let topmost = Raise {
         insert_after: HWND_TOPMOST,
@@ -980,10 +980,9 @@ pub(super) fn raises(pinned: bool, holds_front: bool) -> [Option<Raise>; 2] {
 mod tests {
     use super::{the_window_takes_the_area, Area};
 
-    /// The traced show: a source whose client is still the 2461x615 the page was laid out at is asked
-    /// for the 353x1410 band, which is the window's own box to take; a client already of the band's
-    /// size is a window that only moved, which is not; and a window with no client yet is the first
-    /// box's (see `the_window_takes_the_area`).
+    /// `the_window_takes_the_area`: client `(2461, 615)` vs band `353x1410` -> true (window takes
+    /// the box); client already `353x1410` on a box that only moved in `x` -> false; `None` client
+    /// (first box) -> true.
     #[test]
     fn a_client_of_another_size_is_the_window_s_box() {
         let band = Area {
