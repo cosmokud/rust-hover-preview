@@ -1,36 +1,33 @@
-//! The card a pinned page's find bar is drawn in: where its two rows sit over the page, what each of
-//! its controls answers, and the pixels of all of it.
+//! Pinned-page find-bar card: layout in window coordinates, hit-testing, and pixel painting.
 //!
-//! **A card rather than a strip.** A page of text is this app's own pixels the whole of the band down,
-//! so there is no hosted window for the card to stand over and it is drawn into the pin's own surface
-//! — the road the volume popup takes over a picture, one window simpler (see `pin_chrome_strips`).
-//! It floats over the page's top-right corner, under the caption, and it is placed in the window's own
-//! coordinates because that is where a press is answered (see `text_find::find_bar`).
+//! The card floats over the page's top-right corner below the caption, in window coordinates
+//! because that is where presses arrive (`src/ui/preview_window/text_find.rs::find_bar`, `::press`).
+//! It is drawn into the pin's own surface rather than carried in a chrome strip: a pinned page's
+//! whole band is this app's own pixels, so there is no hosted window standing over it — the road
+//! the volume popup takes over a picture, minus the layered strip that popup adds over a hosted
+//! film (`src/ui/preview_window/pin_chrome_strips.rs`).
 //!
-//! **Everything here is the display's scale.** A pad, a row, the glyphs and the shadow are all
-//! `text_paint::scaled` pixels, so the card at 150% is the card rather than a small one in a large
-//! corner.
+//! Layout is ONE row: query field, `case` (`Aa`), `whole_word` (`W`), `count` (`count_text`,
+//! `current/total`), `previous`/`next` chevrons, `close` cross. Every metric is multiplied by the
+//! display scale factor (`DpiScale::from_dpi(dpi).factor()`, integer metrics via
+//! `text_paint::scaled`). Nothing is a Windows edit control: the query is GDI text in app pixels,
+//! and the field keeps `caret`/`anchor` as UTF-8 byte indices on char boundaries
+//! (`src/ui/preview_window/text_find_field.rs::Field`), which this card maps to character columns
+//! (`char_index`, `query_columns`).
 //!
-//! The card says what the reader typed and nothing else: the query as a field — its characters, the
-//! washed selection between two of them and the caret at the focus end — the count of the place they
-//! are on, the two switches and the three commands. Nothing is a Windows edit control: the query is
-//! this app's own text in this app's own pixels, and every place in it is a byte index the field
-//! keeps and this card turns into a column (see `text_find_field`).
+//! INVARIANT: a query wider than `bar.query` scrolls under its caret; `query_run` derives the
+//! scroll origin from the caret on every paint/press (never stored), and `in_the_field` in
+//! `paint_find_bar` clips the run, its selection wash and its boxes to `bar.query`.
 //!
-//! **A query too long for the field scrolls under the caret, and the field is what cuts it.** The
-//! scroll is worked out from the caret as the paint measures the run, rather than stored (see
-//! `query_run`), so nothing about it can go stale; and the run, the wash under its selection and the
-//! caret are all clipped to the field's box — a character half outside it is cut at its edge rather
-//! than drawn over the card's padding (see `paint_find_bar`).
+//! INVARIANT: the caret blink is clocked by `src/ui/preview_window/text_find_field.rs::CaretBlink`;
+//! `paint_find_bar` only reads `FindBarPaint::caret_lit`. `src/ui/preview_window/text_find.rs::settle`
+//! advances it on pin ticks (`the_caret_turned`), and every edit/press calls `CaretBlink::restart`
+//! (solid) so typing never lands in the dark half.
 //!
-//! **The caret blinks, and only the tick turns it.** A page of text is not on the frame cadence, so a
-//! caret that asked for a paint of its own would put one there; instead the blink is the field's own
-//! clock, asked on the ticks a pin already takes, and this paint is handed the lit half it is in (see
-//! `FindBarPaint::caret_lit` and `text_find::settle`).
-//!
-//! **A control is a button and is drawn as one.** The pointer over one of the five washes its own box,
-//! a press washes it further and inks its mark with the accent, and the two chevrons are the buttons a
-//! hand holds down rather than presses once (see `FindBarPaint` and `text_find`).
+//! Controls are buttons: a hovered box is washed `FIND_BAR_HOVER_WASH`, a held box
+//! `FIND_BAR_PRESSED_WASH` with its mark inked `palette.accent`; a switched-on `Aa`/`W` carries the
+//! `palette.accent` wash `FIND_BAR_ON_WASH` under both. Only `Previous`/`Next` repeat while held
+//! (`src/ui/preview_window/text_find.rs::take_the_press`, `::step_the_hold`).
 
 use super::bubble::{TOOLTIP_GAP_PIXELS, TOOLTIP_PADDING_PIXELS, TOOLTIP_RADIUS};
 use super::primitives::{
@@ -40,82 +37,95 @@ use super::primitives::{
 use crate::text::text_paint::{self, DibSurface};
 use windows::Win32::Foundation::RECT;
 
-/// The card's size and the room its row is given, in the pixels a display's scale multiplies.
+/// Card metrics in logical pixels, multiplied by the display scale factor: width, row height,
+/// padding, top/right page margin, scrollbar clearance gap, corner radius, shadow offset.
 ///
-/// **One row, and wide enough to be one.** Everything a search is asked and stepped with is on the
-/// row beside the query, so a card narrow enough for two rows of it would leave a field a word wide:
-/// the width is what an editor's find widget takes, and a page that has less than that gives up the
-/// margin and then the card rather than the field (see `find_bar_layout`).
+/// WHY width 380: everything sits on ONE row (query field, two switches, count, three commands),
+/// so the card takes an editor find-widget width. `find_bar_layout` narrows the card on a smaller
+/// page (`min(scaled(FIND_BAR_WIDTH), max(right - margin, padding * 2 + side), right)`) instead
+/// of dropping the field; the card keeps `panel.left >= 0` and gives up its left margin first.
 const FIND_BAR_WIDTH: i32 = 380;
 const FIND_BAR_ROW_HEIGHT: i32 = 22;
 const FIND_BAR_PADDING: f32 = 7.0;
 pub(super) const FIND_BAR_MARGIN: f32 = 10.0;
-/// The gap the card keeps from the page's scrollbar, over and above its own margin: the bar is a thin
-/// target a hand reaches for, so a card stopping at its column would read as one card with the bar
-/// and crowd the drag that reaches it — this is the room that keeps the two apart (see
-/// `scrollbar_room`).
+/// Extra gap between the card's right edge and the page's scrollbar column, on top of
+/// `FIND_BAR_MARGIN`: `scrollbar_room` subtracts page padding + bar width + this gap from `width`,
+/// leaving the card `FIND_BAR_MARGIN + FIND_BAR_SCROLLBAR_GAP` clear of the scrollbar's left edge
+/// (`src/text/text_preview/layout.rs::scrollbar_geometry`).
 pub(super) const FIND_BAR_SCROLLBAR_GAP: f32 = 10.0;
 const FIND_BAR_RADIUS: f32 = 9.0;
 const FIND_BAR_SHADOW: f32 = 2.0;
-/// The room the count keeps at the right end of the query's row, where `current/total` is drawn, at
-/// its narrowest: a column narrower than the count it holds is a count with its last digits cut off,
-/// so a count that needs more than this takes more (see `count_text`).
+/// Minimum count-column width in logical pixels; the actual column is
+/// `max(scaled(FIND_BAR_COUNT_WIDTH), measured width of the count text)` (`query_columns`), so a
+/// wider count (`1210/19000`) takes room from the field instead of being clipped (`count_text`).
 pub(super) const FIND_BAR_COUNT_WIDTH: i32 = 44;
-/// The gap between the two step buttons and the close, and the wider one between the switches and the
-/// commands — two groups a hand reaches for for different reasons.
+/// Gap between controls of the same group (close/next/previous, `whole_word`/`case`).
 const FIND_BAR_GAP: i32 = 2;
+/// Wider gap separating groups: previous|count, count|`whole_word`, `case`|query (floored at
+/// `FIND_BAR_GAP` in `find_bar_layout`).
 const FIND_BAR_GROUP_GAP: i32 = 9;
 
-/// The card's marks, in the pixels a display's scale multiplies: a chevron nine across and five tall,
-/// which is what makes it read as a chevron rather than as a narrow `v`, and a stroke uniform in every
-/// direction rather than the caption's diagonals — those are narrowed by the root of two so that a
-/// walk of whole columns comes out at their weight, and a mark drawn with `stroke_segment` has no walk
-/// to answer to. The close cross takes a span of its own beside them, so that it weighs what the two
-/// chevrons do rather than half again as much.
+/// Step-chevron and close-cross metrics in logical pixels.
+///
+/// `step_mark_shape` uses width `scaled(FIND_BAR_CHEVRON_WIDTH).max(6)` and height
+/// `scaled(FIND_BAR_CHEVRON_HEIGHT).max(2)` rounded up to even (9 x 6 at 100%) so the apex lands
+/// on a pixel centre (`step_mark_legs`). `FIND_BAR_MARK_STROKE` is the capsule thickness passed
+/// straight to `src/text/pin_chrome/primitives.rs::stroke_segment` for step marks;
+/// `src/text/pin_chrome/primitives.rs::draw_cross` receives the same thickness for the close cross
+/// but narrows it by `FRAC_1_SQRT_2` internally (as `src/text/pin_chrome/primitives.rs::draw_chevron`
+/// does), with span `scaled(FIND_BAR_CLOSE_SPAN).max(4)`.
 const FIND_BAR_CHEVRON_WIDTH: i32 = 9;
 const FIND_BAR_CHEVRON_HEIGHT: i32 = 5;
 const FIND_BAR_CLOSE_SPAN: i32 = 8;
 const FIND_BAR_MARK_STROKE: f32 = 1.6;
 
-/// How far a control's box is washed toward the card's own text while the pointer is on it, and how
-/// much further while it is held: the two washes a caption's button takes in the same two states (see
-/// `caption::paint_button`), and the wash a switch that is on carries under both of them.
+/// Control-box wash fractions, blended from the card face `panel_color = palette.hover(0.05)`
+/// toward `toward` (white in dark themes, black in light;
+/// `src/text/pin_chrome/primitives.rs::ChromePalette::hover` blends toward the same colour).
+///
+/// `FIND_BAR_HOVER_WASH` (0.10) and `FIND_BAR_PRESSED_WASH` (0.18) match the regular caption
+/// button washes in `src/text/pin_chrome/caption.rs::paint_button` (`palette.hover(0.10)` /
+/// `palette.hover(0.18)`; its close button uses fixed reds and its state buttons use
+/// 0.10/0.15/0.18). `FIND_BAR_ON_WASH` (0.24) is a switched-on switch's `palette.accent` wash,
+/// which lies under any hover/press wash.
 const FIND_BAR_HOVER_WASH: f32 = 0.10;
 const FIND_BAR_PRESSED_WASH: f32 = 0.18;
 const FIND_BAR_ON_WASH: f32 = 0.24;
 
-/// How far the field's selected characters are washed toward the card's text: the same shade the
-/// page itself washes its selection with where its theme names no selection colour of its own, so a
-/// selection in the query reads as the selection under it (see `layout::paint` and its
-/// `blend(page, foreground, 0.25)`).
+/// Selection wash fraction: `blend(panel_color, palette.foreground, 0.25)`, matching the page's
+/// fallback selection highlight `blend(page, theme.foreground, 0.25)` when the theme names no
+/// selection colour (`src/text/text_preview/layout.rs::paint`).
 const FIND_BAR_SELECTION_WASH: f32 = 0.25;
 
-/// The room the caret keeps from the field's edge once a query too wide for the field has scrolled to
-/// keep it in view, in the pixels a display's scale multiplies: enough that the caret is never flush
-/// against an edge, and no more — every pixel of it is a pixel of the query the field could have
-/// shown instead.
+/// Caret clearance from the field edge, in logical pixels, when a too-wide query scrolls to keep
+/// the caret in view: `query_run` uses
+/// `DpiScale::from_dpi(dpi).scaled(FIND_BAR_CARET_MARGIN).max(1)` and keeps the caret at least
+/// that far inside `bar.query`.
 pub(super) const FIND_BAR_CARET_MARGIN: i32 = 2;
 
-/// Where a find bar is, in the window's own coordinates: the card, and one row across it carrying the
-/// query, the two switches, the count and the three commands — the find widget a reader has used in an
-/// editor, where everything a search is asked and stepped with sits beside the query it is asked of.
+/// Find-bar geometry in window coordinates: `panel`, plus one row of boxes across it — query
+/// field, `case` (`Aa`), `whole_word` (`W`), `count`, `previous`/`next`, `close`.
+///
+/// CONTRACT: all-zero rects (`FindBar::default()`) mean no card: `paint_find_bar` returns early and
+/// `holds`/`part_at`/`holds_query` answer `false` (`inside` on an empty rect).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FindBar {
     pub(crate) panel: RECT,
-    /// The query's own field: the part of the row a press places the caret in.
+    /// Query field: a press inside places the caret
+    /// (`src/ui/preview_window/text_find.rs::press_the_field`).
     pub(crate) query: RECT,
     pub(crate) count: RECT,
-    /// The case switch, written `Aa`.
+    /// Case-sensitive switch, labelled `Aa`.
     pub(crate) case: RECT,
-    /// The whole-word switch, written `W`.
+    /// Whole-word switch, labelled `W`.
     pub(crate) whole_word: RECT,
     pub(crate) previous: RECT,
     pub(crate) next: RECT,
     pub(crate) close: RECT,
 }
 
-/// One of the card's five controls, named rather than numbered: a press is answered against the name,
-/// and the number a control sits at moves the moment another is put beside it.
+/// The card's five controls, matched by name rather than index so adding or moving a box cannot
+/// silently re-map a press, a hover or a held repeat.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FindBarPart {
     Case,
@@ -126,9 +136,9 @@ pub(crate) enum FindBarPart {
 }
 
 impl FindBar {
-    /// Where a point in the window falls on the card's controls, if it falls on one: the switches are
-    /// asked first, then the three commands, so two boxes that a page too narrow has pushed into each
-    /// other are still answered in the order a reader reads them.
+    /// Control at window point `(x, y)`, if any: checks `case`, `whole_word`, `previous`,
+    /// `next`, `close` in that order, so on a narrow page where clamped boxes overlap the first
+    /// match in left-to-right order wins (switches before commands).
     pub(crate) fn part_at(&self, x: i32, y: i32) -> Option<FindBarPart> {
         [
             (self.case, FindBarPart::Case),
@@ -142,53 +152,57 @@ impl FindBar {
         .map(|(_, part)| part)
     }
 
-    /// Whether a point is anywhere on the card, its controls and its own face alike: the card floats
-    /// over the page, so nothing under it is what a hand there meant (see `text_find::press`).
+    /// Whether `(x, y)` is anywhere on `panel` — face, controls or padding. A press on the card
+    /// never reaches the page beneath (`src/ui/preview_window/text_find.rs::press`).
     pub(crate) fn holds(&self, x: i32, y: i32) -> bool {
         inside(self.panel, x, y)
     }
 
-    /// Whether a point is in the row the query is drawn in, which is where a press places the caret
-    /// rather than asking nothing of the bar (see `text_find::press_the_field`).
+    /// Whether `(x, y)` is inside `query`: a press there places the caret instead of asking nothing
+    /// of the bar (`src/ui/preview_window/text_find.rs::press_the_field`).
     pub(crate) fn holds_query(&self, x: i32, y: i32) -> bool {
         inside(self.query, x, y)
     }
 }
 
-/// What the card says: the query, the count of the place the reader is on, and the two switches.
+/// Snapshot of what the card says, owned by value so the paint never holds `CURRENT_MEDIA`.
 ///
-/// A value rather than a borrow, like every other answer a paint is handed: the page's state is read
-/// under its lock and the lock is let go of before anything is drawn (see `PinnedPaint`).
+/// CONTRACT: built in `src/ui/preview_window/text_find.rs::find_bar_over` from `FindState`; the
+/// same value-not-borrow rule `src/ui/preview_window/paint.rs::PinnedPaint` follows.
 pub(crate) struct FindBarPaint {
     pub(crate) query: String,
-    /// The caret's place and the other end of the selection, in byte indices of `query` on character
-    /// boundaries. `anchor` equal to `caret` is a caret with nothing selected; anything else is a
-    /// selection drawn washed between the two, with the caret at `caret` whichever end that is (see
-    /// `text_find_field::Field`).
+    /// Caret and selection anchor as UTF-8 byte indices into `query` on char boundaries.
+    /// `anchor == caret` means no selection; otherwise the range between `min..max` is washed and
+    /// the caret is drawn at `caret`, whichever end that is
+    /// (`src/ui/preview_window/text_find_field.rs::Field`).
     pub(crate) caret: usize,
     pub(crate) anchor: usize,
-    /// Whether the caret is drawn at this moment, which is the blink the field's own clock turns
-    /// over: solid from every edit, and off for half of each blink after it (see `CaretBlink`).
+    /// Whether the caret is drawn on this paint (`CaretBlink::lit()`): solid after every edit or
+    /// press (`CaretBlink::restart`), toggled once per
+    /// `src/ui/preview_window/text_find.rs::caret_blink` interval by the pin tick
+    /// (`src/ui/preview_window/text_find.rs::settle` -> `the_caret_turned`).
     pub(crate) caret_lit: bool,
-    /// The control the pointer is over, and the one a press is holding: what a control's box is washed
-    /// for, and what the two chevrons step from while they are held (see `text_find::hover` and
-    /// `text_find::press`).
+    /// `hovered`: control under the pointer (`src/ui/preview_window/text_find.rs::hover`);
+    /// `pressed`: control held by a press until release (`::press` -> `take_the_press`, `::release`),
+    /// which also arms the `Previous`/`Next` repeat (`::step_the_hold`).
     pub(crate) hovered: Option<FindBarPart>,
     pub(crate) pressed: Option<FindBarPart>,
-    /// The match the reader is on, or nothing while the query is empty or found nowhere — which is
-    /// the `0/0` a count reads as.
+    /// 0-based index of the current match in the matches list, or `None` when there are none
+    /// (`src/ui/preview_window/text_find.rs::current_at_or_after` and `::stepped` return `None`
+    /// iff total == 0).
+    /// `count_text` adds 1 for display and prints `0/0` when `total == 0`.
     pub(crate) current: Option<usize>,
     pub(crate) total: usize,
     pub(crate) case_sensitive: bool,
     pub(crate) whole_word: bool,
 }
 
-/// What the card's count says: the place the reader is on out of the places the query was found, or
-/// the `0/0` a count reads as when the query is empty or found nowhere.
+/// Count label: 1-based `current + 1` out of `total`, or `0/0` when `total == 0`.
 ///
-/// It is named here rather than in the paint because the card's layout is written from it: the count's
-/// own column is as wide as its text, so the field beside it is laid out against the count really
-/// drawn and not against one count's worth of room (see `find_bar_layout`).
+/// CONTRACT: `current == None` with `total > 0` renders `0/{total}` (no match selected);
+/// `find_bar_layout` takes this text to size the count column so the field is laid out against
+/// the count really drawn (`src/ui/preview_window/text_find.rs::find_bar_over` calls this via
+/// the re-export `src/text/pin_chrome.rs::find_bar_count_text`).
 pub(crate) fn count_text(current: Option<usize>, total: usize) -> String {
     if total == 0 {
         "0/0".to_string()
@@ -197,25 +211,35 @@ pub(crate) fn count_text(current: Option<usize>, total: usize) -> String {
     }
 }
 
-/// Where the card is drawn for a page of `width` x `height` whose box begins at `top`: against the
-/// page's top-right corner, inside the page's own margin, and as wide as the page leaves room for —
-/// a card wider than its page would be a card drawn over the frame's edge.
+/// Layout of the find card for a page band `width` x `height` starting at window row `top`.
 ///
-/// `count` is what the card is about to say at its right end, and the column it is given is measured
-/// from it rather than fixed: a page searched for a word it holds two thousand of has a wider count
-/// than a page searched for one it holds nine of, and the room is taken out of the field rather than
-/// out of the count's last digits (see `count_text`).
+/// All returned rects are in window coordinates (the page band starts below the pin caption, so
+/// every row includes `top`). The card is anchored to the page's top-right corner with
+/// `FIND_BAR_MARGIN` from its top and right edges.
 ///
-/// **The card keeps clear of the page's scrollbar.** A page longer than its frame draws a bar in its
-/// own right margin — the track ends a page padding in from the edge and is a bar's width across (see
-/// `text_preview::layout::scrollbar_geometry`) — and a card laid out against the frame's edge would be
-/// painted over it, hiding the one sign of how much document is left and swallowing the drag that
-/// reaches it. So on a page that scrolls the card's margin is measured from the scrollbar's left edge
-/// rather than from the frame's, which is the same rule the page's own text column follows and keeps
-/// the card clear at every width and every scale the reader resizes to (see `scrollbar_room`).
+/// CONTRACT:
+/// - `count` is the text `count_text` will draw; the count column width is
+///   `max(scaled(FIND_BAR_COUNT_WIDTH), last element of query_columns(count, dpi))`, so a wider
+///   count takes room from the query field rather than being clipped.
+/// - `scrollbar = true` subtracts `scrollbar_room` from the right edge: the page scrollbar column is
+///   `[width - scaled(PADDING_PIXELS) - scaled(SCROLLBAR_WIDTH_PIXELS).max(1), width - scaled(PADDING_PIXELS)]`
+///   (`src/text/text_preview/layout.rs::scrollbar_geometry`,
+///   `src/text/text_paint.rs::TextMetrics::scrollbar_width`), so `panel.right` lands
+///   `FIND_BAR_MARGIN + FIND_BAR_SCROLLBAR_GAP` left of the scrollbar instead of over it. The page's
+///   own text column keeps the same kind of clearance via
+///   `src/text/text_paint.rs::TextMetrics::scrollbar_space`.
+/// - Card width = `min(scaled(FIND_BAR_WIDTH), max(right - margin, padding * 2 + side), right)`
+///   where `right = (width - margin - scrollbar_room).max(1)`; card height = `padding * 2 + row`.
+///   `panel_width <= right`, so `panel.left >= 0`; on a narrow page the left margin is given up
+///   before the card shrinks further.
+/// - If `height - margin < padding * 2 + row`, returns `FindBar::default()` (zeroed rects, no card
+///   painted) so the card cannot be drawn over the transport bar below the page band.
 ///
-/// Every rectangle is in the window's coordinates rather than the page's: the page is the band between
-/// the pin's chrome, and a press arrives in the window's own points (see `text_find::find_bar`).
+/// Row order (left to right): query field, `case`, `whole_word`, count, `previous`, `next`,
+/// `close`. Control boxes are clamped so `left >= panel.left + padding` (`on_the_card`); on a panel
+/// narrower than `padding * 2 + side` boxes come out narrower than `side`, and a box whose `right`
+/// is already left of `panel.left + padding` gets `left >= right` (empty rect; `inside` never
+/// matches it).
 pub(crate) fn find_bar_layout(
     width: i32,
     height: i32,
@@ -230,25 +254,24 @@ pub(crate) fn find_bar_layout(
     let row = text_paint::scaled(FIND_BAR_ROW_HEIGHT, scale);
     let gap = text_paint::scaled(FIND_BAR_GAP, scale).max(1);
     let group_gap = text_paint::scaled(FIND_BAR_GROUP_GAP, scale).max(gap);
-    // The column is the room the count's own text needs, and never less than the room a count has
-    // always been given: a count that fits moves nothing as it changes, and a count that does not is
-    // drawn whole rather than cut at its last digit.
+    // Count column: scaled floor, widened to the measured count so the right-aligned count in
+    // paint_find_bar fits between `previous` and `whole_word`.
     let count_width = text_paint::scaled(FIND_BAR_COUNT_WIDTH, scale)
         .max(query_columns(count, dpi).last().copied().unwrap_or(0));
-    // A command is a box the row's own height across, so a hand has a square to land in rather than a
-    // mark to hit: the mark inside it is the smaller glyph the caption's buttons are drawn with.
+    // Command boxes are squares: `side = row` (22 logical px at 100%).
     let side = row;
 
-    // The card keeps its margin where the page has room for it and gives it up rather than paint past
-    // the page's edge on one that does not.
+    // Right edge = width - margin - scrollbar room. Width is capped at FIND_BAR_WIDTH and shrunk to
+    // the room left of the right margin, floored at padding * 2 + side while that fits, then capped
+    // at `right` so panel.left never goes below 0.
     let right = (width - margin - scrollbar_room(scrollbar, scale)).max(1);
     let panel_width = text_paint::scaled(FIND_BAR_WIDTH, scale)
         .min((right - margin).max(padding * 2 + side))
         .min(right);
     let wanted_height = padding * 2 + row;
     let panel_top = top + margin;
-    // A page too short to hold the card's row draws no card at all rather than a card painted over the
-    // transport bar below it: there is nowhere for a hand to type on such a page anyway.
+    // Too short for the row plus top/bottom margin: no card at all (zeroed FindBar) rather than
+    // one painted over the transport bar below the page band.
     if height - margin < wanted_height {
         return FindBar::default();
     }
@@ -261,9 +284,10 @@ pub(crate) fn find_bar_layout(
         bottom: panel_top + panel_height,
     };
 
-    // One row, read from the right: the close, the two steps, the count, then the two switches — each
-    // in a box of its own, with the commands tighter together than the switches are and the count kept
-    // apart from both (see `FIND_BAR_GROUP_GAP`). The query is what the rest of the row is left as.
+    // Row laid out right to left: close, next, previous (`FIND_BAR_GAP` apart), count
+    // (`FIND_BAR_GROUP_GAP` from previous), whole_word (`FIND_BAR_GROUP_GAP` from count), case
+    // (`FIND_BAR_GAP` from whole_word); query takes the rest up to `FIND_BAR_GROUP_GAP` left of
+    // case.
     let inner_right = panel.right - padding;
     let row_top = panel.top + padding;
     let close = RECT {
@@ -309,8 +333,9 @@ pub(crate) fn find_bar_layout(
         bottom: row_top + row,
     };
 
-    // A page narrow enough to push a mark off the card's left edge keeps every box on it: an
-    // off-card name would answer at a point nothing is drawn at.
+    // Keep every control's left edge on the card: a box pushed off the left side would answer
+    // part_at where nothing is drawn. Right edge unchanged; if left >= right after clamping the
+    // rect is empty and `inside` never matches it.
     let on_the_card = |rect: RECT| RECT {
         left: rect.left.max(panel.left + padding),
         ..rect
@@ -328,19 +353,17 @@ pub(crate) fn find_bar_layout(
     }
 }
 
-/// The room a switch's tooltip takes below the card, in the pixels a display's scale multiplies: the
-/// gap it hangs by, its own padding about its cell, and the shadow it casts. It is the row the surface
-/// a find bar is written on keeps below the card, because the name is written there and carried across
-/// below the card (see `find_bar_surface_size` and `paint_tooltip`).
+/// Vertical space kept below the card for a switch tooltip, in scaled pixels: `gap + padding +
+/// tooltip_cell + shadow` from `tooltip_shape`. `find_bar_surface_size` adds it to the card
+/// height so the tooltip name can be drawn on the same surface and carried across below the card
+/// (`paint_find_bar`; `src/text/pin_chrome/bubble.rs::paint_tooltip`).
 fn tooltip_room(dpi: u32) -> i32 {
     let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
     let (padding, gap, _, shadow) = tooltip_shape(scale);
     gap + padding + tooltip_cell(scale) + shadow
 }
 
-/// The card's text height and the numbers a switch's tooltip is drawn from at one scale: the room it
-/// keeps about its name, the gap it hangs below the card by, its corner radius and the shadow under
-/// it — the four the caption's own tooltip is drawn with (see `paint_tooltip`).
+/// Tooltip text cell height at `scale`: `scaled(LEVEL_FONT_PIXELS[BODY_LEVEL])`.
 fn tooltip_cell(scale: f32) -> i32 {
     text_paint::scaled(
         text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
@@ -348,13 +371,16 @@ fn tooltip_cell(scale: f32) -> i32 {
     )
 }
 
-/// The room the page's scrollbar takes out of the card's right edge, in device pixels: nothing on a
-/// page short enough not to scroll, and on one that does the page's own right margin plus the bar's
-/// width across plus the gap the card stands off it by, so that the card lands outside the scrollbar's
-/// column with a margin of its own on the far side of it (see
-/// `text_preview::layout::scrollbar_geometry` and `FIND_BAR_SCROLLBAR_GAP`). Measuring it here rather
-/// than handing in a rectangle keeps the card's placement and the bar's the same arithmetic at every
-/// display scale.
+/// Right-edge room taken by the page scrollbar in device pixels: `0` when `scrollbar == false`;
+/// otherwise `scaled(PADDING_PIXELS) + scaled(SCROLLBAR_WIDTH_PIXELS).max(1) +
+/// scaled(FIND_BAR_SCROLLBAR_GAP)`.
+///
+/// Matches `src/text/text_preview/layout.rs::scrollbar_geometry`: the scrollbar column is
+/// `[width - padding - bar_width, width - padding]` with `padding = scaled(PADDING_PIXELS)` and
+/// `bar_width = scaled(SCROLLBAR_WIDTH_PIXELS).max(1)`
+/// (`src/text/text_paint.rs::TextMetrics::scrollbar_width`). Subtracting this from `width -
+/// FIND_BAR_MARGIN` puts `panel.right` at `scrollbar_left - FIND_BAR_MARGIN -
+/// FIND_BAR_SCROLLBAR_GAP`.
 fn scrollbar_room(scrollbar: bool, scale: f32) -> i32 {
     if !scrollbar {
         return 0;
@@ -364,6 +390,12 @@ fn scrollbar_room(scrollbar: bool, scale: f32) -> i32 {
         + text_paint::scaled(FIND_BAR_SCROLLBAR_GAP as i32, scale)
 }
 
+/// `(padding, gap, radius, shadow)` of a switch tooltip at `scale`, in scaled pixels: padding
+/// `scaled(TOOLTIP_PADDING_PIXELS)`, gap `scaled(TOOLTIP_GAP_PIXELS)` (same as
+/// `src/text/pin_chrome/bubble.rs::tooltip_gap`), radius `(TOOLTIP_RADIUS * scale).max(1.0)`,
+/// shadow `(2.0 * scale).round().max(1) as i32` — the same four formulas
+/// `src/text/pin_chrome/bubble.rs::{tooltip_panel_size, paint_tooltip, tooltip_shadow}` use.
+/// GOTCHA: keep in sync with `src/text/pin_chrome/bubble.rs::tooltip_shadow` (see its doc).
 fn tooltip_shape(scale: f32) -> (i32, i32, f32, i32) {
     (
         text_paint::scaled(TOOLTIP_PADDING_PIXELS as i32, scale),
@@ -373,12 +405,14 @@ fn tooltip_shape(scale: f32) -> (i32, i32, f32, i32) {
     )
 }
 
-/// The name a switch says while a pointer rests on it, or nothing for a control that has nothing to
-/// say: `Aa` and `W` are not words, where the two chevrons and the cross are the marks every window a
-/// hand has ever used has drawn its own steps and its own close with (see `paint_find_bar`).
+/// Tooltip text for a switch, or `None` for the three command buttons: only `Case` (`Aa`) and
+/// `WholeWord` (`W`) have names rather than standard icon marks.
 ///
-/// A pressed switch says it as well, because a press is a hand on it: a name that went away the moment
-/// the button was pressed would leave the reader guessing what the box they just washed meant.
+/// Lang keys `pin.find.match_case` (`Match Case`) and `pin.find.match_whole_word`
+/// (`Match Whole Word`) in `lang/en-US.json`.
+///
+/// `paint_find_bar` asks this only for `state.hovered`; a press does not clear `hovered`, so a held
+/// switch keeps its tooltip while the pointer stays over it.
 fn switch_tooltip(part: FindBarPart) -> Option<String> {
     match part {
         FindBarPart::Case => Some(crate::lang::tr!("pin.find.match_case")),
@@ -387,12 +421,13 @@ fn switch_tooltip(part: FindBarPart) -> Option<String> {
     }
 }
 
-/// The size of the surface a find bar is written on: the card, and the row below it a switch's tooltip
-/// hangs in.
+/// Size of the DIB surface `paint_find_bar` draws text on: `(max(1, panel width), max(1, panel
+/// height) + tooltip_room(dpi).max(0))`.
 ///
-/// The surface is the caller's, and it is the card's own size plus that row because the name is
-/// written on it and carried across the window below the card, the way the card's own text is written
-/// on it and carried across the card (see `paint_find_bar` and `carry_text_across`).
+/// CONTRACT: the caller creates a `DibSurface` of this size and blanks it to zero before each
+/// paint; `carry_text_across` treats non-zero alpha as text to carry onto the window's pixels, and
+/// the bottom `tooltip_room` rows hold a hovered switch's tooltip name.
+/// XREF: `src/ui/preview_window/paint.rs::paint_pin_find_bar`.
 pub(crate) fn find_bar_surface_size(card: &FindBar, dpi: u32) -> (u32, u32) {
     (
         (card.panel.right - card.panel.left).max(1) as u32,
@@ -400,47 +435,44 @@ pub(crate) fn find_bar_surface_size(card: &FindBar, dpi: u32) -> (u32, u32) {
     )
 }
 
-/// Whether a point is inside a rectangle, which is half-open the way every box of the chrome is:
-/// two buttons that meet share an edge rather than a column.
+/// Half-open containment: `left <= x < right && top <= y < bottom`. Adjacent boxes that share an
+/// edge match one part, never both.
 fn inside(rect: RECT, x: i32, y: i32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
-/// Where the query is drawn from, given how wide it is: the field's left edge where it fits, and its
-/// right edge less the run where it does not. A query too long for its row rests with its end — the
-/// end a reader is typing at — on the field, and its beginning is what is cut (see `query_run`, which
-/// is where the caret scrolls it to from here).
+/// Left column at which a run of width `measured` is drawn: `min(query.left, query.right -
+/// measured)`. Left-aligned when it fits; right-aligned (run's end on the field's right edge) when
+/// it does not, so the beginning is what is cut. `query_run` scrolls from this resting origin.
 pub(super) fn query_origin(bar: &FindBar, measured: i32) -> i32 {
     (bar.query.right - measured).min(bar.query.left)
 }
 
-/// Where a query's characters are drawn in its field: the columns they end at, and the column the run
-/// begins at, both in the window's coordinates.
-///
-/// One answer rather than two, because a press has to name the character a paint put under the
-/// pointer: `paint_find_bar` and `query_index_at` both read this, so a field that has scrolled is
-/// pressed where it is drawn rather than a field's width away from the hand (see `query_run`).
+/// Where a query run is drawn in its field, in window coordinates: one value shared by
+/// `paint_find_bar` and `query_index_at`, so hit-testing matches the columns that were painted
+/// after scrolling.
 pub(super) struct QueryRun {
-    /// The run's prefix widths, beginning with a zero — so `columns[k]` ends character `k` — and the
-    /// run's whole width last.
+    /// Prefix widths from `measure_run`: `columns[0] == 0`, `columns[k]` is the width of the first
+    /// `k` characters (boundary before character `k`), last entry is the full run width.
     pub(super) columns: Vec<i32>,
-    /// The column, in the window's coordinates, the first character begins at.
+    /// Window x where character 0 starts (`query_run`).
     pub(super) origin: i32,
 }
 
-/// The run a query is drawn as in a field with the caret at `caret`, a character index.
+/// Run layout for `columns` (prefix widths of the whole query) in `bar.query` with the caret at
+/// character index `caret`.
 ///
-/// **The scroll is derived from the caret and stored nowhere**, so a resize, a paste that replaces the
-/// query and an undo can none of them leave the field looking at a column the text has left. A query
-/// that fits never scrolls: there is nothing to bring into the field, and a margin taken from a run
-/// the reader can see whole would cut its beginning to show them air.
+/// INVARIANT: the scroll origin is derived from `caret`, never stored: a resize, paste or undo
+/// cannot leave the field looking at a stale column.
 ///
-/// Past that, the rule every single-line field follows. The run rests where `query_origin` puts it, and
-/// while the caret's own column is inside the field it stays exactly there — a caret moving about
-/// inside the part of the query the reader can see does not shuffle the text under it. Once the caret
-/// is past either edge the run moves the least it can to put the caret back inside, a margin clear of
-/// the edge, so that a caret typing at the end of a long query is a character the reader sees land
-/// rather than one drawn on the field's last column.
+/// - A run that fits (`measured <= query.right - query.left`) never scrolls:
+///   `origin = query_origin(bar, measured)` (left-aligned), no caret margin is applied.
+/// - Otherwise `rest = query_origin(bar, measured)` (right-aligned) and `settled = rest +
+///   columns[caret]` (columns past the end fall back to `measured`). If `settled` is inside
+///   `[query.left + margin, query.right - margin]` (strict `<`/`>` move it), `origin` stays `rest` —
+///   a caret moving inside the visible stretch does not shuffle the text. Outside, `origin` shifts
+///   minimally so the caret lands exactly `margin` inside the violated edge; `margin =
+///   src/text/pin_chrome/primitives.rs::DpiScale::from_dpi(dpi).scaled(FIND_BAR_CARET_MARGIN).max(1)`.
 pub(super) fn query_run(bar: &FindBar, columns: Vec<i32>, caret: usize, dpi: u32) -> QueryRun {
     let measured = columns.last().copied().unwrap_or(0);
     let rest = query_origin(bar, measured);
@@ -467,16 +499,13 @@ pub(super) fn query_run(bar: &FindBar, columns: Vec<i32>, caret: usize, dpi: u32
     QueryRun { columns, origin }
 }
 
-/// The byte index in `query` a point names: the character boundary nearest the point, measured from
-/// the column the query is really drawn at rather than from the field's left edge.
+/// Byte index in `query` of the character boundary nearest window x `x`, using the run that a field
+/// with its caret at byte `caret` draws (`query_run`).
 ///
-/// A press between two letters means the boundary between them, so a point on a character's left
-/// half puts the caret before it and one on its right half after it. The index is a byte index on a
-/// character boundary, which is what the field's caret is (see `text_find_field::Field`).
-///
-/// `caret` is where the field's caret stands, which is what scrolls a query too wide for its row: a
-/// press is answered against the run that caret left on the field, not against one right-aligned from
-/// a field that has scrolled somewhere else (see `query_run`).
+/// CONTRACT: returns `0` for an empty query; past the run's end returns `query.len()`; always a
+/// UTF-8 char boundary (byte start of the named character), matching
+/// `src/ui/preview_window/text_find_field.rs::Field`'s caret. The press is answered against the run
+/// the caret left on the field, not a right-aligned guess.
 pub(crate) fn query_index_at(bar: &FindBar, query: &str, caret: usize, x: i32, dpi: u32) -> usize {
     if query.is_empty() {
         return 0;
@@ -492,23 +521,24 @@ pub(crate) fn query_index_at(bar: &FindBar, query: &str, caret: usize, x: i32, d
         .map_or(query.len(), |(at, _)| at)
 }
 
-/// The columns a query's characters end at, measured on the kept surface at the display's scale.
+/// Prefix widths of `query`'s characters, measured with the `caption_style` font (black ink; GDI
+/// extents depend only on face and size) on the thread-local 1x1 GDI scratch surface via
+/// `src/text/pin_chrome/primitives.rs::GdiTextMeasurer` (`TextMeasurer::measure_run`).
 ///
-/// The style's colours are the card's own, but only its metrics are read: a font's extents do not
-/// depend on the ink it is asked for, and the palette is not read here because a press can arrive
-/// while the theme is being reloaded and a place in a query is not worth waiting for one.
+/// WHY no palette: a press can arrive while the theme is reloading and a query place is not worth
+/// waiting on it. `find_bar_layout` uses this to size the count column; a failed scratch surface
+/// falls back to `vec![0]`.
 fn query_columns(query: &str, dpi: u32) -> Vec<i32> {
     use super::primitives::{DpiScale, GdiTextMeasurer, TextMeasurer};
     GdiTextMeasurer.measure_run(&caption_style([0, 0, 0]), query, DpiScale::from_dpi(dpi))
 }
 
-/// The place in a run a column names: the boundary nearest the point, given the column the run is
-/// drawn from and the width of every character before it.
+/// Character boundary nearest window x `x` in a run with prefix widths `columns` starting at
+/// `origin` (`QueryRun`).
 ///
-/// `columns` is the run's own prefix widths, beginning with a zero: `columns[k]` is the width of the
-/// first `k` characters, and its last element is the run's whole width. The origin is passed rather
-/// than assumed to be the field's left edge, because a query too long for its row is drawn from the
-/// right (see `query_origin`).
+/// `at = x - origin`: `at <= 0` or `columns.len() < 2` -> `0`; otherwise the first boundary with
+/// `at < columns[index]` wins, picking `index - 1` when `(at - left) * 2 < right - left` else
+/// `index` (ties go right). Past the last column -> `columns.len() - 1`.
 pub(super) fn index_at_column(columns: &[i32], origin: i32, x: i32) -> usize {
     let at = x - origin;
     if at <= 0 || columns.len() < 2 {
@@ -526,14 +556,30 @@ pub(super) fn index_at_column(columns: &[i32], origin: i32, x: i32) -> usize {
     columns.len() - 1
 }
 
-/// Paint the card: its panel and hairline, the two switches where they are on, the three marks, the
-/// query with its caret, and the count.
+/// Paint the find card into a BGRA premultiplied `buffer` of `width` stride: panel, controls and
+/// marks in window pixels, GDI text on `surface` carried across, caret last.
 ///
-/// The panel and the marks are drawn straight into the window's own pixels, because that is what they
-/// are — a card over a picture, with the page behind it. The text is not, because GDI needs a device
-/// context: it is drawn onto the surface the caller keeps, and then carried across the card (see
-/// `carry_text_across`), which is the road the caption's tooltip and the menu's labels take.
-#[allow(clippy::too_many_arguments)] // The card, what it says, and the surface it is written on are one paint.
+/// ORDER:
+/// 1. Return early if `bar.panel` is empty (zeroed `FindBar`).
+/// 2. Panel shadow, opaque panel, hairline into `buffer`. Flat, not shaded: a gradient behind text
+///    shows a band through the glyphs (same as `src/text/pin_chrome/bubble.rs::paint_tooltip`).
+/// 3. Control boxes: on-wash (`FIND_BAR_ON_WASH` of accent), then press/hover wash; then marks
+///    (`draw_step_mark`, `draw_cross`) in `ink_of` (accent when switched on or pressed).
+/// 4. Text on `surface`: selection wash box into `buffer` first, then query pieces, count, switch
+///    labels and tooltip name via `src/text/text_paint.rs::RunPainter::draw`, recording each drawn
+///    box in `boxes`.
+/// 5. Drop painter, `seal_text` each box (alpha -> 255), `carry_text_across` copies non-zero-alpha
+///    surface pixels at `bar.panel` top-left over `buffer`.
+/// 6. Caret last, after carrying: carried boxes are opaque and would overwrite it. Clamped to
+///    `bar.query.right - caret_width`; skipped if left of `bar.query.left`.
+///
+/// INVARIANT: query boxes are clipped to `bar.query` (`in_the_field`) before drawing, sealing and
+/// carrying; a wider box would overwrite panel pixels with unrendered surface columns.
+///
+/// CONTRACT: `surface` is sized by `find_bar_surface_size` and zeroed before the call
+/// (`src/ui/preview_window/paint.rs::paint_pin_find_bar`); `buffer` is `width * rows * 4` BGRA
+/// premultiplied (`src/text/pin_chrome/primitives.rs::put`).
+#[allow(clippy::too_many_arguments)] // One paint: buffer, width, palette, card, state, text surface, dpi.
 pub(crate) fn paint_find_bar(
     buffer: &mut [u8],
     width: i32,
@@ -553,9 +599,9 @@ pub(crate) fn paint_find_bar(
     let stroke = (FIND_BAR_MARK_STROKE * scale).max(1.0);
     let panel_color = palette.hover(0.05);
 
-    // The shadow, the panel, and a hairline around it: a flat panel rather than a shaded one, because
-    // a query written across a gradient has a shade running through it — the same reason the
-    // caption's tooltip is flat (see `paint_tooltip`).
+    // Shadow, opaque panel, hairline. Flat (no gradient) for the same reason
+    // `src/text/pin_chrome/bubble.rs::paint_tooltip` is flat: a gradient behind the query shows a
+    // band through the glyphs.
     fill_round_rect(
         buffer,
         width,
@@ -569,9 +615,9 @@ pub(crate) fn paint_find_bar(
         [0, 0, 0],
         0.32,
     );
-    // The panel is opaque rather than almost so: the query and the count are written on a surface of
-    // the card's own and carried over it as whole pixels, and a panel that is even a shade transparent
-    // shows the run's box as a band of another colour across itself.
+    // Panel is fully opaque: query/count runs are carried over it as opaque pixels (`seal_text` sets
+    // alpha 255), and a translucent panel would show a band where a carried box differs from the panel
+    // behind it.
     fill_round_rect(
         buffer,
         width,
@@ -591,13 +637,12 @@ pub(crate) fn paint_find_bar(
         1.0,
     );
 
-    // A switch that is on is a button held down: the same wash and the same accent ink a caption's
-    // button uses for the state it is in, so that `Aa` on and `Aa` off are told apart at a glance.
-    //
-    // The pointer's own two states are washed over that wash rather than instead of it, in this order,
-    // and `washed` below is the same order applied to a colour — the two have to agree, because the run
-    // of a switch's name is written against the colour its box was washed to and carried across as
-    // whole pixels (see `carry_text_across`).
+    // A switched-on box carries the accent wash `FIND_BAR_ON_WASH` and its label/mark the accent ink.
+    // The hover/press wash goes OVER the on-wash, in this order; `washed` (below) applies the same
+    // order to a colour and must agree, because a switch label is drawn on `surface` against
+    // `washed(...)` and carried across as an opaque box (`carry_text_across`).
+    // `toward` is the opposite-end colour `src/text/pin_chrome/primitives.rs::ChromePalette::hover`
+    // blends toward (white in dark themes, black in light).
     let toward = if palette.dark {
         [255, 255, 255]
     } else {
@@ -661,8 +706,7 @@ pub(crate) fn paint_find_bar(
         }
     }
 
-    // A control whose press is held, or a switch that is on, carries the accent: the ink is what says
-    // which button was pressed rather than merely that a pointer is over the row.
+    // Ink: accent when switched on or held pressed, else foreground.
     let ink_of = |part: FindBarPart| {
         if switched(part) || state.pressed == Some(part) {
             palette.accent
@@ -700,28 +744,27 @@ pub(crate) fn paint_find_bar(
         ink_of(FindBarPart::Close),
     );
 
-    // The text: the query, its caret, the count and the two switch names. Drawn on the caller's
-    // surface, which is the card's own size, and sealed over the boxes the runs fill (see
-    // `paint_tooltip` for why GDI's alpha byte has to be given back).
+    // Text is drawn onto `surface` (GDI needs a DC), sealed, then carried across. `surface` is
+    // `find_bar_surface_size` (card + tooltip row) and is zeroed before this call
+    // (`src/ui/preview_window/paint.rs::paint_pin_find_bar`); GDI leaves alpha 0, hence `seal_text`.
     let cell = text_paint::scaled(
         text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
         scale,
     );
     let centered_top = |rect: RECT| rect.top + ((rect.bottom - rect.top - cell) / 2).max(0);
     let style = caption_style(palette.foreground);
-    // Everything the text is drawn against is the card's own surface, so a box of the window's is
-    // taken back to the card's corner first (see `carry_text_across`).
+    // Window-coordinate box -> `surface` coordinates (surface origin is `bar.panel` top-left;
+    // `carry_text_across` maps it back).
     let on_the_surface = |rect: RECT| RECT {
         left: rect.left - bar.panel.left,
         top: rect.top - bar.panel.top,
         right: rect.right - bar.panel.left,
         bottom: rect.bottom - bar.panel.top,
     };
-    // **The field is the limit on everything the query draws.** A character the run has scrolled half
-    // outside the field is cut at its edge rather than drawn over the card's padding, and the box that
-    // is sealed and carried across is this clipped one and not the run's whole width: a box as wide as
-    // the run would seal the columns the field never showed and carry them over its own panel as a band
-    // of another colour (see `seal_text` and `carry_text_across`).
+    // Clip every query box to `bar.query`: a glyph half outside the field is cut at the field edge
+    // instead of drawn over the card's padding, and sealing/carrying uses this clipped box. A
+    // full-run box would seal surface columns the field never showed and carry them over the panel
+    // as a band.
     let in_the_field = |rect: RECT| RECT {
         left: rect.left.max(bar.query.left),
         top: rect.top.max(bar.query.top),
@@ -729,25 +772,22 @@ pub(crate) fn paint_find_bar(
         bottom: rect.bottom.min(bar.query.bottom),
     };
     let mut painter = text_paint::RunPainter::new(surface, scale);
-    // The window-coordinate boxes the runs really fill, so that what is sealed and carried across is
-    // the run's own box and not a button's whole width: a sealed pixel the run never reached would be
-    // a blank one carried over the panel as black.
+    // Window-coordinate boxes drawn on `surface`; only these are sealed and carried across. A box
+    // wider than the ink (e.g. a whole button) would seal blank surface pixels (alpha 255, colour
+    // 0) and carry them over the panel as black.
     let mut boxes: Vec<RECT> = Vec::new();
 
-    // The query, as the columns its characters end at: measured once, and read by everything that has
-    // to place something in the run — the wash under a selection, the pieces the run is drawn in, and
-    // the caret. A query wider than the room it has is scrolled by the caret and cut at the field: the
-    // two ends of the selection are counted in characters of the run rather than in its bytes, and the
-    // column the run begins at comes from the caret alone (see `query_run`).
+    // Prefix widths of the run (`measure_run`); empty query -> `[0]`. Read by the selection wash,
+    // piece splitting and caret placement. A scrolled run's origin comes from `query_run`.
     let columns = if state.query.is_empty() {
         vec![0]
     } else {
         measure_run(surface, &style, &state.query, scale)
     };
 
-    // The two ends of the selection, in characters of the run rather than in its bytes: a column is
-    // one character wide here, and a character outside the basic plane is one column as well as one
-    // `char` (see `measure_run`).
+    // Selection ends as character indices (not bytes; `char_index` clamps to char count). A
+    // supplementary-plane char is one `char` and one column: `measure_run` folds its two UTF-16
+    // units into one column.
     let characters = state.query.chars().count();
     let caret = char_index(&state.query, state.caret).min(characters);
     let anchor = char_index(&state.query, state.anchor).min(characters);
@@ -757,10 +797,8 @@ pub(crate) fn paint_find_bar(
     let measured = columns.last().copied().unwrap_or(0);
     let line_top = centered_top(bar.query);
 
-    // A selection is washed in the field the way the page washes its own. It is put down in the
-    // window's pixels before the runs are carried across, so that a glyph over it is composited over
-    // the wash rather than over the panel; the pieces below then draw their own boxes in the same
-    // wash, which keeps what is carried across the run's own colour.
+    // Selection wash: painted into `buffer` first (under the carried text), then run pieces use the
+    // same `wash` as their background on `surface`, so the carried box matches the wash.
     let wash = text_paint::blend(panel_color, palette.foreground, FIND_BAR_SELECTION_WASH);
     if let Some((from, to)) = selected {
         let box_ = in_the_field(RECT {
@@ -774,9 +812,8 @@ pub(crate) fn paint_find_bar(
         }
     }
 
-    // The run is drawn in the pieces the selection cuts it into, each at its own column and over its
-    // own background: a selected piece's background is the wash, so the run and its selection cannot
-    // disagree about where one ends and the other begins.
+    // Split the query at selection edges into pieces, each drawn over its own background (wash when
+    // selected, panel colour otherwise) so run and wash agree on boundaries.
     if !state.query.is_empty() {
         let pieces: Vec<char> = state.query.chars().collect();
         let mut edges = vec![0usize, characters];
@@ -795,9 +832,8 @@ pub(crate) fn paint_find_bar(
 
             let text: String = pieces[from..to].iter().collect();
             let left = origin + columns[from];
-            // The piece is drawn from its own column, which for a scrolled run can be off the field:
-            // the text's origin stays there so the characters in view are the ones the columns named,
-            // and the clipped box is what cuts the ones the field has no room for.
+            // Origin stays at the piece's true column (may be left of the field for a scrolled run)
+            // so glyphs align with `columns`; the clipped `box_` cuts anything outside the field.
             let box_ = in_the_field(RECT {
                 left,
                 top: line_top,
@@ -825,8 +861,9 @@ pub(crate) fn paint_find_bar(
 
     let count = count_text(state.current, state.total);
     let count_width = measure_text(surface, &style, &count, scale);
-    // The count is right-aligned at the row's end and grows leftwards over the room the layout gave
-    // it, rather than being cut at the column a shorter count was laid out in (see `find_bar_layout`).
+    // Count right-aligned at `bar.count.right` and grown leftwards, clamped at `bar.query.left`.
+    // `find_bar_layout` sized the column to at least the measured count, so the clamp only bites
+    // if the count outgrew the layout's measurement.
     let count_left = (bar.count.right - count_width).max(bar.query.left);
     let count_top = centered_top(bar.count);
     let count_box = RECT {
@@ -845,6 +882,8 @@ pub(crate) fn paint_find_bar(
     );
     boxes.push(count_box);
 
+    // Switch labels: box is the measured run clipped to the control's right edge (seal/carry box);
+    // background `washed(part, switched(part))` matches the box fill above.
     for (rect, text, part) in [
         (bar.case, "Aa", FindBarPart::Case),
         (bar.whole_word, "W", FindBarPart::WholeWord),
@@ -869,14 +908,10 @@ pub(crate) fn paint_find_bar(
         boxes.push(box_);
     }
 
-    // The name a switch says while a pointer rests on it: a card of its own, hanging below the card,
-    // the way a caption's tooltip hangs below the strip — because the card has no room for a word that
-    // is not the query (see `switch_tooltip` and `paint_tooltip`).
-    //
-    // Its panel is put down straight into the window's pixels, because it is a panel over the page; its
-    // name is not, because GDI needs a device context, so it is written on the surface the card's text
-    // is written on — in the row `find_bar_surface_size` keeps below the card for it — and carried
-    // across with everything else (see `seal_text` and `carry_text_across`).
+    // Hover tooltip for a switch: its own panel below the card at `bar.panel.bottom + gap`, centred
+    // on the switch (clamped to `[0, width - panel_width]`), because the card has no room for a word
+    // (`switch_tooltip`). Panel drawn directly into `buffer`; name drawn on `surface` in the
+    // `tooltip_room` rows `find_bar_surface_size` reserves and carried across with the card text.
     let buffer_height = (buffer.len() / (width.max(1) as usize * 4)) as i32;
     if let Some(text) = state.hovered.and_then(switch_tooltip) {
         let anchor = if state.hovered == Some(FindBarPart::WholeWord) {
@@ -898,8 +933,9 @@ pub(crate) fn paint_find_bar(
             bottom: top + panel_height,
         };
 
-        // A name with nowhere to be drawn is not drawn at all: half a tooltip over the page's last row
-        // is worse than the name waiting for a window with room for it.
+        // Skip a tooltip that does not fit the window buffer (`panel.bottom + shadow`) or the
+        // surface row (`panel.bottom - bar.panel.top <= surface.height`): half a tooltip is worse
+        // than none.
         if panel_width > 0
             && panel_height > 0
             && panel.bottom + shadow <= buffer_height
@@ -958,30 +994,24 @@ pub(crate) fn paint_find_bar(
 
     drop(painter);
 
-    // Every run was drawn over the whole of its own box, so the boxes are given their coverage back;
-    // what is then carried across is those boxes and no more, and the marks and the panel already in
-    // the window's pixels are left as they are.
+    // Seal every recorded box (alpha -> 255), then carry the surface over the card at `bar.panel`
+    // top-left. Panel and marks already in `buffer` are untouched because `carry_text_across` only
+    // copies non-zero-alpha pixels.
     for box_ in boxes {
         seal_text(surface, on_the_surface(box_));
     }
 
     carry_text_across(surface, buffer, width, bar.panel);
 
-    // The caret: one column at the place in the run the caret is at, placed where the query was really
-    // drawn rather than off the field's left edge — a long query is scrolled to keep this column in
-    // view, and a caret counted from the left of the field is a caret nowhere near the text. With a
-    // selection it stands at the focus end of it, which is where the next character typed will land.
+    // Caret: one column at `origin + columns[caret]`, drawn AFTER `carry_text_across` because carried
+    // boxes are opaque and would overwrite it. Clamped to `bar.query.right - caret_width` and skipped
+    // if left of `bar.query.left`, so it stays a column of the field (never over the count). With a
+    // selection it stands at `caret`, the focus end where the next typed char lands.
     //
-    // It is the text's own line and not the row's: `cell` is the run's height and `line_top` its top,
-    // so the column spans that box, inset a pixel at either end so that it sits inside the line rather
-    // than on its edges. It is drawn solid, at full coverage and in the accent, while its blink is on:
-    // the field is the one caret a pinned page has, and it blinks at the rate the system's own caret
-    // blinks rather than putting a static page on the frame cadence for ever.
-    //
-    // It is put down after the runs have been carried across and not before: a run's box is carried as
-    // whole pixels, so a caret painted under one is a column of panel colour again. And it is a column
-    // of the field: the field's own last column is the furthest right it may stand, so a caret at the
-    // end of a run exactly as wide as its row is inside the row rather than over the count beside it.
+    // Vertical extent is the text line (`line_top .. line_top + cell`) inset by `inset` at top and
+    // bottom. Drawn at full coverage in `palette.accent` only while `state.caret_lit` (blink is
+    // clocked by the pin tick, not by a paint cadence: `src/ui/preview_window/text_find.rs::settle`
+    // -> `the_caret_turned`).
     if state.caret_lit {
         let caret_width = text_paint::scaled(1, scale).max(1);
         let inset = text_paint::scaled(1, scale).max(1);
@@ -1004,16 +1034,18 @@ pub(crate) fn paint_find_bar(
     }
 }
 
-/// The character index of a byte index: a caret is a place in a UTF-8 string, and a column is a place
-/// among its characters, so a paint or a press walks the one to name the other. A byte index that has
-/// somehow landed inside a character is read as the boundary before it rather than panicking.
+/// Character index of byte offset `byte` in `text`: count of `char_indices()` starts `< byte`.
+/// A `byte` inside a multi-byte character resolves to the boundary before that character; past
+/// the end resolves to the char count. Never panics; `Field`'s caret/anchor are char boundaries.
 pub(super) fn char_index(text: &str, byte: usize) -> usize {
     text.char_indices().take_while(|(at, _)| *at < byte).count()
 }
 
-/// One chevron pointing up or down, the mark the two step buttons carry: two arms closing on the one
-/// apex the mark points at, drawn as strokes for the reason the caption's sideways chevrons are (see
-/// `draw_chevron`).
+/// One up/down step chevron centred on integer pixel `(center_x, center_y)` as two
+/// `src/text/pin_chrome/primitives.rs::stroke_segment` capsules sharing the apex (round join and
+/// round caps). `thickness = (FIND_BAR_MARK_STROKE * scale).max(1.0)` is passed straight, not
+/// divided by `FRAC_1_SQRT_2` as `src/text/pin_chrome/primitives.rs::draw_chevron` and
+/// `::draw_cross` do.
 fn draw_step_mark(
     buffer: &mut [u8],
     width: i32,
@@ -1024,37 +1056,36 @@ fn draw_step_mark(
     pointing_up: bool,
 ) {
     let (mark_width, mark_height) = step_mark_shape(scale);
-    // One width in every direction rather than the caption's diagonals, which are narrowed by the root
-    // of two so that a walk of columns comes out at their weight: there is no walk here, and a mark
-    // drawn with `stroke_segment` is the width it is asked for.
+    // Uniform thickness in every direction: no column-walk weight conversion is needed for
+    // `stroke_segment` whereas `src/text/pin_chrome/primitives.rs::draw_chevron` halves its
+    // thickness by `FRAC_1_SQRT_2`.
     let thickness = (FIND_BAR_MARK_STROKE * scale).max(1.0);
 
     for (far, apex) in step_mark_legs(center_x, center_y, mark_width, mark_height, pointing_up) {
-        // The two legs meet at one point: the stroke rounds that shared end into a join and the two
-        // free ends into caps, which is the whole of what a chevron needs (see `stroke_segment`).
+        // Both legs share the apex point: the capsule join rounds it and free ends get round caps.
         stroke_segment(buffer, width, far, apex, thickness, color, 1.0);
     }
 }
 
-/// How big a step mark is at `scale`: as wide as it is asked for, and a whole even number of pixels
-/// tall.
+/// Step mark `(width, height)` at `scale`: `width = scaled(FIND_BAR_CHEVRON_WIDTH).max(6)`,
+/// `height = scaled(FIND_BAR_CHEVRON_HEIGHT).max(2)` rounded up to the next even number.
 ///
-/// Even is what keeps the apex on a pixel centre: an odd height that had its box centred on the button
-/// would put the apex on a boundary between two pixels, where the join is drawn as two half-lit ones.
+/// WHY even: `step_mark_legs` centres on `center + 0.5`; an odd height puts the apex half a pixel
+/// off a pixel centre and the join renders as two half-lit pixels.
 pub(super) fn step_mark_shape(scale: f32) -> (i32, i32) {
     let width = text_paint::scaled(FIND_BAR_CHEVRON_WIDTH, scale).max(6);
     let height = text_paint::scaled(FIND_BAR_CHEVRON_HEIGHT, scale).max(2);
     (width, ((height + 1) / 2) * 2)
 }
 
-/// The two legs a step mark is drawn from, as `(free end, apex)` pairs, for a mark `width` across and
-/// `height` tall.
+/// Two `(free end, apex)` leg endpoints for a chevron `width` x `height` centred on integer pixel
+/// `(center_x, center_y)`.
 ///
-/// The apex is on a pixel centre, and the free ends are a whole number of pixels above or below it, so
-/// the join and both caps land on the same grid rather than each of them a half pixel off it. The
-/// mark's box is centred on the button's own middle and not its legs' middle: the chevron's mass sits
-/// nearer its apex, so a mark centred by its ends is a mark that reads as hanging off the middle of
-/// the button it is in.
+/// Coordinates are `f32` pixel centres (`center + 0.5`): apex at `middle_y ∓ height/2`,
+/// `middle_x`; free ends at `middle_x ± width/2`, `middle_y ± height/2` (pointing up: apex above).
+/// With even `height` the apex/free ends land on x.5/y.5 (pixel centres) and the bounding box is
+/// symmetric about the button centre. Do not re-centre on the drawn ink: the chevron's mass sits
+/// toward its apex, so centring by the legs shifts the mark off the button's middle.
 pub(super) fn step_mark_legs(
     center_x: i32,
     center_y: i32,
@@ -1077,10 +1108,13 @@ pub(super) fn step_mark_legs(
     ]
 }
 
-/// Give the alpha byte back to a box GDI drew text over, so that what is carried across is the run
-/// rather than nothing: GDI leaves it at zero, and a run drawn over the whole of its own box is the
-/// box's coverage to seal (see `paint_tooltip`).
+/// Set alpha to 255 across `rect` (clipped to `surface` bounds), undoing GDI's zero alpha so
+/// `carry_text_across` copies the run's whole box. Same sealing as
+/// `src/text/pin_chrome/bubble.rs::paint_tooltip` does for the caption tooltip name.
 fn seal_text(surface: &DibSurface, rect: RECT) {
+    // SAFETY: `surface` is shared-borrowed (no `&mut` alias to its pixels exists) and is a top-down
+    // 32-bit DIB of `width * height * 4` bytes; the slice covers that exact range and is used only
+    // inside this function (`src/text/pin_chrome/primitives.rs::surface_pixels` contract).
     let pixels = unsafe {
         std::slice::from_raw_parts_mut(
             surface_pixels(surface),
@@ -1095,15 +1129,18 @@ fn seal_text(surface: &DibSurface, rect: RECT) {
     }
 }
 
-/// Put the text a card-sized surface was drawn on into the window's own pixels, at the card's corner
-/// and over the panel that was drawn there first.
+/// Composite `surface`'s non-zero-alpha pixels into `out` (`width`-stride BGRA premultiplied) at
+/// `(panel.left + x, panel.top + y)`, skipping alpha 0 and clipping `out_x < 0 || out_y < 0 ||
+/// out_x >= width` and buffer end.
 ///
-/// A pixel the run did not reach is left exactly as it was, which is what makes this the text rather
-/// than a rectangle of card-coloured surface: the run's background is written over the whole of its
-/// box, and its coverage is what separates the letters from the box around them. The card's panel and
-/// marks are already in the buffer and none of them is touched (see `composite_text_into`, the same
-/// road at the panel's own corner).
+/// CONTRACT: source pixels are premultiplied; after `seal_text` alpha is 255 inside text boxes
+/// (so `over + under * (255 - 255) / 255 == over` replaces the destination) and 0 elsewhere
+/// (skipped); `pixel[3]` is set to 255. Same compositing as
+/// `src/text/pin_chrome/bubble.rs::composite_text_into`, anchored at `panel` top-left. `panel` is
+/// `bar.panel`; tooltip name rows in the extra `tooltip_room` surface height land below the card.
 fn carry_text_across(surface: &DibSurface, out: &mut [u8], width: i32, panel: RECT) {
+    // SAFETY: `surface` is shared-borrowed and unchanged during the read; `surface_pixels` exposes
+    // a top-down 32-bit DIB of `width * height * 4` bytes, covered exactly by this slice.
     let source = unsafe {
         std::slice::from_raw_parts(
             surface_pixels(surface),

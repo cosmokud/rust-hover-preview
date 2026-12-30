@@ -1,17 +1,19 @@
-//! The caret a pinned page of text draws, and the read-only pill its caption wears.
+//! Pinned text-page chrome: the caret bar (`paint_text_caret`) and the caption's read-only pill
+//! (`paint_read_only_pill`).
 //!
-//! **The caret is a mark over the composed frame, not a part of it.** A selection is a colour laid
-//! under the text and belongs in the frame the page is painted into; a caret is a bar laid *over* a
-//! character, and it goes away again every half second — so a frame drawn again for each phase would
-//! restyle and repaint a screenful of text twice a second for a mark one pixel wide. The bar is drawn
-//! into the composited band instead, from the place the page says the caret is (see
-//! `text_preview::caret_rect` and `text_caret::caret_mark`).
+//! Caret is drawn over the composited band, not into the frame: a selection is text-backed colour
+//! belonging to the frame, while the caret blinks at the system interval
+//! (`src/ui/preview_window/text_find.rs::caret_blink`: `GetCaretBlinkTime`, 530 ms fallback), so
+//! repainting a whole page frame per phase is avoided by drawing one bar into the band from
+//! `src/text/text_preview/frame.rs::caret_rect` and
+//! `src/ui/preview_window/text_caret.rs::caret_mark`.
 //!
-//! **The read-only pill is a caption's own.** The page is a view of a file and nothing a reader does
-//! to it reaches the disk (see `text_caret`), and a caption that says so is the difference between a
-//! window that ignores a keystroke and a window that is broken. The pill is a hairline ring, an
-//! accent wash, a padlock drawn from this module's primitives and the words `Read only`, and it is
-//! drawn at the caption's own stroke width and scale so that it belongs to the strip it stands on.
+//! Read-only pill belongs to the caption: pinned media carrying `text_state` (text page / archive
+//! listing; `src/ui/preview_window/paint.rs::pinned_read_only`) is view-only — no keystroke reaches
+//! the file (`src/ui/preview_window/text_caret.rs` module doc). Pill = capsule wash + accent
+//! hairline + hand-drawn padlock (rounded-rect body + `stroke_top_arc` shackle) + localized
+//! `pin.page.read_only` (en-US "Read only"); stroke matches caption glyphs
+//! (`GLYPH_STROKE_PIXELS * scale`).
 
 use super::primitives::{
     caption_style, fill_box, fill_round_rect, stroke_round_rect, stroke_top_arc, surface_pixels,
@@ -20,26 +22,24 @@ use super::primitives::{
 use crate::text::text_paint::{self, DibSurface};
 use windows::Win32::Foundation::RECT;
 
-/// How wide the bar a page's caret is drawn is, in the units a display's scale multiplies. One
-/// logical pixel: a caret is a hairline over the text rather than a mark beside it, and every editor
-/// on the desktop draws one this wide.
+/// Caret bar width in logical pixels (scaled by `DpiScale::factor` via `text_paint::scaled`,
+/// which floors at 1 physical px): a 1 logical px hairline.
 const CARET_PIXELS: f32 = 1.0;
 
-/// How much of the caret's own line height the bar takes. Less than the whole of it, so that the bar
-/// reads as a mark between two lines rather than as a character that has been painted over.
+/// Fraction of the painted line height the caret bar occupies (`0.82`); the remaining 18% is split
+/// as `inset` above and below so the bar sits inside the line box.
 const CARET_HEIGHT_SHARE: f32 = 0.82;
 
-/// Draw the caret a page is holding, where the page says it stands.
-///
-/// `rect` is the bar's place among the painted lines of the frame (see `text_preview::caret_rect`),
-/// and `origin_y` is the row of the composited band the frame's own first line lands at: the page is
-/// drawn below the caption, and a caret measured in the frame's coordinates has to be carried into
-/// the band's the way the frame itself is.
-///
-/// Nothing is drawn where the place is not one of the lines on screen, which is what a caret
-/// scrolled past the edge of the box is — the page is what moves to keep a caret visible, and a bar
-/// drawn at the frame's edge for one that is not on it would be a mark in the wrong place (see
-/// `TextPreviewState::scroll_to_show`).
+/// Draw the caret bar into `buffer` (over the composited frame, not part of the frame): `rect` is
+/// the caret rect in frame coordinates from `text_preview::caret_rect`
+/// (`src/text/text_preview/frame.rs::caret_rect`), `origin_y` is the band row the frame's first
+/// line lands at (`band_top.max(0)` in `src/ui/preview_window/paint.rs::paint_pin_caret`).
+/// CONTRACT: caller passes only a `Some` rect (the caret line is painted in the current frame; an
+/// off-screen caret yields `None`). Bar = `rect.left` to `rect.left + stroke`, where
+/// `stroke = text_paint::scaled(1, scale)` (min 1 px); `palette.foreground`, coverage 1.0;
+/// `fill_box`/`put` clip to the buffer.
+/// XREF: `TextPreviewState::scroll_to_show` (`src/ui/preview_window/media_types.rs`) scrolls the
+/// page so an off-screen caret comes into view rather than drawing a bar at the frame edge.
 pub(crate) fn paint_text_caret(
     buffer: &mut [u8],
     width: i32,
@@ -51,8 +51,8 @@ pub(crate) fn paint_text_caret(
     let scale = DpiScale::from_dpi(dpi).factor();
     let stroke = text_paint::scaled(CARET_PIXELS as i32, scale).max(1);
 
-    // The bar is the line's height less a little at either end, centered on the line: a caret that
-    // filled the whole of its line would touch the descenders above and the ascenders below.
+    // Bar spans `rect.top + origin_y + inset .. rect.bottom + origin_y - inset`, where
+    // `inset = round(height * (1 - CARET_HEIGHT_SHARE) / 2)`.
     let inset = ((rect.bottom - rect.top) as f32 * (1.0 - CARET_HEIGHT_SHARE) / 2.0).round() as i32;
     let top = rect.top + origin_y + inset;
     let bottom = rect.bottom + origin_y - inset;
@@ -71,32 +71,33 @@ pub(crate) fn paint_text_caret(
     );
 }
 
-/// How tall the read-only pill is at a display's scale, and how much room it keeps beside the caption
-/// buttons: the whole of what `caption::title_room` takes off for it, and the whole of what the pill
-/// is drawn in.
+/// Read-only pill height in logical pixels (scaled via `text_paint::scaled`), used by
+/// `caption::caption_text_layout_with` and `read_only_pill_box`. Width is measured
+/// (`read_only_pill_width_cached`); lateral gaps are `READ_ONLY_PILL_GAP_PIXELS`.
 pub(super) const READ_ONLY_PILL_PIXELS: f32 = 20.0;
 
-/// How much room the pill keeps clear of the name beside it and of the buttons beyond it.
+/// Logical-pixel gap the pill keeps from the caption buttons; reserved twice (button side + name
+/// side) in `caption::title_room_beside_pill[_with]` and applied between pill and button edge in
+/// `caption::caption_text_layout_with` / `read_only_pill_box`.
 pub(super) const READ_ONLY_PILL_GAP_PIXELS: f32 = 8.0;
 
-/// The words the pill says, which are the whole of what it is for: a window that ignores a keystroke
-/// says so rather than leaving the reader to work out why. Read from the language files at each
-/// measure and each draw — the pill is two words and a tiny box, and a language changed under an
-/// open window is answered by the next paint rather than by a cache to invalidate.
+/// Localized pill label from `lang::tr!("pin.page.read_only")` (en-US "Read only"), read on every
+/// measure and draw (no cache to invalidate on language change; the label is part of the
+/// width-cache key).
 fn read_only_words() -> String {
     crate::lang::tr!("pin.page.read_only")
 }
 
 thread_local! {
-    /// The pill's widths, by the words and the display scale together: the words are in the key so
-    /// that a language changed under an open window measures the new pill rather than answering the
-    /// old language's width from the cache (the same keying `transport::CLOCK_WIDTHS` uses).
+    /// Thread-local pill width cache keyed by `(label, dpi)` (label in the key so a language
+    /// change misses), capacity 16. Same keying as `CLOCK_WIDTHS` in
+    /// `src/text/pin_chrome/transport.rs` (capacity 128).
     static READ_ONLY_PILL_WIDTHS: std::cell::RefCell<crate::cache::BoundedCache<(String, u32), i32>> =
         std::cell::RefCell::new(crate::cache::BoundedCache::new(16));
 }
 
-/// Give the pill widths measured on this thread back, once nothing of this app's is on screen
-/// (see `clear_idle_caches`). The next caption measures its pill again.
+/// Clear this thread's pill width cache; called from `src/ui/preview_window.rs::clear_idle_caches`
+/// (only when `nothing_is_on_screen_here()` passes). Re-measured on the next caption paint.
 pub(crate) fn clear_read_only_pill_widths() {
     READ_ONLY_PILL_WIDTHS.with(|cache| {
         if let Ok(mut cache) = cache.try_borrow_mut() {
@@ -105,7 +106,9 @@ pub(crate) fn clear_read_only_pill_widths() {
     });
 }
 
-/// How wide the pill is at `dpi`, measured via `measurer`.
+/// Measured pill width at `dpi` via `measurer`:
+/// `2 * scaled(7) + scaled(9) + scaled(5) + measure_width(caption_style([0, 0, 0]), label, dpi)`
+/// (padding * 2 + padlock + gap + text).
 pub(super) fn read_only_pill_width_with(measurer: &impl TextMeasurer, dpi: DpiScale) -> i32 {
     let padding = dpi.scaled(7);
     let lock = dpi.scaled(9);
@@ -115,7 +118,8 @@ pub(super) fn read_only_pill_width_with(measurer: &impl TextMeasurer, dpi: DpiSc
     2 * padding + lock + gap + words
 }
 
-/// Cached pill width at `dpi` using the pooled GDI measurer.
+/// Cached pill width at `dpi` via `GdiTextMeasurer` (thread-local `READ_ONLY_PILL_WIDTHS`, keyed
+/// `(label, dpi)`).
 pub(super) fn read_only_pill_width_cached(dpi: DpiScale) -> i32 {
     let key = (read_only_words(), dpi.dpi());
     if let Some(cached) = READ_ONLY_PILL_WIDTHS.with(|cache| cache.borrow_mut().get(&key).copied())
@@ -129,17 +133,17 @@ pub(super) fn read_only_pill_width_cached(dpi: DpiScale) -> i32 {
     width
 }
 
+/// Test helper: measure pill width on `surface` at `dpi`.
 #[cfg(test)]
 pub(super) fn read_only_pill_width(surface: &DibSurface, dpi: u32) -> i32 {
     read_only_pill_width_with(surface, DpiScale::from_dpi(dpi))
 }
 
-/// The pill's box inside a caption of `width`, standing against `title_right` — the left edge of the
-/// leftmost caption button — so that it is the last thing said before the buttons begin.
-///
-/// It is `title_right`'s own answer rather than an arithmetic of its own, because the two have to be
-/// one answer: a pill placed beside a group of buttons the caption was not drawn with is a pill
-/// either under the buttons or a gap away from them.
+/// Test helper: pill rect in a caption `width × height` at `dpi`. Right edge = `title_right - gap`
+/// (`title_right` = left edge of the leftmost caption button), width =
+/// `read_only_pill_width(surface, dpi)`, vertically centred and clamped to the caption rect; may
+/// be empty (`right <= left`) when it does not fit. Same arithmetic as the pill branch of
+/// `caption::caption_text_layout_with` — keep both in sync.
 #[cfg(test)]
 pub(super) fn read_only_pill_box(
     surface: &DibSurface,
@@ -163,12 +167,15 @@ pub(super) fn read_only_pill_box(
     }
 }
 
-/// Paint the read-only pill: a hairline ring, an accent wash, a padlock and the words.
-///
-/// The padlock is drawn by hand from this module's own primitives rather than set from a font or an
-/// emoji, for the reason every other mark on the chrome is: an emoji is whatever the machine's own
-/// emoji font draws it as, at a size and a color this app does not choose, and an icon font is a file
-/// the app would have to ship and load. Two rounded boxes and an arc are the whole of a padlock.
+/// Paint the read-only pill into `surface` over `box_` (no-op if the rect is empty): capsule radius
+/// `height / 2`, fill `blend(palette.background, palette.accent, 0.14)`, 1px `palette.accent`
+/// outline at 0.55 coverage, hand-drawn padlock and localized label in
+/// `caption_style(palette.accent)`.
+/// GOTCHA: padlock is primitives (`stroke_round_rect` body + `stroke_top_arc` shackle), not an
+/// emoji or icon font (font output varies by machine in size/colour; an icon font would need
+/// shipping).
+/// CONTRACT: GDI text leaves alpha 0; caller `caption::paint_caption` seals the whole strip after
+/// this returns, so nothing is sealed here.
 pub(super) fn paint_read_only_pill(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -190,15 +197,16 @@ pub(super) fn paint_read_only_pill(
     };
     let width = surface.width as i32;
 
-    // The wash and its ring: the accent moved most of the way back toward the bar, so the pill is a
-    // tint of the caption rather than a block of color on it, with a hairline of the accent itself.
+    // Fill = `blend(palette.background, palette.accent, 0.14)`; outline = 1px `palette.accent` at
+    // 0.55 coverage (`stroke_round_rect` rounds thickness and floors at 1px).
     let wash = text_paint::blend(palette.background, palette.accent, 0.14);
     fill_round_rect(buffer, width, box_, radius, wash, wash, 1.0);
     stroke_round_rect(buffer, width, box_, radius, 1.0, palette.accent, 0.55);
 
-    // The padlock stands on the pill's own left padding, its body on the strip's middle line and its
-    // shackle above it: a body, a ring that is the top half of one, and the two together read as a
-    // lock at the size a caption has.
+    // Padlock geometry (all scaled from `scale`): left = `box_.left + scaled(7)`, `lock =
+    // scaled(9)`; body = `stroke_round_rect` of width `lock`, height `max(round(lock * 0.52), 2)`,
+    // corner `max(body_height * 0.28, 1)`, centred on `middle + 1`; stroke = `(GLYPH_STROKE_PIXELS *
+    // scale).max(1.0)`.
     let padding = text_paint::scaled(7, scale);
     let lock = text_paint::scaled(9, scale);
     let left = box_.left + padding;
@@ -221,8 +229,8 @@ pub(super) fn paint_read_only_pill(
         1.0,
     );
 
-    // The shackle: an arc standing on the body's top edge, open at the bottom, drawn a little wider
-    // than the body so that it reads as a hoop rather than as a lid.
+    // Shackle: `stroke_top_arc` (upper half ring, open at the bottom), centre
+    // `((body.left + body.right) / 2, body.top - r * 0.15)`, radius `r = max(lock * 0.28, 1.5)`.
     let shackle_radius = (lock as f32 * 0.28).max(1.5);
     stroke_top_arc(
         buffer,
@@ -237,8 +245,9 @@ pub(super) fn paint_read_only_pill(
         1.0,
     );
 
-    // The words, in the caption's own face and at the caption's own size, so that the pill reads as
-    // something the strip is saying rather than as a label from another program.
+    // Label: `caption_style(palette.accent)` (caption face) at body cell height
+    // (`LEVEL_FONT_PIXELS[BODY_LEVEL]` scaled), left = `box_.left + padding + lock + scaled(5)`,
+    // vertically centred.
     let words_left = left + lock + text_paint::scaled(5, scale);
     let cell = text_paint::scaled(
         text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
@@ -247,11 +256,9 @@ pub(super) fn paint_read_only_pill(
     let top = ((box_.bottom - box_.top - cell) / 2 + box_.top).max(box_.top);
     let style = caption_style(palette.accent);
     let mut painter = text_paint::RunPainter::new(surface, scale);
-    // **The run's box stops at the pill's own padding, not at its edge.** A run is drawn with an
-    // opaque background over the whole of its box rather than over its glyphs alone (see
-    // `paint_tooltip`), so a box reaching the edge paints that background over the ring's right cap
-    // and leaves the pill cut off where the words stop — which is exactly what a run drawn to
-    // `box_.right` did.
+    // GOTCHA: `RunPainter::draw` paints its background over the whole rect (not just glyphs), so
+    // the run box stops at `box_.right - padding` (min `words_left + 1`); reaching `box_.right`
+    // would paint `wash` over the pill's right outline and cap.
     painter.draw(
         &read_only_words(),
         words_left,
@@ -267,9 +274,8 @@ pub(super) fn paint_read_only_pill(
     );
     drop(painter);
 
-    // GDI leaves the alpha byte of what it draws at zero, and the caption seals its own coverage
-    // after this is called (see `paint_caption`) — so nothing is sealed here, and the pill's own
-    // pixels are the caption's to hand back.
+    // No alpha seal here: `caption::paint_caption` (`src/text/pin_chrome/caption.rs`) seals the
+    // whole strip to 255 after this call.
 }
 
 #[cfg(test)]

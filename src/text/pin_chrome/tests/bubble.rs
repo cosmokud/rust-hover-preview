@@ -1,16 +1,17 @@
 use super::*;
 
-/// The side every bubble here is painted at: the size `PIN_BUBBLE_PIXELS` is drawn at on a
-/// display at 100%, and a size at which a face, a hairline of ring and a glyph are all more than
-/// one pixel across — a smaller bubble would be testing rounding rather than drawing.
+/// Fixture bubble side in pixels for most tests here (64 px): larger than the real
+/// `PIN_BUBBLE_PIXELS` (44 logical px, `src/ui/preview_window/pin_chrome_layout.rs`) so face, ring
+/// and glyph span several pixels; `draws_the_bubbles_faces` computes the real side per DPI from
+/// `44 * dpi / 96`.
 const SIDE: u32 = 64;
 
-/// A row of bars over a film's own frame, for the visual dump: what a playing film's bubble is
-/// drawn as where the film is making a sound (see `paint_bars`).
+/// Bar levels used over a film frame in the visual dump (`draws_the_bubbles_faces`): a playing
+/// film's bubble meter (`paint_bars`), wave 0.15..=0.9.
 const BUBBLE_OVER_FRAME: [f32; BUBBLE_BARS] = [0.2, 0.5, 0.9, 0.75, 0.6, 0.35, 0.15];
 
-/// A palette with three colours nothing can confuse for one another, so that a pixel read back is
-/// unambiguously the ring, the face or the glyph.
+/// Test palette (dark) with distinct background/foreground/accent so pixels read back as
+/// unambiguously ring, face or mark.
 fn palette() -> ChromePalette {
     ChromePalette {
         background: [24, 26, 32],
@@ -24,20 +25,21 @@ fn palette() -> ChromePalette {
     }
 }
 
-/// A bubble with a row of bars in it, which is what a sound and a playing film are drawn with:
-/// the bars are the level or the bands the caller worked out (see `peak_bars`).
+/// Paint a `SIDE × SIDE` bubble into a fresh zeroed buffer with `palette()` and the given `art`,
+/// `bars`, `mark`; returns premultiplied BGRA bytes.
 fn paint_bars(art: BubbleArt<'_>, bars: [f32; BUBBLE_BARS], mark: BubbleMark) -> Vec<u8> {
     let mut buffer = vec![0u8; (SIDE * SIDE * 4) as usize];
     paint_bubble(&mut buffer, SIDE, SIDE, &palette(), art, bars, mark);
     buffer
 }
 
-/// A bubble with nothing in it but its face, its ring and its glyph.
+/// `paint_bars` with an all-zero meter: face/ring/art plus `mark` per `paint_bubble`'s rule
+/// (drawn on `BubbleArt::None` or when playback).
 fn paint(art: BubbleArt<'_>, mark: BubbleMark) -> Vec<u8> {
     paint_bars(art, [0.0; BUBBLE_BARS], mark)
 }
 
-/// One pixel of a painted bubble, in the premultiplied BGRA the buffer is in.
+/// Read one pixel of a `SIDE`-stride premultiplied BGRA buffer as `[B, G, R, A]`.
 fn pixel(buffer: &[u8], x: u32, y: u32) -> [u8; 4] {
     let index = (y as usize * SIDE as usize + x as usize) * 4;
     [
@@ -48,8 +50,8 @@ fn pixel(buffer: &[u8], x: u32, y: u32) -> [u8; 4] {
     ]
 }
 
-/// How far a pixel's own middle is from the bubble's, which is the only question the circle is
-/// drawn by (see `paint_bubble`).
+/// Distance from pixel `(x, y)` centre to the bubble centre `(SIDE/2, SIDE/2)` (only valid for
+/// `SIDE × SIDE` fixtures).
 fn distance(x: u32, y: u32) -> f32 {
     let centre = SIDE as f32 / 2.0;
     let dx = x as f32 + 0.5 - centre;
@@ -57,7 +59,7 @@ fn distance(x: u32, y: u32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// A picture of one colour, `side × side` BGRA, as every thumbnail a bubble is given is.
+/// A `SIDE × SIDE` BGRA picture filled with one colour.
 fn solid(bgra: [u8; 4]) -> Vec<u8> {
     let mut picture = Vec::with_capacity((SIDE * SIDE * 4) as usize);
     for _ in 0..SIDE * SIDE {
@@ -66,20 +68,21 @@ fn solid(bgra: [u8; 4]) -> Vec<u8> {
     picture
 }
 
-/// The colour of a pixel a mark is drawn in, off the palette: a pixel written at full coverage is
-/// exactly the colour it was given, in the buffer's own order (see `paint_bubble`).
+/// `palette().foreground` in buffer BGRA order at full alpha (what a fully covered mark pixel
+/// would be; Play/Pause marks use `MARK_OPACITY`, so their real pixels differ from this).
 fn glyph() -> [u8; 4] {
     let colour = palette().foreground;
     [colour[2], colour[1], colour[0], 255]
 }
 
+/// `palette().background` in buffer BGRA order at full alpha (the bare face colour).
 fn face() -> [u8; 4] {
     let colour = palette().background;
     [colour[2], colour[1], colour[0], 255]
 }
 
-/// A painted bubble over a colour, as the desktop would show it: premultiplied over an opaque
-/// backdrop, which is the only way the antialiasing of an edge is a thing that can be looked at.
+/// Composite a premultiplied BGRA bubble over an opaque `backdrop` (as the desktop shows it):
+/// `out.rgb = src.rgb + backdrop * (255 - src.a) / 255`, `out.a = 255`.
 fn over(buffer: &[u8], width: u32, height: u32, backdrop: [u8; 3]) -> Vec<u8> {
     let mut out = vec![255u8; (width * height * 4) as usize];
     for (pixel, source) in out.as_chunks_mut::<4>().0.iter_mut().zip(buffer.chunks(4)) {
@@ -92,25 +95,23 @@ fn over(buffer: &[u8], width: u32, height: u32, backdrop: [u8; 3]) -> Vec<u8> {
     out
 }
 
-/// The bubbles a collapsed pin can become, side by side at both scales, over a desktop's own
-/// grey: the design under review.
-///
-/// What a picture of them shows and a test on their pixels cannot is whether a circle reads as a
-/// circle: the ring, the face and the picture inside meet along three curves, and any of the three
-/// drawn a whole pixel at a time can pass a per-pixel test and still be a staircase to look at.
-/// The faces, left to right: a page's play, a paused sound, a page's own mark, a picture whose
-/// frame is not in hand, a playing sound's meter, and a frame with the pause mark over it.
+/// Visual dump (not asserted): seven collapse-bubble faces side by side at 96 and 192 DPI over a
+/// mid-grey desktop, written as PNGs under `scratch("bubble-faces")` plus an x4 zoom at 96 DPI.
+/// Faces, left to right: (1) bare face + Play, (2) bare face + Pause, (3) bare face + Page,
+/// (4) bare face + Picture dot, (5) bare face + band meter + Play,
+/// (6) picture + `BUBBLE_OVER_FRAME` + Play, (7) picture + Picture dot.
+/// WHY visual: whether the curves read as circles cannot be asserted per-pixel.
 #[test]
 fn draws_the_bubbles_faces() {
     let dir = scratch("bubble-faces");
     let backdrop = [128u8, 128, 128];
 
     for (dpi, tag) in [(96u32, "96dpi"), (192u32, "192dpi")] {
-        // The size the window paints the circle at: `PIN_BUBBLE_PIXELS` on a display at this
-        // scale (`logical_px`).
+        // Real painted side at this DPI: `logical_px(dpi, PIN_BUBBLE_PIXELS)` (= 44 * dpi / 96);
+        // `render_pin_bubble` also clamps it to >= 16 and <= window size.
         let side = (44.0 * dpi as f32 / 96.0).round() as u32;
-        // A picture with something in it to lose: a shade per column, which is a picture shown
-        // smaller than it was drawn if anything is (see `pixel`).
+        // `side × side` BGRA test picture: B = column shade, G = shade - 128, R = 128, A = 255
+        // (gradient across columns so scaling/sampling losses are visible).
         let picture = (0..side * side)
             .flat_map(|index| {
                 let shade = ((index % side) * 255 / side) as u8;
@@ -125,8 +126,7 @@ fn draws_the_bubbles_faces() {
             (BubbleArt::None, [0.0; BUBBLE_BARS], BubbleMark::Picture),
             (
                 BubbleArt::None,
-                // The seven bands a sound is drawn as: a shape that rises and falls across the
-                // row, which is what a review of a bubble's own edge wants to see.
+                // Seven band levels rising then falling across the row (sound meter + Play).
                 [0.2, 0.45, 0.8, 1.0, 0.7, 0.4, 0.15],
                 BubbleMark::Play,
             ),
@@ -165,8 +165,7 @@ fn draws_the_bubbles_faces() {
         write_png(path.clone(), &strip, width, side);
         println!("{}", path.display());
 
-        // The whole strip again at four times the size, which is what a review of an edge is:
-        // a circle forty-four pixels across has no edge to look at on its own.
+        // x4 nearest zoom of the 96 DPI strip (44 px circles) for edge review.
         if dpi == 96 {
             let (large, wide, tall) = zoom(&strip, width, side, 4);
             let path = dir.join(format!("bubbles-{tag}-x4.png"));
@@ -178,9 +177,8 @@ fn draws_the_bubbles_faces() {
 
 #[test]
 fn the_face_and_the_ring_meet_at_a_ramp_rather_than_a_step() {
-    // The ring is a hairline of the accent around a face of the theme's own colour, and the two
-    // meet along a circle: a pixel on that circle holds some of each, and a painter that gives it
-    // one or the other leaves a staircase where the two colours change (see `paint_bubble`).
+    // Bare face (`BubbleArt::None`): ring = accent, face = background; the boundary is a circle
+    // with a 1px ramp, so at least one pixel between pure face and pure ring is a blend.
     let painted = paint(BubbleArt::None, BubbleMark::Play);
     let face = face();
     let ring = [
@@ -190,8 +188,8 @@ fn the_face_and_the_ring_meet_at_a_ramp_rather_than_a_step() {
         255,
     ];
 
-    // Outwards from the middle of the bubble on its right, which is the bare face: the play mark
-    // is a glyph across the middle of the face and does not reach the ring on this row.
+    // Scan outward along the middle row (y = SIDE/2) from centre to right edge; the Play mark
+    // stays inside the face and does not reach the ring on this row.
     let row = SIDE / 2;
     let colours = (SIDE / 2..SIDE)
         .map(|x| pixel(&painted, x, row))
@@ -214,10 +212,9 @@ fn the_face_and_the_ring_meet_at_a_ramp_rather_than_a_step() {
 
 #[test]
 fn the_pictures_round_edge_is_a_ramp_rather_than_a_cut() {
-    // The picture a bubble carries is cut to the circle the ring leaves, which is a curve like
-    // any other in here: a pixel on it holds some of the picture and some of the ring, and a
-    // painter that gives it the one or the other leaves an edge a hand can see the steps in
-    // (see `paint_bubble`).
+    // Picture `halves` (top half `upper`, bottom half `lower`) inside Picture art: the face is cut
+    // to the inner circle, so between pure picture and pure ring there is at least one blended
+    // pixel.
     let upper = [10, 200, 30, 255];
     let lower = [242, 40, 100, 255];
     let mut halves = Vec::with_capacity((SIDE * SIDE * 4) as usize);
@@ -241,8 +238,8 @@ fn the_pictures_round_edge_is_a_ramp_rather_than_a_cut() {
         BubbleMark::Page,
     );
 
-    // A row through the upper half of the picture and out to its edge, where the two colours a
-    // pixel can be are the picture's own and the ring's mean — and nothing else.
+    // Scan row y = SIDE/4 (upper half: `upper` colour) from centre to edge; ring = mean of
+    // both halves from `average_color`.
     let row = SIDE / 4;
     let colours = (SIDE / 2..SIDE)
         .map(|x| pixel(&painted, x, row))
@@ -265,10 +262,9 @@ fn the_pictures_round_edge_is_a_ramp_rather_than_a_cut() {
 
 #[test]
 fn a_picture_finer_than_the_bubble_is_averaged_rather_than_sampled() {
-    // A picture cut to a square is wider than the round face it is put in, so nearly every pixel
-    // of the face asks the picture for a point that falls between four of its pixels. What the
-    // point falls among is what the pixel is (see `paint_bubble`); the one nearest it is what
-    // leaves a picture of a pixel-wide pattern looking like static rather than like a picture.
+    // Checkerboard picture at the same `SIDE` as the bubble: the face maps a square onto the inner
+    // circle (`sample_picture`), so bilinear sampling produces grey blends; nearest-neighbour would
+    // leave only pure black/white.
     let mut checkerboard = Vec::with_capacity((SIDE * SIDE * 4) as usize);
     let ink = [[255u8, 255, 255, 255], [0, 0, 0, 255]];
     for y in 0..SIDE {
@@ -287,8 +283,8 @@ fn a_picture_finer_than_the_bubble_is_averaged_rather_than_sampled() {
         BubbleMark::Page,
     );
 
-    // The face, and not the ring or the edge of the circle: every pixel of it is a pixel of the
-    // picture, so every one of them is a black, a white, or the grey a pixel between them is.
+    // Interior only (`distance <= SIDE/2 - 6`, inside the ring and the antialiased face edge):
+    // count pixels that are neither pure white nor pure black.
     let mut between = 0;
     for y in 0..SIDE {
         for x in 0..SIDE {
@@ -310,18 +306,16 @@ fn a_picture_finer_than_the_bubble_is_averaged_rather_than_sampled() {
 
 #[test]
 fn the_marks_slanted_edge_is_a_share_of_the_ink_rather_than_all_of_it() {
-    // The play triangle is the one mark in a bubble whose edge runs across the pixel grid: the
-    // pixels it crosses are some of the face and some of the ink, and a painter that gives each of
-    // them the one or the other draws a staircase (see `paint_mark`). The mark is one colour laid
-    // down at one opacity, so the share of it a pixel carries is read back off the pixel.
+    // Play triangle: `fill_triangle` gives its slanted edge sub-pixel coverage, so pixels along
+    // the edge carry a partial share of the ink (`MARK_OPACITY` foreground over face), not just
+    // full ink or pure face.
     let painted = paint(BubbleArt::None, BubbleMark::Play);
     let face = face();
-    // The ink at full coverage, read out of the triangle where nothing else can be: a column of
-    // the mark off its own middle row, which every pixel of its edge is a share of rather than
-    // the whole of.
+    // Reference full-coverage ink pixel: (SIDE/2, SIDE/2 - 3) lies inside the triangle.
     let solid = pixel(&painted, SIDE / 2, SIDE / 2 - 3);
     assert_ne!(solid, face, "the ink of the mark is drawn");
 
+    // Ink share from the blue channel (index 0): `(pixel - face) / (solid - face)`.
     let share =
         |pixel: [u8; 4]| (pixel[0] as f32 - face[0] as f32) / (solid[0] as f32 - face[0] as f32);
 
@@ -360,8 +354,8 @@ fn the_marks_slanted_edge_is_a_share_of_the_ink_rather_than_all_of_it() {
 
 #[test]
 fn a_picture_gives_the_ring_its_own_average_colour() {
-    // The ring of a bubble over a picture is the picture's own mean rather than the theme's
-    // accent, which is the theme coming to the edge of somebody else's file (see `paint_bubble`).
+    // Picture art with `ring: None`: ring colour = `average_color(picture)` (RGB), not accent; a
+    // one-colour picture gives its own colour, two-colour halves give their true mean.
     let colour = [10, 200, 30, 255];
     let picture = solid(colour);
     let painted = paint(
@@ -374,22 +368,21 @@ fn a_picture_gives_the_ring_its_own_average_colour() {
         BubbleMark::Picture,
     );
 
-    // The mean of a picture of one colour is that colour, in a palette's own order.
+    // `average_color` returns RGB order: BGRA input [10, 200, 30] (B, G, R) -> [30, 200, 10].
     assert_eq!(
         average_color(&picture),
         Some([colour[2], colour[1], colour[0]])
     );
 
-    // A few columns in from the right edge is the hairline and not the face, and a pixel there is
-    // at full coverage — the one place in a painted bubble where a colour is the colour it was
-    // given, untouched by the antialiasing of an edge. The middle is the picture itself.
+    // A few px in from the right edge (`SIDE - 3`) is inside the ring band at full coverage, so
+    // it is the ring colour exactly; the centre is the picture itself.
     assert_eq!(pixel(&painted, SIDE - 3, SIDE / 2), colour);
     assert_ne!(pixel(&painted, SIDE - 3, SIDE / 2), face());
     assert_eq!(pixel(&painted, SIDE / 2, SIDE / 2), colour);
 
-    // And the two halves of a picture of two colours, so that the ring is provably the mean of the
-    // whole picture rather than the colour of the pixel it happens to be drawn beside: the ring
-    // pixel read below sits in the bottom half, and what is there is neither half's colour.
+    // Two-colour picture (top = `colour`, bottom = [242, 40, 100, 255]): the ring pixel at
+    // (SIDE - 3, SIDE/2) lies in the bottom half yet equals the mean of both halves, proving a
+    // whole-picture average rather than a local colour.
     let mut halves = Vec::with_capacity((SIDE * SIDE * 4) as usize);
     for row in 0..SIDE {
         let band = if row < SIDE / 2 {
@@ -423,10 +416,10 @@ fn a_picture_gives_the_ring_its_own_average_colour() {
 
 #[test]
 fn a_pictures_ring_is_the_colour_the_caller_gives_where_one_is_given() {
-    // A picture's ring is its own average, and it is not always the frame the caller paints: the
-    // frames of a film read beside its player are ringed in the colour of the *still* they were taken
-    // from, so that a bubble over a live picture carries one hairline rather than the average of
-    // every frame that passes (see `render_pin_bubble` and `BubbleArt::Picture`).
+    // `BubbleArt::Picture { ring: Some(rgb) }` overrides the ring colour:
+    // `src/ui/preview_window/pin_bubble.rs::bubble_art` passes the still's `average_color` for live
+    // film frames (`bubble_stream::latest_frame`) so the ring does not change per frame; `None`
+    // uses the picture's own average.
     let colour = [10, 200, 30, 255];
     let given = [12u8, 34, 56];
     let picture = solid(colour);
@@ -442,8 +435,8 @@ fn a_pictures_ring_is_the_colour_the_caller_gives_where_one_is_given() {
         )
     };
 
-    // The hairline itself, a few columns in from the right edge, and the picture inside it: the two
-    // are the two questions, and neither is the other's answer.
+    // (SIDE - 3, SIDE/2) is the ring; (SIDE/2, SIDE/2) is the picture. Check both for None and
+    // Some(given).
     assert_eq!(
         pixel(&painted(None), SIDE - 3, SIDE / 2),
         colour,
@@ -463,17 +456,15 @@ fn a_pictures_ring_is_the_colour_the_caller_gives_where_one_is_given() {
 
 #[test]
 fn the_average_of_a_picture_is_the_average_of_what_is_drawn_in_it() {
-    // A frame with a hole in it. A transparent pixel is not a pixel of the picture, so it is not an
-    // input to its mean: counted as black, it would drag the ring of a cut-out picture towards the
-    // dark — a colour the picture is not.
+    // One transparent pixel among opaque ones: alpha-0 is skipped, not averaged as black
+    // (`average_color`); 4096 pixels => step 1, so the first pixel is always visited.
     let opaque = [40, 80, 120, 255];
     let mut picture = solid(opaque);
     picture[..4].copy_from_slice(&[255, 255, 255, 0]);
 
     assert_eq!(average_color(&picture), Some([120, 80, 40]));
 
-    // And a picture that is transparent everywhere has no colour to give at all, which the caller
-    // reads as *take the theme's accent* rather than as black (see `paint_bubble`).
+    // Fully transparent picture and empty buffer both return None (caller uses `palette.accent`).
     let clear = vec![0u8; 4 * 4];
     assert_eq!(average_color(&clear), None);
     assert_eq!(average_color(&[]), None);
@@ -481,11 +472,9 @@ fn the_average_of_a_picture_is_the_average_of_what_is_drawn_in_it() {
 
 #[test]
 fn the_bars_of_a_sound_are_drawn_inside_the_circle() {
-    // The one thing a bubble must never do is write outside itself: what is behind it is the
-    // desktop, so a bar reaching past the circle is a bar painted over whatever the user has there.
-    // The two paints differ in the bars alone — and a bar at no level is no bar, so every pixel
-    // that differs between them is a pixel of the bars and the face, the ring and the glyph are the
-    // same in both.
+    // Bars must stay inside the bubble: behind it is the desktop. `quiet` (all-zero bars) vs `loud`
+    // (same art/mark Pause): differing pixels are bar ink or the translucent Pause mark over bars;
+    // every differing pixel must lie within `circle` (`radius = SIDE/2 - 1`).
     let quiet = paint_bars(BubbleArt::None, [0.0; BUBBLE_BARS], BubbleMark::Pause);
     let loud = paint_bars(
         BubbleArt::None,
@@ -493,9 +482,8 @@ fn the_bars_of_a_sound_are_drawn_inside_the_circle() {
         BubbleMark::Pause,
     );
 
-    // The circle the bubble is: a disc of the window's own width, less the pixel its edge is
-    // antialiased into (see `paint_bubble`), which is the bound every pixel written has to be
-    // within (see `draw_histogram`).
+    // Bubble radius = `SIDE / 2.0 - 1.0` (`paint_bubble`); `draw_histogram` clips bar pixels to
+    // `inner` = radius - ring_thickness, strictly inside this bound.
     let circle = SIDE as f32 / 2.0 - 1.0;
     let mut drawn = 0;
 
@@ -513,25 +501,22 @@ fn the_bars_of_a_sound_are_drawn_inside_the_circle() {
         }
     }
 
-    // A test that asserts nothing was drawn draws nothing: the bars are in the face and not only
-    // absent, which is what the assertion above would also be answered by.
+    // Guard against a vacuous pass: `loud` must differ from `quiet` somewhere.
     assert!(drawn > 0, "the bars were not drawn at all");
 }
 
 #[test]
 fn a_band_is_drawn_where_it_stands_and_as_tall_as_it_is_loud() {
-    // The two things the row of bars says, and neither of them is about the circle: the lowest band
-    // is the bar on the left — which is the whole of what a bubble forty-four pixels across can say
-    // about frequency — and a band at a level is a bar a level tall.
+    // Band order and level scale: band 0 draws left of centre, band `BUBBLE_BARS - 1` right of
+    // centre, and a higher level draws more ink (taller bar).
     let one = |band: usize, level: f32| {
         let mut bars = [0.0; BUBBLE_BARS];
         bars[band] = level;
         bars
     };
 
-    // What a bar put on the face, and nothing else: the face, the ring and the glyph are one paint
-    // in every bubble here, so the pixel that differs from a bubble with no bars at all is a pixel
-    // of a bar (see `paint_bars`).
+    // Baseline `none` has zero bars; every other paint uses the same art/mark, so pixels differing
+    // from `none` are bar ink (and the translucent Play mark over bars).
     let none = paint(BubbleArt::None, BubbleMark::Play);
     let columns = |painted: &Vec<u8>| {
         (0..SIDE)
@@ -573,11 +558,9 @@ fn a_band_is_drawn_where_it_stands_and_as_tall_as_it_is_loud() {
 
 #[test]
 fn the_bars_over_a_frame_are_the_themes_ink_and_not_the_frames_own_colour() {
-    // What the bars are drawn in over a film's frame. The theme's ink is what the ring of a bubble
-    // with no picture in it is drawn in as well, and a frame's own average colour — which is the
-    // colour the *ring* of a bubble with a picture in it is drawn in — would be the worst ink there
-    // is for bars across that frame. A picture of one colour is the case that says so: bars drawn
-    // in the colour the picture is made of are bars that changed nothing at all.
+    // Bars over frame art use `palette.accent` (same as the picture-less ring), not the
+    // picture-derived ring: over a flat-colour frame the ring equals the frame colour, so bars in
+    // the ring colour would be invisible.
     let flat = [10u8, 200, 20, 255]
         .iter()
         .cycle()
@@ -591,8 +574,8 @@ fn the_bars_over_a_frame_are_the_themes_ink_and_not_the_frames_own_colour() {
         ring: None,
     };
 
-    // The mark is a picture's own, which is one dot of the accent drawn in both paints and so part
-    // of neither's difference from the other: what differs is a bar and nothing else.
+    // Both paints use mark Picture (accent dot drawn after bars); every differing pixel is bar ink
+    // or the dot over it, and reads pure accent in `with`.
     let without = paint(art(), BubbleMark::Picture);
     let with = paint_bars(art(), [1.0; BUBBLE_BARS], BubbleMark::Picture);
 
@@ -606,8 +589,8 @@ fn the_bars_over_a_frame_are_the_themes_ink_and_not_the_frames_own_colour() {
         "the bars over a frame were not drawn at all, so they are the frame's own colour"
     );
 
-    // The buffer is the premultiplied BGRA a layered window is in, so the accent is read out of it
-    // backwards — the order the ring's own test beside this one asks in (`paint_bubble`).
+    // Buffer is premultiplied BGRA and `palette.accent` is RGB, so the expected pixel is
+    // `[accent[2], accent[1], accent[0], 255]`.
     let accent = palette().accent;
     for (x, y) in differing {
         assert_eq!(
@@ -620,11 +603,8 @@ fn the_bars_over_a_frame_are_the_themes_ink_and_not_the_frames_own_colour() {
 
 #[test]
 fn the_row_a_mixer_peak_is_drawn_as_is_a_wave_and_not_a_block() {
-    // The row a machine without the capture keeps: one level drawn as seven bars of a wave, which
-    // is what this row was before the bands arrived. It is the fallback rather than the meter, so
-    // what it is held to is small: that a level draws bars at all, that they differ — a block of
-    // equal bars is the shape that says *one number* to a hand, which is exactly what the mixer's
-    // peak is — and that the top of the scale is the top of a bar (see `peak_bars`).
+    // `peak_bars` fallback (no process loopback): level 1.0 at phase 0.7 yields bars in 0..=1, at
+    // least one > 0, min/max spread > 0.1 (a wave, not a block), and a 0.5 level peaks lower.
     let bars = peak_bars(1.0, 0.7);
 
     assert!(
@@ -649,8 +629,8 @@ fn the_row_a_mixer_peak_is_drawn_as_is_a_wave_and_not_a_block() {
 
 #[test]
 fn a_playing_file_and_a_paused_one_are_two_different_marks() {
-    // The middle row of the two marks: a triangle is solid across its own middle, and two bars
-    // leave a gap there — which is the whole of what tells playing from paused at a glance.
+    // Play vs Pause on a bare face along the middle row: Play covers centre with 0.8-opacity
+    // foreground (neither face nor full-opacity glyph); Pause leaves centre as the face in the gap.
     let playing = paint(BubbleArt::None, BubbleMark::Play);
     let paused = paint(BubbleArt::None, BubbleMark::Pause);
 
@@ -663,9 +643,8 @@ fn a_playing_file_and_a_paused_one_are_two_different_marks() {
     assert_ne!(row(&playing), row(&paused));
 
     let middle = (SIDE / 2) as usize;
-    // The middle of the triangle is covered by the mark, so it is no longer the face under it —
-    // the mark is drawn translucent, so it is not the glyph's own colour either (see `paint_mark`).
-    // The middle of the pause mark is the gap between the two bars, which leaves the face showing.
+    // Centre pixel: Play = foreground at `MARK_OPACITY` over face (not face, not full glyph);
+    // Pause = face (the gap between its two bars).
     assert_ne!(row(&playing)[middle], face());
     assert_ne!(row(&playing)[middle], glyph());
     assert_eq!(row(&paused)[middle], face());
@@ -673,9 +652,8 @@ fn a_playing_file_and_a_paused_one_are_two_different_marks() {
 
 #[test]
 fn a_mark_goes_over_a_picture_only_where_the_picture_can_be_playing() {
-    // What a bubble carries over its own picture is the play/pause of the file on screen, and
-    // nothing else: a page's mark and a picture's mark are the marks of a bubble with *no* art, and
-    // drawing either over a photograph would be a glyph standing in for a picture that is there.
+    // Over Picture art only playback marks draw (`BubbleMark::is_playback`): Page/Picture leave
+    // the picture untouched; Play/Pause add the dark scrim disc + glyph.
     let colour = [200, 40, 60, 255];
     let picture = solid(colour);
     let painted = |mark: BubbleMark| {
@@ -692,7 +670,7 @@ fn a_mark_goes_over_a_picture_only_where_the_picture_can_be_playing() {
 
     let middle = (SIDE / 2, SIDE / 2);
     for mark in [BubbleMark::Page, BubbleMark::Picture] {
-        // The picture itself, untouched: no glyph and no scrim behind one.
+        // Centre pixel stays the raw picture colour (no glyph, no scrim).
         assert_eq!(pixel(&painted(mark), middle.0, middle.1), colour);
     }
 
@@ -701,12 +679,11 @@ fn a_mark_goes_over_a_picture_only_where_the_picture_can_be_playing() {
     }
 }
 
-/// **A surface sized to the tooltip's panel paints the same tooltip as a whole window's surface.**
-///
-/// The caption's tooltip surface is sized to the panel the name is written in rather than to the
-/// window, and the paint moves the name into the surface's own coordinates for it (see
-/// `TooltipText::origin`). The whole-window paint is the reference: the two buffers agree to the
-/// byte.
+/// A panel-sized tooltip surface paints byte-identical output to a window-sized one.
+/// `paint_tooltip` subtracts `TooltipText::origin` when drawing into the surface and adds it back
+/// in `composite_text_into`; `src/ui/preview_window/paint.rs::paint_pin_tooltip` passes a
+/// panel-sized surface with `origin = (panel.left, panel.top)`. Reference: window-sized surface
+/// with `origin = (0, 0)`.
 #[test]
 fn a_panel_sized_surface_paints_the_same_tooltip_as_a_whole_window_one() {
     let (width, height) = (320i32, 160i32);

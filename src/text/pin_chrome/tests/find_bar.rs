@@ -1,5 +1,7 @@
-//! The card a page's find bar floats in: where its two rows sit, what a point on it means, and what it
-//! draws (see `find_bar`).
+//! Pixel and geometry tests for the pinned-page find-bar card: layout, hit-testing, scrolling,
+//! selection wash, caret blink, control washes, count column, switch tooltip and scrollbar
+//! clearance.
+//! XREF: `src/text/pin_chrome/find_bar.rs`.
 
 use super::*;
 
@@ -19,8 +21,7 @@ fn palette() -> ChromePalette {
 fn card_state(query: &str, current: Option<usize>, total: usize) -> FindBarPaint {
     FindBarPaint {
         query: query.to_string(),
-        // A query that has just been typed: the caret after its last character and nothing selected,
-        // which is the state the caret's own placement is asked about.
+        // Just-typed query: caret after the last byte, nothing selected (anchor == caret).
         caret: query.len(),
         anchor: query.len(),
         caret_lit: true,
@@ -33,9 +34,10 @@ fn card_state(query: &str, current: Option<usize>, total: usize) -> FindBarPaint
     }
 }
 
-/// The card is drawn against the page's top-right corner, under the caption, and its two rows are one
-/// under the other inside it: the row a query is typed into, and the row of switches and commands
-/// below that (see `find_bar_layout`).
+/// 400x300 page band starting at window y=30 (30-px caption), 96 dpi: the card keeps
+/// `FIND_BAR_MARGIN` (10) from the top and right edges, stays inside the page, `query.right` ends
+/// at or left of every control, and all control/count boxes lie on the query's row inside `panel`
+/// (`src/text/pin_chrome/find_bar.rs::find_bar_layout`).
 #[test]
 fn the_card_sits_against_the_pages_top_right_corner_under_its_caption() {
     let card = find_bar_layout(400, 300, 30, 96, "1/3", false);
@@ -84,8 +86,9 @@ fn the_card_sits_against_the_pages_top_right_corner_under_its_caption() {
     }
 }
 
-/// A pad, a row, a glyph and the shadow are all the display's: the card at 200% is the card, twice the
-/// size, rather than a small card in a large corner (see `find_bar_layout`).
+/// At 192 dpi on an 800x600 page, panel width, panel height and the `close` box all double vs
+/// 96 dpi: every metric is scaled by the dpi factor
+/// (`src/text/pin_chrome/find_bar.rs::find_bar_layout`).
 #[test]
 fn every_metric_of_the_card_scales_with_the_display() {
     let at_96 = find_bar_layout(800, 600, 0, 96, "1/3", false);
@@ -108,10 +111,10 @@ fn every_metric_of_the_card_scales_with_the_display() {
     );
 }
 
-/// The five controls answer at their own boxes and nowhere else, and the card's own face — the query's
-/// row and the gaps between its buttons — is the card's without being a control's: a press there is not
-/// a press on the page under it, and there is no caret in the query for it to place (see
-/// `FindBar::part_at`).
+/// `FindBar::part_at` answers each of the five controls at its box centre; a point on the query
+/// row (`query.left + 1`, `query.top + 1`) gives `part_at == None` but `holds == true`; a point
+/// just outside `panel` (`panel.left - 1`, `panel.top + 1`) gives `!holds` and `part_at == None`
+/// (`src/text/pin_chrome/find_bar.rs::FindBar::{part_at, holds}`).
 #[test]
 fn every_control_answers_at_its_own_box_and_the_card_holds_the_rest() {
     let card = find_bar_layout(400, 300, 0, 96, "1/3", false);
@@ -145,9 +148,10 @@ fn every_control_answers_at_its_own_box_and_the_card_holds_the_rest() {
     assert_eq!(card.part_at(card.panel.left - 1, card.panel.top + 1), None);
 }
 
-/// Painting the card puts a panel over the page at its corner, and what it says is what a second paint
-/// with another query and another switch draw differently: the count and a pressed switch are the two
-/// things on it that change without the card moving (see `paint_find_bar`).
+/// `paint_find_bar` paints over the page: panel corner alpha != 0, page corner alpha == 0. A
+/// repaint with another query/count (`another`, `Some(1)`, 7) or with `case_sensitive` and
+/// `whole_word` on produces different buffers. Writes the first paint to a review PNG
+/// (`src/text/pin_chrome/find_bar.rs::paint_find_bar`).
 #[test]
 fn the_card_is_painted_over_the_page_and_its_pressed_switches_and_count_change_it() {
     let (page_width, page_height) = (400, 300);
@@ -204,8 +208,8 @@ fn the_card_is_painted_over_the_page_and_its_pressed_switches_and_count_change_i
         "and a switch that is on is drawn as pressed rather than as off"
     );
 
-    // The card as it is drawn, so a render can be looked at rather than only asserted (see
-    // `scratch`).
+    // Review PNG at `<COMMANDCODE_SCRATCHPAD or temp>/pin-chrome/find-bar/the-card.png`
+    // (`src/text/pin_chrome/tests.rs::scratch`, `write_png`).
     write_png(
         scratch("find-bar").join("the-card.png"),
         &first,
@@ -214,15 +218,16 @@ fn the_card_is_painted_over_the_page_and_its_pressed_switches_and_count_change_i
     );
 }
 
-/// The card painted over an empty page, at the scale a display is drawn at: what a test asks its
-/// pixels of, and the card it stood on (see `paint_find_bar`).
+/// Paint `state` on a zeroed 400x300 page at `dpi`; returns `(buffer, card)`. Layout uses count
+/// `"1/3"`, `scrollbar = false` (`painted_card_on`,
+/// `src/text/pin_chrome/find_bar.rs::paint_find_bar`).
 fn painted_card(state: &FindBarPaint, dpi: u32) -> (Vec<u8>, FindBar) {
     painted_card_on((400, 300), state, dpi)
 }
 
-/// The same card painted on a page of a size of the test's own: a row wide enough to hold the query
-/// and every control needs a page that is, and the narrow page is the case a test paints on purpose
-/// (see `find_bar_layout`).
+/// `painted_card` on an explicit page size: needed above 100% where 400x300 cannot hold the full
+/// card (the 200% leg of `a_long_query_scrolls_under_its_caret_and_is_cut_at_the_field` uses
+/// 800x600; `src/text/pin_chrome/find_bar.rs::find_bar_layout`).
 fn painted_card_on(
     (page_width, page_height): (i32, i32),
     state: &FindBarPaint,
@@ -248,17 +253,19 @@ fn painted_card_on(
     (buffer, card)
 }
 
-/// One pixel of a painted page, in the four channels the surface is written in — premultiplied, which
-/// is why a colour drawn at full coverage is the colour it was asked for in the two channels swapped.
+/// One pixel of a `width`-stride BGRA premultiplied buffer as `[B, G, R, A]`: `[r, g, b]` written
+/// at full coverage reads back as `[b, g, r, 255]` (`src/text/pin_chrome/primitives.rs::put`),
+/// which is why tests compare accent as `[accent[2], accent[1], accent[0], 255]`.
 fn pixel_at(buffer: &[u8], width: i32, x: i32, y: i32) -> [u8; 4] {
     let at = (y as usize * width as usize + x as usize) * 4;
     [buffer[at], buffer[at + 1], buffer[at + 2], buffer[at + 3]]
 }
 
-/// A step mark is a chevron and not a narrow `v`: wider than it is tall, its two legs closing on one
-/// apex, and that apex on a pixel centre. The mark this card was drawn with before was ten pixels
-/// square — as tall as it was wide, which is what made it read as a spike rather than as a chevron —
-/// and it fails the first of these (see `step_mark_legs` and `step_mark_shape`).
+/// Step-mark invariants at 100%: `step_mark_shape(1.0)` is 9 x 6 (wider than tall); both legs of
+/// `step_mark_legs` share one apex on a pixel centre (`fract == (0.5, 0.5)`); free ends share one
+/// row, symmetric about the apex; pointing-down apex is below the ends, pointing-up above. At 1.5x
+/// the mark grows and stays wider than tall
+/// (`src/text/pin_chrome/find_bar.rs::{step_mark_shape, step_mark_legs}`).
 #[test]
 fn the_step_mark_is_wider_than_it_is_tall_and_closes_on_an_apex_on_a_pixel() {
     let (width, height) = step_mark_shape(1.0);
@@ -275,8 +282,8 @@ fn the_step_mark_is_wider_than_it_is_tall_and_closes_on_an_apex_on_a_pixel() {
         "the two legs end at the one apex the mark points with"
     );
 
-    // The apex is on a pixel centre, and both free ends are a whole number of pixels from it: a mark
-    // whose apex sat between two pixels would draw its join as two half-lit ones rather than as one.
+    // Apex on a pixel centre with free ends an integer number of pixels away: an apex between
+    // pixels renders the join as two half-lit pixels instead of one.
     assert_eq!(
         (left_apex.0.fract(), left_apex.1.fract()),
         (0.5, 0.5),
@@ -302,7 +309,7 @@ fn the_step_mark_is_wider_than_it_is_tall_and_closes_on_an_apex_on_a_pixel() {
         "a mark pointing up has its apex over its free ends"
     );
 
-    // The mark is the display's like everything else on this card, and stays a chevron at a scale.
+    // Scales with dpi and stays a chevron (width > height) at 1.5x.
     let (wide, tall) = step_mark_shape(1.5);
     assert!(
         wide > width && tall > height,
@@ -311,10 +318,11 @@ fn the_step_mark_is_wider_than_it_is_tall_and_closes_on_an_apex_on_a_pixel() {
     assert!(wide > tall, "and is still a chevron at 150%");
 }
 
-/// The caret is placed where the query was really drawn. A query wider than its field is scrolled by
-/// the caret, so a caret counted from the field's left edge is nowhere near the text — the fault this
-/// asks after — and a caret placed after the text's own end stands a margin inside the field's right
-/// edge rather than on it (see `query_run` and `paint_find_bar`).
+/// Caret on a scrolled query (`card_state` puts caret at end): the query measures wider than
+/// `bar.query`, and the only accent pixels inside the field are one column at `query.right -
+/// scaled(FIND_BAR_CARET_MARGIN, 1.0)` (not at `query.left` or `query.right`) spanning rows
+/// `line_top + 1 ..= line_top + cell - 2` (`line_top = query.top + (row - cell) / 2`) — the text
+/// line inset by 1 px (`src/text/pin_chrome/find_bar.rs::{query_run, paint_find_bar}`).
 #[test]
 fn the_caret_stands_after_the_last_character_of_a_query_too_long_for_its_field() {
     let query = "the needle that is far too long for a field of this card to hold in its row";
@@ -357,7 +365,7 @@ fn the_caret_stands_after_the_last_character_of_a_query_too_long_for_its_field()
     );
     assert_eq!(columns.len(), 1, "the caret is one column and not a band");
 
-    // Its rows are the text's own line and not the row's: the run's height, inset a pixel at each end.
+    // Rows are the text line box (`line_top .. line_top + cell`) inset 1 px top and bottom.
     let rows: Vec<i32> = lit.iter().map(|(_, y)| *y).collect();
     let cell = text_paint::scaled(
         text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
@@ -371,9 +379,10 @@ fn the_caret_stands_after_the_last_character_of_a_query_too_long_for_its_field()
     );
 }
 
-/// The control under the pointer is washed under its own mark, a press is washed further with the
-/// mark in the accent, and a switch that is on keeps its own wash under either of them: the two states
-/// a caption's button is drawn in, on this card's five controls (see `paint_find_bar`).
+/// Hover/press/on states on `paint_find_bar`: hovering `Previous` changes pixels from plain;
+/// pressing it changes them again; the un-hovered `next` centre is pixel-identical between plain
+/// and hover. A switched-on `Case` washes the box blue (BGRA B > R) and hovering it changes the
+/// pixel further while keeping B > R (`src/text/pin_chrome/find_bar.rs::paint_find_bar`).
 #[test]
 fn the_control_under_the_pointer_is_washed_and_a_press_is_washed_further() {
     let plain = painted_card(&card_state("needle", Some(0), 2), 96);
@@ -399,7 +408,8 @@ fn the_control_under_the_pointer_is_washed_and_a_press_is_washed_further() {
         "and a press held on it draws it pressed rather than merely lit"
     );
 
-    // Only the box the pointer is on is washed: the button beside it is the card's own face still.
+    // Only the hovered control is washed: `next` (beside `previous`) is unchanged between plain
+    // and hover.
     let beside = (
         (plain.1.next.left + plain.1.next.right) / 2,
         (plain.1.next.top + plain.1.next.bottom) / 2,
@@ -410,8 +420,8 @@ fn the_control_under_the_pointer_is_washed_and_a_press_is_washed_further() {
         "the control the pointer is not on is drawn exactly as it was"
     );
 
-    // A switch that is on is washed with the accent, and stays so when the pointer is also on it: the
-    // pointer's wash goes over the switch's rather than in place of it.
+    // Switched-on `Case` carries the accent wash; hovering it adds the pointer wash on top
+    // (`washed` order: on-wash then hover/press).
     let on = painted_card(
         &FindBarPaint {
             case_sensitive: true,
@@ -444,17 +454,17 @@ fn the_control_under_the_pointer_is_washed_and_a_press_is_washed_further() {
     );
 }
 
-/// A press in the query names a place, and the place is counted from the column the text is really
-/// drawn at: a short query begins at the field's left edge, and one too wide for its row begins to
-/// the left of it, so a press at the field's own right edge is the end of the query in both cases
-/// and a press at its left edge is not the beginning of a query that has been cut (`query_origin`,
-/// `query_index_at`).
+/// `index_at_column`: `[0, 10, 20, 30]` at origin 100 maps 99 -> 0, 104 -> 0 (left half), 106 -> 1
+/// (right half), 124 -> 2, 130 and 400 -> 3. `query_index_at` on a short query: field left -> 0,
+/// `right - 1` -> `len`; `"a😀b"` maps past-end -> `len` (6 bytes, not 3 chars). On a long
+/// query `query_origin < query.left`, field left -> non-zero index, `query.right` -> `len`
+/// (`src/text/pin_chrome/find_bar.rs::{index_at_column, query_index_at, query_origin}`).
 #[test]
 fn a_press_names_a_place_in_the_query_from_the_column_it_is_drawn_at() {
     let card = find_bar_layout(400, 300, 0, 96, "1/3", false);
 
-    // The boundary nearest the point: a point on a character's left half is before it and one on its
-    // right half after it, which is the same rule for a real run and for these columns.
+    // Nearest boundary: left half of a character -> before it, right half -> after it (same rule
+    // for synthetic columns and real runs).
     let columns = [0, 10, 20, 30];
     assert_eq!(index_at_column(&columns, 100, 99), 0, "before the run");
     assert_eq!(
@@ -467,8 +477,7 @@ fn a_press_names_a_place_in_the_query_from_the_column_it_is_drawn_at() {
     assert_eq!(index_at_column(&columns, 100, 130), 3, "the run's end");
     assert_eq!(index_at_column(&columns, 100, 400), 3, "and past it");
 
-    // A short query starts at the field's left edge, so the left edge is its beginning and the right
-    // edge is past its end.
+    // A short query starts at the field's left edge: left edge -> 0, right edge -> past its end.
     let short = "needle";
     assert_eq!(
         query_index_at(&card, short, short.len(), card.query.left, 96),
@@ -480,15 +489,15 @@ fn a_press_names_a_place_in_the_query_from_the_column_it_is_drawn_at() {
         "a point past the end of the run is the caret after its last character"
     );
 
-    // The same query with a character outside the basic plane in it: the place is a byte index, so
-    // the caret after `😀` is four bytes into the query rather than one.
+    // Non-BMP `😀` is 4 UTF-8 bytes: the returned place is a byte index, so past the end is 6
+    // (`"a😀b".len()`), not the 3-char count.
     assert_eq!(
         query_index_at(&card, "a😀b", "a😀b".len(), card.query.right - 1, 96),
         "a😀b".len()
     );
 
-    // Too wide for the field: the run is drawn from the right, so the field's own left edge is not
-    // where the text begins, and a press there is not the caret at the start of the query.
+    // Too wide for the field: the run rests right-aligned, so the field's left edge is inside the
+    // text (non-zero index) and its right edge names the end.
     let long = "the needle that is far too long for a field of this card to hold in its row";
     let surface = DibSurface::create(
         (card.panel.right - card.panel.left) as u32,
@@ -510,9 +519,9 @@ fn a_press_names_a_place_in_the_query_from_the_column_it_is_drawn_at() {
     );
 }
 
-/// The field's two additions to the card are drawn as the page draws them: a selection is washed
-/// between its two ends, and a caret in the off half of its blink draws no column at all — so a
-/// repaint that changed only the blink is a card a pixel test can tell apart (see `paint_find_bar`).
+/// Selection (`anchor: 0`, `caret: 3`) changes pixels inside `query` and leaves the card's left
+/// padding (`panel.left + 1`) unchanged. `caret_lit: false` removes every accent pixel in the
+/// query row that the lit caret drew (`src/text/pin_chrome/find_bar.rs::paint_find_bar`).
 #[test]
 fn a_selection_is_washed_in_the_field_and_the_caret_obeys_its_blink() {
     let plain = painted_card(&card_state("needle", Some(0), 2), 96);
@@ -530,8 +539,8 @@ fn a_selection_is_washed_in_the_field_and_the_caret_obeys_its_blink() {
         "a selection is drawn rather than left as the card's own face"
     );
 
-    // The wash is inside the field's own row, and the card beside the field is left exactly as it
-    // was: a selection drawn past the field would be a wash over the count.
+    // Wash stays inside the field's row; `panel.left + 1` (card padding left of the field) is
+    // pixel-identical.
     let at = (
         plain.1.query.left + 1,
         (plain.1.query.top + plain.1.query.bottom) / 2,
@@ -548,8 +557,7 @@ fn a_selection_is_washed_in_the_field_and_the_caret_obeys_its_blink() {
         "and nothing outside the field is"
     );
 
-    // The caret in the other half of its blink: the accent column is gone and everything else is
-    // the card as it was.
+    // Unlit half of the blink: every accent column in the query row is gone.
     let unlit = painted_card(
         &FindBarPaint {
             caret_lit: false,
@@ -578,9 +586,10 @@ fn a_selection_is_washed_in_the_field_and_the_caret_obeys_its_blink() {
     );
 }
 
-/// The pixels of the query's own row that are outside the field, as `(x, y)`: what a run drawn wider
-/// than its field — or a wash or a caret welded past its edge — would ink over the card's padding
-/// (see `paint_find_bar`).
+/// Pixels in the query row (`query.top..query.bottom`) outside `bar.query` but inside `panel`
+/// (`panel.left..query.left` and `query.right..panel.right`) whose value differs from `plain`:
+/// detects a run, wash or caret inked over the card padding
+/// (`src/text/pin_chrome/find_bar.rs::paint_find_bar`).
 fn strays_on_the_query_row(
     buffer: &[u8],
     plain: &[u8],
@@ -597,11 +606,18 @@ fn strays_on_the_query_row(
         .collect()
 }
 
-/// A query too wide for its field scrolls under its caret, and the field is what cuts it: at `Home`
-/// the run's beginning is what the reader sees, a margin inside the field with the caret before its
-/// first character; at `End` the run's end, a margin inside the other edge; and a caret whose own
-/// column the field already shows leaves the run exactly where it rests. In none of the three does a
-/// glyph reach the card's padding beside the field (`query_run`, `paint_find_bar`).
+/// Scrolled-query paint (`LONG`, count `"1/3"` vs an empty plain card):
+/// - `Home` (caret 0): caret column `== query.left + margin`, first characters inked just right
+///   of it, no stray pixels outside `query`.
+/// - `End` (caret end): caret column `== query.right - margin`, run inked at the field's left
+///   edge, no strays.
+/// - Mid-run carets whose column is already in view: `query_run` origin stays `rest =
+///   query_origin(card, measured)` and the painted left field column is identical for the
+///   first and last in-view indices; no strays.
+/// - At 200% on an 800x600 page: caret first column `== query.left +
+///   scaled(FIND_BAR_CARET_MARGIN, 2.0)`, no strays.
+///
+/// XREF: `src/text/pin_chrome/find_bar.rs::{query_run, query_origin, paint_find_bar}`.
 #[test]
 fn a_long_query_scrolls_under_its_caret_and_is_cut_at_the_field() {
     const LONG: &str =
@@ -626,8 +642,8 @@ fn a_long_query_scrolls_under_its_caret_and_is_cut_at_the_field() {
             .collect()
     };
 
-    // `Home` on a query typed to its end: the caret's own character is off the field where the run
-    // rests, so the run scrolls to show the beginning of the query.
+    // `Home` (caret 0): at rest the caret column is left of the field, so `query_run` shifts the
+    // run right to put the caret `margin` inside the left edge.
     let home = painted_card(
         &FindBarPaint {
             caret: 0,
@@ -651,8 +667,8 @@ fn a_long_query_scrolls_under_its_caret_and_is_cut_at_the_field() {
         "with the query's first character drawn beside it"
     );
 
-    // `End`, where a reader typing has the caret: the run's own end stays on the field, a margin
-    // inside its right edge, and it is the run's beginning that is cut.
+    // `End` (caret at `len`): caret sticks `margin` inside the field's right edge; the run's
+    // beginning is cut at the left edge.
     let end = painted_card(&card_state(LONG, Some(0), 3), 96);
     assert_eq!(
         strays_on_the_query_row(&end.0, &plain, card, 400),
@@ -669,8 +685,7 @@ fn a_long_query_scrolls_under_its_caret_and_is_cut_at_the_field() {
         "and the run is drawn up to the field's left edge"
     );
 
-    // A caret whose column the field already shows leaves the run where it rests: the text under the
-    // reader does not shuffle for an arrow key they can see the caret move on.
+    // A caret already in view leaves the run at `rest` (`query_run` origin == `query_origin`).
     let surface = DibSurface::create(
         (card.panel.right - card.panel.left) as u32,
         (card.panel.bottom - card.panel.top) as u32,
@@ -735,10 +750,10 @@ fn a_long_query_scrolls_under_its_caret_and_is_cut_at_the_field() {
         );
     }
 
-    // The margin is the display's like every other metric of the card, and the cut is the field's at
-    // any scale (see `find_bar_layout`).
-    // The card at 200% needs a page twice as wide to hold one row, so this leg is painted on one: a
-    // 400 px page at 200% is a card 200 logical pixels across, which is a field of nothing.
+    // The caret margin scales with the display: at 200% it is `scaled(FIND_BAR_CARET_MARGIN, 2.0)`
+    // and the field still clips the run.
+    // At 200% the card is 760 device px wide; a 400 px page would shrink the card until the query
+    // field has virtually no width, so this leg uses an 800x600 page that fits the full card.
     let page = (800, 600);
     let (plain_200, card_200) = painted_card_on(page, &card_state("", Some(0), 3), 192);
     let home_200 = painted_card_on(
@@ -768,10 +783,13 @@ fn a_long_query_scrolls_under_its_caret_and_is_cut_at_the_field() {
     );
 }
 
-/// A press on a scrolled run is answered from the column the caret left the run at: the first
-/// character the field shows is the one a press on it names — not the query's first, which the field
-/// has cut — and the field's own last column names the character drawn under it (`query_run`,
-/// `query_index_at`).
+/// Press on a scrolled run: with caret at `long.chars().count()`, `query_run` origin is left of
+/// `query.left`; `first` is the first character index (`> 0`) whose left edge
+/// `typed.origin + columns[first]` lies right of `query.left`, and pressing there names
+/// `byte_at(first)`.
+/// With caret 0 (`Home`), origin is inside the field and pressing `query.right - 1` names either
+/// side of the character under that column, never `long.len()`
+/// (`src/text/pin_chrome/find_bar.rs::{query_run, query_index_at}`).
 #[test]
 fn a_press_on_a_scrolled_run_names_the_character_under_the_pointer() {
     let card = find_bar_layout(400, 300, 0, 96, "1/3", false);
@@ -789,8 +807,8 @@ fn a_press_on_a_scrolled_run_names_the_character_under_the_pointer() {
             .map_or(long.len(), |(at, _)| at)
     };
 
-    // The caret at the end of the run, where a reader typing a long query has it, so the run is
-    // scrolled to its end and its beginning is what the field cut away.
+    // Caret at the run's end (typed): the run scrolls right so its end is visible and its
+    // beginning is cut off the left of the field.
     let typed = query_run(&card, columns.clone(), long.chars().count(), 96);
     assert!(
         typed.origin < card.query.left,
@@ -809,8 +827,8 @@ fn a_press_on_a_scrolled_run_names_the_character_under_the_pointer() {
         "a press on the first character the field shows names that character"
     );
 
-    // The caret at the run's beginning: the run is scrolled to show its start, so the field's own last
-    // column still has a character under it.
+    // Caret at 0 (`Home`): run scrolls to show its start; the field's last column still has a
+    // character under it.
     let home = query_run(&card, columns.clone(), 0, 96);
     assert!(
         home.origin > card.query.left,
@@ -828,16 +846,17 @@ fn a_press_on_a_scrolled_run_names_the_character_under_the_pointer() {
     assert_ne!(named, long.len(), "which is not the end of the query");
 }
 
-/// `Ctrl`+`A` on a query too wide for its field washes the part of the run the field holds and nothing
-/// beyond it: a wash as wide as the run would run over the card's padding and, sealed as wide as the
-/// run, carry a band of another colour across the panel (see `paint_find_bar`).
+/// `Ctrl`+`A` on `LONG` (`anchor: 0`, caret at end from `card_state`): washes the field from
+/// `query.left + 1` to `query.right - 3 * scaled(FIND_BAR_CARET_MARGIN, 1.0)` and no pixel
+/// outside `query` differs from the empty plain card — the wash and its sealed box are clipped to
+/// `bar.query` (`src/text/pin_chrome/find_bar.rs::paint_find_bar`).
 #[test]
 fn select_all_on_a_long_query_washes_only_the_part_of_the_run_the_field_holds() {
     const LONG: &str =
         "WWW the same word runs on far past the width of this card's own field and keeps going";
     let (plain, card) = painted_card(&card_state("", Some(0), 3), 96);
-    // The same query with nothing selected, and the same caret at its end: the wash is then the only
-    // difference between the two cards.
+    // Same query unselected with caret at end: the selection wash is the only difference between
+    // the two cards.
     let unselected = painted_card(&card_state(LONG, Some(0), 3), 96);
     let all = painted_card(
         &FindBarPaint {
@@ -866,10 +885,11 @@ fn select_all_on_a_long_query_washes_only_the_part_of_the_run_the_field_holds() 
     );
 }
 
-/// A count wider than the room a small one is given is drawn whole: the count's own column is laid
-/// out from the count's text, and the field beside it is what gives up the room — a count cut at its
-/// last digits is a count that is wrong, and `1210/19000` is the count a page of nineteen thousand
-/// places really has (see `find_bar_layout` and `count_text`).
+/// `find_bar_layout(..., "1210/19000", ...)` gives `count` a column at least
+/// `measure_text("1210/19000")` wide (vs exactly `scaled(FIND_BAR_COUNT_WIDTH)` for `"1/3"`) and
+/// keeps `query.left < query.right`. Painting `current = 1209, total = 19000` (`count_text` ->
+/// `1210/19000`) inks at least `needed` columns of `bar.count`
+/// (`src/text/pin_chrome/find_bar.rs::{find_bar_layout, count_text, paint_find_bar}`).
 #[test]
 fn a_count_too_wide_for_its_room_takes_the_room_rather_than_being_cut() {
     let (page_width, page_height) = (400, 300);
@@ -893,8 +913,8 @@ fn a_count_too_wide_for_its_room_takes_the_room_rather_than_being_cut() {
         "a count that fits its room moves nothing"
     );
 
-    // The card a page of nineteen thousand places draws: the count is whole on it, rather than the
-    // first digits of it in a column laid out for a count of three.
+    // Sealed count box covers every column from `count_left` to `bar.count.right`, so counting
+    // alpha != 0 columns in `bar.count` yields the drawn count width (`needed`).
     let surface = DibSurface::create(
         (long.panel.right - long.panel.left) as u32,
         (long.panel.bottom - long.panel.top) as u32,
@@ -922,9 +942,12 @@ fn a_count_too_wide_for_its_room_takes_the_room_rather_than_being_cut() {
     );
 }
 
-/// A switch says what it is while a pointer rests on it: a name hanging below the card, centred under
-/// the switch it belongs to, drawn only where the surface the bar is written on keeps the row for it
-/// (see `switch_tooltip` and `find_bar_surface_size`).
+/// Hovering `Case` or `WholeWord` draws a tooltip panel below the card at row `panel.bottom + 8`:
+/// plain card has no alpha there; Case and WholeWord panels do; Case's panel starts left of
+/// WholeWord's; Case panel width > `measure_text("Match Case")` (en-US `pin.find.match_case`),
+/// and the hovered switch's own pixel (`case.left + 1`, `case.top + 2`) differs from plain
+/// because hover also washes the box
+/// (`src/text/pin_chrome/find_bar.rs::{switch_tooltip, find_bar_surface_size, paint_find_bar}`).
 #[test]
 fn a_switch_names_itself_while_the_pointer_rests_on_it() {
     let (page_width, page_height) = (400, 300);
@@ -955,8 +978,8 @@ fn a_switch_names_itself_while_the_pointer_rests_on_it() {
         ..card_state("needle", Some(0), 2)
     });
 
-    // Below the card, where the page is: nothing while no pointer rests on a switch, and a panel under
-    // the switch the pointer is on once one does.
+    // Below the card: no row pixel while no switch is hovered; a panel under the hovered switch
+    // otherwise.
     let under_the_card = card.panel.bottom + 8;
     let named_below = |buffer: &[u8]| {
         (0..page_width).find(|x| pixel_at(buffer, page_width, *x, under_the_card)[3] != 0)
@@ -982,8 +1005,8 @@ fn a_switch_names_itself_while_the_pointer_rests_on_it() {
         "and the panel under it is the name and the room it keeps about it"
     );
 
-    // The card's own controls are not touched by it: a name is a card below the card, not a wash over
-    // the row it hangs from.
+    // Hover also washes the Case box itself (this pixel differs from `plain`); the tooltip panel
+    // sits below the card at `panel.bottom + gap`.
     assert_ne!(
         pixel_at(&named, page_width, card.case.left + 1, card.case.top + 2),
         pixel_at(&plain, page_width, card.case.left + 1, card.case.top + 2),
@@ -991,11 +1014,11 @@ fn a_switch_names_itself_while_the_pointer_rests_on_it() {
     );
 }
 
-/// A page longer than its frame draws its scrollbar in the page's own right margin, and the card keeps
-/// clear of it: on such a page the card's margin is measured from the scrollbar's left edge rather than
-/// from the frame's, with a gap of its own beyond that so the two do not read as one column — the same
-/// rule at every scale and every width a pin is resized to (see `find_bar_layout` and
-/// `scrollbar_room`).
+/// With `scrollbar = true`, for dpi 96/120/144/192 and widths 420/640/1200/2400:
+/// `panel.right == scrollbar_left - scaled(FIND_BAR_MARGIN) - scaled(FIND_BAR_SCROLLBAR_GAP)`
+/// where `scrollbar_left = width - scaled(PADDING_PIXELS) - scaled(SCROLLBAR_WIDTH_PIXELS).max(1)`;
+/// the scrolling card sits left of the non-scrolling card and keeps the same `panel.top` /
+/// `query.bottom` rows (`src/text/pin_chrome/find_bar.rs::{find_bar_layout, scrollbar_room}`).
 #[test]
 fn the_card_keeps_clear_of_the_pages_scrollbar_at_every_scale_and_width() {
     for dpi in [96, 120, 144, 192] {

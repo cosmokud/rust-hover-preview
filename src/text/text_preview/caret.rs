@@ -1,62 +1,59 @@
-//! Where a caret in a page of text goes: the moves the page's own keys ask for, measured in the
-//! document rather than in the frame.
+//! Caret moves for a page of text: every `Motion` resolves against the document's drawn lines
+//! (`Place` = document line + char column), never against painted/wrapped rows of the frame.
 //!
-//! **A caret is a place in the document, and every move is answered here.** A page is drawn a
-//! screenful at a time, and the screenful moves under a caret that walks off its edge — so a move
-//! that was worked out against the painted lines would have to be asked again after the scroll,
-//! and a move over a line too long for the box would count rows the document does not have. The
-//! document is therefore what every question below is asked of, once per key press, and the frame
-//! is what the answer is then drawn in (see `render_scrolled`).
+//! WHY: a line too long for the box is one document line however many rows it takes, and the
+//! screenful scrolls under the caret; a move computed against the frame would count rows the
+//! document does not have and would need re-asking after every scroll. The caller resolves queued
+//! moves against `src/text/text_preview/document.rs::drawn_lines_held` and paints the result via
+//! `src/text/text_preview/frame.rs::render_scrolled`.
 //!
-//! **The goal column is the whole of what makes a vertical move feel like an editor's.** `↓` over a
-//! short line and `↓` again has to come back to the column the reader was in, not to the end of the
-//! line they passed over — so the column is remembered for as long as the moves stay vertical and
-//! dropped the moment one does not (see `Motion::is_vertical`). It is a column of the *document*,
-//! counted in characters from the start of the line, which is what a page's own wrapping does not
-//! disturb.
+//! Goal column: vertical moves keep the aimed document column (`Option<usize>`) across short lines
+//! and drop it on any non-vertical move (`Motion::is_vertical`), so `↓` over a short line then `↓`
+//! again returns to the original column. UNIT: column = char index from line start (0..=chars),
+//! not bytes and not a wrapped-row offset.
 //!
-//! Nothing here paints, and nothing here knows what a key is: a move is named (`Motion`), and the
-//! page's key table turns a key into one (see `text_caret::command_move`). That is what lets every move be asked
-//! of a document in a test with no window behind it.
+//! Pure functions, no painting, no key handling: `src/ui/preview_window/text_caret.rs::command_move`
+//! maps `PinCommand` -> `Motion`.
 
 use super::document::Place;
 use super::frame::is_word_character;
 
-/// One move a caret can be asked for, named rather than written as a place: what a key asks for is
-/// a direction and a unit, and where that lands is the document's answer (see `moved`).
+/// One caret move, named by direction and unit; `moved` resolves it to a document `Place`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Motion {
-    /// One character back, crossing a line end to the end of the line above.
+    /// One char back; at column 0 crosses to the previous line's end; clamped at `(0, 0)`.
     Left,
-    /// One character on, crossing a line end to the start of the line below.
+    /// One char on; at a line's end crosses to column 0 of the next line; clamped at the last
+    /// line's end.
     Right,
-    /// The start of the word before the caret, by the page's own run rule.
+    /// Start of the word before the caret; non-word chars are skipped as gaps (see `word_left`).
     WordLeft,
-    /// The start of the word after the caret, by the same rule.
+    /// Start of the word after the caret; gaps skipped (see `word_right`).
     WordRight,
-    /// One line up, at the goal column where the line is long enough for it.
+    /// One line up at the goal column; a short target line clamps to its end.
     Up,
-    /// One line down, the same.
+    /// One line down at the goal column; same clamping.
     Down,
-    /// The first character of the caret's own line.
+    /// Column 0 of the caret's own line.
     LineStart,
-    /// The end of the caret's own line, which is the character before its break.
+    /// End of the caret's own line: column == char count (the position before the line break).
     LineEnd,
-    /// The first character of the document.
+    /// `(0, 0)`.
     DocumentStart,
-    /// The last character of the document.
+    /// End of the last line: `(last, chars of last line)` (not the last character's index).
     DocumentEnd,
-    /// A screenful up, at the goal column: a page turned without the caret losing its place in the
-    /// line it lands on.
+    /// `step` lines up at the goal column (same as `Up` by `step` lines). `step` is in `lines`
+    /// units; the caller passes the frame's visible row count
+    /// (`src/ui/preview_window/text_caret.rs::visible_lines`).
     ScreenUp(usize),
-    /// The same, down.
+    /// `step` lines down at the goal column.
     ScreenDown(usize),
 }
 
 impl Motion {
-    /// Whether this move keeps the goal column. Only the moves that go straight up and down do:
-    /// a character move, a word move and a move to an end all leave the caret somewhere the
-    /// reader chose, and the column they are in is the column the next vertical move should use.
+    /// CONTRACT: true only for `Up`, `Down`, `ScreenUp(_)` and `ScreenDown(_)`: the moves that
+    /// keep `goal`. Every other move leaves the caret where the reader put it, so `moved` returns
+    /// `None` for the kept goal and the next vertical move aims from the new column.
     pub fn is_vertical(self) -> bool {
         matches!(
             self,
@@ -65,14 +62,17 @@ impl Motion {
     }
 }
 
-/// Where `caret` goes for `motion` in a document drawn as `lines`, and the goal column it leaves
-/// behind: the column a vertical move is aimed at, or `None` for a move that has left the caret
-/// somewhere the reader chose (see `Motion::is_vertical`).
+/// Resolve `motion` for `caret` over `lines` (document drawn lines), returning `(place, kept)`.
 ///
-/// `goal` is what a vertical move aims at — the column of the last vertical move, or of the move
-/// that began the run. A vertical move over a line too short for it lands at the line's end and
-/// keeps the goal, which is the whole of why `↓` over a short line and `↑` back comes out where it
-/// started.
+/// CONTRACT:
+/// - `lines.is_empty()` -> `(caret, goal)` unchanged.
+/// - `caret.0` clamps to `lines.len() - 1`; `caret.1` clamps to that line's char count.
+/// - `aimed = goal.unwrap_or(here)` where `here` is the clamped current column. Vertical moves
+///   return `Some(aimed)` (even when landing on a short line clamps the place); non-vertical
+///   moves return `None`.
+/// - A vertical move past the top/bottom clamps to the end line but still lands at `aimed`
+///   (bounded by that line's length), so it only stays put when `goal == None` (or `goal` equals
+///   the caret's clamped column).
 pub fn moved(
     lines: &[String],
     caret: Place,
@@ -87,8 +87,8 @@ pub fn moved(
     let (line, character) = (caret.0.min(last), caret.1);
     let here = character.min(lines[line].chars().count());
 
-    // The column a vertical move aims at: the goal where there is one, and the caret's own column
-    // where the move begins a run of them.
+    // Column a vertical move aims at: the kept goal, or the caret's own clamped column when this
+    // move starts a vertical run.
     let aimed = goal.unwrap_or(here);
 
     let place = match motion {
@@ -114,13 +114,13 @@ pub fn moved(
     (place, kept)
 }
 
-/// How many characters one drawn line holds, which is what the end of a line is.
+/// Char count of `lines[line]` (0 when out of range): the end column of a `Place` on that line.
 fn line_characters(lines: &[String], line: usize) -> usize {
     lines.get(line).map_or(0, |text| text.chars().count())
 }
 
-/// One character back: the end of the line above at the start of a line, and the start of the
-/// document at its beginning.
+/// One char back: within the line, wrapping to the previous line's end at column 0, clamped to
+/// `(0, 0)` at the document top.
 fn left(lines: &[String], line: usize, at: usize) -> Place {
     if at > 0 {
         (line, at - 1)
@@ -131,9 +131,8 @@ fn left(lines: &[String], line: usize, at: usize) -> Place {
     }
 }
 
-/// One character on: the start of the line below at the end of a line, and the end of the document
-/// at its end — which is where a line's break would be, so a caret at the end of the last line has
-/// nowhere further to go.
+/// One char on: within the line, wrapping to column 0 of the next line, or staying at the last
+/// line's end.
 fn right(lines: &[String], line: usize, at: usize, last: usize) -> Place {
     let end = line_characters(lines, line);
     if at < end {
@@ -145,8 +144,7 @@ fn right(lines: &[String], line: usize, at: usize, last: usize) -> Place {
     }
 }
 
-/// The characters of one line, for the two word moves: the run rule is the page's own, and it is a
-/// rule about characters rather than about columns, so a line is asked of it as a string.
+/// Chars of `lines[line]` (empty when out of range), so word moves index by char column.
 fn characters_of(lines: &[String], line: usize) -> Vec<char> {
     lines
         .get(line)
@@ -154,10 +152,10 @@ fn characters_of(lines: &[String], line: usize) -> Vec<char> {
         .unwrap_or_default()
 }
 
-/// The start of the word before the caret, or of the run before it where that run is not a word:
-/// the run rule a double press takes a word by (see `is_word_character`), so a `Ctrl`+`←` out of a
-/// word lands at the start of the word, and one out of a gap lands at the start of the word before
-/// the gap.
+/// Start of the word before `at`: walks backwards over any non-word gap, then over the word
+/// (`is_word_character`). When the walk lands at column 0 of a non-first line (word starts at
+/// column 0, only gap precedes, or `at == 0`), it continues from the previous line's end and
+/// repeats; at line 0 it returns column 0.
 fn word_left(lines: &[String], line: usize, at: usize) -> Place {
     let mut line = line;
     let mut at = at;
@@ -170,22 +168,21 @@ fn word_left(lines: &[String], line: usize, at: usize) -> Place {
         while at > 0 && is_word_character(characters[at - 1]) {
             at -= 1;
         }
-        // A line that begins with the word the caret was in is where the word starts: the line
-        // above is a line the reader is not in, and walking onto it would take a word move over a
-        // line end rather than over a word.
+        // `at > 0`: the walk stopped inside this line (start of a word, or line start with only a
+        // gap before it) -> return. `at == 0` with `line > 0`: nothing of this line lies before
+        // the caret, so continue from the end of the line above.
         if at > 0 || line == 0 {
             return (line, at);
         }
-        // Nothing of this line is before the caret, so the word it is in, if any, is the one that
-        // ends the line above.
+        // Continue from the previous line's end; the loops above skip its gap/word.
         line -= 1;
         at = line_characters(lines, line);
     }
 }
 
-/// The start of the word after the caret, by the same rule: on over the run the caret is in, over
-/// the gap after it, and the caret stands at the first character of the next word — or at the end
-/// of the document where there is none.
+/// Start of the word after `at`: walks forward over the current word, then over any non-word gap
+/// to the next word, crossing line ends and empty lines. Returns the end of the last line when no
+/// word follows.
 fn word_right(lines: &[String], line: usize, at: usize, last: usize) -> Place {
     let mut line = line;
     let mut at = at;
@@ -201,17 +198,17 @@ fn word_right(lines: &[String], line: usize, at: usize, last: usize) -> Place {
         if at < characters.len() || line == last {
             return (line, at);
         }
-        // The caret has walked off the end of this line, so the word after it begins the line
-        // below — unless that line begins with a gap, which the loop above walks over.
+        // At the line's end with lines below: continue at column 0 of the next line (empty lines
+        // loop through here).
         line += 1;
         at = 0;
     }
 }
 
-/// A move `step` lines up or down, at `column` where the line it lands on is long enough for it and
-/// at the line's own end where it is not. Nothing past either end of the document: a move that has
-/// nowhere to go leaves the caret where it is, which is what makes a key held at the last line
-/// leave the page standing.
+/// `step` lines up or down (negative = up), clamped to `0..=last`, column `column` clamped to the
+/// target line's char count. At either end line the target is the current line and the column is
+/// re-aimed at `column`; with `goal == None` (`column == current clamped column`) the caret stays
+/// put, which is what makes a held key at the last line leave the page standing.
 fn vertical(lines: &[String], line: usize, column: usize, step: i64) -> Place {
     let last = lines.len() - 1;
     let target = (line as i64 + step).clamp(0, last as i64) as usize;

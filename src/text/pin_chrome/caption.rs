@@ -1,23 +1,22 @@
-//! The strip above a pinned preview's media: the bar, the buttons standing against its right
-//! edge, and the name of what is pinned.
+//! Pinned caption strip: the bar, its buttons, and the written line (read-only pill, name, facts).
 //!
-//! The window's own three - minimize, maximize or restore, close - are where Windows puts them,
-//! and the pin's own are packed to their left: the file before this one, the file after it, the
-//! Full Mode toggle a document offers, the file handed to whatever the machine has filed it
-//! under, and the file handed to a program named out loud. Both groups are measured off the
-//! window's three alone (`button_boxes`), so a close button that moved because a pin grew a walk
-//! is not a close button in a new place on every caption the moment this app was updated.
+//! ORDER: `CaptionButton` order is left-to-right = give-up order as width shrinks (from the left);
+//! `Close` is last to go. Window controls (`Minimize`, optional `Maximize`, `Close`) sit at the
+//! right edge where Windows puts them; pin actions (`Previous`, `Next`, optional `FullMode`,
+//! `OpenWith`, `OpenWithList`, `AlwaysOnTop`, `Detach`) are packed to their left in the same
+//! width (`BUTTON_PIXELS` scaled; see `button_boxes`), so window controls never move when a pin
+//! button is added.
 //!
-//! A caption never disappears for being narrow. As a window is narrowed the name is cut, then given
-//! up, and then the buttons go one at a time from the left, in the order `CaptionButton` writes them,
-//! so that close - the one button a window cannot be without - is the last to go and the strip itself
-//! outlasts every one of them. A caption too narrow even for close is a bare bar: the background and
-//! its hairline, with nothing on it to press.
+//! As width shrinks: the name is ellipsized (`fit_text_with`), the Read-only pill is dropped
+//! (`title_fits_beside_pill`), the name is dropped (`title_fits`), then buttons drop one at a time
+//! from the left (`Previous` first, `Close` last). Any width > 0 is still a caption (`caption_fits`):
+//! the bare bar + hairline with no buttons.
 //!
-//! A strip is kept whole and copied rather than drawn again when it is asked for twice unchanged,
-//! because a pinned window repaints sixty times a second to move a playhead that is drawn on the
-//! bar rather than on this (`CaptionStrip`). What a button says is not drawn here at all: a tooltip
-//! is a panel over the media below the strip, and the window owns where it goes (see `bubble`).
+//! `paint_caption` caches the sealed strip bytes in `CAPTION_STRIP` and copies them when every
+//! input matches (pinned windows repaint at frame rate for the playhead, which lives on the bar,
+//! not here). Tooltips are not painted here: `caption_tooltip_text` gives the wording and
+//! `src/ui/preview_window/paint.rs::paint_pin_tooltip` places the panel over the media below the
+//! strip (see `src/text/pin_chrome/bubble.rs::tooltip_layout`).
 
 use super::info_panel::paint_captioned_fact;
 use super::lucide::{self, LucideIcon};
@@ -32,43 +31,38 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{GetTextExtentPoint32W, SelectObject};
 
-/// How much room a caption needs beside its buttons for a run of text to be a name rather than a
-/// stub: three characters and the ellipsis that says the rest of it was cut, at the caption's own
-/// face.
-///
-/// It is written in logical pixels rather than measured, which is the one thing about it worth saying:
-/// the question is asked of a window's width on the road a *press* takes as well as on the road a
-/// paint takes, and a paint's own answer would be a font create, a `GetTextExtentPoint32W` and a font
-/// delete on every pointer move across a caption. What it is for is the width at which a name stops
-/// being worth saying, and no name that matters is longer or shorter than another by this much.
+/// Minimum logical-pixel title room for a caption to show the name at all: narrower than this
+/// the name is dropped rather than shown as a stub (`title_fits`, `title_fits_beside_pill`).
+/// Compared after DPI scaling (`text_paint::scaled(TITLE_MIN_PIXELS, scale)`); deliberately
+/// unmeasured so the fit question costs no font create / `GetTextExtentPoint32W` / delete.
 pub(super) const TITLE_MIN_PIXELS: f32 = 42.0;
 
-/// How wide a caption button is, in the units a display's scale multiplies: the width
-/// Windows 11 gives one, so the three land where a hand expects them.
+/// Caption button width in logical px (Windows 11 caption button width); DPI-scaled by
+/// `button_boxes`/`button_strip` (`max(1)`), never shrunk.
 pub(super) const BUTTON_PIXELS: f32 = 46.0;
 
+/// Horizontal padding in logical px at both ends of a caption's or hover bar's written line;
+/// also the loading arc's left offset.
 const TITLE_PADDING_PIXELS: f32 = 12.0;
 
-/// The loading arc at the left of the name, in logical pixels at the caption's own scale:
-/// its ring's radius, stroke and halo, and the gap the name keeps from its box. The arc is
-/// the band arc's own drawing at the size a strip has room for — a caption is one row
-/// tall, so a ring of the band's twenty pixels would be taller than the strip that carries
-/// it.
+/// Loading arc geometry in logical px at the caption's own scale: ring radius, stroke, halo, and
+/// the gap the name keeps after the arc's box. Smaller than the band arc
+/// (`src/ui/preview_window/loading_paint.rs::PIN_ARC_RADIUS` = 20) because a caption row is
+/// only 30 logical px (`src/ui/preview_window/pin_chrome_layout.rs::PIN_CAPTION_PIXELS`).
 const SPINNER_RADIUS_PIXELS: f32 = 7.0;
 const SPINNER_STROKE_PIXELS: f32 = 2.0;
 const SPINNER_HALO_PIXELS: f32 = 2.0;
 const SPINNER_GAP_PIXELS: f32 = 6.0;
 
-/// How far a loading arc's box reaches each side of its centre, in logical pixels: the
-/// ring, its stroke and its halo, and one pixel more for the edge it fades out over — the
-/// box the drawing walks is this either side of the centre.
+/// Half-side of the loading arc's walked box in scaled px: `(radius + stroke + halo + 1) * scale`
+/// (the extra 1 is the fade-out edge), matching `src/ui/preview_window/loading_paint.rs::PIN_ARC_REACH`.
 fn spinner_reach(scale: f32) -> f32 {
     (SPINNER_RADIUS_PIXELS + SPINNER_STROKE_PIXELS + SPINNER_HALO_PIXELS + 1.0) * scale
 }
 
-/// How far right of its usual place the name starts while a loading arc is up: the arc's
-/// box and the gap after it, so the name is pushed right clear of the ring rather than
-/// drawn through it. Nothing where no arc is up.
+/// Scaled px inset added to the written line's `left` while a loading arc is up: arc box width
+/// (`2 * spinner_reach`) + `SPINNER_GAP_PIXELS`; `0` when `loading` is `None`. `loading` is only
+/// tested for `Some` (angle ignored).
 fn spinner_inset(loading: Option<f32>, scale: f32) -> i32 {
     if loading.is_some() {
         text_paint::scaled(
@@ -80,15 +74,11 @@ fn spinner_inset(loading: Option<f32>, scale: f32) -> i32 {
     }
 }
 
-/// Draw the loading arc into a caption surface at the left of the name, at `angle`: the
-/// same sweep and easing the band arc is drawn with (`paint_pin_spinner`) at a caption's
-/// size, in the strip's own ink over a wash of its hover colour — the two colours every
-/// other mark on the strip is read in, so the arc is legible on either theme without
-/// asking the band's white-over-dark for a third ink.
-///
-/// The surface is sealed opaque after the title is drawn (`paint_caption`), so the pixels
-/// written here are the strip's own colours at full coverage rather than coverage over
-/// whatever is behind the strip.
+/// Paint the loading arc at the left of the caption's written line at `angle` (radians).
+/// GOTCHA: same geometry/easing as the band arc (`src/ui/preview_window/loading_paint.rs::paint_pin_spinner`):
+/// 270-degree sweep (`PI * 1.5`) with `t^2` ease-in, walked over the arc box; colours are
+/// `palette.foreground` ink, `palette.hover(0.18)` halo, `palette.background` base.
+/// Writes only the 3 BGRA colour channels; `paint_caption` seals alpha to 255 after `paint_title`.
 fn paint_loading_arc(surface: &DibSurface, palette: &ChromePalette, angle: f32, scale: f32) {
     let width = surface.width as i32;
     let height = surface.height as i32;
@@ -141,8 +131,7 @@ fn paint_loading_arc(surface: &DibSurface, palette: &ChromePalette, angle: f32, 
             let Some(pixel) = pixels.get_mut(index..index + 4) else {
                 continue;
             };
-            // The surface is BGRA the way every strip is drawn (see the seal in
-            // `paint_caption`), and the palette's colours are RGB triples.
+            // Surface is BGRA; palette colours are RGB triples, so channel c reads palette[2 - c].
             for channel in 0..3 {
                 let ink = f32::from(foreground[2 - channel]);
                 let shade = f32::from(halo[2 - channel]);
@@ -155,12 +144,10 @@ fn paint_loading_arc(surface: &DibSurface, palette: &ChromePalette, angle: f32, 
     }
 }
 
-/// How wide a run of text is in a caption's face at a display's scale, measured through the
-/// same font the run is drawn in.
-///
-/// It is a question rather than an estimate because the text is a program's name: "Open With
-/// Adobe Photoshop" and "Open With Photos" are nowhere near the same width, and a panel sized
-/// for one of them clips the other.
+/// Width in px of `text` in the caption face at `dpi`, through the same font the caption draws
+/// in; `0` for empty text. Used for caption tooltip panels
+/// (`src/ui/preview_window/paint.rs::paint_pin_tooltip`), where fixed-width guesses clip long
+/// names.
 pub(crate) fn measure_caption_text(surface: &DibSurface, text: &str, dpi: u32) -> i32 {
     if text.is_empty() {
         return 0;
@@ -174,115 +161,98 @@ pub(crate) fn measure_caption_text(surface: &DibSurface, text: &str, dpi: u32) -
     )
 }
 
-/// The buttons a caption carries, in the order they sit in: the two or three that are a
-/// window's own — minimize, maximize or restore, close — and the three that are a pin's,
-/// packed to their left.
+/// Caption buttons. Enum order = left-to-right = give-up order as width shrinks (a caption keeps
+/// a suffix of `caption_button_kinds`; `Close` last).
 ///
-/// The window's are the ones a hand has been reaching for on every window on the desktop,
-/// and they are where Windows puts them. The pin's are new: the file before this one, the
-/// file after it, and the file handed to whatever the machine has filed it under (see
-/// `preview_window::pin_navigation`).
+/// Window controls (`Minimize`, optional `Maximize` drawing restore when maximized, `Close`) sit
+/// at the right edge where Windows puts them. Pin buttons are packed to their left: `Previous` and
+/// `Next` walk the pinned folder (`src/ui/preview_window/pin_navigation.rs::list_for` / `step_to`),
+/// `FullMode` toggles a document's viewer mode, `OpenWith` / `OpenWithList` hand the file out,
+/// `AlwaysOnTop` and `Detach` report/press window states.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CaptionButton {
-    /// The file before the one pinned, in the order the folder it was taken up in is
-    /// showing them.
+    /// Previous file in the pin's walk order (`PinCommand::PreviousFile` ->
+    /// `src/ui/preview_window/pin_walk.rs::step_pinned_file`; order from
+    /// `src/ui/preview_window/pin_navigation.rs::list_for`, shuffled when the pin's shuffle is on).
     Previous,
-    /// The file after the one pinned, the same walk the other way.
+    /// Next file in the same walk order (`PinCommand::NextFile` -> `step_pinned_file`).
     Next,
-    /// Turn this document pin between the full view Chromium's viewer draws and the single page
-    /// this app draws itself — the caption's own button for `Document → Pin Mode → Full Mode`,
-    /// offered by the kinds a pin can hold whole (`pin_bubble::a_document_kind`). It stands to
-    /// the left of `OpenWith`, the first of the file's own actions, and is highlighted while the
-    /// pin is in Full Mode the way **Always On Top** is while the window is kept on top.
+    /// Toggle this document pin between the full Chromium viewer and the single rendered page:
+    /// the caption button for `Document -> Pin Mode -> Full Mode` (see docs/tray.md), offered
+    /// only for document kinds (`src/ui/preview_window/pin_bubble.rs::a_document_kind`; box exists
+    /// only when `Caption::full_mode` is `Some`). Sits left of `OpenWith`; highlighted in Full
+    /// Mode in `palette.number` ink like AlwaysOnTop when kept on top, faded at rest in normal mode.
     FullMode,
-    /// Hand the pinned file to whatever the Shell has filed it under. A pin previews a file
-    /// rather than opening it, so this is the only way out of it into the program that owns
-    /// the format.
+    /// Open the pinned file with the Shell's default handler (`open_path_with_default_app`) and
+    /// end the pin (`src/ui/preview_window/pin_input.rs` press release).
     OpenWith,
-    /// Hand the pinned file to a program the user names out loud, rather than to the one the
-    /// machine has settled on. Beside `OpenWith` because the two are the same gesture two
-    /// directions: this one opens the Shell's own list of what could open it, which is the only
-    /// way into a second program when the default is the wrong one — the button beside it can
-    /// only ever reach the one the Shell has already chosen.
+    /// Show the Shell's `Open with` list (`show_open_with_dialog`) instead of the default handler,
+    /// then end the pin; the only route to a second program when the default is wrong.
     OpenWithList,
-    /// Keep the pinned window on top of all other windows.
+    /// Keep the pinned window on top of all other windows; highlighted in `palette.number` ink
+    /// while on, faded while off.
     AlwaysOnTop,
-    /// Hand this window to a process of its own, where the file in it is nobody's preview: no
-    /// hover, no listing, nothing this app's Explorer watch can reach (see
-    /// `ui::preview_window::pin_detach` and `app::detach`).
-    ///
-    /// It sits at the seam between the two groups — after the pin's own five, before the window's
-    /// own three — because that is what it is: a road out of *being a pin* rather than one of the
-    /// two things the groups are about.
+    /// Hand this window to a process of its own, where the file is nobody's preview: detached
+    /// windows run no hover/listing/Explorer-watch roads (see `src/ui/preview_window/pin_detach.rs`
+    /// and `src/app/detach.rs`). Sits after the pin's other buttons and before the window's own
+    /// three: it is the road out of being a pin.
     Detach,
     Minimize,
     Maximize,
     Close,
 }
 
-/// What a caption is drawn from: the name of what is pinned, whether it is maximized, whether it
-/// offers a maximize at all, which button the pointer is on, and whether the window is a page of
-/// text that cannot be written to.
+/// Everything `paint_caption` draws from. Every field plus the palette's `background`,
+/// `foreground`, `accent`, `number`, `dark` and `dpi`/surface size are the `CaptionStrip` cache
+/// key (`CaptionStrip::painted_from`); adding a drawn input means adding it there too.
 pub(crate) struct Caption<'a> {
     pub(crate) title: &'a str,
-    /// What the caption says after the file's name — its kind, its size, its length and shape and
-    /// the rest the `Information → Verbosity → Pin Mode` mode names — or nothing where the mode is `Filename Only`
-    /// or the file has nothing more to say. Drawn in the strip's numbers' ink after a `·`
-    /// separator, cut with an ellipsis where it will not fit whole; a name too long for the strip
-    /// keeps the name and leaves the facts for the name's tooltip (see `caption_text_layout`).
+    /// Facts after `title` (e.g. `Image · 2.0 KB`), formatted by
+    /// `src/ui/preview_window/pin_info.rs::detail_in` from `Information -> Verbosity -> Pin Mode`
+    /// (`PinInfoMode::FilenameOnly` yields empty). Drawn in `palette.number` after
+    /// `TITLE_DETAIL_SEPARATOR`; cut with `…` to the remaining room, or omitted for the tooltip
+    /// when the name overflows (`caption_text_layout`).
     pub(crate) detail: &'a str,
     pub(crate) maximized: bool,
-    /// Whether this pin is a page of text, which is the one kind whose caption says **Read only**.
-    ///
-    /// It is the kind rather than a setting: the page is a view of a file, so there is nothing a
-    /// reader could type into it and nothing a `Ctrl`+`X` could cut, and a caption that said so is
-    /// what tells a window that ignores a keystroke from one that has stopped answering (see
-    /// `page_marks`).
+    /// True when the pin shows a text page (text preview, including an archive listing; see
+    /// `src/ui/preview_window/paint.rs::pinned_read_only`), which makes the caption draw the
+    /// `Read only` pill (`src/text/pin_chrome/page_marks.rs::paint_read_only_pill`). Not a config
+    /// setting: a page is a view of a file and no keystroke changes it.
     pub(crate) read_only: bool,
-    /// Whether this pin has a maximum to go to. A sound's card does not: the card is its own
-    /// size, so there is no larger box to give it and the button would be one that does nothing
-    /// (see `pin_frame`).
+    /// Whether `Maximize` is offered (`pin.frame != PinFrame::None`; see
+    /// `src/ui/preview_window/pin_geometry.rs::pin_frame`). Audio cards are `PinFrame::None` (no
+    /// maximize box, only Minimize + Close among window controls).
     pub(crate) maximizable: bool,
-    /// Whether this pin's **Detach** button is a hand's to have. A window of its own has no more to
-    /// hand over: it *is* the window the pin was made into, so its own detach answers nothing and
-    /// says so in the ink a state of the window's own is read in rather than the ink of a choice it
-    /// still offers (see `app::detach`, `ui::preview_window::pin_detach` and `paint_button`).
-    ///
-    /// It is the same kind of fact as `maximizable` — a button the strip carries and the window has
-    /// no use for — and it is said by the ink rather than by leaving the button out, so that the row
-    /// of buttons does not move under a hand the moment the window it is on became a window of its
-    /// own.
+    /// Whether `Detach` accepts presses. False for a detached window
+    /// (`src/app/detach.rs::is_detached`): the box stays in place as a spent state, drawn in
+    /// `palette.number` ink and ignoring hover/press (`paint_button`);
+    /// `src/ui/preview_window/pin_input.rs::caption_button_at` returns `None` for it and
+    /// `src/ui/preview_window/pin_detach.rs::detach_the_pinned_window` also returns early.
     pub(crate) detachable: bool,
+    /// State shown by `AlwaysOnTop`: highlighted in `palette.number` ink when true, faded when
+    /// false.
     pub(crate) always_on_top: bool,
-    /// Whether this pin offers the **Full Mode** button, and which mode its document is held in:
-    /// `Some(true)` is full mode (the highlighted state), `Some(false)` is the single page, and
-    /// `None` is a kind that has no full mode to toggle and carries no such button at all.
+    /// Whether the pin offers the `FullMode` button and which mode its document is in: `Some(true)`
+    /// = full mode (highlighted), `Some(false)` = single page (faded at rest, live toggle), `None` = kind
+    /// without a full-mode toggle (no `FullMode` box built at all).
     pub(crate) full_mode: Option<bool>,
+    /// Button under the pointer (wash only when `offered`; see `paint_button`).
     pub(crate) hovered: Option<CaptionButton>,
+    /// Button held down (stronger wash; see `paint_button`).
     pub(crate) pressed: Option<CaptionButton>,
-    /// The angle a loading arc at the left of the name has turned to, where the pin is
-    /// waiting for a file: drawn there, in the strip's own pixels, because the band's own
-    /// arc is somebody else's window to cover where a viewer stands in it (see
-    /// `paint_caption`). The name is pushed right by the arc's width while it is up.
+    /// Loading arc angle in radians while the pin waits for a file
+    /// (`src/ui/preview_window/loading_paint.rs::pin_arc_angle`), else `None`. Drawn in the
+    /// caption because a Full Mode viewer covers the band's own arc; `Some` shifts the written
+    /// line right by `spinner_inset`.
     pub(crate) loading: Option<f32>,
 }
 
-/// Where a caption's buttons are, in the caption's own coordinates: each one's box, left to
-/// right. They are the caption's own height and sit against its right edge, which is where a
-/// hand goes for a window it wants to close — and the same place Windows puts them.
+/// Ordered caption button kinds for the enabled flags, left to right: `Previous`, `Next`,
+/// `FullMode` (only when `full_mode_offered`), `OpenWith`, `OpenWithList`, `AlwaysOnTop`,
+/// `Detach`, `Minimize`, `Maximize` (only when `maximizable`), `Close`.
 ///
-/// A caption without a maximize carries two buttons rather than three, and the two it carries
-/// keep their own places at that edge: closing a window is a gesture made by position, and a
-/// close button that moved because the window it is on has nothing to maximize would be a
-/// window whose close button is where a maximize is on every other one.
-///
-/// The buttons a caption carries in the order they sit in, left to right: the pin's own five —
-/// the file before, the file after, the Full Mode toggle where the kind offers one, the file
-/// opened by whatever the machine has filed it under, and the file opened by a program named out
-/// loud — and then the window's own.
-///
-/// That order is the order they are given up in, reversed, which is why it is written down once
-/// (see `button_boxes`): close is the last button on the right and the last to go.
+/// Single source of truth for order: `button_boxes` keeps a suffix of this slice, so this order
+/// reversed is the give-up order from the left (`Close` last), and `full_kind_count` counts it.
 fn caption_button_kinds(maximizable: bool, full_mode_offered: bool) -> &'static [CaptionButton] {
     const MAXIMIZABLE_KINDS: [CaptionButton; 10] = [
         CaptionButton::Previous,
@@ -337,23 +307,25 @@ fn caption_button_kinds(maximizable: bool, full_mode_offered: bool) -> &'static 
     }
 }
 
-/// How many buttons a caption carries when every one of them fits, which is the width at which a
-/// caption is whole (see `buttons_fit`).
+/// Number of buttons when all fit (`caption_button_kinds(...).len()`); `buttons_fit` compares
+/// `button_boxes(...).len()` against it.
 fn full_kind_count(maximizable: bool, full_mode_offered: bool) -> usize {
     caption_button_kinds(maximizable, full_mode_offered).len()
 }
 
-/// The buttons a caption's width has room for: as many of `caption_button_kinds` as fit at one
-/// button's width, taken from the right, so the ones a window is owed longest are the ones left.
+/// The buttons a caption's width has room for: a suffix of `caption_button_kinds` taken from the
+/// right, `capacity = (width / button).max(0)` slots wide.
 ///
-/// Buttons are never shrunk to fit: a hand's memory of where close is is a memory of a button the
-/// width Windows gives one, and a row of narrower targets is a row of targets found rather than
-/// reached for. So a caption that runs out of room loses buttons from the left end of the ordering
-/// — `Previous` first, `Close` last — one at a time, each survivor keeping its own button's width
-/// and the right edge of the strip.
+/// CONTRACT: boxes are caption-local (`x` from strip left), full strip height, packed against the
+/// right edge with no gaps; every box is `button` px wide where
+/// `button = DpiScale::from_dpi(dpi).scaled(BUTTON_PIXELS as i32).max(1)` (Windows 11 button
+/// width, never shrunk because close is reached by position). Overflow drops buttons from the left
+/// end of `caption_button_kinds` one at a time (`Previous` first, `Close` last). `capacity == 0` ->
+/// empty `Vec`; `paint_caption` still draws the bare bar + hairline.
 ///
-/// A width with room for none of them is a bare bar: no buttons at all, and the strip's background
-/// is what a caption too narrow even for close still draws (see `paint_caption`).
+/// A non-maximizable caption (`maximizable == false`, e.g. a sound card) has no `Maximize` kind:
+/// `Close` keeps the right edge, `Minimize` slides into the vacated slot, the rest anchors to the
+/// right edge; the button never leaves a hole.
 pub(crate) fn button_boxes(
     width: i32,
     height: i32,
@@ -362,8 +334,7 @@ pub(crate) fn button_boxes(
     full_mode_offered: bool,
 ) -> Vec<CaptionButtonBox> {
     let kinds = caption_button_kinds(maximizable, full_mode_offered);
-    // One size, measured once: the buttons a caption carries are all this width whatever else the
-    // caption is doing (see the module documentation on the window's group keeping its places).
+    // One width for every button, scaled once; all boxes are this wide regardless of kind.
     let button = super::primitives::DpiScale::from_dpi(dpi)
         .scaled(BUTTON_PIXELS as i32)
         .max(1);
@@ -392,10 +363,9 @@ pub(crate) fn button_boxes(
         .collect()
 }
 
-/// Whether a caption of this width carries every button it has, which is what a name needs beside
-/// it: a name that came back while a button was still missing would be a title bar that shifted its
-/// own buttons every time a window was dragged a few pixels wider, and the widened window would
-/// still be one whose close button was not where it was drawn a moment ago.
+/// Whether `button_boxes` keeps every button for these flags (`capacity >=` all kinds). Required
+/// by `title_fits`/`title_fits_beside_pill` so a name never returns while buttons are still being
+/// dropped (a title bar whose buttons shift under a hand during a drag).
 pub(super) fn buttons_fit(
     width: i32,
     dpi: u32,
@@ -406,15 +376,13 @@ pub(super) fn buttons_fit(
         == full_kind_count(maximizable, full_mode_offered)
 }
 
-/// The room a caption's buttons take as **one** box, for a caller that has to answer for a point
-/// without this module's layout: the buttons sit against the right edge, one button's width each and
-/// with no gap between them, so the ones a width kept are a rectangle and only the *number* kept is a
-/// walk (see `button_boxes`).
+/// The kept buttons as one rectangle, in caption-local coordinates: `left = width - kept * button`,
+/// `right = width`, `top = 0`, `bottom = height`; `None` when `kept == 0`.
 ///
-/// It is that walk's answer and not arithmetic of its own — the count it keeps is the count `button_boxes`
-/// keeps, at the same width, taken from the same end. What it is for is the hook, which reads a press on
-/// a pin's caption as a press on the listing behind it unless it is told where the buttons are, and which
-/// cannot build this `Vec` inside its own callback (see `ui::preview_window::publish_pin_button_boxes`).
+/// Must stay the same count/edge as `button_boxes` (same `width / button`, same suffix): published
+/// as one seam box by `src/ui/preview_window.rs::publish_pin_button_boxes` so the Explorer hook
+/// (`src/app/seam.rs::pin_button_covers`) does not read a press on a caption button as a click
+/// through to the listing; the hook cannot build the `Vec` in its callback.
 pub(crate) fn button_strip(
     width: i32,
     height: i32,
@@ -439,14 +407,15 @@ pub(crate) fn button_strip(
     })
 }
 
-/// One caption button and the box it occupies.
+/// One caption button and its box in caption-local coordinates (`0..=height` tall).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CaptionButtonBox {
     pub(crate) kind: CaptionButton,
     pub(crate) rect: RECT,
 }
 
-/// Which button a point in the caption's own coordinates is on, if any.
+/// Which button a point in caption-local coordinates is on, if any (`left <= x < right`,
+/// `top <= y < bottom`, first match in `button_boxes` order). Same geometry as `paint_caption`.
 pub(crate) fn button_at(
     x: i32,
     y: i32,
@@ -467,15 +436,12 @@ pub(crate) fn button_at(
         .map(|button| button.kind)
 }
 
-/// The room a caption has for the name of what is pinned: what is left of its width once its buttons
-/// have taken their side of it and the padding at either end of the run has been given up.
-///
-/// It is `button_boxes`' answer rather than an arithmetic of its own, because the two have to be one
-/// answer: a room measured beside a group of buttons the caption was not drawn with is a name that
-/// either runs under the buttons or stops short of them.
+/// Horizontal room for the caption name, caption-local px: leftmost kept button's `rect.left` (or
+/// `width` when no buttons fit) minus `2 * TITLE_PADDING_PIXELS` scaled; may be negative.
+/// Built from `button_boxes` so it agrees with the drawn row; does not subtract the Read-only
+/// pill (`title_room_beside_pill`) or the loading-arc inset (`spinner_inset`).
 pub(crate) fn title_room(width: i32, dpi: u32, maximizable: bool, full_mode_offered: bool) -> i32 {
-    // The height is a stand-in and not a measurement: only a button's left edge is read below, and a
-    // button's left edge is its kind's own packing against the right of the strip.
+    // height = 1 is a stand-in: only rect.left is read below, and button height is always the strip height.
     let buttons = button_boxes(width, 1, dpi, maximizable, full_mode_offered);
     let right = buttons
         .iter()
@@ -486,7 +452,10 @@ pub(crate) fn title_room(width: i32, dpi: u32, maximizable: bool, full_mode_offe
     right - 2 * super::primitives::DpiScale::from_dpi(dpi).scaled(TITLE_PADDING_PIXELS as i32)
 }
 
-/// Title room beside the **Read only** pill using `measurer` at `dpi`.
+/// Title room beside the Read-only pill using caller-supplied `measurer` and `dpi`: `title_room`
+/// minus pill width (`src/text/pin_chrome/page_marks.rs::read_only_pill_width_with`) minus
+/// `2 * READ_ONLY_PILL_GAP_PIXELS` scaled. Test seam (`#[allow(dead_code)]`; exercised by
+/// `src/text/pin_chrome/tests.rs`).
 #[allow(dead_code)]
 pub(crate) fn title_room_beside_pill_with(
     width: i32,
@@ -501,8 +470,8 @@ pub(crate) fn title_room_beside_pill_with(
     title_room(width, dpi.dpi(), maximizable, full_mode_offered) - pill
 }
 
-/// The same room for a caption that carries the **Read only** pill: the pill's own measured width
-/// and the gaps it keeps off the name and buttons come out of what the name has left.
+/// `title_room_beside_pill_with` using the cached GDI pill width
+/// (`src/text/pin_chrome/page_marks.rs::read_only_pill_width_cached`), cheap on press/hover roads.
 pub(crate) fn title_room_beside_pill(
     width: i32,
     dpi: u32,
@@ -516,28 +485,26 @@ pub(crate) fn title_room_beside_pill(
     title_room(width, dpi.dpi(), maximizable, full_mode_offered) - pill
 }
 
-/// Whether a caption of this width can be shown at all, which is a question asked of two roads at
-/// once: the strip is drawn on one, and a press is answered on the other (see `pinned_paint` and
-/// `pinned_caption_geometry`).
+/// Whether a caption can be shown at all: `width > 0` (`_dpi`/`_maximizable` kept for call-site
+/// symmetry only).
 ///
-/// It is every width a real window can have. A caption never gives itself up for being narrow: the name
-/// is cut first, which is `fit_title`'s own business and happens below `TITLE_MIN_PIXELS`; then the name
-/// goes altogether, because a name with room for two characters in it is not a name and an ellipsis
-/// alone says nothing about anything; and then the buttons go one at a time from the left, `Previous`
-/// first and `Close` last, so that the strip is still a strip with nothing on it before it is nothing at
-/// all (see `button_boxes`). A band of a bare bar is what a window owes the pin that is its own, and a
-/// caption that vanished would be a title bar that came and went with a drag.
+/// A caption never gives itself up for being narrow. Narrowing order: name ellipsized while its
+/// room allows (`caption_text_layout`), Read-only pill dropped (`title_fits_beside_pill`), name
+/// dropped (`title_fits`), buttons dropped one at a time from the left (`Previous` first, `Close`
+/// last; `button_boxes`). Any width > 0 still yields a caption (`caption_fits` true):
+/// `paint_caption` draws the bare bar + hairline when nothing fits.
+///
+/// RAMIFICATION: called from both paint (`src/ui/preview_window/paint.rs::pinned_paint`,
+/// `src/ui/preview_window/pin_chrome_strips.rs`) and press/hit roads
+/// (`src/ui/preview_window/pin_input.rs::pinned_caption_geometry`,
+/// `src/ui/preview_window.rs::publish_pin_button_boxes`); all callers must agree on the answer.
 pub(crate) fn caption_fits(width: i32, _dpi: u32, _maximizable: bool) -> bool {
     width > 0
 }
 
-/// Whether there is room in a caption to say the name of what is pinned at all, which is the step
-/// above the one that gives the buttons up: a name cut to two characters and an ellipsis is not a name,
-/// and one the caption cannot say is one it is better off without.
-///
-/// The name is only said of a caption that carries every one of its buttons (`buttons_fit`). A name that
-/// came back the moment there was room for it beside the buttons that were left would be a title bar
-/// whose buttons moved out from under a hand still reaching for one, every few pixels of a drag.
+/// Whether the caption has room to show the name at all: `buttons_fit` AND scaled `title_room`
+/// at least scaled `TITLE_MIN_PIXELS`. Narrower drops the name entirely rather than showing a stub
+/// (`caption_text_layout_with`).
 pub(crate) fn title_fits(width: i32, dpi: u32, maximizable: bool, full_mode_offered: bool) -> bool {
     let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
     let least = text_paint::scaled(TITLE_MIN_PIXELS as i32, scale);
@@ -546,11 +513,10 @@ pub(crate) fn title_fits(width: i32, dpi: u32, maximizable: bool, full_mode_offe
         && title_room(width, dpi, maximizable, full_mode_offered) >= least
 }
 
-/// The same question for a caption carrying the **Read only** pill: a name and a pill together, at the
-/// room the pill leaves. A caption too narrow for the two keeps the name and gives the pill up — the
-/// pill is what the strip is saying about the file, and a strip that cannot say the file's name has
-/// nothing for the pill to be about. It follows the name it describes, so it is given up wherever the
-/// name is (see `title_fits`).
+/// `title_fits` with the Read-only pill's room removed (`title_room_beside_pill`): requires
+/// `buttons_fit` and room >= scaled `TITLE_MIN_PIXELS`. The pill is drawn only while this holds
+/// (`caption_text_layout_with`); a caption too narrow for name + pill keeps the name and drops
+/// the pill.
 pub(super) fn title_fits_beside_pill(
     width: i32,
     dpi: u32,
@@ -564,17 +530,14 @@ pub(super) fn title_fits_beside_pill(
         && title_room_beside_pill(width, dpi, maximizable, full_mode_offered) >= least
 }
 
-/// The mark between the file's name and the facts that follow it, in the strip's numbers' ink.
-///
-/// It is its own run rather than the first characters of the facts: the name and the facts are two
-/// things a hand reads and, on a strip narrow enough to cut either, they are fitted separately so
-/// that the mark is shown only where there is a run of facts after it to mark off.
+/// Separator between `title` and `detail` (also between facts in captioned info panels): space,
+/// middle dot, space. Its own `CaptionTextRun` so `caption_text_layout_with` emits it only when
+/// a detail run follows it.
 const TITLE_DETAIL_SEPARATOR: &str = " · ";
 
-/// One run of caption text after fitting: what is drawn, where its first column stands and how
-/// wide the fitted run measured. The box a pointer is answered against is this run's own columns
-/// rather than the room to the caption's edge, so the empty strip beside a short name is not a
-/// name and the bare strip beside a cut one is not a fact.
+/// One laid-out caption run: fitted `text`, `left` column and measured `width` in caption-local
+/// px. Pointer hit tests (`part_at`) and tooltip anchors (`run_anchor`) use
+/// `left..left + width`, not the remaining strip.
 #[derive(Clone, Debug)]
 pub(crate) struct CaptionTextRun {
     pub(crate) text: String,
@@ -582,28 +545,23 @@ pub(crate) struct CaptionTextRun {
     pub(crate) width: i32,
 }
 
-/// Which part of a caption's written line a point is on.
+/// Which part of a caption's written line a point is on (`part_at`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CaptionTextPart {
-    /// The file's name. It is also the empty title room of a caption narrowed past its name,
-    /// where the pointer asks for the file's name and facts together (see `tooltip_part_at`).
+    /// The file's name run; also the empty title room of a caption narrowed past its name, where
+    /// the pointer asks for name and facts together (`tooltip_part_at`, `caption_tooltip_text`).
     Filename,
-    /// The separator or the facts after the name — the whole run that follows the name, so that
-    /// the mark and the facts it introduces are one handle to the pointer.
+    /// Separator or facts after the name: one hit handle for both (`part_at`, `run_anchor`).
     Detail,
 }
 
-/// Where each piece of a caption's written line was laid out, and what it was drawn as: the
-/// read-only pill, the name, the separator after it, the facts and whether the whole run of facts
-/// fitted.
-///
-/// It is one answer rather than the painter's own arithmetic read again by the pointer, because
-/// the two have to agree: a hover that named one pixel of the strip while the glyphs stood at
-/// another is a tooltip on nothing, and a right-click that opened the copy rows beside the name is
-/// a menu about a file the hand was not aimed at (see `caption_text_layout`, `pinned_caption_text_layout`
-/// and `pin_chrome::paint_caption`).
+/// Laid-out geometry of a caption's written line: pill, runs, and hit flags shared by painter and
+/// pointer so hover tooltips / right-click rows agree with the glyphs.
+/// XREF: `caption_text_layout`, `src/ui/preview_window/pin_input.rs::pinned_caption_text_layout`,
+/// `src/text/pin_chrome/caption.rs::paint_caption`.
 #[derive(Clone, Debug)]
 pub(crate) struct CaptionTextLayout {
+    /// Read-only pill box, caption-local px, when drawn.
     pub(crate) pill: Option<RECT>,
     pub(crate) left: i32,
     pub(crate) right: i32,
@@ -613,16 +571,15 @@ pub(crate) struct CaptionTextLayout {
     pub(crate) title: Option<CaptionTextRun>,
     pub(crate) separator: Option<CaptionTextRun>,
     pub(crate) detail: Option<CaptionTextRun>,
-    /// Whether the whole run of facts is drawn: true where the file has no facts at all as well, so
-    /// that the caller reads it beside the detail string rather than instead of it.
+    /// True when the whole `detail` is drawn (also true when `detail` is empty). False when facts
+    /// were cut or omitted; `tooltip_part_at` then makes the name owe the whole line.
     pub(crate) detail_complete: bool,
-    /// The right edge of the room the written line had to itself: the buttons' left edge, or the
-    /// read-only pill's where one stands. A caption narrowed past its own name draws nothing at
-    /// all, and the empty strip left of this edge is still the room the name would stand in (see
-    /// `tooltip_part_at`).
+    /// Right edge of the room the written line had: leftmost button's `rect.left`, or the
+    /// read-only pill's left edge when one stands. A caption narrowed past its name draws no run;
+    /// the empty strip `0..name_right` is still the title room (`tooltip_part_at`).
     pub(crate) name_right: i32,
-    /// Whether there was a written line to draw at all — a file's name or facts to say. A caption
-    /// too narrow to draw either still owes that line to the pointer over its empty title room.
+    /// Whether there was any written line (`title` or `detail` non-empty). A caption too narrow
+    /// to draw it still owes the line to the pointer over its empty title room.
     pub(crate) line_present: bool,
 }
 
@@ -646,12 +603,10 @@ impl Default for CaptionTextLayout {
 }
 
 impl CaptionTextLayout {
-    /// Which part of the written line a point in the caption's own coordinates is on.
-    ///
-    /// The vertical answer is the whole of the strip's row: the letters are centred in it and a
-    /// hand aiming at a word does not have to land in the few rows between its ascenders and
-    /// descenders. The columns are the fitted run's own, so a hand past the end of the name is on
-    /// nothing rather than on a word the strip did not write.
+    /// Which part of the written line a point (caption-local px) is on.
+    /// CONTRACT: `y` is tested against `0..height.max(1)` (whole caption row, not the font cell);
+    /// `x` against each run's `left..left + width.max(0)` (title first, then detail, separator);
+    /// `None` past a short run's end or outside the row.
     pub(crate) fn part_at(&self, x: i32, y: i32) -> Option<CaptionTextPart> {
         if y < 0 || y >= self.height.max(1) {
             return None;
@@ -674,13 +629,11 @@ impl CaptionTextLayout {
         None
     }
 
-    /// Which part of the written line a point asks for a tooltip for, or nothing where the
-    /// pointer is not on a run that has something more to say.
-    ///
-    /// The runs themselves answer as `part_at` does: the facts where they are drawn, and the
-    /// name where the facts did not fit whole beside it. A caption narrowed until even its name
-    /// is gone draws no run at all, and the pointer over the empty room left of its buttons is
-    /// still owed the caption's whole line there (see `caption_text_tooltip_target`).
+    /// Which part of the written line a point asks a tooltip for, or `None`.
+    /// CONTRACT: detail run -> `Detail`; name run -> `Filename` only when `!detail_complete`
+    /// (facts cut or omitted); when both title and detail runs are absent and `line_present`, any
+    /// point in `0..name_right` x `0..height.max(1)` answers `Filename` (caption narrowed past its
+    /// name). Caller: `src/ui/preview_window/pin_chrome_layout.rs::caption_text_tooltip_target`.
     pub(crate) fn tooltip_part_at(&self, x: i32, y: i32) -> Option<CaptionTextPart> {
         if let Some(part) = self.part_at(x, y) {
             return match part {
@@ -704,10 +657,10 @@ impl CaptionTextLayout {
         None
     }
 
-    /// The box the named run occupies, for a tooltip's anchor: the whole caption row at the run's
-    /// own columns, so the panel hangs off the strip rather than off the few pixel rows of a text
-    /// cell. A caption narrowed past its name anchors the empty title room at its left instead,
-    /// where the pointer asked for the line (see `tooltip_part_at`).
+    /// Tooltip anchor box for `part`: whole caption row (`0..height.max(1)`) at the run's columns
+    /// (`run.left .. run.left + run.width.max(1)`); `Detail` falls back to the separator run. A
+    /// caption narrowed past its name anchors `0..name_right` for `Filename` when runs are absent,
+    /// `line_present` and `name_right > 0`. Caller: `src/ui/preview_window/paint.rs::paint_pin_tooltip`.
     pub(crate) fn run_anchor(&self, part: CaptionTextPart) -> Option<RECT> {
         if let Some(run) = match part {
             CaptionTextPart::Filename => self.title.as_ref(),
@@ -734,6 +687,9 @@ impl CaptionTextLayout {
     }
 }
 
+/// Cache key for `caption_text_layout`: every input its arithmetic reads. `pill_width` is the
+/// language-dependent pill width for `dpi` (measured from the current `pin.page.read_only` words),
+/// so a language change invalidates the layout even when `read_only` is unchanged.
 #[derive(PartialEq, Eq)]
 struct CaptionTextLayoutKey {
     width: i32,
@@ -749,29 +705,34 @@ struct CaptionTextLayoutKey {
 }
 
 thread_local! {
-    /// The last caption text layout asked for, by every input its arithmetic reads: the pointer's
-    /// own moves across the strip ask the same question as the paint, and measuring a font per move
-    /// is the one cost a caption should not pay. One entry is kept because one pin is in hand on a
-    /// thread at a time, and a repaint that changes nothing copies it rather than guessing. It is
-    /// released with the strip cache (`release_caption_surface`).
+    /// Single-entry thread-local cache of the last `caption_text_layout` result. Both the paint and
+    /// the pointer/tooltip roads (`src/ui/preview_window/pin_input.rs::pinned_caption_text_layout`)
+    /// call `caption_text_layout`; caching avoids GDI measurement per pointer move. One entry is
+    /// enough for the one pin in hand per thread. Cleared by `release_caption_surface` with
+    /// `CAPTION_STRIP`.
     static CAPTION_TEXT_LAYOUT: RefCell<Option<(CaptionTextLayoutKey, CaptionTextLayout)>> =
         const { RefCell::new(None) };
 }
 
-/// Lay out a caption's written line: the name first, and the facts after it with the separator
-/// between them, each fitted to its own room.
+/// Lay out a caption's written line (pill, name, separator, facts) for a strip `width x height`
+/// at `dpi`; returns the cached layout when `CaptionTextLayoutKey` matches, else measures through
+/// `GdiTextMeasurer` via `caption_text_layout_with` and stores it in `CAPTION_TEXT_LAYOUT`.
 ///
-/// **The name has the strip first.** A name that fits is drawn whole; the facts take whatever room
-/// is left after the separator and are cut with an ellipsis where they do not fit whole; and a name
-/// longer than the room is cut with an ellipsis and the facts are left for the tooltip, because a
-/// caption that cut the name further to say a fact about the file would be a title bar that stopped
-/// saying which file it was. Where there is no room even for an ellipsis of facts after the
-/// separator, neither the separator nor the facts are drawn — the caption reads as its name alone,
-/// and the facts are the name's tooltip (see `pin_chrome_layout` and `paint_pin_tooltip`).
+/// PILL: drawn only when `read_only && title_fits_beside_pill(...)`; `READ_ONLY_PILL_PIXELS` tall,
+/// vertically centered, `src/text/pin_chrome/page_marks.rs::read_only_pill_width_cached` wide,
+/// right edge at `title_right - gap`
+/// (`READ_ONLY_PILL_GAP_PIXELS`), clamped into the strip. `name_right` = pill.left if present,
+/// else `title_right` (leftmost button's `rect.left`, or `width` when no buttons fit).
 ///
-/// A caption with no facts — `Filename Only` and a file with nothing to say — draws the name alone
-/// and no separator at all; the separator is not a fixed part of the strip but the mark of a run
-/// that is there.
+/// FITTING: name first. No runs when `!name_fits || right <= left || title.is_empty()`
+/// (`detail_complete = detail.is_empty()`). If the full title measures wider than `available`
+/// (`right - left`), it is cut with `fit_text_with` and facts are omitted for the tooltip.
+/// Otherwise title whole; empty detail -> name only, `detail_complete = true`. With detail,
+/// `detail_left = left + title_width + separator_width` and `remaining = right - detail_left`;
+/// `remaining <= 0` or empty fitted detail -> no separator/detail, `detail_complete = false`; else
+/// whole detail if it fits, else cut with `fit_text_with` (`detail_complete = whole`).
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::caption_text_tooltip_target`,
+/// `src/ui/preview_window/paint.rs::paint_pin_tooltip`.
 #[allow(clippy::too_many_arguments)] // The strip's box, scale, buttons, pill and two runs are one question.
 pub(crate) fn caption_text_layout(
     width: i32,
@@ -828,6 +789,8 @@ pub(crate) fn caption_text_layout(
     layout
 }
 
+/// Uncached `caption_text_layout` core measuring through `measurer` (`caption_text_layout` passes
+/// `GdiTextMeasurer`). `loading` only toggles the `spinner_inset` shift of `left`.
 #[allow(clippy::too_many_arguments)] // The strip's box, scale, buttons, pill and two runs are one question.
 fn caption_text_layout_with(
     measurer: &impl TextMeasurer,
@@ -966,12 +929,9 @@ fn caption_text_layout_with(
     layout
 }
 
-/// What a caption's text tooltip says for the part of the line the pointer is on.
-///
-/// The facts say their own whole wording wherever they are drawn. The name — and the empty title
-/// room of a caption too narrow to draw even that — says the caption's whole line, the file's
-/// name and the facts after it with the separator the strip itself draws, because that is the
-/// part the strip could not say whole and the tooltip is where the rest is read.
+/// Tooltip wording for `part`: `Detail` -> `detail` verbatim; `Filename` -> `title` + separator +
+/// `detail` (whole caption line), degrading to `title` when detail empty, `detail` when title
+/// empty, `""` when both empty.
 pub(crate) fn caption_tooltip_text(part: CaptionTextPart, title: &str, detail: &str) -> String {
     match part {
         CaptionTextPart::Detail => detail.to_string(),
@@ -983,6 +943,9 @@ pub(crate) fn caption_tooltip_text(part: CaptionTextPart, title: &str, detail: &
     }
 }
 
+/// Fit `text` into `available` px through `measurer`/`dpi`: `text` unchanged when it fits, `""`
+/// when `available <= 0`, else longest prefix + `…` via `longest_prefix_that_fits` (`""` when
+/// nothing fits beside the ellipsis).
 fn fit_text_with(
     measurer: &impl TextMeasurer,
     dpi: DpiScale,
@@ -1004,12 +967,10 @@ fn fit_text_with(
     })
 }
 
-/// Lay out a hover chrome bar's written line: the name first at the strip's left padding, then
-/// the facts after it, with the same fitting and separator as a pin caption — but over the full
-/// width, because a hover's bar carries no command buttons, read-only pill or loading arc.
-/// The width a hover chrome bar needs to show `title` and `detail` whole at `dpi`: the two runs
-/// with their separator and the bar's padding, which is what a vertical single-line info panel
-/// is sized to. A bar with no title draws nothing else, so only its padding is needed.
+/// Natural width in px for a hover bar to show `title` + separator + `detail` whole at `dpi`:
+/// `measure(title) + measure(" · " + detail if non-empty) + 2 * padding`, floored to `max(1)`;
+/// `(padding * 2).max(1)` when `title` is empty (detail ignored without a title). Sizes the
+/// vertical single-line Info Panel (`src/ui/preview_window/hover_chrome.rs::cached_single_line_width`).
 pub(crate) fn hover_bar_natural_width(title: &str, detail: &str, dpi: u32) -> i32 {
     let dpi_scale = DpiScale::from_dpi(dpi);
     let scale = dpi_scale.factor();
@@ -1029,6 +990,10 @@ pub(crate) fn hover_bar_natural_width(title: &str, detail: &str, dpi: u32) -> i3
     (title_width + detail_width + padding * 2).max(1)
 }
 
+/// Lay out a hover bar's written line (title, separator, detail) over the full padded width with
+/// the same `TITLE_DETAIL_SEPARATOR` and `fit_text_with` fitting as `caption_text_layout_with`,
+/// but no buttons, read-only pill, or loading arc. Used by `paint_hover_bar` and
+/// `src/text/pin_chrome/info_panel.rs::single_line_info_panel_text_lines`.
 pub(super) fn hover_bar_text_layout(
     width: i32,
     height: i32,
@@ -1129,12 +1094,12 @@ pub(super) fn hover_bar_text_layout(
     layout
 }
 
-/// Paint the chrome bar a hovered preview wears: a title bar carrying the file's name and,
-/// under the hover's own verbosity, its facts — with no command buttons. `opacity` is the bar's
-/// overall alpha as a byte: `255` draws the opaque `Chrome Bar`, a lower value the translucent
-/// one whose transparency `hover_chrome_transparency` names. The painted pixels are sealed opaque
-/// first and then scaled premultiplied by `opacity`, so the whole strip — text included — fades
-/// together over whatever preview stands behind it.
+/// Paint a hover chrome bar: background, bottom hairline (`palette.hover(0.18)`), and the written
+/// line via `hover_bar_text_layout` + `paint_title_in(DetailInk::Plain)`; no command buttons.
+/// `opacity` 0..=255: all four BGRA channels are sealed to 255 first, then scaled premultiplied
+/// with rounding (`(c * opacity + 127) / 255`), so the whole bar (text included) fades over the
+/// preview below. `ChromeBarTransparent` passes `((100 - transparency) * 255 + 50) / 100` for
+/// `hover_chrome_transparency` (`src/ui/preview_window/hover_chrome.rs`); `255` is the opaque bar.
 pub(crate) fn paint_hover_chrome(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -1154,8 +1119,8 @@ pub(crate) fn paint_hover_chrome(
     );
 }
 
-/// Paint a single-line Info Panel: the same strip as `paint_hover_chrome`, with its captioned
-/// facts inked as caption names and values rather than as one run.
+/// Paint a single-line Info Panel: `paint_hover_bar` at opacity 255 with `DetailInk::Captioned`,
+/// so each fact's caption name and value take `palette.info_caption_ink()` / `info_value_ink()`.
 pub(crate) fn paint_hover_info_panel(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -1174,8 +1139,8 @@ pub(crate) fn paint_hover_info_panel(
     );
 }
 
-/// Whether the facts after a name are bare values or captioned facts whose caption names have
-/// an ink of their own.
+/// Whether the facts after a name are bare values (`palette.number`) or captioned facts whose
+/// caption names and values have inks of their own.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailInk {
     /// A pin caption's or a bare chrome bar's facts, in the theme's numbers' ink.
@@ -1185,6 +1150,9 @@ enum DetailInk {
     Captioned,
 }
 
+/// Shared paint body for `paint_hover_chrome`/`paint_hover_info_panel`: background, bottom hairline
+/// (`palette.hover(0.18)`), text via `hover_bar_text_layout` + `paint_title_in`, seal alpha to 255,
+/// then scale all channels by `opacity` (premultiplied).
 fn paint_hover_bar(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -1238,8 +1206,12 @@ fn paint_hover_bar(
     }
 }
 
-/// Paint a caption into a surface the size of the strip: the bar, the three buttons with
-/// whatever state the pointer has put them in, and the name of what is pinned.
+/// Paint a caption strip into `surface`: background, bottom hairline (`palette.hover(0.18)`), every
+/// box from `button_boxes`, Read-only pill, loading arc, and the written line from
+/// `caption_text_layout`; then seal alpha to 255 and cache the sealed bytes in `CAPTION_STRIP`.
+///
+/// Cache: reuses `CAPTION_STRIP` when `CaptionStrip::painted_from` matches (surface size, `dpi`,
+/// palette `background`/`foreground`/`accent`/`number`/`dark`, and every `Caption` field).
 pub(crate) fn paint_caption(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -1248,16 +1220,10 @@ pub(crate) fn paint_caption(
 ) {
     let length = surface.width as usize * surface.height as usize * 4;
 
-    // Copied rather than drawn again where the same strip has been asked for before, which is
-    // what a repaint is: a pinned window repaints sixty times a second to move a playhead that
-    // is drawn on the bar and not on this, and a caption that redrew its own name every one of
-    // those frames paid a font create and delete, a handful of `GetTextExtentPoint32W` and a
-    // per-pixel walk of every glyph to arrive at the same bytes.
-    //
-    // The key is every input the drawing below reads, not the ones that seemed to matter: the
-    // size and the scale, the four theme colors, the name, and which button the pointer is on
-    // and holding down. A key missing the hovered or pressed button would be a caption whose
-    // button kept the wash it had when the pointer first crossed it and never gave it back.
+    // Cache reuse: pinned windows repaint at frame rate for the playhead on the bar, not this
+    // strip; redrawing the title would cost a font create/delete, `GetTextExtentPoint32W` calls
+    // and a glyph walk for identical bytes. `CaptionStrip::painted_from` compares every paint
+    // input; dropping one (e.g. hovered/pressed) leaves a stale wash under the pointer.
     let reused = CAPTION_STRIP.with(|cell| {
         let cached = cell.borrow();
         let Some(strip) = cached.as_ref() else {
@@ -1293,8 +1259,7 @@ pub(crate) fn paint_caption(
         palette.background,
     );
 
-    // A hairline along the bottom, so the caption reads as a strip over a picture of any
-    // color rather than dissolving into one that happens to match it.
+    // Bottom hairline (`palette.hover(0.18)`) separates the strip from a picture of any color.
     let hairline = palette.hover(0.18);
     text_paint::fill_rect(
         surface,
@@ -1312,11 +1277,9 @@ pub(crate) fn paint_caption(
         paint_button(surface, palette, caption, *button, scale);
     }
 
-    // The **Read only** pill, the name and the facts after it are all laid out from the one
-    // strip's own answer (see `caption_text_layout`): the pill is drawn first so that the name's
-    // own room stops short of it, then the strip's loading arc, then the written line. A caption
-    // too narrow for the pill and the name together keeps the name and gives the pill up, which
-    // the layout itself has already answered.
+    // One layout for pill + written line (`caption_text_layout`): pill is drawn first at its box
+    // and the title's room stops left of it when present. A caption too narrow for pill + name
+    // keeps the name and drops the pill (decided inside the layout).
     let layout = caption_text_layout(
         width,
         height,
@@ -1331,33 +1294,27 @@ pub(crate) fn paint_caption(
     if let Some(box_) = layout.pill {
         super::page_marks::paint_read_only_pill(surface, palette, box_, dpi);
     }
-    // The loading arc stands at the left of the name, in the strip's own rows: drawn before
-    // the name so the name's room stops short of its box (see `paint_loading_arc`). It is
-    // the wait a band arc cannot be seen through — a viewer standing in the band covers
-    // the band's middle, which is where that arc is painted.
+    // Loading arc at the left of the name, drawn before the title; the written line's `left` is
+    // shifted by `spinner_inset` while `loading` is `Some`. Drawn in the caption because a Full
+    // Mode viewer covers the band's own arc.
     if let Some(angle) = caption.loading {
         paint_loading_arc(surface, palette, angle, scale);
     }
     paint_title(surface, palette, &layout, scale);
 
-    // The tooltip is not drawn here: it is a panel of its own hanging below the strip, over
-    // the media, and is the window's own business to place (see `tooltip_layout`). All this
-    // hands over is which button the name belongs to and what it says.
+    // Tooltip is not painted here: `src/ui/preview_window/paint.rs::paint_pin_tooltip` places its
+    // own panel below the strip over the media (see `caption_tooltip_text` for wording).
     //
-    // GDI leaves the alpha byte of everything it draws at zero, and a caption is opaque wherever
-    // it is painted, so the strip's own coverage is handed back here — after the last of the
-    // text rather than after each run, because a caption whose title was sealed and whose
-    // tooltip was sealed separately would leave the tooltip's run as a hole in the bar (see the
-    // module documentation).
+    // GOTCHA: GDI writes color but leaves alpha at 0; `AC_SRC_ALPHA` compositing would make every
+    // glyph and run box a hole. Seal alpha to 255 once after the last GDI call (not per run, or a
+    // later fill resets it to 0).
     let pixels = unsafe { std::slice::from_raw_parts_mut(surface_pixels(surface), length) };
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
 
-    // Kept as it stands rather than as the drawing that made it, so what the next repaint of
-    // this same strip copies is the bytes the eye has already been shown — including the
-    // coverage the seal above has just handed back, which a copy of the strip before it would
-    // not have carried.
+    // Cache the sealed bytes (post-seal) so the next identical paint copies the exact final
+    // pixels; pre-seal pixels would lack the alpha coverage.
     let painted = pixels.to_vec();
     CAPTION_STRIP.with(|cell| {
         *cell.borrow_mut() = Some(CaptionStrip {
@@ -1385,17 +1342,15 @@ pub(crate) fn paint_caption(
     });
 }
 
-// One caption strip kept whole, with everything it was drawn from.
-//
-// Kept per thread because a strip is painted into a surface the preview thread owns and read
-// back off that same one: one cache shared between two windows would be handing each of them
-// the other's pixels.
+// Single-entry thread-local cache of the last painted strip plus every input it was drawn from.
+// Per-thread: preview paints run on the preview thread into a thread-owned surface; a cache shared
+// across windows would hand one window another's pixels.
 thread_local! {
     static CAPTION_STRIP: RefCell<Option<CaptionStrip>> = const { RefCell::new(None) };
 }
 
-/// Give back the caption strip this thread keeps between paints, once nothing of this app's is
-/// on screen (see `release_idle_surfaces`). The next caption paint builds it again.
+/// Drop this thread's `CAPTION_STRIP` and `CAPTION_TEXT_LAYOUT` caches when idle (called by
+/// `src/ui/preview_window.rs::release_idle_surfaces`); the next caption paint rebuilds them.
 pub(crate) fn release_caption_surface() {
     CAPTION_STRIP.with(|cell| {
         if let Ok(mut strip) = cell.try_borrow_mut() {
@@ -1409,7 +1364,7 @@ pub(crate) fn release_caption_surface() {
     });
 }
 
-/// A caption strip, and the whole of what it was drawn from.
+/// Cached caption strip: every input it was painted from plus the sealed BGRA output.
 struct CaptionStrip {
     width: u32,
     height: u32,
@@ -1430,21 +1385,19 @@ struct CaptionStrip {
     accent: [u8; 3],
     number: [u8; 3],
     dark: bool,
+    /// Sealed BGRA bytes (`width * height * 4`); copied verbatim on a cache hit.
     pixels: Vec<u8>,
 }
 
 impl CaptionStrip {
-    /// Whether this strip is the one asked for: every input the drawing reads, so a theme
-    /// change, a resized window, another display's scale, another file, or a pointer that has
-    /// moved onto — or off — a button all of them redraw rather than copy.
+    /// Whether this strip was painted from the same inputs: surface size, `dpi`, every `Caption`
+    /// field and the palette fields `paint_caption` reads (background, foreground, accent, number,
+    /// dark; `blue`/`caption`/`value` are not read by the caption). A missed input redraws rather
+    /// than copies stale pixels.
     ///
-    /// All four theme colors are compared and not only the two the strip's own pixels are mostly
-    /// made of, because the close button is washed with a red that does not come from the theme
-    /// at all, every other wash is the background moved toward the text — which branches on
-    /// `dark` — and the two buttons that say a state of the window's own are drawn in the numbers'
-    /// ink. A key left off the background would hand a dark theme's caption to a light one,
-    /// and one left off the hovered button would leave the wash under a pointer that has since
-    /// walked away.
+    /// WHY each is in the key: Close wash is fixed red `[196,43,28]`/`[178,32,32]` (theme-free);
+    /// every other wash is `palette.hover()` = background blended toward white/black by `dark`;
+    /// AlwaysOnTop/Detach/FullMode ink is `palette.number`; `hovered`/`pressed` change the wash.
     fn painted_from(
         &self,
         surface: &DibSurface,
@@ -1474,6 +1427,13 @@ impl CaptionStrip {
     }
 }
 
+/// Paint one button's wash and glyph into `surface` (`button.rect` in caption-local px).
+/// CONTRACT: `Detach` is offered only when `caption.detachable`, `FullMode` only when
+/// `caption.full_mode.is_some()`; an unoffered button ignores hover/press. State buttons
+/// (`AlwaysOnTop` on, `Detach` when `!detachable`, `FullMode` when `Some(true)`) always get a
+/// `palette.hover` wash (0.10 rest / 0.15 hover / 0.18 press) and `palette.number` ink; others
+/// wash only on hover (0.10) / press (0.18), Close in fixed Windows red, and use
+/// `palette.foreground` / `palette.faded()` / white-cross ink as coded below.
 fn paint_button(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -1481,32 +1441,17 @@ fn paint_button(
     button: CaptionButtonBox,
     scale: f32,
 ) {
-    // A button the window does not offer anymore is not one a press or a pointer can be on: nothing
-    // in answer to the hand is washed under it, and the ink it keeps is the one that says what became
-    // of the window rather than a choice it is still offering (see `Caption::detachable`). A caption
-    // with no document mode to toggle carries no `FullMode` box at all, so the box list already keeps
-    // that button off every other kind; a detached window keeps its Detach box in its old place as a
-    // spent road, while Full Mode stays a live switch there — the window's own process repins it.
+    // Unoffered = detached window's Detach (spent state, ink says so) or a `FullMode` with no
+    // `full_mode` (no box exists anyway: `caption_button_kinds`). A detached window keeps its
+    // Detach box in place and FullMode stays live there (its process can repin).
     let offered = (caption.detachable || button.kind != CaptionButton::Detach)
         && (caption.full_mode.is_some() || button.kind != CaptionButton::FullMode);
     let pressed = offered && caption.pressed == Some(button.kind);
     let hovered = offered && caption.hovered == Some(button.kind);
 
-    // The buttons that say a state of the window's own rather than a choice it still offers — that
-    // it is kept on top, that it is a window of its own, that its document is held whole — stand in a
-    // wash in every state, because a button that is saying something about the window is not a bare
-    // button waiting for a hand. The ink they are drawn in is the one those states are read in, and
-    // it is the ink the same two window buttons wear on a sound's card rather than the strip's own
-    // (see `ChromePalette::number` and `audio_preview::page`).
-    //
-    // A window of its own is one whose detach has nothing left to hand over, which is the same question
-    // as `Caption::detachable` answered the other way: the mark keeps saying what became of the window,
-    // in the same ink and the same wash as the pin beside it, while a press on it reaches
-    // `pin_detach::detach_the_pinned_window` and is refused there.
-    //
-    // A document held whole in Chromium's viewer is the third such state: its mark stands in the
-    // same wash and the same numbers' ink as **Always On Top** while it is in Full Mode, and goes
-    // back to the faded ink of a button whose state is not in force when it is in normal mode.
+    // State-telling buttons always wash; `wearing_state` is the exact predicate. Detach's press
+    // is never armed (`src/ui/preview_window/pin_input.rs::caption_button_at` returns `None`);
+    // `src/ui/preview_window/pin_detach.rs::detach_the_pinned_window` also returns early.
     let wearing_state = match button.kind {
         CaptionButton::AlwaysOnTop => caption.always_on_top,
         CaptionButton::Detach => !caption.detachable,
@@ -1524,9 +1469,8 @@ fn paint_button(
         };
         text_paint::fill_rect(surface, button.rect, wash);
     } else if pressed || hovered {
-        // The close button is washed with the red Windows washes it with, whichever theme is
-        // in use: it is the one button whose meaning does not depend on the palette. The
-        // other two are washed with the theme's own background moved a step toward its text.
+        // Close uses Windows' fixed reds ([196,43,28] hover, [178,32,32] pressed), theme-free; every
+        // other button washes with `palette.hover(...)` (background toward white/black by `dark`).
         let wash = if button.kind == CaptionButton::Close {
             if pressed {
                 [178, 32, 32]
@@ -1542,10 +1486,9 @@ fn paint_button(
         text_paint::fill_rect(surface, button.rect, wash);
     }
 
-    // The inks that are not the strip's own: the white a washed close cross is drawn in, the one a state
-    // of the window's own is read in — lit a step further toward white while the hand is on it, the way
-    // the same button is drawn on a sound's card — and the faded ink of the pin button that says the
-    // window is not kept on top.
+    // Ink exceptions in order: hovered/pressed Close cross is white; state buttons use
+    // `palette.number` (lit when hovered/pressed); unoffered buttons, off AlwaysOnTop and
+    // non-full FullMode (when not hovered/pressed) use `palette.faded()`; else `foreground`.
     let ink = if button.kind == CaptionButton::Close && (pressed || hovered) {
         [255, 255, 255]
     } else if wearing_state {
@@ -1571,6 +1514,9 @@ fn paint_button(
     paint_glyph(surface, button, caption.maximized, ink, scale);
 }
 
+/// Draw `button.kind`'s glyph centred in `button.rect`: glyph span `GLYPH_PIXELS` scaled (min 6
+/// px), stroke `GLYPH_STROKE_PIXELS` scaled (min 1 px). `Maximize` draws the restore pair when
+/// `maximized`; `buffer` is the surface's full BGRA slice, `width` its pixel stride.
 pub(super) fn paint_glyph(
     surface: &DibSurface,
     button: CaptionButtonBox,
@@ -1643,9 +1589,8 @@ pub(super) fn paint_glyph(
                 1.0,
             );
         }
-        // The restore glyph: the window behind, then the window in front of it, the way
-        // Windows draws the pair. A button that means "restore" is the one on a window that
-        // is maximized.
+        // Restore glyph when `maximized`: back window box then front window box, offset by `inset`
+        // (3 logical px scaled, min 1) like Windows' restore icon.
         CaptionButton::Maximize if maximized => {
             let inset = text_paint::scaled(3, scale).max(1);
             stroke_box(
@@ -1694,6 +1639,7 @@ pub(super) fn paint_glyph(
     }
 }
 
+/// Draw a caption strip's written line in `DetailInk::Plain` (called only by `paint_caption`).
 fn paint_title(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -1703,6 +1649,11 @@ fn paint_title(
     paint_title_in(surface, palette, layout, scale, DetailInk::Plain);
 }
 
+/// Draw `layout`'s title, separator and detail runs via `text_paint::RunPainter`: title in
+/// `palette.foreground`; value ink is `palette.number` (`Plain`) or `palette.info_value_ink()`
+/// (`Captioned`). `Captioned` splits `detail.text` on `TITLE_DETAIL_SEPARATOR` and draws each
+/// segment through `src/text/pin_chrome/info_panel.rs::paint_captioned_fact`; skipped when
+/// `right <= left` or both runs absent.
 fn paint_title_in(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -1812,21 +1763,16 @@ fn paint_title_in(
     }
 }
 
-/// The longest beginning of `title` that fits `budget` pixels, with an ellipsis after it.
+/// Longest prefix of `title` that fits `budget` px, plus a trailing `…`.
 ///
-/// Searched rather than walked. A prefix only ever gets wider, so the longest beginning that
-/// fits is found in about seven measurements whatever the length of the name — where walking it
-/// was one `GetTextExtentPoint32W` per character, over a deep folder path, on every repaint
-/// that only moved a playhead.
+/// Binary search over char-boundary prefixes (`title.char_indices().skip(1)` => prefix lengths
+/// 1..len-1 chars): O(log n) `width` calls assuming `width` is non-decreasing in prefix length,
+/// vs one measurement per char when walked. `width` is injected (no GDI) so tests pin the
+/// arithmetic; callers in this file: `fit_text_with` and `fit_title`.
 ///
-/// It asks a `width` rather than a font, which is what let it be tested at all: the walk it
-/// replaced and the search that replaced it had each been written out a second time in the
-/// tests, so the tests agreed with the search and said nothing whatever about the one the
-/// caption is actually drawn from. One definition, two callers, is the only shape in which
-/// breaking this one is visible.
-///
-/// A name whose first character is already too wide for the ellipsis is not a name with room
-/// cut off it, so nothing comes back rather than an ellipsis alone.
+/// CONTRACT: `""` when no prefix fits beside the ellipsis (never a bare `…`); the full title is
+/// never returned here (callers early-return it when it fits); a single-char title has no
+/// boundary and yields `""`.
 pub(super) fn longest_prefix_that_fits(
     title: &str,
     budget: i32,
@@ -1838,8 +1784,7 @@ pub(super) fn longest_prefix_that_fits(
         .map(|(index, _)| index)
         .collect();
 
-    // How many of the boundaries fit, which is the one the walk used to arrive at by stopping at
-    // the first that did not.
+    // `low` ends as the count of boundaries whose prefix fits (binary search on monotone width).
     let mut low = 0usize;
     let mut high = boundaries.len();
     while low < high {
@@ -1851,19 +1796,19 @@ pub(super) fn longest_prefix_that_fits(
         }
     }
 
-    // The last boundary is the one before the final character: a name cut at the very last
-    // character is a name with a character missing, and it is cut where the width ran out
-    // rather than as late as it could be.
+    // `low - 1` is the last fitting boundary (byte index of the prefix of `low` chars); `None`
+    // means nothing fits beside the ellipsis.
     match low.checked_sub(1).map(|index| boundaries[index]) {
         Some(best) => format!("{}…", &title[..best]),
         None => String::new(),
     }
 }
 
-/// The longest beginning of `title` that fits `available` pixels, with an ellipsis after it
-/// where any of the name had to be left out. Measured rather than guessed: a caption is the
-/// file's own name, and a name cut by a character count is either a name with room to spare
-/// or one whose end was cut off twice.
+/// Longest beginning of `title` that fits `available` px, with `…` when cut; measured through a
+/// GDI font created from `style`/`scale`. CONTRACT: returns `title` unchanged when it fits or when
+/// font creation fails (`font.0.is_null()`); `""` when `available <= 0` or nothing fits beside
+/// `…`. Used by `src/text/pin_chrome/playlist.rs` (name/facts/search fitting), not by
+/// `caption_text_layout` (which uses `fit_text_with`).
 pub(super) fn fit_title(
     surface: &DibSurface,
     style: &text_paint::TextStyle,
@@ -1886,8 +1831,8 @@ pub(super) fn fit_title(
 
         let previous = SelectObject(surface.dc, font);
 
-        // One buffer for every measurement below, filled in place. A caption is repainted on
-        // every pointer move across it, and the alternative was an allocation per measurement.
+        // Reuse one UTF-16 buffer for every measurement below: avoids a Vec allocation per probe
+        // while fitting runs repeatedly during a paint.
         let mut wide: Vec<u16> = Vec::new();
         let measured = |text: &str, wide: &mut Vec<u16>| -> i32 {
             wide.clear();

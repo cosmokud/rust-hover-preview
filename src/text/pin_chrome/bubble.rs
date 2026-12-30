@@ -1,19 +1,20 @@
-//! The two things a pinned window draws over its media rather than standing in it: the panel a
-//! caption's button is described in, and the circle a pin collapses into.
+//! Marks a pinned window draws over its media: caption tooltip panel (`paint_tooltip`), collapse
+//! bubble (`paint_bubble`), and failure mark (`paint_failure_mark`).
 //!
-//! A name and a bubble float over a picture somebody else painted, which is all they have in
-//! common and the whole of why they are here together: each is placed by the window rather than
-//! by the strip it belongs to, each is put down straight into the window's own pixels with the
-//! picture behind it, and each carries a shadow of its own so that it reads as lying over the
-//! desktop rather than as a hole cut in it. A name over a full-mode document viewer is the one
-//! exception: the viewer covers the pin's own surface below the caption, so that panel is
-//! carried in a popup of its own above the pin (see `pin_chrome_strips`).
+//! UNIT: all paint into premultiplied BGRA layered-window pixels (`primitives::put`); panel/circle
+//! fill and shadow go straight into the buffer. GOTCHA: GDI text has no alpha byte
+//! (`src/text/pin_chrome.rs` module UNIT), so the tooltip name is drawn on a panel-sized
+//! `DibSurface`, alpha-sealed there, and copied into the buffer by `composite_text_into`.
 //!
-//! A bubble is the theme's own page colour with a ring of its accent around it and the picture
-//! that was pinned inside it where there is one (`paint_bubble`). Where there is not, it carries a
-//! mark saying what kind of thing it stands for (`BubbleMark`). The failure mark is the other
-//! answer to the same question - a file a pinned window was shown and could not draw at all
-//! (`paint_failure_mark`).
+//! Tooltip: normally drawn in the window buffer below the caption strip (`tooltip_layout`); text
+//! tooltips (non-button anchors) and any tooltip over a full-mode document viewer are attempted in
+//! the pin's own layered popup instead, falling back to the window buffer when the popup cannot be
+//! made (`src/ui/preview_window/paint.rs::paint_pin_tooltip_in_a_popup`).
+//!
+//! Bubble: face = `palette.background` (or the picture inside it), ring = caller ring / picture's
+//! `average_color` / `palette.accent`; `BubbleMark` is drawn on `BubbleArt::None` and Play/Pause
+//! also over art. Failure mark is built, never decoded or cached
+//! (`src/ui/preview_window/pin_walk.rs::unplayable_media`).
 
 use super::primitives::{
     caption_style, draw_cross, fill_box, fill_disc, fill_round_rect, fill_triangle, put,
@@ -22,15 +23,18 @@ use super::primitives::{
 use crate::text::text_paint::{self, DibSurface};
 use windows::Win32::Foundation::RECT;
 
-/// The room a tooltip takes around its text, and how far it floats below the button it
-/// belongs to, in the units a display's scale multiplies.
+/// Tooltip geometry in logical pixels (multiplied by `DpiScale::factor`):
+/// `TOOLTIP_PADDING_PIXELS` = padding each side of the text and total vertical padding,
+/// `TOOLTIP_GAP_PIXELS` = standoff below the caption strip, `TOOLTIP_RADIUS` = panel corner radius.
 pub(super) const TOOLTIP_PADDING_PIXELS: f32 = 8.0;
 pub(super) const TOOLTIP_GAP_PIXELS: f32 = 6.0;
 pub(super) const TOOLTIP_RADIUS: f32 = 4.0;
 
-/// The size of a caption tooltip's panel for `text_width` at `dpi`, before the caller clamps it
-/// to the room it has: the panel's own padding on either side of the text and the text cell with
-/// the padding above and below it.
+/// Unclamped tooltip panel size at `dpi` for text measured `text_width`:
+/// `(text_width + 2 * padding, cell + padding)` in physical pixels, where
+/// `padding = scaled(TOOLTIP_PADDING_PIXELS)` and `cell = scaled(LEVEL_FONT_PIXELS[BODY_LEVEL])`
+/// (`text_paint::scaled` rounds and floors at 1). Caller clamps width to available room
+/// (`src/ui/preview_window/paint.rs::paint_pin_tooltip_in_a_popup`).
 pub(crate) fn tooltip_panel_size(text_width: i32, dpi: u32) -> (i32, i32) {
     let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
     let padding = text_paint::scaled(TOOLTIP_PADDING_PIXELS as i32, scale);
@@ -42,31 +46,31 @@ pub(crate) fn tooltip_panel_size(text_width: i32, dpi: u32) -> (i32, i32) {
     (text_width + padding * 2, cell + padding)
 }
 
-/// The standoff a caption tooltip keeps off the anchor it belongs to, in pixels at `dpi`.
+/// Vertical standoff below the caption strip in physical pixels at `dpi`:
+/// `scaled(TOOLTIP_GAP_PIXELS)` (min 1).
 pub(crate) fn tooltip_gap(dpi: u32) -> i32 {
     let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
     text_paint::scaled(TOOLTIP_GAP_PIXELS as i32, scale)
 }
 
-/// The shadow under a caption tooltip's panel, in pixels at `dpi`, which a popup sized for the
-/// tooltip includes so the shadow's own rows are not cut off.
+/// Drop shadow under a tooltip panel in physical pixels at `dpi`: `(2.0 * scale).round().max(1.0)`.
+/// GOTCHA: the same formula is recomputed inline in `paint_tooltip` and in
+/// `src/text/pin_chrome/find_bar.rs::tooltip_shape` (keep all in sync); the tooltip popup sizes
+/// its window to `panel_height + tooltip_shadow(dpi)` so the shadow rows are not clipped
+/// (`src/ui/preview_window/paint.rs::paint_pin_tooltip_in_a_popup`).
 pub(crate) fn tooltip_shadow(dpi: u32) -> i32 {
     let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
     (2.0 * scale).round().max(1.0) as i32
 }
 
-/// Where a caption's tooltip is, in the window's own coordinates: the panel it is drawn in,
-/// which is a panel of its own rather than any part of the strip.
-///
-/// It is *below* the caption, over the media, and not inside the strip. A name like "Open With
-/// Adobe Photoshop" is wider than the two buttons it would have to sit among, and a tooltip
-/// written inside a thirty-pixel bar either covers the buttons beside it or is a box of text
-/// with a row of glyphs showing through it. A tooltip that covers the buttons it is describing
-/// has covered them for as long as it was up, and the hand cannot move to the one next to it
-/// without waiting for it to go first.
-///
-/// So it hangs off the bottom edge of the strip, over the media underneath, which is the same
-/// arrangement as the volume popup and for the same reason (see `volume_popup_layout`).
+/// Tooltip panel rect in window coordinates, or `None` when it does not fit.
+/// CONTRACT: `top = caption_height + tooltip_gap(dpi)`; width = `tooltip_panel_size(...).0`
+/// clamped to `width.max(0)`; `None` if panel width/height <= 0 or `top + panel_height > height`
+/// (never clipped at the bottom). Horizontally centred under `anchor`, then clamped to
+/// `0..=(width - panel_width)`.
+/// WHY below the strip over the media: a tooltip inside the caption bar would cover the
+/// neighbouring buttons it must not hide; the volume popup floats outside its own button for the
+/// same reason (`src/text/pin_chrome/transport.rs::popup_from_button`).
 pub(crate) fn tooltip_layout(
     width: i32,
     height: i32,
@@ -78,18 +82,14 @@ pub(crate) fn tooltip_layout(
     let gap = tooltip_gap(dpi);
     let (unclamped_width, panel_height) = tooltip_panel_size(text_width, dpi);
     let panel_width = unclamped_width.min(width.max(0));
-    // The panel is hung *below* the caption, so the room it needs is measured from the bottom of
-    // the strip and not from the top of the window: a guard that asked only whether the panel is
-    // taller than the window would admit a panel that runs off the bottom of one, and a name cut
-    // off across its middle is a name that is not a name.
+    // Panel hangs below the caption, so the fit check is measured from the strip bottom
+    // (`top + panel_height > height`), not simply `panel_height > height`.
     let top = caption_height + gap;
     if panel_width <= 0 || panel_height <= 0 || top + panel_height > height {
         return None;
     }
 
-    // Centred under the button it belongs to, then pulled inside the window's own sides, and
-    // hung below the caption with the gap it was given — a name touching the bar it describes
-    // reads as part of the bar.
+    // Centre under `anchor`, then clamp inside the window's left/right edges.
     let left =
         ((anchor.left + anchor.right - panel_width) / 2).clamp(0, (width - panel_width).max(0));
 
@@ -101,33 +101,29 @@ pub(crate) fn tooltip_layout(
     })
 }
 
-/// A caption's tooltip as the painter is given it: the name, how wide it was measured at, the
-/// surface it is to be written on, and where that surface stands in the window.
+/// One caption tooltip text run as `paint_tooltip` consumes it.
 ///
-/// The pieces are one thing rather than arguments because they are one thing: a name is
-/// measured on a surface and drawn on the same one, and a pair that could be given apart is a
-/// pair that can be given wrong — a name measured in one font and drawn in another, or a name
-/// measured on a surface that is not the one it is drawn on.
+/// Fields travel together because width, face, scale and surface must be one answer: a width
+/// measured in one font/surface and a run drawn in another would clip or overflow the panel.
 pub(crate) struct TooltipText<'a> {
     pub(crate) text: &'a str,
-    /// The name's width in the face and at the scale it is drawn at, as `measure_caption_text`
-    /// measured it.
+    /// Measured text width in physical pixels for the face/scale `paint_tooltip` draws at, from
+    /// `src/text/pin_chrome/caption.rs::measure_caption_text`.
     pub(crate) width: i32,
-    /// A surface with a device context to draw it on, which the window's own surface is not.
+    /// Panel-sized DIB surface (owns a GDI DC; the layered window buffer has none).
     pub(crate) surface: &'a DibSurface,
-    /// Where the surface's top-left stands in the window's own coordinates: the surface is sized to
-    /// the panel it carries, so what is written on it is moved by this before being carried across.
+    /// Window-buffer coordinates of the surface's `(0, 0)`; `paint_tooltip` subtracts it when
+    /// writing into the surface and `composite_text_into` adds it back when copying into `out`.
     pub(crate) origin: (i32, i32),
 }
 
-/// Paint the name of a caption button as a panel of its own, floated over the media below the
-/// strip (see `tooltip_layout` for why it is not drawn into the strip).
+/// Paint a caption tooltip panel and its text into premultiplied BGRA `buffer` (stride `width`).
+/// `panel` and `origin` are window-buffer coordinates; `scale` = DPI factor (callers pass
+/// `dpi / 96.0`, tests 1.0). No-op if text is empty or panel rect is empty.
 ///
-/// The panel and its outline are put down straight into the window's own pixels, because that is
-/// what they are: a thing drawn over the picture, with the picture behind it. The name on top of
-/// them is not, because GDI needs a device context — so it is drawn onto a surface of its own,
-/// and then carried across the pixels the panel already covers, which is the only place it is
-/// wanted.
+/// Panel shadow, fill and outline go straight into `buffer`; the name cannot (GDI needs a DC),
+/// so it is drawn into `name.surface`, alpha-sealed there, then copied over `panel` by
+/// `composite_text_into`.
 pub(crate) fn paint_tooltip(
     buffer: &mut [u8],
     width: i32,
@@ -153,14 +149,10 @@ pub(crate) fn paint_tooltip(
         scale,
     );
 
-    // The panel is the theme's own page colour moved off the caption's, so that a name reads
-    // against a surface rather than against the bar it belongs to; the hairline is what keeps
-    // it off a picture of a colour close to its own. It is flat rather than shaded, because the
-    // name is laid over it in a flat colour of its own and a name across a gradient has a shade
-    // running through it — which is the one thing a tool tip is not.
-    //
-    // A shadow under it, the panel's own shape held a couple of pixels lower, is what makes it
-    // float over the picture rather than sit in it, the same as the volume popup's.
+    // Panel: flat fill `palette.hover(0.0)` (== `palette.background`), outline `palette.hover(0.30)`
+    // (background blended 30% toward white on dark themes / black on light) about 1 logical px
+    // thick, and a black 0.32 shadow = the same rect shifted down `shadow` px. Flat, not shaded:
+    // the text run over it is one flat colour and a gradient would shade the letters.
     let shadow = (2.0 * scale).round().max(1.0) as i32;
     fill_round_rect(
         buffer,
@@ -197,10 +189,9 @@ pub(crate) fn paint_tooltip(
 
     let style = caption_style(palette.foreground);
 
-    // The name is measured against this same font, so the run is given a box of the cell's own
-    // height and the room `text_width` leaves is the room the panel was made from. Its
-    // background is the panel's own colour, so that where the run is not a letter it is exactly
-    // what the panel already is.
+    // Run box in surface coords (`- origin`): height `cell`, left `padding`, right
+    // `min(panel.left + padding + text_width, panel.right)`; background `palette.hover(0.0)` ==
+    // panel fill.
     let top = panel.top + ((panel.bottom - panel.top - cell) / 2).max(0);
     let rect = RECT {
         left: panel.left - origin.0,
@@ -218,11 +209,10 @@ pub(crate) fn paint_tooltip(
         palette.hover(0.0),
     );
 
-    // GDI leaves the alpha byte of everything it draws at zero (see the module documentation),
-    // and a run is drawn over the whole of its box and not only over its letters, so the box is
-    // given its own coverage back here. It is the same sealing the caption does for its title,
-    // and it is done on the surface of its own rather than on the caption's because this text is
-    // not part of the caption — it is a panel over the media underneath it.
+    // GOTCHA: GDI leaves alpha 0 on every pixel it writes (`src/text/pin_chrome.rs` module UNIT),
+    // and the run paints its whole box; seal alpha to 255 over the clipped box in the surface.
+    // `caption::paint_caption` seals its own strip the same way; this text is on its own
+    // panel-sized surface, not the caption's.
     let pixels = unsafe {
         std::slice::from_raw_parts_mut(
             surface_pixels(surface),
@@ -235,20 +225,17 @@ pub(crate) fn paint_tooltip(
         }
     }
 
-    // And the run is carried across onto the panel it was written over in the surface, which is
-    // the only place it is wanted: the surface is the size of the panel and the rest is blank
-    // memory, which over the media would be a sheet of nothing.
+    // Copy the panel's share of the panel-sized surface into `buffer`; surface bytes outside
+    // `panel` are blank and must not reach the buffer.
     composite_text_into(surface, buffer, width, panel, origin);
 }
 
-/// Put the text a surface was drawn on into the window's own pixels, over the panel it belongs
-/// to, in the premultiplied form the layered surface is composited from.
-///
-/// A pixel the run did not reach is left exactly as it was, which is what makes this the name
-/// rather than a rectangle of text-coloured panel: the run's background is written over the
-/// whole of its box, and its coverage is what separates the letters from the box
-/// around them. The menu's labels are carried across by the same road
-/// (`pin_chrome::menu`).
+/// Copy text-run pixels from `surface` into premultiplied BGRA `out` (stride `width`), clipped
+/// to `panel` and to the surface rect at `origin` (window coords of surface `(0, 0)`).
+/// CONTRACT: source alpha 0 leaves `out` untouched (run coverage separates letters from the box
+/// background); otherwise each channel = `drawn + under * (255 - alpha) / 255` clamped to 255 and
+/// `out.a = 255` (assumes `panel` is opaque). Rows whose byte range overflows either slice are
+/// skipped. XREF: `src/text/pin_chrome/menu.rs::paint_menu_popup_at` reuses this for menu labels.
 pub(super) fn composite_text_into(
     surface: &DibSurface,
     out: &mut [u8],
@@ -275,9 +262,7 @@ pub(super) fn composite_text_into(
         let to = (y as usize * width as usize + left as usize) * 4;
         let count = ((right - left).max(0) as usize) * 4;
         if from + count > source.len() || to + count > out.len() {
-            // A row that does not fit is a row of nothing: the rest of the panel is still
-            // worth carrying, and a name that stopped halfway is worse than one that stopped
-            // short of the bottom.
+            // Skip a row whose byte range exceeds either slice; the other rows still copy.
             continue;
         }
 
@@ -301,75 +286,63 @@ pub(super) fn composite_text_into(
     }
 }
 
-/// The mark a bubble carries when the pin it stands for has no picture to show inside it.
+/// Mark a bubble carries when it has no picture inside (`BubbleArt::None`); Play/Pause are also
+/// drawn over art (`BubbleMark::is_playback`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BubbleMark {
-    /// Something that plays, and is playing: a play triangle.
+    /// Playing media (`Video | NativeVideo | Audio`, playing): right-pointing triangle.
     Play,
-    /// Something that plays, and is paused: two bars.
+    /// Paused media (same kinds, not playing): two bars.
     Pause,
-    /// A page: text, an archive's listing, a document, a book.
+    /// Text-page kinds (`MediaType::Text | Archive | Peazip`; see
+    /// `src/ui/preview_window/media_types.rs::MediaType::bubble_mark`): three text lines.
     Page,
-    /// A picture whose frame is not in hand.
+    /// Default mark for every other kind (pictures, documents, books, ...): one accent dot.
     Picture,
 }
 
 impl BubbleMark {
-    /// Whether this mark is a playback one — which is the one family of marks drawn *over* a
-    /// picture rather than instead of one: a bubble standing for a film or a sound has something
-    /// of its own behind the glyph (a frame, or the bars of the sound on screen) and the glyph says
-    /// what the file is doing on top of it, where a page and a picture have nothing inside the
-    /// circle but themselves (see `paint_bubble`).
+    /// Whether this is a playback mark: the only marks drawn *over* a picture as well as on a bare
+    /// face (`paint_bubble`); over art they also get a dark scrim disc behind them.
     pub(crate) fn is_playback(self) -> bool {
         matches!(self, Self::Play | Self::Pause)
     }
 }
 
-/// How many bars a bubble carries, and so how many bands the meter reads.
-///
-/// Seven, which is what an equalizer's own row has and what a face forty-four pixels across can
-/// hold: seven bars of two pixels with a gap of two between them is the face's whole width, and
-/// four of them with a face that is narrower than that is a row that no longer reads as bars.
+/// Bars in a bubble's meter, and bands in the audio meter (`audio_meter::BARS` is bound to this
+/// constant).
+/// UNIT: 7 = low-to-high bands of `src/ui/preview_window/audio_meter.rs::BAND_EDGES`
+/// (40 Hz..20 kHz); `draw_histogram` sets bar width = gap = `max(2, inner / BUBBLE_BARS)` px.
 pub(crate) const BUBBLE_BARS: usize = 7;
 
-/// What a bubble draws inside its ring where the pin it stands for has something to show there:
-/// the picture the file is, where the file is a picture.
-///
-/// The bars are not here, and the difference is what the two are: a picture is part of the file
-/// the bubble stands for, while the bars are what this app's own sound is doing at the moment it
-/// is looked at — drawn over the picture of a film that is playing with its sound on, and drawn
-/// over the face alone where there is no picture behind them (see `paint_bubble`).
-///
-/// The picture is borrowed rather than owned because the picture *is* — what a bubble shows of a
-/// film already decoded is that frame's own bytes, and a bubble that copied them would be a second
-/// copy of a picture this app is holding at the very moment the pin collapses (see `bubble_art`).
+/// What a bubble draws inside its ring when the pin has something to show (`paint_bubble`).
+/// The picture is borrowed: a bubble of a decoded video frame shows that frame's own bytes rather
+/// than copying them (`src/ui/preview_window/pin_bubble.rs::bubble_art`).
+/// The bars are passed separately to `paint_bubble`, not held here: a picture is part of the file,
+/// while the bars are this app's own sound drawn over it (including over a playing film frame).
 pub(crate) enum BubbleArt<'a> {
-    /// A picture already cropped to `side × side` BGRA (an image, or a video frame), and the colour
-    /// the ring is drawn in where the caller has one to give.
+    /// BGRA picture `width × height` (current callers pass `side × side`:
+    /// `src/ui/preview_window/pin_bubble.rs::bubble_art`); `ring` overrides the ring colour.
     ///
-    /// `ring` is asked of the caller because the ring's colour and the picture are not always the
-    /// same frame: a window of live video frames is painted with the colour of the still it was
-    /// taken from, so that a ring over a moving picture is one colour rather than the average of
-    /// every frame that passes (see `render_pin_bubble`). Where it is not given, the picture's own
-    /// average is the ring, which is what a still's own frame is.
+    /// `ring`: `Some(rgb)` for live film frames = the still's `average_color`, so a ring over a
+    /// moving picture stays one colour (`BubbleArtOwned::Picture` in
+    /// `src/ui/preview_window/pin_bubble.rs`); `None` = picture's own `average_color`.
     Picture {
         pixels: &'a [u8],
         width: u32,
         height: u32,
         ring: Option<[u8; 3]>,
     },
-    /// No art: the face alone, with the mark on it.
+    /// No art: face + mark only.
     None,
 }
 
-/// Paint the round bubble a collapsed pin becomes: a face of the theme's own color, a ring around
-/// it, the picture that was pinned inside it where there is one, the row of bars this app's own
-/// sound is drawn as where there is anything to draw — and a soft shadow under it so that it reads
-/// as floating over whatever is behind it.
-///
-/// It is written straight into the buffer rather than through a surface: a bubble is a circle
-/// and a picture, and neither of the two needs a device context. What the buffer is, is the
-/// premultiplied BGRA of a layered window (see the module documentation).
+/// Paint the collapse bubble: circular face, ring, optional picture (`BubbleArt`), optional `bars`
+/// meter, mark, and drop shadow, into premultiplied BGRA `buffer` (stride `width`, size
+/// `width × height`; zeroed here).
+/// UNIT: `scale = (width / 44.0).clamp(0.5, 4.0)` (`44` = `PIN_BUBBLE_PIXELS` in
+/// `src/ui/preview_window/pin_chrome_layout.rs`); radius = `min(width, height) / 2 - 1`; ring
+/// thickness = `(1.6 * scale).clamp(1.0, 4.0)`. Painted directly (no GDI, no `DibSurface`).
 pub(crate) fn paint_bubble(
     buffer: &mut [u8],
     width: u32,
@@ -387,13 +360,8 @@ pub(crate) fn paint_bubble(
     let center = (width as f32 / 2.0, height as f32 / 2.0);
     let ring_thickness = (1.6 * scale).clamp(1.0, 4.0);
 
-    // The ring is the picture's own colour where there is a picture to take one from, and the
-    // theme's accent where there is not — which is the whole of what "the bubble belongs to the
-    // file" means at a glance. A hairline of the theme around somebody else's photograph is a
-    // hairline of this app around it; a hairline of the photograph's own colour is the picture
-    // itself coming to its own edge, which is what a window onto a file should look like. A
-    // picture that is transparent everywhere has no colour to give, and the accent stands (see
-    // `average_color`).
+    // Ring colour: caller's `ring`, else `average_color(pixels)` (the picture's own mean), else
+    // `palette.accent` when there is no picture or it is fully transparent (`average_color` None).
     let ring = match &art {
         BubbleArt::Picture {
             ring: Some(ring), ..
@@ -406,9 +374,8 @@ pub(crate) fn paint_bubble(
 
     let inner = radius - ring_thickness;
 
-    // The shadow: the ring's own coverage, held a couple of pixels lower and spread a little,
-    // at a fraction of an opaque black. It is what makes a flat circle read as a thing lying
-    // over the desktop rather than a hole in it.
+    // Drop shadow: disc at `radius + shadow_spread`, offset down `shadow_offset`
+    // (`1.5 * scale` each, min 1 px), black at 0.35 peak coverage.
     let shadow_offset = (1.5 * scale).max(1.0);
     let shadow_spread = (1.5 * scale).max(1.0);
     for y in 0..height {
@@ -430,20 +397,17 @@ pub(crate) fn paint_bubble(
             let dy = y as f32 + 0.5 - center.1;
             let distance = (dx * dx + dy * dy).sqrt();
 
-            // The circle is asked twice - how much of this pixel the bubble covers at all, and
-            // how much of it the face inside the ring covers - and the ring is what is left
-            // between the two answers, the way a panel's outline is one rounded rectangle taken
-            // off a smaller one (`stroke_round_rect`). Each answer is a ramp a pixel wide and not
-            // a step, which is the whole of the difference between a curve and a staircase.
+            // Outer disc coverage (`radius`, the bubble) and face coverage (`inner`, inside the
+            // ring), each a 1px ramp: `share = face_coverage / coverage` is the face share, the
+            // rest is ring (same outer-minus-inner rule as `stroke_round_rect`).
             let coverage = (radius - distance + 0.5).clamp(0.0, 1.0);
             if coverage <= 0.0 {
                 continue;
             }
             let face_coverage = (inner - distance + 0.5).clamp(0.0, 1.0);
 
-            // The picture inside the bubble, clipped to the circle the ring leaves: what a
-            // pinned preview looks like from outside the window it collapsed out of. The point
-            // asked for is the face's own square, which is what that circle holds of the picture.
+            // Picture sample where `face_coverage > 0`, mapping the face square (`inner * 2` =
+            // face diameter) onto the whole picture; u/v clamped to 0..0.999.
             let sample = match &art {
                 BubbleArt::Picture {
                     pixels,
@@ -458,12 +422,9 @@ pub(crate) fn paint_bubble(
                 _ => None,
             };
 
-            // What the pixel is made of: the face where the bubble carries no picture, the picture
-            // where it carries one, and the ring in the share of the pixel the face does not cover.
-            // The three are mixed into one colour before it is written rather than drawn over one
-            // another: two partial coverages written one after the other are a pixel that covers
-            // less than their sum, and the desktop shows through the seam between a ring and the
-            // face inside it.
+            // Mix ring and inside colour before writing: `share >= 1` = inside only, else
+            // `blend(ring, inside, share)`. Mixing once avoids a seam where two partial-coverage
+            // writes would let the desktop show through the ring/face boundary.
             let (inside, face_alpha) = sample.map_or((palette.background, 1.0), |sample| {
                 ([sample[0], sample[1], sample[2]], sample[3] as f32 / 255.0)
             });
@@ -474,20 +435,18 @@ pub(crate) fn paint_bubble(
                 text_paint::blend(ring, inside, share)
             };
 
-            // The share of the pixel that is the *ring* is written opaque and the face inside it
-            // at the picture's own alpha, which is what keeps the bubble's edge a thing on the
-            // desktop while a frame with transparency in it stays transparent.
+            // Alpha = `coverage * face_alpha` (`face_alpha` = sample alpha/255, or 1.0 with no
+            // sample); `put` premultiplies, so a transparent frame stays transparent while the
+            // bubble edge stays antialiased over the desktop.
             let alpha = coverage * face_alpha;
 
             put(buffer, width, x, y, colour, alpha);
         }
     }
 
-    // The bars, laid down before the glyph because the glyph goes over them — and over the picture
-    // as well, because the bars are not part of the file: the soundtrack of a film that is playing
-    // is drawn across its own frame. They are the theme's own ink and not the ring's, which over a
-    // picture is the picture's own average colour: bars in the colour they were averaged from are
-    // bars drawn across the frame they came from and cannot be seen (see `draw_histogram`).
+    // Bars drawn before the mark (the mark goes over them and over any picture). Color is
+    // `palette.accent`, not the picture-derived ring: bars in the frame's own average colour would
+    // vanish against the frame they were averaged from.
     if bars.iter().any(|bar| *bar > 0.0) {
         draw_histogram(
             buffer,
@@ -499,18 +458,12 @@ pub(crate) fn paint_bubble(
         );
     }
 
-    // The mark, and the two cases it is drawn in. A bubble with nothing inside it carries the mark
-    // as its whole answer, and a bubble standing for something that plays carries it *over* what
-    // it is showing — which is the play/pause of the file on screen, and is the one thing about a
-    // bubble that changes while nothing else does.
+    // Mark drawn when there is no art, or when the mark is Play/Pause (over art).
     if matches!(&art, BubbleArt::None) || mark.is_playback() {
         if !matches!(&art, BubbleArt::None) {
-            // A glyph over a picture is a glyph over anything a picture can be, and half of
-            // what a photograph can be is as bright as the glyph. So a faint dark disc goes down
-            // first, which does not hide the frame — it is a third of an opaque black, at half
-            // the face — and does make the triangle read on a white sky. The audio face needs none
-            // of it: it is the theme's own background, and the theme is what the glyph was chosen
-            // against.
+            // Scrim behind a mark over art: black disc of radius `inner * 0.5` (half the face) at
+            // 0.35 coverage, so the glyph reads on bright frames without hiding the picture. Bare
+            // faces (`BubbleArt::None`) skip it: the glyph contrasts with `palette.background`.
             fill_disc(
                 buffer,
                 width,
@@ -534,30 +487,19 @@ pub(crate) fn paint_bubble(
     }
 }
 
-/// The pixel of a picture that a pixel of a bubble shows: the point asked for, read out of the
-/// four pixels of the picture it falls among.
-///
-/// Bilinear rather than nearest, and that is the whole of it: the square of picture a bubble is
-/// given is a little wider than the round face it is put in, so nearly every pixel of the face
-/// asks for a point *between* four pixels of the picture — and the one nearest that point is what
-/// makes a picture look aliased the moment it is shown at a size that is not its own. A picture
-/// of a pixel-wide pattern sampled that way is static; averaged this way it is a picture.
-///
-/// **The four are averaged in the picture's own premultiplication and not after it.** A pixel
-/// beside a hole in a cut-out picture carries no colour of its own — usually a black — and a plain
-/// average of the four would pull the edge of the cut towards that black. Each is counted for what
-/// it covers, which is the same rule `average_color` skips a transparent pixel by.
-///
-/// A point with no picture on it at all answers nothing, which the caller reads as *no picture
-/// here* and answers with the face: what is behind the bubble is the desktop, so a hole in the
-/// frame has to be the face rather than a hole in the circle.
+/// Sample a `width × height` BGRA picture at normalized `(u, v)`, bilinear over the four
+/// surrounding pixels.
+/// CONTRACT: returns straight RGB + alpha (RGB order, unlike the BGRA input); corners are weighted
+/// by `alpha * bilinear weight` (premultiplied-space average) so transparent neighbours do not
+/// darken the cut edge; `None` when width/height is 0, corners are absent, or total coverage is 0
+/// (caller falls back to the face: a hole must not become a hole in the circle).
 fn sample_picture(pixels: &[u8], width: u32, height: u32, u: f32, v: f32) -> Option<[u8; 4]> {
     if width == 0 || height == 0 {
         return None;
     }
 
-    // The point in the picture's own pixels, a pixel of the picture being asked for by its middle
-    // the way a pixel of the bubble is (see `paint_bubble`).
+    // Map (u, v) to picture pixels with centres at +0.5 (same convention as `paint_bubble`); u/v
+    // are < 1 so left/top stay in range, right/bottom clamp to width-1/height-1.
     let x = (u * width as f32 - 0.5).max(0.0);
     let y = (v * height as f32 - 0.5).max(0.0);
     let across = x - x.floor();
@@ -597,19 +539,10 @@ fn sample_picture(pixels: &[u8], width: u32, height: u32, u: f32, v: f32) -> Opt
     })
 }
 
-/// The mean colour of a picture, sampled rather than walked whole.
-///
-/// **It is the cheap average and it is meant to be.** A bubble is drawn in the moment a pin
-/// collapses, on the thread that owns the frame, and a pass over every pixel of a 4K frame at that
-/// moment is a stall the user reads as the bubble taking a breath before it appears. A few
-/// thousand samples answer the same question — a ring is one colour wide and not a survey — so the
-/// stride is worked out from the picture's own length, and two pictures of a million pixels and of
-/// a hundred cost the same to ask.
-///
-/// A pixel the picture does not cover is not a pixel of it: an alpha of zero is skipped rather
-/// than counted as black, so the average of a frame with a hole in it is the average of what is
-/// drawn. A picture that is transparent everywhere has no colour to give, and answers nothing —
-/// which the caller reads as *no colour from here* and answers with the theme's accent.
+/// Mean colour of a BGRA picture, sampled rather than walked whole so a collapse never stalls on a
+/// 4K frame: `step = max(1, (pixels.len() / 4) / 4096)` → at most ~4097 samples.
+/// CONTRACT: returns RGB order (palette order, not BGRA); pixels with alpha 0 are skipped; `None`
+/// for empty input or a fully transparent picture (caller falls back to `palette.accent`).
 pub(crate) fn average_color(pixels: &[u8]) -> Option<[u8; 3]> {
     let count = pixels.len() / 4;
     if count == 0 {
@@ -618,8 +551,8 @@ pub(crate) fn average_color(pixels: &[u8]) -> Option<[u8; 3]> {
 
     let step = (count / 4096).max(1);
 
-    // Summed in the order a colour is written — the buffer is BGRA and a palette is RGB — so that
-    // what comes out is a colour the ring can be given directly.
+    // Buffer is BGRA, palette is RGB: summing R from byte 2 yields [R, G, B] directly for
+    // ring/blend.
     let mut sum = [0u32; 3];
     let mut seen = 0u32;
 
@@ -644,23 +577,12 @@ pub(crate) fn average_color(pixels: &[u8]) -> Option<[u8; 3]> {
     })
 }
 
-/// A row of bars across the bubble, one per band of the sound on screen, the lowest band on the
-/// left.
-///
-/// The row *is* the meter: a band's own level is the bar that stands for it, and the order is the
-/// whole of what a bubble forty-four pixels across can say about frequency — a low note at one end
-/// and a high one at the other, the way a player's own spectrum reads, with no room in the face for
-/// a number (see `audio_meter::band_levels`).
-///
-/// A row of bars rather than one, because that is what a meter is: one bar says how loud and stops
-/// there, where a row says *something is playing, and this is what it sounds like* — which is the
-/// whole of what a bubble standing for a sound has to say, the card's own clock being the other
-/// half of it and off the screen by then.
-///
-/// **Every pixel written asks the circle**, and the asking is per pixel rather than taken for
-/// granted from the bars: the row is as wide as the face is, and the face narrows at its own ends,
-/// so a bar at either end growing to its full height would have its corners out in the ring —
-/// written over the bubble's edge, which is the one thing this must never do (see `paint_bubble`).
+/// Draw `BUBBLE_BARS` vertical bars centred on `center` within `inner` (face radius, pixels),
+/// lowest band left; `bars[i]` is a 0..=1 level and 0 draws nothing. Bars are opaque `color`.
+/// CONTRACT: a pixel is written only if its centre is within `inner` of `center`, so no bar can
+/// spill past the face into the ring or outside the bubble (`paint_bubble`).
+/// XREF: band order/count matches `src/ui/preview_window/audio_meter.rs::BAND_EDGES` /
+/// `output_bands` (low to high).
 fn draw_histogram(
     buffer: &mut [u8],
     width: i32,
@@ -669,9 +591,8 @@ fn draw_histogram(
     color: [u8; 3],
     bars: [f32; BUBBLE_BARS],
 ) {
-    // The bar and the gap are the same width, which is what makes the row read as bars rather
-    // than as a filled band at a glance: the width is a share of the face, so the row is the same
-    // fraction of every bubble it is drawn in.
+    // Bar width = gap = `max(2.0, inner * 2 / (BUBBLE_BARS * 2))` (= inner / 7) px; row total =
+    // `BUBBLE_BARS * bar + (BUBBLE_BARS - 1) * gap`, centred on `center.0`.
     let bar_width = (inner * 2.0 / (BUBBLE_BARS as f32 * 2.0)).max(2.0);
     let gap = bar_width;
     let total = BUBBLE_BARS as f32 * bar_width + (BUBBLE_BARS - 1) as f32 * gap;
@@ -680,20 +601,15 @@ fn draw_histogram(
     for level in bars {
         let level = level.clamp(0.0, 1.0);
 
-        // A band with nothing in it is a gap in the row rather than a bar of no height: a bar at
-        // nothing would say that there is something here to be quiet, and there is not.
+        // Level 0 draws no bar (a gap, not a zero-height bar).
         if level > 0.0 {
-            // How much of the face a bar at full level reaches — the number of vertical steps the
-            // level is read out in, since a bar's height is rounded to whole rows of pixels. A
-            // taller bar puts the same small change in a band across more rows, which is what makes
-            // a quiet change show; the reach stops just short of the ring so a bar at full level
-            // does not meet it.
+            // Half-height = `inner * 0.9 * level`: 0.9 keeps a full-level bar short of the ring;
+            // top/bottom are rounded to whole rows around `center.1`.
             let half = inner * 0.9 * level;
             let top = (center.1 - half).round() as i32;
             let bottom = (center.1 + half).round() as i32;
 
-            // A bar that is drawn at all is at least one row tall whatever the level rounds to: a
-            // band that is doing anything at all is a pixel of ink and not a gap.
+            // Any non-zero level draws at least one row: `bottom.max(top + 1)`.
             for x in (left.round() as i32)..((left + bar_width).round() as i32) {
                 for y in top..bottom.max(top + 1) {
                     let dx = x as f32 + 0.5 - center.0;
@@ -709,13 +625,12 @@ fn draw_histogram(
     }
 }
 
-/// The row of bars a mixer's peak is drawn as, for the machine whose bands will not be read.
-///
-/// Seven bars of one level, each delayed a fixed step of the phase, which is what the row was
-/// before the bands arrived: a wave travelling along it is what a single number can honestly be
-/// drawn as, and it is what a bubble on a Windows without process loopback keeps — the row a
-/// machine that cannot have the bands has always had, rather than a row of bars at nothing (see
-/// `audio_meter` and `bubble_art`).
+/// Fallback meter for machines that cannot read process loopback (`output_bands` returns None →
+/// `BubbleArtOwned::Level`): 7 bars = `level * (0.35 + 0.65 * (0.5 + 0.5 * sin(phase + index *
+/// 0.9)))`.
+/// UNIT: `level` 0..=1, `phase` in radians (wall-clock: `BUBBLE_PHASE_RADIANS_PER_SECOND`); each
+/// bar ranges 0.35*level..=level; `level == 0` draws no bars.
+/// XREF: `src/ui/preview_window/pin_bubble.rs::bubble_art`, `render_pin_bubble`.
 pub(crate) fn peak_bars(level: f32, phase: f32) -> [f32; BUBBLE_BARS] {
     let mut bars = [0.0; BUBBLE_BARS];
 
@@ -726,11 +641,13 @@ pub(crate) fn peak_bars(level: f32, phase: f32) -> [f32; BUBBLE_BARS] {
     bars
 }
 
-/// How opaque the playback mark is laid down. The triangle and the two bars say what the file on
-/// screen is *doing* on top of something else worth seeing — a film's own frame, or the meter of a
-/// sound — so they are drawn a little short of solid and let the media read through them.
+/// Coverage for the Play/Pause mark shapes: 0.8, so a frame, meter, or bare face reads through.
+/// Page/Picture marks draw at 1.0 (see `paint_mark`).
 const MARK_OPACITY: f32 = 0.8;
 
+/// Draw `mark` centred at `center` inside the face (`inner` = face radius, pixels); glyph size =
+/// `(inner * 0.62).max(4.0)`. Play/Pause at `MARK_OPACITY`, Page at 1.0, Picture dot at full
+/// coverage in `accent`.
 fn paint_mark(
     buffer: &mut [u8],
     width: i32,
@@ -743,10 +660,8 @@ fn paint_mark(
     let size = (inner * 0.62).max(4.0);
     match mark {
         BubbleMark::Play => {
-            // A triangle pointing right, drawn by its three edges the way a disc is drawn by its
-            // own (see `fill_disc`) rather than scanned column by column: a play mark fifteen
-            // pixels across is nothing but a slanted edge, and a scan of whole columns leaves it
-            // the staircase that a triangle is exactly the shape to show.
+            // Right-pointing triangle via `fill_triangle` (per-pixel edge-distance ramp, like
+            // `fill_disc`), not a column scan: its slanted edge needs sub-pixel coverage.
             fill_triangle(
                 buffer,
                 width,
@@ -760,11 +675,8 @@ fn paint_mark(
             );
         }
         BubbleMark::Pause => {
-            // Two bars: the same mark a player's own pause button is, and the answer to the same
-            // question the triangle answers the other way. They are drawn as two boxes rather
-            // than as one box with a slot cut out of it, because there is no cutting out here —
-            // every shape in this module is written one pixel at a time and the gap between the
-            // two is the space the two boxes leave (see `fill_box`).
+            // Two `fill_box` bars: width `(size * 0.16).max(1.0)`, height `size * 0.62`, gap
+            // `size * 0.12`, centred so the gap straddles `center.0`; `MARK_OPACITY` coverage.
             let bar = (size * 0.16).max(1.0);
             let height = size * 0.62;
             let gap = size * 0.12;
@@ -786,6 +698,8 @@ fn paint_mark(
             }
         }
         BubbleMark::Page => {
+            // Three lines: `line_height = max(size * 0.12, 1.0)`, `gap = max(size * 0.16, 1.0)`,
+            // bottom line inset `size * 0.22` on the right; full coverage.
             let lines = 3;
             let line_height = (size * 0.12).max(1.0);
             let gap = (size * 0.16).max(1.0);
@@ -809,8 +723,8 @@ fn paint_mark(
             }
         }
         BubbleMark::Picture => {
-            // A dot of the theme's accent: a picture whose own frame is not in hand, said in
-            // one shape rather than guessed at.
+            // Accent dot: radius `(size * 0.26).max(2.0)`, per-pixel disc coverage (picture/other
+            // kind whose own frame is not in hand).
             let dot = (size * 0.26).max(2.0);
             for y in 0..=(dot.ceil() as i32 * 2) {
                 for x in 0..=(dot.ceil() as i32 * 2) {
@@ -832,24 +746,16 @@ fn paint_mark(
     }
 }
 
-/// The mark that stands in for a file a pinned window was shown and could not draw: a cross of
-/// two strokes walked a pixel at a time, on a panel of the theme's own page.
+/// Paint the failure mark for `MediaType::Unplayable`: full `palette.background` panel, then an
+/// opaque `palette.foreground` cross (`draw_cross`, same shape as the caption close glyph) when
+/// `min(width, height) >= 16`. No-op if side is 0 or `buffer` is shorter than `width*height*4`.
 ///
-/// It is a mark rather than a frame of a file because there is no file behind it: nothing was
-/// read, nothing was decoded, and there is nothing to read the next time the file is visited —
-/// which is the whole of why this is drawn rather than loaded, and why it is never put in the
-/// image cache (see `unplayable_media`). It is a cross rather than the empty band a file this
-/// app has no preview for leaves, because the two are different answers: this one says the file
-/// was tried and failed, where the other says it was never previewable at all.
-///
-/// The cross is the caption's own close mark (`draw_cross`) walked across the whole panel, at
-/// a stroke of its own rather than the glyph's, and every pixel of it is opaque — which is what
-/// lets the same premultiplied buffer be a preview's frame: at full coverage the premultiplied
-/// and the straight readings of a pixel are the same pixel (see the module documentation).
-///
-/// The panel is filled first and in full, so what the cross is drawn over is the theme rather
-/// than whatever the buffer held: a mark that were transparent between its strokes would show
-/// the tray's backdrop through and read as a broken picture rather than as an answer.
+/// Built rather than decoded, and never cached (`src/ui/preview_window/pin_walk.rs::unplayable_media`):
+/// there is no file image to show; the mark means "tried and failed", distinct from a kind with no
+/// preview (`MediaType::Unplayable` in `src/ui/preview_window/media_types.rs`).
+/// UNIT: panel is fully opaque premultiplied BGRA, so it is valid both as layered pixels and as a
+/// straight preview frame (at alpha 255 premultiplied == straight; see `src/text/pin_chrome.rs`
+/// module UNIT).
 pub(crate) fn paint_failure_mark(
     buffer: &mut [u8],
     width: u32,
@@ -875,8 +781,7 @@ pub(crate) fn paint_failure_mark(
         1.0,
     );
 
-    // Too small for a cross to be a cross, and the panel is the answer anyway: a mark the size of
-    // a few pixels is read as the file being small, which is a different thing entirely.
+    // Below 16 px the bare panel is the answer: a cross a few pixels wide reads as noise.
     if side < 16 {
         return;
     }
