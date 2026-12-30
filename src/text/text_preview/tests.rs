@@ -5,9 +5,8 @@ use crate::text::text_paint::luminance;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Where the fixtures and the pictures of them are written. The scratchpad
-/// the session hands out, so a render can be looked at rather than only
-/// asserted.
+/// Per-test fixture/PNG output dir: `COMMANDCODE_SCRATCHPAD` or temp, joined with
+/// `text-preview/<label>`, created if missing. Kept on disk so renders can be inspected visually.
 fn scratch(label: &str) -> PathBuf {
     let root = std::env::var_os("COMMANDCODE_SCRATCHPAD")
         .map(PathBuf::from)
@@ -18,6 +17,8 @@ fn scratch(label: &str) -> PathBuf {
     root
 }
 
+/// Save a `TextFrame` as `<dir>/<name>.png`: swaps each pixel's bytes 0 and 2 (frame BGRA ->
+/// `image` RGBA) and writes `width x height` RGBA8 pixels.
 fn write_png(dir: &Path, name: &str, frame: &TextFrame) {
     let mut rgba = frame.pixels.clone();
     for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -33,9 +34,9 @@ fn write_png(dir: &Path, name: &str, frame: &TextFrame) {
     .expect("a written picture");
 }
 
-/// The painting a text preview does is shared with archive listings, so the
-/// path is worth a smoke test of its own: a page is measured, painted, and
-/// opaque, and what it paints is the frame the compositor gets.
+/// Smoke test of the text paint path: a `.rs` source page (hover, Light) and a rendered `.md` page
+/// (pinned, Dark) at 125% both measure non-empty, render non-zero size, and every pixel has alpha
+/// 255 (the frame the compositor gets). PNGs land in `<scratch>/pages/{source-light,markdown-dark}.png`.
 #[test]
 fn draws_pages_of_text() {
     let dir = scratch("pages");
@@ -84,12 +85,13 @@ fn draws_pages_of_text() {
     }
 }
 
-/// The screen height the tests draw their pages at: the height the 100% text size
-/// is anchored to, so a test's old 96-DPI pixel expectations hold (see
-/// `TextMetrics::for_screen_height`).
+/// Screen height tests draw at: `TEXT_FONT_REFERENCE_HEIGHT` (1080 px), the anchor where
+/// `TextMetrics::for_screen_height` yields the same scale as the DPI path at 96 DPI (100% -> 1.0;
+/// `options()` 125% -> 1.25).
 const SCREEN_HEIGHT: u32 = crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT;
 
-/// The options a test's page is built with.
+/// Shared page options: `TextTheme::Light`, `MarkdownMode::Rendered`, font scale 125%,
+/// `full_mode: true` (pinned page, gutter on).
 fn options() -> TextPreviewOptions {
     TextPreviewOptions {
         theme: TextTheme::Light,
@@ -99,8 +101,9 @@ fn options() -> TextPreviewOptions {
     }
 }
 
-/// One painted line of a test's own: every character ten pixels wide, so a point can be put on a
-/// character's cell by counting them.
+/// Synthetic single painted line for pointer/selection helpers (one document line,
+/// `source = (0, 0)`): 20 px tall, `left = 0`, one run at `x = 0`, no advances, `width = chars * 10`
+/// (char `i` spans `[10i, 10i + 10)`).
 fn a_line(text: &str) -> Vec<FrameLine> {
     vec![FrameLine {
         top: 0,
@@ -116,10 +119,10 @@ fn a_line(text: &str) -> Vec<FrameLine> {
     }]
 }
 
-/// A line too long for the box is drawn as several painted lines, and each of them says which
-/// characters of the document line it is holding: a place in the preview is a place in the
-/// document, so the tail of a wrapped line is the character the file has there rather than
-/// whichever line of the frame it happens to be (see `FrameLine::source`).
+/// Wrapped rows report document sources: a long document line paints as > 1 `FrameLine` with the
+/// same `source.0`, `source.1` strictly increasing across rows, and `position_in` on a tail row's y
+/// returns `(doc_line, row.source.1)` rather than a frame row index.
+/// XREF: `src/text/text_preview/frame.rs::FrameLine::source`, `position_in`.
 #[test]
 fn a_wrapped_line_says_which_characters_each_of_its_parts_holds() {
     let dir = scratch("wrapped");
@@ -146,8 +149,8 @@ fn a_wrapped_line_says_which_characters_each_of_its_parts_holds() {
         );
     }
 
-    // A point at the left edge of the second part is the character that part starts at, and not
-    // the second line of the frame.
+    // x = 0 on the second row's vertical middle: point_in_line clamps to boundary 0 (x is left of
+    // the first cell), so position_in returns (doc_line, second.source.1), not the frame row index.
     let second = wrapped[1];
     let y = second.top + second.height / 2;
     assert_eq!(
@@ -157,12 +160,12 @@ fn a_wrapped_line_says_which_characters_each_of_its_parts_holds() {
     );
 }
 
-/// **A line's own indentation is drawn, and a find's mark starts on the character it names.**
-///
-/// The whitespace a document line begins with is part of the line: a find, a caret and a press are
-/// all measured in the characters the file holds. A row that began at its first non-space character
-/// put every mark that followed the indent as many characters too far along — a query for `janitor`
-/// in `  janitor a human` marked `nitor a` instead (see `find_all` and `wrap_line`).
+/// Leading whitespace is drawn and counted as document characters: first run is `"  "`, the find
+/// for `janitor` in `"  janitor a human"` is 1 match, and the marked pixels start at the word run's
+/// x (not `nitor a`, shifted right by the indent) and stay inside that word.
+/// WHY: `wrap_line` drops a space only at a wrap point; a row starting at its first non-space char
+/// offsets every find/caret/selection mark by the indent length.
+/// XREF: `src/text/text_preview/layout.rs::wrap_line`, `src/text/text_preview/document.rs::find_all`.
 #[test]
 fn a_line_keeps_its_indent_and_a_find_lands_on_the_word_it_names() {
     let dir = scratch("indented-find");
@@ -226,9 +229,10 @@ fn a_line_keeps_its_indent_and_a_find_lands_on_the_word_it_names() {
     );
 }
 
-/// A copy is taken from the document rather than from the frame: a line too long for the box comes
-/// back whole and unbroken, the two ends are cut to the characters the selection names, and a
-/// selection reaching past the frame reaches past it here too (see `text_of`).
+/// `text_of` copies the document's drawn lines, not the frame: long lines come back whole, both
+/// ends are cut to the selection's character offsets, lines join with `\r\n`, and a selection
+/// reaching past the frame still reaches past it.
+/// XREF: `src/text/text_preview/document.rs::text_of`, `text_of_lines`.
 #[test]
 fn a_copy_is_the_text_the_document_has() {
     let dir = scratch("copy");
@@ -266,8 +270,8 @@ fn a_copy_is_the_text_the_document_has() {
         "a selection across lines joins them the way Windows does"
     );
 
-    // A line selection is the line and the break at its end, so pasting it puts a line of its own
-    // back where it was taken from.
+    // Selection (0, 0)-(1, 0) covers the line break: text_of_lines takes line 0 whole plus 0 chars
+    // of line 1, joined with "\r\n" -> "one\r\n" (pastes back as its own line).
     let line = Selection {
         anchor: (0, 0),
         caret: (1, 0),
@@ -278,9 +282,9 @@ fn a_copy_is_the_text_the_document_has() {
         "a line taken whole is the line and the break that ends it"
     );
 
-    // The line after the one a selection took is where it ends, and the last line of a file whose
-    // text stops without a break has no line after it: what a press on it takes is the text the
-    // line does have (see `line_in`).
+    // `line_in` ends a line selection at (line + 1, 0); the last line of a file with no trailing
+    // break has no such line, so `text_of_lines` clamps `end_line > last` to `(last, usize::MAX)`.
+    // XREF: `src/text/text_preview/frame.rs::line_in`, `src/text/text_preview/document.rs::text_of_lines`.
     let unbroken = dir.join("unbroken.txt");
     fs::write(&unbroken, "one\ntwo").expect("a written page");
     let last = Selection {
@@ -293,8 +297,8 @@ fn a_copy_is_the_text_the_document_has() {
         "the last line of a file with no break at its end is taken to its own end"
     );
 
-    // The box this is copied out of does not hold the whole page: what a copy takes is the
-    // document's, not the frame's.
+    // The 40 px box shows fewer than 3 lines (`frame.visible_lines < 3`): what was copied above is
+    // the document's, not the frame's.
     let frame =
         render_scrolled(&source, 0, 120, 40, SCREEN_HEIGHT, options(), None, None).expect("a page");
     assert!(
@@ -303,10 +307,11 @@ fn a_copy_is_the_text_the_document_has() {
     );
 }
 
-/// A double click takes the run of one kind of character around the one under the hand — letters,
-/// digits and the underscore are a word, a gap is a run of space, and every other character is a
-/// run of its own kind — and it is the character under the point that is taken, not the caret
-/// beside it (see `word_in`).
+/// `word_in` takes the run of one `RunKind` around the character cell under the point, not the
+/// caret boundary beside it: Word = `is_word_character` (alphanumeric plus `_`), Space =
+/// `is_whitespace`, Other = all other chars grouped (`->` is one run).
+/// CONTRACT: x past either line end takes the run at that end; empty line / no lines -> `((0, 0), (0, 0))`.
+/// XREF: `src/text/text_preview/frame.rs::word_in`, `run_kind`, `is_word_character`.
 #[test]
 fn a_double_click_takes_the_run_of_the_character_under_the_hand() {
     let lines = a_line("let answer = 42; two_words -> done");
@@ -363,10 +368,10 @@ fn a_double_click_takes_the_run_of_the_character_under_the_hand() {
     );
 }
 
-/// A third press takes the whole of the line the word under the hand is on, and it is the
-/// document's line rather than the painted one the point landed on: a line the box broke into
-/// several painted pieces is taken whole, all of them, and a point between two lines takes the
-/// nearer one (see `line_in`).
+/// `line_in` selects the whole document line of the painted row nearest the point (by row middle):
+/// `(doc_line, 0)..(doc_line + 1, 0)` covers every wrapped row of that line; a point between rows
+/// picks the nearer row; no rows -> `((0, 0), (0, 0))`.
+/// XREF: `src/text/text_preview/frame.rs::line_in`, `nearest_line`.
 #[test]
 fn a_third_press_takes_the_whole_of_the_line_under_the_hand() {
     let painted = |top: i32, text: &str, source: (usize, usize)| FrameLine {
@@ -388,8 +393,8 @@ fn a_third_press_takes_the_whole_of_the_line_under_the_hand() {
         "the line is taken whole, from its first character to the break at its end"
     );
 
-    // A long line the box drew as two painted pieces of the one document line, which is what a
-    // wrapped line is: a press on either piece takes the line, not the piece.
+    // Two painted rows sharing source.0 = 0 (one wrapped document line): line_in at y = 30 still
+    // selects the whole document line (0, 0)..(1, 0), not just the second row.
     let wrapped = vec![
         painted(0, "hello wor", (0, 0)),
         painted(20, "ld there", (0, 9)),
@@ -418,11 +423,12 @@ fn a_third_press_takes_the_whole_of_the_line_under_the_hand() {
     );
 }
 
-/// A drag that follows a double press is grown by whole runs of characters rather than by single
-/// ones: the hand takes the word it has reached whole, the gap it is over and nothing of the word
-/// after it, and a hand that has not left the word the press took leaves that word as it was — all
-/// of it, since a press on the last letter of a word still takes the word (see
-/// `extend_word_selection`).
+/// `extend_word_selection` grows the double-press word by whole runs (`word_in` at the drag point):
+/// a hand still inside the original word leaves it whole; past its end or before its start it grows
+/// from that end to the run reached; a hand in the gap takes only the gap; places compare in
+/// `Selection::ordered` document order (line, char), not per painted row.
+/// CONTRACT: x/y past a line end take the run at that end; blank line -> `((0, 0), (0, 0))`.
+/// XREF: `src/text/text_preview/frame.rs::extend_word_selection`, `word_in`, `position_in`.
 #[test]
 fn a_drag_after_a_double_click_takes_the_runs_it_reaches_whole() {
     let lines = a_line("one two three");
@@ -467,9 +473,9 @@ fn a_drag_after_a_double_click_takes_the_runs_it_reaches_whole() {
         "and one before its start takes the run at that end"
     );
 
-    // A hand that has left the line altogether takes the run it finds on the line it has reached,
-    // which is what wants the places of a selection to compare in reading order rather than line by
-    // line.
+    // Drag onto another document line's row: position_in returns a document place and tuple
+    // ordering makes (1, 1) >= (0, 3), so the selection grows from line 0's start to line 1's word
+    // end (1, 5).
     let mut page = a_line("two");
     let mut below = a_line("three");
     below[0].top = 20;
@@ -481,8 +487,8 @@ fn a_drag_after_a_double_click_takes_the_runs_it_reaches_whole() {
         "a drag onto the line below takes the whole of the word it finds there"
     );
 
-    // A line with nothing on it has no run to take, and a drag from one begins and ends at the
-    // empty place the hand started from.
+    // Blank synthetic row (one empty run): word_in returns ((0, 0), (0, 0)), so the drag stays
+    // ((0, 0), (0, 0)).
     let blank = a_line("");
     assert_eq!(
         extend_word_selection(&blank, word_in(&blank, 5, 10), 5, 10).ordered(),
@@ -491,10 +497,11 @@ fn a_drag_after_a_double_click_takes_the_runs_it_reaches_whole() {
     );
 }
 
-/// A find is read of the document rather than of the frame, and it searches from just after what is
-/// selected to the end of the document and then from the beginning back to where it started: the
-/// next occurrence is found wherever it is, the occurrence the selection already names is not the
-/// answer, and a word that appears once has no next one at all (see `find_next`).
+/// `find_next` reads the document's drawn lines, not the frame: it searches from
+/// `start_char + needle.len()` (just past the selection) to the document end, then wraps from line
+/// 0 up to `start_char` of the start line. Needle = selected text (start line only), exact and
+/// case-sensitive; empty selection or single occurrence -> `None`.
+/// XREF: `src/text/text_preview/document.rs::find_next`.
 #[test]
 fn a_find_walks_the_document_from_just_after_what_is_selected() {
     let dir = scratch("find");
@@ -558,8 +565,7 @@ fn a_find_walks_the_document_from_just_after_what_is_selected() {
         "and neither has nothing at all selected, which is nothing to look for"
     );
 
-    // The search is exact: `alpha` is looked for as it is written, and a run of letters the document
-    // holds once is nowhere to be found at all.
+    // Exact search: `alpha` matches; `amma` occurs once (inside `gamma`) -> no next one.
     assert_eq!(
         find_next(
             &source,
@@ -586,9 +592,9 @@ fn a_find_walks_the_document_from_just_after_what_is_selected() {
     );
 }
 
-/// A search lists every place the query is found, in the order the document is read, and it is the
-/// query that is looked for rather than a selection: nothing found is an empty list rather than a
-/// page that has moved, and an empty query is nothing to look for (see `find_all`).
+/// `find_all` returns every occurrence of `query` across the drawn lines in reading order, left to
+/// right per line without overlap: no match -> `Vec::new()`, empty query -> `Vec::new()`.
+/// XREF: `src/text/text_preview/document.rs::find_all`.
 #[test]
 fn a_search_lists_every_place_the_query_is_found() {
     let dir = scratch("find-all");
@@ -617,9 +623,10 @@ fn a_search_lists_every_place_the_query_is_found() {
     );
 }
 
-/// Whether a search minds case is one of the bar's two switches, and the document is searched as it
-/// is written either way: the same query finds one occurrence with the switch on and all of them
-/// with it off (see `find_all`).
+/// `find_all(..., case_sensitive, _)`: `"alpha"` over `"Alpha alpha ALPHA"` -> 1 match with
+/// `case_sensitive = true`, 3 with `false` regardless of the query's own case (`same_character`
+/// compares `char::to_lowercase`).
+/// XREF: `src/text/text_preview/document.rs::find_all`, `same_character`.
 #[test]
 fn a_case_blind_search_matches_a_query_in_any_case() {
     let dir = scratch("find-all-case");
@@ -643,8 +650,10 @@ fn a_case_blind_search_matches_a_query_in_any_case() {
     );
 }
 
-/// A whole-word search takes only the occurrences that stand as words: `cat` in `concat` and inside
-/// a `cat_cat` run is not one, while the same query before a full stop is (see `find_all`).
+/// `find_all(..., whole_word = true)`: `"cat"` in `"cat concat cat_cat cat."` -> 5 plain matches,
+/// 2 whole-word matches (offsets 0 and 19); `_` is a word char so both `cat_cat` hits fail, `.` is
+/// not a word char so `cat.` passes.
+/// XREF: `src/text/text_preview/document.rs::find_all`, `word_boundaries_hold`.
 #[test]
 fn a_whole_word_search_takes_only_the_words() {
     let dir = scratch("find-all-word");
@@ -672,9 +681,9 @@ fn a_whole_word_search_takes_only_the_words() {
     );
 }
 
-/// A query made of punctuation ends in no word character, so a whole-word search asks for no
-/// boundary at that end and finds it wherever it stands — `->` is found inside `a->b` as well as on
-/// its own (see `find_all` and `word_boundaries_hold`).
+/// `word_boundaries_hold` asks for a boundary only at an end where the query's first/last char is a
+/// word char: `"->"` over `"a->b -> c"` with `whole_word = true` finds both offsets 1 and 5.
+/// XREF: `src/text/text_preview/document.rs::find_all`, `word_boundaries_hold`.
 #[test]
 fn a_whole_word_search_of_punctuation_asks_for_no_boundary_of_its_own() {
     let dir = scratch("find-all-punctuation");
@@ -697,8 +706,9 @@ fn a_whole_word_search_of_punctuation_asks_for_no_boundary_of_its_own() {
     );
 }
 
-/// The search advances past each occurrence it finds rather than a character at a time, so two
-/// overlapping readings of the same run are one answer and not two (see `find_all`).
+/// `find_all` resumes at `at + needle.len()`, not `at + 1`: `"aa"` in `"aaaa"` -> 2 matches
+/// (offsets 0 and 2), not the 3 a char-by-char walk would find.
+/// XREF: `src/text/text_preview/document.rs::find_all`.
 #[test]
 fn a_search_advances_past_each_hit_rather_than_counting_it_twice() {
     let dir = scratch("find-all-overlap");
@@ -721,9 +731,9 @@ fn a_search_advances_past_each_hit_rather_than_counting_it_twice() {
     );
 }
 
-/// A search reads the document from its first line to its last and then stops: the occurrence on the
-/// last line is found, and the ones before it are not found a second time on the way round — a list
-/// of every place is not a walk that wraps (see `find_all`).
+/// `find_all` walks drawn lines 0..=last once with no wrap-around: `"omega"` in
+/// `"omega\nbeta\nomega\n"` -> 2 matches (lines 0 and 2), not line 0 again.
+/// XREF: `src/text/text_preview/document.rs::find_all`.
 #[test]
 fn a_search_reads_the_whole_document_and_never_wraps_into_its_first_hit_again() {
     let dir = scratch("find-all-order");
@@ -746,7 +756,8 @@ fn a_search_reads_the_whole_document_and_never_wraps_into_its_first_hit_again() 
     );
 }
 
-/// One pixel of a painted frame, in the frame's own bytes: four to a pixel, blue first.
+/// Raw 4-byte pixel from `frame.pixels`: `DibSurface` layout = BGRA, row-major,
+/// `at = (y * width + x) * 4`, returned un-reordered.
 fn frame_pixel(frame: &TextFrame, x: u32, y: u32) -> [u8; 4] {
     let at = ((y * frame.width + x) * 4) as usize;
     let pixel = &frame.pixels[at..at + 4];
@@ -754,10 +765,10 @@ fn frame_pixel(frame: &TextFrame, x: u32, y: u32) -> [u8; 4] {
     [pixel[0], pixel[1], pixel[2], pixel[3]]
 }
 
-/// A find's places are drawn into the frame rather than over it: the page without a find is not the
-/// page with one, every place the query was found is marked, and the one the reader is on is drawn
-/// apart from the rest — which is what lets the count be read off the page as well as off the card
-/// (see `FindHighlights` and `paint`).
+/// Find marks are painted into the frame pixels (unlike `TextCaret`, composited over the frame): a
+/// page with `FindHighlights` differs from the plain page, changing `current` (0 vs 1) changes
+/// pixels, and `FindHighlights::default()` (no matches) is pixel-identical to no find.
+/// XREF: `src/text/text_preview/frame.rs::FindHighlights`, `src/text/text_preview/layout.rs::paint`.
 #[test]
 fn a_find_highlights_every_place_and_the_current_one_apart() {
     let dir = scratch("find-highlight");
@@ -807,10 +818,12 @@ fn a_find_highlights_every_place_and_the_current_one_apart() {
     );
 }
 
-/// **A find's mark is stronger than the selection band, and its glyphs survive it** — in both the
-/// bundled themes. Neither theme names a selection or a find colour, so both are derived from the
-/// page; a find that was only a slightly different wash of the same page read as part of the text
-/// (see `paint` and `find_ink`).
+/// Derived find vs selection bands in both bundled themes (`TextTheme::Light`/`Dark`; both tmThemes
+/// leave `selection`/`find_highlight` unset). Found band `find_background` =
+/// `blend(page, find_color, 0.75)` is >= 0.10 luminance from selection band `blend(page, fg, 0.25)`;
+/// current band `find_color` = `blend(page, fg, 0.65)` is >= 0.03 from found band and farther from
+/// the page; `find_ink` glyph contrast against its band is >= 0.20 for find and current.
+/// XREF: `src/text/text_preview/layout.rs::paint`, `find_ink`.
 #[test]
 fn a_find_stands_out_from_the_selection_and_keeps_its_glyphs_readable() {
     let dir = scratch("find-strength");
@@ -822,8 +835,8 @@ fn a_find_stands_out_from_the_selection_and_keeps_its_glyphs_readable() {
         caret: (line, 6),
     };
 
-    // The band drawn across the first six characters of `line`: the most common pixel of the region
-    // is the band, and the furthest pixel from it is the ink laid over it.
+    // `band(frame, line)` samples the first 6 chars' cells: most frequent BGRA pixel = band color
+    // (`pixels[0]`), max |luminance - band luminance| (B/R swapped back) = glyph ink contrast.
     let band = |frame: &TextFrame, line: usize| {
         let line = frame
             .lines
@@ -905,10 +918,10 @@ fn a_find_stands_out_from_the_selection_and_keeps_its_glyphs_readable() {
     }
 }
 
-/// **A pinned page keeps a column down its left for its own line numbers, and a hover does not** —
-/// whatever the file is: source, prose, or a document drawn from its Markdown. The pin is the page a
-/// reader works in, where a line is referred to by its number; a hover is something looked at on the
-/// way past (see `gutter_width` and the layout's gutter).
+/// `layout` reserves a left gutter iff `full_mode` (pinned) — for source, plain prose and rendered
+/// Markdown alike: `text_column(pinned) > text_column(hover)` for `.rs`, `.txt` and Markdown `Rendered`.
+/// WHY: pinned page carries line numbers and is worked in; hover is looked at on the way past.
+/// XREF: `src/text/text_preview/layout.rs::layout` (`gutter`), `gutter_width`.
 #[test]
 fn a_pinned_page_keeps_a_column_for_its_line_numbers_and_a_hover_does_not() {
     let dir = scratch("gutter");
@@ -971,9 +984,10 @@ A paragraph, and a list:
     }
 }
 
-/// A number is drawn once per document line rather than once per painted line: a line too long for
-/// the box is painted as several lines, and only the first of them carries the number, while the
-/// line after it carries its own (see `paint` and `own_line`).
+/// Gutter numbers are drawn once per document line: for a wrapped line (`source.0 = 1`) only the
+/// row with `source.1 == 0` has ink in the gutter column, wrapped tails have none, and the next
+/// line (`source.0 = 2`) carries its own number.
+/// XREF: `src/text/text_preview/layout.rs::paint` (`own_line && source.1 == 0`), `LaidLine::own_line`.
 #[test]
 fn a_wrapped_line_is_numbered_once() {
     let dir = scratch("gutter-wrap");
@@ -1039,15 +1053,15 @@ fn a_wrapped_line_is_numbered_once() {
     );
 }
 
-/// A window is kept as long as the document is, and answered for a request longer than that.
-///
-/// The table a window is kept in can only answer a request a held window *covers*, and what a
-/// window covers is what it holds: a request for more lines than the document has is styled at the
-/// document's own length, and one kept at the length it was *asked* for covers nothing — every
-/// later request styled the same lines again, which on a file whose lines take a while to style is
-/// the whole of that work paid again per question (see `styled_window`). The window a hover asks
-/// for is the rows the display has room for, which on a short file is more lines than there are,
-/// so that is the request this asks twice.
+/// `styled_window` clamps `count` to `total_lines - first` before the cache check and build: a
+/// 3-line doc asked for 500 returns a 3-line window, and a second identical call returns the same
+/// `Arc` (`Arc::ptr_eq`) — a cache hit, not a re-style.
+/// WHY: `TextWindow::covers(first, count)` checks `first + lines.len() >= first + count`; an
+/// unclamped request never matches the shorter held window, so every call styles again.
+/// GOTCHA: hover layout asks for `wanted = (bottom - padding) / min_line_height + 2`
+/// (`lay_out_body`), which exceeds a short document's line count, so this is the real request shape.
+/// XREF: `src/text/text_preview/document.rs::styled_window`, `TextWindow::covers`,
+/// `src/text/text_preview/layout.rs::lay_out_body`.
 #[test]
 fn a_window_kept_for_a_short_document_answers_a_request_longer_than_it() {
     let dir = scratch("window-cache");
@@ -1076,14 +1090,16 @@ fn a_window_kept_for_a_short_document_answers_a_request_longer_than_it() {
     );
 }
 
-/// The page is a document, so its caret moves the way a document's does: a line at a time with the
-/// column kept over the short lines in between, a character at a time across the ends of lines, a run
-/// at a time by the page's own run rule, and the two pairs of ends — the line's and the document's
-/// (see `Motion` and `moved`).
+/// Fixture helper: each `&str` becomes one document line (`Vec<String>`) for `moved`.
 fn page_of(lines: &[&str]) -> Vec<String> {
     lines.iter().map(|line| line.to_string()).collect()
 }
 
+/// `moved` caret semantics over document lines (`Place` = `(line, char_col)`, never painted rows):
+/// vertical/screen moves keep the goal column across short lines, char moves cross line ends, the
+/// line and document end pairs, clamping past either end with the goal kept, and non-vertical moves
+/// clearing the goal to `None`. Tests below pin each of those on `page_of` fixtures.
+/// XREF: `src/text/text_preview/caret.rs::moved`, `Motion`.
 #[test]
 fn a_vertical_move_keeps_the_column_over_a_short_line() {
     let page = page_of(&["abcdefgh", "ab", "abcdefgh"]);
@@ -1194,13 +1210,13 @@ fn a_move_that_is_not_vertical_puts_the_goal_column_down() {
     );
 }
 
-/// A document's lines are kept, bounded and uncoloured: a page can only scroll `MAX_DOC_LINES` of a
-/// file, so nothing past that is read, and a file nothing renders is sliced out of the text the parse
-/// already holds rather than taken through the highlighter.
-///
-/// Both halves are the whole of what makes a caret's arrow cheap: without the bound a press on a long
-/// log styled the file past the lines it could ever show, and without the plain road every press of
-/// every arrow was a document through syntect (see `drawn_lines`).
+/// `drawn_lines` is bounded and uncoloured: a plain `.txt` (Source markdown mode) of
+/// `MAX_DOC_LINES + 500` lines yields exactly `MAX_DOC_LINES` lines, `lines[0] == "line 0"` and the
+/// last `"line {MAX_DOC_LINES - 1}"`.
+/// WHY: `drawn_text` caps at `scrollable_lines()` = `min(total, MAX_DOC_LINES)` and, when
+/// `rendered_lines.is_none()`, slices `TextDoc::line(i)` instead of styling through syntect; both
+/// keep per-arrow-key caret moves cheap on long logs.
+/// XREF: `src/text/text_preview/document.rs::drawn_lines`, `MAX_DOC_LINES`, `CachedDocument::drawn_text`.
 #[test]
 fn the_lines_a_caret_reads_are_bounded_and_are_the_files_own() {
     let reach = crate::text::text_preview::document::MAX_DOC_LINES;
@@ -1235,13 +1251,13 @@ fn the_lines_a_caret_reads_are_bounded_and_are_the_files_own() {
     );
 }
 
-/// A page moved under the reader is the page the frame after it would have been painted as: the
-/// frame already on screen with its rows shifted, and only the rows that came in from an edge
-/// painted (see `PaintedFrame`).
-///
-/// Every pixel is compared, not just the lines: a band that is one row short leaves the page above it
-/// a row of the page before, and a scrollbar's thumb is the one thing about a page that moves
-/// *without* the text moving, so a shifted frame owes it painted too.
+/// `render_scrolled_held` with a `PaintedFrame` shifts the on-screen frame instead of repainting:
+/// for scroll deltas 0->1, 0->3 and 3->1 (`shifted_frame_count` increments each time), the shifted
+/// frame's `lines`, `scrollbar` and every pixel equal a fresh `render_scrolled` at `to`.
+/// A changed `selection` disables the shift (`the_shift_of` returns `None`, count unchanged) and
+/// the result still equals a fresh paint; the scrollbar thumb is repainted even when it sits
+/// inside the damage band because it moves without the text moving.
+/// XREF: `src/text/text_preview/frame.rs::PaintedFrame`, `render_scrolled_held`, `the_shift_of`.
 #[test]
 fn a_page_scrolled_is_the_page_the_frame_after_it_would_have_painted() {
     let dir = scratch("shifted");
@@ -1269,8 +1285,8 @@ fn a_page_scrolled_is_the_page_the_frame_after_it_would_have_painted() {
         }
     }
 
-    // Down the page, and back up it: a shift either way is the same rows moved towards the edge the
-    // page is going.
+    // Scroll forward (0->1, 0->3) and back (3->1): the_shift_of handles both move signs; each must
+    // hit the shift path and match a fresh paint line-for-line and pixel-for-pixel.
     for (from, to) in [(0usize, 1usize), (0, 3), (3, 1)] {
         let before = render_scrolled(
             &path,
@@ -1318,8 +1334,8 @@ fn a_page_scrolled_is_the_page_the_frame_after_it_would_have_painted() {
         );
     }
 
-    // A page painted with something else in it is not a page that can be moved: a selection is a wash
-    // laid under the text, and the pixels of a page without one are not the pixels of a page with it.
+    // PaintedFrame.selection is None but the new render asks for Some(selected): the_shift_of
+    // rejects a selection change, so shifted_frame_count stays put and pixels equal a fresh paint.
     let plain = render_scrolled(&path, 0, width, height, SCREEN_HEIGHT, options, None, None)
         .expect("a page");
     let selected = Selection {
@@ -1362,14 +1378,14 @@ fn a_page_scrolled_is_the_page_the_frame_after_it_would_have_painted() {
     );
 }
 
-/// A pinned page's caret stands where the glyph it precedes is painted, at every display scale, and
-/// the room between the numbers and the text is the display's rather than a literal.
-///
-/// The gutter is the one part of a page whose arithmetic is pure geometry: the numbers are as wide as
-/// the widest number the page can reach, the gap between them and the text is that gap *at the
-/// display's own scale*, and the text — and so the caret that stands in it — begins after both. A
-/// number written for 100% is a caret that is right at 96 dpi and a few pixels off the glyph at 144,
-/// and nothing here fails at 96 (see `gutter_width` and `gutter_gap`).
+/// Pinned gutter geometry at screen heights 1080/1620/2160 (125% -> scale 1.25/1.875/2.5):
+/// `caret_rect(lines, (0, 0)).left == first run.x == text_column` at every height, and the blank gap
+/// between the rightmost number ink and `text_column` grows strictly with scale
+/// (`gaps[1] > gaps[0] > 0`, `gaps[2] > gaps[1]`).
+/// WHY: `gutter_width` = `digits * advance + gutter_gap`; `gutter_gap` =
+/// `scaled(GUTTER_GAP_PIXELS, scale).max(1)`, so the gap follows display scale, not a fixed pixel
+/// literal.
+/// XREF: `src/text/text_preview/layout.rs::gutter_width`, `gutter_gap`.
 #[test]
 fn the_caret_of_a_pinned_page_stands_on_the_glyph_it_precedes_at_any_scale() {
     let dir = scratch("gutter-dpi");
@@ -1408,8 +1424,7 @@ fn the_caret_of_a_pinned_page_stands_on_the_glyph_it_precedes_at_any_scale() {
             .and_then(|line| line.runs.first().map(|run| run.x))
             .expect("a painted line of text");
 
-        // The caret stands before character 0 of the first line, which is the left edge of the run
-        // the text starts in — the glyph's own column, not the frame's.
+        // Caret before (0, 0) sits at the first run's x (the glyph column past the gutter), not 0.
         let caret = caret_rect(&frame.lines, (0, 0)).expect("a caret in the page");
         assert_eq!(
             caret.left, text_column,
@@ -1425,13 +1440,13 @@ fn the_caret_of_a_pinned_page_stands_on_the_glyph_it_precedes_at_any_scale() {
     );
 }
 
-/// A caret on an empty line stands where that line's text would begin, not at the frame's edge.
-///
-/// An empty line is a painted line with no run on it, so there is nothing on it for a place to be
-/// measured against — and the place is the left edge of the column the text is drawn in, past the
-/// numbers the page keeps beside it, rather than the frame's own edge, which is inside the numbers
-/// (see `x_within_line` and `FrameLine::left`). It is the same answer at a display scale, where the
-/// gutter is wider than the number standing in it (see `gutter_width`).
+/// Empty document lines paint with `runs.is_empty()` and still occupy a row; `caret_rect` at
+/// `(line, 0)` returns `left == text_column` (`frame.lines[0].runs[0].x`) and sits right of all
+/// gutter number ink, at screen heights 1080 and 1620.
+/// WHY: `caret_rect` matches the empty row through its end-of-line branch
+/// (`start + painted_text_characters == character`), and `x_within_line` falls back to
+/// `(line.left, 1)`; `line.left` is the text column, not the frame edge (which is inside the gutter).
+/// XREF: `src/text/text_preview/frame.rs::caret_rect`, `x_within_line`, `FrameLine::left`.
 #[test]
 fn a_caret_on_an_empty_line_stands_at_the_text_column_and_never_on_the_numbers() {
     let dir = scratch("gutter-empty-line");
@@ -1448,14 +1463,15 @@ fn a_caret_on_an_empty_line_stands_at_the_text_column_and_never_on_the_numbers()
             .expect("a page");
         let background = frame_pixel(&frame, frame.width - 1, frame.height - 1);
 
-        // The column the text is drawn in, said by a line that has some on it.
+        // Text column, read off the non-empty first line's first run x.
         let text_column = frame.lines[0].runs[0].x;
         assert!(
             text_column > 0,
             "the page keeps a column for its numbers before the text begins"
         );
 
-        // Lines 1 and 2 of the file are the empty ones: painted, numbered, and with no run at all.
+        // File lines 1 and 2 are blank: each still gets a painted row (`source.0` = 1 or 2) with
+        // no runs.
         let empty: Vec<&FrameLine> = frame
             .lines
             .iter()
@@ -1479,8 +1495,8 @@ fn a_caret_on_an_empty_line_stands_at_the_text_column_and_never_on_the_numbers()
                 "at {screen_height} height a caret on an empty line stands where the line's text would begin"
             );
 
-            // The line's number is drawn in the gutter beside it, and the caret is past all of it:
-            // no part of the bar is laid over the numbers.
+            // Gutter number ink is present left of `text_column`, and `caret.left` is right of all
+            // of it.
             let number_ink_right = (line.top..line.top + line.height)
                 .flat_map(|y| (0..text_column).map(move |x| (x, y)))
                 .filter(|(x, y)| frame_pixel(&frame, *x as u32, *y as u32) != background)
@@ -1494,11 +1510,12 @@ fn a_caret_on_an_empty_line_stands_at_the_text_column_and_never_on_the_numbers()
     }
 }
 
-/// A copy of a pinned page is the document's text and never the numbers drawn beside it.
-///
-/// The gutter is painted into the frame and nothing else: the lines a selection is cut from are the
-/// document's own, so a reader who selects the whole page and copies it gets the file rather than the
-/// file with a column of numbers in front of every line (see `text_of` and `drawn_lines`).
+/// `text_of` over the whole pinned page returns the document's drawn lines (`drawn_lines_held`),
+/// never the gutter numbers: the full-mode row starts right of the hover row
+/// (`frame.lines[0].runs[0].x > hovered.lines[0].runs[0].x`), yet copied lines equal the source
+/// `text.lines()`.
+/// XREF: `src/text/text_preview/document.rs::text_of`, `drawn_lines_held`; numbers are painted only
+/// in `src/text/text_preview/layout.rs::paint`.
 #[test]
 fn a_copy_of_a_pinned_page_is_the_text_and_never_its_numbers() {
     let dir = scratch("gutter-copy");
@@ -1539,7 +1556,7 @@ fn a_copy_of_a_pinned_page_is_the_text_and_never_its_numbers() {
     };
     let copied = text_of(&source, options, whole).expect("the page's text");
 
-    // A copy joins the lines the way Windows does, so the lines are what is compared.
+    // `text_of_lines` joins with `"\r\n"`; compare `.lines()` so only line content matters.
     assert_eq!(
         copied.lines().collect::<Vec<&str>>(),
         text.lines().collect::<Vec<&str>>(),
@@ -1547,8 +1564,8 @@ fn a_copy_of_a_pinned_page_is_the_text_and_never_its_numbers() {
     );
 }
 
-/// A find's marks are laid over the text and never over the numbers: the column the numbers stand in
-/// is the same page before and after a search, whatever the query found.
+/// Find highlight pixels only touch `x >= found.lines[1].runs[0].x` (the text column): searching
+/// `"needle"` on line 1 changes > 0 pixels over the text and 0 pixels in the gutter (`x < column`).
 #[test]
 fn a_find_is_drawn_over_the_text_and_never_over_the_numbers() {
     let dir = scratch("gutter-find");
@@ -1616,13 +1633,13 @@ fn a_find_is_drawn_over_the_text_and_never_over_the_numbers() {
     );
 }
 
-/// **A fixed-pitch face is one number a character only for the characters it carries.** Consolas has
-/// no CJK at all, and GDI draws a Chinese glyph out of a font it links in, at a width of its own — a
-/// width a count of characters cannot know. A page laid out at one advance a character was laid out
-/// shorter than it was painted: every run after the first Chinese one landed inside the ink of the
-/// one before it, and the tail of each was clipped at the box it was given. This is the shape of the
-/// file that showed it — a mod's readme, Chinese and Latin in one word and on one line — and what is
-/// asserted is that a run is as wide as its own characters are drawn and that nothing is cut off.
+/// `character_advances` measures every non-ASCII run: Consolas has no CJK glyphs, GDI draws them
+/// from a linked fallback at its own widths, and a page laid out at `chars * advance` puts later
+/// runs inside earlier ink and clips wrapped tails. Asserts for `漢字Kanji` and mixed lines: runs do
+/// not overlap, the last run ends inside the frame, the measured run's `advances.len()` == char
+/// count and `sum(advances) == width`, CJK advance != Latin advance, and an ASCII-only run has
+/// `advances: None`.
+/// XREF: `src/text/text_paint.rs::character_advances`, `src/text/text_preview/layout.rs::wrap_line`.
 #[test]
 fn a_line_of_chinese_and_latin_is_laid_out_as_wide_as_it_is_drawn() {
     let dir = scratch("mixed-script");
@@ -1644,8 +1661,7 @@ fn a_line_of_chinese_and_latin_is_laid_out_as_wide_as_it_is_drawn() {
             );
         }
 
-        // The ink of the last run of each line is inside the frame, which is what a run clipped at a
-        // box counted too narrow lost.
+        // The last run of every line ends inside the frame: the tail a box counted too narrow lost.
         let last = line.runs.last().expect("a run of text");
         assert!(
             last.x + last.width <= page.width as i32,
@@ -1656,8 +1672,8 @@ fn a_line_of_chinese_and_latin_is_laid_out_as_wide_as_it_is_drawn() {
         );
     }
 
-    // A run holding a character the face has no glyph for carries the width of each of its own
-    // characters, because one number a character does not say what GDI drew them at.
+    // A non-ASCII run carries per-char measured widths (`character_advances` fast-paths only ASCII
+    // to `None`), because one advance per char does not say what GDI drew.
     let first = page.lines[0].runs.first().expect("the line's first run");
     assert_eq!(first.text, "漢字Kanji");
     let advances = first
@@ -1679,9 +1695,8 @@ fn a_line_of_chinese_and_latin_is_laid_out_as_wide_as_it_is_drawn() {
         "a Chinese glyph is not drawn at the advance of a Latin one, which is what the count did not know"
     );
 
-    // A line whose word begins with the Chinese is placed at the measured width of the word before
-    // it, not at a counted one: a count would have put every run of the line a glyph's worth of
-    // pixels too far to the left, which is the overlap the fixture showed.
+    // A line whose word begins with Chinese is placed at the preceding word's measured width, not a
+    // counted one: a count would place every later run too far left, which was the overlap.
     let mixed = page.lines[1]
         .runs
         .iter()
@@ -1699,7 +1714,7 @@ fn a_line_of_chinese_and_latin_is_laid_out_as_wide_as_it_is_drawn() {
         "and wider than the same count of Latin characters"
     );
 
-    // A word of Latin alone is one cell a character and is not measured at all.
+    // An ASCII-only run is one cell per char and carries no advances.
     assert!(
         page.lines[1]
             .runs
@@ -1712,9 +1727,10 @@ fn a_line_of_chinese_and_latin_is_laid_out_as_wide_as_it_is_drawn() {
     );
 }
 
-/// Where a press lands in a run holding characters GDI drew at widths of its own is the character it
-/// is over: the cells are the run's measured ones, not an even split of its width. A press on the
-/// `K` of `漢字Kanji` is the third character, and the caret for it is drawn at that cell's own edges.
+/// `position_in`/`caret_rect` use a measured run's own cell edges, not an even split of `run.width`:
+/// a point at `advances[..2].sum + advances[2] / 4` in `漢字Kanji` lands at place `(0, 2)` (before
+/// the third char, `K`), and `caret_rect` at `(0, 2)` spans `K`'s cell.
+/// XREF: `src/text/text_preview/frame.rs::position_in`, `caret_rect`, `cell_in_run`.
 #[test]
 fn a_press_on_a_run_of_two_scripts_lands_on_the_character_it_is_over() {
     let dir = scratch("mixed-press");
@@ -1730,8 +1746,8 @@ fn a_press_on_a_run_of_two_scripts_lands_on_the_character_it_is_over() {
         .as_deref()
         .expect("the run is measured, since two of its characters are not the face's own");
 
-    // A point on the `N`, in the half of its cell before the middle of it: a caret is placed at the
-    // boundary nearest the point, and the middle of a cell is the boundary after the character.
+    // A point a quarter into `K`'s cell (char index 2): `cell_in_run` picks the nearest boundary, and
+    // `x - left < right - x` picks the near edge (2); at or past a cell's middle it picks cell + 1.
     let at = run.x + advances[..2].iter().sum::<i32>() + advances[2] / 4;
     let middle = line.top + line.height / 2;
 
@@ -1741,17 +1757,18 @@ fn a_press_on_a_run_of_two_scripts_lands_on_the_character_it_is_over() {
         "a press on the `N` is a press on the third character of the line"
     );
 
-    // And the caret for that place brings back that cell, which begins where the two Chinese
-    // characters end and is as wide as a Latin one.
+    // `caret_rect` at (0, 2) spans `K`'s own cell: left = `run.x + advances[0] + advances[1]`,
+    // width = `advances[2]`.
     let caret = caret_rect(&page.lines, (0, 2)).expect("a caret on the page");
     assert_eq!(caret.left, run.x + advances[0] + advances[1]);
     assert_eq!(caret.right - caret.left, advances[2]);
 }
 
-/// A line of Chinese too wide for the box breaks where the box runs out, at a character — not where
-/// a count of *Latin* characters would have put it, which is short of the edge and leaves the glyph
-/// after it hanging past. Each of the rows it becomes says which characters of the line it holds and
-/// carries their own widths, so a selection measured across the break is the text the file has.
+/// A too-wide all-Chinese line wraps at measured character widths: rows of `source.0 = 0` have
+/// `source.1` equal to the running sum of prior rows' run chars, each row's last run ends inside the
+/// frame, that running sum equals the line's char count, and every measured run has
+/// `sum(advances) == width`.
+/// XREF: `src/text/text_preview/layout.rs::wrap_line`, `src/text/text_paint.rs::character_advances`.
 #[test]
 fn a_line_of_chinese_is_wrapped_at_the_character_the_box_runs_out_on() {
     let dir = scratch("mixed-wrap");
@@ -1777,8 +1794,8 @@ fn a_line_of_chinese_is_wrapped_at_the_character_the_box_runs_out_on() {
         "the line is wider than the box and is drawn as more than one row"
     );
 
-    // Every row is inside the frame, and every row after the first picks the line up where the row
-    // before it stopped: a place in the document is a row and a character of it.
+    // Rows split the document line on char boundaries: each row.source.1 equals the prior rows' char
+    // sum, every row's last run ends inside the frame, and the total equals the line's char count.
     let mut next = 0usize;
     for row in &rows {
         assert_eq!(
@@ -1807,8 +1824,7 @@ fn a_line_of_chinese_is_wrapped_at_the_character_the_box_runs_out_on() {
         "every character of the line is on one of its rows"
     );
 
-    // The characters a row holds are the widths it was placed with, so the row's own right edge is
-    // where its last glyph ends.
+    // Every measured run (`advances` Some) has `sum(advances) == run.width`.
     for row in &rows {
         for run in &row.runs {
             if let Some(advances) = run.advances.as_deref() {
@@ -1823,11 +1839,12 @@ fn a_line_of_chinese_is_wrapped_at_the_character_the_box_runs_out_on() {
     }
 }
 
-/// A selection's wash and a find's band are cut where the run's own characters end, and the pieces
-/// they cut it into are painted at the columns the run was laid out with: a Chinese run drawn in
-/// pieces went to the glyph it belonged to only because `lpDx` carried those columns, since GDI lays
-/// a piece out from its own first character. What is asserted is that the wash over `Kanji` in
-/// `漢字Kanji` begins at the `K` and not a glyph short of it.
+/// Selection wash over a measured run is cut at `run.edge(...)` character columns, and each piece
+/// is drawn with `advances[start..end]` as `lpDx` (GDI lays a piece out from its own first char, so
+/// without `lpDx` later pieces shift a glyph short). With selection `(0, 2)..(0, 6)` over
+/// `漢字Kanji`, the first changed pixel column equals `run.x + advances[0] + advances[1]` (`K`'s
+/// edge) and is strictly > `run.x + 2 * run.width / 7` (the even split).
+/// XREF: `src/text/text_preview/layout.rs::paint`, `src/text/text_paint.rs::paint_run`.
 #[test]
 fn a_wash_over_latin_after_chinese_begins_at_the_latin() {
     let dir = scratch("mixed-wash");
@@ -1870,8 +1887,8 @@ fn a_wash_over_latin_after_chinese_begins_at_the_latin() {
         first, latin_begins,
         "the wash begins where the two Chinese characters end, not on the split of the run's width"
     );
-    // An even split of the run's width would have put the third character at a third of 62 — 21
-    // pixels — which is inside the second Chinese glyph.
+    // Even split of `run.width` over all 7 chars puts char 2 at `2 * run.width / 7` (inside the
+    // second Chinese glyph); measured advances put it at `advances[0] + advances[1]`.
     let even_split = run.x + 2 * run.width / run.text.chars().count() as i32;
     assert!(
         first > even_split,
@@ -1879,14 +1896,15 @@ fn a_wash_over_latin_after_chinese_begins_at_the_latin() {
     );
 }
 
-/// The scripts a text file can be written in, as one page each: what the layout counts a character
-/// as against what GDI draws it as is a question of the *script*, not of Chinese alone — a run of
-/// Japanese, Korean, Thai or emoji is drawn out of a linked face exactly as a Chinese one is, and a
-/// page of any of them laid out at `count * advance` is a page laid out shorter than it is painted.
-///
-/// This is the audit of that: every one of them is painted, and no row of any of them has a run
-/// placed inside the run before it, a row running past the frame, or a run whose own characters do
-/// not add up to its width.
+/// Per-script layout audit over fixtures for ASCII, Latin-1, Greek, Cyrillic, Armenian, Georgian,
+/// Ethiopic, Hebrew, Arabic, Thai, Devanagari, Japanese, Korean, Chinese simplified/traditional,
+/// kana, fullwidth, emoji, math, box-drawing and mixed text: for every row, runs do not overlap
+/// (`pair[1].x >= pair[0].x + pair[0].width`), the last run ends inside the frame, every run with
+/// `advances` sums to `run.width`, and drawn char count (run texts with `\n` stripped) equals
+/// source char count (`\n` stripped).
+/// WHY: every non-ASCII run is measured through GDI (`character_advances`), so linked-face glyph
+/// widths are not approximated as `count * advance`.
+/// XREF: `src/text/text_preview/layout.rs::wrap_line`, `src/text/text_paint.rs::character_advances`.
 #[test]
 fn a_page_of_any_script_is_laid_out_as_wide_as_it_is_drawn() {
     let dir = scratch("scripts");
@@ -1967,9 +1985,8 @@ fn a_page_of_any_script_is_laid_out_as_wide_as_it_is_drawn() {
             }
         }
 
-        // Nothing is left of the page: every character of the file is on the frame, in order. A page
-        // is drawn a row at a time and a row a run at a time, so what is compared is the characters
-        // with the breaks and the dropped space at a wrap point taken out.
+        // Character-count check only (not order): concatenated run texts vs source text, each with
+        // `\n` stripped.
         let drawn: String = page
             .lines
             .iter()
@@ -1995,11 +2012,10 @@ fn a_page_of_any_script_is_laid_out_as_wide_as_it_is_drawn() {
     }
 }
 
-/// **The encoding a file arrives in is not the layout's business, and must not become it.** The same
-/// text written the five ways a text file reaches this app is the same page: UTF-8, UTF-8 with a
-/// byte order mark, UTF-16 either way round with its mark, and — for text the code page can carry —
-/// Windows-1252. What differs between them is the bytes; a preview that came out different would be
-/// a preview laid out from the encoding rather than from the characters.
+/// Decoding is invisible to layout: the same text as UTF-8, UTF-8+BOM, UTF-16 LE+BOM, UTF-16 BE+BOM
+/// and (for Latin text) Windows-1252 yields identical `(run.text, run.x, run.width)` rows. Chinese
+/// is compared over UTF-8, UTF-8+BOM, UTF-16 LE+BOM and UTF-16 BE+BOM (cp1252 cannot carry it).
+/// XREF: `src/text/text_preview/source.rs::decode_text`, `legacy_encoding`.
 #[test]
 fn the_same_text_is_the_same_page_whatever_encoding_it_arrived_in() {
     let dir = scratch("encodings");
@@ -2030,7 +2046,7 @@ fn the_same_text_is_the_same_page_whatever_encoding_it_arrived_in() {
             .collect()
     };
 
-    // Latin, which every encoding here can carry.
+    // Latin: every encoding here can carry it (cp1252 legacy fallback for `.txt`).
     let latin = "Café naïve größe\n";
     let utf16: Vec<u8> = latin
         .encode_utf16()
@@ -2064,8 +2080,7 @@ fn the_same_text_is_the_same_page_whatever_encoding_it_arrived_in() {
         );
     }
 
-    // Chinese, which only the Unicode encodings carry: the mark is the only thing that says which
-    // way round the two bytes of a Chinese character go.
+    // Chinese: only Unicode encodings carry it; UTF-16 LE/BE differ only by the BOM byte order.
     let chinese = "漢字Kanji 漢字Sample\n";
     let utf16: Vec<u8> = chinese
         .encode_utf16()
@@ -2096,10 +2111,14 @@ fn the_same_text_is_the_same_page_whatever_encoding_it_arrived_in() {
     }
 }
 
-/// **A page of Chinese written by a tool that drops the mark has no NUL byte in it either.** The
-/// decode looks for NULs to recognize UTF-16 — a NUL is the high half of an ASCII character — so a
-/// file whose every character is above U+00FF went past that check to the code page, and a Chinese
-/// page came out as a line of accented Latin letters.
+/// BOM-less UTF-16 with no ASCII has no NUL byte: raw UTF-16 LE fixtures of Chinese, Japanese,
+/// Korean, bopomofo and fullwidth forms decode back to their exact text via `measure`.
+/// WHY: the NUL probe (`decode_text`) only recognizes UTF-16 containing ASCII; these UTF-16 LE
+/// bytes have no NUL, and any UTF-8 misread is refused as mostly control, so they reach the
+/// non-Cp437 `decode_utf16_without_mark` retry, whose no-NUL branch assumes LE and requires
+/// `reads_as_east_asian`. Without it the bytes fell to cp1252.
+/// XREF: `src/text/text_preview/source.rs::decode_text`, `decode_utf16_without_mark`,
+/// `reads_as_east_asian`.
 #[test]
 fn a_unicode_page_with_no_ascii_in_it_is_read_as_unicode() {
     let dir = scratch("no-mark");
@@ -2128,8 +2147,7 @@ fn a_unicode_page_with_no_ascii_in_it_is_read_as_unicode() {
         )
     };
 
-    // Every one of these is a page with no ASCII in it at all, so no NUL byte: Chinese, Japanese,
-    // Korean, bopomofo and fullwidth forms.
+    // Each fixture is entirely non-ASCII -> no NUL byte -> exercises the no-NUL UTF-16 retry.
     let pages: &[(&str, &str)] = &[
         ("chinese", "中文测试文本内容全文都是中文"),
         ("japanese", "日本語のテキストです"),
@@ -2151,7 +2169,7 @@ fn a_unicode_page_with_no_ascii_in_it_is_read_as_unicode() {
         );
     }
 
-    // And a page that *does* have ASCII in it took the NUL path, which is where it always went.
+    // UTF-16 LE with ASCII ("中文测试 abc"): high zero bytes -> NUL probe path.
     let mixed: Vec<u8> = "中文测试 abc"
         .encode_utf16()
         .flat_map(|unit| unit.to_le_bytes())
@@ -2161,16 +2179,19 @@ fn a_unicode_page_with_no_ascii_in_it_is_read_as_unicode() {
         "中文测试 abc"
     );
 
-    // A page that is not Unicode at all stays what it says it is: the code page's own bytes are
-    // Latin letters, and nothing here may turn them into Chinese.
+    // Non-Unicode cp1252 bytes stay cp1252 Latin (`Café naïve größe`), never re-read as Chinese.
     let accented = page("accented.txt", b"Caf\xe9 na\xefve gr\xf6\xdfe").expect("a page");
     assert_eq!(accented.concat(), "Café naïve größe");
 }
 
-/// The genuine article is not mistaken for a page of Chinese either: a GBK, Big5 or Shift-JIS file is
-/// a stream of high bytes whose *own* code page is the one that reads it. Read as UTF-16 those bytes
-/// are a scatter of Hangul, Tifinagh and private-use code points, never one East Asian page — which
-/// is what keeps a legacy-encoded file out of the Unicode path.
+/// Legacy code-page bytes are not taken by the no-NUL UTF-16 path: GBK and Big5 fixtures on `.txt`
+/// fall through to `decode_legacy` (Windows-1252), and the rendered text contains neither `中`
+/// nor `文`.
+/// WHY: as UTF-16 LE the bytes yield Hangul syllables, private-use code points and CJK
+/// compatibility/Yi points; the private-use point fails `reads_as_east_asian`, so
+/// `decode_utf16_without_mark` returns `None` (this app has no GBK/Big5 decoder).
+/// XREF: `src/text/text_preview/source.rs::decode_text`, `decode_utf16_without_mark`,
+/// `reads_as_east_asian`, `decode_legacy`.
 #[test]
 fn a_code_page_page_is_not_read_as_unicode() {
     let dir = scratch("code-pages");
@@ -2198,8 +2219,8 @@ fn a_code_page_page_is_not_read_as_unicode() {
             .collect()
     };
 
-    // What the code page makes of these bytes, written out rather than encoded here: the test is of
-    // the decoder, and a test that used the same encoder it was checking would agree with itself.
+    // Fixture bytes written out literally (not encoded here): the test must not share an encoder
+    // with the decoder under test. Asserts only that the UTF-16-misread `中`/`文` are absent.
     for (name, bytes) in [
         (
             "gbk.txt",
@@ -2218,10 +2239,11 @@ fn a_code_page_page_is_not_read_as_unicode() {
     }
 }
 
-/// A registered listing is the document of its archive's path: the bytes at that path are
-/// a container, but every road that asks for the document — a scroll's redraw, a copy, a
-/// search — reads the listing that was registered for the path at its stat, through the
-/// same door a text file's document comes through (see `register_listing_text`).
+/// `register_listing_text(path, text)` registers the listing as the document at `path`'s stat:
+/// `document` checks `listing_text_for` before reading bytes, so `drawn_lines_held`,
+/// `text_of` (copy) and `find_all` (search) all see the listing lines rather than the archive
+/// container bytes (`"PK\x03\x04 ..."`).
+/// XREF: `src/text/text_preview/document.rs::register_listing_text`, `document`, `listing_text_for`.
 #[test]
 fn a_registered_listing_is_the_document_of_its_path() {
     let dir = scratch("listing-document");
@@ -2254,9 +2276,9 @@ fn a_registered_listing_is_the_document_of_its_path() {
     let found = find_all(&path, options(), "two", false, false);
     assert_eq!(found.len(), 1, "and searched as a document is");
 
-    // The glyph is set in the icon face the hover's card draws it in — the text face has
-    // no glyph for it, so a listing styled plain would show empty boxes for its icons —
-    // and the words after it stay in the text face, as a text file's page sets them.
+    // Guarded by `icon_face()` Some: `window_listing`/`listing_spans` put a leading private-use
+    // glyph char (U+E000..=U+F8FF, after spaces) in the icon face and the rest in base style
+    // (`text_style` of scope `source`, face `FONT_FACE`); a line with no glyph stays one base span.
     if let Some(face) = crate::text::archive_preview::icon_face() {
         let document = super::document::document(&path, options()).expect("the listing document");
         let theme = crate::text::text_theme::loaded(options().theme).expect("the theme");

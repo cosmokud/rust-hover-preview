@@ -1,15 +1,16 @@
-//! The parsed document: the file as it was read, the caches it is kept in, and
-//! the styled windows a preview draws a line at a time.
+//! Parsed text documents: decoded text, line index, producer choice, caches, and styled line
+//! windows built on demand.
 //!
-//! Nothing here paints or places a line. What it answers is what a document is,
-//! how many lines it has, and which of them carry a color of their own — so a
-//! preview can say how tall a file is before any of it is styled, and style only
-//! the screenful that is on screen (see [`styled_window`]).
+//! No painting or layout here. Answers what a document is, how many lines it has
+//! (`total_lines`), how far a preview may scroll (`scrollable_lines`), and which spans a line
+//! carries; [`styled_window`] returns only the requested window and caches it per document.
 //!
-//! Which window a line is styled by is the file's own name and mode deciding, in
-//! [`build_document`]: a syntax definition for source ([`window_highlighted`]),
-//! the Markdown renderer in [`super::markdown`], or plain and ANSI text read by
-//! [`super::source`].
+//! Producer choice is in [`build_document`]: `rtf` -> `Producer::Plain` (stripped RTF);
+//! Markdown extension + `MarkdownMode::Rendered` -> `Producer::Markdown`
+//! (`super::markdown::window_markdown`); `wants_ansi` extensions -> `Producer::Ansi`
+//! (`super::source::push_ansi_spans`); otherwise `Producer::Highlighted` (`window_highlighted`).
+//! Registered archive listings bypass `build_document` as `Producer::Listing`
+//! (`TextDoc::listing`).
 
 use super::frame::{is_word_character, Selection, TextPreviewOptions};
 use super::markdown::{rendered_line_count, window_markdown};
@@ -29,56 +30,47 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::HighlightState;
 use syntect::parsing::{ParseState, SyntaxReference, SyntaxSet};
 
-/// Lines a preview can scroll through. A source file is styled a window at a
-/// time, so this is not a memory bound but a bound on how far one hover can walk
-/// into a file — a few dozen screens of text.
+/// Max document lines a preview can scroll/reach: `scrollable_lines` clamp, `drawn_text` cap, and
+/// rendered Markdown `MarkdownBuilder::push_line` freeze. Bounds how far one hover walks a file.
 pub(super) const MAX_DOC_LINES: usize = 2000;
-/// Lines styled between parse checkpoints. Highlighting is sequential, so the
-/// only way to show a window near the end of a file is to have parsed from
-/// somewhere before it; this is how far back that somewhere can be, and so what
-/// a jump that cannot continue from where it stopped costs.
+/// Lines between parse checkpoints (recorded at multiples of this line index). Backward jumps
+/// resume from the newest pushed checkpoint `<= first` (typically < 32 re-styled lines); forward
+/// jumps from `SyntaxProgress::frontier`. GOTCHA: no-checkpoint fallback in `SyntaxProgress::continuation`.
 const CHECKPOINT_INTERVAL_LINES: usize = 32;
+/// Capacity of `SyntaxProgress::checkpoints`; `remember_checkpoint` drops index 0 (oldest, FIFO).
 const CHECKPOINT_MAX_ENTRIES: usize = 192;
-/// Styled windows kept per document. Scrolling a line at a time lands inside the
-/// window that is already built, and a repaint is free.
+/// Capacity of `WindowCache::windows`. GOTCHA: FIFO (`styled_window` evicts index 0; hits do not
+/// reorder); a hit answers whenever `covers(first, count)` holds.
 const WINDOW_CACHE_MAX_ENTRIES: usize = 6;
-/// Documents one thread keeps parse progress for. Small: it is there so a scroll
-/// can continue rather than to remember every file ever hovered.
+/// Soft cap on `SYNTAX_PROGRESS` entries per thread. GOTCHA: clears the whole map when
+/// `len() > 8` (next `window_highlighted`), not per-entry LRU; 9 entries can exist briefly.
 const SYNTAX_PROGRESS_MAX_ENTRIES: usize = 8;
-/// How many parsed documents the count bound allows, which is what a machine that has not written
-/// `others_cache_mb` is held to as well: the *bytes* are the budget the tray names (see
-/// `others_cache::trim`), and this is the backstop under it so that a hundred empty files cannot
-/// fill a map of a hundred entries for a figure they do not reach. Parsed documents are the largest
-/// of the three caches under `Others`, so this is the one that has to have a ceiling of its own.
+/// Entry capacity of `DOCUMENTS` (`BoundedCache` LRU). CONTRACT: backstop beside the shared
+/// `others_cache_mb` byte budget (`src/config/config/defaults.rs::others_cache_limit_bytes` ->
+/// `src/others_cache.rs::trim`, which evicts one LRU document at a time via
+/// `drop_the_oldest_document`).
 const DOC_CACHE_MAX_ENTRIES: usize = 256;
-/// A text file as it is read: the decoded text and where its lines start.
-///
-/// Styling is deliberately not part of this. A line table costs eight bytes per
-/// line and no parsing, which is what lets a preview know how tall a document is
-/// — and how far it can scroll — before anything has been colored. The styled
-/// lines for the part of it that is on screen are built on demand, in
-/// [`styled_window`].
+/// Decoded document: text, line-start table, producer, and optional rendered-line count.
+/// Styling is not stored: `line_starts` (one `usize` per line) + `rendered_lines` suffice for
+/// `total_lines`/`scrollable_lines`; spans are built on demand by [`styled_window`].
 pub(super) struct TextDoc {
     pub(super) text: String,
-    /// Byte offset of the start of every line, so `line_starts.len()` is the
-    /// file's own line count.
+    /// Byte offsets of line starts (`len()` = line count). CONTRACT: starts with `0`; a `\n` at
+    /// the last byte adds no empty final line.
     line_starts: Vec<usize>,
-    /// Lines a frame of this document is drawn in, when that is not the file's
-    /// own line count. A rendered Markdown document is the one producer whose
-    /// lines are its own — a paragraph is one line and the blank line between two
-    /// blocks is one the source does not have — so its scroll position, its
-    /// scrollbar and the lines it says are left out are all measured in those.
+    /// Rendered line count when the producer draws its own lines (rendered Markdown), else `None`.
+    /// CONTRACT: `total_lines` uses this for scroll position/scrollbar/note; set from
+    /// `super::markdown::rendered_line_count` (trailing blanks dropped, capped `MAX_DOC_LINES`).
     rendered_lines: Option<usize>,
     producer: Producer,
-    /// Whether the read stopped at the byte cap rather than at the end of the
-    /// file, in which case a file continues past what a preview can show.
+    /// `super::source::read_source` hit `READ_LIMIT_BYTES` (2 MiB) before EOF; `super::layout::layout`
+    /// uses it in the remaining-lines note (`… N more lines (file truncated)`). `false` for listings.
     pub(super) read_truncated: bool,
 }
 
 impl TextDoc {
-    /// An archive's listing, already in hand as lines and needing no coloring of its
-    /// own beyond its glyphs: the text of `register_listing_text`, taken at an archive's
-    /// own stat.
+    /// `Producer::Listing` document from a registered listing text (`register_listing_text`):
+    /// indexes `text` directly, no `read_source`/`build_document`, `read_truncated: false`.
     fn listing(text: String) -> Self {
         Self {
             line_starts: line_starts(&text),
@@ -89,18 +81,18 @@ impl TextDoc {
         }
     }
 
-    /// Lines there are to show, in the space a frame is drawn in.
+    /// Lines to show: `rendered_lines` when set (rendered Markdown), else `line_starts.len()`.
     pub(super) fn total_lines(&self) -> usize {
         self.rendered_lines.unwrap_or(self.line_starts.len())
     }
 
-    /// Lines this preview can reach. A source file is styled a window at a time,
-    /// but the range a preview can scroll through is capped so a hover can never
-    /// walk an unbounded file.
+    /// `total_lines()` clamped to `MAX_DOC_LINES`; bounds scroll position, scrollbar, `drawn_text`.
     pub(super) fn scrollable_lines(&self) -> usize {
         self.total_lines().min(MAX_DOC_LINES)
     }
 
+    /// Document line `index` without trailing `\n`. CONTRACT: panics if `index >= line_starts.len()`;
+    /// read sources are pre-stripped of `\r` and tab-expanded by `super::source::read_source`.
     fn line(&self, index: usize) -> &str {
         let start = self.line_starts[index];
         let end = self
@@ -113,59 +105,55 @@ impl TextDoc {
     }
 }
 
-/// Which renderer turns a document's lines into styled spans.
+/// Which builder turns lines into styled spans; chosen in `build_document` / `TextDoc::listing`.
 #[derive(Clone)]
 enum Producer {
-    /// Source and markup: a syntax definition colors the lines, and the parser's
-    /// state carries from one line to the next, which is what makes it possible
-    /// to start part-way into a file.
+    /// Syntect highlighting (`window_highlighted`); state carries across lines via `SYNTAX_PROGRESS`.
     Highlighted { syntax: &'static SyntaxReference },
-    /// A Markdown document, laid out as the document it describes.
+    /// Rendered Markdown (`super::markdown::window_markdown`), not raw source lines.
     Markdown,
-    /// Text that needs no coloring of its own, such as an RTF's stripped text.
+    /// Uncoloured `source` scope style, e.g. stripped RTF (`window_plain`).
     Plain,
-    /// An archive's listing as lines: the page's own words in the text style, with the
-    /// icon glyph a row stands on set in the icon face the hover's card draws it in —
-    /// the text font has no glyph for those code points, so a listing styled plain
-    /// would show a row of empty boxes where its icons stand (see `window_listing`).
+    /// Archive listing text: `source` style words + PUA icon glyph in the archive card's icon face
+    /// (`src/text/archive_preview.rs::icon_face`, `window_listing`); WHY: text font lacks PUA glyphs.
     Listing,
-    /// Text carrying ANSI color escapes.
+    /// ANSI SGR text parsed per line (`src/text/text_preview/source.rs::push_ansi_spans`, `window_ansi`).
     Ansi,
 }
 
-/// Styled lines for a range of one document. `first` is the document line the
-/// first entry belongs to, so callers index by absolute line number.
+/// Styled lines for a range of one document. CONTRACT: `first` is the absolute document line of
+/// `lines[0]`; index by absolute line number via `TextWindow::line`, never local offset.
 pub(super) struct TextWindow {
     pub(super) first: usize,
     pub(super) lines: Vec<DocLine>,
 }
 
 impl TextWindow {
+    /// Styled line at absolute document line `index`, or `None` outside this window.
     pub(super) fn line(&self, index: usize) -> Option<&DocLine> {
         self.lines.get(index.checked_sub(self.first)?)
     }
 
+    /// Whether this window contains every line in `[first, first + count)`.
     fn covers(&self, first: usize, count: usize) -> bool {
         self.first <= first && self.first + self.lines.len() >= first + count
     }
 }
 
-/// How far the highlighter has walked through one document, and the states it
-/// would need to start again from a few points inside it.
-///
-/// Highlighting is sequential — a grammar's state at line N depends on every line
-/// before it — so the only way to show a window near the end of a file without
-/// parsing the whole file is to have parsed it once, in order, and to remember
-/// where it was. The checkpoint spacing bounds what a jump costs, and the states
-/// are small: a scope stack and a style stack, not the lines themselves.
+/// Per-document highlighter progress for `SYNTAX_PROGRESS`: frontier line/state plus periodic
+/// checkpoints. States are syntect stacks/captures (small), not lines; highlighting is sequential.
 struct SyntaxProgress {
-    /// Line the parse has reached, and the state that resumes exactly there.
+    /// Next line to parse, and the syntect state that resumes exactly there.
     frontier: usize,
     frontier_state: (HighlightState, ParseState),
+    /// `(line, state)` resume points in push order, FIFO-dropped at `CHECKPOINT_MAX_ENTRIES`.
     checkpoints: Vec<(usize, HighlightState, ParseState)>,
 }
 
 impl SyntaxProgress {
+    /// Resume point `(line, state)` at or before `first`: `(frontier, frontier_state)` if
+    /// `frontier <= first`, else the last pushed checkpoint `<= first`. GOTCHA: with `frontier > first`
+    /// and no checkpoint `<= first`, returns line 0 with `frontier_state` (state at `frontier`).
     fn continuation(&self, first: usize) -> (usize, HighlightState, ParseState) {
         if self.frontier <= first {
             let (highlight, parse) = self.frontier_state.clone();
@@ -184,40 +172,35 @@ impl SyntaxProgress {
     }
 }
 
-/// Styled windows built for one document. Plain data, so it is shared between the
-/// threads that measure and paint a preview.
+/// Styled windows for one document (shared cross-thread via `CachedDocument::windows`).
+/// INVARIANT: `windows.len() <= WINDOW_CACHE_MAX_ENTRIES`, FIFO; lookups scan newest-first.
 #[derive(Default)]
 struct WindowCache {
     windows: Vec<Arc<TextWindow>>,
 }
 
-/// A parsed document with its window cache. Shared through the global cache, so
-/// the windows outlive a single preview and a second hover in the same area costs
-/// nothing at all.
+/// Parsed document + its caches, held in `DOCUMENTS` and shared as `Arc`; removing the cache entry
+/// does not invalidate an `Arc` held by a page.
 pub(super) struct CachedDocument {
-    /// What this document was built from, which is also how the per-thread parse
-    /// progress finds it again.
+    /// Cache key; also keys the thread-local `SYNTAX_PROGRESS` map.
     pub(super) key: DocKey,
     pub(super) doc: TextDoc,
     windows: Mutex<WindowCache>,
-    /// Every line of the document as it is drawn, built once and kept: the text a caret moves
-    /// against and a search reads.
+    /// Drawn line texts (`drawn_text`), up to `scrollable_lines`; read by caret, copy, and search.
     drawn: Mutex<Option<Arc<Vec<String>>>>,
 }
 
 impl CachedDocument {
-    /// Every line of the document as it is drawn, built once and kept.
+    /// Every drawn line as text (span text concatenated per line), built once and cached in
+    /// `self.drawn`; later calls return the cached `Arc`.
     ///
-    /// **Nothing past what a page can reach is walked.** A preview can only scroll `scrollable_lines`
-    /// of a file (`MAX_DOC_LINES`), so the rest is a document no frame can show — walking it would be
-    /// styling a million lines of a log to move a caret over the first two thousand of them, which is
-    /// what made an arrow key cost a whole file.
-    ///
-    /// **A document nothing renders is its own lines**, and they are sliced out of the text the parse
-    /// already holds: styling decides the colour of a span and never its text, so a plain file's lines
-    /// are one slice each rather than a document through the highlighter. Only a producer that draws
-    /// lines of its own — rendered Markdown, whose paragraphs are its lines — is walked, and that one
-    /// is walked once.
+    /// CONTRACT: at most `scrollable_lines()` (`MAX_DOC_LINES`) lines. `rendered_lines.is_none()`
+    /// slices `self.doc.line(i)` directly (styling never changes text); rendered Markdown is walked
+    /// via `walk_drawn_lines` in `COPY_WINDOW_LINES` windows, each `window_markdown` re-walking from
+    /// line 0 (capped at `MAX_DOC_LINES` in `src/text/text_preview/markdown.rs::MarkdownBuilder`).
+    /// GOTCHA: failed theme load (`text_theme::loaded` `None`) or aborted walk still caches the
+    /// empty/partial `Vec` as `Some` for the document's lifetime.
+    /// WHY: bounds caret/search on a large log to `MAX_DOC_LINES` lines, not the whole file.
     fn drawn_text(&self, options: TextPreviewOptions) -> Arc<Vec<String>> {
         if let Ok(held) = self.drawn.lock() {
             if let Some(drawn) = held.as_ref() {
@@ -249,50 +232,39 @@ impl CachedDocument {
 }
 
 thread_local! {
-    /// Where the highlighter has reached in each document, on this thread.
-    ///
-    /// syntect's parse state is not `Send` — it holds pointers into Oniguruma's
-    /// match regions — so it cannot live in the shared document cache no matter
-    /// how useful it would be there. Styled windows are shared, because they are
-    /// plain data; the state that continues a parse from part-way into a file is
-    /// rebuilt per thread, which costs a bounded re-parse at worst.
+    /// Thread-local highlighter progress per document (`DocKey` -> `SyntaxProgress`).
+    /// WHY thread-local: `ParseState` is `!Send` (`StateLevel` can hold an Oniguruma `Region` with
+    /// raw pointers), so it cannot live in `DOCUMENTS`; styled windows stay shared. New threads
+    /// start empty, costing a bounded re-parse from line 0 up to the requested window end.
+    /// GOTCHA: `clear_document_workspace` clears only the calling thread's map.
     static SYNTAX_PROGRESS: RefCell<HashMap<DocKey, SyntaxProgress>> =
         RefCell::new(HashMap::new());
 }
 
-/// What a parsed document is cached by. The font scale is not part of it: a
-/// document is the same text at any size, and only the layout changes.
+/// Cache key for `DOCUMENTS` and `SYNTAX_PROGRESS`: `path`, stat (`modified`, `len`), `theme`,
+/// `theme_generation` (custom only; 0 bundled), `markdown_mode`. `font_scale_percent` is excluded:
+/// the same styled lines are drawn at any size; only layout depends on scale.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct DocKey {
     path: PathBuf,
     modified: Option<SystemTime>,
     len: u64,
     theme: TextTheme,
-    /// Which reading of a user's theme file the document was styled against. The
-    /// bundled themes cannot change while the process runs, so only a file theme
-    /// carries one, and the same file read again is a different document.
+    /// `text_theme::generation()` for `TextTheme::Custom`, else 0; bumped on every tray-menu build
+    /// (`text_theme::refresh_custom`), so custom-theme documents miss even if the file is unchanged.
     theme_generation: u64,
     markdown_mode: MarkdownMode,
 }
 
-/// Parsed documents, the most recently built last, keyed by the file and the
-/// options they were built from. Bounded: the whole cache is dropped when it
-/// fills, the way the PDF page and video geometry caches are.
+/// Parsed-document cache keyed by `DocKey`: `BoundedCache` LRU (`DOC_CACHE_MAX_ENTRIES`) plus
+/// `src/others_cache.rs::trim` byte eviction via `drop_the_oldest_document`; `iter_mru` is MRU-first.
 type DocumentCache = crate::cache::BoundedCache<DocKey, Arc<CachedDocument>>;
 
+/// Process-wide parsed-document cache; a poisoned lock makes lookups/trims/clears no-ops (`.ok()`).
 static DOCUMENTS: Lazy<Mutex<DocumentCache>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(DOC_CACHE_MAX_ENTRIES)));
 
-/// The text of a listing document, by the archive it was listed from and the stat that
-/// listing was taken at: what a pinned archive is worked in as a page of text (see
-/// `register_listing_text`).
-///
-/// Bounded small, and a copy of the string rather than of the listing it was built from:
-/// the listing itself is already held by the archive cache under its own budget, and this
-/// holds the words of it once, for as long as its archive is the one being worked in.
-/// Its bytes are counted against `others_cache_mb` beside the parsed documents (see
-/// `others_cache::trim`), and an entry the bound puts out is simply listed again the next time
-/// its archive is loaded — which is every load, registration included.
+/// Key of `LISTING_TEXTS`: archive path plus its stat (`modified`, `len`) at registration.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ListingKey {
     path: PathBuf,
@@ -300,20 +272,19 @@ struct ListingKey {
     len: u64,
 }
 
+/// Registered archive listing strings (cap 16, LRU) serving pinned archive text documents (see
+/// `register_listing_text`). Bytes counted by `listing_texts_bytes_held` against `others_cache_mb`;
+/// evicted entries are re-registered on the archive's next load
+/// (`src/ui/preview_window/load.rs::load_archive_preview`).
 static LISTING_TEXTS: Lazy<Mutex<crate::cache::BoundedCache<ListingKey, Arc<String>>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(16)));
 
-/// Hand `text` to [`document`] as the document of `path`: the listing of the archive at
-/// `path`, taken at the stat `path` has now.
+/// Register `text` as the archive listing document for `path` at its current stat.
 ///
-/// A listing is not read off the disk the way a text file is — the archive's own bytes are
-/// a container, and what a reader works in is its table of contents as lines. Registering
-/// those lines under the archive's own stat is what lets every road that asks `document`
-/// for `path` — the first paint, a scroll, a copy, a search, a redraw at another theme —
-/// get the listing's document through the one door a text file's document comes through,
-/// rather than each of them learning that this path is an archive. An archive replaced
-/// under the pin answers a new stat and so a new listing at its next load, the way a text
-/// file edited under a pin is a new document at its next load.
+/// CONTRACT: stats `path` (`modified`, `len`), stores in `LISTING_TEXTS` keyed by `(path, modified,
+/// len)`, then calls `src/others_cache.rs::trim`; no-op if metadata fails. `document` checks
+/// `listing_text_for` before `build_document`, so paint/scroll/copy/search/theme redraw all share
+/// one door; a replaced archive misses its new stat and re-registers on next load.
 pub(crate) fn register_listing_text(path: &Path, text: String) {
     let Ok(metadata) = std::fs::metadata(path) else {
         return;
@@ -327,12 +298,12 @@ pub(crate) fn register_listing_text(path: &Path, text: String) {
         texts.insert(key, Arc::new(text));
     }
 
-    // And what is over the budget the tray names goes now rather than at the next parse that
-    // happens to pass through here (see `others_cache::trim`).
+    // Enforce the `others_cache_mb` byte budget now, not at the next parse (see
+    // `src/others_cache.rs::trim`).
     crate::others_cache::trim();
 }
 
-/// The registered listing text of `path` at this stat, if the archive there was listed.
+/// Registered listing text for `(path, modified, len)`, if present (`get` promotes MRU); `None` on poison.
 fn listing_text_for(path: &Path, modified: Option<SystemTime>, len: u64) -> Option<Arc<String>> {
     let key = ListingKey {
         path: path.to_path_buf(),
@@ -345,14 +316,9 @@ fn listing_text_for(path: &Path, modified: Option<SystemTime>, len: u64) -> Opti
         .and_then(|mut texts| texts.get(&key).cloned())
 }
 
-/// What one parsed document costs to hold, as an estimate measured from the parts that make it up:
-/// its own text, the offset of every line in it, and — once anything has drawn it — every line as
-/// it is drawn, which is a copy of the text in its own runs.
-///
-/// A document that has not been drawn is its text and its index alone, which is what a sweep that
-/// hovers a folder of logs leaves held; the drawn lines are added when the page that asked for them
-/// built them, because they are the larger half of a document and they are only there once
-/// something has read the page.
+/// Estimated bytes held by one `CachedDocument`: `text.capacity().max(len)` +
+/// `others_cache::table_bytes(line_starts.len())` + sum of `String::len` over built `drawn` lines
+/// (`src/others_cache.rs::held_bytes`). Estimate: drawn lines count content length, 0 until built.
 fn bytes_of(document: &CachedDocument) -> usize {
     let text = document.doc.text.capacity().max(document.doc.text.len());
     let index = crate::others_cache::table_bytes(document.doc.line_starts.len());
@@ -370,7 +336,7 @@ fn bytes_of(document: &CachedDocument) -> usize {
     crate::others_cache::held_bytes(text, index, drawn)
 }
 
-/// What the parsed documents are holding between them, in bytes (see `others_cache::trim`).
+/// Sum of `bytes_of` over `DOCUMENTS::iter_mru` (`0` on poisoned lock); read by `src/others_cache.rs::trim`.
 pub(crate) fn document_bytes_held() -> usize {
     DOCUMENTS
         .lock()
@@ -383,11 +349,9 @@ pub(crate) fn document_bytes_held() -> usize {
         .unwrap_or(0)
 }
 
-/// Give the least recently used document back, answering what it freed.
-///
-/// A document a window is *drawing* is not this cache's to end: what the window holds is an `Arc`
-/// of it, so the entry goes and the picture stays, and the bytes freed are the ones this cache was
-/// counting.
+/// Pop the LRU document from `DOCUMENTS`, returning its estimated bytes (`bytes_of`); `None` when
+/// empty or poisoned. CONTRACT: only the cache entry is removed; a page holding an `Arc` keeps it
+/// alive, so the figure returned is what the cache charged, not necessarily memory freed now.
 pub(crate) fn drop_the_oldest_document() -> Option<usize> {
     let mut cache = DOCUMENTS.lock().ok()?;
     let (_, document) = cache.pop_lru()?;
@@ -395,9 +359,9 @@ pub(crate) fn drop_the_oldest_document() -> Option<usize> {
     Some(bytes_of(&document))
 }
 
-/// Empty the parsed documents, and the listing texts and highlighter progress beside them, which
-/// is what the away timer asks for once nobody is at the keyboard to hover a page (see
-/// `app::away_flush`).
+/// Clear `DOCUMENTS`, then listing texts and this thread's `SYNTAX_PROGRESS`
+/// (`clear_document_workspace`; existing `Arc<CachedDocument>` holders unaffected). Called by
+/// `src/others_cache.rs::flush` from `src/app/away_flush.rs::flush_the_caches` and pin detach.
 pub(crate) fn clear_documents() {
     if let Ok(mut cache) = DOCUMENTS.lock() {
         cache.clear();
@@ -405,13 +369,14 @@ pub(crate) fn clear_documents() {
     clear_document_workspace();
 }
 
-/// Give back the listing texts and the highlighter progress kept beside the parsed documents,
-/// on this thread's own copy of the highlighter progress.
+/// Clear `LISTING_TEXTS` and this thread's `SYNTAX_PROGRESS` (`try_borrow_mut`, so a borrowed cell
+/// is left intact).
 ///
-/// What is cleared is what nobody is looking at: an archive listing's text is small and a
-/// highlighter position is what saves a re-parse of a long file, but neither is bounded by a
-/// budget and both would otherwise stay for the rest of the run. The away flush and an idle
-/// `TrimCaches` ask for this (see `app::away_flush` and `trim_caches`).
+/// Callers: `clear_documents` (`src/others_cache.rs::flush` from `src/app/away_flush.rs::flush_the_caches`
+/// and `src/ui/preview_window/pin_detach.rs::detach_the_pinned_window`) and idle release
+/// (`src/ui/preview_window.rs::clear_idle_caches` from `src/ui/preview_window/requests.rs::trim_caches`).
+/// Listing texts are byte-budgeted (`others_cache_mb`) and capped at 16; syntax progress is only
+/// capped per thread (`SYNTAX_PROGRESS_MAX_ENTRIES`) and cleared only on the calling thread.
 pub(crate) fn clear_document_workspace() {
     if let Ok(mut texts) = LISTING_TEXTS.lock() {
         texts.clear();
@@ -424,17 +389,17 @@ pub(crate) fn clear_document_workspace() {
     });
 }
 
-/// Syntax definitions from syntect plus the ones it does not bundle, built once
-/// on the first text hover. Individual syntaxes are still parsed lazily.
+/// All TextMate syntaxes: syntect defaults + `two-face` extras (`extra_no_newlines`), built once on
+/// first use (`Lazy` deserializes the dump); syntect lazy-loads contexts (`LazyContexts`) on use.
 pub(super) static SYNTAXES: Lazy<SyntaxSet> = Lazy::new(two_face::syntax::extra_no_newlines);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum LineBlock {
     #[default]
     Plain,
-    /// A line of a fenced or indented code block.
+    /// Fenced/indented code block line (Markdown `end_code_block`); painted with the code band.
     Code,
-    /// A line inside a block quote.
+    /// Block quote line (Markdown `quote_depth > 0`); painted with the quote bar.
     Quote,
 }
 
@@ -442,7 +407,7 @@ pub(super) enum LineBlock {
 pub(super) struct DocLine {
     pub(super) spans: Vec<Span>,
     pub(super) block: LineBlock,
-    /// Extra left indent, in characters, for nested lists and quotes.
+    /// Extra left indent in characters for nested Markdown lists/quotes (`TextMetrics::indent` * advance).
     pub(super) indent: u8,
 }
 
@@ -452,7 +417,7 @@ pub(super) struct Span {
     pub(super) style: TextStyle,
 }
 
-/// The bytes the listing texts are holding between them, in bytes (see `others_cache::trim`).
+/// Sum of `capacity().max(len())` over `LISTING_TEXTS::iter_mru` (`0` on poison); read by `src/others_cache.rs::trim`.
 pub(crate) fn listing_texts_bytes_held() -> usize {
     LISTING_TEXTS
         .lock()
@@ -465,7 +430,7 @@ pub(crate) fn listing_texts_bytes_held() -> usize {
         .unwrap_or(0)
 }
 
-/// Give the least recently used listing text back, answering what it freed.
+/// Pop the LRU listing text, returning its estimated bytes `capacity().max(len())`; `None` if empty/poisoned.
 pub(crate) fn drop_the_oldest_listing_text() -> Option<usize> {
     let mut texts = LISTING_TEXTS.lock().ok()?;
     let (_, text) = texts.pop_lru()?;
@@ -473,8 +438,12 @@ pub(crate) fn drop_the_oldest_listing_text() -> Option<usize> {
     Some(text.capacity().max(text.len()))
 }
 
-/// The parsed document for `path`, from the cache when the file, its mode and
-/// its theme are unchanged.
+/// The parsed document for `path`, cached in `DOCUMENTS` by `DocKey`.
+///
+/// CONTRACT: always stats `path` first (`None` if metadata fails) and, on success, counts
+/// `DOCUMENT_STATS` under `#[cfg(test)]`; a hit returns the cached `Arc`, a miss builds via
+/// `listing_text_for` (registered listing) or `build_document` (`None` not cached), inserts, then
+/// runs `src/others_cache.rs::trim`.
 pub(super) fn document(path: &Path, options: TextPreviewOptions) -> Option<Arc<CachedDocument>> {
     let metadata = std::fs::metadata(path).ok()?;
     #[cfg(test)]
@@ -499,9 +468,8 @@ pub(super) fn document(path: &Path, options: TextPreviewOptions) -> Option<Arc<C
 
     let document = Arc::new(CachedDocument {
         key: key.clone(),
-        // A registered listing is this path's document where it has one, ahead of the
-        // file: the archive's bytes are a container, and its listing is the text (see
-        // `register_listing_text`).
+        // Registered listing takes precedence over reading `path` as a file: archive bytes are a
+        // container, the listing text is the document (see `register_listing_text`).
         doc: match listing_text_for(path, key.modified, key.len) {
             Some(text) => TextDoc::listing((*text).clone()),
             None => build_document(path, options)?,
@@ -514,24 +482,22 @@ pub(super) fn document(path: &Path, options: TextPreviewOptions) -> Option<Arc<C
         cache.insert(key, Arc::clone(&document));
     }
 
-    // And what is over the budget the tray names goes now rather than at the next parse that
-    // happens to pass through here (see `others_cache::trim`).
+    // Byte-budget trim runs after every fresh insert, not at the next parse (see
+    // `src/others_cache.rs::trim`).
     crate::others_cache::trim();
 
     Some(document)
 }
 
-/// Lines a copy styles at once. A selection can span a whole document, and styling that in one
-/// window is every line of it held at once: the walk is taken a window at a time, and the windows
-/// it leaves are the ones a scroll already keeps.
+/// Window size used by `walk_drawn_lines` (copy, `find_all`, rendered-Markdown `drawn_text`);
+/// keeps each `styled_window` request bounded and cached in `WindowCache`.
 const COPY_WINDOW_LINES: usize = 512;
 
-/// Walk the drawn lines of `[first, last]` in windows, handing each line's own text to `visit`
-/// until it answers false.
-///
-/// What a line is drawn as is not always what the file holds — a rendered Markdown document has
-/// lines the file does not — so both the copy and the search are read from here, the way the frame
-/// itself is (see `styled_window`).
+/// Walk drawn lines `first..=last` in `COPY_WINDOW_LINES` chunks, passing each line's concatenated
+/// span text to `visit`, stopping on `false`.
+/// CONTRACT: inclusive bounds, no-op when `first > last`; returns early on `styled_window` or
+/// `window.line` `None`; uses `styled_window`, so rendered Markdown is walked as rendered. Serves
+/// `drawn_text`, and via `drawn_lines_held` the copy `text_of` and searches `find_next`/`find_all`.
 fn walk_drawn_lines(
     document: &CachedDocument,
     theme: &LoadedTheme,
@@ -563,22 +529,13 @@ fn walk_drawn_lines(
     }
 }
 
-/// A place in a document a caret can be: a document line and a character of that line, which is
-/// the shape `Selection`'s two ends already have. Named here because a caret move is a question
-/// about the document rather than about the frame, and the page that asks it has a selection to
-/// keep in step with the answer.
+/// Caret position `(document_line, char_column)`; same shape as `Selection::anchor`/`caret`.
+/// UNIT: 0-based line into drawn lines; 0-based char index in the line (not bytes, not wrapped rows).
 pub type Place = (usize, usize);
 
-/// Every drawn line of `path`, as it is drawn: what a caret move is measured against, because a
-/// line too long for the box is one document line however many rows it takes, and a move that
-/// counted rows would be a move through text the document does not have — and what a search reads,
-/// because a query is found where the frame draws it (see `find_all`).
-///
-/// It is built once per document and kept (`CachedDocument::drawn_text`), because the two things that
-/// ask for it ask constantly: a caret is moved a key at a time and a query is searched a character at
-/// a time, and styling a document for either would be a page of text through the highlighter per
-/// keystroke. A handle rather than the lines themselves, so the caller that only reads them pays
-/// nothing to ask.
+/// Test-only drawn lines of `path` (`document` + `CachedDocument::drawn_text`; production uses
+/// `drawn_lines_held`, which skips the stat).
+/// WHY: caret/search read document lines (not wrapped rows), built once in `CachedDocument::drawn`.
 #[cfg(test)]
 pub fn drawn_lines(path: &Path, options: TextPreviewOptions) -> Arc<Vec<String>> {
     match document(path, options) {
@@ -587,34 +544,23 @@ pub fn drawn_lines(path: &Path, options: TextPreviewOptions) -> Arc<Vec<String>>
     }
 }
 
-/// How many times a document has been looked for on the disk, which is the one cost a key press on
-/// a page already on screen must not pay (see `document_held`).
-///
-/// Counted rather than measured because the count is what a test can assert: a move that reads the
-/// lines of the page's own document has no business asking the file system whether the file is
-/// still the one it read, and the difference between a page that asks and one that does not is a
-/// number that does not depend on how fast the disk is.
+/// Count of successful `std::fs::metadata` calls in `document`, for
+/// `src/ui/preview_window/tests/text_page_presses.rs::a_warm_caret_move_reads_nothing_from_the_disk`
+/// (deterministic count instead of timing; see `document_held`).
 #[cfg(test)]
 static DOCUMENT_STATS: AtomicU64 = AtomicU64::new(0);
 
-/// The number of times the disk has been asked about a document (see `DOCUMENT_STATS`).
+/// Number of successful document stats counted by `DOCUMENT_STATS` (test-only).
 #[cfg(test)]
 pub(crate) fn document_stat_count() -> u64 {
     DOCUMENT_STATS.load(Ordering::Relaxed)
 }
 
-/// The document `path` was last read as, without asking the disk whether it has changed since.
-///
-/// **A page on screen already has its document in hand**: it was read to draw the page, and every
-/// question a reader asks of that page — a caret moved a line, a search typed a character, a
-/// selection copied — is a question about the document as it is drawn. Asking the file system first
-/// was a stat per key press, and a held arrow is a press every repeat: a trip out of the process for
-/// an answer the cache already holds. A file that changes under a page is noticed the next time a
-/// page is *put up*, which is where `document`'s stat is paid and where a stale document would
-/// first be seen (see `render_scrolled` and `drawn_lines_held`).
-///
-/// The key is the path, the mode and the theme — everything that makes it a different document —
-/// and not the file's size or time, which are what the stat was for.
+/// Most recently used cached document matching `(path, theme, theme_generation, markdown_mode)`
+/// without filesystem access; `None` if none matches or the lock is poisoned.
+/// CONTRACT: ignores `modified`/`len`, so an edited file under a live page keeps its old document
+/// until the next page put-up goes through `document`; the `iter_mru` scan leaves recency unchanged.
+/// WHY: caret/copy/search on a page already on screen skip a stat per key press/repeat.
 pub(super) fn document_held(
     path: &Path,
     options: TextPreviewOptions,
@@ -637,9 +583,8 @@ pub(super) fn document_held(
     found
 }
 
-/// Lines the page is drawn from, read of the document the page was drawn from rather than of the
-/// disk (see `document_held`). The stat is paid only where the cache holds nothing, which is a page
-/// that has not been drawn yet rather than one a reader is moving through.
+/// Drawn lines for a page on screen: `document_held` (no stat), falling back to `document` (stats)
+/// only when the cache has no match, then `CachedDocument::drawn_text`; empty when no document.
 pub fn drawn_lines_held(path: &Path, options: TextPreviewOptions) -> Arc<Vec<String>> {
     match document_held(path, options).or_else(|| document(path, options)) {
         Some(document) => document.drawn_text(options),
@@ -647,17 +592,13 @@ pub fn drawn_lines_held(path: &Path, options: TextPreviewOptions) -> Arc<Vec<Str
     }
 }
 
-/// What a selection takes out of the document of `path`: the lines it covers as they are drawn,
-/// the two ends cut to the characters it names, joined the way Windows joins lines.
+/// Copy text of `selection` in `path`'s document: selected drawn lines sliced by char range and
+/// joined with `\r\n` (Windows line breaks).
 ///
-/// It is read of the document rather than of the frame that is showing it, which is what makes a
-/// copy the text itself: a line too long for the box is copied whole and unbroken, a selection
-/// reaching past the frame reaches past it here too, and a rendered Markdown document gives the
-/// text it was rendered to rather than the source it was rendered from (see `Selection`).
-///
-/// `shortcut:` a copy slices the lines the page is drawn from, so it is the text a document already
-/// holds rather than a second read of it; upgrade only if a copy is ever asked to span a document
-/// further than a page can scroll (see `drawn_lines` and `MAX_DOC_LINES`).
+/// CONTRACT: `None` when drawn lines are empty; `Selection` line/char indices are clamped by
+/// `text_of_lines`; reads `drawn_lines_held`, not frame rows, so wrapped lines copy unbroken and
+/// rendered Markdown copies rendered text. `shortcut:` slices cached lines (up to `MAX_DOC_LINES`);
+/// upgrade if copy must span further (`CachedDocument::drawn_text`).
 pub fn text_of(path: &Path, options: TextPreviewOptions, selection: Selection) -> Option<String> {
     let lines = drawn_lines_held(path, options);
     if lines.is_empty() {
@@ -667,16 +608,17 @@ pub fn text_of(path: &Path, options: TextPreviewOptions, selection: Selection) -
     Some(text_of_lines(&lines, selection))
 }
 
-/// The lines `selection` covers, taken from the lines the page is drawn from rather than styled
-/// again: a copy is a reader asking for text they can already see (see `drawn_lines`).
+/// Slice `selection` out of `lines` in reading order (`Selection::ordered`) and join with `\r\n`.
+/// CONTRACT: char indices, not bytes; `start_line` clamped to last; empty `lines` yields `""`;
+/// `end_line > last` becomes `(last, usize::MAX)` (line selection end; see
+/// `src/text/text_preview/frame.rs::line_in`).
 fn text_of_lines(lines: &[String], selection: Selection) -> String {
     let ((start_line, start_char), (end_line, end_char)) = selection.ordered();
     let last = lines.len().saturating_sub(1);
     let start_line = start_line.min(last);
-    // A selection that ends past the last line takes to the end of it. What ends a line selection
-    // is the break at the end of the line, and a file whose last line has no break after it has
-    // nowhere for a selection of that line to end but the end of the text it does have (see
-    // `line_in`).
+    // End past the last line -> run to the end of the last line (a
+    // `src/text/text_preview/frame.rs::line_in` selection ends at `(line + 1, 0)`, which the last
+    // line cannot express).
     let (end_line, end_char) = if end_line > last {
         (last, usize::MAX)
     } else {
@@ -705,17 +647,14 @@ fn text_of_lines(lines: &[String], selection: Selection) -> String {
     taken.join("\r\n")
 }
 
-/// Where the next occurrence of what `selection` names is, as a selection of its own: the line it
-/// was found on and the characters it covers, or nothing where the document holds no other one.
+/// Next occurrence of the selection's text after the selection, wrapping around the document;
+/// `None` if there is no other occurrence or the drawn lines are empty.
 ///
-/// The document is searched from just after the selection to its own end and then from its
-/// beginning back to where the search started, so a word with one occurrence in it is found once
-/// rather than for ever, and nothing behind the selection is stepped over.
-///
-/// `shortcut:` what is searched for is the first line of the selection, so a range spanning several
-/// lines is searched for by the line it starts on — which is what a double press takes, and what a
-/// reader has when they ask. The search is exact and case-sensitive; upgrade when a case-blind or a
-/// wrapped search is asked for.
+/// CONTRACT: needle = chars of the selection's first line from `start_char` to line end (whole
+/// selected text only for a single-line selection); empty needle -> `None`. Pass 1 searches
+/// `start_line` from `start_char + needle.len()` to the end; pass 2 searches lines 0..=`start_line`
+/// up to `start_char`, skipping the selected occurrence. Exact case-sensitive char match, no case
+/// folding/word boundaries (contrast `find_all`), single-line needle only.
 pub fn find_next(
     path: &Path,
     options: TextPreviewOptions,
@@ -744,13 +683,11 @@ pub fn find_next(
         return None;
     }
 
-    // The character the search picks the document up at: just past the occurrence the selection
-    // already names, so a wrap around the start line does not find it a second time.
+    // Resume char just past the selected occurrence, so the wrap pass does not return it again.
     let resumed_at = start_char + needle.len();
 
-    // The document is read in two passes over lines already in hand — from just past the selection
-    // to its end, and then from its beginning back to where the search started — because styling a
-    // document again to read its text is the cost the lines are kept to avoid (see `drawn_lines`).
+    // Two cached-line passes (no restyle): [start_line..=end] from `resumed_at`, then
+    // [0..=start_line] up to `start_char`.
     let search = |from_line: usize, to_line: usize, resumed: usize, stopped: usize| {
         for index in from_line..=to_line {
             let Some(text) = lines.get(index) else {
@@ -779,26 +716,14 @@ pub fn find_next(
     })
 }
 
-/// Every place `query` is found in the document, in the order the document is read: the line each
-/// occurrence starts on and the characters it covers, left to right and without overlapping.
+/// Every non-overlapping occurrence of `query` in document order (lines top to bottom, left to
+/// right), each a `Selection` over the match's char range.
 ///
-/// It sits beside [`find_next`] rather than in place of it, because the two are asked different
-/// questions: that one takes what is selected as its needle and answers where the *next* occurrence
-/// is, walking on past the one the selection names, while a find bar is asked to colour every place
-/// at once and to say how many of them there are. Both read the drawn lines the frame is drawn
-/// from, so a rendered Markdown document is searched as it is rendered rather than as it was
-/// written (see `walk_drawn_lines`).
-///
-/// `case_sensitive` and `whole_word` are the bar's two switches: a case-blind search compares the
-/// characters' own lower-case forms, and a whole-word one takes a match whose first character is a
-/// word character only where no word character stands before it, and one whose last is a word
-/// character only where no word character stands after it. A query that begins or ends with
-/// punctuation therefore has no boundary to meet at that end, which is what lets a search for
-/// `->` find it inside `a->b` — the punctuation is what the query is.
-///
-/// **A needle that spans a wrapped line is not found**, which is the same limit [`find_next`] has
-/// and for the same reason: the lines are searched one at a time, and a wrapped line is still one
-/// line of the document however many of the frame's rows it takes.
+/// CONTRACT: empty `query` -> empty vec; each drawn line searched independently (rendered Markdown
+/// searched as rendered), so a query containing a newline or spanning two lines never matches while
+/// a long line wrapped into frame rows is one string. `case_sensitive` uses `same_character`;
+/// `whole_word` adds `word_boundaries_hold` (line edges count as non-word). Advances by
+/// `needle.len()` so matches never overlap (`aaaa` has two `aa`). Does not wrap (contrast `find_next`).
 pub fn find_all(
     path: &Path,
     options: TextPreviewOptions,
@@ -832,8 +757,8 @@ pub fn find_all(
     found
 }
 
-/// Where `needle` next sits in one drawn line at or after `from`, as the character it starts at,
-/// under the two switches a find bar carries (see [`find_all`]).
+/// First char index `at >= from` where `needle` matches in `characters`, or `None` when the needle
+/// is empty, longer than the line, or `from > len - needle.len()`. Char indices, not bytes.
 fn find_in_line(
     characters: &[char],
     from: usize,
@@ -856,10 +781,9 @@ fn find_in_line(
     })
 }
 
-/// Whether a match at `at` meets the word boundaries a whole-word search asks for: a query that
-/// begins with a word character has to be preceded by one that is not a word character, and one
-/// that ends with a word character has to be followed by one that is not. Punctuation at either
-/// end of the query asks for nothing at that end (see [`find_all`]).
+/// Whole-word match check at `at`: a word-char first/last needle char (`is_word_character`) must not
+/// be adjacent to another word char; punctuation ends impose no boundary; line edges count as
+/// non-word. Requires non-empty `needle` (callers guarantee via `find_in_line`).
 fn word_boundaries_hold(characters: &[char], at: usize, needle: &[char]) -> bool {
     let last = needle.len() - 1;
     let starts_a_word = is_word_character(needle[0]);
@@ -875,15 +799,14 @@ fn word_boundaries_hold(characters: &[char], at: usize, needle: &[char]) -> bool
     (!starts_a_word || !before_is_a_word) && (!ends_a_word || !after_is_a_word)
 }
 
-/// Whether two characters are the same one to a search: the character itself, or the same character
-/// in another case where the search is not to mind case. A character whose lower-case form is more
-/// than one character is compared as the whole of that form, so a search never matches half of one
-/// character's case folding.
+/// `found == wanted`, or equal Unicode `to_lowercase()` iterators when `!case_sensitive`.
+/// GOTCHA: whole lowercase forms compared; a multi-char lowercase never matches a single other char.
 fn same_character(found: char, wanted: char, case_sensitive: bool) -> bool {
     found == wanted || (!case_sensitive && found.to_lowercase().eq(wanted.to_lowercase()))
 }
 
-/// Where `needle` sits in one drawn line, between the two character bounds, if it does.
+/// First char index of `needle` in `text` within char bounds `[from, to)` (clamped; `to >= from`).
+/// CONTRACT: `needle` non-empty (`slice::windows(0)` panics; `find_next` guards); char indices, not bytes.
 fn find_in(text: &str, from: usize, to: usize, needle: &[char]) -> Option<usize> {
     let characters: Vec<char> = text.chars().collect();
     let from = from.min(characters.len());
@@ -895,11 +818,16 @@ fn find_in(text: &str, from: usize, to: usize, needle: &[char]) -> Option<usize>
         .map(|at| from + at)
 }
 
-/// Styled lines covering `[first, first + count)` of the document, built on
-/// demand and kept for the next preview in the same place.
+/// Styled lines covering `[first, first + count)`, built on demand and cached in
+/// `document.windows` (`WindowCache`, FIFO cap `WINDOW_CACHE_MAX_ENTRIES`).
 ///
-/// The returned window may be wider than what was asked for; callers index it by
-/// absolute line number through [`TextWindow::line`].
+/// CONTRACT: `count` clamped to `total_lines().saturating_sub(first)`; `count == 0` returns an
+/// uncached empty window; a cached window satisfying `covers(first, count)` returns as-is (may
+/// start earlier/wider); else the producer builds `[first, first + count)` and pushes it. Index by
+/// absolute document line via [`TextWindow::line`]; `None` on poisoned `windows` mutex.
+/// ORDER: `windows` mutex held during producer run (serializes measure/paint).
+/// GOTCHA: FIFO eviction (`remove(0)`), hits do not reorder; rendered Markdown may return fewer
+/// lines than requested (`MarkdownBuilder::finish` drops trailing blanks).
 pub(super) fn styled_window(
     key: &DocKey,
     document: &CachedDocument,
@@ -907,9 +835,7 @@ pub(super) fn styled_window(
     first: usize,
     count: usize,
 ) -> Option<Arc<TextWindow>> {
-    // A window is only ever as long as the document is: what the parser can produce past its
-    // last line is nothing, and a request kept at its own length is a window the table can
-    // never answer for (see `covers`).
+    // Clamp count to document end, else the window can never satisfy `covers` for this request.
     let count = count.min(document.doc.total_lines().saturating_sub(first));
 
     if count == 0 {
@@ -936,8 +862,7 @@ pub(super) fn styled_window(
             window_highlighted(&document.doc, key, syntax, theme, first, last)
         }
         Producer::Markdown => window_markdown(&document.doc, theme, first, last),
-        // A line of plain text or ANSI art is styled on its own, so only the
-        // window's own lines are touched.
+        // Plain/Listing/Ansi style each line independently; only requested lines are built.
         Producer::Plain => window_plain(&document.doc, theme, first, last),
         Producer::Listing => window_listing(&document.doc, theme, first, last),
         Producer::Ansi => window_ansi(&document.doc, theme, first, last),
@@ -952,6 +877,13 @@ pub(super) fn styled_window(
     Some(window)
 }
 
+/// Build a `TextDoc` for `path`: `super::source::read_source` (`None`/whitespace-only -> `None`),
+/// then producer by extension/options.
+/// ORDER: `rtf` -> `Plain` (`strip_rtf` joined `\n`); Markdown + `MarkdownMode::Rendered` ->
+/// `Markdown` with `rendered_lines = rendered_line_count(..)` (`None` if theme load fails);
+/// `wants_ansi` -> `Ansi`; else `Highlighted` via `SYNTAXES.find_syntax_for_file(path)` fallback
+/// `find_syntax_plain_text`. GOTCHA: `find_syntax_for_file` re-opens `path` to sniff line 1 when the
+/// name/extension matches no syntax. Registered listings never reach here.
 fn build_document(path: &Path, options: TextPreviewOptions) -> Option<TextDoc> {
     let source = read_source(path)?;
     if source.text.trim().is_empty() {
@@ -960,8 +892,7 @@ fn build_document(path: &Path, options: TextPreviewOptions) -> Option<TextDoc> {
 
     let extension = extension_of(path);
 
-    // An RTF is markup, not text: it is reduced to the text it carries once, and
-    // from there it is an ordinary plain document.
+    // RTF is markup: reduce to its text once, then treat as plain text.
     if extension == "rtf" {
         let stripped = strip_rtf(&source.text).join("\n");
         return Some(TextDoc {
@@ -982,17 +913,13 @@ fn build_document(path: &Path, options: TextPreviewOptions) -> Option<TextDoc> {
             read_truncated: source.truncated,
         };
 
-        // The walk that renders a document is also the only thing that can say
-        // how many lines it draws, so it is run once here, before anything asks
-        // to scroll: a scroll position past that count would be a frame with
-        // nothing in it.
+        // Only the walk can count rendered lines; compute now so scroll bounds/scrollbar are ready.
         let theme = text_theme::loaded(options.theme)?;
         document.rendered_lines = Some(rendered_line_count(&document, theme));
         return Some(document);
     }
 
-    // NFO files carry ANSI color codes around plain text, so they are built from
-    // their own escapes rather than from a syntax definition.
+    // ANSI-art extensions (`wants_ansi`) carry SGR escapes; parse per line, not via a grammar.
     if wants_ansi(&extension) {
         return Some(TextDoc {
             line_starts: line_starts(&source.text),
@@ -1019,8 +946,8 @@ fn build_document(path: &Path, options: TextPreviewOptions) -> Option<TextDoc> {
     })
 }
 
-/// The byte offset every line starts at. One pass over the text, no parsing: this
-/// is what a preview uses to know how much there is without coloring any of it.
+/// Byte offsets of line starts: begins with `0`; each `\n` not at the last byte pushes `offset + 1`,
+/// so a trailing newline adds no empty line. O(n) byte pass; `len()` = document line count.
 fn line_starts(text: &str) -> Vec<usize> {
     let mut starts = vec![0usize];
     for (offset, byte) in text.bytes().enumerate() {
@@ -1031,12 +958,13 @@ fn line_starts(text: &str) -> Vec<usize> {
     starts
 }
 
-/// A window of a source file: the parser runs from wherever it left off — or from
-/// the nearest checkpoint — and only the requested lines are kept.
-///
-/// This is what makes a preview of a large file cheap: nothing past the window is
-/// ever styled, and the state that continues the parse is kept instead of the
-/// lines it produced.
+/// Styled window for `Producer::Highlighted`: resumes from this thread's `SYNTAX_PROGRESS`
+/// frontier (`frontier <= first`) or a checkpoint `<= first`, styles to `last` (exclusive), keeps
+/// lines `>= first`.
+/// CONTRACT: stops at `doc.total_lines()`; checkpoints at multiples of `CHECKPOINT_INTERVAL_LINES`;
+/// after the walk appends them (`remember_checkpoint` FIFO) and advances `frontier`/`frontier_state`
+/// only if `line_index > frontier`. Map cleared wholesale when `len() > SYNTAX_PROGRESS_MAX_ENTRIES`.
+/// GOTCHA: `highlight_line` error yields an empty-span `DocLine`, no fallback style.
 fn window_highlighted(
     doc: &TextDoc,
     key: &DocKey,
@@ -1048,6 +976,7 @@ fn window_highlighted(
     let syntax_set = &*SYNTAXES;
     let (start, highlight_state, parse_state) = SYNTAX_PROGRESS.with(|cell| {
         let mut map = cell.borrow_mut();
+        // GOTCHA: clears the whole map at > cap, not per-entry LRU eviction.
         if map.len() > SYNTAX_PROGRESS_MAX_ENTRIES {
             map.clear();
         }
@@ -1083,8 +1012,7 @@ fn window_highlighted(
         if line_index % CHECKPOINT_INTERVAL_LINES == 0 {
             let (highlight_state, parse_state) = highlighter.state();
             checkpoints.push((line_index, highlight_state.clone(), parse_state.clone()));
-            // Reading the state out consumes the highlighter, so it is rebuilt
-            // from the same state to carry on.
+            // `highlighter.state()` consumes it; rebuild from the cloned state to continue.
             highlighter = HighlightLines::from_state(theme.theme(), highlight_state, parse_state);
         }
     }
@@ -1107,6 +1035,7 @@ fn window_highlighted(
     TextWindow { first, lines }
 }
 
+/// Append `(line, state)` to `progress.checkpoints`, dropping index 0 first at `CHECKPOINT_MAX_ENTRIES`.
 fn remember_checkpoint(
     progress: &mut SyntaxProgress,
     line: usize,
@@ -1121,7 +1050,7 @@ fn remember_checkpoint(
         .push((line, highlight_state, parse_state));
 }
 
-/// Plain lines: one style, and only the window's own lines are built.
+/// Plain window: each line in `first..last.min(total_lines)` is one `source`-scope `BODY_LEVEL` span.
 fn window_plain(doc: &TextDoc, theme: &LoadedTheme, first: usize, last: usize) -> TextWindow {
     let style = text_style(&theme.style_for_scopes(&["source"]), BODY_LEVEL);
     let mut lines = Vec::with_capacity(last.saturating_sub(first));
@@ -1140,14 +1069,12 @@ fn window_plain(doc: &TextDoc, theme: &LoadedTheme, first: usize, last: usize) -
     TextWindow { first, lines }
 }
 
-/// A listing's lines: the words in the text style, and the icon glyph a row stands on
-/// in the icon face, muted as the hover's card sets it.
-///
-/// The glyph is the first character of the line that is not a space — the indent before
-/// it is the tree's, and the two spaces after it are the copy's — where that character is
-/// one of the icon font's own code points. A listing registered on a machine with no icon
-/// face carries no glyphs to set (see `listing_text`), and a line with none is a plain
-/// line, styled as `window_plain` styles it.
+/// Listing window: `listing_spans` per line into indent (base), optional PUA icon glyph (icon face,
+/// foreground blended 0.45 toward background like the archive card's `muted`), and remaining name.
+/// CONTRACT: base style = `source` scope at `BODY_LEVEL`; icon face from
+/// `src/text/archive_preview.rs::icon_face()` (`None` -> plain base style); only first non-space char
+/// in `U+E000..=U+F8FF` counts. `src/text/archive_preview.rs::listing_text` emits
+/// `indent + glyph + two spaces + name` only when `icon_face()` is `Some`.
 fn window_listing(doc: &TextDoc, theme: &LoadedTheme, first: usize, last: usize) -> TextWindow {
     let base = text_style(&theme.style_for_scopes(&["source"]), BODY_LEVEL);
     let mut glyph = base;
@@ -1168,8 +1095,8 @@ fn window_listing(doc: &TextDoc, theme: &LoadedTheme, first: usize, last: usize)
     TextWindow { first, lines }
 }
 
-/// One listing line as spans: its indent in the text style, its glyph in the icon
-/// style where it has one, and the rest of its words in the text style again.
+/// Split one listing line into leading-space (base), PUA glyph (glyph style, `U+E000..=U+F8FF`),
+/// and remainder (base) spans; one base span when all spaces or first non-space char is outside PUA.
 fn listing_spans(text: &str, base: TextStyle, glyph: TextStyle) -> Vec<Span> {
     let plain = |text: &str| {
         vec![Span {
@@ -1208,7 +1135,8 @@ fn listing_spans(text: &str, base: TextStyle, glyph: TextStyle) -> Vec<Span> {
     spans
 }
 
-/// ANSI art: the escapes are consumed per line, so the window is self-contained.
+/// ANSI window: each line in `first..last.min(total_lines)` parsed fresh from base style by
+/// `src/text/text_preview/source.rs::push_ansi_spans` (`AnsiPalette::new(theme)`); SGR does not carry lines.
 fn window_ansi(doc: &TextDoc, theme: &LoadedTheme, first: usize, last: usize) -> TextWindow {
     let palette = AnsiPalette::new(theme);
     let base = text_style(&theme.style_for_scopes(&["source"]), BODY_LEVEL);
@@ -1227,8 +1155,8 @@ fn window_ansi(doc: &TextDoc, theme: &LoadedTheme, first: usize, last: usize) ->
     TextWindow { first, lines }
 }
 
-/// One line through syntect. A grammar that cannot handle the line still shows
-/// it, in the theme's plain color, rather than dropping it.
+/// Highlight one line via syntect (empty-text regions dropped; styles mapped by `text_style(.., BODY_LEVEL)`).
+/// CONTRACT: syntect error -> empty `Vec<Span>` (empty `DocLine`, no plain-style fallback).
 pub(super) fn highlight_line(
     highlighter: &mut HighlightLines<'_>,
     line: &str,
@@ -1248,16 +1176,18 @@ pub(super) fn highlight_line(
         .collect()
 }
 
+/// Markdown extensions that take `Producer::Markdown` when `markdown_mode` is `Rendered`.
 fn is_markdown_extension(extension: &str) -> bool {
     matches!(extension, "md" | "markdown" | "mkd" | "mdown" | "mdx")
 }
 
+/// ANSI-art extensions (`nfo`, `ans`, `asc`, `diz`); `super::source::legacy_encoding` maps them to
+/// `Cp437`, `build_document` to `Producer::Ansi`.
 pub(super) fn wants_ansi(extension: &str) -> bool {
     matches!(extension, "nfo" | "ans" | "asc" | "diz")
 }
 
-/// The extension `path` is previewed by, lowercased so `.MD` and `.md` are one
-/// extension to every rule that reads it.
+/// Lowercased extension without dot (`""` if absent/non-UTF-8); used case-insensitively everywhere.
 pub(super) fn extension_of(path: &Path) -> String {
     path.extension()
         .and_then(|ext| ext.to_str())

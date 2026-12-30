@@ -1,11 +1,9 @@
-//! The frame API: the options a preview is built with, the scrollbar it draws,
-//! and the painted lines a pointer or a selection is measured against.
+//! Frame API: preview options, the scrollbar, and the painted lines a pointer or selection is
+//! measured against.
 //!
-//! `measure` and `render_scrolled` are the two calls the rest of the app makes:
-//! the first answers "how big is this preview?" before anything is painted, the
-//! second lays the same document out for the box the layout settled on and fills
-//! it. What is underneath them — the document ([`super::document`]) and the box
-//! it is laid out in ([`super::layout`]) — is asked for here, not owned.
+//! Entry points: `measure` reports the size a preview wants before anything is painted;
+//! `render_scrolled` and `render_scrolled_held` lay the document out for the settled box and paint
+//! it. Document parsing lives in [`super::document`], layout and painting in [`super::layout`].
 
 use super::document::{document, document_held};
 use super::layout::{layout, paint, scrollbar_geometry};
@@ -17,56 +15,58 @@ use std::sync::Arc;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
 
-/// The options a preview is built with. They are passed in rather than read from
-/// the configuration inside this module so the cache key and the caller's intent
-/// cannot drift apart.
+/// Options one preview is built with; passed in rather than read from config inside this module so
+/// one page's measure and paint share them, and `DocKey` (`src/text/text_preview/document.rs`) takes
+/// its identity fields (`theme`, `markdown_mode`) from the same values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextPreviewOptions {
     pub theme: TextTheme,
     pub markdown_mode: MarkdownMode,
-    /// Font scale as a percentage of the default text size, in turn a share of the
-    /// display's screen height (see `TextMetrics::for_screen_height`). It sizes the
-    /// glyphs, the line spacing and the page margin together, and it is deliberately
-    /// not part of what a parsed document is cached by: the same styled lines are
-    /// drawn at any size.
+    /// Font scale percent layered on the display's height share: `TextMetrics::for_screen_height`
+    /// scales glyphs, line spacing and padding together by
+    /// `screen_height / TEXT_FONT_REFERENCE_HEIGHT * percent / 100`.
+    /// UNIT: percent; raw config value, sanitized by `sanitize_text_font_scale_percent` (`0` ->
+    /// `125`, else `1..=1000`).
+    /// Deliberately not in `DocKey`: styled lines are size-independent, only layout changes.
     pub font_scale_percent: u32,
-    /// Whether the preview is more than something to look at: it scrolls when the
-    /// document is longer than the frame, its text can be selected and copied, and
-    /// it keeps the room the scrollbar needs. With it off a frame is a frame: the
-    /// text a box cannot hold is said in a line, and nothing responds to a pointer.
-    /// It is not one of the configuration's answers — a preview is built with it
-    /// when it is pinned, and without it otherwise (see `current_text_options`).
+    /// Whether the preview is a working page rather than a look: it scrolls when `scrollable_lines`
+    /// exceeds `visible_lines`, keeps a line-number gutter and, when it scrolls, the scrollbar's
+    /// room, and its text is selectable and copyable (`TextPreviewState` is built only when
+    /// `full_mode`; see `src/ui/preview_window/load.rs::painted_text_media`).
+    /// With it off there is no scrollbar, no gutter and no pointer response, and text the box cannot
+    /// hold is reported by a bottom note (`src/text/text_preview/layout.rs::layout`).
+    /// Not a config value: pinned -> `true`, hover -> `false` (`current_text_options`).
     pub full_mode: bool,
 }
 
-/// A vertical scrollbar inside a frame, in frame coordinates: the groove it runs
-/// in and the thumb that shows where the preview is.
+/// Vertical scrollbar inside a frame, in frame coordinates: `track` is the groove and `thumb` the
+/// visible share. Both are `(left, top, right, bottom)` in pixels (`scrollbar_geometry`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollBar {
     pub track: (i32, i32, i32, i32),
     pub thumb: (i32, i32, i32, i32),
 }
 
-/// One run of text as it was painted, with where it landed. The frame keeps these
-/// so that a point on the preview can be turned back into a place in the text, and
-/// so that a selection has something to be measured against and copied from.
+/// One painted run of text: where it landed and the characters it shows. Kept on `FrameLine` so a
+/// point maps back to a document place (`point_in_line`, `word_in`) and two frames' rows can be
+/// compared (`the_same_runs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameRun {
     /// Left edge, in frame coordinates.
     pub x: i32,
     pub width: i32,
-    /// The characters the run shows, which is what a selection counts in.
+    /// Characters the run shows; selection and word counts are measured in these.
     pub text: String,
-    /// The width of each of those characters where one number a character does not say it: a run
-    /// holding a Chinese glyph is drawn out of the font the system links in, at a width of its own,
-    /// and a caret, a press and a selection's wash over it are placed from these rather than from an
-    /// even split of `width` (see `x_within_line`). It is nothing for a run that is one cell a
-    /// character, which is every run of a fixed-pitch face's own glyphs.
+    /// Per-character advance widths when one width per character does not describe the run:
+    /// `Some` for a run with non-ASCII text whose advances GDI measured (fallback-face glyphs such as
+    /// CJK can have widths of their own), `None` for ASCII-only runs (fast path) or failed
+    /// measurement. `cell_edge` places a caret, press and selection wash from these instead of an
+    /// even split of `width` (see `x_within_line`).
     pub advances: Option<std::sync::Arc<[i32]>>,
 }
 
 impl FrameRun {
-    /// The left edge of character `offset` of this run, in frame coordinates.
+    /// Left edge of character `offset` of this run, in frame coordinates (see `cell_edge`).
     fn edge(&self, offset: usize) -> i32 {
         super::layout::cell_edge(
             self.x,
@@ -78,31 +78,30 @@ impl FrameRun {
     }
 }
 
-/// One painted line, in frame coordinates.
+/// One painted line (a wrapped row), in frame coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameLine {
     pub top: i32,
     pub height: i32,
     pub runs: Vec<FrameRun>,
-    /// Left edge of the column this line's text is drawn in: where the line's own text begins, past
-    /// the gutter the page keeps for its numbers and past the indent the line carries. It is where a
-    /// place on a line with no run to measure stands, which is what a caret at the start of an empty
-    /// line is (see `x_within_line`).
+    /// Left edge of the column this row's text starts in: past the gutter and past the line's own
+    /// indent (`src/text/text_preview/layout.rs::text_left`). Where a place with no run to measure
+    /// stands, e.g. a caret at the start of an empty line (see `x_within_line`).
     pub left: i32,
-    /// The document line this painted line belongs to, and the character of that
-    /// line its first run starts at: what a point on the frame is turned back into,
-    /// and what a selection is measured against (see `Selection`).
+    /// `(document line, character offset)` this row starts at; wrapped rows of one document line
+    /// carry increasing offsets (`wrap_line`). Maps a frame point back to the document (`position_in`,
+    /// `word_in`, `line_in`, `caret_rect`) and keys the row match in `the_shift_of`.
+    /// GOTCHA: the bottom "… N more lines" note row has source `(first_line + emitted, 0)` — the
+    /// next unplaced line, not a painted part (`own_line == false` in layout).
     pub source: (usize, usize),
 }
 
-/// A range of a text preview a reader has selected: where the drag started and
-/// where it is now, both as (document line, character).
+/// A reader's selection in document coordinates: `anchor` where the drag started and `caret` where
+/// it is now, both `(document line, character)` (`UNIT: char offsets, not bytes`).
 ///
-/// The place is the document's own rather than the frame's, which is what makes a
-/// selection outlive the box it was made in: a page drawn again — scrolled, resized,
-/// wrapped at another width — draws the same text somewhere else, and a selection
-/// that named a line of the frame would name whatever moved into that line instead
-/// (see `keep_text_place`).
+/// WHY document places rather than frame rows: a page redrawn (scrolled, resized, rewrapped) draws
+/// the same text elsewhere; `keep_text_place` (`src/ui/preview_window/pin_install.rs`) carries the
+/// selection across a box change unchanged, and `text_of_lines` copies from document lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
     pub anchor: (usize, usize),
@@ -110,8 +109,8 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// The selection in reading order, so a drag that runs backwards selects the
-    /// same text as one that runs forwards.
+    /// The selection ends in reading order (`min`, `max`), so a backward drag yields the same range
+    /// as the same drag run forward.
     pub fn ordered(self) -> ((usize, usize), (usize, usize)) {
         if self.anchor <= self.caret {
             (self.anchor, self.caret)
@@ -125,73 +124,76 @@ impl Selection {
     }
 }
 
-/// Where the caret of a page of text is drawn, when it is drawn at all: the character a vertical
-/// bar stands before, and which of its two phases the blink is in.
+/// A pinned page's caret mark: the document character a vertical bar stands before, and whether the
+/// bar is drawn now.
 ///
-/// **It is a mark over the composed frame rather than a part of it.** A selection is painted into
-/// the frame because it is a colour laid under the text, but a caret is a mark laid *over* a
-/// character — one that has to go away again every half second, and a frame that was drawn again
-/// for each phase would restyle and repaint a screenful of text twice a second. So the caret's
-/// place travels beside the frame and the compositor draws the bar (see `paint_text_caret`), and
-/// only a phase change asks for a repaint.
+/// WHY over the frame, not in it: a selection is a wash painted into the frame pixels, but the caret
+/// is a mark drawn over the composited frame (`paint_text_caret`, `src/text/pin_chrome/page_marks.rs`)
+/// and toggles on the blink interval (`text_find::caret_blink`: `GetCaretBlinkTime`, 530 ms
+/// fallback) unless a selection draws it solid. Redrawing the frame per phase would restyle and
+/// repaint a screenful twice a blink; the place travels beside the frame
+/// (`TextPreviewState::lines` -> `caret_rect`) and only a phase change asks for a repaint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextCaret {
-    /// The document place the bar stands before, as `Selection`'s two ends are measured: the bar is
-    /// drawn at the left edge of that character, and at the right edge of the line where the place
-    /// is the line's end.
+    /// Document place the bar stands before, measured like `Selection`'s ends: drawn at the left edge
+    /// of that character, or the right edge of the line where `at` is the line's end (`caret_rect`).
     pub at: (usize, usize),
-    /// Whether the bar is drawn this half of the blink.
+    /// Whether the bar is drawn now: always `true` at a selection's focus end, else the blink's lit
+    /// half (`caret_mark` in `src/ui/preview_window/text_caret.rs`).
     pub lit: bool,
 }
 
-/// Every place a find bar's query was found in the document, and which of them the reader is on:
-/// what a frame highlights over the page, under the selection the reader made for themselves.
+/// Every find-bar match in the document and the current one: painted into the frame, beneath the
+/// reader's own selection where they overlap (`RunMark` precedence in
+/// `src/text/text_preview/layout.rs`).
 ///
-/// It is owned rather than borrowed because it is taken out of the page's state before the frame is
-/// drawn — the lock that holds the state is let go of while the page is laid out and painted — and
-/// it is a list rather than a range because a search is read as a whole: what the frame draws is the
-/// part of it that is on screen.
+/// Owned, not borrowed: `FindState::highlights` (`src/ui/preview_window/media_types.rs`) clones the
+/// matches so the page-state lock is released before layout/paint, and returns `None` unless the bar
+/// is open with at least one match. A list rather than a range because the frame paints only the
+/// on-screen part of a document-wide search.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FindHighlights {
     pub matches: Vec<Selection>,
-    /// Index into `matches` of the one the reader is on, drawn in a colour of its own so that the
-    /// count beside the query can be read off the page as well as off the card.
+    /// Index into `matches` of the reader's current match; painted in the solid find colour while
+    /// other matches get a washed colour, so the find bar card's count can be read off the page too
+    /// (`pin_chrome::find_bar_count_text`).
     pub current: Option<usize>,
 }
 
-/// One painted text preview: its pixels, what it took to lay it out, and where the
-/// text landed.
+/// One painted text preview: pixels, layout numbers, scrollbar and painted rows.
 #[derive(Clone)]
 pub struct TextFrame {
+    /// Opaque BGRA, top-down, `width * height * 4` bytes (`DibSurface::pixels`).
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    /// Document line the frame starts at.
+    /// Document line the frame starts at after layout clamping/pull-back (`LaidOut::first_line`).
     pub first_line: usize,
-    /// Lines the frame shows.
+    /// Document lines the frame shows (`LaidOut::visible_lines`): a wrapped document line counts
+    /// once, and a bottom note row counts zero.
     pub visible_lines: usize,
-    /// Lines the preview can reach, which is why it scrolls at all, and the range
-    /// its scrollbar is drawn in.
+    /// Reachable document lines: `min(total_lines, MAX_DOC_LINES)` (`TextDoc::scrollable_lines`);
+    /// the range the scrollbar maps and the bound on scroll position.
     pub scrollable_lines: usize,
-    /// Present when the document is longer than the frame, which is also the only
-    /// case in which the preview scrolls.
+    /// `scrollbar_geometry` result: `Some` when `options.full_mode`, when
+    /// `scrollable_lines > visible_lines`, and when `visible_lines > 0` — the case in which the
+    /// preview scrolls; layout then keeps `metrics.scrollbar_space()` clear.
     pub scrollbar: Option<ScrollBar>,
-    /// The painted lines, in frame coordinates.
+    /// Painted rows in frame coordinates, including a bottom note row when layout added one.
     pub lines: Vec<FrameLine>,
 }
 
-/// Where the bar for `caret` stands among painted lines, in frame coordinates, or nothing where the
-/// place is not one of the lines the frame drew.
+/// Frame-space rect of the caret bar for document place `caret`, or `None` when `caret` is not on a
+/// row this frame painted.
 ///
-/// The place is a document one, and a frame draws a screenful of a document — so a caret scrolled
-/// off the top or the bottom is a caret with nothing to draw, which is what a bar drawn at the
-/// frame's edge would get wrong. A wrapped line is asked for the painted part its own characters
-/// fall in, so a caret past the first row of a long line is drawn on the row it is on and not at the
-/// start of the line (see `FrameLine::source`).
+/// WHY `None`: `caret` is a document place and a frame is one screenful, so a caret scrolled off the
+/// top or bottom has nothing to draw (a bar at the frame edge would be wrong). Wrapped rows: matches
+/// the row whose `[source.1, source.1 + painted_text_characters(row))` contains the character;
+/// the document line's end matches its last row via the `or_else` branch (`FrameLine::source`).
 ///
-/// The bar's height is the painted line's, and its width is the advance of the character it stands
-/// before — which is the run's own width divided by its characters, the same estimate `point_in_line`
-/// measures a press with.
+/// CONTRACT: `top..top+height` is the painted row's; `left`/`right` come from `x_within_line` at the
+/// character offset — measured per-character advance when the run has `advances`, else the run's
+/// even split (min 1), the same `cell_edge` geometry `point_in_line` measures a press with.
 pub fn caret_rect(lines: &[FrameLine], caret: (usize, usize)) -> Option<RECT> {
     let (line, character) = caret;
     let painted = lines
@@ -203,8 +205,9 @@ pub fn caret_rect(lines: &[FrameLine], caret: (usize, usize)) -> Option<RECT> {
             character >= start && character < end
         })
         .or_else(|| {
-            // The end of a line is the place past its last character, which is a place no run
-            // holds: it is drawn at the right edge of the last run the line has.
+            // The document line's end is past every row's character range: match its last row
+            // (`max_by_key(source.1)`) when `character` equals that row's start + count; then
+            // `x_within_line` places it at the row's last run's right edge.
             lines
                 .iter()
                 .filter(|painted| painted.source.0 == line)
@@ -222,19 +225,24 @@ pub fn caret_rect(lines: &[FrameLine], caret: (usize, usize)) -> Option<RECT> {
     })
 }
 
-/// How many characters one painted line shows, which is what tells a wrapped line's first row from
-/// its second (see `FrameLine::source`).
+/// Characters one painted row shows (sum of run lengths); defines a wrapped row's character range
+/// for `caret_rect` (see `FrameLine::source`).
 fn painted_text_characters(line: &FrameLine) -> usize {
     line.runs.iter().map(|run| run.text.chars().count()).sum()
 }
 
-/// The left edge of character `offset` of a painted line, and the width of the character there —
-/// which is the next character's width at the end of the line, so a bar at the end of a run is as
-/// wide as the text it stands after rather than as wide as whatever is drawn beside it.
+/// Left edge and width of character `offset` in a painted row, in frame coordinates.
 ///
-/// The edge is the run's own, which is a measured column where the run holds a character GDI drew
-/// out of another face — a Chinese one — and an even split of the run's width everywhere else (see
-/// `FrameRun::advances`).
+/// CONTRACT: inside the row, `(run.edge(within), run.edge(within + 1) - run.edge(within))`, with
+/// the width floored at 1. An `offset` at or past the row's character count means the end of the
+/// line: the last run's
+/// right edge and its last character's width (1 for an empty run), so a caret there is as wide as
+/// the text it stands after. A row with no runs gives `(line.left, 1)` — an empty line's caret is
+/// in the text column, not over the gutter (see `FrameLine::left`).
+///
+/// Edges come from `FrameRun::edge` -> `super::layout::cell_edge`: measured per-character advances
+/// when `FrameRun::advances` is `Some` (fallback-face glyphs such as CJK), else an even split of the
+/// run's width.
 fn x_within_line(line: &FrameLine, offset: usize) -> (i32, i32) {
     let mut before = 0usize;
 
@@ -252,10 +260,9 @@ fn x_within_line(line: &FrameLine, offset: usize) -> (i32, i32) {
         before += count;
     }
 
-    // Past the last run: the end of the line, at the right edge of the run before it. A line with no
-    // run at all is a line with nothing to stand after, so the place is the left edge of the column
-    // its text is drawn in rather than the frame's — an empty line is inside the text, not beside the
-    // numbers (see `FrameLine::left`).
+    // Past the last run: the end of the line, at the last run's right edge with its last character's
+    // width. No runs at all: an empty line is inside the text column, not the gutter
+    // (`FrameLine::left`).
     match line.runs.last() {
         Some(run) => {
             let count = run.text.chars().count();
@@ -272,7 +279,7 @@ fn x_within_line(line: &FrameLine, offset: usize) -> (i32, i32) {
     }
 }
 
-/// The line of painted text nearest a point, by its middle.
+/// Painted row nearest `y` by its vertical midpoint; ties keep the earlier row.
 fn nearest_line(lines: &[FrameLine], y: i32) -> Option<(usize, &FrameLine)> {
     lines.iter().enumerate().min_by_key(|(_, line)| {
         let middle = line.top + line.height / 2;
@@ -280,14 +287,17 @@ fn nearest_line(lines: &[FrameLine], y: i32) -> Option<(usize, &FrameLine)> {
     })
 }
 
-/// Where a point falls inside one painted line: the character boundary nearest it, which is the
-/// caret a press places, and the character whose cell the point is actually in, which is the one a
-/// word is taken around. The two differ in the right half of a cell, where the caret sits after a
-/// character the point is still on.
+/// Where `x` falls in one painted row, as `(caret_boundary, character_cell)`, both offsets within
+/// the row.
 ///
-/// The cells are the run's own edges, so a press inside a run holding characters GDI drew at widths
-/// of their own — a Chinese glyph beside a Latin one — lands on the character it is over and not a
-/// few pixels along it (see `FrameRun::advances`).
+/// `caret_boundary` is the character boundary nearest `x` across the row's non-empty runs (the caret
+/// a press places); `character_cell` is the character whose cell `x` is in (the character `word_in`
+/// takes around). In a cell's right half the boundary is after the character while `character_cell`
+/// stays on it. `character_cell` is clamped to the last character even past the row's end; an empty
+/// row returns `(0, 0)`.
+///
+/// Uses each run's own edges (`FrameRun::advances`), so a press on a fallback-face glyph (CJK beside
+/// Latin) lands on the glyph it is over, not pixels along it.
 fn point_in_line(line: &FrameLine, x: i32) -> (usize, usize) {
     let mut characters = 0usize;
     let mut caret = 0usize;
@@ -314,15 +324,16 @@ fn point_in_line(line: &FrameLine, x: i32) -> (usize, usize) {
     (caret, character)
 }
 
-/// The character boundary of one painted run nearest `x`, and the character whose cell `x` is in.
+/// `(boundary, cell)` for one painted run: `boundary` is the character boundary nearest `x`, `cell`
+/// the character whose cell `x` is in, clamped to `count - 1` (past the end it reports the last
+/// character); `boundary` may be `count`.
 ///
-/// The cells are the run's own edges, so this is the same arithmetic whether the run is one cell a
-/// character or carries the widths GDI drew each of its characters at (see `FrameRun::advances`).
-/// An edge is found by bisection because both kinds of run have edges that only grow, and a line of
-/// a minified file is a run of a hundred thousand characters a press may be measured against.
+/// Same arithmetic for a one-cell-per-character run and one carrying measured advances
+/// (`FrameRun::advances`). Bisection over `run.edge` because edges are monotonic non-decreasing, so
+/// one huge run (a minified file's line) costs `O(log count)` per press, not a scan.
 fn cell_in_run(run: &FrameRun, count: usize, x: i32) -> (usize, usize) {
-    // The last character whose left edge is at or left of `x`: the cell `x` is in, or the end of the
-    // run where `x` is past all of them.
+    // Largest `m` in `0..=count` with `edge(m) <= x`: the cell `x` is in, or `count` when `x` is
+    // past every character's left edge.
     let (mut low, mut high) = (0usize, count);
     while low < high {
         let middle = (low + high).div_ceil(2);
@@ -334,10 +345,9 @@ fn cell_in_run(run: &FrameRun, count: usize, x: i32) -> (usize, usize) {
     }
     let cell = low;
 
-    // The boundary nearest `x`: the near edge of the cell it is in, or the far one where it is past
-    // the middle of that cell — which is the caret sitting after the character the point is on. A
-    // point exactly on the middle of a cell is the far edge, the way an even split of a run's width
-    // was always rounded.
+    // Nearest boundary: the near edge of the cell `x` is in, or its far edge when `x` is at/past the
+    // cell's midpoint (ties go to the far edge, matching the even-split rounding); past the last
+    // cell, `count`.
     let boundary = if cell < count {
         let left = run.edge(cell);
         let right = run.edge(cell + 1);
@@ -353,14 +363,12 @@ fn cell_in_run(run: &FrameRun, count: usize, x: i32) -> (usize, usize) {
     (boundary, cell.min(count - 1))
 }
 
-/// Where a point falls in a text preview: the document line under it and the
-/// character within that line.
+/// Document place under frame point `(x, y)`: `(document line, character)`.
 ///
-/// A point between two lines takes the nearer one, and a point past the end of a
-/// line takes the nearest end of it, so a drag that runs off the text still selects
-/// the line it was on rather than losing it. What comes back is a place in the
-/// document, so a point on a wrapped tail names the character it is drawn under
-/// rather than the line of the frame it happens to be (see `FrameLine::source`).
+/// Picks the row nearest `y` by midpoint (`nearest_line`; ties go to the earlier row), then `x`'s
+/// caret boundary in it (`point_in_line(...).0`), clamped to the row's start/end when `x` is past
+/// either edge — a drag off the text keeps the nearest line and end. `(0, 0)` when `lines` is empty.
+/// A wrapped tail maps through `FrameLine::source` to the document character drawn under the point.
 pub fn position_in(lines: &[FrameLine], x: i32, y: i32) -> (usize, usize) {
     let Some((_, line)) = nearest_line(lines, y) else {
         return (0, 0);
@@ -369,9 +377,9 @@ pub fn position_in(lines: &[FrameLine], x: i32, y: i32) -> (usize, usize) {
     (line.source.0, line.source.1 + point_in_line(line, x).0)
 }
 
-/// The kind of character a double click takes a run of: a word is letters, digits and the
-/// underscore, a gap is space, and everything else — a bracket, a punctuation mark — is a run of
-/// its own, so a double click takes the whole `->` or `==` and not just one of its marks.
+/// Character class a double press takes a run of: `Word` (`is_word_character`), `Space`
+/// (`char::is_whitespace`) or `Other`. Contiguous same-kind characters form one run, so a double
+/// press takes `->` or `==` whole rather than one mark at a time. Shared by `word_in` and `run_at`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RunKind {
     Word,
@@ -389,20 +397,19 @@ fn run_kind(character: char) -> RunKind {
     }
 }
 
-/// Whether a character is part of a word: letters, digits and the underscore, which is exactly the
-/// run `run_kind` calls a word — so a double click, a whole-word search and `Ctrl`+arrow over a
-/// find bar's query all take the same characters to be one (see `crate::text::text_preview::document`
-/// and `run_at`).
+/// Word rule: `char::is_alphanumeric() || '_'` — exactly what `run_kind` calls `Word`. Shared by
+/// double-press/word selection (`run_kind`, `word_in`, `run_at`), whole-word find
+/// (`word_boundaries_hold` in `src/text/text_preview/document.rs`) and `Ctrl`+arrow word motion
+/// (`word_left`/`word_right` in `super::caret` and `src/ui/preview_window/text_find_field.rs`).
 pub fn is_word_character(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }
 
-/// The run of characters a double click at `at` takes, in byte indices: the rule `word_in` reads
-/// over painted lines, asked of one string that is not laid out as lines at all — the find bar's
-/// query. A gap is a run of its own and every mark is a run of its own, so a double click on `->`
-/// takes the whole of it and not just one of its marks.
+/// Byte range `(start, end)` of the run a double press at byte index `at` takes in `text`.
 ///
-/// `at` is a byte index on a character boundary; one past the end of the text takes nothing.
+/// Same `RunKind` rule as `word_in` over painted rows, applied to a plain string (the find bar's
+/// query): contiguous same-kind characters are one run, so `->` is taken whole. `at` must be on a
+/// char boundary; `at >= text.len()` or an off-boundary index returns `(text.len(), text.len())`.
 pub fn run_at(text: &str, at: usize) -> (usize, usize) {
     let Some(character) = text.get(at..).and_then(|tail| tail.chars().next()) else {
         return (text.len(), text.len());
@@ -425,12 +432,14 @@ pub fn run_at(text: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// The word a point on painted lines is in, as the range a double click selects: the run of the
-/// point's own kind of character, taken from the character the point is on rather than from the
-/// caret beside it, so a press on the right half of a letter still takes the word that letter is
-/// in.
+/// Range a double press at frame point `(x, y)` selects: the `RunKind` run of the character under
+/// the point (`point_in_line(...).1`, not the caret boundary), so a press in the right half of a
+/// glyph still takes that glyph's word. Runs are flattened across the row, so style splits do not
+/// split a word.
 ///
-/// A line with nothing on it has no word to take, and the range comes back empty there.
+/// Returns document coordinates `(row.source.0, row.source.1 + offset)`. A point past the row's end
+/// uses the last character (`point_in_line` clamps). An empty row (no characters) returns an empty
+/// selection at `row.source`; no rows at all returns `(0, 0)`.
 pub fn word_in(lines: &[FrameLine], x: i32, y: i32) -> Selection {
     let Some((_, line)) = nearest_line(lines, y) else {
         return Selection {
@@ -465,15 +474,13 @@ pub fn word_in(lines: &[FrameLine], x: i32, y: i32) -> Selection {
     }
 }
 
-/// The line a point on painted lines is in, as the range a third press selects: the whole of the
-/// document line the painted line under the point belongs to, from its first character to the break
-/// at its end.
+/// Selection a third press at `y` makes: the whole document line the nearest row belongs to, from
+/// `(line, 0)` to `(line + 1, 0)`.
 ///
-/// It is the document's line rather than the painted one, which is what a reader means by "the
-/// line": a line too long for the box is drawn as several painted lines, and they are one line all
-/// the way down (see `FrameLine::source`). The break at the end is taken with it — the end of a
-/// line is what makes it one, and a copy of the line pastes back as a line of its own — and it
-/// paints nothing, so the highlight still covers the text the line has and no more.
+/// WHY the document line, not the row: a wrapped document line is several rows but one line
+/// (`FrameLine::source`). `(line + 1, 0)` includes the line break, so a copy pastes back as its own
+/// line, but paints nothing: `selected_part` washes only the line's own runs, not the next line. For
+/// the document's last line `text_of_lines` clamps the end to that line's text. No rows -> `(0, 0)`.
 pub fn line_in(lines: &[FrameLine], y: i32) -> Selection {
     let Some((_, line)) = nearest_line(lines, y) else {
         return Selection {
@@ -488,19 +495,18 @@ pub fn line_in(lines: &[FrameLine], y: i32) -> Selection {
     }
 }
 
-/// The selection a drag that followed a double press makes: the word that press took, grown to the
-/// whole of the run of characters the hand has reached.
+/// Grows a double-press word selection `word` to the `RunKind` run the drag is over at `(x, y)`.
 ///
-/// A drag grown this way takes whole runs rather than single characters, which is what keeps the
-/// word a double press took whole: a hand that has not left it yet leaves it as it is, where a drag
-/// by the character would have cut it down to the character it reached. A hand that has left it
-/// takes the run it is over — a word is taken whole, and a gap is a run of its own, so a hand in
-/// the gap between two words takes the gap and stops where the word after it begins.
+/// CONTRACT: takes whole runs, never single characters, so a hand still inside the word leaves it
+/// unchanged where a character drag would cut it down. Let `(start, end) = word.ordered()`,
+/// `at = position_in(x, y)` and `(before, after) = word_in(x, y).ordered()`. If `at >= end`, anchor
+/// stays at `start` and caret = `after.max(end)` (extends forward; a hand in the gap between words
+/// selects the gap up to where the next word begins, a hand in another word takes that word whole).
+/// If `at <= start`, anchor stays at `end` and caret = `before.min(start)` (extends back). Inside the
+/// word it returns the ordered word unchanged (`anchor = start`, `caret = end`).
 ///
-/// Which side of the word the hand has left decides which end of it stays put: past the word's own
-/// end the selection grows from its start, and back before it the word's end is what the hand is
-/// coming back from. A line with nothing on it has no word to take, and a drag from there begins
-/// where the hand has reached (see `word_in` and `position_in`).
+/// An empty `word` (empty row: `word_in` returns `row.source` twice) still anchors there and extends
+/// to the hand's run; no rows -> `(0, 0)` both.
 pub fn extend_word_selection(lines: &[FrameLine], word: Selection, x: i32, y: i32) -> Selection {
     let (start, end) = word.ordered();
     let (before, after) = word_in(lines, x, y).ordered();
@@ -524,34 +530,37 @@ pub fn extend_word_selection(lines: &[FrameLine], word: Selection, x: i32, y: i3
     }
 }
 
-/// How many screenfuls have been laid out and painted, which is the work a key press on a page
-/// must not cause once the page is on screen and the caret is already on it (see `render_scrolled`).
+/// Test-only count of `render_scrolled_from` calls (fresh and shifted frames): a key press that only
+/// moves the caret on an already-drawn page must not increment it (see `render_scrolled`).
 #[cfg(test)]
 static FRAME_RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The number of screenfuls painted (see `FRAME_RENDERS`).
+/// Number of frames rendered so far (see `FRAME_RENDERS`).
 #[cfg(test)]
 pub(crate) fn frame_render_count() -> u64 {
     FRAME_RENDERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// How many screenfuls were the frame already on screen moved rather than painted afresh (see
-/// `PaintedFrame`), which is the half of a scroll's cost a test can see without a clock.
+/// Test-only count of frames shifted from the on-screen frame instead of painted afresh (see
+/// `PaintedFrame`, `the_shift_of`): the clock-free half of a scroll's cost a test can assert.
 #[cfg(test)]
 static SHIFTED_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The number of frames shifted rather than painted (see `SHIFTED_FRAMES`).
+/// Number of frames shifted so far (see `SHIFTED_FRAMES`).
 #[cfg(test)]
 pub(crate) fn shifted_frame_count() -> u64 {
     SHIFTED_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The size the preview of `path` wants inside `max_width` x `max_height`.
+/// Size `(width, height)` the preview of `path` wants inside `max_width` x `max_height`.
 ///
-/// The box hugs the content — a two-line file gets a two-line window — and is
-/// capped by the space the caller offers, so the preview is never clipped. A
-/// file with nothing to show (empty, binary, unreadable) reports no size, which
-/// drops the preview instead of opening an empty page.
+/// The box hugs the layout's content (a two-line file gets a two-line window) and is clamped to the
+/// offered maximum, so the preview is never clipped. Returns `None` when the document has nothing to
+/// show (empty, binary or unreadable: `document` -> `build_document`), when the theme fails to load,
+/// or when GDI DC/metrics creation fails; callers then drop the preview instead of opening an empty
+/// page. `screen_height` and `options.font_scale_percent` feed
+/// `TextMetrics::for_screen_height`; `options.full_mode` selects the gutter/note rules in `layout`
+/// (scrollbar space is 0 here).
 pub fn measure(
     path: &Path,
     max_width: u32,
@@ -590,21 +599,22 @@ pub fn measure(
     result
 }
 
-/// Paint the preview at a scroll position, together with the scrollbar the frame
-/// needs and the numbers that describe where the preview is.
+/// Paints the preview of `path` at scroll position `first_line`: pixels, scrollbar and layout
+/// numbers describing where the preview is.
 ///
-/// `first_line` is a request rather than a command: a preview of a document that
-/// is nearly over is pulled back so the frame is still full, and a preview that
-/// fits is always at line 0. What comes back is what was actually painted, so the
-/// caller can scroll from there without guessing.
+/// `first_line` is a request: layout clamps it into the scrollable range and pulls it back when the
+/// document is nearly over so the frame is full (`pulled_back_first_line`), and a preview that fits
+/// is always at line 0. `TextFrame::first_line` is what was actually painted.
 ///
-/// Nothing of what was painted is held. Laying a screenful out and drawing every run of it is
-/// the whole of what a text hover costs, and that cost is small next to what stands behind it:
-/// the document is read once and kept, and the lines that are on screen are styled once and
-/// kept per document and window (`DOCUMENTS` and `WindowCache`), which is what makes a second
-/// hover a layout instead of a parse. A painted frame is a screenful of pixels — the dearest
-/// thing here to hold and the cheapest of the three to make again.
-#[allow(clippy::too_many_arguments)] // The box, the options and the two things drawn over the page are one frame.
+/// CONTRACT: `None` on a zero-sized box, empty/unreadable document, missing theme, or GDI
+/// surface/metrics failure. `selection` is painted into the pixels; `find` is painted beneath it
+/// where they overlap (`RunMark`).
+///
+/// WHY no painted-frame cache: of the three things here (parsed document, styled windows, painted
+/// frame) a frame is the dearest to hold and the cheapest to rebuild; the document is kept in
+/// `DOCUMENTS` and styled windows in `CachedDocument::windows` (`WindowCache`,
+/// `src/text/text_preview/document.rs`), so a second hover pays a layout instead of a parse.
+#[allow(clippy::too_many_arguments)] // Clippy: path, box, options and the two overlays (selection, find) are one frame request.
 pub fn render_scrolled(
     path: &Path,
     first_line: usize,
@@ -632,15 +642,16 @@ pub fn render_scrolled(
     )
 }
 
-/// The same frame for a page that is already on screen, drawn of the document that drew it rather
-/// than of a fresh look at the file (see `document_held`).
+/// Same frame as `render_scrolled` for a page already on screen: uses the held document rather than
+/// stat-ing the file (`document_held`, falling back to `document` only on a cache miss).
 ///
-/// A page scrolled a line, a caret moved and a selection dragged all lay the page out again in the
-/// same box, and every one of them used to ask the disk first: an arrow at the bottom of a viewport
-/// is a scroll, and a held arrow is one every repeat. The document is the page's own either way —
-/// what the stat could say about a file that changed is said by the next page put up (see
-/// `render_scrolled`).
-#[allow(clippy::too_many_arguments)] // The box, the options and the two things drawn over the page are one frame.
+/// WHY: a scroll, caret move or selection drag re-lays out the same box on every key repeat; the
+/// stat is paid on fresh draws (`render_scrolled` -> `document`: page load, config change, box
+/// relayout), so a file changed under a page is seen at the next fresh draw, not on caret moves.
+///
+/// `previous` is the on-screen frame; when `the_shift_of` accepts it only the incoming rows are
+/// painted. `None` on the same conditions as `render_scrolled`.
+#[allow(clippy::too_many_arguments)] // Clippy: previous, path, box, options and the two overlays are one frame request.
 pub fn render_scrolled_held(
     previous: Option<PaintedFrame<'_>>,
     path: &Path,
@@ -669,31 +680,35 @@ pub fn render_scrolled_held(
     )
 }
 
-/// A frame already on screen: the pixels and the painted lines it was drawn with, which is what a
-/// page scrolled a line or two is moved from rather than laid out and painted again.
+/// On-screen frame handed to `render_scrolled_held` so a one/two-row scroll shifts existing pixels
+/// (`copy_the_rows_on_screen`) and repaints only the incoming band (`the_shift_of`) instead of
+/// repainting every run of a screenful.
 ///
-/// It is a borrow of what is already on screen rather than another copy of it — a screenful is a
-/// megabyte and a half — and it is handed to `render_scrolled_held` by the one caller that has the
-/// page in hand (see `scroll_text_preview`).
+/// A borrow of the on-screen frame, not a copy (a screenful is over a megabyte); built by
+/// `scroll_text_preview` (`src/ui/preview_window/pointer.rs`) and by tests with synthetic frames.
 pub struct PaintedFrame<'a> {
-    /// The frame as it was drawn, as `TextFrame::pixels` was: BGRA, `width * height * 4` bytes.
+    /// Frame pixels as `TextFrame::pixels`: opaque BGRA, `width * height * 4` bytes; `the_shift_of`
+    /// checks the length.
     pub pixels: &'a [u8],
     pub width: u32,
     pub height: u32,
-    /// The document line the frame starts at, and the lines it painted: a frame asked for at another
-    /// place is the same frame moved, and the lines are how far.
+    /// Document line the frame starts at (mirrors `TextFrame::first_line`). GOTCHA: `the_shift_of`
+    /// matches rows by `lines[].source` and `top`, not by this field.
     pub first_line: usize,
+    /// Painted rows the frame was drawn with; row matching in `the_shift_of` keys on `source`
+    /// (`(document line, first char)`) and compares `height` and runs.
     pub lines: &'a [FrameLine],
-    /// The two things painted *into* a frame that its lines do not carry. A page whose selection or
-    /// search has changed since the frame was drawn is a page painted with something else, and its
-    /// pixels are not the rows a move would take with it.
+    /// The two things painted into the frame pixels that `lines` does not carry (`find` is painted
+    /// under `selection`). A change in either alters pixels outside the incoming band, so
+    /// `the_shift_of` refuses a shift unless both equal the new render's values.
     pub selection: Option<Selection>,
     pub find: Option<FindHighlights>,
 }
 
-/// The layout and the paint of a frame whose document is already in hand, for the two callers above
-/// to differ only in which document they hand it.
-#[allow(clippy::too_many_arguments)] // The box, the options and the two things drawn over the page are one frame.
+/// Shared body of `render_scrolled` and `render_scrolled_held`: lays out and paints a frame from a
+/// document already in hand. Callers differ in the document source (fresh vs held) and `previous`
+/// (`None` vs on-screen frame to shift from).
+#[allow(clippy::too_many_arguments)] // Clippy: document, previous, box, options and overlays are one frame request.
 fn render_scrolled_from(
     document: std::sync::Arc<super::document::CachedDocument>,
     previous: Option<PaintedFrame<'_>>,
@@ -714,9 +729,9 @@ fn render_scrolled_from(
         TextMetrics::for_screen_height(surface.dc, screen_height, options.font_scale_percent)?;
     let scrollable_lines = document.doc.scrollable_lines();
 
-    // Whether there is a scrollbar depends on how many lines fit, and the bar
-    // takes room the text would otherwise use — so the layout is asked once to
-    // find that out and again with the room kept aside.
+    // ORDER: layout once without scrollbar room to learn `visible_lines`, decide `scrollable`, then
+    // re-lay out with `metrics.scrollbar_space()` kept clear only when a scrollbar exists. The bar's
+    // presence depends on the lines that fit, which the first layout answers.
     let mut laid_out = layout(
         &document,
         theme,
@@ -754,11 +769,10 @@ fn render_scrolled_from(
         None
     };
 
-    // A page moved under the reader by a line or two is the frame already on screen with its rows
-    // shifted, and only the rows that came in from an edge painted — a selection moved by a caret
-    // held down is the commonest thing a pinned page does, and laying the whole screenful out and
-    // painting every run of it again is 4.5 ms of the 6.9 a press cost (see `PaintedFrame` and
-    // `MOST_ROWS_A_FRAME_IS_SHIFTED`).
+    // Shifted-frame fast path: a page moved a line or two is the on-screen frame with its rows
+    // copied (`copy_the_rows_on_screen`) and only the incoming band painted — the commonest cost of
+    // a held arrow or caret move on a pinned page; painting every run of a screenful again dominated
+    // a press's cost (see `PaintedFrame`, `the_shift_of`, `MOST_ROWS_A_FRAME_IS_SHIFTED`).
     let painted_on_screen = previous.as_ref().map(|previous| PaintedFrame {
         pixels: previous.pixels,
         width: previous.width,
@@ -836,22 +850,25 @@ fn render_scrolled_from(
     Some(frame)
 }
 
-/// How far a frame may be moved under the reader and still be the frame already on screen, in rows.
-///
-/// A caret that has reached the edge of the page scrolls it by a line or three, and a wheel notch a
-/// few more: past this the whole screenful is painted, which is also the answer when the page is not
-/// the same page at all. The bound is what keeps a shift a band rather than the frame — a hundred
-/// rows of a tall page is still a paint of the rows that came in and nothing more.
+/// Maximum row distance the frame on screen may move and still be treated as the same frame
+/// shifted, in rows. A caret hitting a page edge scrolls by a row or three and a wheel notch a few
+/// more; past 120 rows (or when the page is not the same page at all) the whole frame is painted
+/// afresh. The bound keeps a shift a band of incoming rows rather than nearly a whole screenful.
 const MOST_ROWS_A_FRAME_IS_SHIFTED: i32 = 120;
 
-/// How far the frame already on screen has to move to be the frame just laid out, and the band of
-/// rows that is left to paint once it has: `(rows moved, (top, bottom))`.
+/// Computes how far the on-screen frame `previous` must move to be the frame just laid out, and the
+/// band that then needs repainting.
 ///
-/// `None` is the answer for every page that is not the one on screen moved: another box, another
-/// selection or search, a line whose runs are not the ones that were painted, or a move too far for
-/// the two frames to share anything worth keeping. Every line the two frames share has to agree to
-/// the row — the same runs, the same height and the same distance from where it was — or the pixels
-/// are not the pixels this layout would paint and the whole screenful is painted instead.
+/// CONTRACT: `Some((rows_moved, content_top, content_bottom, (damage_top, damage_bottom)))`, where
+/// `rows_moved = new_row.top - old_row.top` (negative = scrolled forward), `content_top` is the new
+/// first row's top, `content_bottom` the new last row's bottom, and the damage band is the incoming
+/// rows plus the margin on that side of the frame.
+///
+/// Returns `None` (paint the whole frame) when the width/height differ, `previous.pixels` is not
+/// `width * height * 4` bytes, `selection` or `find` differ, either frame repeats a `source` pair,
+/// a shared row differs in `height` or runs (`the_same_runs`), shared rows disagree on the shift,
+/// nothing is shared, the shift is 0 or exceeds `MOST_ROWS_A_FRAME_IS_SHIFTED` or the content band
+/// height, or the first-row top / last-row bottom differ (margin or bottom room changed).
 fn the_shift_of(
     previous: PaintedFrame<'_>,
     laid_out: &super::layout::LaidOut,
@@ -870,9 +887,8 @@ fn the_shift_of(
         return None;
     }
 
-    // A source that names two painted rows is not a source a row can be found by, and a rendered
-    // document is the one producer that can make one: the pairs are the document's own, and the
-    // frame's rows are the renderer's.
+    // Rows are matched by their `source` pair; a repeated pair makes that match ambiguous (the wrong
+    // row could be moved), so refuse the shift and paint the whole frame.
     if has_a_repeated_source(previous.lines) || has_a_repeated_source_in(&laid_out.lines) {
         return None;
     }
@@ -897,10 +913,10 @@ fn the_shift_of(
     }
 
     let moved = moved?;
-    // **The rows above and below the text stand still**, and the text is scrolled between them: the
-    // page is read through its margin rather than dragged with it, and a frame short enough to leave
-    // room at the bottom leaves the same room after a scroll. So the two frames have to agree about
-    // both, and a page whose margin or whose room at the bottom has changed is painted again.
+    // INVARIANT: the rows above and below the text stand still and only the text scrolls between
+    // them (the page is read through its margin rather than dragged with it, and a frame short
+    // enough to leave bottom room leaves the same room after a scroll). Both frames must agree on
+    // `content_top` (top margin) and `content_bottom` (last row's bottom), or paint in full.
     let content_top = laid_out.lines.first().map(|line| line.top)?;
     let content_bottom = laid_out.lines.last().map(|line| line.top + line.height)?;
     let previous_top = previous.lines.first().map(|line| line.top)?;
@@ -909,17 +925,20 @@ fn the_shift_of(
         return None;
     }
 
-    // A frame that has not moved is a frame painted again for something other than a scroll, and that
-    // something may be anything: it is painted rather than kept.
+    // No shared rows, zero shift (repainted for something other than a scroll), or too large a
+    // shift: paint the whole frame.
     if shared == 0 || moved == 0 || moved.abs() > MOST_ROWS_A_FRAME_IS_SHIFTED {
         return None;
     }
+    // A shift at least as tall as the content band leaves no surviving row to copy, so paint the
+    // whole frame.
     if moved >= content_bottom - content_top || moved <= content_top - content_bottom {
         return None;
     }
 
-    // Which rows are the ones that came in: the band an edge of the frame gave up, which is also
-    // where the page's own margin is on that side.
+    // Incoming-row band, extended to the frame edge on the side that gained rows: `moved > 0` puts
+    // new rows at the top (`0..content_top + moved`), `moved < 0` puts them at the bottom
+    // (`content_bottom + moved..height`).
     let damage = if moved > 0 {
         (0, content_top + moved)
     } else {
@@ -945,8 +964,9 @@ fn has_a_repeated_source_in(lines: &[super::layout::LaidLine]) -> bool {
     })
 }
 
-/// Whether two painted rows carry the same text in the same places: what makes a row of the frame on
-/// screen the row this layout would paint.
+/// Whether an on-screen row's `FrameRun`s equal a newly laid-out `LaidRun` row: same run count,
+/// `x`, `width`, `text` and per-character `advances` (both `None`, or equal via `Arc::ptr_eq` fast
+/// path / slice equality).
 fn the_same_runs(old: &[FrameRun], new: &[super::layout::LaidRun]) -> bool {
     old.len() == new.len()
         && old.iter().zip(new).all(|(old, new)| {
@@ -955,20 +975,24 @@ fn the_same_runs(old: &[FrameRun], new: &[super::layout::LaidRun]) -> bool {
                 && old.text == new.text
                 && match (&old.advances, &new.advances) {
                     (None, None) => true,
-                    // The same measurement is the same answer: a run laid out twice on one thread
-                    // asks the cache and gets the handle it was given the first time.
+                    // `character_advances` caches per thread (`text_paint`), so a same-thread relayout
+                    // usually returns the same `Arc` (`ptr_eq` fast path); value equality covers a
+                    // cache miss or another thread.
                     (Some(old), Some(new)) => Arc::ptr_eq(old, new) || old == new,
                     _ => false,
                 }
         })
 }
 
-/// Move the rows of the frame already on screen into the surface just made, by `moved` rows, leaving
-/// the band an edge gave up as whatever the surface was made with.
+/// Copies the surviving rows of the on-screen frame (`previous`) into the new `surface`, shifted by
+/// `moved` rows (`the_shift_of`), leaving the incoming band untouched for `paint` (via `damage`) to
+/// fill. Returns without copying when `rows <= 0`.
 ///
-/// The margin above the first line is the one part of the frame a scroll does not move: the page is
-/// read through it rather than dragged with it, so those rows are copied as they stand and the text
-/// under them is what moves (see `the_shift_of`).
+/// INVARIANT: the margin above the text (`0..content_top`) and the room below it
+/// (`content_bottom..height`) are the same rows on both frames and copied in place; only the text
+/// rows between them move. `moved = new_top - old_top`: negative = scrolled forward, old rows move
+/// up; positive = scrolled back, old rows move down. `surface` and `previous` must share `width`,
+/// `height` and `width * height * 4` bytes (`the_shift_of` enforces this before calling).
 fn copy_the_rows_on_screen(
     surface: &DibSurface,
     previous: &[u8],
@@ -995,15 +1019,15 @@ fn copy_the_rows_on_screen(
         }
     };
 
-    // Where the rows that survive come from and go to: the frame's text moves towards the edge it is
-    // being scrolled towards, so a page scrolled on has its old rows move up under the reader.
+    // Where surviving rows come from and go to: `moved < 0` is a page scrolled forward, old rows
+    // move up under the reader (source below -> destination above); `moved > 0` moves them down.
     let (source_first, destination_first) = if moved >= 0 {
         (content_top, content_top + moved)
     } else {
         (content_top - moved, content_top)
     };
 
-    // The margin above the text and the room below it, which are the same rows on both frames.
+    // INVARIANT: the top margin and bottom room are identical rows on both frames; copy in place.
     copy(0, 0, content_top);
     copy(content_bottom, content_bottom, height - content_bottom);
     copy(source_first, destination_first, rows);
