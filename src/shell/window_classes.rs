@@ -1,25 +1,23 @@
-//! Which windows are Explorer's, and which of them is in front: the two answers the preview loop
-//! and the Explorer hook both have to give the same way.
+//! Window-class predicates for Explorer, its dialogs and other file listings, plus the
+//! foreground and point readers built on them; used by the preview loop and the Explorer hook.
 //!
-//! Both sides ask these, and they are asked here rather than in the hook for that reason: a pin key
-//! or a bubble restored only where Explorer is in front, and a pin taken as the window under the
-//! hand only where the window beside it is an Explorer frame, are decisions the preview thread makes
-//! on its own, out of facts about the desktop it reads for itself. Nothing of the hook's state is
-//! here — no cache of views, no item under the pointer — so this is a module both sides own, and it
-//! kept the hook's name only because the classes it names are the shell's.
+//! WHY here: the preview loop and the hook ask the same questions out of desktop facts read on
+//! the spot, so this module holds no hook state (no cached view, no item under the pointer) and
+//! takes no lock. `src/app/seam.rs::a_listing_is_previewed` combines these predicates with the
+//! published per-listing switch facts.
 //!
-//! **And a tooltip is taken off the point's own reading here, for the same reason.** `WindowFromPoint`
-//! names the `tooltips_class32` popup that stands over the row it describes, and the press the user
-//! made went to the row beneath it: read through the tooltip, a press on a row's *text* is a press in
-//! nobody's listing, and the pin goes behind that program only to be raised again by the pick the same
-//! press made (see `the_window_under_the_point`). Both sides ask it — the hook's pointer tick and the
-//! wheel hook's press road — so it is asked here, beside the classes it is told apart by.
+//! GOTCHA: `WindowFromPoint` names the `tooltips_class32` popup standing over a row while the
+//! press goes to the row beneath it; read through the tooltip, a press on a row's text is nobody's
+//! listing, the pin is lowered behind that program and raised again by the pick. Both the hook's
+//! pointer tick (`src/shell/explorer_hook/hover_location.rs::PointerTick::of`) and the wheel hook's
+//! press road (`src/shell/wheel_input.rs::note_a_press`) read it through
+//! `the_window_under_the_point`, which steps off the tooltip and descends to the leaf.
 //!
-//! **Only the class**, and never the process behind a window: explorer.exe also owns the desktop, the
-//! taskbar, the Start menu and the search box, so the process answers yes for every one of them. The
-//! desktop's icon view is a listing of its own (`desktop_class_matches`, recognised by its own tree);
-//! Explorer's folder windows stay the two browser frame classes (`explorer_class_matches`), and the
-//! rest of the shell is no listing at all.
+//! INVARIANT: class checks only, never the process image (except `window_process_image_matches`):
+//! explorer.exe also owns the desktop, taskbar, Start menu and search box, so a process test
+//! answers yes for all of them. The desktop icon view is a listing of its own
+//! (`desktop_class_matches`, recognised by its own tree); Explorer folder windows stay the two
+//! browser frame classes (`explorer_class_matches`); the rest of the shell is no listing.
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
@@ -34,23 +32,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GW_HWNDNEXT,
 };
 
-/// The frame a window stands in: the top-level window whose band every part of it is drawn in.
+/// Frame a window stands in: the top-level window (`GetAncestor` with `GA_ROOT`) whose band every
+/// part of it is drawn in.
 ///
-/// **A press inside a listing is a press on one of the frame's children.** The window the desktop
-/// names for a press made in a folder view — the window under the point, the one a placement is
-/// asked to put another window behind — is the tree, the view's own `DirectUIHWND`, the list's rows,
-/// a toolbar or the status bar, as often as it is the `CabinetWClass` frame. Every question this app
-/// asks of such a window (is this Explorer, is this the listing a pin goes behind) is a question
-/// about the frame, so the frame is what they are asked about (see `explorer_class_matches`).
+/// GOTCHA: the window under the point inside a listing is usually a child (tree, `DirectUIHWND`,
+/// rows, toolbar, status bar), not the `CabinetWClass` frame; every app question about it (is this
+/// Explorer, is this the listing a pin goes behind) is about the frame, and a placement behind a
+/// child is a no-op. Callers map through `the_frame_of` before matching or placing
+/// (`explorer_class_matches`, `src/shell/explorer_hook/window_state.rs::a_press_puts_us_behind`,
+/// `src/shell/wheel_input.rs::note_a_press`).
 ///
-/// One `GetAncestor`, no lock and no allocation, so a low-level hook may ask it. A window that is
-/// already top-level, or one the desktop no longer keeps, answers itself.
+/// CONTRACT: invalid `hwnd` or a failed `GetAncestor` returns the input; an already top-level
+/// window returns itself. One `GetAncestor`, no lock or allocation, so a low-level hook may call it.
 pub(crate) fn the_frame_of(hwnd: HWND) -> HWND {
     if hwnd.is_invalid() {
         return hwnd;
     }
 
-    // Safety: asks the desktop for the ancestor of a handle it gave out; dereferences nothing.
+    // SAFETY: asks the desktop for the ancestor of a handle it gave out; dereferences nothing.
     let frame = unsafe { GetAncestor(hwnd, GA_ROOT) };
     if frame.is_invalid() {
         hwnd
@@ -59,61 +58,61 @@ pub(crate) fn the_frame_of(hwnd: HWND) -> HWND {
     }
 }
 
-/// The window a point is really over: what the desktop names under it, with a **tooltip** taken off
-/// the answer.
+/// Window a screen point is really over: `WindowFromPoint`, with a `tooltips_class32` tooltip
+/// stripped and replaced by the first window below it in the z-order, descended to its leaf.
 ///
-/// **A tooltip is no window the point is over, and the desktop's hit test names one anyway.** A
-/// `tooltips_class32` popup is a top-level window of the program whose row it describes, drawn
-/// without `WS_EX_TRANSPARENT` often enough — measured on both Everything's list tooltips and
-/// Explorer's own — that `WindowFromPoint` answers it, while the press itself goes through to the
-/// window beneath it, because a tooltip takes no clicks. Read as the answer, the window under a
-/// press on the *text* of a row is a window of nobody's listing: `a_listing_is_previewed` says no
-/// for it, `a_press_puts_us_behind` puts the pin behind it exactly as it would for any other
-/// program's window, and the pick that press made raises the pin again a tick later — the listing
-/// flashing over the pin for the length of one click, which is the fault this is written against.
-/// The same answer is what keeps a hover of that row from being read at all, and what leaves `the
-/// frame of the item` unplaceable while the tooltip is up.
+/// GOTCHA: a `tooltips_class32` popup is a top-level window of the program whose row it describes,
+/// often created without `WS_EX_TRANSPARENT` (measured on Everything's and Explorer's tooltips),
+/// so `WindowFromPoint` answers it while the press itself goes through to the window beneath it
+/// (a tooltip takes no clicks). Read as the answer, a press on a row's text names a window of
+/// nobody's listing: `a_listing_is_previewed` answers no, `a_press_puts_us_behind` lowers the pin
+/// behind that program, and the pick raises it again a tick later — the listing flashes over the
+/// pin for one click. The wrong answer also keeps a hover of that row from being read and leaves
+/// the item's frame unplaceable while the tooltip is up.
 ///
-/// **The window below it is found in the z-order rather than through the tooltip's owner**, because
-/// Everything's own tooltips carry no owner at all — measured — and one that has an owner is owned
-/// by whichever window put it up rather than by the row it stands over.
+/// WHY z-order walk below the tooltip rather than its owner: Everything's tooltips carry no owner
+/// (measured), and an owned tooltip belongs to the window that put it up, not to the row beneath.
 ///
-/// One `WindowFromPoint` and, where it named a tooltip, the walk below and the descent into the
-/// window it finds: the classes and boxes of the windows the walk passes, which is what a low-level
-/// hook and a tick that reads the pointer thirty times a second can both pay (see `PointerTick::of`
-/// and `note_a_press`). Nothing of it is paid where no tooltip is up.
+/// CONTRACT: an invalid `WindowFromPoint` result is returned as-is; a tooltip with no window below
+/// it holding the point returns the tooltip itself. The window found below is descended with
+/// `the_leaf_at` (the leaf, not the frame: a listing's rows are children of its frame and an item
+/// resolves in the window it is drawn in, see `src/shell/explorer_hook/views.rs::ItemWindow`).
+///
+/// Cost: one `WindowFromPoint`; where a tooltip was named, the bounded z-order walk and the leaf
+/// descent (class + rect reads per window). Nothing paid when no tooltip is up. Callers:
+/// `src/shell/explorer_hook/hover_location.rs::PointerTick::of` and
+/// `src/shell/wheel_input.rs::note_a_press`.
 pub(crate) fn the_window_under_the_point(point: POINT) -> HWND {
-    // Safety: a question about the desktop's own z-order, asked of a point on it; nothing is
-    // dereferenced.
+    // SAFETY: asks the desktop about its own z-order at a screen point; dereferences nothing.
     let named = unsafe { WindowFromPoint(point) };
     if named.is_invalid() || !tooltip_class_matches(named) {
         return named;
     }
 
-    // The tooltip itself where nothing below it holds the point: the answer the desktop gave is no
-    // worse than none, and a tooltip with no window under it is a reading this app cannot improve.
+    // Tooltip itself when nothing below it holds the point: the desktop's answer is no worse than
+    // none, and such a reading cannot be improved here.
     let Some(below) = (unsafe { the_window_below_a_tooltip(named, point) }) else {
         return named;
     };
 
-    // **The window below it is answered as the hit test would have: the leaf, not the frame.**
-    // A listing's rows are children of its frame, and the frame answers no item the rows draw — the
-    // window an item is resolved in is the one it is drawn in (see `ItemWindow`).
+    // CONTRACT: the window below is answered as the hit test would: the leaf, not the frame. A
+    // listing's rows are children of its frame and the frame answers no item the rows draw (see
+    // `src/shell/explorer_hook/views.rs::ItemWindow`).
     unsafe { the_leaf_at(below, point) }
 }
 
-/// Whether a window is one the desktop draws **over** a listing rather than part of it: a tooltip,
-/// or a menu's own `#32768`.
+/// Whether a window is drawn over a listing rather than being part of it: a `tooltips_class32`
+/// tooltip or a menu's `#32768`.
 ///
-/// **These are asked about before any frame is**, because both are their own roots: a popup's frame
-/// is the popup, so every question about a listing answers no for it, and a press read as that
-/// program's is a press the pin is lowered behind (see `window_state::the_pick_road_answers` and
-/// `a_press_puts_us_behind`). Everything puts a `tooltips_class32` up over the text of a result row
-/// with no delay at all, which is why the same press flashed the pin for one click on a row's text
-/// and never on the empty part of that row.
+/// ORDER: asked before any frame/listing predicate because a popup is its own root and every
+/// frame/class test answers no for it; read as another program's window, a press there lowers the
+/// pin behind that program (`src/shell/explorer_hook/window_state.rs::the_pick_road_answers` and
+/// `a_press_puts_us_behind`). Everything shows a `tooltips_class32` over the text of a result row
+/// with no delay at all, which is why a press on row text flashed the pin for one click while a
+/// press on the row's empty part did not.
 ///
-/// Allocation-free and one class read, because a `WH_MOUSE_LL` callback reaches this through
-/// `window_state::the_pick_road_answers`.
+/// One class read, no lock/allocation: a `WH_MOUSE_LL` callback reaches this through
+/// `src/shell/explorer_hook/window_state.rs::the_pick_road_answers`.
 pub(crate) fn popup_class_matches(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
@@ -128,17 +127,17 @@ pub(crate) fn popup_class_matches(hwnd: HWND) -> bool {
     }
 }
 
-/// The window a point is really over, inside a window the desktop has already named: the deepest
-/// visible, enabled, non-transparent child holding the point, or the window itself where it has
-/// none (see `the_window_under_the_point`).
+/// Deepest visible, enabled, non-transparent child holding `point` inside `window`, or `window`
+/// itself when it has none: the descent `WindowFromPoint` makes, applied to the window a tooltip
+/// stands over (`the_window_under_the_point`).
 ///
-/// It is the descent `WindowFromPoint` makes, done on a window the tooltip stands over rather than on
-/// the tooltip's own answer.
+/// CONTRACT: at most `THE_DESCENT_LIMIT` iterations; returns the current window when
+/// `ScreenToClient` fails or `ChildWindowFromPointEx` yields no distinct valid child.
 ///
-/// Safety: a question about the desktop's own window tree, asked of a window it gave out.
+/// SAFETY: asks the desktop about a window tree it handed out; dereferences nothing.
 unsafe fn the_leaf_at(window: HWND, point: POINT) -> HWND {
-    /// How far down one window's tree the descent goes: a listing's rows are a handful of windows
-    /// below its frame, and a bound keeps a tree this app cannot walk a walk that ends.
+    /// Depth bound for the child descent: a listing's rows sit a few levels below its frame; keeps
+    /// a tree this app cannot walk from looping forever.
     const THE_DESCENT_LIMIT: usize = 16;
 
     let mut at = window;
@@ -148,8 +147,8 @@ unsafe fn the_leaf_at(window: HWND, point: POINT) -> HWND {
             return at;
         }
 
-        // Safety: the desktop is asked for the child of a window it gave out, at a point in that
-        // window's own client coordinates.
+        // SAFETY: asks the desktop for a child of a window it gave out, at a point already converted
+        // to that window's client coordinates.
         let child = unsafe {
             ChildWindowFromPointEx(
                 at,
@@ -167,13 +166,14 @@ unsafe fn the_leaf_at(window: HWND, point: POINT) -> HWND {
     at
 }
 
-/// The first window below a tooltip in the z-order that is showing and holds a point, or nothing
-/// where the walk found none (see `the_window_under_the_point`).
+/// First visible top-level window below `tooltip` in the z-order that is not a tooltip and whose
+/// box holds `point`, or `None` when the walk finds none (`the_window_under_the_point`).
 ///
-/// Safety: the window handed in is one the desktop named, and the walk is of top-level windows.
+/// SAFETY: `tooltip` is a window handle named by the desktop; the walk follows `GW_HWNDNEXT` over
+/// top-level windows. Bounded by `THE_WALK_LIMIT` (300) so an unwalkable z-order terminates.
 unsafe fn the_window_below_a_tooltip(tooltip: HWND, point: POINT) -> Option<HWND> {
-    /// How far below a tooltip the walk looks: more windows than any desktop stacks, and a bound so
-    /// that a z-order this app cannot walk is a walk that ends rather than one that never does.
+    /// Z-order walk bound below a tooltip: larger than any desktop stacks; ensures a walk that
+    /// cannot finish terminates.
     const THE_WALK_LIMIT: usize = 300;
 
     let mut below = unsafe { GetWindow(tooltip, GW_HWNDNEXT) }.ok()?;
@@ -195,10 +195,11 @@ unsafe fn the_window_below_a_tooltip(tooltip: HWND, point: POINT) -> Option<HWND
     None
 }
 
-/// Whether a window's own box holds a point on the screen, read the way every box here is: the
-/// right and bottom edges are outside it.
+/// Whether `window`'s screen box holds `point`.
+/// UNIT: screen coordinates; half-open `[left, right) x [top, bottom)` (right and bottom edges are
+/// outside).
 ///
-/// Safety: asks the desktop for the rectangle of a window it gave out; nothing is dereferenced.
+/// SAFETY: asks the desktop for the rect of a window it gave out; dereferences nothing.
 unsafe fn holds_the_point(window: HWND, point: POINT) -> bool {
     let mut box_of = RECT::default();
     if unsafe { GetWindowRect(window, &mut box_of) }.is_err() {
@@ -211,11 +212,11 @@ unsafe fn holds_the_point(window: HWND, point: POINT) -> bool {
         && point.y < box_of.bottom
 }
 
-/// Whether a window is one of the desktop's tooltips — a `tooltips_class32` popup, asked of the
-/// window itself rather than of its frame, since a tooltip is its own root.
+/// Whether a window is a `tooltips_class32` tooltip; asked of the window itself rather than of
+/// its frame, because a tooltip is its own root.
 ///
-/// Allocation-free and one class read, because a `WH_MOUSE_LL` callback reaches this through
-/// `the_window_under_the_point` (see `press_is_inside_ours`).
+/// One class read, no lock/allocation: a `WH_MOUSE_LL` callback reaches this through
+/// `the_window_under_the_point` (`src/shell/wheel_input.rs::note_a_press`).
 pub(crate) fn tooltip_class_matches(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
@@ -229,26 +230,16 @@ pub(crate) fn tooltip_class_matches(hwnd: HWND) -> bool {
     }
 }
 
-/// Whether the window in front is a file listing — Explorer's own, or a Common Item Dialog.
+/// Whether the window in front is a previewable listing: `GetForegroundWindow` plus
+/// `src/app/seam.rs::a_listing_is_previewed` (Explorer folder frame, gated browse dialog /
+/// Everything / Q-Dir / Arke / rustyfiles / GPUI app, visible desktop icon view); an invalid
+/// foreground answers false.
 ///
-/// This is the form the low-level hooks use, because a `WH_KEYBOARD_LL` callback may not take a lock
-/// and the hook's own cached form of the question does. It is also the form the preview thread asks:
-/// the class of a window is not something that changes under the answer, so the cache the hook keeps
-/// is a memo of the lookup rather than a reading of the desktop.
-///
-/// **Both kinds of listing are answers here, because every caller means "the user is in a listing"** —
-/// a pin key pressed over a dialog is a press about the dialog, the bubble's key has a listing to come
-/// back in, and the state machine's active path is the one that asks where the pointer is. Explorer's
-/// own class alone read a dialog as somebody else's program: the state dropped to
-/// `VisibleNotFocused`, the pointer was never probed, and a file the user was looking at in Chrome's
-/// `Ctrl`+`O` had no preview at all (see `app::seam::a_listing_is_previewed`, which is where the
-/// four kinds of listing are told apart).
-///
-/// **The dialog half of that is the setting's**, and it is asked of the published fact rather than of
-/// the configuration for the reason everything here is: this is called from the keyboard hook, which
-/// may take no lock. Off, the answer is the one every caller had before a dialog was a listing at all —
-/// a dialog is no listing, and the roads that answer here stay quiet in it (see
-/// `app::seam::a_listing_is_previewed`).
+/// Uncached sibling of `src/shell/explorer_hook/window_state.rs::is_foreground_explorer` (which
+/// memoises via `src/shell/explorer_hook/focus_items.rs::is_explorer_window`, 1 s TTL) and
+/// `the_front_is_a_listing` (uncached). Callers: `src/ui/preview_window/event_loop.rs` — the
+/// pin-press listing test and the pin-band lowering check. Lock-free and allocation-free: class
+/// checks plus the GPUI process-image check.
 pub(crate) fn the_foreground_is_explorer() -> bool {
     unsafe {
         let foreground = GetForegroundWindow();
@@ -259,21 +250,16 @@ pub(crate) fn the_foreground_is_explorer() -> bool {
     }
 }
 
-/// Whether a window is part of one of Explorer's folder windows, by the class of the frame it stands
-/// in.
+/// Whether a window is part of an Explorer folder window: the class of `the_frame_of(hwnd)`
+/// contains `cabinetwclass` or `explorerwclass` (ASCII case-insensitive; the browser frame a
+/// folder is drawn in and the legacy `ExploreWClass`).
 ///
-/// The class is the whole of the test, and both of Explorer's are matched: the browser frame a folder
-/// is drawn in (`CabinetWClass`), and the older frame (`ExploreWClass`) a shell that still has one
-/// puts up. The rest of the shell is explorer.exe as well — `Progman` and `WorkerW` are the desktop,
-/// the taskbar and the Start menu are windows of its own — which is why the process is not asked
-/// instead: it answers yes for every one of them.
+/// WHY class-only: explorer.exe also owns `Progman`/`WorkerW` (desktop), the taskbar and Start
+/// menu, so a process test would answer yes for all of them.
 ///
-/// **Asked of the frame rather than of the window handed in, because a click inside a listing lands
-/// on a child of it** (see `the_frame_of`). Asked of the child alone this answered no for the whole
-/// of a window the user was working in: a press in the file view was never read as a press in a
-/// listing, so the pin raised over that listing was never put back behind it, and one answered as a
-/// press on the child left a placement asked to put a window behind a child — a call the desktop
-/// does nothing with.
+/// GOTCHA: tested on the frame, because a click inside a listing lands on a child; a child-only
+/// test answered no in the file view (pin never put behind the listing) and asked placements to
+/// go behind a child, which the desktop ignores.
 pub(crate) fn explorer_class_matches(hwnd: HWND) -> bool {
     let frame = the_frame_of(hwnd);
 
@@ -290,30 +276,31 @@ pub(crate) fn explorer_class_matches(hwnd: HWND) -> bool {
     }
 }
 
-/// Whether a window is the desktop's own icon view — the Shell's `SHELLDLL_DefView`/`SysListView32`
-/// under `Progman` (or under the `WorkerW` an animated wallpaper moves it to).
+/// Whether a window is the desktop's own icon view: a `Progman` or `WorkerW` (animated wallpaper)
+/// frame holding `SHELLDLL_DefView` -> `SysListView32`.
 ///
-/// It is a listing of its own and never one of Explorer's folder windows: `explorer_class_matches`
-/// stays folder-only, because the window counts, the pace and the covered-window rule are read from
-/// those, while the desktop is always on screen. Its rows are the desktop icons, which the desktop's
-/// Shell view answers with the same filesystem paths a folder view does (see `explorer_hook::desktop`).
+/// It is a listing of its own, never an Explorer folder window: `explorer_class_matches` stays
+/// folder-only because the window counts, pace and covered-window rule are read from Explorer
+/// frames, while the desktop is always on screen. Its rows are desktop icons; the desktop Shell
+/// view answers the same filesystem paths as a folder view
+/// (`src/shell/explorer_hook/desktop.rs`).
 ///
-/// Asked of the root frame's class and then of the two children that draw the icons, so a `WorkerW`
-/// that only draws a wallpaper is no listing: only the frame holding a `SHELLDLL_DefView` with a
-/// `SysListView32` inside it is. One class lookup and two child lookups, with no lock and no
-/// allocation: a `WH_MOUSE_LL` callback reaches this through `app::seam::a_listing_is_previewed`.
+/// CONTRACT: tree-only, no visibility check (`desktop_listing_matches` adds the visible checks).
+/// Asked of the root frame class and its `SHELLDLL_DefView`/`SysListView32` children, so a
+/// wallpaper-only `WorkerW` is no listing. One class read + two child lookups, no lock/allocation;
+/// a `WH_MOUSE_LL` callback reaches this through `src/app/seam.rs::a_listing_is_previewed`.
 pub(crate) fn desktop_class_matches(hwnd: HWND) -> bool {
     let frame = the_frame_of(hwnd);
     !frame.is_invalid() && desktop_frame_class_matches(frame) && desktop_icon_view(frame).is_some()
 }
 
-/// Whether a window is the desktop's icon view **and its icons are showing**: the same tree as
-/// `desktop_class_matches` with the icon list visible (`View → Show desktop icons` on).
+/// Whether a window is the desktop icon view and its icons are showing: the same tree as
+/// `desktop_class_matches` with the frame and the `SysListView32` icon list visible
+/// (`View -> Show desktop icons` on).
 ///
-/// This is the question every road that may act on the desktop asks through
-/// `app::seam::a_listing_is_previewed` and the window counts: with the icons hidden the desktop is
-/// no listing to keep the loop awake for or to resolve an invisible row in, and the app behaves as
-/// it did before the desktop was one.
+/// Asked by `src/app/seam.rs::a_listing_is_previewed` and the window counts
+/// (`src/shell/explorer_hook/window_state.rs::get_explorer_window_counts`): with icons hidden the
+/// desktop is no listing to keep the loop awake for or to resolve an invisible row in.
 pub(crate) fn desktop_listing_matches(hwnd: HWND) -> bool {
     let frame = the_frame_of(hwnd);
     !frame.is_invalid()
@@ -322,8 +309,8 @@ pub(crate) fn desktop_listing_matches(hwnd: HWND) -> bool {
         && desktop_icon_view(frame).is_some_and(|list| unsafe { IsWindowVisible(list).as_bool() })
 }
 
-/// Whether `frame` is one of the two top-level classes the desktop's icon view stands under:
-/// `Progman`, or the `WorkerW` an animated wallpaper moves it to.
+/// Whether `frame`'s class is exactly `Progman` or `WorkerW` (ASCII case-insensitive): the two
+/// top-level classes the desktop icon view stands under.
 fn desktop_frame_class_matches(frame: HWND) -> bool {
     unsafe {
         let mut class_name = [0u16; 32];
@@ -339,7 +326,8 @@ fn desktop_frame_class_matches(frame: HWND) -> bool {
     }
 }
 
-/// The `SysListView32` (`FolderView`) the Shell draws the desktop icons in, under `frame`.
+/// The `SysListView32` (`FolderView`) the Shell draws the desktop icons in, under `frame`;
+/// `None` when the `SHELLDLL_DefView` -> `SysListView32` child chain is missing.
 fn desktop_icon_view(frame: HWND) -> Option<HWND> {
     unsafe {
         let def_view = FindWindowExW(frame, None, w!("SHELLDLL_DefView"), PCWSTR::null()).ok()?;
@@ -351,35 +339,31 @@ fn desktop_icon_view(frame: HWND) -> Option<HWND> {
     }
 }
 
-/// The control id of the name field every Common Item Dialog carries — `File name:` on an Open or
-/// a Save As, `Folder:` on a folder pick. It is what tells a file dialog from the other windows drawn
-/// in the same class: a message box has a `Static` and buttons and no name field at all, and a
-/// property sheet is a `SysTabControl32` over nested `#32770`s with none either (see
-/// `file_dialog_class_matches`).
+/// Control id of the name field every Common Item Dialog carries (`File name:` on Open or Save
+/// As, `Folder:` on a folder pick).
+/// CONTRACT: control id 1148; tells a file dialog from other `#32770` windows: a message box has a
+/// `Static` and buttons and no name field, and a property sheet is a `SysTabControl32` over nested
+/// `#32770`s with none either (see `file_dialog_class_matches`).
 pub(crate) const THE_NAME_EDIT_CONTROL_ID: i32 = 1148;
 
-/// Whether a window is part of a **Common Item Dialog** — every Vista+ file dialog the machine
-/// draws for another program: Chrome's or Notepad's `Ctrl`+`O`, a `Save As`, a folder pick.
+/// Whether a window is part of a Common Item Dialog: a Vista+ file dialog drawn for another
+/// program (Chrome's or Notepad's `Ctrl`+`O`, a `Save As`, a folder pick).
 ///
-/// They are listings and are nothing like Explorer's frame. Each is an owned `#32770` in the process
-/// that asked for it, and its contents are the shell's own: a `DUIViewWndClassName` holding a
-/// `DirectUIHWND`, the rows inside that, the navigation pane and an address breadcrumb. So the folder
-/// it is showing is read from the dialog (see `explorer_hook::file_dialog`) and its items are named
-/// by the shell the same way a folder view's are — which is why it is a listing the hook has to
-/// recognize rather than a window of no interest.
+/// It is a listing and nothing like an Explorer frame: an owned `#32770` in the requesting
+/// process with shell-drawn contents (`DUIViewWndClassName` holding `DirectUIHWND` rows, the
+/// navigation pane and address breadcrumb). The shown folder is read from the dialog
+/// (`src/shell/explorer_hook/file_dialog.rs`) and items are named by the shell as in a folder view,
+/// so the hook must recognise it as a listing.
 ///
-/// **The three facts are asked of the frame, and each of them alone would be wrong.** The class
-/// `#32770` is the dialog class as a whole — a message box, a property sheet and a print dialog are
-/// all of it — so the name field's control id is what narrows it to a *file* dialog, and the
-/// `DUIViewWndClassName` is what says the shell is drawing rows in it rather than a message or a page
-/// of tabs. A `#32770` without either is one this app has no listing in, and answering yes for it
-/// would put a hover over anything a program asks the user.
+/// INVARIANT: all three facts are tested on `the_frame_of(hwnd)`; each alone is wrong. `#32770`
+/// is also a message box, property sheet and print dialog, so `THE_NAME_EDIT_CONTROL_ID` narrows
+/// it to a file dialog and `DUIViewWndClassName` says the shell draws rows in it. A `#32770`
+/// missing either is no listing (answering yes would put a hover over anything a program asks).
 ///
-/// One class compare and two window lookups, with no lock and no allocation: a `WH_MOUSE_LL` callback
-/// reaches this through `app::seam::a_listing_is_previewed`, so nothing here may wait on anything. It is not memoized
-/// here for the same reason the Explorer classes are not: the ask is cheap enough that a hook call
-/// paying for a lock to save it would cost more than the lookups, and the hook's own cached form of
-/// the question is the memo (`is_explorer_window`).
+/// One class read + `GetDlgItem` + `FindWindowExW`, no lock/allocation: a `WH_MOUSE_LL` callback
+/// reaches this through `src/app/seam.rs::a_listing_is_previewed`, so it may not wait. Not memoized
+/// here: the hook's cached form `src/shell/explorer_hook/focus_items.rs::is_explorer_window` (1 s
+/// `EXPLORER_WINDOW_CACHE_TTL_MS`) is the memo.
 pub(crate) fn file_dialog_class_matches(hwnd: HWND) -> bool {
     let frame = the_frame_of(hwnd);
     if frame.is_invalid() {
@@ -393,34 +377,36 @@ pub(crate) fn file_dialog_class_matches(hwnd: HWND) -> bool {
             return false;
         }
 
-        // The name field: a message box or a property sheet has none, and a dialog that has one is
-        // a dialog asking for a file.
+        // Name-field control id: a message box or property sheet has none; a dialog with one asks
+        // for a file.
         if GetDlgItem(frame, THE_NAME_EDIT_CONTROL_ID).is_err() {
             return false;
         }
 
-        // And the shell's own row host inside it, which a `#32770` that is a window of its own
-        // process's (a message box, a settings page) does not have.
+        // Shell row host: a plain `#32770` (message box, settings page) has none.
         FindWindowExW(frame, None, w!("DUIViewWndClassName"), PCWSTR::null()).is_ok()
     }
 }
 
-// A listing is Explorer's folder window, a Common Item Dialog, Everything's results, a Q-Dir pane, or
-// a GPU-drawn file manager (Arke, rustyfiles, another GPUI application) — one predicate per kind rather
-// than one union, because each is a setting of its own where a preview is decided
-// (`app::seam::a_listing_is_previewed`).
-// Anything that means "is this Explorer's own folder window" asks `explorer_class_matches`, which stays
-// narrow: none of the others is an Explorer window, and counting one as one would move the window
-// counts the pace and the covered-window rule are read from.
+// Listing kinds (combined by `src/app/seam.rs::a_listing_is_previewed`): Explorer folder
+// (`explorer_class_matches`), Common Item Dialog (`file_dialog_class_matches`, gated by
+// `BROWSE_DIALOG_PREVIEWS`), Everything (`everything_class_matches`), Q-Dir
+// (`q_dir_class_matches`), Arke (`arke_class_matches`), rustyfiles/other GPUI
+// (`gpui_class_matches` + `window_process_image_matches`), and desktop icon view
+// (`desktop_listing_matches`). One predicate per kind; switchable kinds are gated by their own
+// published `RunFact<AtomicBool>` in seam, never here (hook callbacks may not lock); Explorer and
+// desktop have no switch. Anything asking "is this Explorer's own folder window" uses
+// `explorer_class_matches`, which stays folder-only: counting another kind as one would move the
+// window counts, pace and covered-window rule.
 
-/// The class of voidtools Everything's frame, and of the frames of a second instance beside it.
+/// Whether a window is a voidtools Everything frame, including a second instance's frame.
 ///
-/// The bare name is 1.5.0.1423b's own; an instance that is not the first is reported to carry the
-/// instance in brackets after it (`EVERYTHING_(1.5a)`), which is read here as the same class because
-/// a frame is a frame — and the bracket is what keeps the rest of that program's windows out, since
-/// every one of them puts something plainer after the same letters: `EVERYTHING_TASKBAR_NOTIFICATION`
-/// is its IPC window and `EVERYTHING_RESULT_LIST_FOCUS` a hidden stand-in for the rows' focus, and
-/// neither of them is a window a listing is drawn in.
+/// `EVERYTHING` is 1.5.0.1423b's class; a non-first instance reports the instance in brackets
+/// (`EVERYTHING_(1.5a)`) and is read as the same class. The bracket also keeps the program's other
+/// windows out: `EVERYTHING_TASKBAR_NOTIFICATION` (IPC) and `EVERYTHING_RESULT_LIST_FOCUS` (hidden
+/// rows focus stand-in) append something plainer to the same letters and draw no listing.
+///
+/// CONTRACT: frame class via `the_frame_of`; see `a_frame_class_of_everything`.
 pub(crate) fn everything_class_matches(hwnd: HWND) -> bool {
     let frame = the_frame_of(hwnd);
     if frame.is_invalid() {
@@ -434,11 +420,12 @@ pub(crate) fn everything_class_matches(hwnd: HWND) -> bool {
     }
 }
 
-/// Whether a window class is Everything's frame — see `everything_class_matches` for why the two
-/// forms are read as one class and why the bracket is what tells them from the program's others.
+/// Whether a UTF-16 class name is Everything's frame class: exact `everything` (ASCII
+/// case-insensitive) or a name starting with `everything_(` (second-instance form; see
+/// `everything_class_matches` for why the bracket separates it from the program's other windows).
 ///
-/// Allocation-free and one pass, because a `WH_MOUSE_LL` callback reaches this through
-/// `app::seam::a_listing_is_previewed` and may wait on nothing.
+/// Allocation-free single pass; a `WH_MOUSE_LL` callback reaches this through
+/// `src/app/seam.rs::a_listing_is_previewed` and may not wait.
 pub(crate) fn a_frame_class_of_everything(class_name: &[u16]) -> bool {
     const THE_FRAME: &[u8] = b"everything";
     const AN_INSTANCE: &[u8] = b"everything_(";
@@ -451,12 +438,12 @@ pub(crate) fn a_frame_class_of_everything(class_name: &[u16]) -> bool {
         || starts_with_ascii_ignore_case(class_name, AN_INSTANCE)
 }
 
-/// The class prefix of **Q-Dir**'s frame, and nothing after it.
+/// Whether a window is a Q-Dir frame: class `ATL:` followed by the hex address of the window
+/// procedure that draws it (see `a_frame_class_of_q_dir`).
 ///
-/// Q-Dir draws one frame holding four panes, and its class is an ATL host's own: `ATL:` followed by the
-/// **address** of the window procedure that draws it. That address moves with ASLR and with every
-/// update, so the prefix is the whole of the class that is a fact — matching any part of the suffix
-/// would answer for one build of one program on one boot, and for nothing afterwards.
+/// Q-Dir draws one frame holding four panes; its class is an ATL host's own, `ATL:` plus that
+/// address. The address moves with ASLR and every update, so the `ATL:` prefix is the whole
+/// non-volatile fact; matching any suffix would answer for one build on one boot only.
 pub(crate) fn q_dir_class_matches(hwnd: HWND) -> bool {
     let frame = the_frame_of(hwnd);
     if frame.is_invalid() {
@@ -470,13 +457,13 @@ pub(crate) fn q_dir_class_matches(hwnd: HWND) -> bool {
     }
 }
 
-/// Whether a window class is Q-Dir's frame — the `ATL:` prefix and an address after it, for the reason
-/// `q_dir_class_matches` gives.
+/// Whether a UTF-16 class name is Q-Dir's frame class: `atl:` prefix (ASCII case-insensitive)
+/// followed by at least 8 hex digits and nothing else, per `q_dir_class_matches`.
 ///
-/// The part after the colon is the address itself, so it is read as one: hex digits and long enough to
-/// be an address rather than the prefix a class of some other program's happens to start with.
-/// Allocation-free and one pass, because a `WH_MOUSE_LL` callback reaches this through
-/// `app::seam::a_listing_is_previewed` and may wait on nothing.
+/// CONTRACT: all characters after the colon must be ASCII hex digits and the suffix at least 8
+/// chars, so a bare prefix or truncated address is rejected.
+/// Allocation-free single pass; a `WH_MOUSE_LL` callback reaches this through
+/// `src/app/seam.rs::a_listing_is_previewed` and may not wait.
 pub(crate) fn a_frame_class_of_q_dir(class_name: &[u16]) -> bool {
     const THE_PREFIX: &[u8] = b"atl:";
     const THE_SHORTEST_ADDRESS: usize = 8;
@@ -488,33 +475,35 @@ pub(crate) fn a_frame_class_of_q_dir(class_name: &[u16]) -> bool {
             .all(|ch| *ch < 0x80 && (*ch as u8).is_ascii_hexdigit())
 }
 
-/// Whether a window is an **Arke** frame (`github.com/Koimsurai/Arke`): the class `ArkeWindow`, which
-/// the program registers itself. Popups, menus and tooltips carry a different class
-/// (`ArkeWindow.Popup`), so the class is matched whole and a popup is never a frame.
+/// Whether a window is an Arke frame (`github.com/Koimsurai/Arke`): frame class exactly
+/// `ArkeWindow` (ASCII case-insensitive), which Arke registers itself.
 ///
-/// Allocation-free and one class lookup, because a low-level hook callback reaches this through
-/// `app::seam::a_listing_is_previewed` and may wait on nothing (see `the_frame_of`).
+/// GOTCHA: popups, menus and tooltips carry `ArkeWindow.Popup`, so the class is matched whole and
+/// a popup is never a frame.
+///
+/// Allocation-free single class lookup; a low-level hook callback reaches this through
+/// `src/app/seam.rs::a_listing_is_previewed` (see `the_frame_of`).
 pub(crate) fn arke_class_matches(hwnd: HWND) -> bool {
     a_frame_class_is_one_of(hwnd, &[b"arkewindow"])
 }
 
-/// Whether a window is a **GPUI** window: the class stock GPUI registers (`Zed::Window`) or the one
-/// rf-gpui registers (`GPUI::Window`, rustyfiles 1.3 and later).
+/// Whether a window is a GPUI window: frame class `Zed::Window` (stock GPUI) or `GPUI::Window`
+/// (rf-gpui, rustyfiles 1.3 and later), matched whole and ASCII case-insensitively.
 ///
-/// **The class is every GPUI program's**, so it is not by itself a listing: the caller asks the process
-/// image beside it (`window_process_image_matches`) and the setting that belongs to that program (see
-/// `app::seam::a_listing_is_previewed`). Allocation-free and one class lookup, so a low-level hook may
-/// ask it.
+/// The class is shared by every GPUI program, so it is not by itself a listing: callers also ask
+/// the process image (`window_process_image_matches`) and the program's switch (see
+/// `src/app/seam.rs::a_listing_is_previewed`). Allocation-free single class lookup, so a
+/// low-level hook may ask it.
 ///
-/// `GPUI::PlatformWindow` is deliberately not matched: that class is GPUI's hidden platform message
-/// window (created with no size and never shown), not a window in which a program draws its files.
+/// `GPUI::PlatformWindow` is deliberately not matched: GPUI's hidden platform message window
+/// (created sizeless, never shown), not a window in which a program draws files.
 pub(crate) fn gpui_class_matches(hwnd: HWND) -> bool {
     a_frame_class_is_one_of(hwnd, &[b"zed::window", b"gpui::window"])
 }
 
-/// Whether a window's frame class is one of `classes`, compared whole and case-insensitively against
-/// ASCII class names. The frame is what is asked (see `the_frame_of`), so a window of a popup or a
-/// child is answered by the frame it stands in.
+/// Whether the frame class of `hwnd` equals one of `classes` (whole class, ASCII
+/// case-insensitive). `the_frame_of` names the frame, so a popup or child answers for the frame
+/// it stands in.
 fn a_frame_class_is_one_of(hwnd: HWND, classes: &[&[u8]]) -> bool {
     let frame = the_frame_of(hwnd);
     if frame.is_invalid() {
@@ -539,15 +528,17 @@ fn a_frame_class_is_one_of(hwnd: HWND, classes: &[&[u8]]) -> bool {
     }
 }
 
-/// Whether the program behind `hwnd` has the image name `exe` (`rustyfiles.exe`), compared against the
-/// last path component of its full image path.
+/// Whether the program behind `hwnd` has image leaf name `exe` (e.g. `rustyfiles.exe`): the last
+/// `\` or `/` component of its full image path, ASCII case-insensitive and exact length.
 ///
-/// **The window class is not the program.** A stock GPUI class is shared by every GPUI application and
-/// a WinUI class by every WinUI 3 one, so the executable name is what tells one program from another.
-/// It is one `GetWindowThreadProcessId`, one `OpenProcess`, one `QueryFullProcessImageNameW` into this
-/// function's own stack buffer and one `CloseHandle`: no lock and no heap allocation, so a low-level
-/// hook callback may ask it. A process that cannot be opened (another user's, an elevated program's
-/// from a non-elevated caller) answers no rather than a wrong name.
+/// WHY process image: a window class is not the program — the GPUI class is shared by every GPUI
+/// application and a WinUI 3 class by every WinUI 3 application — so the executable name is what
+/// tells one program from another.
+///
+/// CONTRACT: `the_frame_of(hwnd)` supplies the frame; invalid frame/pid, an unopenable process
+/// (another user's, elevated from non-elevated) or a failed query answers false. Cost: one
+/// `GetWindowThreadProcessId`, one `OpenProcess`, one `QueryFullProcessImageNameW` into a 1024-u16
+/// stack buffer and one `CloseHandle`; no lock and no heap allocation, so a low-level hook may ask.
 pub(crate) fn window_process_image_matches(hwnd: HWND, exe: &[u8]) -> bool {
     let frame = the_frame_of(hwnd);
     if frame.is_invalid() {
@@ -555,7 +546,7 @@ pub(crate) fn window_process_image_matches(hwnd: HWND, exe: &[u8]) -> bool {
     }
 
     let mut pid = 0u32;
-    // Safety: asks the desktop for the process of a handle it gave out; dereferences nothing.
+    // SAFETY: asks the desktop for the process of a handle it gave out; dereferences nothing.
     unsafe { GetWindowThreadProcessId(frame, Some(&mut pid)) };
     if pid == 0 {
         return false;
@@ -563,8 +554,8 @@ pub(crate) fn window_process_image_matches(hwnd: HWND, exe: &[u8]) -> bool {
 
     let mut name = [0u16; 1024];
     let mut length = name.len() as u32;
-    // Safety: the buffer is this call's own and its length is handed over with it; a process that
-    // cannot be opened answers `false` rather than a name.
+    // SAFETY: `name` is this call's own stack buffer and its length is passed with it; an
+    // unopenable process answers `false`, never a name.
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
@@ -594,9 +585,13 @@ pub(crate) fn window_process_image_matches(hwnd: HWND, exe: &[u8]) -> bool {
             .all(|(ch, byte)| *ch < 0x80 && (*ch as u8).eq_ignore_ascii_case(byte))
 }
 
-/// The full image path of the program behind `hwnd`, for the roads that need to start it again (Arke's
-/// own `--api` command line, see `explorer_hook::arke`). Allocation is fine here: it is read once per
-/// frame when an answer is due, never from a hook callback.
+/// Full image path of the program behind `hwnd` (UTF-16 lossy `PathBuf`), for callers that must
+/// relaunch it (Arke's `--api` command line, `src/shell/explorer_hook/arke.rs`).
+///
+/// CONTRACT: `the_frame_of` + `GetWindowThreadProcessId` + `OpenProcess` +
+/// `QueryFullProcessImageNameW` into a 1024-u16 stack buffer; invalid frame/pid or an unopenable
+/// process answers `None`. Allocates the returned `PathBuf`, so never called from a hook callback:
+/// read once per frame when an answer is due.
 pub(crate) fn the_image_path_of(hwnd: HWND) -> Option<std::path::PathBuf> {
     let frame = the_frame_of(hwnd);
     if frame.is_invalid() {
@@ -604,7 +599,7 @@ pub(crate) fn the_image_path_of(hwnd: HWND) -> Option<std::path::PathBuf> {
     }
 
     let mut pid = 0u32;
-    // Safety: asks the desktop for the process of a handle it gave out; dereferences nothing.
+    // SAFETY: asks the desktop for the process of a handle it gave out; dereferences nothing.
     unsafe { GetWindowThreadProcessId(frame, Some(&mut pid)) };
     if pid == 0 {
         return None;
@@ -612,8 +607,8 @@ pub(crate) fn the_image_path_of(hwnd: HWND) -> Option<std::path::PathBuf> {
 
     let mut name = [0u16; 1024];
     let mut length = name.len() as u32;
-    // Safety: the buffer is this call's own and its length is handed over with it; a process that
-    // cannot be opened answers `None` rather than a path.
+    // SAFETY: `name` is this call's own stack buffer and its length is passed with it; an
+    // unopenable process answers `None`, never a path.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let asked = QueryFullProcessImageNameW(
@@ -631,8 +626,8 @@ pub(crate) fn the_image_path_of(hwnd: HWND) -> Option<std::path::PathBuf> {
     )))
 }
 
-/// Whether a class name begins with an ASCII needle, compared one code unit at a time and without
-/// allocating: a `u16` outside ASCII can never match a byte of it.
+/// Whether UTF-16 `haystack` starts with ASCII `needle`, compared one code unit per byte without
+/// allocating; a `u16 >= 0x80` can never match an ASCII byte.
 pub(crate) fn starts_with_ascii_ignore_case(haystack: &[u16], needle: &[u8]) -> bool {
     haystack.len() >= needle.len()
         && haystack
@@ -641,8 +636,10 @@ pub(crate) fn starts_with_ascii_ignore_case(haystack: &[u16], needle: &[u8]) -> 
             .all(|(ch, byte)| *ch < 0x80 && (*ch as u8).eq_ignore_ascii_case(byte))
 }
 
-/// Allocation-free equivalent of lowercasing the class name and searching for an ASCII needle. A
-/// `u16` outside ASCII becomes U+FFFD under `to_string_lossy` and can never match, so it is skipped.
+/// Allocation-free ASCII case-insensitive substring search over UTF-16 `haystack`: true when any
+/// same-length window matches `needle` byte per code unit; a `u16 >= 0x80` never matches an ASCII
+/// byte. WHY: avoids allocating a `String` for each window-class read; non-ASCII code units can
+/// never equal an ASCII needle.
 pub(crate) fn utf16_contains_ascii_ignore_case(haystack: &[u16], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -673,34 +670,32 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        // Safety: the default procedure answers a message this window's own class never handles.
+        // SAFETY: default proc handles a message this test window's class never handles.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    /// The windows one of these tests makes, put away when the test ends: a panic in an assertion
-    /// leaves none of them on the desktop for the suite running beside it to count as an Explorer
-    /// window.
+    /// Windows a test creates, destroyed on drop: an assertion panic leaves none of them on the
+    /// desktop for a parallel suite to count as an Explorer window.
     #[derive(Default)]
     struct WindowsOfTheTest {
         made: Vec<HWND>,
     }
 
     impl WindowsOfTheTest {
-        /// A window of this process's own named as the Shell names one of its own: class names are
-        /// per process, so a name Explorer holds is free here.
+        /// A window of this process named like a Shell class: class names are per process, so a
+        /// name Explorer holds is free here.
         ///
-        /// Safety: the window is made where no display is and is never shown, and the test puts it
-        /// away with the rest of the set.
+        /// SAFETY: made at (-32000, -32000) where no display is and never shown; destroyed by
+        /// `WindowsOfTheTest::drop`.
         unsafe fn a_window_named(&mut self, class: PCWSTR, parent: Option<HWND>) -> HWND {
             self.a_child_named(class, parent, None)
         }
 
-        /// The same window with a **control id**, which is what a dialog's own controls are named by
-        /// and what `GetDlgItem` reads them back through: a `#32770` is a real dialog to the desktop
-        /// only where its controls carry ids, and the name field's is what tells a file dialog from
-        /// a message box (see `file_dialog_class_matches`).
+        /// Same window with a control id: `GetDlgItem` reads a dialog's controls back by id, and
+        /// the name field's id is what tells a file dialog from a message box (see
+        /// `file_dialog_class_matches`).
         ///
-        /// Safety: as above.
+        /// SAFETY: as `a_window_named`; made off-screen and never shown, destroyed by `Drop`.
         unsafe fn a_child_named(
             &mut self,
             class: PCWSTR,
@@ -714,11 +709,11 @@ mod tests {
                 lpszClassName: class,
                 ..Default::default()
             };
-            // Already registered by an earlier window of this test: the same class, once.
+            // Already registered by an earlier window in this test: register the same class once.
             let _ = unsafe { RegisterClassW(&wc) };
 
             let style = if parent.is_some() { WS_CHILD } else { WS_POPUP };
-            // Safety: the class is registered above, and the window is made where no display is.
+            // SAFETY: class registered above; window made at (-32000, -32000) and never shown.
             let hwnd = unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
@@ -746,7 +741,7 @@ mod tests {
 
     impl Drop for WindowsOfTheTest {
         fn drop(&mut self) {
-            // Safety: every handle is a window this test made, and each is destroyed once here.
+            // SAFETY: every handle is a window this test made, each destroyed once here.
             unsafe {
                 for window in self.made.drain(..) {
                     let _ = DestroyWindow(window);
@@ -755,21 +750,21 @@ mod tests {
         }
     }
 
-    /// **A press anywhere inside a folder window is a press in Explorer, whatever part of it the
-    /// click landed on.** Every child class the Shell draws a listing with is the window the desktop
-    /// names for that press — the view, its rows, the tree, the toolbars, the status bar — so the
-    /// answer is the frame's and not the window's own (see `explorer_class_matches` and
-    /// `the_frame_of`).
+    /// A press anywhere inside a folder window is a press on Explorer, whatever child it lands on:
+    /// the view, rows, tree, toolbar and status bar all resolve to the frame (`the_frame_of`,
+    /// `explorer_class_matches`). A window of another program never matches; the null window
+    /// (`HWND::default()`) matches nothing either.
     ///
-    /// It is one answer for every question the app asks about a window: the pin's demotion, the
-    /// engine's keyboard, a hover's admission, and whether the bubble's key has a listing to come
-    /// back in.
+    /// One answer backs every caller: pin demotion
+    /// (`src/shell/explorer_hook/window_state.rs::the_pick_road_answers`), the keyboard hook's
+    /// foreground listing test (`src/shell/key_input.rs::foreground_is_a_listing`), hover
+    /// admission (`is_explorer_window`), and the selection-event filter.
     #[test]
     fn a_click_inside_a_listing_is_a_click_on_explorer() {
         let mut windows = WindowsOfTheTest::default();
 
-        // Safety: every window is this test's own, made where no display is and shown never, and the
-        // set puts them away when the test ends.
+        // SAFETY: every window is this test's own, made off-screen and never shown; the set
+        // destroys them when the test ends.
         let (frame, children, another_program) = unsafe {
             let frame = windows.a_window_named(w!("CabinetWClass"), None);
             let view = windows.a_window_named(w!("SHELLDLL_DefView"), Some(frame));
@@ -823,23 +818,20 @@ mod tests {
         );
     }
 
-    /// **A `#32770` is a listing only where it is a file dialog**, and the three windows below are
-    /// the ones that prove it: a file dialog's frame carries the name field and the shell's row host,
-    /// a message box carries neither, and a property sheet is a page of tabs over the same class. Read
-    /// by the class alone, every one of them would be a listing — which is what a hover over a
-    /// program's own message would have been, and what the control id and the row host are here to
-    /// stop.
+    /// A `#32770` is a listing only where it is a file dialog: the file dialog carries the name
+    /// field and the shell row host, a message box carries neither, and a property sheet is tabs
+    /// over nested pages of the same class. Class alone would make all three listings — a hover
+    /// over a program's own message — which the control id and row host prevent.
     ///
-    /// What a dialog is *for* is the other half: it is a listing, and never an Explorer window.
-    /// Explorer's own class is what the window counts, the pace and the covered-window rule are read
-    /// from, and a dialog counted as one would make the count depend on how many programs happen to
-    /// have a file dialog open.
+    /// A dialog is a listing and never an Explorer window: Explorer's class is what the window
+    /// counts, pace and covered-window rule are read from, and counting a dialog as one would tie
+    /// the count to how many programs have a file dialog open.
     #[test]
     fn a_file_dialog_is_a_listing_and_never_an_explorer_window() {
         let mut windows = WindowsOfTheTest::default();
 
-        // Safety: every window is this test's own, made where no display is and shown never, and
-        // the set puts them away when the test ends.
+        // SAFETY: every window is this test's own, made off-screen and never shown; the set
+        // destroys them when the test ends.
         let (dialog, rows_host, name_edit, message_box, property_sheet) = unsafe {
             let dialog = windows.a_window_named(w!("#32770"), None);
             let rows_host = windows.a_window_named(w!("DUIViewWndClassName"), Some(dialog));
@@ -848,12 +840,12 @@ mod tests {
             let rows = windows.a_window_named(w!("DirectUIHWND"), Some(rows_host));
             let _ = windows.a_window_named(w!("CtrlNotifySink"), Some(rows));
 
-            // A message box: `Static` and a button, and no name field at all.
+            // A message box: `Static` and a button, no name field.
             let message_box = windows.a_window_named(w!("#32770"), None);
             let _ = windows.a_child_named(w!("Static"), Some(message_box), Some(0xFFFF));
             let _ = windows.a_child_named(w!("Button"), Some(message_box), Some(1));
 
-            // A property sheet: a tab control over nested pages, and the row host none of them has.
+            // A property sheet: a tab control over nested pages, no row host.
             let property_sheet = windows.a_window_named(w!("#32770"), None);
             let _ = windows.a_child_named(w!("SysTabControl32"), Some(property_sheet), None);
 
@@ -889,23 +881,24 @@ mod tests {
             "and neither is any other kind of listing either: a hover there would be a hover over a program's own window"
         );
 
-        // **A dialog is a listing and never an Explorer window.** The window counts, the pace and
-        // the covered-window rule are Explorer's own, and a dialog is neither counted nor hidden —
-        // a dialog in front of a folder window is what that folder window is still visible behind.
+        // A dialog is a listing and never an Explorer window: the window counts, pace and
+        // covered-window rule are Explorer's own; a dialog is neither counted nor a foreground
+        // cover — a dialog in front of a folder window leaves that window visible behind it.
         assert!(
             !explorer_class_matches(dialog) && !explorer_class_matches(rows_host),
             "Explorer's own class stays Explorer's"
         );
     }
 
-    /// A bare `Progman` is no folder window, dialog or Everything frame: the desktop is a listing of
-    /// its own kind only through the icon view under it, and the folder classes keep their own
-    /// answers (see `the_desktop_icon_view_is_a_listing_of_its_own_kind`).
+    /// A bare `Progman` is no Explorer folder window, file dialog or Everything frame, and neither
+    /// is the taskbar (`Shell_TrayWnd`); the desktop is a listing of its own kind only through the
+    /// icon view under it, so a bare `Progman` is also no `desktop_class_matches` (see
+    /// `the_desktop_icon_view_is_a_listing_of_its_own_kind`).
     #[test]
     fn the_desktop_frame_is_no_folder_window_or_dialog() {
         let mut windows = WindowsOfTheTest::default();
 
-        // Safety: this test's own windows, made where no display is and shown never.
+        // SAFETY: this test's own windows, made off-screen and never shown.
         let (folder, desktop, taskbar) = unsafe {
             (
                 windows.a_window_named(w!("CabinetWClass"), None),
@@ -936,16 +929,16 @@ mod tests {
         );
     }
 
-    /// **The desktop's icon view is a listing of its own kind**: its frame is `Progman` or the
-    /// `WorkerW` an animated wallpaper moves the icon view under, and what makes it a listing is the
-    /// `SHELLDLL_DefView` → `SysListView32` that draws the icons. A `WorkerW` that only draws a
-    /// wallpaper holds no such tree and is no listing, and the desktop is still no Explorer folder
-    /// window (`explorer_class_matches` stays folder-only).
+    /// The desktop icon view is a listing of its own kind: its frame is `Progman` or the `WorkerW`
+    /// an animated wallpaper moves the icon view under, and the `SHELLDLL_DefView` ->
+    /// `SysListView32` tree is what makes it a listing. A wallpaper-only `WorkerW` is none; the
+    /// desktop is never an Explorer folder window or a dialog; a hidden icon list is not
+    /// `desktop_listing_matches`.
     #[test]
     fn the_desktop_icon_view_is_a_listing_of_its_own_kind() {
         let mut windows = WindowsOfTheTest::default();
 
-        // Safety: this test's own windows, made where no display is and shown never.
+        // SAFETY: this test's own windows, made off-screen and never shown.
         let (desktop, taskbar) = unsafe {
             (
                 windows.a_window_named(w!("Progman"), None),
@@ -976,7 +969,7 @@ mod tests {
         );
         assert!(!desktop_class_matches(taskbar), "the taskbar is no listing");
 
-        // Safety: this test's own windows, made where no display is and shown never.
+        // SAFETY: this test's own windows, made off-screen and never shown.
         let (worker, bare_worker) = unsafe {
             (
                 windows.a_window_named(w!("WorkerW"), None),
@@ -995,15 +988,17 @@ mod tests {
         );
     }
 
-    /// **Everything's frame is a listing and never an Explorer window**, and the frames around it in
-    /// that program's own process are neither: its IPC window and the hidden stand-in its rows take
-    /// their focus from carry the same letters, and reading either as a listing would put a hover over
-    /// a window no row is ever drawn in.
+    /// Everything's frame is a listing and never an Explorer window or dialog. `EVERYTHING`
+    /// matches, and any child of the frame (`SysListView32`, `EVERYTHING_RESULT_LIST_FOCUS`)
+    /// matches through `the_frame_of`; the top-level `EVERYTHING_TASKBAR_NOTIFICATION` IPC window
+    /// does not. As bare class names, `a_frame_class_of_everything` accepts `everything` and
+    /// `EVERYTHING_(1.5a)` and rejects both other `EVERYTHING_*` names, `EVERYTHIN`,
+    /// `CabinetWClass` and the empty string.
     #[test]
     fn an_everything_frame_is_a_listing_of_its_own_kind() {
         let mut windows = WindowsOfTheTest::default();
 
-        // Safety: this test's own windows, made where no display is and shown never.
+        // SAFETY: this test's own windows, made off-screen and never shown.
         let (frame, list, ipc, focus_stand_in) = unsafe {
             let frame = windows.a_window_named(w!("EVERYTHING"), None);
             let list = windows.a_window_named(w!("SysListView32"), Some(frame));
@@ -1036,7 +1031,7 @@ mod tests {
             "and it is no Explorer window and no dialog: the counts and the pace stay Explorer's own"
         );
 
-        // A second instance's frame, which is the same name with the instance in brackets after it.
+        // A second instance's frame: the same name with the instance in brackets after it.
         assert!(a_frame_class_of_everything(
             &"EVERYTHING_(1.5a)".encode_utf16().collect::<Vec<_>>()
         ));
@@ -1057,14 +1052,14 @@ mod tests {
         }
     }
 
-    /// **Q-Dir's frame is matched by the `ATL:` prefix alone**, because the rest of its class is the
-    /// address of the procedure that draws it — which moves with ASLR and with every update. Two
-    /// different addresses are therefore one program's frame, and the windows around a pane are not.
+    /// Q-Dir's frame is matched by the `ATL:` prefix plus its hex address, because the address of
+    /// the drawing procedure moves with ASLR and every update. The frame and a child of it both
+    /// match; the frame is never an Explorer window or dialog.
     #[test]
     fn a_q_dir_frame_is_a_listing_of_its_own_kind() {
         let mut windows = WindowsOfTheTest::default();
 
-        // Safety: this test's own windows, made where no display is and shown never.
+        // SAFETY: this test's own windows, made off-screen and never shown.
         let (frame, list) = unsafe {
             let frame = windows.a_window_named(w!("ATL:00000001401C5A80"), None);
             let list = windows.a_window_named(w!("SysListView32"), Some(frame));
@@ -1082,9 +1077,9 @@ mod tests {
         );
     }
 
-    /// The window classes that are Q-Dir's frame and the ones that are not, as the class name alone
-    /// answers it: two addresses of one program's procedure are both the frame, and a bare prefix, a
-    /// truncated address and every other listing's class are none.
+    /// Class-name-only Q-Dir answers: `ATL:` + hex address matches case-insensitively regardless of
+    /// address value; bare `ATL:`, truncated `ATL:0000`, other listing classes (`CabinetWClass`,
+    /// `EVERYTHING`, `#32770`, `WTL_XSplitterWindow`) and the empty string do not.
     #[test]
     fn a_q_dir_frame_is_the_atl_prefix_of_its_class() {
         for the_frame in [
@@ -1114,10 +1109,13 @@ mod tests {
         }
     }
 
-    /// **Arke and the GPUI windows are listings of their own kinds, and each has its own published
-    /// switch.** Arke's class is its own and the class is the whole of the test; the GPUI classes are
-    /// every GPUI program's, so the process image is asked beside them — this test's own process is not
-    /// `rustyfiles.exe`, which is exactly what the generic GPUI switch is for.
+    /// Arke and GPUI windows are listings of their own kinds, each with its own published switch.
+    /// Arke's `ArkeWindow` class is the whole test (a popup is `ArkeWindow.Popup`, never a frame);
+    /// `gpui_class_matches` accepts `Zed::Window` and `GPUI::Window` but not `GPUI::PlatformWindow`,
+    /// and `window_process_image_matches` checks the executable name beside the shared GPUI class.
+    /// This test's own process is not `rustyfiles.exe`, so its GPUI window answers to the generic
+    /// GPUI switch, not the rustyfiles switch. With the Arke switch off, `arke_class_matches` still
+    /// answers (hook callbacks may not lock); `a_listing_is_previewed` follows the switch.
     #[test]
     fn arke_and_gpui_windows_are_listings_with_their_own_switches() {
         let mut windows = WindowsOfTheTest::default();
@@ -1125,7 +1123,7 @@ mod tests {
         let was_rustyfiles = crate::app::seam::rustyfiles_previews();
         let was_gpui = crate::app::seam::gpui_app_previews();
 
-        // Safety: this test's own windows, made where no display is and shown never.
+        // SAFETY: this test's own windows, made off-screen and never shown.
         let (arke, popup, zed, gpui, platform, folder) = unsafe {
             (
                 windows.a_window_named(w!("ArkeWindow"), None),
@@ -1170,7 +1168,7 @@ mod tests {
             "and the class still answers for it: a hook callback may take no lock"
         );
 
-        // This test's own process is not `rustyfiles.exe`, so a GPUI window here is the generic kind.
+        // This test's own process is not `rustyfiles.exe`: a GPUI window here is the generic kind.
         let own_exe = std::env::current_exe()
             .ok()
             .and_then(|path| {
@@ -1212,15 +1210,16 @@ mod tests {
         crate::app::seam::publish_gpui_app_previews(was_gpui);
     }
 
-    /// **The class of a Q-Dir frame is not the setting either**, and the setting is what decides
-    /// whether a preview is made in it: `q_dir_class_matches` keeps answering whatever the switch says,
-    /// because it is asked from a `WH_MOUSE_LL` callback, which may take no lock.
+    /// A Q-Dir frame's class is not the setting, and the setting decides whether a preview is made
+    /// in it: `q_dir_class_matches` keeps answering whatever the switch says (asked from a
+    /// `WH_MOUSE_LL` callback, which may take no lock), while `a_listing_is_previewed` follows the
+    /// published switch. A folder view answers regardless of the switch.
     #[test]
     fn the_q_dir_gate_follows_the_published_fact_and_the_class_does_not() {
         let mut windows = WindowsOfTheTest::default();
         let was = crate::app::seam::q_dir_previews();
 
-        // Safety: this test's own windows, made where no display is and shown never.
+        // SAFETY: this test's own windows, made off-screen and never shown.
         let (frame, folder) = unsafe {
             (
                 windows.a_window_named(w!("ATL:00000001401C5A80"), None),
@@ -1252,20 +1251,20 @@ mod tests {
         crate::app::seam::publish_q_dir_previews(was);
     }
 
-    /// **The class of a dialog is not the setting, and the setting is what decides whether a preview
-    /// is made in one.** `file_dialog_class_matches` keeps answering for a `#32770` file dialog whatever the
-    /// switch says — it is asked from a `WH_MOUSE_LL` callback, which may take no lock, and Explorer's
-    /// own reading of the desktop must not change under a setting — so the gate is `a_listing_is_previewed`,
-    /// which reads the published fact beside the class (see `app::seam::BROWSE_DIALOG_PREVIEWS`).
+    /// A dialog's class is not the setting, and the setting decides whether a preview is made in
+    /// one: `file_dialog_class_matches` keeps answering for a `#32770` file dialog whatever the
+    /// switch says (asked from a `WH_MOUSE_LL` callback that may take no lock), and the gate is
+    /// `a_listing_is_previewed`, which reads the published fact beside the class (see
+    /// `src/app/seam.rs::BROWSE_DIALOG_PREVIEWS`).
     ///
-    /// Off, a dialog is the window it was before the feature: not a listing, and a folder view is
-    /// untouched by the switch — it is Explorer's own class, which the fact is never asked about.
+    /// Off, a dialog is what it was before the feature: not a listing; a folder view is untouched
+    /// by the switch (Explorer's own class never asks the fact).
     #[test]
     fn the_dialog_gate_follows_the_published_fact_and_the_class_does_not() {
         let mut windows = WindowsOfTheTest::default();
         let was = crate::app::seam::browse_dialog_previews();
 
-        // Safety: this test's own windows, made where no display is and shown never.
+        // SAFETY: this test's own windows, made off-screen and never shown.
         let (dialog, folder) = unsafe {
             let dialog = windows.a_window_named(w!("#32770"), None);
             let _ = windows.a_window_named(w!("DUIViewWndClassName"), Some(dialog));
@@ -1297,20 +1296,21 @@ mod tests {
         crate::app::seam::publish_browse_dialog_previews(was);
     }
 
-    /// **A tooltip is a class of its own and no listing's frame**, which is what lets the point's own
-    /// reading take it off an answer: it is a top-level popup of the program whose row it describes,
-    /// and `the_window_under_the_point` walks below it where the desktop's hit test named one
-    /// (measured on Everything's list tooltips, which often carry no `WS_EX_TRANSPARENT` and are named
-    /// by `WindowFromPoint` while the press itself goes to the row beneath — see `the_window_under_the_point`).
+    /// A tooltip is a class of its own and no listing's frame, which is what lets the point's own
+    /// reading strip it: a top-level popup of the program whose row it describes, and
+    /// `the_window_under_the_point` walks below it where the desktop's hit test named one (measured
+    /// on Everything's list tooltips, often without `WS_EX_TRANSPARENT`, named by `WindowFromPoint`
+    /// while the press goes to the row beneath).
     ///
-    /// The two facts the reading is made of are asserted here, on windows made where no display is:
-    /// the class a tooltip is read by, and the frame it has to be told apart from.
+    /// Asserts the two class facts the reading is built on, on windows made off-screen:
+    /// `tooltip_class_matches` answers for `tooltips_class32` only, and a tooltip is no listing
+    /// frame (`everything_class_matches` answers for the `EVERYTHING` frame under it only).
     #[test]
     fn a_tooltip_is_a_class_of_its_own_and_no_listing() {
         let mut windows = WindowsOfTheTest::default();
 
-        // Safety: this test's own windows, made where no display is and shown never. The tooltip is
-        // made last so that it stands above the frame in the desktop's own order.
+        // SAFETY: every window is this test's own, made off-screen and never shown; the set
+        // destroys them when the test ends.
         let (tooltip, frame) = unsafe {
             let frame = windows.a_window_named(w!("EVERYTHING"), None);
             let _ = windows.a_window_named(w!("SysListView32"), Some(frame));
