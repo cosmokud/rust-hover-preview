@@ -1,62 +1,49 @@
-//! The picture formats this app's own decoder does not read and Windows does: HEIF
-//! (`.heic`, `.heif`, `.heics`, `.heifs`, `.hif`), AVIF (`.avif`, `.avifs`, `.avcs`), the AVC
-//! still (`.avci`), JPEG XL (`.jxl`), JPEG XR (`.jxr`, `.wdp`), a still WebP (`.webp`), a
-//! DirectDraw Surface (`.dds`), the camera raws the Raw Image Extension decodes
-//! (`.dng`, `.nef`, `.cr3` and the rest), and the bitmap, icon and cursor resources
-//! (`.bmp`, `.dib`, `.rle`, `.ico`, `.icon`, `.exif`, `.cur`).
+//! WIC-backed picture reader for formats the `image` crate does not decode: HEIF (`.heic`,
+//! `.heif`, `.heics`, `.heifs`, `.hif`), AVIF (`.avif`, `.avifs`, `.avcs`), AVC still
+//! (`.avci`), JPEG XL (`.jxl`), JPEG XR (`.jxr`, `.wdp`), still WebP (`.webp`), DDS (`.dds`),
+//! camera raws (`.dng`, `.nef`, `.cr3`, ...) and bitmap/icon/cursor resources (`.dib`,
+//! `.rle`, `.ico`, `.icon`, `.exif`, `.cur`).
 //!
-//! They are pictures the image list carries — the master bucket for everything Windows
-//! decodes that *is* a picture — and this is the reader that asks the codec for them (see
-//! `lists::DEFAULT_IMAGE_EXTENSIONS`).
+//! XREF: `CODEC_EXTENSIONS` is the exact name set this module claims; every entry is also in
+//! `src/formats/lists/built_ins.rs::DEFAULT_IMAGE_EXTENSIONS` (re-exported as
+//! `crate::formats::lists::DEFAULT_IMAGE_EXTENSIONS`). `.bmp` is not here: `image` decodes it.
+//! Routing: `src/formats/native_formats.rs::picture_job` picks `NativeJob::PictureCodec` for
+//! `is_codec_file(path)` unless `src/formats/head.rs::picture_nature` says the file plays
+//! (then `Animated*`). Loader: `src/ui/preview_window/load.rs::picture_from_codec` calls
+//! `decode`, then falls back to `src/readers/dds_image.rs::decode` and
+//! `src/readers/webp_image.rs::decode`; sizing is
+//! `src/ui/preview_window/pixels.rs::codec_dimensions`.
 //!
-//! Nothing is bundled for them and nothing is installed beside the app. What decodes
-//! them is the Windows Imaging Component — the codec surface Windows itself draws
-//! Explorer's thumbnails with — through whichever codec the machine has: the **HEIF
-//! Image Extension** for `.heic` and `.avif`, which is what needs the **HEVC Video
-//! Extensions** for one and the **AV1 Video Extension** for the other, the **JPEG XL
-//! Image Extension** for `.jxl`, and the **WebP Image Extension** for a WebP still. A
-//! machine without the codec is a machine with no preview for that format, which is
-//! the answer a file that will not decode gets; the extensions are named in the
-//! README, and the app never sends anyone to the Store by itself.
+//! CONTRACT: decode uses WIC (`CLSID_WICImagingFactory2`) through whatever codec package the
+//! machine has; nothing is bundled or installed by the app (Store extensions named in the
+//! README: HEIF Image Extension + HEVC/AV1 for `.heic`/`.avif`, JPEG XL Image Extension or
+//! the Windows 11 24H2 JXL feature, WebP Image Extension, Raw Image Extension; the app opens
+//! a Store page only when the user picks a `Components` row). Missing codec, unopenable file,
+//! failed frame decode and over-budget frame all return `None` (no preview). Non-test code
+//! never panics; `decode` checks `frame_bytes_within_budget` on the file's own frame before
+//! `scaled_pixels` allocates this side's buffer.
 //!
-//! The WebP one is the codec a machine is most likely to be missing — Windows 11
-//! comes with it and Windows 10 usually has to be given it — so a still WebP is the
-//! one picture here that is not simply lost to a missing package: `webp_image` decodes
-//! it with the libwebp the binary already carries, and this module is only the reader
-//! asked first. The WebP that *moves* is not this module's at all: libwebp is asked
-//! for it before anything else (see the animated reader in `preview_window`), so what
-//! arrives here is the picture that does not move.
+//! WHY WIC instead of bundled decoders: patent-encumbered formats, codec binaries larger than
+//! this app, hardware acceleration where present, and decode at the requested box.
 //!
-//! A codec is asked for the box the layout planned rather than for the file's own
-//! size, so a hover onto a forty-megapixel photograph costs what its preview costs.
-//! That is the same shape the PDF page and the Office page take, and it is the reason
-//! this path exists at all rather than a decoder being compiled in: one of these
-//! formats is patent-encumbered, a bundled codec for another is the size of this
-//! application, and the codec Windows ships is already on the machine, is
-//! hardware-accelerated where the machine has that, and will decode at the size it is
-//! asked for.
+//! WebP: a still `.webp` is asked of WIC first, then `src/readers/webp_image.rs` (bundled
+//! libwebp) when WIC has no WebP codec. Animated WebP never reaches here: `picture_nature`
+//! routes `Plays(Webp)` to `src/ui/preview_window/animated.rs::load_animated_webp`. Animated
+//! HEIF/JXL try their own readers first and fall through to `load_static_image` on `None`
+//! (`src/readers/heif_sequence.rs`, `src/readers/jxl_image.rs`); a still `.jxl` does go
+//! through WIC. Camera raws also have `src/readers/raw_preview.rs` (embedded preview) and
+//! ImageMagick (`src/formats/magick_formats.rs::is_engine_picture`) as fallbacks.
 //!
-//! Nothing here is allowed to take the app down with it. A codec that is missing, a
-//! file that will not open, a frame that will not decode and a picture past the
-//! budget are all `None`, which is the answer a decoder that fails gives; nothing in
-//! this module panics, and the budget every other reader is handed is asked before
-//! this one allocates.
+//! ORIENTATION: this module never applies EXIF orientation (`CopyPixels` asks for
+//! `WICBitmapTransformRotate0`). The caller decodes at the stored box and rotates the BGRA
+//! frame afterwards: `src/ui/preview_window/load.rs::picture_from_codec` asks with
+//! `src/formats/metadata.rs::oriented_size` and calls `src/formats/metadata.rs::orient_bgra`.
 //!
-//! What is *not* done here is orientation. A photograph from a phone carries the
-//! rotation it is to be shown at — in the container, in its EXIF, or in both — and
-//! neither this module nor the rest of the app applies one to any format yet, so a
-//! picture whose bytes are stored sideways is drawn sideways. What shape that fix
-//! takes is settled by what the codecs do with the container's own transform, which
-//! is a question for a file written by a phone rather than for a guess.
-//!
-//! A `.dds` is the one format here this app *does* carry a decoder of its own for (see
-//! `dds_image`), and it is still asked of the codec first. What the codec gives it that
-//! no decoder of this side's does is the size: a texture is asked for at the box the
-//! layout planned and decoded there, while a decoder of this side's has to decode the
-//! whole of it — a four-thousand-square texture is sixty-four megabytes of texels — and
-//! scale that down afterwards. What the codec reads of a DDS is a smaller set than what
-//! the format holds, which is what `dds_image` is for: BC1, BC2 and BC3 here, and the
-//! uncompressed formats, BC4 and BC5 there.
+//! DDS: `src/readers/dds_image.rs` carries this app's fallback decoder. WIC is still asked
+//! first and decodes BC1-BC3 at the preview box (`decode`); on `None`,
+//! `src/readers/dds_image.rs::decode` handles uncompressed/masked layouts, BC4-BC7 and DXGI
+//! formats, reading only the header and one mip level (`dds_image::preview_level`), not the
+//! whole texture.
 
 use crate::config::config::frame_bytes_within_budget;
 use std::cell::RefCell;
@@ -76,20 +63,18 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
-/// The names a codec is asked for.
+/// Extension names routed to WIC (`is_codec_file`) and `CODEC_EXTENSIONS` membership.
 ///
-/// They are entries of the image list as well — that list is what decides a hover is
-/// a picture at all, and these are pictures — so this is only which pictures the
-/// codec has to be asked about rather than the decoder every other picture goes
-/// through. A name is here because no decoder in the binary carries the format: the
-/// ones `image` reads (a PNG, a JPEG, a BMP, a TIFF, a TGA, a QOI, an EXR) are asked of
-/// it and never of a codec, which is what keeps a picture whose decode is in hand from
-/// costing a codec call as well.
+/// CONTRACT: entries are lowercase ASCII; every one is also in
+/// `src/formats/lists/built_ins.rs::DEFAULT_IMAGE_EXTENSIONS`. Formats the `image` crate
+/// decodes by name (PNG, JPEG, BMP, TIFF, TGA, QOI, EXR, GIF, PNM, HDR, Farbfeld; see
+/// `image` features in Cargo.toml) are NOT here, so
+/// `src/ui/preview_window/load.rs::picture_from_codec` never sends them to WIC.
 ///
-/// The bitmap, icon and cursor shapes are here beside the codec packages they look
-/// unlike, because `image` reads some of them under other names and not at all under
-/// these: a `.dib` has no file header to sniff, and a `.cur` is a cursor rather than the
-/// icon `image` can open.
+/// GOTCHA: `.dib` has no `BITMAPFILEHEADER` to sniff (handled in `open_frame`); `.cur` is a
+/// cursor, not the `.ico` `image` opens; `.ico`/`.dds`/`.webp` are here so WIC is asked first
+/// (`dds_image`/`webp_image` are fallbacks). `ari` and `mdc` are raw extensions in
+/// `src/formats/codecs.rs::RAW_EXTENSIONS` but not here, so they never reach WIC.
 const CODEC_EXTENSIONS: &[&str] = &[
     "3fr", "arq", "arw", "avcs", "avif", "avifs", "avci", "cr2", "cr3", "crw", "cur", "dcr", "dds",
     "dib", "dng", "erf", "exif", "fff", "heic", "heics", "heif", "heifs", "hif", "ico", "icon",
@@ -98,38 +83,38 @@ const CODEC_EXTENSIONS: &[&str] = &[
 ];
 
 thread_local! {
-    /// The imaging factory this thread asks its codecs through.
+    /// Per-thread WIC factory cache.
     ///
-    /// WIC is a COM API: the object belongs to the apartment that made it, so it is
-    /// made per thread and kept for as long as the thread lives. It is not a decode
-    /// state — a factory is what asks for codecs, and a codec is created, used and
-    /// dropped within one decode.
+    /// INVARIANT: WIC objects are apartment-bound, so the factory is created on the thread
+    /// that uses it (`factory()`) and never shared across threads. Cleared by
+    /// `release_factory` when nothing is on screen, recreated on next use. Holds no decode
+    /// state: decoders and frames are created and dropped per decode.
     static FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
 }
 
-/// Initialize the apartment this module's calls need.
+/// Join this thread's COM apartment (requests MTA) before any WIC call.
 ///
-/// Every thread that opens a codec has to call this once before its first call, the
-/// way the PDF module's threads do for `Windows.Data.Pdf`.
+/// CONTRACT: `CoInitializeEx(None, COINIT_MULTITHREADED)` result is discarded. A thread already
+/// in an STA (the tray main thread, initialized `COINIT_APARTMENTTHREADED` in `src/main.rs`, or
+/// the viewer main thread) gets `RPC_E_CHANGED_MODE`; the factory is still created in that STA
+/// and its objects belong to it. Treating the refusal as failure makes `factory()` return
+/// `None`, which `src/formats/codecs.rs::any_image_component` reports as no decoder installed,
+/// marking every picture-codec `Components` row missing on machines that decode them fine.
 ///
-/// What it gets that thread is an apartment of some kind, not necessarily the
-/// multi-threaded one being asked for. A concurrency model is fixed once it is chosen, and
-/// `main` has already put the tray's own main thread in a single-threaded apartment, so
-/// there the request is refused with `RPC_E_CHANGED_MODE` and the refusal is discarded.
-/// The factory is made in whatever apartment the thread already had, which is the one its
-/// objects belong to either way.
-///
-/// Treating that refusal as a failure empties the tray's `Components` submenu on every machine
-/// rather than the odd one: the factory is not made, and a factory that is not made reads
-/// as a picture codec that is not installed, so those rows vanish from the menu on
-/// hardware that decodes them perfectly well.
+/// GOTCHA: unguarded — unlike `src/formats/codecs.rs::initialize_apartment` (per-thread `DONE`
+/// latch), each call on a thread already in an MTA increments COM's per-thread init count
+/// (`release_factory` -> next `factory()` calls it again); never balanced by `CoUninitialize`,
+/// harmless for process lifetime. The preview thread calls it once at the top of
+/// `src/ui/preview_window/event_loop.rs::run_preview_window` beside
+/// `src/readers/pdf_preview.rs::initialize_apartment`.
 pub fn initialize_apartment() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 }
 
-/// Whether the format is one Windows has to be asked about.
+/// Whether `path`'s extension (ASCII case-insensitive) is in `CODEC_EXTENSIONS`; name-only,
+/// never content.
 pub fn is_codec_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -137,21 +122,24 @@ pub fn is_codec_file(path: &Path) -> bool {
         .is_some_and(|extension| CODEC_EXTENSIONS.contains(&extension.as_str()))
 }
 
-/// A picture's own size, which is the size the layout places and the frame is decoded
-/// into.
+/// The frame's own stored size `(width, height)` in pixels (`IWICBitmapFrameDecode::GetSize`),
+/// not the layout box.
 ///
-/// `None` is a file no codec claims — the extension is not installed — or one that is
-/// not a picture of that kind at all, and both are the same answer: no preview.
+/// CONTRACT: for `.ico`/`.cur` the largest entry is measured (`its_largest_frame`). `None`
+/// when no installed WIC decoder claims the file, it is not a decodable picture, or its frame
+/// measures zero in either dimension.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let frame = open_frame(path)?;
     frame_size(&frame)
 }
 
-/// A picture decoded to exactly `width` by `height`, in the order the preview's own
-/// frame is composed in: BGRA, top-down, four bytes to the pixel.
+/// Decode `path` to exactly `width`×`height` BGRA, top-down, 4 bytes/pixel.
 ///
-/// The size is the box the layout came out with rather than the picture's own, so
-/// what the codec is asked to produce is the preview and not the file.
+/// CONTRACT: `width == 0 || height == 0` -> `None`; the frame's own `(source_width,
+/// source_height)` must pass `frame_bytes_within_budget(..., 4)`
+/// (`src/config/config/defaults.rs`, live `decode_budget_bytes()`); `width`/`height` are the
+/// stored-orientation box (the caller swaps and rotates afterwards, see module doc). Returns
+/// exactly `width * height * 4` bytes or `None` on open/measure/budget/scale failure.
 pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
@@ -160,35 +148,22 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     let frame = open_frame(path)?;
     let (source_width, source_height) = frame_size(&frame)?;
 
-    // The budget every other reader is handed before it allocates: what a file may
-    // ask for is bounded the same way whatever the file turned out to be, so a
-    // picture whose own frame is past it is answered with no preview. It is asked of
-    // the file's shape rather than of the preview's, because the preview's is this
-    // side's to choose and the file's is not.
+    // Budget check on the file's frame (4 B/px), before `scaled_pixels` allocates: asked of
+    // the file's shape, not the preview's (the layout chooses that one).
     frame_bytes_within_budget(source_width, source_height, 4)?;
 
     scaled_pixels(&frame, width, height)
 }
 
-/// The imaging factory this thread asks through, made on first use.
+/// Convert a BGRA frame from an embedded ICC profile to sRGB via WIC colour management.
 ///
-/// It is shared with the media engine's video path rather than made a second time
-/// there: one WIC factory is one factory, and a thread that draws a video frame into a
-/// WIC bitmap and a thread that decodes a picture into one are asking the same object
-/// for the same thing (see `video_player`).
-/// A BGRA frame converted from an embedded ICC profile into sRGB, by the colour engine
-/// Windows already has.
-///
-/// This is the one thing a preview can do with a colour profile that is not an edit: the
-/// profile says what the stored numbers mean, and what every other picture on screen is
-/// drawn in is sRGB. The conversion is WIC's own colour transform, so it is the same
-/// engine the codecs beside it are, with the machine's colour management behind it rather
-/// than a table of this app's.
-///
-/// `None` is a profile the engine will not take, a buffer that is not the size it claims,
-/// or a machine with no colour management at all. The caller keeps the pixels it had: a
-/// picture in the wrong space is still a picture, and a failed conversion is not a reason
-/// to lose one.
+/// CONTRACT: `pixels` must be exactly `width * height * 4` bytes of BGRA (else `None`).
+/// Returns `None` for zero dimension, empty profile, factory/WIC failure (no colour
+/// management), a profile WIC rejects, or an identity transform (`transforms_identically` ==
+/// `Some(true)`, e.g. an sRGB profile). Callers keep their original pixels on `None`
+/// (`src/ui/preview_window/load.rs::load_static_image` and
+/// `src/ui/preview_window/load.rs::load_raw_preview`); only a real change returns
+/// `Some(converted)` of the same length.
 pub(crate) fn to_srgb(pixels: &[u8], width: u32, height: u32, profile: &[u8]) -> Option<Vec<u8>> {
     if width == 0 || height == 0 || profile.is_empty() {
         return None;
@@ -204,16 +179,14 @@ pub(crate) fn to_srgb(pixels: &[u8], width: u32, height: u32, profile: &[u8]) ->
         let source = factory.CreateColorContext().ok()?;
         source.InitializeFromMemory(profile).ok()?;
         let destination = factory.CreateColorContext().ok()?;
-        // 1 is sRGB in the EXIF colour-space tag, which is what this call names.
+        // EXIF ColorSpace tag value 1 = sRGB (the destination context this call names).
         destination.InitializeFromExifColorSpace(1).ok()?;
 
-        // Most photographs and screenshots carry an sRGB profile, and asking WIC to convert
-        // sRGB to sRGB is a full-frame bitmap copy, a full-frame converted buffer and the
-        // converter's own copy of the source beside the frame already in hand — three times the
-        // picture for bytes that are the same ones (the 24 MP 100% measurement: ~275 MB of
-        // private memory for a 91.6 MB frame). The colour transform is per-colour, so a small
-        // 32×32×32 RGB lattice through the same transformer tells an identity profile from one
-        // that changes anything: an identity transform keeps the pixels already decoded.
+        // WHY: most photos/screenshots carry an sRGB profile; WIC converting sRGB to sRGB makes
+        // a full-frame bitmap, a full-frame converted buffer and the converter's own copy of
+        // the source (~3x the frame; measured ~275 MB private for a 91.6 MB 24 MP frame). The
+        // colour transform is per-colour, so a 32-level-per-channel RGB lattice through the
+        // same transformer detects identity: `Some(true)` keeps the pixels already decoded.
         if Some(true) == transforms_identically(&factory, &source, &destination) {
             return None;
         }
@@ -239,12 +212,17 @@ pub(crate) fn to_srgb(pixels: &[u8], width: u32, height: u32, profile: &[u8]) ->
     }
 }
 
-/// Whether the colour transform from `source` to `destination` leaves a 32×32×32 lattice of
-/// BGRA colours bit-for-bit as it found them. `None` is a transform the colour engine would not
-/// build or run — which is a conversion to try the full road for, not an identity to assume.
+/// Whether `source` -> `destination` leaves a 32×32×32 BGRA lattice (32 levels per channel,
+/// 32,768 pixels in a 1024×32 bitmap) bit-for-bit unchanged.
 ///
-/// Safety: the contexts come from the factory of this thread's apartment, like every other WIC
-/// call here.
+/// CONTRACT: `Some(true)` = identity; `Some(false)` = at least one colour changed; `None` =
+/// the engine would not create the bitmap/transformer or run `CopyPixels` — callers must take
+/// the full conversion path, not assume identity. Alpha is fixed at 255 and compared too.
+///
+/// # Safety
+///
+/// `factory`, `source` and `destination` must belong to the calling thread's COM apartment
+/// (WIC objects are apartment-bound); callers get them from `factory()` on the same thread.
 unsafe fn transforms_identically(
     factory: &IWICImagingFactory,
     source: &IWICColorContext,
@@ -289,15 +267,21 @@ unsafe fn transforms_identically(
     }
 }
 
+/// The WIC imaging factory for this thread, created on first use and cached in `FACTORY`.
+///
+/// Shared with `src/formats/codecs.rs::any_image_component` (codec probes) and
+/// `src/readers/video_player/frame_copy.rs::surface` (video frames drawn into WIC bitmaps).
+/// Calls `initialize_apartment` before `CoCreateInstance`, so a fresh thread with no apartment
+/// (e.g. `src/ui/preview_window/hover_facts.rs::spawn_measure_probe`) still gets a factory;
+/// `None` when COM creation fails.
 pub(crate) fn factory() -> Option<IWICImagingFactory> {
     FACTORY.with(|slot| {
         let mut slot = slot.borrow_mut();
 
         if slot.is_none() {
-            // A factory belongs to the apartment that made it, and a thread that has
-            // none is a thread `CoCreateInstance` refuses. The apartment is asked for
-            // here rather than by every caller, because every caller is one that has
-            // come to make a factory (see `initialize_apartment`).
+            // WIC factory is apartment-bound: a thread with no COM apartment makes
+            // `CoCreateInstance` fail (CO_E_NOTINITIALIZED). `initialize_apartment` joins
+            // MTA, or keeps the thread's existing STA (`RPC_E_CHANGED_MODE` discarded).
             initialize_apartment();
             *slot = unsafe {
                 CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER).ok()
@@ -308,8 +292,11 @@ pub(crate) fn factory() -> Option<IWICImagingFactory> {
     })
 }
 
-/// Give back the imaging factory this thread keeps, once nothing of this app's is on screen (see
-/// `clear_idle_caches`). The next decode makes it again on the thread that asks.
+/// Drop this thread's cached factory (called by `src/ui/preview_window.rs::clear_idle_caches`
+/// when nothing is on screen); the next `factory()` recreates it on the thread that asks.
+///
+/// GOTCHA: `try_borrow_mut` — a reentrant call while this thread holds the borrow leaves the
+/// factory cached instead of panicking. Does not call `CoUninitialize`.
 pub(crate) fn release_factory() {
     FACTORY.with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut() {
@@ -318,23 +305,20 @@ pub(crate) fn release_factory() {
     });
 }
 
-/// The file's first frame, read by whichever codec claims the file.
+/// Open `path` through the WIC decoder that claims its header and return the frame
+/// `its_largest_frame` selects.
 ///
-/// What a file is, is its own header's business rather than its name's: WIC is asked
-/// for the file, so a `.heic` holding AV1 and a `.avif` holding HEVC are each read by
-/// the codec that knows them — and one no codec claims, which is what a machine
-/// without the extension answers with, is `None` rather than an error to be told
-/// apart from a file that will not decode.
+/// Decoder selection is content-driven (WIC sniffs the container), not name-driven: a
+/// mislabeled file is read by the codec that knows its bytes; a file no installed codec claims
+/// (missing extension package) or one that fails to open returns `None`.
 ///
-/// The path is handed over as it is, verbatim prefix and all, because the codec opens
-/// a file with the file API rather than through a broker: every path form the rest of
-/// the app produces is one it accepts, the long one and the share included — which is
-/// what the module's test asks, in the form the Shell hands a hovered path over.
+/// Non-`.dib` paths are passed to `CreateDecoderFromFilename` verbatim (`\\?\` long form
+/// included); WIC opens them with the file API, not a broker — asserted by
+/// `tests::decodes_a_heic_written_by_the_windows_codec`.
 ///
-/// A `.dib` is the one name here the codec will not open by itself: it is a bitmap with its
-/// fourteen-byte file header taken off, and this decoder reads that header rather than the
-/// shape. So the header is put back in memory and the codec is handed the file as a stream
-/// instead (see `bitmap_resource_bytes`).
+/// GOTCHA: `.dib` has no 14-byte `BITMAPFILEHEADER`, which WIC's BMP decoder requires;
+/// `is_bitmap_resource` routes it to `bitmap_resource_bytes`, whose bytes are handed over via
+/// `SHCreateMemStream` (`CreateDecoderFromStream`) instead.
 fn open_frame(path: &Path) -> Option<IWICBitmapFrameDecode> {
     let factory = factory()?;
 
@@ -370,21 +354,16 @@ fn open_frame(path: &Path) -> Option<IWICBitmapFrameDecode> {
     }
 }
 
-/// The frame a file is shown as: its first, or — in the one container that holds the same
-/// picture at several sizes — the largest of them.
+/// Pick the frame a file is shown as: the largest entry for an ICO/CUR collection, frame 0 for
+/// every other container.
 ///
-/// An `.ico` and a `.cur` are not one picture but a collection of one: the same icon at
-/// 16, 24, 32, 48, 64, 128 and 256 pixels, and the codec numbers every entry a frame of
-/// its own. What that order is, is not a size order — it is the file's, or the codec's
-/// own, and neither promises anything about which entry is the biggest. So the largest
-/// is found rather than assumed: frame `0` of a seven-size icon is the 16-pixel entry,
-/// and a preview built from it is the box the largest entry asks for filled with that
-/// sixteen-pixel picture upscaled into it — blurred rather than sharp, which is what a
-/// hover onto an `.ico` used to be. The largest entry is the one measured and the one
-/// decoded, so `dimensions` and `decode` are then the same entry's.
+/// CONTRACT: `.ico` and `.cur` share `GUID_ContainerFormatIco`; their frames are separate size
+/// entries in file order (not size-sorted — a smallest-first file has the 16-pixel entry at
+/// frame 0). Picks the readable frame with the greatest `width * height`; ties keep the
+/// earlier frame; frame 0 is the fallback if its own size cannot be read. Callers measure and
+/// decode the same chosen entry.
 ///
-/// A container of any other kind is read by its first frame: a WebP or a GIF holds the
-/// frames of a picture that moves, and the still one is the first of them.
+/// Other containers (still WebP/GIF etc.) use frame 0: the first frame is the still one.
 fn its_largest_frame(decoder: &IWICBitmapDecoder) -> Option<IWICBitmapFrameDecode> {
     let first = unsafe { decoder.GetFrame(0) }.ok()?;
 
@@ -399,8 +378,8 @@ fn its_largest_frame(decoder: &IWICBitmapDecoder) -> Option<IWICBitmapFrameDecod
     let mut largest_area =
         frame_size(&largest).map_or(0, |(width, height)| width.saturating_mul(height));
 
-    // An entry that will not be read is not the file's largest one: it is skipped, and the
-    // largest of those that do read is what answers.
+    // Unreadable entries are skipped; the largest readable entry answers (frame 0 stays the
+    // fallback if nothing later is larger).
     for index in 1..count {
         let Ok(frame) = (unsafe { decoder.GetFrame(index) }) else {
             continue;
@@ -419,42 +398,57 @@ fn its_largest_frame(decoder: &IWICBitmapDecoder) -> Option<IWICBitmapFrameDecod
     Some(largest)
 }
 
-/// Whether the file is the bitmap the codec will not open by itself — see `open_frame`.
+/// Whether `path` is a `.dib` (ASCII case-insensitive extension) — the one name `open_frame`
+/// rewrites through `bitmap_resource_bytes`.
 fn is_bitmap_resource(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("dib"))
 }
 
-/// A device-independent bitmap as the file the codec does open: its own bytes with the
-/// fourteen-byte bitmap-file header put back in front of them.
+/// Prepend a 14-byte `BITMAPFILEHEADER` to a `.dib` so WIC's BMP decoder accepts it.
 ///
-/// The header is written for the one field the codec reads out of it rather than for what it
-/// is: where the picture begins, which is the DIB header's own length, the masks a bitfield
-/// header carries behind it, and the palette entries the header names — or one for every
-/// colour a `bits`-deep palette can hold, where it names none.
+/// UNIT: bytes, little-endian. File header fields: `BM`, file size (`14 + dib.len()`), 4
+/// reserved zeros, and `bfOffBits` = `14 + biSize + bitfield masks + palette_bytes` (the field
+/// WIC needs). `biSize` is the DIB header's own u32 at offset 0; masks apply only after a
+/// 40-byte header with compression 3/6; `palette_bytes` = 4 * palette entries when
+/// `biBitCount <= 8` (`biClrUsed` at offset 32, or `1 << biBitCount` when 0).
 ///
-/// shortcut: the whole bitmap is read into memory, which is what a `.dib` on a hover is; a
-/// stream the codec could read in place is what to reach for if one ever turns up large.
+/// CONTRACT: all offsets/sizes use checked arithmetic and `u32::try_from`; overflow, short
+/// header or over-budget file -> `None`.
+///
+/// WHY whole-file read: a `.dib` on hover is small (`bitmap_resource_bytes_within` bounds the
+/// peak at `2 * len + 14` bytes); a stream the codec reads in place is the next step for large
+/// `.dib`s.
 fn bitmap_resource_bytes(path: &Path) -> Option<Vec<u8>> {
     bitmap_resource_bytes_within(path, crate::config::config::decode_budget_bytes())
 }
 
-/// Peak memory for `.dib` -> BMP: raw `dib` + output `file` (`dib.len() + 14`) = `2 * len + 14`.
+/// Budgeted `.dib` -> BMP read.
+///
+/// CONTRACT: peak memory = raw `dib` (`len`) + output `file` (`len + 14`) = `2 * len + 14`
+/// bytes, so `max_dib = (budget - 14) / 2` (integer division; odd remainder unused);
+/// `budget < 14` -> `None`. `src/engines/supervisor.rs::read_file_within_budget` rejects a
+/// metadata size > `max_dib` and a file that grows past it; nothing is allocated first. Exact
+/// bound asserted by `tests::dib_resource_rejects_budget_exceeded_and_header_overflow`.
 fn bitmap_resource_bytes_within(path: &Path, budget: u64) -> Option<Vec<u8>> {
     let max_dib = budget.checked_sub(14)? / 2;
     let dib = crate::engines::supervisor::read_file_within_budget(path, max_dib)?;
     build_bmp_from_dib(&dib)
 }
 
+/// Build a minimal BMP file from a `.dib` body; `None` on short header or arithmetic overflow.
+///
+/// UNIT: DIB header offsets, little-endian: 0..4 `biSize`, 14..16 `biBitCount`, 16..20
+/// `biCompression`, 32..36 `biClrUsed`.
 fn build_bmp_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
     let header = u32::from_le_bytes(dib.get(0..4)?.try_into().ok()?) as usize;
     let bits = u16::from_le_bytes(dib.get(14..16)?.try_into().ok()?);
     let compression = u32::from_le_bytes(dib.get(16..20)?.try_into().ok()?);
     let colours = u32::from_le_bytes(dib.get(32..36)?.try_into().ok()?);
 
-    // A bitfield header carries its masks behind a 40-byte one, and names them inside a
-    // longer one.
+    // BI_BITFIELDS (3) after a 40-byte header adds 3 DWORD masks (12 bytes);
+    // BI_ALPHABITFIELDS (6) adds 4 (16 bytes). Longer V4/V5 headers carry masks inside.
     let masks: usize = match compression {
         3 | 6 if header == 40 => {
             if compression == 3 {
@@ -493,7 +487,7 @@ fn build_bmp_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
     Some(file)
 }
 
-/// A frame's own size in pixels.
+/// Frame size in pixels (`IWICBitmapFrameDecode::GetSize`); zero width or height -> `None`.
 fn frame_size(frame: &IWICBitmapFrameDecode) -> Option<(u32, u32)> {
     let (mut width, mut height) = (0u32, 0u32);
     unsafe { frame.GetSize(&mut width, &mut height) }.ok()?;
@@ -501,31 +495,27 @@ fn frame_size(frame: &IWICBitmapFrameDecode) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
-/// The frame's pixels at the size the preview wants.
+/// Decode `frame` to exactly `width`×`height` BGRA top-down (4 B/px).
 ///
-/// The codec is asked to do the scaling where it can, because that is the whole point
-/// of going through it: a phone's photograph is tens of megapixels and a preview is a
-/// fraction of one, and a codec asked for the preview's own size decodes the fraction.
-/// A codec without that interface is scaled by WIC instead, and a codec whose own
-/// pixels are not the format the preview is composed in is converted on the way — so
-/// what comes back is four bytes to the pixel either way.
+/// ORDER: (1) `native_scaled_bitmap` at the exact box -> `copy_pixels`; (2) native size larger
+/// than the box in either dimension -> WIC `scale_pixels` (`HighQualityCubic`, pixels already
+/// BGRA); (3) no native scaled decode -> `convert_to_bgra` then WIC scaler. Every path returns
+/// `width * height * 4` bytes; any failing step -> `None`.
 fn scaled_pixels(frame: &IWICBitmapFrameDecode, width: u32, height: u32) -> Option<Vec<u8>> {
     match native_scaled_bitmap(frame, width, height) {
-        // The codec produced the preview's own size, so what is left is the copy.
+        // Native size == requested box: copy only.
         Some(bitmap) if bitmap_size(&bitmap) == Some((width, height)) => {
             copy_pixels(&bitmap, width, height)
         }
 
-        // The codec produced a size nearer the file's than the preview's, so the
-        // scaler takes the rest of the way. What it produced is already the format
-        // the preview wants, which is why no converter is made for it.
+        // Native size exceeds the box in at least one dimension: finish with WIC's
+        // HighQualityCubic scaler; pixels are already BGRA (checked in native_scaled_bitmap).
         Some(bitmap) => {
             let factory = factory()?;
             scale_pixels(&factory, &bitmap, width, height)
         }
 
-        // No scaled decode to be had: the frame itself is converted into the
-        // preview's format and scaled from there.
+        // No native scaled decode: convert the frame to BGRA, then scale.
         None => {
             let factory = factory()?;
             let converter = convert_to_bgra(&factory, frame)?;
@@ -535,12 +525,13 @@ fn scaled_pixels(frame: &IWICBitmapFrameDecode, width: u32, height: u32) -> Opti
     }
 }
 
-/// The codec's own scaled decode, where it has one.
+/// The codec's own scaled decode via `IWICBitmapSourceTransform`, or `None` to fall back to
+/// the frame path (`scaled_pixels`).
 ///
-/// `None` is every way a codec can decline, and every one of them is answered by the
-/// frame's own pixels instead: no transform interface at all, a size it can produce
-/// that is smaller than the preview asked for, a pixel format it will not produce,
-/// or a decode that fails.
+/// CONTRACT: returns a BGRA bitmap of the codec's closest size (>= requested in both
+/// dimensions). `None` when the frame lacks `IWICBitmapSourceTransform`, `GetClosestSize`
+/// returns a width or height below the requested box, `GetClosestPixelFormat` cannot produce
+/// `GUID_WICPixelFormat32bppBGRA`, `CopyPixels` fails, or `CreateBitmapFromMemory` fails.
 fn native_scaled_bitmap(
     frame: &IWICBitmapFrameDecode,
     width: u32,
@@ -548,21 +539,17 @@ fn native_scaled_bitmap(
 ) -> Option<IWICBitmap> {
     let transform = frame.cast::<IWICBitmapSourceTransform>().ok()?;
 
-    // The size it will decode to that is nearest the preview's: the interface is
-    // asked for the size wanted and answers with the one it will do, which is
-    // usually a step of the codec's own — half, a quarter — and never the file's
-    // own size where the file is larger.
+    // In/out: starts at the wanted box; WIC overwrites with its closest supported size
+    // (codec-defined; not necessarily a clean fraction). Below the box -> let the scaler do it.
     let (mut scaled_width, mut scaled_height) = (width, height);
     unsafe { transform.GetClosestSize(&mut scaled_width, &mut scaled_height) }.ok()?;
 
-    // A size below the preview's would be the codec doing the scaler's job worse
-    // than the scaler does it, so it is left to the scaler.
+    // Reject a size below the box in either dimension: the scaler produces better output.
     if scaled_width < width || scaled_height < height {
         return None;
     }
 
-    // The format it will produce: the preview is composed in BGRA, and a codec that
-    // would hand back something else is taken the long way round instead.
+    // In/out: request BGRA; anything else falls back to the convert+scale path.
     let mut format = GUID_WICPixelFormat32bppBGRA;
     unsafe { transform.GetClosestPixelFormat(&mut format) }.ok()?;
     if format != GUID_WICPixelFormat32bppBGRA {
@@ -573,6 +560,7 @@ fn native_scaled_bitmap(
     let mut pixels = vec![0u8; stride as usize * scaled_height as usize];
 
     unsafe {
+        // WICBitmapTransformRotate0: orientation is the caller's job (see module doc).
         transform
             .CopyPixels(
                 std::ptr::null(),
@@ -600,9 +588,10 @@ fn native_scaled_bitmap(
     }
 }
 
-/// The frame through WIC's format converter: whatever the codec's own pixels are —
-/// ten-bit, wide-gamut, with an alpha channel or without one — turned into the 32-bit
-/// BGRA the preview's frame is composed in.
+/// Convert `frame` to 32-bit BGRA through WIC's `IWICFormatConverter`
+/// (`WICBitmapDitherTypeNone`, custom palette, alpha threshold 0.0), handling any codec pixel
+/// format (10-bit, wide-gamut, alpha or none); `None` if converter creation or `Initialize`
+/// fails.
 fn convert_to_bgra(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
@@ -625,9 +614,10 @@ fn convert_to_bgra(
     Some(converter)
 }
 
-/// A source scaled into exactly the preview's box, which is the last step of every
-/// path: a codec that decoded nearer the file's size, and one whose pixels had to be
-/// converted.
+/// Scale `source` into exactly `width`×`height` BGRA via `IWICBitmapScaler` with
+/// `WICBitmapInterpolationModeHighQualityCubic`, then copy out (`copy_pixels`).
+///
+/// ORDER: `scaler.Initialize` must succeed before `CopyPixels`; any failure -> `None`.
 fn scale_pixels(
     factory: &IWICImagingFactory,
     source: &IWICBitmapSource,
@@ -650,7 +640,10 @@ fn scale_pixels(
     copy_pixels(&scaler, width, height)
 }
 
-/// The pixels of a source that is exactly the preview's size.
+/// Copy `source`'s pixels at exactly `width`×`height` into a new BGRA top-down buffer.
+///
+/// CONTRACT: `stride = width * 4` (checked), buffer `stride * height`; a null source rect
+/// copies the whole source; stride overflow or `CopyPixels` failure -> `None`.
 fn copy_pixels(source: &IWICBitmapSource, width: u32, height: u32) -> Option<Vec<u8>> {
     let stride = width.checked_mul(4)?;
     let mut pixels = vec![0u8; stride as usize * height as usize];
@@ -660,7 +653,7 @@ fn copy_pixels(source: &IWICBitmapSource, width: u32, height: u32) -> Option<Vec
     Some(pixels)
 }
 
-/// A source's own size, asked the way a frame's is.
+/// `source.GetSize()` in pixels; unlike `frame_size`, does not reject zero dimensions.
 fn bitmap_size(source: &IWICBitmapSource) -> Option<(u32, u32)> {
     let (mut width, mut height) = (0u32, 0u32);
     unsafe { source.GetSize(&mut width, &mut height) }.ok()?;
@@ -675,15 +668,15 @@ mod tests {
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 
-    /// The color the probe picture is, and what it is allowed to come back as: the
-    /// codec is a lossy one, so a solid color is read back near its own value rather
-    /// than at it.
+    /// Probe picture colour, and per-channel tolerance for a lossy codec
+    /// (`|channel - expected| <= PROBE_TOLERANCE`).
     const PROBE_RED: u8 = 200;
     const PROBE_GREEN: u8 = 90;
     const PROBE_BLUE: u8 = 40;
     const PROBE_TOLERANCE: i32 = 12;
 
-    /// The names the codec is asked about, and the ones it is not.
+    /// `is_codec_file` matches `CODEC_EXTENSIONS` case-insensitively and rejects non-codec
+    /// names, bare extension names and compound names like `picture.heic.txt`.
     #[test]
     fn claims_the_names_windows_has_a_codec_for() {
         for name in [
@@ -721,8 +714,8 @@ mod tests {
         }
     }
 
-    /// A file no codec claims is answered with no picture rather than with a guess,
-    /// which is what a machine without the extension installed answers with as well.
+    /// A garbage `.heic` and a missing `.heic` both answer `None` from `dimensions` and
+    /// `decode` (what a machine without the HEIF codec answers with).
     #[test]
     fn a_file_no_codec_can_read_is_no_picture() {
         let folder = std::env::temp_dir().join("rust-hover-preview-wic-tests");
@@ -735,19 +728,15 @@ mod tests {
         assert_eq!(dimensions(&folder.join("missing.heic")), None);
     }
 
-    /// A picture of a format the codec Windows has wrote is read back by this module,
-    /// at the box the preview asked for rather than at the size the file is.
+    /// A `.heic` written by the machine's HEIF encoder is measured at its own size (64×48) and
+    /// decoded at the requested 16×12 box (BGRA, 4 B/px), channels within `PROBE_TOLERANCE`,
+    /// alpha 255; a `\\?\` verbatim path decodes identically when the temp path is a plain
+    /// drive path (not UNC).
     ///
-    /// The file is made here rather than carried in the repository, because the
-    /// encoders belong to the same extension package the decoders do: a machine that
-    /// can read a `.heic` is a machine that can write one. A machine that cannot is a
-    /// machine with no codec to test, so the test has nothing to say about it and
-    /// returns rather than failing — the same way the Office diagnostic stands down on
-    /// a machine without the application.
-    ///
-    /// What it wrote is left where it is, so that the app-wide hover probe can be
-    /// pointed at a file of a kind this machine can otherwise only get from a phone:
-    /// `$env:RHP_APP_PROBE = "$env:TEMP\rust-hover-preview-wic-tests\probe.heic"`.
+    /// Stands down (returns) when `write_probe_heic` is `None` (encoder missing or read-only).
+    /// Writes `probe.heic` to `%TEMP%\rust-hover-preview-wic-tests` and leaves it for the
+    /// ignored hover probe (`src/ui/preview_window/tests/probes.rs::app_hover_probe` via
+    /// `RHP_APP_PROBE`).
     #[test]
     fn decodes_a_heic_written_by_the_windows_codec() {
         initialize_apartment();
@@ -763,8 +752,8 @@ mod tests {
             "the frame's own size is what the layout is placed from"
         );
 
-        // A quarter of the file in each direction, which is the point of the path: what
-        // the codec is asked to produce is the preview rather than the file.
+        // 16×12 is a quarter of the file in each direction: the codec decodes at the preview
+        // box, not the file's size.
         let (preview_width, preview_height) = (16u32, 12u32);
         let pixels = decode(&path, preview_width, preview_height).expect("a decoded preview");
 
@@ -791,9 +780,9 @@ mod tests {
             );
         }
 
-        // The Shell hands a path over in its verbatim form — `\\?\C:\…` — and a codec
-        // is opened with the file API rather than through a broker, so the form the app
-        // actually hovers is asked for as well as the plain one.
+        // The Shell hands paths over in verbatim form (`\\?\...`); WIC opens by the filename
+        // API, so the verbatim form must decode identically (guarded against UNC and relative
+        // temp dirs).
         if path.is_absolute() && !path.to_string_lossy().starts_with(r"\\") {
             let verbatim = PathBuf::from(format!(r"\\?\{}", path.display()));
 
@@ -805,11 +794,10 @@ mod tests {
         }
     }
 
-    /// A `.heic` of a solid color, written by the HEIF codec's own encoder.
-    ///
-    /// `None` is a machine whose codec cannot write one — the extension is not
-    /// installed, or it is a version that reads without writing — which is what the
-    /// test above stands down on.
+    /// Encode a solid `PROBE_*` picture (RGBA8, straight alpha, 96 DPI) through WinRT
+    /// `BitmapEncoder::HeifEncoderId` and write it to
+    /// `%TEMP%\rust-hover-preview-wic-tests\probe.heic`; `None` if the HEIF encoder is missing
+    /// or any encode/write step fails (the test above then stands down).
     fn write_probe_heic(width: u32, height: u32) -> Option<PathBuf> {
         let format = BitmapEncoder::HeifEncoderId().ok()?;
         let pixels: Vec<u8> = std::iter::repeat_n(
@@ -846,18 +834,13 @@ mod tests {
         Some(path)
     }
 
-    /// A `.dib` and a `.cur` — the two shapes of a picture in the master list that a codec is
-    /// asked about and that has no package of its own to be missing: a bitmap resource and a
-    /// cursor. Both are written here by hand rather than carried in the repository, because
-    /// what is being tested is that the codec reads what the format says, and a fixture off a
-    /// disc would be a second thing to keep in step with it.
+    /// Hand-built `.dib` (`everywhere = true`: asserted) and `.cur` (`everywhere = false`:
+    /// skipped if WIC returns `None`, as on a machine without that codec) decode through WIC.
     ///
-    /// The bitmap is the one every Windows has a codec for, and the one whose file header this
-    /// app writes itself, so it is asserted rather than skipped. A cursor is asked of a codec
-    /// that a machine could be without — the answer then is a picture with no preview, which is
-    /// what this reader gives for a missing package as well — so a machine whose codec answers
-    /// nothing to it returns rather than failing (see
-    /// `decodes_a_heic_written_by_the_windows_codec`).
+    /// Built by the helpers below rather than carried as fixtures, because the test asserts
+    /// the codec reads the format as written. Checks `is_codec_file`, `dimensions` == (2, 2),
+    /// `decode` length `2 * 2 * 4`, and the first pixel BGRA `[PROBE_BLUE, PROBE_GREEN,
+    /// PROBE_RED, 255]`.
     #[test]
     fn decodes_a_bitmap_resource_and_a_cursor_where_the_codec_is_there() {
         initialize_apartment();
@@ -909,14 +892,10 @@ mod tests {
         }
     }
 
-    /// An icon that holds the same picture at several sizes, which is what every icon on a
-    /// machine is: the entries written in the order the format usually has them, smallest first,
-    /// and each one a colour of its own so that which of them was read is read too.
-    ///
-    /// A preview built from the first entry is a preview of the *smallest* one upscaled to the
-    /// box the largest asks for, which is what a hover onto an `.ico` used to be: blurred, and
-    /// blurrier the larger the icon's biggest entry. What this asks is that the largest entry is
-    /// the one measured and the one decoded — see `its_largest_frame`.
+    /// A 3-entry icon (16/32/48 px, distinct colour each, smallest first) is measured and
+    /// decoded from its largest entry (`its_largest_frame`), not frame 0: `dimensions` ==
+    /// (48, 48), and `decode(48, 48)` / `decode(12, 12)` both start with the 48 px entry's
+    /// pixel bytes. Skips when the icon codec returns `None`.
     #[test]
     fn reads_the_largest_entry_of_an_icon() {
         initialize_apartment();
@@ -933,8 +912,8 @@ mod tests {
         std::fs::write(&path, icon(&entries)).expect("a written icon");
 
         let Some(measured) = dimensions(&path) else {
-            // A machine whose icon codec answers nothing to a hand-written entry is a machine
-            // this stands down on, the way the cursor above does.
+            // Skip on a machine whose icon codec cannot read hand-built entries (same
+            // stand-down as the cursor test above).
             return;
         };
 
@@ -951,17 +930,16 @@ mod tests {
             "the pixels are the largest entry's rather than the smallest one's"
         );
 
-        // Scaled down, which is the preview of an icon that fits the room at less than its own
-        // size: still the largest entry, and still its colour.
+        // Scaled down (preview box smaller than the icon): still the largest entry's colour.
         let small = decode(&path, 12, 12).expect("the largest entry scales down");
         assert_eq!(small.len(), 12 * 12 * 4);
         assert_eq!(&small[..4], &entries[2].1);
     }
 
-    /// An icon of the entries given: the directory, one entry per picture, and the images behind
-    /// it. Every image is a 32-bit bitmap under a mask, which is the shape an icon entry has when
-    /// it carries no PNG — see `cursor`, whose images these are without the directory's own two
-    /// fields.
+    /// Build an `.ico` from `(size, colour)` entries: `ICONDIR` (reserved 0, type 1 = icon,
+    /// count), one 16-byte `ICONDIRENTRY` each (u8 width/height, 0 colour count/reserved, u16
+    /// planes 0, u16 bit count 0, u32 bytes, u32 offset from file start), then the images.
+    /// Each image is a 32-bit `masked_bitmap` (header height doubled for the AND mask), no PNG.
     fn icon(entries: &[(u32, [u8; 4])]) -> Vec<u8> {
         let directory = 6 + entries.len() * 16;
         let mut images = Vec::new();
@@ -980,8 +958,7 @@ mod tests {
             images.extend_from_slice(&image);
         }
 
-        // `ICONDIR` — reserved, 1 for an icon, the number of entries — then the entries, then the
-        // images they point at.
+        // `ICONDIR` = reserved(2)=0, type(2)=1 icon, count(2), then entries, then images.
         let mut bytes = Vec::with_capacity(directory + images.len());
         bytes.extend_from_slice(&0u16.to_le_bytes());
         bytes.extend_from_slice(&1u16.to_le_bytes());
@@ -992,7 +969,9 @@ mod tests {
         bytes
     }
 
-    /// One entry's image of one colour: the header, the pixels and the clear mask under them.
+    /// One icon entry: 32-bit `BITMAPINFOHEADER` with `biHeight = 2 * size` (XOR pixels + AND
+    /// mask), `size * size` BGRA pixels of `colour`, then a clear AND mask row-padded to 4
+    /// bytes (`mask_row = ceil(size / 32) * 4`).
     fn masked_bitmap(size: u32, colour: [u8; 4]) -> Vec<u8> {
         let mut bytes = bitmap_info_header(size, size * 2, 32);
 
@@ -1008,12 +987,11 @@ mod tests {
         bytes
     }
 
-    /// A device-independent bitmap of one colour: the `BITMAPINFOHEADER` and the rows under it,
-    /// which is what a `.bmp` is once its own file header is taken off, and what a `.dib` is.
+    /// A 24-bit uncompressed `.dib` body: 40-byte `BITMAPINFOHEADER`, then rows padded to 4
+    /// bytes (`ceil(width * 3 / 4) * 4`) in BGR pixel order.
     fn device_independent_bitmap(width: u32, height: u32) -> Vec<u8> {
-        // A row of a 24-bit bitmap is padded to four bytes, and stored bottom-up — the colour
-        // here is the same in every pixel, so which end the rows are written from does not
-        // matter to what is read back.
+        // 24-bit rows pad to 4 bytes and are stored bottom-up; the solid colour makes row
+        // order irrelevant to what is read back.
         let row = (width as usize * 3).div_ceil(4) * 4;
         let mut bytes = bitmap_info_header(width, height, 24);
 
@@ -1032,10 +1010,10 @@ mod tests {
         bytes
     }
 
-    /// A cursor of one colour: the icon directory, the one entry that says where its image is,
-    /// and the image itself. A cursor and an icon are the same file with one field of that
-    /// directory saying which it is, and the image is a bitmap under a mask — which is why the
-    /// header's height is twice the picture's.
+    /// Build a 1-image `.cur`: `ICONDIR` (reserved 0, type 2 = cursor, count 1), a 16-byte
+    /// entry (u8 width/height, 0 colour count/reserved, u16 hotspot x=0, u16 hotspot y=0, u32
+    /// image bytes, u32 offset 22), then the 32-bit image (header height doubled for the AND
+    /// mask, clear mask).
     fn cursor(width: u32, height: u32) -> Vec<u8> {
         let image = {
             let mut bytes = bitmap_info_header(width, height * 2, 32);
@@ -1046,15 +1024,15 @@ mod tests {
                 }
             }
 
-            // The mask, all clear: every pixel is drawn through rather than left out.
+            // Clear AND mask: every pixel drawn through rather than left out (alpha stays 255).
             let mask_row = (width as usize).div_ceil(32) * 4;
             bytes.extend(std::iter::repeat_n(0u8, mask_row * height as usize));
 
             bytes
         };
 
-        // `ICONDIR` — reserved, 2 for a cursor, one image — then the entry: its shape, its
-        // palette, the hotspot (zero, the corner) and where its image starts behind the two.
+        // `ICONDIR` = reserved(2)=0, type(2)=2 cursor, count(2)=1; entry hotspot (0, 0);
+        // image starts at offset 22 (6 + 16).
         let mut bytes = Vec::with_capacity(22 + image.len());
         bytes.extend_from_slice(&0u16.to_le_bytes());
         bytes.extend_from_slice(&2u16.to_le_bytes());
@@ -1069,8 +1047,10 @@ mod tests {
         bytes
     }
 
-    /// A `BITMAPINFOHEADER` of a picture that is not compressed, which is the whole of the header
-    /// every bitmap resource and every image in an icon opens with.
+    /// Build a 40-byte uncompressed `BITMAPINFOHEADER`: `biSize` 40, width/height i32, planes
+    /// 1, `bitCount`, compression 0, `biSizeImage = stride * height` (`stride =
+    /// ceil(width * bits / 8)` padded to 4 bytes), then 16 zero bytes (ppm x/y, `biClrUsed`,
+    /// `biClrImportant`).
     fn bitmap_info_header(width: u32, height: u32, bits: u16) -> Vec<u8> {
         let stride = (width as usize * bits as usize).div_ceil(8).div_ceil(4) * 4;
         let image_size = stride * height as usize;
@@ -1088,7 +1068,9 @@ mod tests {
         bytes
     }
 
-    /// The bytes a WinRT stream holds, read the way the PDF module reads its own.
+    /// Read a WinRT `InMemoryRandomAccessStream` whole; same routine as
+    /// `src/readers/pdf_preview.rs::read_stream_bytes`. `None` on zero length or any WinRT step
+    /// failure (`GetInputStreamAt`, `CreateDataReader`, `LoadAsync`, `ReadBytes`).
     fn read_stream_bytes(stream: &InMemoryRandomAccessStream) -> Option<Vec<u8>> {
         let length = stream.Size().ok()? as usize;
         if length == 0 {
@@ -1105,6 +1087,9 @@ mod tests {
         Some(bytes)
     }
 
+    /// Budget bound = exact peak `2 * len + 14`: accepted at the exact byte, rejected one
+    /// byte less; a `u32::MAX` `biSize` or `u32::MAX` `biClrUsed` (8-bit) is rejected by the
+    /// checked arithmetic in `build_bmp_from_dib`.
     #[test]
     fn dib_resource_rejects_budget_exceeded_and_header_overflow() {
         let dir = std::env::temp_dir().join("rhp-wic-dib-guard-tests");
@@ -1125,12 +1110,12 @@ mod tests {
             "budget below 2x + 14 peak must reject before allocating"
         );
 
-        // Overflowing header size (u32::MAX) must be rejected by checked arithmetic.
+        // u32::MAX biSize overflows the pixel offset -> rejected by checked arithmetic.
         let mut overflow_header = valid_dib.clone();
         overflow_header[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(build_bmp_from_dib(&overflow_header).is_none());
 
-        // Overflowing palette count (8-bit with u32::MAX colours -> palette * 4 overflows u32).
+        // 8-bit palette with u32::MAX colours: palette * 4 overflows u32 -> rejected.
         let mut overflow_palette = bitmap_info_header(2, 2, 8);
         overflow_palette[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(build_bmp_from_dib(&overflow_palette).is_none());
@@ -1138,9 +1123,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A factory is made on a thread that never asked for an apartment, which is the
-    /// thread the layout measures a picture on: the codec is asked there, and a thread
-    /// with no apartment is a codec that cannot be made at all.
+    /// `factory()` on a fresh `std::thread::spawn` thread (the kind
+    /// `src/ui/preview_window/hover_facts.rs::spawn_measure_probe` uses for layout measures)
+    /// calls `initialize_apartment` itself and returns `Some`.
     #[test]
     fn a_factory_is_made_on_a_thread_with_no_apartment_of_its_own() {
         let made = std::thread::spawn(|| factory().is_some())
@@ -1150,10 +1135,10 @@ mod tests {
         assert!(made, "a factory is made on a fresh thread");
     }
 
-    /// **An sRGB profile is no conversion at all**, and the lattice probe says so without
-    /// creating a full-frame WIC bitmap or a second frame: the bytes stay the ones the decode
-    /// already produced. The colour engine itself is asked, so this is the machine's own
-    /// sRGB profile through its own transform rather than a name compared against a string.
+    /// The system sRGB ICM (`sRGB Color Space Profile.icm` under
+    /// `System32\spool\drivers\color`): `transforms_identically` on its 32³ lattice returns
+    /// `Some(true)`, and `to_srgb` on a 64×17 BGRA gradient returns `None` (callers keep
+    /// pixels). Skips when `SystemRoot`, the profile or `factory()` is missing.
     #[test]
     fn an_srgb_profile_is_the_identity_transform() {
         let Some(root) = std::env::var_os("SystemRoot") else {
@@ -1204,6 +1189,8 @@ mod tests {
         );
     }
 
+    /// `release_factory` clears this thread's `FACTORY` slot (`Some` -> `None`) after
+    /// `factory()` populated it; it does not call `CoUninitialize` (the apartment stays).
     #[test]
     fn releasing_the_factory_gives_the_threads_codec_entry_point_back() {
         let _ = factory();
