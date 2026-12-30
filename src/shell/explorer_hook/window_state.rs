@@ -1,22 +1,26 @@
-//! What Explorer's own windows are doing: how many there are, how many are showing, how
-//! many of those the window in front does not hide, and what that count means for how
-//! often the hook looks at all.
+//! Explorer-window state: window counts (`total`/`visible`/`reachable`), the foreground cover
+//! rect, the `ExplorerState` derivation and pace ladder, and the pure press-routing predicates
+//! the hook and the wheel callback use (`src/shell/wheel_input.rs::note_a_press_on`).
 //!
-//! The cheap checks are here too — whether the window in front is Explorer at all,
-//! whether a click landed on a listing — because they are the answers that keep a walk
-//! from being made to find out none of it.
+//! XREF: `src/shell/explorer_hook/views.rs::ExplorerWindowCounts`,
+//! `src/shell/window_classes.rs` (class predicates), `src/app/seam.rs` (published facts),
+//! `src/ui/preview_window/pin_lifecycle.rs` (lowering/band), `src/shell/explorer_hook/main_loop.rs`
+//! (state reader/pacing).
 
 use super::*;
 use crate::shell::window_classes;
 
-/// Whether the window in front is a listing this hook answers for — Explorer's folder window or a
-/// Common Item Dialog (see `is_explorer_window`) — asked of the cached class lookup rather than of
-/// COM, which is what makes it the cheap half of the state machine.
+/// Whether the foreground window is a listing this hook answers for: `is_explorer_window`
+/// (`src/shell/explorer_hook/focus_items.rs`: `src/app/seam.rs::a_listing_is_previewed` memoized
+/// per HWND for `EXPLORER_WINDOW_CACHE_TTL_MS` = 1 s) — Explorer folder frame, gated browse dialog /
+/// Everything / Q-Dir / Arke / rustyfiles / GPUI app, visible desktop icon view; invalid foreground
+/// answers false.
 ///
-/// The pin key asks it as well, because a key pressed while another program is in front is a press
-/// about that program and not about the pin. A pin the user has pressed is not that case: it is
-/// the window in front itself, and the keyboard it answers is a question asked of the pin's own
-/// window procedure rather than of this (see `pinned_key_command`).
+/// XREF: `src/shell/explorer_hook/main_loop.rs` (reading passed to `PinFront::read`, keyboard-focus
+/// probe, cold-pin press fallback), `src/shell/explorer_hook/probe_trace.rs`,
+/// `src/app/seam.rs::note_a_pin_press` (test helper). `cold_pin_choice` reads the focused listing
+/// item only when `explorer_fg`; otherwise the pointer is read. Uncached sibling:
+/// `the_front_is_a_listing`.
 pub(crate) fn is_foreground_explorer() -> bool {
     unsafe {
         let foreground = GetForegroundWindow();
@@ -27,21 +31,20 @@ pub(crate) fn is_foreground_explorer() -> bool {
     }
 }
 
-/// Whether the window in front is a listing this hook answers for — Explorer's folder window, a browse
-/// dialog while `Preview Settings → General → Enable in Browse Dialogs` is on, or Everything's results
-/// while `… → Enable in Everything` is — asked of the class alone: one `GetForegroundWindow` and the class
-/// compares of the three class predicates, with no lock and no allocation. Each setting is its own
-/// published fact, which costs one atomic load and no lock either (see `app::seam::a_listing_is_previewed`).
+/// Whether the foreground window is a listing this hook answers for: `GetForegroundWindow` plus
+/// uncached `src/app/seam.rs::a_listing_is_previewed` (Explorer folder frame; gated browse dialog /
+/// Everything / Q-Dir / Arke / rustyfiles / GPUI app; visible desktop icon view). No lock, no heap
+/// allocation; class checks plus the GPUI process-image check.
 ///
-/// The question the pin's own placement asks, and the one `is_foreground_explorer` is not: a pin is
-/// owed the front of its band where the window it was picked over is *either* kind, and a file picked
-/// in a program's own `Ctrl`+`O` must leave the pin in the front of that dialog exactly as a file picked
-/// in a folder view leaves it in the front of the folder — the press recorded the frame it was made in,
-/// and a dialog is no less a listing for being somebody else's window (see `file_dialog`).
+/// UNCACHED, unlike `is_foreground_explorer` (1 s HWND memo `is_explorer_window`): a dialog appears
+/// and goes with one keystroke and HWNDs are reused, so a memo entry could answer for the window it
+/// replaced.
 ///
-/// Not the cached form, either: the class of a window does not change under the answer, but a dialog is
-/// a frame that appears and goes with one keystroke, and a memo read before it appeared would answer for
-/// the window it replaced.
+/// XREF: `src/ui/preview_window/pin_lifecycle.rs` — `the_pin_may_stand_over_the_front`,
+/// `settle_the_following_band`, `settle_the_pin_after_the_setting_moved`, `show_pinned_window`
+/// (`the_front_is_the_pin_or_a_listing`): a pin is owed the front over any listing kind, so a pick
+/// in a program's Open dialog leaves the pin in front of that dialog as a pick in a folder view
+/// leaves it in front of the folder (`src/shell/explorer_hook/file_dialog.rs`).
 pub(crate) fn the_front_is_a_listing() -> bool {
     unsafe {
         let foreground = GetForegroundWindow();
@@ -49,25 +52,23 @@ pub(crate) fn the_front_is_a_listing() -> bool {
     }
 }
 
-/// Whether the engine's window — the window a page of HTML is drawn in — owns the keyboard
-/// right now, which is what a click into a page that runs makes it do. Nothing else the
-/// engine draws can be asked the question: a document and a specimen refuse activation, so
-/// a foreground window of this family is a page the user clicked into and had keys arrive
-/// at, and the pin key needs no case of its own for the same reason — a press while this is
-/// true is already answered as another program's key (`is_foreground_explorer`).
+/// Whether the WebView2 engine host window or one of its browser child windows owns the keyboard:
+/// `webview_preview::showing_hwnd()` (seam fact `src/app/seam.rs::ENGINE_HWND`) or an `IsChild` of
+/// it equals `GetForegroundWindow`.
 ///
-/// The question is asked of the foreground window rather than of the pointer, because the
-/// pointer can be anywhere: a page the user has clicked into and then left the hand resting
-/// beside still has the keyboard, and the keys that belong to it are the keys the app's own
-/// readers must leave alone. The engine's own window is not the only one of its family in
-/// front — a page the user has activated focuses a child of it — so the question covers the
-/// children the way `cursor_preview_hover` does, in the other direction and for the same
-/// reason: the surface is the engine's, and so is everything inside it.
+/// Only a running HTML page can activate (`webview_preview::page_runs`: HTML while `render_html`
+/// is on); SVG documents and font specimens carry `WS_EX_NOACTIVATE` and answer `MA_NOACTIVATE`
+/// (`src/engines/webview_preview/environment.rs::{ex_style_for, mouse_activate_answers}`), so a
+/// foreground hit on this family is a page the user clicked into. Foreground, not pointer: the
+/// hand can rest elsewhere while the page keeps the keyboard.
 ///
-/// The engine's window is asked of the fact the viewer publishes — one atomic, no lock and no stale
-/// tick, written where the handle itself moves (see `app::seam::ENGINE_HWND`): the window belongs to a
-/// process this one does not share, so asking the engine here answers nothing at all in a run whose
-/// previews are drawn elsewhere.
+/// Caller: `src/shell/explorer_hook/input.rs::navigation_input` returns `NavigationInput::default()`
+/// after its `GetAsyncKeyState` pass (bits must be spent) so the folder view sees none of the
+/// page's keys. Child check mirrors `cursor_preview_hover`'s engine arm
+/// (`src/ui/preview_window/hover_facts.rs`).
+///
+/// Published fact, not a local handle (one atomic, no lock): with previews in a separate viewer
+/// process the host lives there, so the tray's copy would read `0`.
 pub(super) fn engine_owns_the_keyboard() -> bool {
     let engine = webview_preview::showing_hwnd();
     if engine == 0 {
@@ -85,7 +86,8 @@ pub(super) fn engine_owns_the_keyboard() -> bool {
     }
 }
 
-/// Check if a window is maximized
+/// Whether `hwnd` is in the maximized show state (`GetWindowPlacement` -> `showCmd ==
+/// SW_SHOWMAXIMIZED`); false when the placement cannot be read.
 pub(super) fn is_window_maximized(hwnd: HWND) -> bool {
     unsafe {
         let mut placement = WINDOWPLACEMENT {
@@ -99,19 +101,19 @@ pub(super) fn is_window_maximized(hwnd: HWND) -> bool {
     false
 }
 
-/// Check if a window is fullscreen (covers the display it is on)
+/// Whether `hwnd` covers the display it is on: `GetWindowRect` reaches every side of the
+/// `MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)` monitor rect within
+/// `FULLSCREEN_TOLERANCE_PX`. False when the window rect, monitor or `GetMonitorInfoW` fails.
 ///
-/// The display is the one the window is on, not the primary one that `SM_CXSCREEN`
-/// reports: on a 4K display beside a 1080p primary, every window larger than 1920 by
-/// 1080 used to read as fullscreen although most of that display was still showing,
-/// and a game covering a 1080p display beside a 4K one was missed although it covered
-/// the display it was on completely. Both answers are wrong in the way that matters
-/// here — Explorer is read as hidden behind a window that does not reach it, or as
-/// reachable behind one that covers the display it is on.
+/// WHY the window's own monitor rather than `SM_CXSCREEN` (primary display): on a 4K display
+/// beside a 1080p primary every window bigger than 1920x1080 read as fullscreen though most of its
+/// display was showing, and a game covering the 1080p display beside a 4K one was missed. Both
+/// errors invert the covered-window answer: Explorer read as hidden behind a window that does not
+/// reach it, or as reachable behind one that covers the display it sits on.
 pub(super) fn is_window_fullscreen(hwnd: HWND) -> bool {
-    // How far past its display a window may reach and still be that display's
-    // fullscreen window. A window that covers a display is that display to the pixel
-    // or within a border drawn outside it.
+    // UNIT: px; a window edge may fall short of its monitor edge by up to this much (or overhang
+    // it) and still count as covering the display — a border or shadow drawn outside leaves a
+    // 1-2 px gap.
     const FULLSCREEN_TOLERANCE_PX: i32 = 2;
 
     unsafe {
@@ -141,38 +143,31 @@ pub(super) fn is_window_fullscreen(hwnd: HWND) -> bool {
     }
 }
 
-/// The region the window in front hides what is behind, where that window is one
-/// that hides anything at all: a maximized or fullscreen window that is not
-/// Explorer's. `None` is a foreground window nothing is hidden behind — an ordinary
-/// one, a listing itself (a folder window or a Common Item Dialog, which is what
-/// `is_explorer_window` answers for it), the desktop, or no window at all.
+/// The rect in which the foreground window hides what is behind it, or `None` when it hides
+/// nothing: invalid foreground, any listing (`is_explorer_window`, i.e. cached
+/// `a_listing_is_previewed`), a desktop class (`a_foreground_of_this_class_covers_what_is_behind`),
+/// a window neither maximized nor fullscreen, or `GetWindowRect` failing.
 ///
-/// **A listing never covers anything, whichever kind it is.** The class is asked before the
-/// rectangle, so a maximized dialog cannot reach `window_is_behind_cover` either: a dialog is the
-/// user working in a listing, and answering it as a window that hides what is behind would sleep the
-/// loop out of the very state its own items are read in.
+/// INVARIANT: a listing never covers anything, whatever its box — the listing check runs before
+/// the rectangle, so a maximized dialog cannot reach `window_is_behind_cover` and put the loop to
+/// sleep out of the listing its own items are read in.
 ///
-/// What it is for is asking whether an Explorer window is behind it. Taking the
-/// foreground window alone for the answer — a maximized window, so Explorer must be
-/// hidden behind it — is wrong on an extended desktop, and was: a maximized window
-/// hides what is on the display it covers and says nothing about an Explorer window
-/// on the display beside it, so the state went to `HiddenByForeground` — which hides
-/// the preview and never asks where the cursor is — and a pointer that crossed over
-/// to the Explorer window on the second display showed nothing at all until the
-/// click that made Explorer the foreground window. What a window hides is what its
-/// own rectangle holds, which is what the walk over Explorer's windows is asked.
+/// WHY the rect, not "foreground is maximized": on an extended desktop a maximized window hides
+/// only its own display; treating it as hiding every Explorer window sent the state to
+/// `HiddenByForeground` (no pointer polling) while an Explorer window on the second display was
+/// reachable — a pointer crossing there showed nothing until Explorer was clicked.
 ///
-/// The window in front is handed in rather than read here, because the caller reads it once and asks
-/// it both this and whether it is a listing: two reads of `GetForegroundWindow` on one tick are two
-/// windows as far as an activation landing between them goes.
+/// `foreground` is handed in because `get_explorer_state` reads `GetForegroundWindow` once and
+/// asks it both the listing question and this one (two reads can name two windows if an
+/// activation lands between them).
 pub(super) fn foreground_cover_rect(foreground: HWND) -> Option<RECT> {
     unsafe {
         if foreground.is_invalid() || is_explorer_window(foreground) {
             return None;
         }
 
-        // And the class before the rectangle: a window of the desktop's in front covers nothing,
-        // whatever its own box says (see `a_foreground_of_this_class_covers_what_is_behind`).
+        // Desktop classes before the rectangle: a desktop window covers nothing whatever its box
+        // says (see `a_foreground_of_this_class_covers_what_is_behind`).
         let mut name = [0u16; 32];
         let len = GetClassNameW(foreground, &mut name).max(0) as usize;
         let class = String::from_utf16_lossy(&name[..len.min(name.len())]);
@@ -191,26 +186,26 @@ pub(super) fn foreground_cover_rect(foreground: HWND) -> Option<RECT> {
     }
 }
 
-/// Whether a window in front of this class may hide a listing behind it at all.
+/// Whether a foreground window of `class` may hide a listing behind it at all: false for the
+/// desktop classes `Progman`/`WorkerW` (ASCII case-insensitive), true otherwise.
 ///
-/// **The desktop never does**, whatever its rectangle says: `Progman` and `WorkerW` are drawn over
-/// the display to the pixel, so read as ordinary windows they are a fullscreen window hiding every
-/// Explorer window on it — the state that leaves the loop sleeping and the previews dead until some
-/// other window is clicked. The desktop is the bottom of the desktop's own list and hides nothing; a
-/// foreground that has been *left* on it — by a player of this app's killed in front, or by a press
-/// on the wallpaper — is not a window over the listing. The two classes are kept out of Explorer's
-/// own windows for the same reason (see `is_explorer_window`), and this is the same fact asked of a
-/// class rather than of a window, so that it can be answered without a desktop underneath it.
+/// GOTCHA: the desktop is drawn over the display to the pixel and reads as a fullscreen window
+/// hiding every Explorer window on it — `HiddenByForeground` sleeps the loop until another window
+/// is clicked. A foreground left on the desktop (a killed player of this app's, a press on the
+/// wallpaper) is not a window over the listing. `Progman`/`WorkerW` are also never
+/// `src/shell/window_classes.rs::explorer_class_matches`; the desktop counts as a listing only via
+/// `desktop_listing_matches` (visible icon view). Asked of a class rather than of a window so it
+/// needs no desktop underneath (`foreground_cover_rect` reads the class name first).
 pub(super) fn a_foreground_of_this_class_covers_what_is_behind(class: &str) -> bool {
     !(class.eq_ignore_ascii_case("Progman") || class.eq_ignore_ascii_case("WorkerW"))
 }
 
-/// Whether a window is hidden behind the region the window in front covers.
+/// Whether `hwnd` is hidden behind the foreground cover: its whole rect lies inside `cover`
+/// (`rect_contains`).
 ///
-/// A window with no region over it is hidden by nothing, and one whose own rectangle
-/// cannot be read is answered as reachable for the same reason: what follows from
-/// hidden is a state that stops asking where the cursor is, so where the two cannot
-/// be told apart the answer that keeps the previews is the one to give.
+/// CONTRACT: `cover == None` answers false; an unreadable `hwnd` rect answers false too. WHY:
+/// hidden feeds `HiddenByForeground`, the state that stops polling the pointer, so where the two
+/// cannot be told apart the answer that keeps previews alive wins.
 pub(super) fn window_is_behind_cover(hwnd: HWND, cover: Option<RECT>) -> bool {
     let Some(cover) = cover else {
         return false;
@@ -224,7 +219,8 @@ pub(super) fn window_is_behind_cover(hwnd: HWND, cover: Option<RECT>) -> bool {
     rect_contains(cover, rect)
 }
 
-/// Whether one rectangle holds another whole.
+/// Whether `outer` holds `inner` whole, shared edges included (`inner.left >= outer.left`,
+/// `inner.right <= outer.right`, same for `top`/`bottom`).
 pub(super) fn rect_contains(outer: RECT, inner: RECT) -> bool {
     inner.left >= outer.left
         && inner.top >= outer.top
@@ -232,20 +228,31 @@ pub(super) fn rect_contains(outer: RECT, inner: RECT) -> bool {
         && inner.bottom <= outer.bottom
 }
 
-/// Check if a window is minimized
+/// Whether `hwnd` is minimized (`IsIconic`).
 pub(super) fn is_window_minimized(hwnd: HWND) -> bool {
     unsafe { IsIconic(hwnd).as_bool() }
 }
 
+/// `EnumWindows` callback: fold `hwnd` into the `ExplorerWindowCounts` behind `lparam` and return
+/// `BOOL(1)` to continue enumerating.
+///
+/// Counts `src/shell/window_classes.rs::explorer_class_matches` (Explorer folder frames) and
+/// `desktop_listing_matches` (the visible desktop icon view): a match increments `total`; visible
+/// and not minimized increments `visible`; not `window_is_behind_cover(hwnd, counts.cover)`
+/// increments `reachable`.
+///
+/// SAFETY: `lparam` must be the pointer handed by `get_explorer_window_counts`
+/// (`&mut ExplorerWindowCounts as *mut _ as isize`), alive and exclusively borrowed for the
+/// synchronous `EnumWindows` call; the callback dereferences it as `&mut` and touches nothing else.
 pub(super) unsafe extern "system" fn enum_explorer_windows_callback(
     hwnd: HWND,
     lparam: LPARAM,
 ) -> BOOL {
     let counts = &mut *(lparam.0 as *mut ExplorerWindowCounts);
 
-    // The desktop's icon view is counted beside Explorer's folder windows: while it is visible and
-    // not hidden by a covering foreground it is a listing the pointer can reach, so the state has to
-    // keep asking where the pointer is with no folder window open at all (see `desktop`).
+    // Count Explorer folder frames and the desktop icon view; the desktop counts beside folder
+    // windows so a desktop-only run keeps polling the pointer (see
+    // `src/shell/explorer_hook/desktop.rs` and `src/shell/window_classes.rs::desktop_listing_matches`).
     if window_classes::explorer_class_matches(hwnd) || window_classes::desktop_listing_matches(hwnd)
     {
         counts.total += 1;
@@ -260,11 +267,14 @@ pub(super) unsafe extern "system" fn enum_explorer_windows_callback(
     BOOL(1)
 }
 
-/// What the walk over Explorer's windows found: how many there are, how many are
-/// showing, and how many of those are out from behind the region the window in front
-/// covers. The desktop's icon view counts as one of them (see `desktop`). Uses top-level
-/// HWND enumeration instead of ShellWindows COM to avoid making Explorer's shell
+/// Walk top-level windows with `EnumWindows` and return `ExplorerWindowCounts` for `cover`:
+/// `total` = Explorer folder frames + desktop icon view, `visible` = showing and not minimized,
+/// `reachable` = visible and not behind `cover` (see `enum_explorer_windows_callback`).
+///
+/// WHY `EnumWindows` on top-level HWNDs rather than `ShellWindows` COM: COM makes Explorer's shell
 /// automation providers allocate during idle polling.
+///
+/// The `EnumWindows` result is ignored: on failure the counts gathered so far are returned.
 pub(super) fn get_explorer_window_counts(cover: Option<RECT>) -> ExplorerWindowCounts {
     let mut counts = ExplorerWindowCounts {
         total: 0,
@@ -273,6 +283,9 @@ pub(super) fn get_explorer_window_counts(cover: Option<RECT>) -> ExplorerWindowC
         cover,
     };
 
+    // SAFETY: `counts` is a live local for the synchronous `EnumWindows` call; `lparam` points at
+    // it and the callback (`enum_explorer_windows_callback`) casts it back to
+    // `&mut ExplorerWindowCounts`.
     unsafe {
         let _ = EnumWindows(
             Some(enum_explorer_windows_callback),
@@ -283,58 +296,61 @@ pub(super) fn get_explorer_window_counts(cover: Option<RECT>) -> ExplorerWindowC
     counts
 }
 
-/// Enum representing the state of Explorer windows for CPU optimization
+/// Explorer window arrangement for the loop's pacing (`explorer_pace`); derived by
+/// `explorer_state_from_counts` (foreground listing / own-window rows short-circuit the counts).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum ExplorerState {
-    /// No Explorer windows open at all - longest sleep
+    /// `counts.total == 0`: no Explorer folder frame and no visible desktop icon view; deepest
+    /// sleep.
     NoExplorerWindows,
-    /// All Explorer windows are minimized - long sleep
+    /// `total > 0`, `visible == 0`: every counted window minimized; long sleep.
     AllMinimized,
-    /// Every window Explorer has showing is behind the region a maximized or
-    /// fullscreen window in front of it covers - long sleep
+    /// `visible > 0`, `reachable == 0`: every showing window lies inside the foreground cover rect
+    /// on its display; the pointer cannot reach one; long sleep.
     HiddenByForeground,
-    /// Explorer is visible but not in focus - medium sleep
+    /// Reachable Explorer window(s) exist, nothing of ours or a listing in front; medium sleep.
     VisibleNotFocused,
-    /// Explorer is in focus and cursor might be over it - active polling
+    /// Foreground listing, a pin up over reachable Explorer windows, or a window of ours with a pin
+    /// up; ticks at `tick_ms`.
     ActiveFocus,
 }
 
-/// Determine the current state of Explorer for CPU optimization
+/// Current `ExplorerState` for the loop's pacing; reads `GetForegroundWindow` once.
+///
+/// ORDER: `explorer_class_matches(foreground)` (Explorer folder frame) -> `ActiveFocus` with no
+/// window walk; else `is_explorer_window(foreground)` (any listing) -> `foreground_is_a_listing`;
+/// else `is_our_own_window(foreground) || the_pin_of_the_window(foreground)` ->
+/// `foreground_is_ours`; then `get_explorer_window_counts(foreground_cover_rect(foreground))` and
+/// `explorer_state_from_counts`.
 pub(super) fn get_explorer_state() -> ExplorerState {
-    // The window in front, read once for both questions the state asks of it: whether it is a listing
-    // (answered before the walk, which is the cheap half), and the region it hides what is behind
-    // where it hides anything at all.
+    // Foreground read once for both questions: whether it is a listing (asked before the walk)
+    // and the region it hides what is behind, where it hides anything.
     let foreground = unsafe { GetForegroundWindow() };
 
-    // Cheapest answer there is, and the one most hovers are read on: Explorer's own frame in front is
-    // the active arrangement, and the walk over its windows is not made for it.
+    // Explorer folder frame in front is the active arrangement: return before the walk. Only
+    // folder frames take this path — dialogs and other listings go below through `is_explorer_window`.
     if !foreground.is_invalid() && crate::shell::window_classes::explorer_class_matches(foreground)
     {
         return ExplorerState::ActiveFocus;
     }
 
-    // **A Common Item Dialog and Everything's result window are listings and are nobody's Explorer
-    // windows**, so they fall through to the counts rather than to the answer above: the walk does not
-    // count them — counting them would move the pace and the covered-window rule, which are Explorer's
-    // own — and a run with no folder window open would read `NoExplorerWindows` and stop asking where the
-    // pointer is while the user picks a file in Chrome's `Ctrl`+`O` or hovers a row in Everything. So the
-    // fact is handed to the rule, which is where the row it answers for is decided (see
-    // `is_explorer_window` and `explorer_state_from_counts`).
+    // Other listings (browse dialog, Everything, Q-Dir, Arke, rustyfiles, GPUI app) are not counted
+    // by the walk — counting them would move Explorer's pace and covered-window rule — so the
+    // listing fact is passed to `explorer_state_from_counts`, which answers `ActiveFocus` and keeps
+    // the pointer polled where `NoExplorerWindows` would sleep while the user picks a file in
+    // Chrome's `Ctrl`+`O` or hovers a row in Everything.
     let foreground_is_a_listing = !foreground.is_invalid() && is_explorer_window(foreground);
 
-    // **A window of this app's own in front is no program standing over the listing.** A pin's
-    // own window, or the window a pin was detached into, holds the foreground because the user is
-    // working in this app; the pointer may still be over a supported listing behind it — one of
-    // Explorer's own windows, or a listing the walk below does not count at all (Arke, rustyfiles,
-    // Everything, Q-Dir). Handed to the rule rather than folded into the listing answer, because a
-    // window of ours is not a listing either: it asks the pointer row instead of letting the
-    // absence of an Explorer window put the pointer to sleep (see `explorer_state_from_counts`).
+    // A window of ours in front (viewer-process window, bubble/menu, engine page, or the published
+    // pin/pin-video handle) is not a program over the listing: the pointer can still be over a
+    // listing behind it — including kinds the walk does not count (Arke, rustyfiles, Everything,
+    // Q-Dir) — so `explorer_state_from_counts` gives the pointer row (with no pin, that is
+    // `VisibleNotFocused`) rather than letting `NoExplorerWindows`/`AllMinimized` sleep the pointer.
     let foreground_is_ours = !foreground.is_invalid()
         && (is_our_own_window(foreground)
             || crate::app::seam::the_pin_of_the_window(foreground.0 as u64).is_some());
 
-    // Everything past here is about the Explorer windows themselves: how many there
-    // are, and whether the window in front leaves any of them out from behind itself.
+    // The walk over Explorer's windows, each checked against the foreground cover rect.
     let counts = get_explorer_window_counts(foreground_cover_rect(foreground));
     explorer_state_from_counts(
         &counts,
@@ -344,26 +360,26 @@ pub(super) fn get_explorer_state() -> ExplorerState {
     )
 }
 
-/// Whether `window` is one of this app's own rather than Explorer's: the preview window
-/// itself, or something inside the engine's window where a document is drawn.
+/// Whether `window` is one of this app's own rather than Explorer's: any window of a viewer
+/// process (`preview_window_is_at`), the pin's or bubble's own menu windows
+/// (`press_is_on_the_pins_own_menu`), or the WebView2 engine host window / one of its browser
+/// children (`ENGINE_HWND` + `IsChild`).
 ///
-/// A pinned window stands over the listing it was taken from, and it stands over it where
-/// the files are. A click that lands on it is a click on the listing underneath — the user
-/// is looking at a folder and clicking a file in it — so it is read as a click on a listing
-/// rather than dropped for having landed on us. What the shell will name for such a point is
-/// this window, which is why a click is read a second way wherever its own look at the point
-/// answers nothing: out of the item the view has the focus on, which is where a click's own
-/// selection is answered from the view's side (see `PinUpdateWatch::click_picked_item`).
+/// CONTRACT: a press on one of our windows standing over a listing is read as a press on the
+/// listing underneath (`click_is_over_a_listing`, where `PinUpdateWatch::follow` passes this as
+/// `over_our_own`), while `press_is_answered` excludes it so the pin is not lowered for it. Where
+/// the shell names this window instead of the row, the click is also read from the focused item
+/// (`PinUpdateWatch::click_picked_item`).
 pub(super) fn is_our_own_window(window: HWND) -> bool {
     if preview_window_is_at(window) || press_is_on_the_pins_own_menu(window) {
         return true;
     }
 
-    // The engine's window is read from the fact the viewer publishes: the window itself is answered for
-    // by `preview_window_is_at` above, being the viewer's, but a page inside it is not — a page is drawn by
-    // the browser's own windows, which belong to the browser's process rather than to the viewer's, and
-    // `IsChild` is the half that answers for it (see `app::seam::ENGINE_HWND` and
-    // `webview_preview::browser_pid`).
+    // The host window is a viewer-process window (`preview_window_is_at`); the page inside is
+    // drawn in browser-process windows, which `IsChild` covers. Handle from
+    // `src/app/seam.rs::ENGINE_HWND` (`webview_preview::showing_hwnd`).
+    // GOTCHA: `src/ui/preview_window/pin_drag.rs::engine_window_is_at` also checks
+    // `webview_preview::browser_pid()` for browser windows outside the host tree.
     let engine = webview_preview::showing_hwnd();
     engine != 0
         && unsafe {
@@ -372,45 +388,38 @@ pub(super) fn is_our_own_window(window: HWND) -> bool {
         }
 }
 
-/// Whether `window` is the preview's — the hover's where there is no pin, the pinned one where there
-/// is, and every window a pin draws through besides: its film's host, the caption windows, the bubble,
-/// its menu, the stand-in wearing its taskbar button. They are all windows of a viewer process, they are
-/// all this app's own, and they all stand over a listing.
+/// Whether `window` belongs to a viewer process (`src/app/seam.rs::window_is_a_viewers`): the
+/// preview/pin window and every window the preview side creates (film host, captions, bubble, menu,
+/// taskbar stand-in, engine host).
 ///
-/// **The process is the whole of the answer**, and that is deliberate: the preview side makes windows as
-/// it needs them, so a list of the ones it made would be a leak every time one was made and a list this
-/// side had to be told about (see `app::seam::window_is_a_viewers`).
+/// CONTRACT: process id only — `THE_VIEWER`, or `0` resolved to the current pid (in-process run),
+/// or a detached viewer pid in `DETACHED_VIEWER_PIDS`; invalid window answers false. WHY process:
+/// the preview side creates windows on demand, so a published window list would leak and need a
+/// second seam fact.
 pub(super) fn preview_window_is_at(window: HWND) -> bool {
     !window.is_invalid() && crate::app::seam::window_is_a_viewers(window.0 as isize)
 }
 
-/// Whether a press outside every window of ours puts the standing window of ours behind the one it
-/// landed in: the whole of what `Always On Top` off means.
+/// Whether a press puts the standing window of ours behind the window it landed in: the whole of
+/// what `Always On Top` off means on the press road.
 ///
-/// **The press is the whole of the question, and nothing here asks whether Explorer is in front.** A
-/// press inside the window that is already active — the whole of what a listing is made of: its tree,
-/// its rows, the gap between them, its toolbar — moves no foreground at all. The frame stays the
-/// foreground window and only a child's focus moves, so a demotion wired to that transition never saw
-/// the press that made it (see `lower_pinned_preview`, which is where that history is written down).
-/// What a press does do is name the window the user is working in, and a window of ours owes that
-/// window its place whatever it is: Explorer, one of Explorer's children, another program, the
-/// desktop (whose frame the preview loop refuses as a place to lower a pin behind).
+/// CONTRACT: `pressed && ours_stands && !always_on_top && !ours && !the_listing_answers`.
+/// `ours` = `press_is_inside_ours(window, point)`; `ours_stands` = `a_window_of_ours_stands`;
+/// `always_on_top` = `our_window_stands_over_everything`; `the_listing_answers` =
+/// `the_pick_road_answers`. Pure so tests drive it without a window of ours
+/// (`src/shell/explorer_hook/tests/presses.rs`; same pattern as `press_is_outside_the_pin_window`).
 ///
-/// `ours` is the answer `press_is_inside_ours` gives for the window under the press. Handed in rather
-/// than read here because the same rule is answered for a point no window of ours can be made at (see
-/// `press_is_outside_the_pin_window`, which is handed its answer for the same reason).
+/// WHY the press and not a foreground transition: a press inside the already-active window (the
+/// listing's tree, rows, gap, toolbar) moves no foreground — only child focus — so a demotion
+/// wired to foreground change never fired (`src/ui/preview_window/pin_lifecycle.rs::lower_pinned_preview`).
+/// The press names the window the user is working in: Explorer, a child of it, another program, or
+/// the desktop (the preview loop treats a desktop frame as no place to lower a pin behind).
 ///
-/// **`the_listing_answers` is what keeps a pick from flashing the listing over the pin.** A press in
-/// the listing behind a pin that follows that listing is the press of a pick: the hook reads the file it
-/// landed on and asks for the pin to be shown it, and the raise that comes of that ask is the answer the
-/// press gets. Putting the pin behind the listing first is the same press answered twice, and what the
-/// user sees between the two is the Explorer window over the pin for as long as the pick takes to
-/// resolve — the flash a pick with the mouse has and a pick with the keyboard does not, because a key
-/// moves the focus and presses nothing (see `note_a_press` and `app::seam::PIN_FOLLOWS_THE_LISTING`).
-///
-/// A press that names no file is answered all the same, and the pin still goes behind for it: the
-/// hook's own `pin_press_was_not_a_pick` is the answer that press is owed, and it is made where the
-/// file under the point is known to be one the pin cannot show.
+/// GOTCHA: `the_listing_answers` keeps a pick from flashing the listing over the pin. With
+/// `PIN_FOLLOWS_THE_LISTING` a press in the listing behind a following pin is a pick whose raise
+/// is the answer; lowering first answers it twice and shows Explorer over the pin until the raise
+/// lands (the mouse-pick flash; a key pick presses nothing). A press naming no file is still
+/// answered behind by `pin_press_was_not_a_pick`.
 pub(crate) fn a_press_puts_us_behind(
     pressed: bool,
     ours: bool,
@@ -421,44 +430,34 @@ pub(crate) fn a_press_puts_us_behind(
     pressed && ours_stands && !always_on_top && !ours && !the_listing_answers
 }
 
-/// Whether the press just read is one the pick road is going to answer: a press in a listing, behind a
-/// pin that follows the listing (see `a_press_puts_us_behind` and `app::seam::PIN_FOLLOWS_THE_LISTING`).
+/// Whether a press on `window` is one the pick road will answer, so the pin must not be lowered
+/// behind it: `the_pin_follows_the_listing()` (`PIN_FOLLOWS_THE_LISTING`) and either
+/// `src/shell/window_classes.rs::popup_class_matches(window)` or
+/// `src/app/seam.rs::a_listing_is_previewed(window)`.
 ///
-/// **Both halves are asked, and each is the half it is.** The listing is what makes a press a pick at
-/// all — a press on another program, on the taskbar or on one of Explorer's own menus is nobody's pick,
-/// while the desktop's icons are the desktop listing's rows — and the switch is what makes the pick the
-/// pin's business. A pin that follows nothing
-/// is a pin a press in the listing *is* the answer for, and it goes behind as it always has.
+/// Both halves matter: the switch makes a listing pick the pin's business (off: a press in the
+/// listing lowers the pin as before); `a_listing_is_previewed` covers every listing kind (folder
+/// frame, gated browse dialog / Everything / Q-Dir / Arke / rustyfiles / GPUI app, visible desktop
+/// icon view), so a pick in a program's Open dialog answers like one in a folder window
+/// (`src/shell/explorer_hook/file_dialog.rs`).
 ///
-/// **And a popup over a row answers as the row does**, which is the whole of what a tooltip asked for:
-/// Everything puts one up over the text of a result row with no delay at all, the desktop's hit test
-/// names it for a press that landed on the row beneath it, and a pin put behind the popup's program for
-/// that press is the listing flashing over it for one click (see `popup_class_matches` and
-/// `lower_pinned_preview`).
+/// GOTCHA: a popup (`tooltips_class32` tooltip, `#32768` menu) over a row answers as the row does —
+/// it is drawn over the rows and takes no press, so read as another program's window the pin is
+/// lowered behind it and raised again by the pick (one-click flash). Asked before the listing
+/// predicate because a popup is its own root (frame/class tests say no for it).
 ///
-/// Asked of the class of the frame the press landed in rather than of the process behind it, and with no
-/// lock and no allocation, because this is a low-level callback and every press on the machine waits for
-/// it (see `window_classes::explorer_class_matches`). A Common Item Dialog is a listing a pick can be made
-/// in exactly as a folder window is — the pin is standing beside the file the user is choosing in a
-/// program's Open dialog, and the press that chooses it is the press that hands it over (see
-/// `explorer_hook::file_dialog`).
+/// Class checks plus the GPUI process-image check; no lock, no heap allocation: runs inside a
+/// `WH_MOUSE_LL` callback (`src/shell/wheel_input.rs::note_a_press_on`).
 pub(crate) fn the_pick_road_answers(window: HWND) -> bool {
     if !crate::app::seam::the_pin_follows_the_listing() {
         return false;
     }
 
-    // **A popup standing over a listing is not a place the pin goes behind, whatever it belongs to.**
-    // A `tooltips_class32` popup and a `#32768` menu are drawn *over* the rows of the listing whose
-    // item they describe, take no press of their own, and are named by `WindowFromPoint` for a press
-    // that lands on the row beneath them — the tooltip Everything puts up over the text of a result
-    // row within milliseconds of the hand arriving, which is exactly the point an empty part of the
-    // same row does not have one on. Read as a place, that popup is the press answered twice: the pin
-    // is lowered behind the program that owns it and raised again by the pick the same press made (see
-    // `a_press_puts_us_behind` and `lower_pinned_preview`, which refuses a popup as a place of its
-    // own for the same reason).
-    //
-    // It is asked before the class of the frame because a popup is its own root: the frame of a
-    // tooltip is the tooltip, so every listing question below answers no for it.
+    // A popup over a listing is no place for the pin to go behind, whatever it belongs to:
+    // `tooltips_class32` and `#32768` are drawn over the rows, take no press, and the hit test can
+    // name them for a press on the row beneath. `the_window_under_the_point` strips tooltips, but
+    // `#32768` menus (and any popup handed here directly) still arrive. Asked before the listing
+    // predicate because a popup is its own root: the frame/class tests answer no for it.
     if crate::shell::window_classes::popup_class_matches(window) {
         return true;
     }
@@ -466,20 +465,16 @@ pub(crate) fn the_pick_road_answers(window: HWND) -> bool {
     crate::app::seam::a_listing_is_previewed(window)
 }
 
-/// Whether the point a press landed on is inside any window of ours: the broad answer, and the one the
-/// press road has to ask.
+/// Whether the point a press landed on is inside any window of ours: the broad answer the press
+/// road asks (`src/shell/wheel_input.rs::note_a_press_on`, `a_press_lands_on_ours`).
 ///
-/// **`is_our_own_window` alone is not it, and that is the whole of what this adds.** That function
-/// answers the listing's question — a press on a window of ours is a press on the listing it stands
-/// over — so it answers for the windows of a viewer process and for the browser's page drawn inside the
-/// engine's window. A pin's film is neither: mpv draws it in a window of its own process, and a press on
-/// it read as somebody else's is a press that puts the pin behind its own picture (see
-/// `the_pin_of_the_window`, which is the second half).
-///
-/// **And the hit test cannot be the whole of the question either.** A film's host answers
-/// `HTTRANSPARENT` so the press reaches the pin's chrome, which means `WindowFromPoint` over the pin's own
-/// picture names the *listing the pin was fitted over* — so the box the pin stands in is asked as well,
-/// the same one the pick road asks (see `preview_window_rect` and `press_is_on_the_pin`).
+/// `is_our_own_window` alone is not enough: it answers viewer-process windows and the browser page
+/// inside `ENGINE_HWND`, but the film's player window (mpv/ffplay, another process, published as
+/// `PIN_KEYS_VIDEO`) is answered by `the_pin_of_the_window(window)`. The hit test is not enough
+/// either: a film host answers `HTTRANSPARENT`, so `WindowFromPoint` over the pin's picture names
+/// the listing behind it — the point is also checked against `preview_window_rect()`
+/// (`PIN_WINDOW_BOX`, half-open `[left, right) x [top, bottom)`), the same box `press_is_on_the_pin`
+/// asks.
 pub(crate) fn press_is_inside_ours(window: HWND, point: POINT) -> bool {
     is_our_own_window(window)
         || (!window.is_invalid()
@@ -489,15 +484,15 @@ pub(crate) fn press_is_inside_ours(window: HWND, point: POINT) -> bool {
         })
 }
 
-/// Whether a press landed on a window of ours for the `Out of Focus → Close` counter, from the
-/// three facts the press road can read: a window of ours by process or pin handle, a point inside
-/// the pin's box, and whether the pin really stands over the window the hit test named there.
+/// Whether a press counts as on a window of ours for the `Out of Focus → Close` counter, from the
+/// three facts the press road reads: a window of ours by process or pin handle (`is_our_window`), a
+/// point inside the pin's box (`in_pin_box`), and whether the pin really stands over the window the
+/// hit test named there (`pin_stands_over_the_window`, from `a_pin_window_stands_over`).
 ///
-/// **The box alone is not "ours" for this question.** It answers the press road where a film's
-/// host returns `HTTRANSPARENT` and the hit test names the listing behind the pin, but a pin that
-/// another program has been put in front of is behind that program and a press there is the other
-/// program's — a pin that never held the focus is still closed by it. That is the one answer
-/// `press_is_inside_ours` gives for the lowering road and this one does not for the close counter.
+/// CONTRACT: `is_our_window || (in_pin_box && pin_stands_over_the_window)`.
+/// GOTCHA: unlike `press_is_inside_ours`, the box alone is not "ours" here — a pin another program
+/// has been put in front of is behind that program and a press there is the other program's (a pin
+/// that never held the focus is still closed by it).
 pub(crate) fn press_is_ours_for_closing(
     is_our_window: bool,
     in_pin_box: bool,
@@ -506,13 +501,11 @@ pub(crate) fn press_is_ours_for_closing(
     is_our_window || (in_pin_box && pin_stands_over_the_window)
 }
 
-/// Whether the standing pin's own window is above `window` in the z-order, asked for a press that
-/// landed inside the pin's box on a window that is not ours (see `press_is_ours_for_closing`).
+/// Whether the standing pin's window is above `window` in the top-level z-order. Called only for a
+/// press inside the pin's box that was not on one of our own windows (`press_counts_elsewhere`).
 ///
-/// The frame is walked upward from the window the hit test named and the pin's published owner
-/// (`PIN_KEYS_OWNER`) is looked for. A bounded walk over the top-level z-order, done only for a
-/// press inside the pin's box that did not already land on one of our own windows: a click on the
-/// pin's own window costs none of it.
+/// Walks upward from `the_frame_of(window)` with `GetWindow(GW_HWNDPREV)` looking for the published
+/// `PIN_KEYS_OWNER` (the pin window; `PIN_KEYS_VIDEO` is not asked), capped at 512 steps.
 fn a_pin_window_stands_over(window: HWND) -> bool {
     let owner = crate::app::seam::PIN_KEYS_OWNER.load(Ordering::Acquire) as isize;
     if owner == 0 || window.is_invalid() {
@@ -526,16 +519,20 @@ fn a_pin_window_stands_over(window: HWND) -> bool {
         if walk == owner {
             return true;
         }
-        // Safety: asks the desktop for the window above one it gave out; dereferences nothing.
+        // SAFETY: `GetWindow` only reads the z-order of a handle the desktop gave out; dereferences
+        // nothing.
         walk = unsafe { GetWindow(walk, GW_HWNDPREV) }.unwrap_or_default();
         seen += 1;
     }
     false
 }
 
-/// Whether a press at `point` landing on `window` is one the `Out of Focus → Close` counter counts
-/// as elsewhere: not on a window of ours by process or pin handle, and not on a pin box the pin
-/// really stands over (see `press_is_ours_for_closing`).
+/// Whether a press at `point` landing on `window` is counted elsewhere by the `Out of Focus → Close`
+/// counter: `!press_is_ours_for_closing(is_our_window, in_pin_box, pin_stands_over_the_window)`.
+/// `is_our_window` = `is_our_own_window(window)` or `the_pin_of_the_window(window)`; `in_pin_box` =
+/// `point` in `preview_window_rect()` (half-open); `pin_stands_over_the_window` =
+/// `in_pin_box && !is_our_window && a_pin_window_stands_over(window)`. See `press_is_inside_ours`
+/// for the lowering road's broader answer.
 pub(crate) fn press_counts_elsewhere(window: HWND, point: POINT) -> bool {
     let is_our_window = is_our_own_window(window)
         || (!window.is_invalid()
@@ -549,82 +546,77 @@ pub(crate) fn press_counts_elsewhere(window: HWND, point: POINT) -> bool {
     !press_is_ours_for_closing(is_our_window, in_pin_box, pin_stands_over_the_window)
 }
 
-/// Whether a window of ours is standing to be put anywhere: a pin's own, or the window a pin detached
-/// into.
+/// Whether a window of ours is standing to be put behind a press: `PIN_KEYS_OWNER != 0` — the
+/// published standing pin window, or a detached window's own handle.
 ///
-/// Asked of what the preview loop publishes every tick rather than of the pin's state, because the press
-/// hook asks it and may take no lock. And the published answer is the one a window of its own has: a
-/// detached window is no pin of the run's any more — `PIN_UP` is cleared with the detach — while it is
-/// still a window of ours that owes a press elsewhere its place (see `PIN_KEYS_OWNER`).
+/// Asked of the published seam fact rather than `PIN_UP` because the press hook may take no lock,
+/// and a detached window clears `PIN_UP` while still owing a press elsewhere its place
+/// (`src/shell/wheel_input.rs::note_a_press` returns after this one atomic when false).
 pub(crate) fn a_window_of_ours_stands() -> bool {
     crate::app::seam::PIN_KEYS_OWNER.load(Ordering::Acquire) != 0
 }
 
-/// Whether that window stands above every other one: the setting a press must not overrule (see
-/// `PIN_KEYS_TOPMOST`).
+/// Whether the standing window of ours is `Always On Top`: acquire load of
+/// `src/app/seam.rs::PIN_KEYS_TOPMOST` (published each tick as `PIN_KEYS_OWNER != 0 &&
+/// pin_always_on_top()`); a press must not lower it (`a_press_puts_us_behind`).
 pub(crate) fn our_window_stands_over_everything() -> bool {
     crate::app::seam::PIN_KEYS_TOPMOST.load(Ordering::Acquire)
 }
 
-/// Whether a click where the pointer is can be read out of a listing behind it.
-///
-/// One of Explorer's own listings (its folder windows, a dialog, the desktop's icon view or another
-/// supported listing), or one of this app's own standing over one. Anything else — another program, a
-/// browser, an empty desktop — is a click there is nothing behind to read, and a click on it is left to
-/// expire rather than answered out of whatever happens to be drawn underneath.
+/// Whether a click at the pointer can be read out of a listing behind it: `over_explorer` (a listing
+/// or inside/owned by one, `src/shell/explorer_hook/focus_items.rs::is_cursor_over_explorer_full`)
+/// or `over_our_own` (one of our windows standing over a listing, `is_our_own_window`). Anything
+/// else — another program, a browser, an empty desktop — has nothing behind it to read.
 pub(super) fn click_is_over_a_listing(over_explorer: bool, over_our_own: bool) -> bool {
     over_explorer || over_our_own
 }
 
-/// Whether `window` is the bubble's: the circle a collapsed pin leaves on screen, which is
-/// the only window of the pin's own a press can land on while the pin's window is hidden (see
-/// `pin_menu_dismiss_ask`).
+/// Whether `window` is the collapsed pin's bubble window (`PIN_BUBBLE_HWND` via
+/// `src/app/seam.rs::the_bubble_window`, matched by `window_is_the_slot`).
 ///
-/// **It carries the bubble's own menu too.** The window grows down to hold the panel beneath the
-/// circle when a right-click opens it (see `open_bubble_menu`), so the window under a hand on one of
-/// its rows is the bubble whether the panel is up or — on the tick after a row was pressed — the
-/// listing the panel and the bubble were standing over (see `press_is_on_the_pins_own_menu`).
+/// GOTCHA: the bubble window grows down to carry its own menu panel when a right-click opens it
+/// (`src/ui/preview_window/pin_bubble.rs::open_bubble_menu`), so the window under a hand on a menu
+/// row is the bubble; on the tick after a row was pressed it reads as the listing the panel covered
+/// (`press_is_on_the_pins_own_menu`, `pin_menu_dismiss_ask`).
 pub(super) fn bubble_window_is_at(window: HWND) -> bool {
     let bubble = crate::app::seam::the_bubble_window();
     window_is_the_slot(window, bubble)
 }
 
-/// Whether `window` is the window `slot` holds, where a slot of nothing holds no window: how the
-/// handles this app keeps in process-wide slots are asked about, the hovers' and the pin's own (see
-/// `PIN_BUBBLE_HWND` and `PIN_MENU_HWND`).
+/// Whether `window` is the handle held in `slot`, where `0` holds no window (`PIN_BUBBLE_HWND`,
+/// `PIN_MENU_HWND` via `src/app/seam.rs::{the_bubble_window,the_menu_window}`); invalid windows
+/// answer false.
 pub(super) fn window_is_the_slot(window: HWND, slot: isize) -> bool {
     !window.is_invalid() && slot != 0 && window.0 as isize == slot
 }
 
-/// Whether a press read on a pinned tick is one the Explorer hook publishes so the card's
-/// menu is put away: a press that landed anywhere but the pin's own window. The pin window is
-/// `WS_EX_NOACTIVATE` and holds no capture, so a press on another window never reaches its
-/// procedure — the hook's poll is the only side that sees it — and this is the rule that
-/// publishes it over the pin-end seam (see `request_pin_menu_dismiss`). On the pin's own
-/// window the menu has its own answer (`pinned_menu_press`), so a press there is not
-/// published. The answer is handed in rather than read here, because the rule that can only
-/// be tested by putting a window on somebody's screen is a rule that goes untested (see
-/// `preview_window_is_at`).
+/// Whether a press read on a pinned tick is published to put the pin's menu away
+/// (`src/ui/preview_window/requests.rs::request_pin_menu_dismiss` -> `PIN_MENU_DISMISS_REQUESTED`):
+/// `pressed && !on_pin_window`.
+///
+/// GOTCHA: the pin window is `WS_EX_NOACTIVATE` and holds no capture except while its own menu is up
+/// (then the card takes the pointer and answers the press itself,
+/// `src/ui/preview_window/pin_menu.rs::pinned_menu_press`); a press on another window, the tray or
+/// the bubble never reaches its window procedure, so the Explorer hook's poll is the only side that
+/// sees it. `on_pin_window` is handed in by `pin_menu_dismiss_ask` so the rule is testable without a
+/// window on screen.
 pub(super) fn press_is_outside_the_pin_window(pressed: bool, on_pin_window: bool) -> bool {
     pressed && !on_pin_window
 }
 
-/// The dismissal ask for one pinned tick: whether a press the tick's input
-/// pass read puts the card's menu away. Both halves of the ask are facts of
-/// the tick's one reading — the press from the pass, the window from the
-/// pointer reading the tick opened with — so a press is judged against the
-/// window as that reading named it, and never against a window a reading
-/// made later in the tick would name: the first press on a window is the
-/// press that activates it, and the two readings of one tick can name
-/// different windows. The rule itself, with the window's identity handed in,
-/// is `press_is_outside_the_pin_window`.
+/// Whether a press read on this pinned tick publishes `request_pin_menu_dismiss`: `clicked` (the
+/// mouse-hook click ticket) with the pointer window none of the pin's own — not
+/// `preview_window_is_at`, not `bubble_window_is_at`, not `pin_menu_window_is_at`; the rule is
+/// `press_is_outside_the_pin_window`.
 ///
-/// The bubble's own window and the pin menu's own window count as the pin's own here, and a
-/// press on them is not published: a collapsed pin leaves no window on screen but the
-/// bubble, the bubble carries the same menu a card does, and a press on either or on the
-/// menu itself (e.g. clamped under the cursor near screen edges) is answered there rather
-/// than putting the menu away (see `bubble_window_is_at`, `pin_menu_window_is_at`, and
-/// `bubble_menu_press`).
+/// Both halves come from one reading (`pointer`: on a click tick the click event's own point, not a
+/// later reading — see `src/shell/explorer_hook/main_loop.rs`): the first press on a window is the
+/// press that activates it, so the window that reading named is the one judged.
+///
+/// The bubble and pin-menu windows count as the pin's own: the collapsed pin leaves only the bubble
+/// on screen, carries the same menu a card does, and a press on either (or on the menu clamped
+/// under the cursor near a screen edge) is answered there
+/// (`src/ui/preview_window/pin_bubble.rs::bubble_menu_press`), not by dismissing the menu.
 pub(super) fn pin_menu_dismiss_ask(clicked: bool, tick_pointer: Option<&PointerTick>) -> bool {
     let on_the_pins_own_window = clicked
         && tick_pointer.is_some_and(|pointer| {
@@ -636,20 +628,20 @@ pub(super) fn pin_menu_dismiss_ask(clicked: bool, tick_pointer: Option<&PointerT
     press_is_outside_the_pin_window(clicked, on_the_pins_own_window)
 }
 
-/// Whether a press read on this tick is one a listing can answer for: the window it landed
-/// on is Explorer's or this app's own, it is still there, and it is not a popup covering the
-/// listing.
+/// Whether a press read on this tick is one a listing can answer for:
+/// `click_is_over_a_listing(over_explorer, over_our_own) && !aimed_at_a_gone_window &&
+/// !current_is_chrome && !previous_was_chrome`.
 ///
-/// The last half is what `View ▸ Tiles` and `Sort ▸ Name` fail: those are popups over rows,
-/// the press that picks one dismisses it, and the hand does not move — so the point is right
-/// back over the row the popup was covering and the lookup answers with a file the user never
-/// clicked. Whether the popup was destroyed by the press (`aimed_at_a_gone_window`) or merely
-/// hidden, which is what XAML popups do, it is chrome on one tick or the other: a press read
-/// while it is still up lands on it (`current_is_chrome`), and a press read on the poll after
-/// it closed finds the listing already there but was aimed at the popup
-/// (`previous_was_chrome`). Both are refused. Both ticks are asked because the press bit is
-/// read on whichever tick finds it, and a shell that shows the popup for one tick longer or
-/// takes it down sooner must not change what the press means.
+/// `aimed_at_a_gone_window` = the previous tick's pointer window destroyed (`window_is_gone`);
+/// `current_is_chrome` / `previous_was_chrome` = `window_is_menu_popup_chrome` on the current and
+/// previous tick's pointer window (computed only on a click tick in `PinUpdateWatch::follow`).
+///
+/// WHY the chrome refusals: `View ▸ Tiles` / `Sort ▸ Name` are popups over rows; the press picking
+/// one dismisses it and the hand does not move, so the point falls back on the row it covered and
+/// the lookup would answer a file the user never clicked. A destroyed popup is caught by
+/// `aimed_at_a_gone_window`; a XAML popup that only hides is caught while up (`current_is_chrome`)
+/// or on the poll after close (`previous_was_chrome`). Both ticks are asked because the press bit
+/// is read on whichever tick finds it.
 pub(super) fn press_is_a_listing(
     over_explorer: bool,
     over_our_own: bool,
@@ -663,43 +655,34 @@ pub(super) fn press_is_a_listing(
         && !previous_was_chrome
 }
 
-/// Whether a press the hook read is one the pin's own buttons answered rather than the
-/// listing the pin stands over: the buttons are the pin's, and the file drawn under one is
-/// not one the user picked — the minimize that press asks for must not arrive with that file (see
-/// `PinUpdateWatch::follow` and `pin_button_covers`).
+/// Whether a press the hook read is on one of the pin's own buttons (`pin_button_covers`, published
+/// half-open button boxes of the standing pin): the minimize such a press asks for must not arrive
+/// with the file drawn under the button (`PinUpdateWatch::follow` excludes it from `pick`).
 pub(super) fn press_is_the_pins_chrome(pressed: bool, on_a_pin_button: bool) -> bool {
     pressed && on_a_pin_button
 }
 
-/// Whether a press was read on the very tick this app's own window moved: the pin's box changed
-/// under a hand that did not move, so the point is over whatever the move uncovered (see
-/// `PinUpdateWatch::note_pin_box`).
+/// Whether a press was read on the tick the pin window moved (`pin_moved` from
+/// `PinUpdateWatch::note_pin_box(preview_window_rect())`, `the_pin_window_moved`): the box changed
+/// under an unmoved hand, so the hit test names whatever the move uncovered.
 ///
-/// Such a press is the pin's own gesture rather than the listing's, and it is neither a pick nor a
-/// no-pick: a resize, a maximize or a double-clicked picture moves the window off the point the hand
-/// was on, the hit test there names the listing the pin has just moved across, and read as that
-/// listing's the press picks no file — which lowers the pin behind the listing it moved over (see
-/// `press_is_answered` and `pin_press_was_not_a_pick`). The point need not be inside the pin's new
-/// box for this: the move is what refuses it, not the box (see `press_is_on_the_pin`).
-///
-/// The move is handed in rather than read here, because it is the same reading the watch's own
-/// gesture state is dropped on (see `PinUpdateWatch::note_pin_box` and `the_pin_window_moved`).
+/// Such a press is the pin's own gesture, neither a pick nor a no-pick: a resize, maximize or
+/// double-clicked picture moves the window off the point the hand was on, the hit test names the
+/// listing the pin moved across, and read as that listing's the press picks no file and lowers the
+/// pin behind it (`pin_press_was_not_a_pick`). The move, not the new box, refuses it
+/// (`press_is_on_the_pin`).
 pub(super) fn press_is_the_pins_own_gesture(pressed: bool, pin_moved: bool) -> bool {
     pressed && pin_moved
 }
 
-/// Whether a press is one the pin itself took: its point is inside the pin's own box, whatever the
-/// window under that point turned out to be.
+/// Whether a press is one the pin itself took: `pressed` with `point` inside `pin_box`
+/// (`point_in_box`, exclusive right/bottom).
 ///
-/// **The hit test cannot answer this one**, which is what the box is asked instead for: a pin's film
-/// stands in a host that answers `HTTRANSPARENT` so the press reaches the pin's chrome, and a hit
-/// test that skips the host names the *listing* the pin was fitted over (see `pin_film_host`). Read
-/// as that listing's, a press on the pin's own picture is a press that picked no file — the point
-/// holds the gap between the rows — and the pin is put back behind the listing for it (see
-/// `pin_press_was_not_a_pick` and `lower_pinned_preview`).
-///
-/// The box is handed in rather than read here, because the watch already holds the pin's box and it
-/// is the same reading its own move is measured against (see `PinUpdateWatch::note_pin_box`).
+/// The hit test cannot answer this: a film host answers `HTTRANSPARENT` so the press reaches the
+/// pin's chrome, and the hit test over the pin's picture names the listing the pin was fitted over
+/// (`src/ui/preview_window/pin_film_host.rs`). Read as that listing's, a press on the pin's own
+/// picture picks no file (row gap) and `pin_press_was_not_a_pick` puts the pin back behind the
+/// listing. `pin_box` is handed in because `PinUpdateWatch` already holds it from `note_pin_box`.
 pub(super) fn press_is_on_the_pin(
     pressed: bool,
     point: POINT,
@@ -708,8 +691,10 @@ pub(super) fn press_is_on_the_pin(
     pressed && pin_box.is_some_and(|pin_box| point_in_box(point, pin_box))
 }
 
-/// Whether a press is one the pin's own menu answered: either recorded by the menu's own press
-/// handler, or read while the pointer is over the menu window (or was on the tick before).
+/// Whether a press is one the pin's own menu answered: the one-shot menu-press flag
+/// (`menu_pressed`, set by `src/ui/preview_window/pin_menu.rs::note_pin_menu_pressed` and taken by
+/// the hook), or `pressed` while `window` is the pin's or bubble's menu window
+/// (`press_is_on_the_pins_own_menu`) or `previous_window` was on the previous tick.
 pub(super) fn press_is_on_the_pins_menu(
     menu_pressed: bool,
     pressed: bool,
@@ -722,18 +707,16 @@ pub(super) fn press_is_on_the_pins_menu(
                 || previous_window.is_some_and(press_is_on_the_pins_own_menu)))
 }
 
-/// Whether a press is one the pin answers at all, whatever it turned out to name.
+/// Whether a press is one the pin answers at all: `pressed && over_explorer && !over_our_own &&
+/// !aimed_at_a_gone_window`.
 ///
-/// The pin owes the listing an answer for a press in that listing's own window — the frame, its view,
-/// its toolbar and path bar and tabs, the menus it puts over its own rows — because every one of
-/// those presses is either a file picked or a press that picked no file, and the two answers are
-/// the pin staying in front and the pin going behind. A press on this app's own window is not the
-/// listing's: that is the pin being used, and what it stands over does not change. A press that
-/// destroyed the window it landed on names no place to go behind.
-///
-/// Separate from the pick rule because the two answer different questions: that one says whether a
-/// file was picked, and this one says whether there is anything to answer. A press on the path bar
-/// is no pick and is still answered — it was the press the pin was left in front of the listing by.
+/// The pin owes the listing an answer for every press in that listing's own window — frame, view,
+/// toolbar, path bar, tabs, or a shell menu owned over its rows — because it is either a file
+/// picked (`press_pinned_preview`) or a press that picked no file (`pin_press_was_not_a_pick`,
+/// still lowering an ordinary pin). A press on one of our own windows is the pin being used
+/// (`!over_our_own`); a press whose previous-tick window is gone names no place to go behind.
+/// Separate from `press_is_a_listing` (the pick rule): a press on the path bar picks no file and is
+/// still answered.
 pub(super) fn press_is_answered(
     pressed: bool,
     over_explorer: bool,
@@ -743,81 +726,68 @@ pub(super) fn press_is_answered(
     pressed && over_explorer && !over_our_own && !aimed_at_a_gone_window
 }
 
-/// Whether the rest a hand is making is a hover of the file under it: it is a rest at all only where
-/// the setting asks for hovers, the hand has arrived, the delay a preview is given has passed since it
-/// last moved, and this rest has not been answered already.
+/// Whether the hand's rest is a hover of the file under it: `on_hover && arrived && !spent &&
+/// settled`. `on_hover` = `Update Preview → On Hover` and previews enabled; `arrived` = the hand
+/// moved since the watch began; `spent` = this rest was already answered (`PinUpdateWatch::probed`);
+/// `settled` = `hover_delay_ms` elapsed since the last move.
 ///
-/// A rest is answered by the thing that read it. A pick named the file under the point, so there is
-/// nothing left to ask. A press on a row of this app's own menu was answered by that row, and it left
-/// the hand over the listing the row was covering — a file nobody chose. Asked again, either of them
-/// answers with a file the user never came to rest on, and a pin put away by that press is brought
-/// back on it by the update a hover offers (`bring_a_put_away_pin_back`). The answer holds until the
-/// hand moves, which is when there is a new rest to ask about.
-///
-/// The menus are this app's own and not Explorer's: a popup of the shell's is the listing being
-/// worked in, and what it leaves under the hand is a file the user may well mean to see.
+/// `probed` is set in `PinUpdateWatch::follow` by a pick, an answered hover over a listing, and a
+/// press on this app's own menu panel (`press_is_on_the_pins_own_menu`): asked again, the menu
+/// press would offer the file the row covered and bring a put-away pin back on it
+/// (`bring_a_put_away_pin_back`). Cleared when the hand moves, the pin moves, or the pin swaps.
+/// An Explorer popup is deliberately not spent: it is the listing being worked in.
 pub(super) fn a_rest_is_a_hover(on_hover: bool, arrived: bool, spent: bool, settled: bool) -> bool {
     on_hover && arrived && !spent && settled
 }
 
-/// Whether the window under the pointer is a menu or flyout rather than anything a listing can
-/// be read under: the popups Explorer puts over its own files, and the one panel this app puts
-/// over them.
+/// Whether `window` is a menu/flyout popup rather than something a listing can be read under:
+/// one of this app's own menu panels (`press_is_on_the_pins_own_menu`) or a class matching
+/// `class_is_menu_popup_chrome` (`window_class_of(window)`).
 ///
-/// A popup is Explorer's own as far as `is_cursor_over_explorer_full` is concerned — its owner
-/// chain reaches the frame — so a press on it reads as a press on the listing. Two answers say
-/// otherwise, and either one is enough.
+/// WHY: an owned Explorer popup reads as the listing to `is_cursor_over_explorer_full` (its
+/// parent/owner chain reaches the frame), so without this a press on it reads as a listing press.
+/// Two answers, either enough. Class name: XAML hosts
+/// (`Microsoft.UI.Content.PopupWindowSiteBridge`, `Microsoft.UI.Content.DesktopChildSiteBridge`),
+/// classic `#32768` menus, and the bare substrings `popup`/`flyout`/`menu` for older shells — none
+/// in listing classes (`SysListView32` under `DirectUIHWND`, `CabinetWClass`/`ExplorerWClass`
+/// frames, `RustHoverPreviewWindow`). Window handles: the two panels this app draws over a listing
+/// — standing pin menu (`PIN_MENU_HWND`), collapsed pin bubble (`PIN_BUBBLE_HWND`) — matched by
+/// handle so renaming those windows cannot turn a menu-row press into a press on the file behind.
 ///
-/// The class name is the first: every popup of Explorer's carries a substring of its own kind —
-/// the XAML shell hosts them in `Microsoft.UI.Content.PopupWindowSiteBridge` and
-/// `Microsoft.UI.Content.DesktopChildSiteBridge`, and a classic menu window is `#32768`. The
-/// three bare words are the older shells' naming, and none of the windows a listing is read
-/// under has one: the list is `SysListView32` under `DirectUIHWND`, the frame and the view are
-/// `ExplorerWClass` and `CabinetWClass`, and this app's own window is `RustHoverPreviewWindow`.
-///
-/// The second is the window itself, for the two panels this app puts over a listing: the menu a
-/// pinned window draws in a window of its own, and the menu a collapsed pin draws in its bubble (see
-/// `press_is_on_the_pins_own_menu`). They are asked about by their handles rather than by their
-/// names, so that the pin is free to rename its own windows without quietly making a press on a row
-/// of a menu a press on the file behind the panel. That press is the pin's own while the menu is up
-/// — the window under it is the panel, which is no listing — but the press is read on whichever tick
-/// the shell spends the press bit on, and the tick after the menu closes finds the point reading as
-/// the listing the panel was covering. The tick before is asked about for exactly that, and this
-/// rule has to answer for the panel for it to be of any use.
-///
-/// Read per call rather than cached: up to two `GetClassNameW` calls on a pinned tick, and none at
-/// all where one of the app's own panels is what answered.
+/// Both the current and previous tick's pointer window are asked on a pinned click tick
+/// (`PinUpdateWatch::follow`): the press bit is read while the popup is up or on the poll after it
+/// closed. Read per call, not cached: at most two `GetClassNameW` calls on such a tick, none when
+/// one of the app's own panels answered.
 pub(super) fn window_is_menu_popup_chrome(window: HWND) -> bool {
     press_is_on_the_pins_own_menu(window) || class_is_menu_popup_chrome(&window_class_of(window))
 }
 
-/// Whether a press on `window` is a press on one of this app's own menus rather than on the file the
-/// panel covers: the panel a pinned window draws in a window of its own, and the panel a collapsed
-/// pin draws in its bubble (see `pin_menu_window_is_at` and `bubble_window_is_at`).
+/// Whether `window` is one of this app's own menu panels: the standing pin's menu window
+/// (`pin_menu_window_is_at`) or the collapsed pin's bubble (`bubble_window_is_at`).
 ///
-/// These are the two panels of this app that answer a press with a row rather than with the listing
-/// underneath, and answering one leaves the hand resting over the file the row covered — a file
-/// nobody chose. So the rest of that hand is spent, and is not read as a hover of that file (see
-/// `a_rest_is_a_hover`). A popup of Explorer's is deliberately not one of them: it is the listing
-/// being worked in, and what it leaves under the hand is a file the user may well mean to see.
+/// These two answer a press with a row instead of the listing underneath; a press on one spends the
+/// hand's rest (`a_rest_is_a_hover`) so the file the row covered is not offered as a hover, and
+/// they count as our windows for `is_our_own_window` and `window_is_menu_popup_chrome`. An Explorer
+/// popup is deliberately not included: it is the listing being worked in.
 pub(super) fn press_is_on_the_pins_own_menu(window: HWND) -> bool {
     pin_menu_window_is_at(window) || bubble_window_is_at(window)
 }
 
-/// Whether `window` is a standing pin's own menu: the panel a pinned window draws in a window of
-/// its own over the listing (see `pin_menu_window`).
+/// Whether `window` is the standing pin's own menu window: the panel a pinned window draws in a
+/// window of its own over the listing (`PIN_MENU_HWND` via `src/app/seam.rs::the_menu_window`,
+/// created by `src/ui/preview_window/pin_menu_window.rs::pin_menu_window`).
 ///
-/// A window where a press is not a press on the file behind it: the card holds the pointer while
-/// its menu is up, and a press the hook reads off the panel is a row rather than the file that row
-/// covers (see `press_is_on_the_pins_own_menu`, which the bubble's own panel answers beside it).
+/// A press on it is a menu row, not the file the row covers (`press_is_on_the_pins_own_menu`); the
+/// card holds the pointer while the menu is up and answers the row itself
+/// (`src/ui/preview_window/pin_menu.rs::pinned_menu_press`).
 pub(super) fn pin_menu_window_is_at(window: HWND) -> bool {
     let menu = crate::app::seam::the_menu_window();
     window_is_the_slot(window, menu)
 }
 
-/// The matching half of `window_is_menu_popup_chrome`, on the class name rather than on the
-/// window, so that the list of what is and is not chrome is a fact about strings that can be
-/// written down rather than one that needs a window put on somebody's screen.
+/// Whether `class` (any case) contains a popup-chrome substring: `#32768`, `sitebridge`, `popup`,
+/// `flyout`, `menu`. Class-name half of `window_is_menu_popup_chrome`, written so the
+/// classification is testable as strings (`src/shell/explorer_hook/tests/display.rs`).
 pub(super) fn class_is_menu_popup_chrome(class: &str) -> bool {
     let class = class.to_ascii_lowercase();
 
@@ -826,44 +796,30 @@ pub(super) fn class_is_menu_popup_chrome(class: &str) -> bool {
         .any(|chrome| class.contains(chrome))
 }
 
-/// Whether the window under the pointer on the tick before has been destroyed. Nothing on the
-/// first tick of a watch, and nothing where that tick named no window at all: a tick that read no
-/// window is a gap in the reading rather than a window that went away.
+/// Whether the window the previous tick named has been destroyed: `Some(valid hwnd)` with
+/// `IsWindow(hwnd) == false`. `None` (first tick / no window read) and an invalid (null) handle
+/// answer false — a tick that read no window is a gap, not a window that went away.
 pub(super) fn window_is_gone(window: Option<HWND>) -> bool {
     window.is_some_and(|window| !window.is_invalid() && !unsafe { IsWindow(window) }.as_bool())
 }
 
-/// The state the counts come out as: which sleep the loop takes, and whether the
-/// cursor is asked about at all.
+/// Derive the `ExplorerState` (loop sleep/recheck row) from the window counts and three facts read
+/// once in `get_explorer_state`. Pure: `pin_up`, `foreground_is_a_listing` and `foreground_is_ours`
+/// are handed in so tests drive it without windows (`src/shell/explorer_hook/tests/display.rs`).
 ///
-/// `pin_up` is handed in rather than read here so that the one answer a pin changes is
-/// a decision this function makes rather than a fact it goes and looks up — it is the whole
-/// of what `PinUpdateWatch` depends on, and a rule that can only be tested by putting a window
-/// on somebody's screen is a rule that goes untested. `foreground_is_a_listing` and
-/// `foreground_is_ours` are handed in for the same reason: they are read once, beside the walk that
-/// fills `counts`.
+/// ORDER (first match wins): `foreground_is_a_listing` -> `ActiveFocus` (a listing in front is the
+/// pointer row; the counts say nothing about a dialog or a non-Explorer listing);
+/// `foreground_is_ours` -> `ActiveFocus` when `pin_up`, else `VisibleNotFocused` (a pin's window is
+/// the active arrangement; a detached window asks the pointer row even with no counted Explorer
+/// window — the pointer may still be over Arke/rustyfiles/Everything/Q-Dir);
+/// `counts.total == 0` -> `NoExplorerWindows`; `counts.visible == 0` -> `AllMinimized`;
+/// `counts.reachable == 0` -> `HiddenByForeground`; `pin_up` -> `ActiveFocus`; else
+/// `VisibleNotFocused`. A foreground that is neither a listing nor ours leaves the rows it had
+/// (Explorer reachable beside it stays `VisibleNotFocused`; a modal dialog of another program's
+/// covers nothing — `foreground_cover_rect`).
 ///
-/// **A listing in front is answered before the counts at all**, and it is the row the pointer is read
-/// on: Explorer's folder window, or a Common Item Dialog some other program put up. Neither number
-/// describes that arrangement — a dialog is no Explorer window, and a run with none open is one whose
-/// counts would say there is nothing to look at while the user is picking a file (see
-/// `a_listing_is_previewed` and `get_explorer_state`).
-///
-/// **A window of this app's own in front is answered before the counts as well, on the pointer row.**
-/// A pin's own window or the window a pin was detached into holds the foreground without being a
-/// listing, and the pointer can still be over a supported listing behind it — one the counts do not
-/// know about at all when it is Arke, rustyfiles, Everything or Q-Dir. Read as any other program in
-/// front, a minimized or closed Explorer left the state at `NoExplorerWindows`/`AllMinimized`, which
-/// sleeps without ever asking where the pointer is, and a hover in one of those listings simply did
-/// not happen until a File Explorer window was opened. A pin's own window stays the active
-/// arrangement it has always been; a detached window asks where the pointer is before any hover.
-///
-/// A foreground that is no listing and none of ours leaves the rows it had, because what it is
-/// instead is not something this loop can act on: where Explorer is reachable beside it the pointer
-/// may still cross to that window, so the row stays `VisibleNotFocused`, and `HiddenByForeground` is
-/// already the row that asks nothing of the pointer — a modal dialog of another program's covers
-/// nothing (see `foreground_cover_rect`), so the state it reaches is the one the pointer can still
-/// be right in.
+/// WHY the own-window row: read as any other program, a minimized/closed Explorer left the state at
+/// `NoExplorerWindows`/`AllMinimized`, which sleeps without polling the pointer.
 pub(super) fn explorer_state_from_counts(
     counts: &ExplorerWindowCounts,
     pin_up: bool,
@@ -890,32 +846,36 @@ pub(super) fn explorer_state_from_counts(
         return ExplorerState::AllMinimized;
     }
 
-    // Nothing Explorer has showing is out from behind the region the window in front
-    // covers, on any display, so the pointer cannot reach one of them.
+    // No showing Explorer window is out from behind the foreground cover, on any display: the
+    // pointer cannot reach one.
     if counts.reachable == 0 {
         return ExplorerState::HiddenByForeground;
     }
 
-    // A window this app has put up and the user has not closed is a window of its own, and a pin
-    // takes the focus off Explorer on purpose — `pin_take_focus`, so that the keys the pin answers
-    // are the user's own rather than the listing's. Reading that arrangement as "Explorer is
-    // showing but nobody is in it" is what dropped the loop to the medium cadence behind a
-    // preview that is on screen and being worked in. Minimized, and behind a window that covers
-    // it, are left where they are: there is no listing under the pointer in either, so a pin has
-    // nothing to be shown another file from (see `ExplorerState`).
+    // A pin up takes focus off Explorer on purpose (`pin_take_focus`) so the pin answers the
+    // user's keys rather than the listing's; reading that as "Explorer visible but not focused"
+    // dropped the loop to the medium cadence behind a preview on screen and in use. The minimized
+    // and hidden rows above still win: there is no reachable listing to show the pin another file
+    // from.
     if pin_up {
         return ExplorerState::ActiveFocus;
     }
 
-    // Explorer windows exist and are visible, but not in foreground
+    // Reachable Explorer window(s) exist, nothing of ours or a listing in front, no pin up.
     ExplorerState::VisibleNotFocused
 }
 
-/// The sleep a state is answered with, and how often that state is read again while it is being
-/// answered with — the whole of the ladder, in one place because two branches of the loop are
-/// paced by it: the hover machinery below, and the pinned tick above it, which is a reader only
-/// because a pin in front of a listing is `ActiveFocus` however the keyboard is arranged (see
-/// `explorer_state_from_counts`).
+/// `(sleep_ms, state_recheck_ms)` for `state`: the whole pace ladder. UNIT: ms.
+///
+/// `NoExplorerWindows` -> `DEEP_SLEEP_MS` (1000) / `STATE_RECHECK_DEEP_MS` (2000); `AllMinimized`
+/// and `HiddenByForeground` -> `LONG_SLEEP_MS` (500) / `STATE_RECHECK_LONG_MS` (1000);
+/// `VisibleNotFocused` -> `MEDIUM_SLEEP_MS` (150) / `STATE_RECHECK_MEDIUM_MS` (300); `ActiveFocus`
+/// -> `tick_ms` / `STATE_RECHECK_ACTIVE_MS` (100). Constants: `src/shell/explorer_hook/view_sort.rs`.
+///
+/// XREF: `src/shell/explorer_hook/main_loop.rs` — hover tick sleep, state recheck in the hover,
+/// held-back and pinned branches, and `held_back_sleep_ms`
+/// (`explorer_pace(state, tick_ms).0.max(LONG_SLEEP_MS)`);
+/// `src/shell/explorer_hook/tests/pin_without_previews.rs` asserts the ladder.
 pub(super) fn explorer_pace(state: ExplorerState, tick_ms: u64) -> (u64, u64) {
     match state {
         ExplorerState::NoExplorerWindows => (DEEP_SLEEP_MS, STATE_RECHECK_DEEP_MS),
@@ -926,8 +886,8 @@ pub(super) fn explorer_pace(state: ExplorerState, tick_ms: u64) -> (u64, u64) {
     }
 }
 
-/// Read the state of Explorer, which is the loop's own pacing question and no longer the engines'
-/// away clock: that is the run's last hover, preview or pin activity (see `app::afk`).
+/// State reading for the loop's pacing (`get_explorer_state`). The engines' away clock is separate
+/// (`src/app/afk.rs`, `LAST_ACTIVITY_TICK_MS`), not this state.
 pub(super) fn read_explorer_state() -> ExplorerState {
     get_explorer_state()
 }
