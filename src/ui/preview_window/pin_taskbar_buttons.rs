@@ -1,23 +1,17 @@
-//! The buttons in a taskbar button's hover: Previous, Play/Pause and Next.
+//! Taskbar-thumbnail hover transport buttons: Previous, Play/Pause, Next.
 //!
-//! A pinned video or sound is a window that can be behind another program, or put away into the
-//! taskbar, and the hover over its button is the one place its transport is reachable without
-//! bringing the window forward. What is offered there is therefore the *pin's* own commands rather
-//! than anything of this module's: a press is queued for the preview loop exactly as a press on the
-//! caption or a key is, so a walk reads the same Navigation settings, the same shuffle and the same
-//! end of file, and the play/pause is the same hold the card, the bar and a Space answer (see
-//! `ask_pin` and `pin_command_request`).
+//! The hover over a pinned video/audio taskbar button is the only transport reachable without
+//! bringing the window forward. A press maps to the pin's own `PinCommand` queued via `ask_pin`
+//! exactly like a caption/Key press, so `pin_command_request` applies the same Navigation settings,
+//! shuffle and end-of-file rules, and the same play/pause hold.
 //!
-//! The Shell draws them: `ITaskbarList3`'s thumbnail toolbar is a toolbar control in the hover
-//! beside the thumbnail, and the Shell keeps it for the life of the window it was added to. The
-//! stand-in's window is created once and never destroyed (see `pin_taskbar`), which is what makes
-//! one `ThumbBarAddButtons` the whole of the setup here: the marks go in with it, and every later
-//! change of state is a `ThumbBarUpdateButtons` — a button cannot be added or removed afterwards,
-//! only shown or hidden.
+//! Shell side: `ITaskbarList3`'s thumbnail toolbar is added with `ThumbBarAddButtons`; the Shell keeps
+//! it for the life of the window it was added to (`pin_taskbar`). A button cannot be added or removed
+//! afterwards, only shown or hidden, so every later state change is `ThumbBarUpdateButtons`.
 //!
-//! What the buttons say is asked on the preview loop's own tick, of the state the chrome is already
-//! drawn from, and only a change is sent to the Shell. Nothing is sent at all while the stand-in is
-//! not up: a window that is hidden has no taskbar button, and a toolbar cannot be hung on one.
+//! State is sampled on every preview-loop tick from the same facts the chrome is drawn from, and only
+//! a change is sent. Nothing is sent while the stand-in is not visible (`showing_taskbar_window`
+//! requires `IsWindowVisible`): a hidden window has no taskbar button to hang a toolbar on.
 
 use super::*;
 
@@ -36,26 +30,24 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, HICON, SM_CXSMICON};
 
-/// The id of each button, which is what a click comes back as in the `WM_COMMAND` the Shell sends
-/// the stand-in's own procedure (see `pin_taskbar_proc`).
+/// Button ids returned in the low word of the `WM_COMMAND` wParam the Shell sends to
+/// `pin_taskbar_proc`.
 ///
-/// They are this app's numbers rather than the image list's, and the two are deliberately separate:
-/// a click is answered by the id, and the mark a button wears is an index into a list that could be
-/// rebuilt with the marks in another order without a click meaning anything else.
+/// Deliberately separate from `PIN_MEDIA_IMAGE_*`: a click is answered by id, while the mark is an
+/// image-list index that can be reordered without changing what a click means.
 const PIN_MEDIA_PREVIOUS: u32 = 1;
 const PIN_MEDIA_PLAY_PAUSE: u32 = 2;
 const PIN_MEDIA_NEXT: u32 = 3;
 
-/// Where each mark sits in the image list. The middle button is the one that changes, so the two
-/// halves of it are two marks rather than one redrawn.
+/// Image-list index of each mark (`PIN_MEDIA_MARKS[i]`). The middle button swaps between
+/// `PIN_MEDIA_IMAGE_PLAY` and `PIN_MEDIA_IMAGE_PAUSE`; marks are never redrawn.
 const PIN_MEDIA_IMAGE_PREVIOUS: u32 = 0;
 const PIN_MEDIA_IMAGE_PLAY: u32 = 1;
 const PIN_MEDIA_IMAGE_PAUSE: u32 = 2;
 const PIN_MEDIA_IMAGE_NEXT: u32 = 3;
 
-/// The marks the list holds, in the order the buttons index them — a step back, the two halves of
-/// the hold, and a step on. The constants above are positions in this array, which is what the test
-/// below holds them to.
+/// Marks in image-list order: previous, play, pause, next. `PIN_MEDIA_IMAGE_*` are positions in this
+/// array, pinned by `every_mark_sits_at_the_index_its_button_reads_it_by`.
 const PIN_MEDIA_MARKS: [pin_chrome::ControlGlyph; 4] = [
     pin_chrome::ControlGlyph::Previous,
     pin_chrome::ControlGlyph::Play,
@@ -63,47 +55,47 @@ const PIN_MEDIA_MARKS: [pin_chrome::ControlGlyph; 4] = [
     pin_chrome::ControlGlyph::Next,
 ];
 
-/// The side an icon is drawn at before any display scale is applied: the size `SM_CXSMICON` reports
-/// at 100%, which is the size the marks below are proportioned against.
+/// Nominal icon side in pixels (`SM_CXSMICON` at 100% scale): `paint_card_control`'s scale is
+/// `side / PIN_MEDIA_NOMINAL_SIDE`.
 const PIN_MEDIA_NOMINAL_SIDE: i32 = 16;
 
-/// What the buttons were last told, or nothing while they have never been added.
+/// Last state the Shell accepted, or `None` until the toolbar was added.
 ///
-/// Two facts rather than a dirty flag: the tick asks once a frame, so what it needs is the last
-/// answer to compare today's against, and a change of either fact is what earns the Shell a call.
+/// Two facts rather than a dirty flag: the tick runs every frame, so it compares today's state with
+/// the last accepted one, and a change of either fact earns one `ThumbBarUpdateButtons` call.
 ///
-/// shortcut: a toolbar lost to an Explorer restart is not put back — the Shell's own rule is that
-/// a toolbar cannot be removed or re-added without re-creating the window it hangs on, and the
-/// stand-in's window is created once for the run. Upgrade by destroying and re-creating the
-/// stand-in's window when the Shell announces it has restarted (`TaskbarCreated`), which is the
-/// same message the tray already re-adds its own icon on.
+/// shortcut: a toolbar lost to an Explorer restart is not put back — a toolbar cannot be removed and
+/// re-added without recreating its window, and the stand-in window is created once per window
+/// lifetime (`pin_taskbar::close_pin_taskbar` destroys it on Shell Close). Upgrade: recreate the
+/// stand-in on `TaskbarCreated`, the message the tray already re-adds its own icon on
+/// (`src/shell/tray/event_loop.rs`).
 static PIN_MEDIA_BUTTONS: Mutex<Option<PinMediaButtons>> = Mutex::new(None);
 
-/// The image list the buttons are drawn from, kept so that it can be given back with the window it
-/// was handed to (see `forget_media_toolbar`). The Shell draws a toolbar's marks from this list for
-/// as long as the toolbar lives, so it is the window's to keep and nobody else's — and the window
-/// is the stand-in's, which is created once and then never taken down except by the Shell's own
-/// Close (see `pin_taskbar::close_pin_taskbar`).
+/// `HIMAGELIST` handle (`isize`) the toolbar draws marks from: stored once `ThumbBarAddButtons`
+/// accepts it, destroyed by `forget_media_toolbar` (called from `pin_taskbar::close_pin_taskbar`
+/// just before `DestroyWindow`). The Shell reads marks from this list for the toolbar's whole life,
+/// so it must outlive the window's toolbar.
 static PIN_MEDIA_IMAGES: AtomicIsize = AtomicIsize::new(0);
 
-/// The two things the trio can be told.
+/// The two facts the trio can be told.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PinMediaButtons {
-    /// Whether the pin is a video or a sound, so that the three are shown rather than hidden. A
-    /// picture, a document and a card-less kind have no transport to offer, and three buttons
-    /// offering a walk of the folder are not this feature (see `Pin Mode → Navigation`).
+    /// Whether the pin is `Video`/`NativeVideo`/`Audio`; every other kind gets `THBF_HIDDEN` (a
+    /// picture, document or card-less kind has no transport; three buttons walking the folder are
+    /// not this feature).
     showing: bool,
-    /// Whether what is behind the middle button is going, so that it wears the pause mark.
+    /// Whether playback is running: the middle button wears/means Pause.
     playing: bool,
 }
 
-/// Tell the taskbar button's hover what the pin is offering, if the stand-in is up to be told.
+/// Push the pin's transport state to the taskbar hover on every preview-loop tick, if the stand-in is
+/// visible to take it.
 ///
-/// Called on every tick of the preview loop with the two facts the chrome is drawn from: what the
-/// pin is showing, and whether that is playing. Nothing is asked of the Shell until the stand-in's
-/// window is up — an unshown window has no taskbar button, and a toolbar cannot be added to one —
-/// and nothing is sent once the answer stops changing. The picture the hover shows is the same two
-/// facts asked of the same tick (see `sync_pin_mirror`).
+/// CONTRACT: no Shell call before `pin_taskbar::showing_taskbar_window()` returns `Some` (a hidden
+/// window has no button and cannot take a toolbar); the first successful tick adds the toolbar once;
+/// afterwards only a change from `PIN_MEDIA_BUTTONS` calls `ThumbBarUpdateButtons`. `kind`/`playing`
+/// come from the same tick facts the chrome is drawn from; `sync_pin_mirror` is the other hover
+/// consumer and reads the same `kind`.
 pub(super) fn refresh_pin_media_buttons(kind: Option<MediaType>, playing: bool) {
     let Some(hwnd) = pin_taskbar::showing_taskbar_window() else {
         return;
@@ -123,14 +115,14 @@ pub(super) fn refresh_pin_media_buttons(kind: Option<MediaType>, playing: bool) 
 
     match *pushed {
         None => {
-            // Safety: the handle is the stand-in's own window, which this thread created, and it is
-            // the only window a toolbar of this app's is ever added to.
+            // Safety: hwnd is the stand-in window this thread created (showing_taskbar_window), and
+            // the only window a toolbar is ever added to.
             if unsafe { add_media_toolbar(hwnd, wanted) } {
                 *pushed = Some(wanted);
             }
         }
         Some(current) if current != wanted => {
-            // Safety: the same window, and one the toolbar was added to on an earlier tick.
+            // Safety: same window, toolbar added on an earlier tick.
             if unsafe { push_media_buttons(hwnd, wanted) } {
                 *pushed = Some(wanted);
             }
@@ -139,11 +131,9 @@ pub(super) fn refresh_pin_media_buttons(kind: Option<MediaType>, playing: bool) 
     }
 }
 
-/// What one of the buttons' clicks asks for, as the command the pin's own caption asks for.
-///
-/// `None` for an id this app did not add: the number arrives in a `WM_COMMAND` from the Shell, so
-/// it is a number from outside this module whatever it says, and one this app does not know is a
-/// press with no meaning rather than a press to guess at.
+/// The `PinCommand` a button id queues (the same commands the caption asks for); `None` for any id
+/// this module did not add. The id arrives in a `WM_COMMAND` from outside, so unknown means ignore,
+/// never guess.
 pub(super) fn pin_media_button_command(id: u32) -> Option<PinCommand> {
     match id {
         PIN_MEDIA_PREVIOUS => Some(PinCommand::PreviousFile),
@@ -153,9 +143,8 @@ pub(super) fn pin_media_button_command(id: u32) -> Option<PinCommand> {
     }
 }
 
-/// Whether a `WM_COMMAND`'s parameters are one of these buttons being pressed, and which button it
-/// was: the low word is the id and the high word is the notice, which is the Shell's own
-/// arrangement rather than this app's (see `pin_taskbar_proc`).
+/// Decode a `WM_COMMAND` wParam: low word = button id, high word = notification (the Shell's own
+/// packing, see `pin_taskbar_proc`). Only `THBN_CLICKED` maps to `pin_media_button_command(id)`.
 pub(super) fn pin_media_button_click(wparam: WPARAM) -> Option<PinCommand> {
     let id = (wparam.0 & 0xFFFF) as u32;
     let notice = (wparam.0 >> 16) as u32;
@@ -165,7 +154,8 @@ pub(super) fn pin_media_button_click(wparam: WPARAM) -> Option<PinCommand> {
         .flatten()
 }
 
-/// The three buttons as the Shell reads them, in the order they are drawn.
+/// The three `THUMBBUTTON`s in draw order; all `THBF_ENABLED` while `state.showing`, else all
+/// `THBF_HIDDEN`. The middle button's mark and tooltip follow `state.playing`.
 fn media_buttons(state: PinMediaButtons) -> [THUMBBUTTON; 3] {
     let flags = if state.showing {
         THBF_ENABLED
@@ -203,25 +193,23 @@ fn media_buttons(state: PinMediaButtons) -> [THUMBBUTTON; 3] {
     ]
 }
 
-/// One button: the id a press comes back as, the mark it wears out of the image list, the name the
-/// Shell says while the pointer rests on it, and whether it is offered at all.
+/// One `THUMBBUTTON`: `dwMask` enables bitmap index, tooltip and flags; the mark is the image-list
+/// index (`ThumbBarSetImageList` in `add_media_toolbar`), so `hIcon` is unused.
 fn media_button(id: u32, image: u32, name: &str, flags: THUMBBUTTONFLAGS) -> THUMBBUTTON {
     THUMBBUTTON {
         dwMask: THB_BITMAP | THB_TOOLTIP | THB_FLAGS,
         iId: id,
         iBitmap: image,
-        // The mark comes from the image list, which is the field the Shell is told about below;
-        // an icon handle is the other way of giving it a mark and this app has none to give.
+        // Mark comes from the image list set by `ThumbBarSetImageList`; `hIcon` is the alternative
+        // and this module has no icon handles to give.
         hIcon: HICON::default(),
         szTip: tooltip(name),
         dwFlags: flags,
     }
 }
 
-/// A name as the Shell's own field: the name and its terminator, the rest of the field empty. A
-/// name too long for the field is cut rather than refused, which is what a tooltip is — and it is
-/// cut with the terminator's own place kept for it, since a field with no terminator in it is a
-/// field the Shell reads past the end of.
+/// UTF-16 name for `THUMBBUTTON::szTip` (`[u16; 260]`): NUL-terminated, truncated to 259 code units.
+/// GOTCHA: never fill the terminator slot — the Shell would read past the field.
 fn tooltip(name: &str) -> [u16; 260] {
     let mut field = [0u16; 260];
     let room = field.len() - 1;
@@ -231,35 +219,32 @@ fn tooltip(name: &str) -> [u16; 260] {
     field
 }
 
-/// Add the toolbar to the stand-in's window: the marks, the three buttons, and the state they start
-/// in. Answers whether the Shell took them.
+/// Add the toolbar once to the stand-in window: image list, the three buttons, then their initial
+/// state. `true` iff the Shell accepted the buttons.
 ///
-/// It is called once, on the first tick that finds the stand-in up. A second call would fail — the
-/// buttons of a toolbar cannot be added twice — which is why the state above remembers that it was
-/// this tick that made them.
+/// CONTRACT: called only from the `None` arm of `refresh_pin_media_buttons`; a second
+/// `ThumbBarAddButtons` on the same window fails.
 unsafe fn add_media_toolbar(hwnd: HWND, state: PinMediaButtons) -> bool {
     let Some(list) = taskbar_list() else {
         return false;
     };
 
-    // The list is kept for as long as the buttons are drawn from it, which is the life of the
-    // stand-in's window — created once and never destroyed (see `pin_taskbar`). Four small bitmaps
-    // for the life of the process is the same price the stand-in's window itself is, and paid once.
+    // The list must outlive the toolbar (the stand-in window's life; see `pin_taskbar`). Stored only
+    // once `ThumbBarAddButtons` succeeds; every failure path before that destroys it.
     let images = icon_list();
     if images.is_invalid() {
         return false;
     }
 
     if list.ThumbBarSetImageList(hwnd, images).is_err() {
-        // The marks were not taken, so the list is this call's own to give back: this is the road a
-        // tick takes over and over — a window the Shell has no button for, a Shell that is
-        // restarting — and a list left behind on each of them is memory nobody will ever read.
+        // Marks refused: destroy the list here. This path retries every tick while the Shell refuses
+        // (e.g. mid-restart), so leaking it would leak per tick.
         let _ = ImageList_Destroy(images);
         return false;
     }
 
-    // Added hidden and then told their state, rather than added in it: what a button wears is said
-    // by one function either way, and a state that has gone wrong has one place to be read in.
+    // Added hidden, then updated to `state`: every live change goes through `ThumbBarUpdateButtons`,
+    // and a refused update leaves buttons hidden rather than wrong.
     let hidden = PinMediaButtons {
         showing: false,
         ..state
@@ -272,23 +257,20 @@ unsafe fn add_media_toolbar(hwnd: HWND, state: PinMediaButtons) -> bool {
         return false;
     }
 
-    // The buttons are the Shell's from here and the list is what they are drawn from, so the list
-    // stays and the state is asked for once more: a state the Shell would not take leaves the three
-    // hidden rather than wrong, which is a hover with no buttons in it and not a hover with the
-    // wrong ones. What is not done is adding them again — a toolbar's buttons cannot be added
-    // twice — so the answer is yes from here whatever that update said.
+    // Buttons belong to the Shell now and draw from `images`: store the list, then push `state` via
+    // `ThumbBarUpdateButtons`. A refused update leaves the buttons hidden (not wrong) and they are
+    // never re-added (a toolbar cannot add twice), so the return is true regardless of the update.
     PIN_MEDIA_IMAGES.store(images.0, Ordering::SeqCst);
     push_media_buttons(hwnd, state);
     true
 }
 
-/// Give back what a toolbar was drawn from, for a stand-in being destroyed: after this the next
-/// tick adds a toolbar and a list of its own, so a window that has gone takes nothing of the marks
-/// with it and a window made later has none of the old ones.
+/// Reset toolbar state for a destroyed stand-in window (`pin_taskbar::close_pin_taskbar`): clears
+/// `PIN_MEDIA_BUTTONS` and destroys the remembered image list, so the next tick adds a fresh toolbar
+/// and list for the new window.
 ///
-/// Nothing is done here for an add that already refused: a list this call is the owner of is given
-/// back where it was made (see `add_media_toolbar`), and only a list the Shell took is remembered
-/// at all.
+/// Nothing here for a refused add: `add_media_toolbar` destroys its own list on failure, so only a
+/// list the Shell accepted is ever in `PIN_MEDIA_IMAGES`.
 pub(super) fn forget_media_toolbar() {
     if let Ok(mut pushed) = PIN_MEDIA_BUTTONS.lock() {
         *pushed = None;
@@ -296,16 +278,15 @@ pub(super) fn forget_media_toolbar() {
 
     let images = PIN_MEDIA_IMAGES.swap(0, Ordering::SeqCst);
     if images != 0 {
-        // Safety: the list was made by this module, the toolbar drawn from it went with the window
-        // it was added to, and the handle is taken out of the slot in the same move — so this is
-        // the last reference there is.
+        // Safety: the list was created by this module and accepted by the Shell for the window
+        // being destroyed; the slot was swapped to 0 in the same move, so this is the last reference.
         unsafe {
             let _ = ImageList_Destroy(HIMAGELIST(images));
         }
     }
 }
 
-/// Tell the Shell what the three buttons are now, answering whether it took the answer.
+/// Push the three buttons' current state via `ThumbBarUpdateButtons`; `true` iff the Shell took it.
 unsafe fn push_media_buttons(hwnd: HWND, state: PinMediaButtons) -> bool {
     let Some(list) = taskbar_list() else {
         return false;
@@ -315,21 +296,22 @@ unsafe fn push_media_buttons(hwnd: HWND, state: PinMediaButtons) -> bool {
         .is_ok()
 }
 
-/// The Shell's own taskbar object, made and dropped around one ask.
+/// The Shell's `ITaskbarList3` singleton, created for one call and dropped at the end of the caller.
 ///
-/// It is a singleton inside the Shell, so making one is a lookup rather than a start, and it is
-/// made rather than kept because keeping it would be a COM interface living in a `static`: a handle
-/// that belongs to the thread that made it, which is a thing the rest of the program would have to
-/// agree about for the sake of two calls per pin.
+/// WHY not cached in a static: the COM interface is thread-affine; keeping it would pin an apartment
+/// lifetime across modules for a cheap singleton lookup done a few times per pin.
 unsafe fn taskbar_list() -> Option<ITaskbarList3> {
     CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()
 }
 
-/// The image list the buttons draw their marks from.
+/// Image list with the four marks at `PIN_MEDIA_IMAGE_*` indices, or a null `HIMAGELIST` on any
+/// failure.
 ///
-/// A list of nothing where anything of it could not be had, because a list with a hole in it is a
-/// list whose indices are wrong: the buttons would wear each other's marks, which is worse than
-/// buttons that are not there.
+/// CONTRACT: either the full four-mark list or null — a short list would shift indices and put the
+/// wrong mark on a button (`PIN_MEDIA_MARKS` is indexed by the button's image number).
+/// GOTCHA: on a failure after `ImageList_Create` the partially built list handle is not destroyed
+/// here; `add_media_toolbar` sees it invalid and returns false, and the next tick retries — leaking
+/// one list per failed retry until marks can be built.
 unsafe fn icon_list() -> HIMAGELIST {
     let side = small_icon_side();
     let images = ImageList_Create(side, side, ILC_COLOR32, PIN_MEDIA_MARKS.len() as i32, 0);
@@ -343,8 +325,8 @@ unsafe fn icon_list() -> HIMAGELIST {
             return HIMAGELIST::default();
         };
 
-        // The list copies the bitmap as it is added, so the surface the mark was painted into is
-        // done with by the end of this turn of the loop (see `DibSurface`).
+        // ImageList_Add copies the bitmap, so the `DibSurface` is dropped at the end of this
+        // iteration.
         if ImageList_Add(images, icon.bitmap(), HBITMAP::default()) < 0 {
             return HIMAGELIST::default();
         }
@@ -353,11 +335,11 @@ unsafe fn icon_list() -> HIMAGELIST {
     images
 }
 
-/// One mark painted into a bitmap of its own, with nothing behind it.
+/// Paint `mark` into a fresh `side` x `side` `DibSurface` on a zeroed (transparent) buffer; `ink` is
+/// the glyph colour, scale `side / PIN_MEDIA_NOMINAL_SIDE`.
 ///
-/// The buffer is left at nothing and the mark is drawn over it premultiplied, which is what makes
-/// the alpha channel the mark's own shape rather than the box it was drawn in: a glyph on an empty
-/// surface is a glyph with a hole for a background, and a hole is what an icon is.
+/// WHY zeroed: `paint_card_control` writes premultiplied BGRA glyph coverage, so the alpha channel
+/// is the glyph's shape and the zeroed buffer is the transparent hole behind it.
 fn icon_bitmap(mark: pin_chrome::ControlGlyph, side: i32, ink: [u8; 3]) -> Option<DibSurface> {
     let surface = DibSurface::create(side as u32, side as u32)?;
 
@@ -381,67 +363,54 @@ fn icon_bitmap(mark: pin_chrome::ControlGlyph, side: i32, ink: [u8; 3]) -> Optio
         },
         mark,
         ink,
-        // The scale the mark is drawn against is the box's own against the size a mark is
-        // proportioned for, so a box the display has doubled draws the mark doubled with it.
+        // Scale relative to the 100%-DPI nominal size, so a DPI-doubled box draws a doubled mark.
         side as f32 / PIN_MEDIA_NOMINAL_SIDE as f32,
     );
 
     Some(surface)
 }
 
-/// The side an icon is drawn at on this machine, which is what the Shell draws a taskbar button's
-/// icon in.
+/// Icon side in pixels for this machine: `max(GetSystemMetrics(SM_CXSMICON), PIN_MEDIA_NOMINAL_SIDE)`.
 ///
-/// `SM_CXSMICON` is asked rather than a number written here: a 16-pixel mark on a display at 200%
-/// is a mark at a quarter of the size the Shell gives it, and the answer is measured rather than
-/// assumed — but it is the *system's* answer, so a taskbar on another display at another scale gets
-/// this one's.
-///
-/// shortcut: the system size and not the taskbar's own, which is right everywhere the taskbar is on
-/// the primary display. Upgrade to the taskbar's monitor and DPI if a taskbar on a differently
-/// scaled display is ever seen with marks the wrong size.
+/// GOTCHA: `SM_CXSMICON` is the system metric, DPI-scaled for the process; a taskbar on a monitor
+/// with another scale would want that monitor's DPI/size instead.
+/// shortcut: system metric rather than taskbar-monitor DPI; upgrade to per-monitor lookup if marks
+/// are ever seen mis-sized on a differently scaled taskbar.
 fn small_icon_side() -> i32 {
     // Safety: asks the system for a metric, which is a number rather than a resource.
     unsafe { GetSystemMetrics(SM_CXSMICON).max(PIN_MEDIA_NOMINAL_SIDE) }
 }
 
-/// The colour the marks are drawn in: dark on a light hover and light on a dark one.
-///
-/// The hover is the Shell's, so its background is the taskbar's theme rather than this app's — the
-/// preview's own theme is a setting of its own and has nothing to say about it — and a mark drawn
-/// in one colour is a mark that disappears on half the machines there are. The value it is read
-/// against is the system's own (see `system_uses_light_theme`).
+/// Glyph ink for the hover's background: `PIN_MEDIA_LIGHT_INK` when `light_theme == Some(0)` (Windows
+/// light theme off = dark taskbar), else `PIN_MEDIA_DARK_INK` (`Some(1)` light taskbar, unknown/`None`,
+/// default light taskbar). The hover is the Shell's, so its background is the taskbar theme, not this
+/// app's preview theme (see `system_uses_light_theme`).
 fn peek_ink(light_theme: Option<u32>) -> [u8; 3] {
     match light_theme {
-        // Nought is the taskbar drawn dark, which is a light mark's background. One, a value this
-        // machine does not hold, and a value that could not be read are all the light taskbar
-        // Windows draws by default, which is a dark mark's.
         Some(0) => PIN_MEDIA_LIGHT_INK,
         _ => PIN_MEDIA_DARK_INK,
     }
 }
 
-/// The mark on a light hover and the mark on a dark one: near-black and near-white rather than
-/// either extreme, because a mark drawn in the extreme has the antialiasing taken out of it.
+/// Ink on a light hover (`DARK_INK`, near-black `[32; 3]`) and on a dark hover (`LIGHT_INK`,
+/// near-white `[238; 3]`): not extremes, which would erase antialiasing coverage.
 const PIN_MEDIA_DARK_INK: [u8; 3] = [32, 32, 32];
 const PIN_MEDIA_LIGHT_INK: [u8; 3] = [238, 238, 238];
 
-/// Whether Windows is drawing its taskbar and its hovers light, as the value the system's own
-/// Personalization settings write, or nothing where the machine has no answer.
+/// Reads HKCU `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`
+/// (DWORD: 0 dark, 1 light); `None` when the key/value is missing or shorter than 4 bytes.
 ///
-/// It is read once, when the marks are painted, because the colour is the whole of what it decides.
-/// A theme changed while the app is running is a hover wearing the marks of the theme before it,
-/// which is a colour that is merely hard to see rather than a button that is gone.
-///
-/// shortcut: a theme switched at run time does not repaint the marks. Upgrade by setting the image
-/// list again (`ThumbBarSetImageList`) with the marks repainted when the value is seen to change.
+/// Sampled once when the marks are painted; it only decides the ink. A theme switched at run time
+/// keeps the old ink until restart (hard to see, not broken).
+/// shortcut: runtime theme changes do not repaint marks. Upgrade: call `ThumbBarSetImageList` again
+/// with repainted marks when the value changes.
 fn system_uses_light_theme() -> Option<u32> {
     const PERSONALIZE: PCWSTR =
         w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     const LIGHT: PCWSTR = w!("SystemUsesLightTheme");
 
-    // Safety: opens a key of the current user's own hive for reading, asks it for one number, and
-    // closes it. Nothing else is read, and the handle is closed on every road out of the block.
+    // Safety: HKCU key opened KEY_READ for one value query; the handle is closed on every path after
+    // the open.
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, PERSONALIZE, 0, KEY_READ, &mut hkey).is_err() {
@@ -461,8 +430,7 @@ fn system_uses_light_theme() -> Option<u32> {
         .is_ok();
         let _ = RegCloseKey(hkey);
 
-        // A value shorter than the number it is read as is a value this app has no answer from,
-        // rather than one it fills the rest of with whatever was in the variable.
+        // Reject a value shorter than 4 bytes instead of trusting partially written `value`.
         (read && size >= std::mem::size_of::<u32>() as u32).then_some(value)
     }
 }
@@ -471,9 +439,8 @@ fn system_uses_light_theme() -> Option<u32> {
 mod tests {
     use super::*;
 
-    /// The marks and the indices the buttons read them by are two lists of one order, and this is
-    /// what holds them to it: a mark moved in the array without its index is a button wearing
-    /// another button's mark, which is the one mistake here a click would not reveal.
+    /// CONTRACT: `PIN_MEDIA_MARKS[i]` is the glyph for `PIN_MEDIA_IMAGE_* == i`; moving a mark without
+    /// its index would show the wrong glyph (a mistake clicks do not reveal).
     #[test]
     fn every_mark_sits_at_the_index_its_button_reads_it_by() {
         assert_eq!(
@@ -494,7 +461,7 @@ mod tests {
         );
     }
 
-    /// What a press on each button asks for, and what a press from anywhere else asks for nothing.
+    /// CONTRACT: ids 1/2/3 map to PreviousFile/TogglePlayback/NextFile; any other id maps to `None`.
     #[test]
     fn the_three_buttons_are_the_pins_own_three_commands() {
         assert_eq!(
@@ -515,8 +482,8 @@ mod tests {
         assert_eq!(pin_media_button_command(u32::MAX), None);
     }
 
-    /// A `WM_COMMAND` is the Shell's own arrangement of two numbers, and only the two together are
-    /// a press: an id without the notice is a message about a button rather than one on it.
+    /// CONTRACT: only `id | (THBN_CLICKED << 16)` maps to a command; unknown id or missing notice is
+    /// `None`.
     #[test]
     fn a_click_is_read_from_the_id_and_the_notice_together() {
         let clicked = |id: u32| WPARAM((id | (THBN_CLICKED << 16)) as usize);
@@ -537,8 +504,8 @@ mod tests {
         );
     }
 
-    /// The three buttons as the Shell reads them: hidden while the pin is not a medium, and the
-    /// middle one saying what a press would do rather than what the pin is.
+    /// CONTRACT: buttons in id/bitmap order; `playing` selects the Pause mark; `showing == false` sets
+    /// all `THBF_HIDDEN` but keeps the `playing` mark; every tooltip is non-empty and NUL-terminated.
     #[test]
     fn the_middle_button_says_what_a_press_would_do_and_the_others_say_what_they_are() {
         let held = media_buttons(PinMediaButtons {
@@ -583,8 +550,8 @@ mod tests {
         assert_eq!(offers_nothing[1].iBitmap, PIN_MEDIA_IMAGE_PAUSE);
     }
 
-    /// The ink is the hover's own theme, and a machine that cannot say which theme it is in is given
-    /// the light one — which is what Windows is in until its user says otherwise.
+    /// CONTRACT: `peek_ink(Some(0))` = light ink; `Some(1)`/`None` = dark ink (default light taskbar);
+    /// the two inks differ by > 150 in the first channel.
     #[test]
     fn the_marks_are_drawn_against_the_theme_the_hover_is_drawn_in() {
         assert_eq!(
@@ -605,8 +572,8 @@ mod tests {
         );
     }
 
-    /// A name keeps its termination: the field is the Shell's and the name is the whole of what is
-    /// written into it, so a name that fills it is a name that has nowhere to end.
+    /// CONTRACT: `tooltip` writes the name and terminates; a 400-char name truncates into 260 units
+    /// with index 259 == 0.
     #[test]
     fn a_name_fills_its_field_and_stops_at_the_end_of_it() {
         let named = tooltip("Play");

@@ -1,64 +1,51 @@
-//! The pipe a player of somebody else's writes its own lines into, and the thread that empties it.
+//! Drain threads for a player's own stdout/stderr lines (mpv log, ffplay stderr), forwarding them to
+//! `playback_trace` and, for ffplay, `audio_guard`.
 //!
-//! **Why a pipe at all.** A film that plays with no sound and no entry in Windows' Volume Mixer has
-//! two causes, and only one of them is this app's: the launch may have given the player no track, or
-//! the player may have had a track and found no device to open. The second is the player's own to
-//! report — mpv says `Could not open/initialize audio device -> no sound` in its log and plays on
-//! without it — and nothing this app decodes can be asked: ffplay and mpv are separate processes
-//! (see `playback_trace`, which is where the lines are written).
+//! WHY: a film playing with no sound and no entry in Windows' Volume Mixer has two causes: the launch
+//! gave the player no track (app's choice, traced at launch), or the player had a track and found no
+//! audio device to open. Only the player can report the second — mpv logs `Could not open/initialize
+//! audio device -> no sound` and plays on silently — and nothing here can ask: ffplay and mpv are
+//! separate processes (see `playback_trace`).
 //!
-//! **It is `stdout` and not `stderr`, and that is a measurement rather than a preference.** On
-//! Windows, mpv 0.41 writes its terminal output to the standard output — with `--terminal=yes` and
-//! with the default `auto` alike — and to the standard error not at all: a missing file launched
-//! with both redirected printed `[file] Cannot open file '…': Invalid argument` into `stdout` (134
-//! bytes) and nothing into `stderr` (0 bytes), twice over. The same pipe is live rather than
-//! flushed at exit: a player writing its status line grew the piped file from 297 bytes to 365
-//! between the second and the fifth second of a run that was still going. ffplay's own errors do
-//! reach `stderr`, which is why a launch of it that keeps a line is given that stream to write on and
-//! a thread to empty it (see `drain_a_players_errors`).
+//! GOTCHA: mpv 0.41 on Windows writes its terminal output to `stdout`, not `stderr` (measured: a
+//! missing file with both redirected printed 134 bytes on stdout and 0 on stderr, twice over; same
+//! with `--terminal=yes` and default `auto`), and the pipe is live rather than flushed at exit (a
+//! traced file grew 297 -> 365 bytes between 2 s and 5 s of a still-running player). ffplay's errors
+//! do reach `stderr` (see `drain_a_players_errors`).
 //!
-//! **A stream is piped only on a launch that has a use for a line, and the thread that empties it is
-//! begun on the same launches and no others.** mpv's log is that for a traced launch alone: an
-//! ordinary launch of that player writes nothing anywhere and no thread is spawned for it. **FFmpeg's
-//! player is the one engine whose lines are kept without the trace**, and for a reason rather than an
-//! oversight: its sound is the one thing it can only say on that stream, so a launch the guard stands
-//! behind is piped and drained too (see `audio_guard`), while an ordinary hover keeps the `null`
-//! stream it always had. Either way the thread is what the pipe costs, and what it buys is a player
-//! that can never be blocked by its own writing.
+//! CONTRACT: a stream is piped and a drain thread spawned only on launches that keep a line:
+//! - mpv stdout: traced launches only (`playback_trace::asked()`); an untraced launch gets `null` and
+//!   no thread.
+//! - ffplay stderr: traced or guard-backed launches (`audio_guard::guarded`; hover ffplay is never
+//!   guard-backed), otherwise `null` with `-loglevel quiet`.
 //!
-//! **The thread is the whole of the contract with the player.** A pipe nobody reads fills, and a
-//! player blocked on a full pipe stops playing; so the drain starts with the player, reads in chunks,
-//! keeps no more than one line, and ends when the pipe closes with the process. Nothing here is on
-//! the UI thread, and nothing here holds a lock the paint wants.
-//!
-//! **FFmpeg's player has a drain of its own, and it is the same shape.** Its errors were thrown away
-//! entirely — `-loglevel quiet` into a null stream — so a start that found no audio device was a start
-//! nothing anywhere said anything about. Every launch that keeps a line is drained now, and the level
-//! it is started at is what decides whether there is anything to read (see `drain_a_players_errors`,
-//! `playback_trace` and `audio_guard`).
+//! The pipe must have its reader from the moment the player exists: a full pipe blocks the player.
+//! `lines_of` reads in 4 KiB chunks, keeps one line, and the thread ends at pipe EOF (player exit).
+//! Nothing here runs on the UI thread or holds a lock the paint path takes.
+//! XREF: launch wiring `src/ui/preview_window/video_playback.rs`; trace
+//! `src/ui/preview_window/playback_trace.rs::a_players_line`; guard
+//! `src/ui/preview_window/audio_guard.rs::{a_players_line, a_player_ended}`.
 
 use super::*;
 
-/// The longest line kept: a player's log lines are one sentence, and a run of bytes with no newline
-/// in it is not something to grow a buffer for.
+/// Max bytes kept per line (newline excluded); a longer line is dropped whole (see `lines_of`).
+/// UNIT: bytes.
 const LONGEST_LINE: usize = 512;
 
-/// The stream a launch that keeps its player's own lines writes them into, which the drain below
-/// empties — piped only on those launches, so a launch with no reader is never given one.
+/// Piped `Stdio` for a launch whose stream has a drain (see `drain_a_player_log`,
+/// `drain_a_players_errors`).
 ///
-/// It is `piped` rather than inherited for the reason every other stream a player is given is
-/// `null`: a preview must not write into a console it does not own, and nothing of the player's is
-/// to reach a window of this app's.
+/// WHY `piped` rather than inherited: a preview must not write into a console it does not own, and
+/// the player's output must never reach an app window.
 pub(super) fn a_stream_to_drain() -> Stdio {
     Stdio::piped()
 }
 
-/// Read a player's log to its end on a thread of its own, writing every line into the playback
-/// trace and keeping none of it here.
+/// Spawn a `player-log` thread that reads mpv's piped stdout to EOF, forwarding each line to
+/// `playback_trace::a_players_line(pid, "mpv log", line)`, then calls `audio_guard::a_player_ended(pid)`.
 ///
-/// The thread is the pipe's only reader from the moment the player exists, which is what says a
-/// player can never be blocked by its own logging; it ends at the pipe's end of file, which is the
-/// process ending.
+/// CONTRACT: sole reader of the pipe from the player's spawn (a player blocked on a full pipe stops
+/// playing); ends at EOF = player exit. No line is stored here.
 pub(super) fn drain_a_player_log(stream: std::process::ChildStdout, pid: u32) {
     let _ = std::thread::Builder::new()
         .name("player-log".to_string())
@@ -66,28 +53,22 @@ pub(super) fn drain_a_player_log(stream: std::process::ChildStdout, pid: u32) {
             lines_of(stream, |line| {
                 playback_trace::a_players_line(pid, "mpv log", line);
             });
-            // The end of the stream is the end of the player, which is the end of anything watching
-            // it (see `audio_guard::a_player_ended`).
+            // Pipe EOF = player exited; releases any audio_guard entry for this pid.
             audio_guard::a_player_ended(pid);
         });
 }
 
-/// Read a player's own error stream to its end on a thread of its own, writing every line into the
-/// playback trace and keeping none of it here — except the lines that are a sound device's failure,
-/// which are what a pin's film is begun again for (see `audio_guard::a_players_line`).
+/// Spawn a `player-errors` thread that reads ffplay's piped stderr to EOF, forwarding each line to
+/// `playback_trace::a_players_line(pid, "ffplay stderr", line)` and `audio_guard::a_players_line(pid, line)`,
+/// then calls `audio_guard::a_player_ended(pid)`.
 ///
-/// **FFmpeg's player says everything it has to say on the standard error, and this app used to throw
-/// it away** — the launch runs it at `-loglevel quiet` with the stream `null`, so a start that found
-/// no audio device left no trace anywhere at all (see `playback_trace`). **Every launch that keeps the
-/// line pipes it**, and the level a launch is given is what decides whether the player writes anything
-/// into it: a film the playback guard stands behind is played at a level that prints, because a failure
-/// the player reports on a stream nobody reads is the same silent film with one more reason nobody
-/// knows. The thread is the same contract the log's drain keeps: the pipe has one reader from the moment
-/// the player exists, so the player can never be blocked by its own writing — and that contract is why
-/// the launch that pipes a stream is the launch that empties it, traced or not. A launch with no reader
-/// is given `null` and begins no thread. The child stays windowless:
-/// `engine_processes::hidden_command` starts it with `CREATE_NO_WINDOW`, so a redirected stream is a
-/// pipe and never a console.
+/// WHY: ffplay says everything on stderr, and the launch used to discard it (`-loglevel quiet` into a
+/// null stream), so a start that found no audio device left no trace anywhere. Every launch that keeps
+/// a line pipes this stream and spawns this thread — traced or guard-backed; a launch with no reader
+/// gets `null` and no thread. The level decides whether anything is written: verbose when traced,
+/// warning when guarded, quiet otherwise (`video_playback.rs`).
+/// GOTCHA: the child is windowless (`engine_processes::hidden_command` passes `CREATE_NO_WINDOW`), so
+/// a redirected stream is a pipe, never a console.
 pub(super) fn drain_a_players_errors(stream: std::process::ChildStderr, pid: u32) {
     let _ = std::thread::Builder::new()
         .name("player-errors".to_string())
@@ -96,19 +77,21 @@ pub(super) fn drain_a_players_errors(stream: std::process::ChildStderr, pid: u32
                 playback_trace::a_players_line(pid, "ffplay stderr", line);
                 audio_guard::a_players_line(pid, line);
             });
-            // The end of the stream is the end of the player, which is the end of anything watching
-            // it (see `audio_guard::a_player_ended`).
+            // Pipe EOF = player exited; releases any audio_guard entry for this pid.
             audio_guard::a_player_ended(pid);
         });
 }
 
-/// Hand every complete line of `reader` to `on_line` until the stream ends.
+/// Feed every complete, valid-UTF-8 line of `reader` to `on_line` until EOF.
 ///
-/// **The one shape every reader of a player's own writing has**, which is why it is one function: the
-/// two streams are read into the same trace, and what a line *is* must not differ between them. The
-/// lines are handed over where they lie: no lowercased copy, no `String` per line, and a line longer
-/// than `LONGEST_LINE` is dropped whole rather than grown. A line ending in the `\r\n` a Windows
-/// player writes is trimmed of its `\r` first, so what reaches the trace is the line the player wrote.
+/// The single line splitter for both player streams, so what a line is cannot differ between them.
+/// CONTRACT:
+/// - A line is bytes up to `\n`; a trailing `\r` is stripped before UTF-8 decoding (Windows CRLF).
+/// - A trailing run with no `\n` before EOF is not delivered.
+/// - A line longer than `LONGEST_LINE` bytes (the length check counts `\r` too) is dropped whole,
+///   never grown or split; the next line after its `\n` resumes normally.
+/// - Invalid UTF-8 lines are dropped.
+/// - `on_line` gets a `&str` borrowed from one reusable `Vec<u8>`; no per-line `String` copy.
 fn lines_of(mut reader: impl std::io::Read, mut on_line: impl FnMut(&str)) {
     let mut chunk = [0u8; 4096];
     let mut line: Vec<u8> = Vec::with_capacity(LONGEST_LINE);
@@ -126,8 +109,8 @@ fn lines_of(mut reader: impl std::io::Read, mut on_line: impl FnMut(&str)) {
                     if line.len() < LONGEST_LINE {
                         line.push(byte);
                     } else {
-                        // Nothing this long is a line of a player's own prose, and keeping it in
-                        // pieces would only risk writing half of it as a whole line.
+                        // Drop the whole line rather than deliver a truncated half; reset at its
+                        // `\n`.
                         over_long = true;
                     }
                 }
@@ -153,7 +136,7 @@ fn lines_of(mut reader: impl std::io::Read, mut on_line: impl FnMut(&str)) {
 mod tests {
     use super::*;
 
-    /// The lines `lines_of` hands over, read off a stream that ends where the bytes do.
+    /// Lines `lines_of` yields from an in-memory stream (EOF at end of bytes).
     fn the_lines_of(bytes: &[u8]) -> Vec<String> {
         let mut lines = Vec::new();
         lines_of(std::io::Cursor::new(bytes.to_vec()), |line| {

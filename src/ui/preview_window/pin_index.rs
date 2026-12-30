@@ -1,137 +1,114 @@
-//! Every frame of a picture that plays, decoded once at one size and held, so that a hand on its
-//! track is shown whatever frame it names at once rather than walked to it.
+//! Background per-pin frame index for animated GIF/APNG/WebP: decodes the run once at one proxy size
+//! and holds every frame so a track drag answers any frame at once instead of walking from frame 0.
 //!
-//! A GIF's frames and an animated WebP's are delta-coded and carry no frame index, so a decode of
-//! frame *n* is a decode of every frame before it (see `animation_frames`). Shown on a drag, that
-//! is a walk per column of the track: a few milliseconds for a GIF, whose frames are patches
-//! composited into a canvas that is scaled once, and tens of them for a WebP, whose every frame is
-//! a `VP8` image decoded whole and copied out of libwebp. What makes micro-seeking feel wrong is
-//! therefore the file, not the seek: going back four frames costs the walk to the beginning again.
+//! WHY: GIF/WebP frames are delta-coded and carry no frame index (`src/formats/animation_frames.rs`
+//! only walks container timing), so a decode of frame n is a decode of every frame before it. On a
+//! drag that is a walk per column of the track: a few ms for GIF (patches composited into one
+//! canvas, scaled once) and tens of ms for WebP (every frame a whole `VP8` image decoded into
+//! libwebp's canvas); going back four frames costs the walk again. Indexing reads the run once in
+//! the background and keeps every frame, so the walk is paid once per pin, not once per press.
 //!
-//! So the run is read once, in the background, and every frame of it is kept — at the size the
-//! pin draws at when that fits the room `Performance → Memory → Animated Image` names, and
-//! the largest size that does when it does not. The frames are what is *kept*, so the walk this
-//! file needs is paid once per pin rather than once per press, and a hand that goes back and forth
-//! reads frames of memory both ways.
+//! CONTRACT:
+//! - Fallback only: no index when the player already holds the run whole (`MediaData::is_fully_loaded`
+//!   and `frames.len() >= total` in `start`) or when the whole run fits the shared budget
+//!   (`retained_bytes`); the player's own run is then the single source and a hand's frame is a
+//!   playhead move (`show_the_frame_of`).
+//! - Kinds: `AnimatedGif`, `AnimatedApng`, `AnimatedWebP` only — the three whose walks decode from
+//!   the file's first frame. HEIF/JXL sequences are held whole by the engine (`load_animated_heif`,
+//!   `load_animated_jxl`).
+//! - Held size: the pin's display size when the run fits `index_room`, else scaled down by
+//!   `proxy_size_in` (never narrower than `INDEX_PROXY_MIN_WIDTH`) and capped at `max_frames`.
+//! - One walk per pin: `start` no-ops for the same path/version/proxy size/room already held or in
+//!   flight; `forget` cancels in-flight work.
+//! - A proxy frame is drawn scaled up: shape is exact, detail is not, which is what a drag reading a
+//!   position in the file needs.
+//! - Frames are keyed by their index in the file (`ImageFrame::file_index`), never by slot in the
+//!   possibly partial `frames` vec; undecoded or failed frames stay `None` holes.
 //!
-//! **It is a fallback for the runs the pin cannot hold whole, and nothing else.** A pinned picture's
-//! own run is held up to the same budget (see `retained_room`), so a run that fits it is decoded
-//! once by the player and every frame of it stays in hand — a second run of the same frames would be
-//! the same picture held twice, and a frame a hand named is already a playhead put down on the
-//! player's own run (see `show_the_frame_of`).
-//!
-//! **The walk is started once per pin and never per press.** A run already in hand for the file on
-//! screen and the size the pin draws at is the run a press reads, and a start for it answers
-//! nothing; so a drag across a long picture asks for no decode of its own at all, and the memory it
-//! costs is the run and nothing else.
-//! It is deliberately only the three kinds whose walks are a decode of the whole file: a GIF's
-//! frames, an APNG's and an animated WebP's are all decoded by walking the file from its first
-//! frame, so a hand that names a place near the end of one is a walk to it; a HEIF or a JXL
-//! sequence is held whole by the engine in the first place (see `load_animated_heif` and
-//! `load_animated_jxl`).
-//!
-//! **A frame of a smaller size is a frame that is drawn scaled up**, so it is the shape of the
-//! picture that is true rather than its detail, which is what a hand reading where in the file it
-//! is wants: a run this file holds is a run too long for the player to keep, so its frames are the
-//! picture until the player's own run reaches that place.
-//!
-//! **And nothing is read for a picture the player already holds whole.** A short animation is
-//! decoded from start to finish by the player itself and every frame of it stays in hand, so a
-//! frame a hand names is already a playhead put down on that run (see `show_the_frame_of`) — a
-//! second run of the same frames would be the same picture held twice.
+//! XREF: `src/ui/preview_window/pin_playback.rs::{show_the_frame_of, show_the_frame_of_the_file}`;
+//! `src/ui/preview_window/media_data.rs::MediaData::{retained_room, current_frame_of_file}.`
 
 use super::*;
 
-/// How much of a picture's run is held at once, which is what decides whether the frames are the
-/// pin's own size or a size that fits: a file of a few hundred frames at a thumbnail's box is held
-/// whole and exactly, and one of a few thousand is held whole and small.
+/// Animated-image budget in bytes: `Performance -> Memory -> Animated Image`
+/// (`animated_webp_budget_bytes`, `animated_webp_budget_mb`).
 ///
-/// It is the `Performance → Memory → Animated Image` setting rather than a constant: the run
-/// is what a hand on a picture's track is shown a frame of, so how sharp a dragged picture is, is
-/// a question a machine with less memory to spare answers for itself (see
-/// `animated_webp_budget_bytes`).
+/// Shared with the player's own run (see `index_room`, `MediaData::retained_room`): decides whether
+/// frames are held at the pin's own size or a proxy that fits.
 pub(super) fn retained_bytes() -> usize {
     crate::config::config::animated_webp_budget_bytes()
 }
 
-/// The narrowest a proxy frame is drawn at: below this a frame is a smear rather than a place in
-/// the file. A run that would be drawn smaller is the frames from the beginning that fit at this
-/// width instead — the run is cut rather than made unreadable, and the frames it holds are the ones
-/// a hand starts from.
+/// Floor under a proxy frame's width in pixels: below this a frame is a smear rather than a place in
+/// the file. A run too long to fit at this width is cut to the leading frames that fit
+/// (`max_frames`), not drawn narrower.
 const INDEX_PROXY_MIN_WIDTH: u32 = 96;
 
-/// A held run of one file at one size.
+/// A held or in-flight run of one file at one proxy size.
 struct Index {
     path: PathBuf,
     version: FileVersion,
-    /// The size the frames are held at, which is the size a box change asks for again: a picture
-    /// laid out at another box is a run at another size, and the frames of the old one are frames
-    /// the window is no longer drawn at.
+    /// Proxy width in pixels; part of the run's identity (a box change computes another width and
+    /// `start` replaces the run).
     width: u32,
     height: u32,
-    /// The walk that is filling this run, which is what says whether a frame arriving belongs in
-    /// it: a box change asks for the same file at another size, and a frame of the size it was is a
-    /// frame of a run nobody holds any more.
+    /// Walk generation filling this run (matches `INDEX_WALK` at spawn). `push` rejects frames from
+    /// any other walk, so a superseded thread cannot write into the replacement run.
     walk: u64,
-    /// The room the run was read into, which is what the setting said when it was asked for: a run
-    /// read into one room is not the run a smaller one would have held, so a changed setting is a
-    /// run to read again.
+    /// Budget room in bytes the run was sized against; a changed setting starts a new run.
     room: usize,
-    /// How many frames the run may hold, which is the budget divided by the size of one frame of
-    /// it: a file of a few thousand frames is read as far as the budget reaches rather than to the
-    /// end of it, so that an index of one picture never becomes the reason the app is using memory.
+    /// Frame cap: `room / frame_bytes`, min 1 (`max_frames`). The walk stops at this index.
     max_frames: usize,
-    /// The frames in hand, by the place they are in the file. A frame the walk has not reached is
-    /// nothing yet, and a frame that could not be decoded keeps its hole.
+    /// Frames by index in the file; `None` = not reached yet or undecodable (hole kept).
     frames: Vec<Option<Arc<ImageFrame>>>,
 }
 
 static INDEX: Lazy<Mutex<Option<Index>>> = Lazy::new(|| Mutex::new(None));
 
-/// Which walk is the current one. A new pin, or a take-down, is a walk that is no longer wanted,
-/// and its thread stops where it stands on its next frame rather than filling a run nobody asked
-/// for (see `start` and `forget`).
+/// Current walk generation: bumped by `start` (new run) and `forget` (take-down). A walk thread checks
+/// its own id against this on every frame and stops when superseded (see `start`'s `push`).
 static INDEX_WALK: AtomicU64 = AtomicU64::new(0);
 
-/// How many bytes the run the index holds is costing, so the player's own run can be held to what
-/// is left of the one `animated_webp_budget_mb` figure the two share (see
-/// `MediaData::retained_room`).
+/// Bytes of frames the index currently holds, subtracted from a pinned animation's player budget in
+/// `MediaData::retained_room` (`src/ui/preview_window/media_data.rs`).
 static INDEX_HELD_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// The bytes the index's held run is costing, which the player's own run leaves out of the one
-/// budget the two share (see `MediaData::retained_room`).
+/// Bytes held by the index's run (see `MediaData::retained_room`).
 pub(super) fn held_bytes() -> usize {
     INDEX_HELD_BYTES.load(Ordering::Acquire)
 }
 
-/// The room a new index walk may hold: the budget less what the player's own run is holding,
-/// while the player is held to at most half the budget whenever it is the index's turn to fill.
+/// Room in bytes a new index walk may fill: `budget - min(media_bytes, budget / 2)`.
 ///
-/// The player gives frames back down to `budget - index held` as the index fills (see
-/// `MediaData::retained_room`), so the two together stay inside the one figure. Clamping the
-/// player's share at half keeps a run already near the roof from leaving a drag no room for an
-/// index at all. A run the player is not holding leaves the whole budget to the index, and an
-/// index that stops early leaves the rest to the player.
+/// CONTRACT: player + index together stay within `budget`. The player's share is capped at half the
+/// budget while sizing the index, so a nearly full player run still leaves the index half the budget
+/// for a drag frame; the player's run is then reduced to `budget - index held` as the index fills
+/// (`MediaData::retained_room`). A player holding nothing leaves the whole budget to the index.
 fn index_room(budget: usize, media_bytes: usize) -> usize {
     budget.saturating_sub(media_bytes.min(budget / 2))
 }
 
-/// Read the picture at `path` once, in the background, and hold every frame of it.
+/// Start the background frame walk for `path` if an index is owed; otherwise no-op.
 ///
-/// `display` is the size the pin draws the picture at, which is the size the run is held at where
-/// the budget allows it. `total` is how many frames the file has, which is what says whether the
-/// whole of it fits — a file whose container the walk could not read has no run to hold, and its
-/// track has no frames a hand could name either (see `pin_frame_share`).
+/// `display` is the pin's draw size in pixels; `total` the file's frame count. No-op when:
+/// - `total == 0` or `display` has a zero axis (container unreadable; the track has no frame to
+///   name either, see `pin_frame_share`);
+/// - `kind` is not `AnimatedGif`/`AnimatedApng`/`AnimatedWebP` (HEIF/JXL sequences are held whole by
+///   the engine; see `load_animated_heif`, `load_animated_jxl`);
+/// - `CURRENT_MEDIA` already holds this kind whole with `frames.len() >= total`;
+/// - the run at `display` fits `retained_bytes()` (`total * display.0 * display.1 * 4 <= budget`),
+///   so the player holds it whole;
+/// - the computed proxy size is zero;
+/// - `INDEX` already holds or is reading the same path + version + proxy size + room.
 ///
-/// Nothing is held for a picture whose kind needs no index (see the module documentation), and a
-/// second call for the same file and size answers nothing at all: what is already being read is
-/// what was going to be read.
+/// CONTRACT: a call matching an in-flight walk starts no second walk — this is what keeps a track
+/// drag from walking the file per press (see `show_the_frame_of`).
 pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u32)) {
     if total == 0 || display.0 == 0 || display.1 == 0 {
         return;
     }
-    // The kinds whose frames are a walk from the file's first frame, and nothing else: a HEIF or a
-    // JXL sequence is held whole by the engine and has no walk of its own to index.
+    // Only the kinds whose frames are a walk from the file's first frame; HEIF/JXL sequences are held
+    // whole by the engine and have no walk to index.
     if !matches!(
         kind,
         MediaType::AnimatedGif | MediaType::AnimatedApng | MediaType::AnimatedWebP
@@ -139,9 +116,8 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
         return;
     }
 
-    // **A picture the media already holds whole is a picture with nothing to index** (see the
-    // module documentation): its frames are in hand, and a second run of them would be the same
-    // picture held twice.
+    // Player already holds this file whole: its frames are in hand, so a second run would hold the
+    // same picture twice.
     let (held_whole, media_bytes) = match CURRENT_MEDIA.lock() {
         Ok(media) => match media.as_ref() {
             Some(media) => (
@@ -160,10 +136,9 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
         return;
     }
 
-    // **And a run that fits the budget is one the player will hold whole**, decoded once as it
-    // plays: this file's own walk would be the same frames kept a second time (see `retained_bytes`).
-    // A frame a hand names is a playhead put down on the run the player has by the time it has
-    // reached that place, which is the answer a hand on the track wants anyway.
+    // A run that fits the budget is held whole by the player (see `retained_bytes`): a second run
+    // here would keep the same frames twice, and a hand's frame is a playhead move on the player's
+    // run (see `show_the_frame_of`).
     let budget = retained_bytes();
     if total as u64 * display.0 as u64 * display.1 as u64 * 4 <= budget as u64 {
         return;
@@ -176,10 +151,8 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
         return;
     }
 
-    // What is already being read is what was going to be read: a second ask for the same file at
-    // the same size and the same room is a walk already on its way, and one for a run already in
-    // hand is nothing asked for at all. That is the whole of what keeps a drag from walking the
-    // file per press (see `show_the_frame_of`).
+    // Same path + version + proxy size + room already held or in flight: nothing to start (one walk
+    // per pin, never per press; see `show_the_frame_of`).
     if let Ok(index) = INDEX.lock() {
         if let Some(index) = index.as_ref() {
             if index.path == path
@@ -212,11 +185,10 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
 
     let path = path.to_path_buf();
     std::thread::spawn(move || {
-        // **The walk is a fallback an index is only owed for, and it must not outrun the picture.**
-        // It reads the same file the player is streaming at the same time, and a frame of a WebP is a
-        // whole `VP8` image decoded — so a walk at the picture's own priority takes the cores the
-        // playback's multi-threaded decode is using and the picture plays slow until the walk is done.
-        // Below normal, the player is answered first and the index is filled in behind it.
+        // GOTCHA: the walk reads the same file the player is streaming concurrently, and a WebP frame
+        // is a full `VP8` decode — at normal priority the walk steals cores from playback's
+        // multi-threaded decode and the picture plays slow until the walk ends. Below normal makes the
+        // player answer first.
         unsafe {
             let _ = windows::Win32::System::Threading::SetThreadPriority(
                 windows::Win32::System::Threading::GetCurrentThread(),
@@ -224,10 +196,8 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
             );
         }
 
-        // Every frame the walk answers is pushed as it arrives rather than at the end of the file:
-        // a hand that starts dragging a moment after the pin came up is already served by the
-        // frames that have been read, and one that drags while the rest is still being read follows
-        // the walk instead of waiting for it.
+        // Publish frames as they arrive, not at EOF: a drag begun just after the pin appears is served
+        // by what is already decoded, and a drag during the walk follows it instead of waiting.
         let mut push = |index_in_file: usize, frame: ImageFrame| -> bool {
             if INDEX_WALK.load(Ordering::Acquire) != walk {
                 return false;
@@ -264,9 +234,9 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
             true
         };
 
-        // A decoder that panics on a file it cannot read is a walk that stops where it stood
-        // rather than a thread that takes the index's lock down with it: every frame it answered
-        // before the panic is a frame a hand can still be shown.
+        // A decoder panic stops this walk (caught here) instead of unwinding the thread silently;
+        // frames pushed before it stay available. GOTCHA: catch_unwind does not undo mutex poisoning,
+        // so `push` must not panic while holding `INDEX`.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
             MediaType::AnimatedWebP => walk_animated_webp(&path, (width, height), &mut push),
             MediaType::AnimatedApng => walk_animated_apng(&path, (width, height), &mut push),
@@ -276,15 +246,20 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
     });
 }
 
-/// How many frames of a run held at `width` by `height` fit `room`, and never none.
+/// Frame cap for a run at `width` x `height` inside `room` bytes: `room / (width * height * 4)`, min 1.
+/// UNIT: frames.
 fn max_frames(width: u32, height: u32, room: usize) -> usize {
     let frame_bytes = (width as u64 * height as u64 * 4).max(4);
 
     (room as u64 / frame_bytes).max(1) as usize
 }
 
-/// The size a run of `total` frames is held at in `retained` bytes: the pin's own where that
-/// fits, and the largest that does where it does not.
+/// Proxy size for `total` frames in `retained` bytes: `display` unchanged when
+/// `total * display area * 4 <= retained`; otherwise width = floor(display.0 * sqrt(room / frame_bytes))
+/// clamped to `>= INDEX_PROXY_MIN_WIDTH`, height kept proportional (floor, min 1).
+///
+/// GOTCHA: returns `display` whenever the clamped width reaches `display.0` (including any display
+/// narrower than `INDEX_PROXY_MIN_WIDTH`), even if that exceeds `retained`.
 fn proxy_size_in(total: usize, display: (u32, u32), retained: usize) -> (u32, u32) {
     let frame_bytes = display.0 as u64 * display.1 as u64 * 4;
     let wanted = frame_bytes.saturating_mul(total as u64);
@@ -293,7 +268,7 @@ fn proxy_size_in(total: usize, display: (u32, u32), retained: usize) -> (u32, u3
     }
 
     let room = retained as u64 / total.max(1) as u64;
-    // The scale that keeps the frame's own shape inside the room, taken from its area.
+    // Area-based scale keeps the frame's aspect shape.
     let scale = (room as f64 / frame_bytes as f64).sqrt();
     let width = ((display.0 as f64 * scale).floor() as u32).max(INDEX_PROXY_MIN_WIDTH);
     if width >= display.0 {
@@ -304,9 +279,11 @@ fn proxy_size_in(total: usize, display: (u32, u32), retained: usize) -> (u32, u3
     (width, height)
 }
 
-/// The frame of `path` at `index`, with whether it is the size the pin draws at: a frame that is
-/// not is worth showing at once and still owes the decode of the real one (see
-/// `show_the_frame_of_the_file`).
+/// The held frame of `path` at file index `index`; `None` when not yet decoded, a hole, or another
+/// path.
+///
+/// CONTRACT: may be a scaled proxy (see `proxy_size_in`); callers show it beside the media in
+/// `MediaData::shown_for_the_hand`, not as the media's own frame (see `show_the_frame_of`).
 pub(super) fn at(path: &Path, index: usize) -> Option<Arc<ImageFrame>> {
     let index_held = INDEX.lock().ok()?;
     let index_held = index_held.as_ref()?;
@@ -321,8 +298,8 @@ pub(super) fn at(path: &Path, index: usize) -> Option<Arc<ImageFrame>> {
         .map(Arc::clone)
 }
 
-/// The frame of `path` nearest `index` that is held, which is what a hand is shown while the frame
-/// it named is being read.
+/// The held frame of `path` nearest file index `index`, with its index; ties pick the lower index.
+/// Shown while the named frame is not held yet; `None` for another path or an empty run.
 pub(super) fn nearest(path: &Path, index: usize) -> Option<(usize, Arc<ImageFrame>)> {
     let index_held = INDEX.lock().ok()?;
     let index_held = index_held.as_ref()?;
@@ -342,8 +319,8 @@ pub(super) fn nearest(path: &Path, index: usize) -> Option<(usize, Arc<ImageFram
     Some((held, Arc::clone(frame)))
 }
 
-/// Give a held run back, and stop the walk that is still filling it: what is held belongs to the
-/// file that was on screen when it was asked for.
+/// Release the held run and cancel any walk in flight (`INDEX_WALK` bump makes its `push` reject
+/// further frames); zeroes `INDEX_HELD_BYTES`.
 pub(super) fn forget() {
     INDEX_WALK.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut index) = INDEX.lock() {
@@ -352,12 +329,10 @@ pub(super) fn forget() {
     INDEX_HELD_BYTES.store(0, Ordering::Release);
 }
 
-/// Read a GIF whole, compositing its frames the way the player does, and hand each one over at
-/// `target`.
+/// Walk `path` (GIF) whole, compositing with `GifCanvas` as the player does, handing every decoded
+/// frame scaled to `target` to `push` until it returns `false`.
 ///
-/// The canvas is the file's own and is filled once per frame, so what each frame costs is the
-/// patch of it the file draws plus one scale — which is the reason a GIF is the cheap half of this
-/// module's work, and the reason its frames are already most of what a scrub wants.
+/// The cheap kind: one canvas at the file's own size, a patch composite plus one scale per frame.
 fn walk_animated_gif(
     path: &Path,
     target: (u32, u32),
@@ -379,9 +354,10 @@ fn walk_animated_gif(
 
     let mut index = 0usize;
     while let Ok(Some(frame)) = decoder.read_next_frame() {
-        // The same composite and the same disposal the player runs per frame, so a frame this walk
-        // hands over is the frame a play of the file would have drawn there (see `GifCanvas`).
+        // Same composite + disposal as the player (see `GifCanvas`), so the frame handed over is what
+        // playback draws at this place.
         canvas.composite(frame);
+        // GIF delay is centiseconds; UNIT: ms, floored at MIN_ANIMATION_FRAME_DELAY_MS.
         let delay_ms = (frame.delay as u32 * 10).max(MIN_ANIMATION_FRAME_DELAY_MS);
         if let Some(mut img) = decode_gif_frame_to_image(
             canvas.pixels(),
@@ -391,8 +367,8 @@ fn walk_animated_gif(
             target.1,
             delay_ms,
         ) {
-            // The place in the file travels with the frame, the way it does in every other run of
-            // one: what the bar says the picture is on is read of it (see `current_frame_of_file`).
+            // Key by the frame's index in the file (not its slot in `frames`); the transport bar reads
+            // it via `current_frame_of_file`.
             img.file_index = index;
             if !push(index, img) {
                 return;
@@ -403,20 +379,18 @@ fn walk_animated_gif(
     }
 }
 
-/// Read an animated PNG whole, handing over every frame the `image` crate composites.
+/// Walk `path` (APNG) whole via `apng_frames`, handing each frame the `image` crate composites to
+/// `push` until it returns `false`.
 ///
-/// There is no canvas to keep here: an APNG's frame records carry their own dispose and blend
-/// operations and the decoder applies them, so every frame arrives as the full canvas it is shown
-/// as — what a frame costs is its own decode, which is why the walk is one pass of the file rather
-/// than one decode per frame of the run.
+/// No canvas here: APNG frame records carry their own dispose/blend ops and the decoder applies
+/// them, so each yield is the full canvas — one pass over the file, not one decode per frame.
 fn walk_animated_apng(
     path: &Path,
     target: (u32, u32),
     push: &mut dyn FnMut(usize, ImageFrame) -> bool,
 ) {
-    // The decoder is opened under the decode budget every reader is handed (see `apng_frames`), so
-    // a file whose frames would not fit it is answered with nothing rather than by this side
-    // allocating on the file's word.
+    // apng_frames applies image_decode_limits (max_alloc = decode_budget_bytes()): an over-budget file
+    // yields None instead of allocating on the file's word.
     let Some(frames) = apng_frames(path) else {
         return;
     };
@@ -435,11 +409,12 @@ fn walk_animated_apng(
     }
 }
 
-/// Read an animated WebP whole, handing over every frame libwebp composites.
+/// Walk `path` (animated WebP) whole via libwebp, handing each frame it composites to `push` until
+/// it returns `false`.
 ///
-/// Each frame here is a `VP8` image decoded whole and painted into the canvas libwebp keeps, so
-/// what the walk costs is the file's own decode times the number of frames it holds — which is the
-/// cost an index is the only way out of, since nothing can begin at a frame.
+/// Each frame is a full `VP8` image decoded and painted into libwebp's canvas: the walk costs the
+/// file's decode times its frame count, and nothing can begin at a frame — the cost the index pays
+/// once.
 fn walk_animated_webp(
     path: &Path,
     target: (u32, u32),
@@ -448,9 +423,8 @@ fn walk_animated_webp(
     let Some(buffer) = read_within_budget(path) else {
         return;
     };
-    // One thread: the walk is already on a thread of its own and below the picture's priority, so
-    // libwebp's own threads here would only be cores taken from the playback decoding beside it (see
-    // `start`).
+    // Single-threaded: this walk already runs on its own thread below playback priority (see
+    // `start`), so libwebp threads would only take cores from the player decoding beside it.
     let options = webp_animation::DecoderOptions {
         use_threads: false,
         color_mode: webp_animation::ColorMode::Bgra,
@@ -468,6 +442,7 @@ fn walk_animated_webp(
 
     let mut previous_timestamp = 0i32;
     for (index, frame) in decoder.into_iter().enumerate() {
+        // UNIT: ms; libwebp frame timestamps are cumulative, so the delay is the delta from the previous.
         let timestamp = frame.timestamp();
         let delay_ms = (timestamp - previous_timestamp).max(0) as u32;
         previous_timestamp = timestamp;
@@ -492,9 +467,8 @@ fn walk_animated_webp(
 mod tests {
     use super::*;
 
-    /// The index is one per process, so the tests that hold runs and the one that reads a file off
-    /// a thread of its own share it: a walk put down by another test's `forget` is a walk this one
-    /// is waiting on for ever. One test at a time is what a state of this shape needs.
+    /// Serializes tests touching the process-global `INDEX`/`INDEX_WALK`/`INDEX_HELD_BYTES`: another
+    /// test's `forget` would cancel this test's walk and leave its 10 s deadline spinning forever.
     static ONE_TEST: Mutex<()> = Mutex::new(());
 
     fn one_test_at_a_time() -> MutexGuard<'static, ()> {
@@ -546,9 +520,8 @@ mod tests {
         path
     }
 
-    /// **The shared budget is split between the player's run and the index**: what the player holds
-    /// is taken off the index's room, while a player holding more than half the budget is brought
-    /// down to half as the index fills, so a drag always has room.
+    /// CONTRACT: `index_room(b, media) = b - min(media, b / 2)`: player bytes come off the index room,
+    /// and a near-full player run still leaves the index half the budget.
     #[test]
     fn the_shared_budget_is_split_between_the_player_and_the_index() {
         let budget = 512 * 1024 * 1024;
@@ -572,8 +545,8 @@ mod tests {
         );
     }
 
-    /// **The player's room leaves out what the index is holding**, so one budget covers both runs
-    /// and an index given back returns the room to the player.
+    /// CONTRACT: `MediaData::retained_room` for a pinned animation = budget - `held_bytes()`;
+    /// `forget()` returns the whole budget to the player.
     #[test]
     fn the_players_room_leaves_out_what_the_index_holds() {
         let _one = one_test_at_a_time();
@@ -607,8 +580,7 @@ mod tests {
         stand_pin(previous_pin);
     }
 
-    /// **The bytes a held index run costs are counted and given back**: a run's frames are its
-    /// share of the shared budget, and forgetting it releases the share.
+    /// CONTRACT: a held run's frame bytes are counted in `INDEX_HELD_BYTES`; `forget()` zeroes it.
     #[test]
     fn the_bytes_of_a_held_run_are_counted_and_given_back() {
         let _one = one_test_at_a_time();
@@ -622,9 +594,8 @@ mod tests {
         assert_eq!(held_bytes(), 0);
     }
 
-    /// **Every frame of the run is a frame a hand can be shown at once**, which is the whole of
-    /// what the index is for: a frame that has been read is answered for by its place in the file,
-    /// and one that has not is answered by the nearest that has rather than by a walk.
+    /// CONTRACT: `at` answers by file index once read (`None` for an unread place or another path);
+    /// `nearest` answers the nearest held place instead of walking.
     #[test]
     fn a_frame_of_the_run_is_answered_at_once_and_a_frame_it_does_not_hold_is_answered_nearest() {
         let _one = one_test_at_a_time();
@@ -647,9 +618,8 @@ mod tests {
         forget();
     }
 
-    /// **A run is read off the file's own frames, in the order they play, each frame carrying the
-    /// place it has in the file** — which is what says that the frame a hand named is the frame it
-    /// got, and what the bar is drawn on while the picture is standing there.
+    /// CONTRACT: the walk reads the file's frames in play order and stamps each with its file index
+    /// (`file_index`) at the requested display size; nothing exists past the last frame.
     #[test]
     fn a_run_is_read_off_the_file_with_a_frame_for_every_place_in_it() {
         let _one = one_test_at_a_time();
@@ -674,14 +644,12 @@ mod tests {
         let bytes = encoder.finalize(300).expect("an animation");
         std::fs::write(&path, bytes.as_ref()).expect("a fixture file");
 
-        // A count no budget could hold whole, which is what makes the file's own walk owed (see
-        // `start`): the fixture holds three frames because the three are what is being walked, and
-        // what the count decides here is only that the player will not be holding them itself.
+        // `total = 200_000` makes `start`'s budget check treat the run as too big for the player to
+        // hold whole, so the index walk is owed; the fixture itself has the 3 frames walked.
         forget();
         start(&path, MediaType::AnimatedWebP, 200_000, dimensions);
 
-        // The walk runs on a thread of its own, so the wait is on the condition rather than on a
-        // stretch of time (see the terminal rules this app is developed under).
+        // The walk runs on a background thread; poll for the condition with a deadline, not a sleep.
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if (0..3).all(|index| at(&path, index).is_some()) {
@@ -706,9 +674,8 @@ mod tests {
         forget();
     }
 
-    /// **A run is held at the pin's own size while that fits its budget, and at the largest that
-    /// does when it does not** — and a run too long for even its narrowest is held at the narrowest,
-    /// so that a hand is still shown where in the file it is.
+    /// CONTRACT: `proxy_size_in` keeps `display` when the whole run fits, scales down (aspect kept,
+    /// one frame inside its room) when it does not, and floors width at `INDEX_PROXY_MIN_WIDTH`.
     #[test]
     fn a_run_is_held_at_the_pin_own_size_while_it_fits_and_scaled_down_when_it_does_not() {
         let _one = one_test_at_a_time();
@@ -749,27 +716,25 @@ mod tests {
         assert_eq!(width, INDEX_PROXY_MIN_WIDTH);
     }
 
-    /// One pixel of a frame this module holds, which is BGRA: the order every picture of this app
-    /// is composed in (see `rgba_to_bgra`).
+    /// One pixel (x, y) of a frame this module holds; UNIT: BGRA, the order every preview frame uses
+    /// (see `rgba_to_bgra`).
     fn pixel_of(frame: &ImageFrame, x: u32, y: u32) -> [u8; 4] {
         let at = ((y * frame.width + x) * 4) as usize;
 
         frame.pixels[at..at + 4].try_into().expect("four bytes")
     }
 
-    /// The same colour as a frame of this app holds it.
+    /// RGBA `colour` converted to the BGRA order frames hold (see `rgba_to_bgra`).
     fn bgra_of(colour: [u8; 4]) -> [u8; 4] {
         let converted = rgba_to_bgra(&colour);
 
         [converted[0], converted[1], converted[2], converted[3]]
     }
 
-    /// A four-by-four GIF whose first frame asks for the background back after it has been shown,
-    /// and whose second frame paints one pixel of its bottom corner.
+    /// 4x4 GIF: frame 0 is white and disposes to `Background`; frame 1 paints blue at (3, 3).
     ///
-    /// The canvas the second frame is shown as is therefore transparent at its top-left corner: a
-    /// walk that ignored the first frame's disposal composes that frame over the first's white and
-    /// hands over a white pixel there, which is exactly the trail this test is for.
+    /// After disposal frame 1's canvas is transparent at (0, 0): a walk that ignored disposal would
+    /// leave frame 0's white there (the trail this test catches).
     fn a_gif_whose_first_frame_disposes_of_itself(path: &Path) {
         // Black, white, red and blue, as GIF colour indices 0 to 3.
         let palette = [0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255];
@@ -803,9 +768,8 @@ mod tests {
         std::fs::write(path, bytes).expect("a written GIF");
     }
 
-    /// **The run this module holds for a GIF is the file's own frames, disposed of the way the
-    /// player disposes of them** — a frame handed over is the picture the file draws at that place,
-    /// not that picture with every frame before it painted on top of it.
+    /// CONTRACT: a GIF walk composites and disposes like the player: frame 1 is the picture the file
+    /// draws there, not every earlier frame painted underneath.
     #[test]
     fn a_walk_of_a_gif_hands_over_the_canvas_the_file_itself_leaves() {
         let _one = one_test_at_a_time();
@@ -816,8 +780,7 @@ mod tests {
         let path = folder.join("disposed.gif");
         a_gif_whose_first_frame_disposes_of_itself(&path);
 
-        // A count no budget could hold whole, which is what makes the file's own walk owed (see
-        // `start`).
+        // A count no budget can hold whole makes the index walk owed (see `start`).
         start(&path, MediaType::AnimatedGif, 100_000_000, (4, 4));
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -850,8 +813,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// One chunk of a PNG: its body's length, its type, its body, and the CRC of the type and the
-    /// body together, which is the whole of the container.
+    /// Append one PNG chunk: length, type, body, CRC32 of type+body (big-endian fields).
     fn push_png_chunk(bytes: &mut Vec<u8>, kind: [u8; 4], body: &[u8]) {
         bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&kind);
@@ -859,8 +821,7 @@ mod tests {
         bytes.extend_from_slice(&crc32(&[&kind, body].concat()).to_be_bytes());
     }
 
-    /// The CRC every PNG chunk is checked with: a table-less, bit-at-a-time take on the standard
-    /// polynomial, which is all a test fixture needs.
+    /// PNG chunk CRC32: table-less bit-at-a-time, standard reflected polynomial `0xEDB8_8320`.
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
         for byte in bytes {
@@ -876,7 +837,7 @@ mod tests {
         !crc
     }
 
-    /// The check a zlib stream ends with, over the bytes it carried.
+    /// zlib Adler-32 trailer over the uncompressed bytes.
     fn adler32(bytes: &[u8]) -> u32 {
         let (mut a, mut b) = (1u32, 0u32);
         for byte in bytes {
@@ -887,9 +848,9 @@ mod tests {
         (b << 16) | a
     }
 
-    /// One frame of an APNG as the zlib stream its `IDAT` or `fdAT` carries: the picture's rows,
-    /// each behind a `None` filter, stored rather than deflated — a decoder reads a stored block
-    /// exactly as it reads an encoder's output, and a fixture of a few bytes needs no deflater.
+    /// One APNG frame's zlib stream (`IDAT`/`fdAT` payload): `side` rows, each a `None` filter byte +
+    /// `side` RGBA pixels, as one stored block (zlib header + raw length/nlen + Adler-32); no deflater
+    /// needed for a few-byte fixture.
     fn a_stored_stream(side: u32, colour: [u8; 4]) -> Vec<u8> {
         let mut raw = Vec::new();
         for _ in 0..side {
@@ -906,9 +867,9 @@ mod tests {
         stream
     }
 
-    /// An APNG of `side` by `side` holding one frame per colour, written chunk by chunk: a real
-    /// file whose frame records the `image` crate's own APNG decoder composites — the reader both
-    /// the player and this walk use.
+    /// Writes a `side` x `side` APNG with one frame per colour (chunks: IHDR, acTL, fcTL per frame,
+    /// first frame in IDAT, rest in fdAT, IEND). Each frame is full-canvas, 1/10 s, dispose none,
+    /// blend source; the same `image` APNG decoder serves both the player and this walk.
     fn an_apng(path: &Path, side: u32, colours: &[[u8; 4]]) {
         let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -959,9 +920,8 @@ mod tests {
         std::fs::write(path, bytes).expect("a written APNG");
     }
 
-    /// **An APNG is a picture an index is built for, like a GIF or an animated WebP**: its frames
-    /// are a walk from the file's first one, so the run held here is one frame per place in the
-    /// file and a hand that names a place is served that frame rather than the walk to it.
+    /// CONTRACT: APNG is indexed like GIF/WebP — one held frame per file index at the requested size,
+    /// `at` serves it directly, `nearest` serves the closest held frame past the run.
     #[test]
     fn an_apng_is_held_frame_by_frame_and_served_by_its_place_in_the_file() {
         let _one = one_test_at_a_time();
@@ -978,8 +938,7 @@ mod tests {
             "the kind is one an index is built for"
         );
 
-        // A count no budget could hold whole, which is what makes the file's own walk owed (see
-        // `start`).
+        // A count no budget can hold whole makes the index walk owed (see `start`).
         start(&path, MediaType::AnimatedApng, 100_000_000, (4, 4));
 
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -1,13 +1,15 @@
-//! A hand on a pinned window: the move that carries it, the press that begins a drag, and the
-//! caption, transport bar and volume button a press can land on.
+//! Pointer input on a pinned window: cursor/client conversions, `WM_MOUSEMOVE` hover and active
+//! drag routing, and press/release hit-testing for caption, transport bar, volume/FPS popups,
+//! playlist band and sound card controls.
 
 use super::playback_trace::note_playback_trace;
 use super::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-/// The point the pointer is at, in screen coordinates: what a drag is measured in, since a
-/// window that is being resized moves its own origin out from under a client coordinate.
+/// Cursor position in screen coordinates (`GetCursorPos`); drags are measured in screen space
+/// because a resize moves the window's own origin under a client coordinate.
+/// GOTCHA: `#[cfg(test)]` falls back to `Some((0, 0))` when `GetCursorPos` fails; non-test `None`.
 pub(super) fn cursor_screen_point() -> Option<(i32, i32)> {
     let mut point = POINT::default();
     if unsafe { GetCursorPos(&mut point) }.is_ok() {
@@ -24,14 +26,12 @@ pub(super) fn cursor_screen_point() -> Option<(i32, i32)> {
     }
 }
 
-/// A point in a window's own coordinates as a place on the screen: what a press on the card's
-/// menu is asked in, because the menu is drawn in a window of its own over the screen rather
-/// than inside the card, and the card's own window is the one that holds the pointer and is
-/// handed the press in its own coordinates (see `pin_menu_window`).
-///
-/// A point the window cannot place is answered as it stands, which is what a window standing in
-/// for a real one in a test is handed: the screen and that window's own coordinates are the same
-/// thing there, which is the only answer that keeps a test's own numbers meaningful.
+/// Translate window-client `(x, y)` to screen coordinates (`ClientToScreen`).
+/// Callers: menu presses because menu panels live in their own window over the screen
+/// (`src/ui/preview_window/pin_menu_window.rs`), document-viewer hit area (`a_documents_press`),
+/// tooltip anchors (`paint.rs`), playlist drag row (`pin_playlist::screen_y`).
+/// GOTCHA: on `ClientToScreen` failure (test/stand-in HWND) returns `(x, y)` unchanged, treating
+/// screen and client coordinates as one so test numbers stay meaningful.
 pub(super) fn client_to_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
     let mut point = POINT { x, y };
     if unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
@@ -41,13 +41,12 @@ pub(super) fn client_to_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
     }
 }
 
-/// A place on the screen as a point in a window's own coordinates, with how wide that window's client
-/// is: the rect a row of a band is counted in, and one no arithmetic over the box a pin is laid out
-/// in can stand in for, because a window is not obliged to be standing where that box says it is (see
-/// `pin_playlist::pin_playlist_hover_refresh`).
-///
-/// It is the inverse of `client_to_screen` and, unlike it, has no stand-in: a point a window cannot
-/// place is a window this app has not got, and a row there is a row of nothing.
+/// Screen point -> `(client_x, client_y, client_width)` for `hwnd` via `GetClientRect` +
+/// `ScreenToClient`; inverse of `client_to_screen`, with no fallback (`None` if either call fails).
+/// Clients: playlist tick/hover (`pin_playlist::pin_playlist_hover_refresh`) and menu row naming
+/// (`pin_playlist::name_the_row_a_menu_is_over`); the live client rect is authoritative because a
+/// window need not sit at the box the pin layout projects.
+/// UNIT: input screen px; output client px + `RECT::right` (client width).
 pub(super) fn the_point_in_the_window(hwnd: HWND, (x, y): (i32, i32)) -> Option<(i32, i32, i32)> {
     let mut point = POINT { x, y };
     let mut client = RECT::default();
@@ -61,15 +60,13 @@ pub(super) fn the_point_in_the_window(hwnd: HWND, (x, y): (i32, i32)) -> Option<
     Some((point.x, point.y, client.right))
 }
 
-/// The media box a window box implies: the window less the caption above it and the transport bar
-/// below it — or the window itself, for a kind whose chrome is drawn over its media and whose two
-/// boxes are therefore one box (see `pin_overlay_chrome`).
-///
-/// `playlist` is the band a pinned sound's card grows under it, which is rows of the *window* and
-/// none of the card: it is the inverse of `pinned_window_box_of` only together with that band, and a
-/// road that gave a card the rows of its own band would lay the card out down a window it had grown
-/// — and then measure the window as that card plus a band again, which is a card that stretches and a
-/// window that walks off the screen one move at a time (see `pin_playlist` and `pinned_band_rows`).
+/// Media box implied by a window box: window less `caption` above and transport-bar height plus
+/// `playlist` rows below; overlay-chrome kinds return `window` unchanged (`pin_overlay_chrome`).
+/// `playlist` is the window rows of a pinned sound's playlist band (`pin_playlist::playlist_rows`),
+/// never card content: inverse of `pinned_window_box_of` only together with that band. Passing the
+/// band rows back as content grows the card by a band, then the window by that card plus a band
+/// again -- a card that stretches and a window that walks off screen one move at a time (see
+/// `src/ui/preview_window/pin_model.rs::pinned_band_rows`, `pin_geometry.rs::apply_pin_drag`).
 pub(super) fn content_box_of(
     window: ScreenRegion,
     dpi: u32,
@@ -90,9 +87,10 @@ pub(super) fn content_box_of(
     )
 }
 
-/// What the pointer is doing on a pinned window, in the window's own coordinates: which caption
-/// button it is over — a caption lights up as a pointer crosses it, the way a Windows one does —
-/// and, while a press is being held, the drag or the resize it began.
+/// `WM_MOUSEMOVE` on a pinned window (`x, y` client px): if a drag/seek/knob/band gesture is
+/// active, routes the move there and returns; otherwise updates hover state for caption buttons,
+/// transport bar, sound card controls/window buttons/facts line, find-bar card and playlist band,
+/// repaints when any changed, and syncs the chrome strips when `refresh_pin_chrome` changed.
 pub(super) unsafe fn pinned_mouse_move(hwnd: HWND, x: i32, y: i32) {
     let Some(caption) = pinned_caption_geometry() else {
         return;
@@ -110,26 +108,24 @@ pub(super) unsafe fn pinned_mouse_move(hwnd: HWND, x: i32, y: i32) {
         return;
     }
 
-    // A drag of the volume knob, which is a level being aimed rather than a window being moved
-    // (see `pinned_volume_drag`).
+    // Active volume-knob drag: level aim, not a window move (`pinned_volume_drag`).
     if pinned_volume_drag(hwnd, y) {
         return;
     }
 
-    // And a drag of the pace's knob, which is a pace being aimed the same way (see `pinned_fps_drag`).
+    // Active FPS-knob drag: pace aim (`pinned_fps_drag`).
     if pinned_fps_drag(hwnd, y) {
         return;
     }
 
-    // A drag along the transport bar, which is a seek being aimed rather than a window being
-    // moved (see `pinned_transport_drag`).
+    // Active transport-bar drag: seek aim (`pinned_transport_drag`).
     if pinned_transport_drag(hwnd, x) {
         return;
     }
 
-    // A drag of the playlist band's own height, which is the band being given its size rather than
-    // the window being carried: the window's top-left does not move for it (see
-    // `pin_playlist::drag`).
+    // Active playlist-band gesture (height edge, scrollbar thumb or search selection); a Top-edge
+    // resize carries the window with the band, a Bottom-edge one changes height with top-left fixed
+    // (`pin_playlist::drag`).
     if pin_playlist::drag(hwnd, x, y) {
         return;
     }
@@ -145,28 +141,25 @@ pub(super) unsafe fn pinned_mouse_move(hwnd: HWND, x: i32, y: i32) {
             return;
         };
 
-        // A hand in one of the strips is a hand asking for that strip, and it is asked here as well
-        // as on the loop's tick because a press can arrive in the same handful of messages as the
-        // move that brought the pointer there: the loop would answer the question a tick too late
-        // for a click that is already on its way (see `pin_chrome_near`). One strip at a time, the
-        // way the tick asks it: it is the strip the pointer is in, not the window it is over.
-        // A handover holds the strips down: a move must not bring one back over the film it is
-        // taking the picture from (see `pin_chrome_is_held_down`).
+        // Ask the chrome question the tick asks (`refresh_pin_chrome` -> `pin_chrome_near` bands
+        // around the window box, not window-hover state) on every move: a press can arrive in the
+        // same message batch as the move that brought the pointer, and the tick would answer a
+        // strip too late for a click already in flight. `pin_chrome_is_held_down` keeps both strips
+        // down during a hosted-film handover.
 
         let hovered_changed = pin.hovered != hovered;
         pin.hovered = hovered;
-        // The same question the loop's tick asks, asked of the point this move carries rather
-        // than written into the state as a second, silent answer: a flag written here alone was
-        // state the tick then found already true, so neither repaint ran and the strip the state
-        // asked for stayed off the screen. The point is this move's own, carried into the box
-        // the pin stands in (see `refresh_pin_chrome`).
+        // Ask `refresh_pin_chrome` with this move's point mapped client -> screen (`window_box`
+        // origin), not by writing a `pin.chrome` flag here: a flag set here alone leaves the tick
+        // finding the state already true, so neither repaints and the strip stays off screen.
+        // Return value: whether anything changed (`pin_chrome_layout.rs::refresh_pin_chrome`).
         let window = pin.window_box();
         let chrome_changed =
             refresh_pin_chrome(pin, Instant::now(), Some((window.0 + x, window.1 + y)));
         (hovered_changed, chrome_changed)
     };
 
-    // The same question of the transport bar, which is the other strip a pointer lights up.
+    // Transport-bar hover (`TransportPart` under the pointer): the other chrome strip's light.
     let transport_hovered = pinned_transport_geometry().and_then(|bar| {
         (bar.wanted && y >= bar.top)
             .then(|| pin_chrome::transport_part_at(bar.shape(), x, y - bar.top))
@@ -181,10 +174,11 @@ pub(super) unsafe fn pinned_mouse_move(hwnd: HWND, x: i32, y: i32) {
         })
         .unwrap_or(false);
 
-    // And the sound's card's own row of buttons, which is the other strip a pointer lights up —
-    // and the only one a sound has (see `pin_transport_kind`). Asked here as well as on the loop's
-    // tick so that a press arriving in the same handful of messages as the move that brought the
-    // pointer over a button finds it already lit.
+    // Sound-card hover: command-row control under the pointer (`pin_audio_control_at` filtered by
+    // `pin_audio_control_revealed`), window buttons (`pin_audio_window_buttons_at`) and facts line
+    // (`pin_audio_facts_at`). A sound has no caption/transport strips (`pin_transport_kind` false),
+    // so the card is its only strip; asked on moves as on the tick so a press in the same message
+    // batch finds the hover set.
     let audio_changed = pin_state()
         .and_then(|mut pinned| {
             let pin = pinned.pin_mut()?;
@@ -199,10 +193,9 @@ pub(super) unsafe fn pinned_mouse_move(hwnd: HWND, x: i32, y: i32) {
             pin.audio_window_buttons = shown;
             pin.audio_facts_hovered = on_the_line;
 
-            // The card's own paint is what shows the wash, and a card is a media frame rather than
-            // chrome: repainting the window alone would redraw the *old* card with the old button
-            // still lit under it (see `pin_audio_hover_refresh`, which is the same question asked
-            // on the tick).
+            // Card is a media frame, not chrome: mark `AUDIO_CARD_DIRTY` so the card repaints; a
+            // bare window repaint reuses the cached card with the old button lit (same rule as
+            // `pin_audio_hover_refresh` on the tick).
             if changed {
                 AUDIO_CARD_DIRTY.store(true, Ordering::Release);
             }
@@ -210,13 +203,13 @@ pub(super) unsafe fn pinned_mouse_move(hwnd: HWND, x: i32, y: i32) {
         })
         .unwrap_or(false);
 
-    // And the find bar's card over a pinned page, which lights the control under the pointer the way
-    // a caption lights its own. It answers whether the card changed rather than whether the pointer
-    // moved, because a repaint here is a band that copies the whole page frame (see `text_find::hover`).
+    // Find-bar card over a pinned page: answers whether the hovered control changed (not whether
+    // the pointer moved) because a repaint here is a band copying the whole page frame
+    // (`text_find::hover`).
     let find_changed = text_find::hover(x, y);
 
-    // And the playlist band under a pinned sound's card, where a row a hand has come to is a name
-    // that starts travelling across it (see `pin_playlist::hover`).
+    // Playlist band under a pinned sound's card: whether band hover/marquee changed
+    // (`pin_playlist::hover`).
     let playlist_changed = pin_playlist::hover(x, y);
 
     if hovered_changed
@@ -229,38 +222,44 @@ pub(super) unsafe fn pinned_mouse_move(hwnd: HWND, x: i32, y: i32) {
         render_layered_preview(hwnd);
     }
 
-    // The strips are chrome now, so the change answers them here rather than waiting for the
-    // loop's tick, which asks the same question and finds the answer already true (see
-    // `sync_the_chrome_strips`).
+    // `refresh_pin_chrome` already wrote `pin.chrome`; sync the child strips now instead of
+    // waiting for the tick (whose `refresh_pin_chrome` would then report no change) -- see
+    // `sync_the_chrome_strips`.
     if chrome_changed {
         pin_chrome_strips::sync_the_chrome_strips();
     }
 }
 
-/// What the pointer's questions about a pinned window's caption need: how tall the strip is, the
-/// scale it is drawn at, the window's own width, and what this pin's edges and buttons do.
+/// Pointer hit-test inputs for a pinned window's caption: strip geometry (`height`, `width`,
+/// `dpi`), frame/maximize/Full-Mode facts, and whether the strip is showing (`wanted`).
 pub(super) struct PinnedCaption {
-    /// The strip itself, which is where the buttons are, what `button_at` is asked with, and what a
-    /// point is inside or outside of. It is nothing at all for a sound, which is given no caption,
-    /// so every question that starts `y < height` is asked and answered false — which is the whole
-    /// of what keeps a sound's card a card and not a title bar with a picture under it.
+    /// Caption strip height in physical px (`PinnedPreview::caption`); passed to
+    /// `pin_chrome::button_at` and used as the `y < height` caption-band test. `0` for a sound
+    /// (`pinned_caption_height` is 0 for `MediaType::Audio`), so every `y < height` hover/press
+    /// test is false and the card stays a card without a title bar.
     pub(super) height: i32,
+    /// Display DPI (`pin.dpi`).
     pub(super) dpi: u32,
+    /// Window client width in physical px (`pin.window_size().0`).
     pub(super) width: i32,
+    /// Frame kind: `PinFrame::None` (unframed sound card) passes `maximizable = false` to
+    /// `pin_chrome::button_at`; `Shaped`/`Free` are framed.
     pub(super) frame: PinFrame,
-    /// Whether this pin offers the caption's **Full Mode** button, the same question the painter
-    /// and the hook's box strip ask (see `pin_chrome::Caption::full_mode`).
+    /// Whether this kind offers the caption's Full Mode button: `full_mode_button_offered`
+    /// (`a_document_kind(current_media_type())`), same answer paint and `publish_pin_button_boxes`
+    /// pass as `full_mode_offered` to `pin_chrome::button_at`/`button_boxes`.
     pub(super) full_mode_offered: bool,
-    /// Whether this strip is showing: the buttons are answers to a hand that has come for the
-    /// caption, and a caption that is not drawn is not something a press may act on — what is under
-    /// it then is the picture, which is a handle for moving the window (see `PinChrome`).
+    /// Whether the caption strip is showing: `pin.chrome.caption && caption_fits(width)` with
+    /// `caption_fits` = `width > 0`. When false, `pinned_press_on` skips `caption_button_at` and
+    /// the band falls through to `press_carries_the_pin` (overlay strips show on pointer arrival;
+    /// band kinds are always on -- `PinChrome`).
     pub(super) wanted: bool,
 }
 
-/// The caption button a point in the pinned window is on, if it is one a hand can have: a detached
-/// window's own **Detach** answers nothing — it is drawn in the ink of the window being one of its own,
-/// which is not an offer — so no pointer is ever said to be on it and no press is ever armed by it (see
-/// `pin_chrome::Caption::detachable` and `app::detach`).
+/// Caption button under `(x, y)` (client px) via `pin_chrome::button_at`, or `None`.
+/// `None` for Detach while this process's window is detached (`crate::app::detach::is_detached`):
+/// paint keeps the box as a spent state (`Caption::detachable == false`, `palette.number` ink,
+/// `src/text/pin_chrome/caption.rs::paint_button`), but no hover is reported and no press arms it.
 fn caption_button_at(x: i32, y: i32, caption: &PinnedCaption) -> Option<pin_chrome::CaptionButton> {
     let button = pin_chrome::button_at(
         x,
@@ -277,6 +276,9 @@ fn caption_button_at(x: i32, y: i32, caption: &PinnedCaption) -> Option<pin_chro
     offered.then_some(button)
 }
 
+/// Caption hit-test geometry for the installed pin; `None` when no pin or collapsed.
+/// ORDER: `full_mode_button_offered` locks `CURRENT_MEDIA`, so it is read before `PIN_STATE`
+/// (same read-before-lock order as paint).
 pub(super) fn pinned_caption_geometry() -> Option<PinnedCaption> {
     let full_mode_offered = full_mode_button_offered();
     let pinned = pin_state()?;
@@ -289,19 +291,23 @@ pub(super) fn pinned_caption_geometry() -> Option<PinnedCaption> {
             width,
             frame: pin.frame,
             full_mode_offered,
-            // A caption that is showing, and its buttons are answered for wherever it drew them: a
-            // narrow one has dropped the buttons it had no room for, and a bare one has dropped all of
-            // them, so `button_at` finds nothing to press and what is under the pointer is the picture —
-            // a handle for moving the window (see `caption_fits`).
+            // `caption_fits` is only `width > 0` (`src/text/pin_chrome/caption.rs::caption_fits`);
+            // `pin_chrome::button_boxes` drops buttons from the left as width shrinks, so a narrow
+            // bar keeps `wanted` true while `button_at` can find nothing -- the band then falls
+            // through to `press_carries_the_pin`.
             wanted: pin.chrome.caption
                 && pin_chrome::caption_fits(width, pin.dpi, pin.frame != PinFrame::None),
         }
     })
 }
 
-/// Where the written line of a standing pin's caption was laid out, asked of the pin already in
-/// hand: the facts are formatted against `info_mode`, which is read before the pin's lock is taken
-/// (see `pinned_caption_text_layout`).
+/// Caption written-line layout for `pin` (already in hand): title from `pin.path` file name,
+/// detail `pin.info.detail_in(info_mode)`, loading from `pin_arc_angle().is_some()`, passed to
+/// `pin_chrome::caption_text_layout` with caller-supplied `info_mode`, `read_only`,
+/// `full_mode_offered`.
+/// CONTRACT: facts are parameters so no `CONFIG`/`CURRENT_MEDIA` read is needed here while
+/// `PIN_STATE` is held; `pinned_caption_text_layout` reads them before taking `PIN_STATE` (same
+/// order as `paint.rs::pinned_paint`).
 pub(super) fn caption_text_layout_for(
     pin: &PinnedPreview,
     info_mode: crate::config::config::PinInfoMode,
@@ -328,9 +334,11 @@ pub(super) fn caption_text_layout_for(
     )
 }
 
-/// The caption's written line for the pin on screen, or nothing for a pin whose caption is not
-/// drawn — the cache that paints it and the pointer that hovers or right-clicks it read one answer
-/// (see `caption_text_layout`).
+/// Caption written-line layout for the installed pin, or `None` when no pin, collapsed,
+/// `pin.caption <= 0`, `!pin.chrome.caption`, or `!caption_fits(width)` (`width <= 0`).
+/// ORDER: reads `info_mode` (`CONFIG`), `read_only` and `full_mode_button_offered` (`CURRENT_MEDIA`)
+/// before `PIN_STATE`. Caller: `pinned_caption_text_at` (right-click caption text page in
+/// `window_proc`); paint/tooltip share the same `pin_chrome::caption_text_layout` inputs/cache.
 pub(super) fn pinned_caption_text_layout() -> Option<pin_chrome::CaptionTextLayout> {
     let info_mode = current_pin_info_mode();
     let read_only = pinned_read_only();
@@ -352,39 +360,49 @@ pub(super) fn pinned_caption_text_layout() -> Option<pin_chrome::CaptionTextLayo
     ))
 }
 
-/// Which part of the pinned caption's written line a point in the window's own coordinates is on.
+/// `CaptionTextPart` under `(x, y)` in window client px (`pinned_caption_text_layout` -> `part_at`).
 pub(super) fn pinned_caption_text_at(x: i32, y: i32) -> Option<pin_chrome::CaptionTextPart> {
     pinned_caption_text_layout()?.part_at(x, y)
 }
 
-/// Where a pinned window's transport bar is, as the pointer's questions about it need it: the
-/// window's own width, the row the bar begins at, how tall it is, the scale it is drawn at, and
-/// the transport's own state for the parts a press acts on.
+/// Transport-bar geometry and input state for a pinned window (`pinned_transport_geometry` /
+/// `pinned_transport_bar_of`): client px box (`top..top+height`, `width`, `dpi`) and the fields
+/// `shape()` rebuilds `pin_chrome::BarShape` from.
 pub(super) struct PinnedTransportBar {
+    /// Window client width in physical px.
     pub(super) width: i32,
+    /// First row of the bar, window client px (physical): `window_height - height`.
     pub(super) top: i32,
+    /// Bar band height in physical px (`pinned_transport_height(dpi, true)`).
     pub(super) height: i32,
+    /// Display DPI (`pin.dpi`).
     pub(super) dpi: u32,
-    /// Whether the player behind the bar can be told anything, which is whether its parts are the
-    /// pointer's to press at all (see `PinnedPreview::transport_live`).
+    /// `PinnedPreview::transport_live` -> `BarShape::interactive` (`pin_transport_live`: true for
+    /// `Video`/`NativeVideo`, false for animated). Gates Play/Seek hit-testing with
+    /// `animated`/`controllable`; the far-end Volume/FPS button answers even when false
+    /// (`pin_chrome::transport_part_at` checks it before that gate).
     pub(super) live: bool,
-    /// Whether the button at the bar's start is this app's own hold rather than a player's pause
-    /// (see `PinnedPreview::transport_controllable`).
+    /// `PinnedPreview::transport_controllable` (`is_played_picture`): start button is this app's
+    /// frame hold/release (`hold_the_picture_on_its_frame`); Play release calls
+    /// `toggle_the_picture_playback` instead of `toggle_pinned_playback`.
     pub(super) controllable: bool,
-    /// Whether the bar belongs to a picture that plays rather than a film: its seek is the file's
-    /// frames, and its FPS button is the first of the bar's two own controls (see `PinFps`).
+    /// Picture that plays (`is_played_picture`: GIF/APNG/animated WebP): seek is a frame share
+    /// (`pin_frame_share`), far-end control is `TransportPart::Fps` (no Volume button), and the
+    /// start button is the app's own hold (`controllable`).
     pub(super) animated: bool,
-    /// Whether the bar is showing, which is the same question the caption's buttons are answered
-    /// by: a bar that is not drawn is not a bar a press may act on (see `PinnedCaption::wanted`).
+    /// `pin.chrome.bar`: bar is showing. When false `pinned_transport_press` declines; for
+    /// hides-chrome kinds forced true while volume/FPS popup is open (`refresh_pin_chrome`).
     pub(super) wanted: bool,
-    /// The room the clock before the track is given, which is the width of its own digits: the
-    /// track is laid out around it, so a press read against a bar the clocks were not measured for
-    /// would be a press read against a track that is not drawn (see `clock_width`).
+    /// `pin_chrome::clock_width(pin_duration(&pin.transport), pin.dpi)`: physical px reserved for
+    /// each clock box; `transport_layout` lays the seek track between them, so a different value
+    /// than paint reads a different track than the one drawn
+    /// (`src/text/pin_chrome/transport.rs::transport_layout`).
     pub(super) clock: i32,
 }
 
 impl PinnedTransportBar {
-    /// The strip this bar was laid out in, as a question about its parts is asked.
+    /// Input shape for `pin_chrome::transport_part_at`/`transport_share_at`; mapping matches
+    /// paint's `TransportState` -> `BarShape` (`interactive` = `live`, `controllable`).
     pub(super) fn shape(&self) -> pin_chrome::BarShape {
         pin_chrome::BarShape {
             width: self.width,
@@ -398,14 +416,17 @@ impl PinnedTransportBar {
     }
 }
 
+/// Transport bar for the installed pin (`pinned_transport_bar_of` on `PIN_STATE`); `None` when no
+/// pin, collapsed or no bar. Locks `PIN_STATE` -- callers already holding it use
+/// `pinned_transport_bar_of`.
 pub(super) fn pinned_transport_geometry() -> Option<PinnedTransportBar> {
     let pinned = pin_state()?;
     pinned_transport_bar_of(pinned.pin()?)
 }
 
-/// The same bar asked of a pin a reader already has in hand: the readers that paint a menu are
-/// already under the state's lock, and one lock asked twice on one thread is a hang (see
-/// `pin_right_click_page`).
+/// `pinned_transport_geometry` for a pin already held: `None` when collapsed or
+/// `!pin.transport_bar`. Callers under `PIN_STATE` must use this (`pin_menu::pin_right_click_page`):
+/// `pinned_transport_geometry` re-locks the non-reentrant `std::sync::Mutex` and deadlocks.
 pub(super) fn pinned_transport_bar_of(pin: &PinnedPreview) -> Option<PinnedTransportBar> {
     if pin.collapsed || !pin.transport_bar {
         return None;
@@ -427,12 +448,14 @@ pub(super) fn pinned_transport_bar_of(pin: &PinnedPreview) -> Option<PinnedTrans
     })
 }
 
-/// A press on a pinned window's transport bar, answering whether it was the bar's to act on: the
-/// button pauses and resumes, and the bar is taken hold of where it was pressed.
-///
-/// A drag that is still going is not a seek — with FFmpeg it would be a player restarted for
-/// every pixel of the drag — so what a press on the bar does is put the playhead under the hand
-/// and what the release does is take the file there (see `seek_pinned_playback`).
+/// Left press on the installed pin's transport bar (`(x, y)` client px); answers whether the bar
+/// claimed the press.
+/// CONTRACT: `false` unless a bar exists, `y >= bar.top`, `bar.wanted`, and `transport_part_at`
+/// names a part. Play/Volume/Fps arm `transport.pressed`; Seek arms `transport.seeking` (film) or
+/// holds and scrubs the picture (animated). A claimed press calls `SetCapture` and repaints.
+/// Release actions live in `pinned_transport_release`.
+/// WHY not seek while dragging: one FFmpeg-route seek relaunches the player
+/// (`seek_pinned_playback`), so a drag moves the aim and the release seeks once.
 pub(super) unsafe fn pinned_transport_press(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(bar) = pinned_transport_geometry() else {
         return false;
@@ -447,9 +470,8 @@ pub(super) unsafe fn pinned_transport_press(hwnd: HWND, x: i32, y: i32) -> bool 
 
     match part {
         pin_chrome::TransportPart::Play => {
-            // A picture that plays is paused where it is pressed or resumed where it was stopped,
-            // the way a film's button is: the press is the button lit, and the release is what it
-            // does (see `pinned_transport_release`).
+            // Press only arms the button (`pressed`); release acts if still on it: controllable
+            // (animated) -> `toggle_the_picture_playback`, else `toggle_pinned_playback`.
             update_pin_transport(|transport| transport.pressed = Some(part));
         }
         pin_chrome::TransportPart::Seek => {
@@ -460,14 +482,11 @@ pub(super) unsafe fn pinned_transport_press(hwnd: HWND, x: i32, y: i32) -> bool 
                     .and_then(|pin| pin_seconds_at(&pin.transport, share))
             });
 
-            // A picture that plays is not measured in seconds of a player behind it: the track
-            // runs from its first frame to its last, and a press on it names the frame to take the
-            // file to (see `AnimationPlayback` and `pin_frame_share`).
-            //
-            // **The press holds the picture where the hand landed and takes it to that frame at
-            // once**, which is the whole of what a drag of one is: a frame at a time, under a hand
-            // that is reading them, and the picture standing still until the hand lets go (see
-            // `hold_the_picture_on_its_frame`).
+            // Animated bar: track share -> file frame (`pin_frame_share`; `None` when no timeline
+            // was walked, so decline before capture). Hold playback
+            // (`hold_the_picture_on_its_frame(true)`), record `fps.seeking`/`fps.seeking_frame`,
+            // show the frame (`take_the_picture_to_frame`), capture and return; drag scrubs frame
+            // by frame, release settles (`pinned_transport_release`).
             if bar.animated {
                 let Some(frame) = pin_frame_share(share) else {
                     return false;
@@ -484,38 +503,28 @@ pub(super) unsafe fn pinned_transport_press(hwnd: HWND, x: i32, y: i32) -> bool 
                 return true;
             }
 
-            // **A press with no second to seek to claims nothing at all, and that is the whole of
-            // what this arm refuses.** There is no aim to move and no film to hold, so nothing
-            // below has anything to arm — but the capture at the end of this function is taken by
-            // the press whatever the arm decided, and every release arm answers out of what the
-            // press armed. A press that armed nothing therefore left the window holding the
-            // pointer for the rest of the process, and every mouse message on the desktop arrived
-            // here instead of at whatever it was aimed at: a pin whose title bar, edges and bar had
-            // gone dead and whose cursor kept the last edge's shape, until the app was closed.
-            //
-            // Which is what a pin is between a file step and the probe that answers for the file in
-            // it: the bar is drawn before the length is known, so the band is seekable and the file
-            // has no second in it yet. Answering the press rather than refusing it is what made
-            // that window unusable (see `release_pin_capture`, which is where the pointer a press
-            // arms nothing for is given back).
+            // WHY return false before the `SetCapture` at the end: `seek_press_arms(aim)` is
+            // `aim.is_some()`. The track is hit-testable before the length is known (the bar is
+            // drawn between a file step and the probe that fills `PinTransport::duration`), so
+            // with no second to seek to there is nothing to arm. Declining leaves the capture
+            // untaken; a claimed press with nothing armed has its release arms decline
+            // (`pinned_transport_release`) and relies on last-resort capture cleanup
+            // (`release_pin_capture`, `finish_pin_drag` no-drag path).
             if !seek_press_arms(aim) {
                 return false;
             }
             update_pin_transport(|transport| {
                 transport.seeking = aim;
             });
-            // **The hand takes the bar and the film plays on**, which is the whole of what a press
-            // on the track does to the player. The end belongs to the release, where the second is
-            // known: FFmpeg's player is taken to one by being ended and begun again, and there is no
-            // reason for that end to happen while the hand is still choosing — a player stopped at
-            // the press is a film that stops the moment the hand lands on the track and stays
-            // stopped for the whole of the drag, which is a pause rather than a seek. So the cover,
-            // the end and the relaunch are the release's own (see `pinned_transport_release`), and a
-            // film mpv draws is ended at neither end of the gesture (see `mpv_ipc`).
+            // The press only records the aim (`transport.seeking`); the film keeps playing under
+            // the hand. The end and relaunch belong to the release (`pinned_transport_release` ->
+            // `seek_pinned_playback`): an FFmpeg-route seek is a player ended and begun again, and
+            // stopping it at press would turn the gesture into a pause. mpv seeks in place when
+            // its `mpv_ipc::seek_absolute` lands (failed write falls to relaunch); NativeVideo
+            // seeks in place (`video_player::seek`).
         }
-        // The volume button is held rather than acted on where it is pressed, like every button a
-        // window has: what a click does is open the popup or put it away, and that is a release
-        // (see `pinned_transport_release`).
+        // Volume/FPS buttons arm like Play; the popup toggles on release if still on the button
+        // (`pinned_transport_release` -> `toggle_pin_volume` / `toggle_pin_fps`).
         pin_chrome::TransportPart::Volume => {
             update_pin_transport(|transport| transport.pressed = Some(part));
         }
@@ -529,25 +538,20 @@ pub(super) unsafe fn pinned_transport_press(hwnd: HWND, x: i32, y: i32) -> bool 
     true
 }
 
-/// Where a drag along the bar has taken the playhead: the share of the bar under the hand turned
-/// into a second of the file, for a file whose length is known.
-///
-/// The length is asked for the way the bar *draws* one rather than read out of what was written
-/// down when the pin was taken up: a container that does not say how long it is, and a length the
-/// probe could not read, are both filled in from the engine's own answer — so a bar that draws a
-/// length and a bar that can be dragged to one are the same bar rather than two questions that
-/// can disagree.
+/// Bar share (`0.0..=1.0`) -> seek second, clamped `0.0..=duration`; `None` when length unknown.
+/// CONTRACT: duration comes from `pin_duration(transport)`, the same source paint uses
+/// (`paint.rs::pinned_paint` sets `paint.duration`), so drawn and dragged tracks agree: probe
+/// `PinTransport::duration`, else `video_player::duration` for `NativeVideo`, or the mpv length
+/// written into `PinTransport::duration` once by `settle_pin_duration`.
 pub(super) fn pin_seconds_at(transport: &PinTransport, share: f64) -> Option<f64> {
     pin_duration(transport).map(|duration| (duration * share).clamp(0.0, duration))
 }
 
-/// Carry a drag along the transport bar: the playhead follows the hand, and the file is taken
-/// there only when the pointer lets go.
-///
-/// A picture that plays is the exception and the whole of why a drag of one is a scrub: its track
-/// names frames rather than seconds of a player, so the frame under the hand is shown while the
-/// hand is still moving — one frame at a time, out of the run the media already holds (see
-/// `show_the_frame_of_the_file`).
+/// `WM_MOUSEMOVE` while a transport-bar drag is active: answers whether the move was the bar's.
+/// CONTRACT: declines unless `transport.seeking` or `fps.seeking` is set. Film: sets
+/// `transport.seeking = pin_seconds_at(share)`. Animated: sets `fps.seeking`/`seeking_frame` and,
+/// when the frame changed, calls `show_the_frame_of_the_file` (media run / `pin_index` /
+/// `pin_scrub` held frame, nearest if the named one is not held), so dragging scrubs frames.
 pub(super) unsafe fn pinned_transport_drag(hwnd: HWND, x: i32) -> bool {
     let Some(bar) = pinned_transport_geometry() else {
         return false;
@@ -573,15 +577,12 @@ pub(super) unsafe fn pinned_transport_drag(hwnd: HWND, x: i32) -> bool {
             pin.fps.seeking_frame = frame;
         });
 
-        // A move inside the frame the hand is already on is a playhead that has not moved in the
-        // file, which is a frame painted for nothing.
+        // Same frame as the previous move (`seeking_frame` unchanged): skip the frame show.
         if previous != frame {
             if let Some(frame) = frame {
-                // **The picture is shown the frame at once where the run holds it**, and the
-                // nearest frame that is where it does not: a hand on the track is shown where the
-                // file is going while the stream that is already filling the run catches up, rather
-                // than a picture left standing on the frame the drag began on. Nothing is decoded
-                // and nothing is installed for it (see `show_the_frame_of_the_file`).
+                // Show the named frame now from held data (media run, `pin_index`, `pin_scrub`),
+                // else its nearest held frame while the stream catches up; nothing is decoded and
+                // nothing is installed over the media (`show_the_frame_of_the_file`).
                 let _ = show_the_frame_of_the_file(frame);
             }
         }
@@ -594,8 +595,12 @@ pub(super) unsafe fn pinned_transport_drag(hwnd: HWND, x: i32) -> bool {
     true
 }
 
-/// What a release on the transport bar does: a click on the button pauses or resumes, and a drag
-/// that has let go of the bar takes the file to where the hand stopped.
+/// Left release on the transport bar (`(x, y)` client px): answers whether the bar owned it.
+/// CONTRACT: `false` without touching the pointer unless a press armed `transport.pressed`,
+/// `transport.seeking` or `fps.seeking`. Armed: releases capture via `window`; a still-on button
+/// acts (Play toggles playback -- `toggle_the_picture_playback` when `controllable`, else
+/// `toggle_pinned_playback`; Volume/Fps toggle popups; Seek acts on nothing here), animated seek
+/// runs the frame settle, film seek calls `seek_pinned_playback`; repaint, return true.
 pub(super) unsafe fn pinned_transport_release(
     hwnd: HWND,
     x: i32,
@@ -603,13 +608,10 @@ pub(super) unsafe fn pinned_transport_release(
     window: &dyn PinWindow,
 ) -> bool {
     let (part, seeking, seeking_frame, transport) = {
-        // An arm that declines does not touch the pointer, and this arm declining is the ordinary
-        // case: a release on the caption is a hand on a title bar, and the bar has nothing to say
-        // about it. Letting go of the pointer here would re-enter `pin_capture_lost` before the
-        // caption's own arm had read what the press armed, and that road drops the pressed button
-        // out from under it — so every button on a pinned window would be a button that does
-        // nothing. The capture a press takes is given back by the arm that owns it, and by the
-        // procedure's own last resort where no arm owns it (see `release_pin_capture`).
+        // INVARIANT: a declining arm never touches the pointer. `pinned_release` asks this arm
+        // after volume/FPS and before the audio and caption arms; calling `ReleaseCapture` here
+        // would re-enter `pin_capture_lost` via `WM_CAPTURECHANGED` and drop their armed state
+        // before they read it. Only the owning arm releases; `release_pin_capture` is the last resort.
         let Some(mut pinned) = pin_state() else {
             return false;
         };
@@ -627,14 +629,14 @@ pub(super) unsafe fn pinned_transport_release(
         return false;
     }
 
-    // Through the window seam rather than a bare `ReleaseCapture` so a test can stand in the
-    // re-entrancy of `WM_CAPTURECHANGED`; on the machine the two are the same release, the press
-    // having taken the capture.
+    // Release through `PinWindow`, not bare `ReleaseCapture`, so tests can stand in the
+    // `WM_CAPTURECHANGED` re-entrancy; on Win32 `window.release_capture` calls
+    // `pin_geometry.rs::release_pin_capture` (`ReleaseCapture` iff `GetCapture() == hwnd`).
     release_the_pointer(window, hwnd.0 as isize);
 
     if let Some(part) = part {
-        // A button is clicked where the pointer is still on it, which is the rule every caption
-        // button of this app's follows.
+        // Click-in-place: the button acts only if the release is still over it (same rule as
+        // caption buttons in `pinned_release` and card controls).
         let still_on_it = pinned_transport_geometry()
             .map(|bar| {
                 y >= bar.top
@@ -643,9 +645,8 @@ pub(super) unsafe fn pinned_transport_release(
             .unwrap_or(false);
 
         if still_on_it {
-            // Whether that button is this app's own hold, which is a question about the bar and
-            // not about the part: a picture that plays carries the hold, and a film the player's
-            // pause (see `PinnedPreview::transport_controllable`).
+            // `PinnedPreview::transport_controllable` is a bar property, not a part property:
+            // true for a picture that plays (app-owned hold), false for a film (player pause).
             let controllable = pinned_transport_geometry()
                 .map(|bar| bar.controllable)
                 .unwrap_or(false);
@@ -668,14 +669,13 @@ pub(super) unsafe fn pinned_transport_release(
         return true;
     }
 
-    // A drag of the bar: the file is taken to the second the hand stopped at, which is the one
-    // moment an FFmpeg player is ended and begun again (see `seek_pinned_playback`). The film was
-    // playing under the hand until this moment — the press ends nothing (see
-    // `pinned_transport_press`) — and it goes on being the picture while the replacement opens the
-    // file: the registration standing in the pin's host is what covers a relaunch.
-    // A picture that plays settles on the frame the hand stopped on, which is the frame the drag was
-    // already showing — the frame painted beside the run in hand, or the run's own nearest one — and
-    // it plays on from there rather than from where the hand began (see `settle_the_picture_on`).
+    // Animated scrub end: clear `fps.seeking`/`seeking_frame` (and the popup drag freeze if
+    // `fps.open`), release the picture hold, and when `pin_frame_share(share)` still resolves
+    // call `settle_the_picture_on(frame)` (drops `shown_for_the_hand`, moves the playhead to the
+    // run's nearest frame; no decode, nothing installed). Film seek (following branch):
+    // `seek_pinned_playback` -- FFmpeg route ends/begins the player once here, old player keeps
+    // drawing until the replacement takes over; mpv seeks in place when its IPC write lands,
+    // NativeVideo seeks in place. The press listed nothing; the film played under the hand.
     if let Some(share) = seeking_frame {
         let aim = pin_frame_share(share);
         update_pin_fps(|fps| {
@@ -688,9 +688,8 @@ pub(super) unsafe fn pinned_transport_release(
         });
         hold_the_picture_on_its_frame(false);
         if let Some(frame) = aim {
-            // The frame painted beside the run goes with the hand, and the picture plays on from the
-            // nearest frame the file has given it: nothing is decoded and nothing installed for it
-            // (see `settle_the_picture_on`).
+            // `settle_the_picture_on`: drops `shown_for_the_hand` and puts the playhead on the run's
+            // nearest frame to `frame`; nothing decoded, nothing installed.
             settle_the_picture_on(frame);
         }
         render_layered_preview(hwnd);
@@ -698,24 +697,19 @@ pub(super) unsafe fn pinned_transport_release(
     }
 
     if let Some(seconds) = seeking {
-        // The aim is put back into the transport before any road below can paint from it: letting go
-        // of the pointer above re-entered `pin_capture_lost`, and that road takes the aim with it —
-        // a capture taken away is a drag abandoned. The transport is what the strips and the bar are
-        // painted from, so without this the strip under the hand stood at the second the player's own
-        // clock had reached until the relaunch rebased it: the frame that flashed at the release, for
-        // as long as the kill and the spawn took. Nothing is left standing by it either, because
-        // every road that takes a file somewhere clears the aim itself (`begun` and `sought`).
+        // GOTCHA: `release_the_pointer` above re-enters `pin_capture_lost`, which clears
+        // `transport.seeking`; restore the aim for `MediaType::Video` before painting/seeking or
+        // the bar flashes the player's stale clock until relaunch rebases it.
+        // `PinTransport::begun`/`sought` clear `seeking` again once the seek lands.
         if current_media_type() == Some(MediaType::Video) {
             update_pin_transport(|transport| transport.seeking = Some(seconds));
         }
 
         if let Some((path, content, _, _)) = pinned_playback_state() {
-            // **Nothing is taken off the screen here**, and that is the whole of the order: the
-            // player the hand was watching keeps drawing, its source keeps the registration, and the
-            // player taking its place is begun behind it (see `seek_pinned_playback`). Only the roads
-            // that end a player relaunch: a film the media engine draws is told where to go and gets
-            // there itself, and mpv's is a command written down its pipe and answered while the film
-            // runs (see `mpv_ipc`).
+            // `seek_pinned_playback`: the current player keeps drawing and its source keeps the
+            // registration while the replacement is begun behind it. FFmpeg route (and an mpv whose
+            // IPC write fails) relaunches here; mpv normally seeks in place (`mpv_ipc::seek_absolute`)
+            // and NativeVideo seeks in place (`video_player::seek`).
             seek_pinned_playback(&path, content, seconds);
         }
     }
@@ -724,14 +718,14 @@ pub(super) unsafe fn pinned_transport_release(
     true
 }
 
-/// The popup a pin's volume button opens, as the pointer's questions about it need it: where it
-/// is, or nothing when it is not up.
-///
-/// It is one question answered for two kinds, and it is asked of the pin rather than recomputed at
-/// each of the four places that want the panel — which is what keeps the panel a press is answered
-/// against the panel that is drawn. A kind with a transport bar hangs it off that bar's own volume
-/// button, and a sound hangs the very same panel off the button on its card instead (see
-/// `pinned_audio_volume_popup` and `pin_chrome::volume_popup_from_button`).
+/// Volume popup box for the installed pin: `Some` while `PinVolume::open` and
+/// `pinned_volume_panel(pin)` returns a panel, else `None`.
+/// CONTRACT: single answer shared by paint (`paint.rs` `paint.volume_popup`) and hit tests
+/// (`pinned_volume_press`/`pinned_volume_drag`), so the panel drawn is the panel answered.
+/// Panel hangs off `pinned_volume_button` (transport strip Volume box when `pin.transport_bar`,
+/// else sound card Volume box via `pinned_audio_volume_button`) through
+/// `pin_chrome::volume_popup_from_button`. Locks `PIN_STATE`; do not call while holding it (use
+/// `pinned_volume_panel(pin)`).
 pub(super) fn pinned_volume_geometry() -> Option<pin_chrome::VolumePopup> {
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
@@ -739,18 +733,15 @@ pub(super) fn pinned_volume_geometry() -> Option<pin_chrome::VolumePopup> {
     pin.volume.open.then(|| pinned_volume_panel(pin)).flatten()
 }
 
-/// Where *this* pin's volume button opens its panel from, whichever of the two buttons it is: the
-/// transport strip's own where the pin has a strip, and a sound's card for a pin whose controls are
-/// the card's — one panel, hung from a button either way (see `pin_chrome::
-/// volume_popup_from_button`).
-///
-/// It takes the pin rather than asking for the one that is installed, because two of its four
-/// callers are handed a pin they are already holding and one of them is a tick: a popup answered
-/// against a window other than the one under the hand is a panel that closes when it should not
-/// (see `refresh_pin_volume`).
+/// Popup box for `pin`'s volume button: `pinned_volume_button(pin)` ->
+/// `pin_chrome::volume_popup_from_button`.
+/// CONTRACT: takes the pin because callers already hold it under `PIN_STATE` -- `refresh_pin_volume`
+/// (tick), `publish_pin_volume_region`, `pin_chrome_strips::the_strips_state`; `pinned_volume_geometry`
+/// wraps the installed pin. Measuring the pin under the hand keeps a popup from closing against
+/// another pin's geometry.
 pub(super) fn pinned_volume_panel(pin: &PinnedPreview) -> Option<pin_chrome::VolumePopup> {
-    // A drag holds the box it began on: chrome and card re-lay out under the hand, and a groove that
-    // moved would draw the thumb away from the pointer (see `PinVolume::held`).
+    // GOTCHA: while dragging return `PinVolume::held`; a chrome/card re-layout under the hand must
+    // not move the groove out from under the knob.
     if pin.volume.dragging {
         return pin.volume.held;
     }
@@ -763,17 +754,16 @@ pub(super) fn pinned_volume_panel(pin: &PinnedPreview) -> Option<pin_chrome::Vol
     ))
 }
 
-/// Where the pin's volume button is drawn, in the window's own coordinates: the
-/// transport strip's own where the pin has a strip, and the sound card's for a pin whose
-/// controls are the card's.
-///
-/// The button and not only the panel, because the wheel over the button is the same level
-/// being turned and the popup is kept open while the pointer is on it (see
-/// `app::seam::PIN_VOLUME_REGION` and `refresh_pin_volume`).
+/// Volume button box in window client px: transport strip's `TransportLayout::volume` when
+/// `pin.transport_bar`, else the sound card's Volume control (`pinned_audio_volume_button`).
+/// `None` when collapsed or `pin.transport_animated` (animated bar carries an FPS button instead,
+/// `transport_layout`), or when no button exists for the kind.
+/// WHY the button as well as the panel: the wheel over it turns the level and the popup stays
+/// open while the pointer is on it (`crate::app::seam::PIN_VOLUME_REGION`,
+/// `pin_chrome_layout.rs::refresh_pin_volume`).
 pub(super) fn pinned_volume_button(pin: &PinnedPreview) -> Option<RECT> {
-    // A picture that plays has no level and no button to open one: a file of frames has no sound
-    // for a level to be a level of, and a speaker drawn there would be a control that does nothing
-    // (see `transport_layout`).
+    // Collapsed pins and pictures that play have no volume control: an animated bar's far end is
+    // the FPS button (`transport_layout`) and an animated file has no sound to level.
     if pin.collapsed || pin.transport_animated {
         return None;
     }
@@ -803,17 +793,14 @@ pub(super) fn pinned_volume_button(pin: &PinnedPreview) -> Option<RECT> {
     }
 }
 
-/// The screen-space box a wheel notch over a pin's volume control belongs to is published, by the tick
-/// that has the pin in hand, to the wheel hook: resolving it needs `PIN_STATE`, which the preview
-/// thread holds through each tick, and a hook that waited there would stall every wheel message on the
-/// desktop — one that gave up on the lock, which is what this used to do, dropped about half the
-/// notches of a turned wheel to Explorer instead (see `app::seam::PIN_VOLUME_REGION`).
-/// Publish the box a wheel notch over `pin`'s volume control belongs to, or clear it where there
-/// is no pin (see `PIN_VOLUME_REGION`).
-///
-/// Called by the tick that already has the pin, and by the two roads that change the box between
-/// ticks — the panel opening or closing and the pin coming up or down — so the first notch after a
-/// popup opens matches the panel it opened.
+/// Publish `crate::app::seam::PIN_VOLUME_REGION`: screen-space union of the volume button and,
+/// while open, its panel (window client box mapped through `pin.window_box()`); `None` when no
+/// pin, no volume button, or open with no panel. Also clears for `pin = None`.
+/// WHY published from the pin holder: the wheel hook (`src/shell/wheel_input.rs::wheel_hook_proc`)
+/// reads the region without `PIN_STATE`; blocking on that lock would stall every wheel message on
+/// the desktop, and a try-lock fallback drops notches to Explorer.
+/// Callers: `refresh_pin_chrome` (tick), `pin_window::install` (pin comes up),
+/// `set_pin_volume_open` (panel opens/closes); `clear_pin_volume_region` on pin end.
 pub(super) fn publish_pin_volume_region(pin: Option<&PinnedPreview>) {
     let region = pin.and_then(|pin| {
         let button = pinned_volume_button(pin)?;
@@ -834,17 +821,17 @@ pub(super) fn publish_pin_volume_region(pin: Option<&PinnedPreview>) {
     crate::app::seam::PIN_VOLUME_REGION.publish(region);
 }
 
-/// Take the published box away, for a pin that is no longer up (see `publish_pin_volume_region`).
+/// Clear `crate::app::seam::PIN_VOLUME_REGION` (pin ended/stood down; see `publish_pin_volume_region`).
 pub(super) fn clear_pin_volume_region() {
     crate::app::seam::PIN_VOLUME_REGION.publish(None);
 }
 
-/// Publish the box a wheel notch over `pin`'s pace control belongs to, or clear it where there is
-/// no pin (see `PIN_FPS_REGION` and `publish_pin_volume_region` for what this is not being asked
-/// through the lock).
-///
-/// It is the union of the button and, while it is up, the panel hanging off it, so that the first
-/// notch after the panel opens is answered by the panel rather than by nothing.
+/// Publish `crate::app::seam::PIN_FPS_REGION`: screen-space union of the FPS button
+/// (`pinned_fps_button`) and, while `pin.fps.open`, its panel (`pinned_fps_panel`); `None` when
+/// no pin/button or open with no panel.
+/// Same no-lock rule and callers as `publish_pin_volume_region`. The hook checks this region
+/// before `PIN_ZOOM_REGION` so a notch over the pace panel is never a zoom
+/// (`src/shell/wheel_input.rs::wheel_hook_proc`).
 pub(super) fn publish_pin_fps_region(pin: Option<&PinnedPreview>) {
     let region = pin.and_then(|pin| {
         let button = pinned_fps_button(pin)?;
@@ -865,19 +852,15 @@ pub(super) fn publish_pin_fps_region(pin: Option<&PinnedPreview>) {
     crate::app::seam::PIN_FPS_REGION.publish(region);
 }
 
-/// Take the published box away, for a pin that is no longer up (see `publish_pin_fps_region`).
+/// Clear `crate::app::seam::PIN_FPS_REGION` (pin ended/stood down; see `publish_pin_fps_region`).
 pub(super) fn clear_pin_fps_region() {
     crate::app::seam::PIN_FPS_REGION.publish(None);
 }
 
-/// Where a pinned sound's card's volume button opens its panel from, in the window's own
-/// coordinates: the card fills the pin's media box and is drawn in the band between the chrome's
-/// (see `pinned_band_rows`), so the box the card lays its row out in is the box the window draws
-/// it at, moved down by the band's own row.
-///
-/// Nothing about the two windows standing in each other's place applies to it — the panel floats
-/// over this app's own card rather than over a player's window, so there is no window to put in
-/// front and no tick to hold off (see `pin_volume_open`).
+/// Test-only helper: popup box for a sound pin's card Volume button
+/// (`pinned_audio_volume_button` -> `pin_chrome::volume_popup_from_button`), window client px.
+/// Production path is `pinned_volume_panel` -> `pinned_volume_button` -> `pinned_audio_volume_button`;
+/// this duplicate keeps the expectation asserted in `tests/pin_cards.rs`.
 #[cfg(test)]
 pub(super) fn pinned_audio_volume_popup(pin: &PinnedPreview) -> Option<pin_chrome::VolumePopup> {
     let (width, _) = pin.window_size();
@@ -888,6 +871,10 @@ pub(super) fn pinned_audio_volume_popup(pin: &PinnedPreview) -> Option<pin_chrom
     ))
 }
 
+/// Sound card's Volume control box in window client px: `audio_preview::control_box` at the card's
+/// drawn options (`pinned_audio_options`), shifted down by the media band top
+/// (`pinned_media_band_rows`); `None` when the pin is not showing an audio card
+/// (`pin_shows_an_audio_card`).
 fn pinned_audio_volume_button(pin: &PinnedPreview) -> Option<RECT> {
     if !pin_shows_an_audio_card(pin) {
         return None;
@@ -895,11 +882,10 @@ fn pinned_audio_volume_button(pin: &PinnedPreview) -> Option<RECT> {
 
     let (top, _) = pinned_media_band_rows(pin);
 
-    // The button's own box, from the card's own arithmetic rather than from anything kept beside
-    // it: a popup hung off a button that has moved is a popup that is not where its button is
-    // (see `audio_preview::control_box`). The button is asked of the options the card is
-    // drawn with rather than of the configuration, so a popup opened after a change to
-    // Audio Scaling hangs off the button as the card drew it (see `pinned_audio_options`).
+    // Recompute from the card's own layout (`audio_preview::control_box`) with the options the
+    // card was drawn with (`pinned_audio_options`, from `pin.audio_scale`), not the current
+    // config: a popup must hang off the button as drawn even after Audio Scaling changed.
+    // Box is card-local + media band top (`pinned_media_band_rows`).
     let button = audio_preview::control_box(
         CardControl::Volume,
         (pin.content.2 - pin.content.0).max(1) as u32,
@@ -914,20 +900,24 @@ fn pinned_audio_volume_button(pin: &PinnedPreview) -> Option<RECT> {
     })
 }
 
-/// Whether the popup's knob is being held.
+/// `PinVolume::dragging` for the installed pin; `false` with no pin or poisoned `PIN_STATE`.
 pub(super) fn pin_volume_dragging() -> bool {
     pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.volume.dragging))
         .unwrap_or(false)
 }
 
-/// A press on a pinned window's volume popup, answering whether it was the popup's: the knob is
-/// taken hold of where the hand landed, which is the level it is drawn at from there.
-///
-/// The panel is the target rather than the groove inside it: a level is aimed at with the whole of
-/// what is drawn, and a hand a few pixels off a six-pixel groove is a hand that meant to move it.
-/// It is asked before anything else the band could be — what is under the popup is the picture it
-/// floats over, and a press there is not a hand on that picture.
+/// Left press on the installed pin's volume popup (`(x, y)` client px): `true` iff
+/// `pinned_volume_geometry()` is `Some` and the point is inside `popup.panel`.
+/// CONTRACT: on hit takes capture, sets `PinVolume::dragging`/`held = Some(popup)`, computes
+/// `level = round(volume_share_at(y, popup.track) * 100)` (`volume_share_at` clamps 0..1), calls
+/// `set_pin_volume(level)` (level updates immediately; live-take players are told via `pending` /
+/// `flush_pin_volume_level`, other routes settle at release), repaints.
+/// WHY panel-wide target: the groove is narrow (`VOLUME_TRACK_WIDTH`, logical px scaled by DPI
+/// and popup scale); a few px off it is still aiming the level.
+/// ORDER: `press_the_pin` calls `a_documents_press`, then `pinned_volume_press`, then
+/// `pinned_press_on`; inside `pinned_press_on` it follows the frame-edge and `pinned_fps_press`
+/// arms. A hit here floats over the media and must not fall through to carry/seek.
 pub(super) unsafe fn pinned_volume_press(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(popup) = pinned_volume_geometry() else {
         return false;
@@ -946,9 +936,11 @@ pub(super) unsafe fn pinned_volume_press(hwnd: HWND, x: i32, y: i32) -> bool {
         pin.volume.dragging = true;
         pin.volume.held = Some(popup);
     });
-    // **The press does nothing to the player.** FFmpeg's player cannot be told a level, so the
-    // player that plays at the new one is begun at the release — one relaunch for the change
-    // (see `settle_pin_volume`), and the film plays on under the hand until then.
+    // No player I/O on the press: `set_pin_volume` updates `PinVolume::level`, marks `pending`
+    // only when `pin_level_is_immediate()` (NativeVideo, engine audio, mpv route, running ffplay
+    // mixer; flushed next tick by `flush_pin_volume_level`) and drops any wheel glide. Other
+    // routes settle at release (`settle_pin_volume`); a held FFmpeg film keeps the level owed to
+    // its next player (`PinLevelSettling::OwedToTheNextPlayer`).
     let level = (pin_chrome::volume_share_at(y, popup.track) * 100.0).round() as u32;
     note_playback_trace!(
         "volume press y {} level {} track {}..{}",
@@ -962,8 +954,10 @@ pub(super) unsafe fn pinned_volume_press(hwnd: HWND, x: i32, y: i32) -> bool {
     true
 }
 
-/// Carry a drag of the volume knob: the knob follows the hand, and the level of a player that can
-/// be told one follows it too (see `set_pin_volume`).
+/// `WM_MOUSEMOVE` while the volume knob is held (`pin_volume_dragging`; `false` otherwise).
+/// CONTRACT: same level math as the press, from the frozen popup (`pinned_volume_geometry` ->
+/// `PinVolume::held`); logs a trace only when `pin_volume_level()` changed; calls `set_pin_volume`
+/// (live-take players follow via `pending`/`flush_pin_volume_level`) and repaints.
 pub(super) unsafe fn pinned_volume_drag(hwnd: HWND, y: i32) -> bool {
     if !pin_volume_dragging() {
         return false;
@@ -981,12 +975,17 @@ pub(super) unsafe fn pinned_volume_drag(hwnd: HWND, y: i32) -> bool {
     true
 }
 
-/// A release on the volume popup: the knob is let go, and the player that takes a level only by
-/// being started at one is settled with it (see `settle_pin_volume`).
+/// Left release on the volume knob: answers whether this arm owned the release.
+/// CONTRACT: clears `PinVolume::dragging`/`held`; remains `false` without touching the pointer
+/// when no drag was held. Held: releases capture via `window`, calls `settle_pin_volume` (flush
+/// pending level, save remembered level, per-kind settle: NativeVideo `video_player::set_volume`,
+/// mpv re-assert, other Video `pin_level_settled_by`, Audio engine or `PIN_AUDIO_VOLUME` next tick)
+/// and repaints. No player relaunch on this path.
 pub(super) unsafe fn pinned_volume_release(hwnd: HWND, window: &dyn PinWindow) -> bool {
     let dragging = {
-        // Declining is free of side effects, for the same reason it is in the transport arm above,
-        // and this arm is asked of every release on a pinned window before any other.
+        // INVARIANT (same as transport arm): declining never touches the pointer; `pinned_release`
+        // asks this arm before the FPS, transport, card and caption arms, which may still own the
+        // press (playlist release and menu hand-off run earlier).
         let Some(mut pinned) = pin_state() else {
             return false;
         };
@@ -1001,23 +1000,24 @@ pub(super) unsafe fn pinned_volume_release(hwnd: HWND, window: &dyn PinWindow) -
     };
 
     if !dragging {
-        // The knob was taken hold of by a press and let go of again by whatever stood between that
-        // press and this release — the swap's own reconcile above all, which drops the drag state
-        // so a dead aim cannot answer (see `reconcile_swap_take_up`). Nothing here is armed, so
-        // there is no capture of this arm's to give back.
+        // Drag state already cleared between press and release (capture lost ->
+        // `pin_capture_lost` clears `volume.dragging`/`held`; `set_pin_volume_open(false)` does
+        // too). Nothing armed here, so no capture for this arm to give back.
         return false;
     }
 
-    // Through the window seam rather than a bare `ReleaseCapture` so a test can stand in the
-    // re-entrancy of `WM_CAPTURECHANGED`; on the machine the two are the same release, the press
-    // having taken the capture.
+    // Release through `PinWindow`, not bare `ReleaseCapture`, so tests can stand in the
+    // `WM_CAPTURECHANGED` re-entrancy; on Win32 `window.release_capture` calls
+    // `pin_geometry.rs::release_pin_capture` (`ReleaseCapture` iff `GetCapture() == hwnd`).
     release_the_pointer(window, hwnd.0 as isize);
     settle_pin_volume();
     render_layered_preview(hwnd);
     true
 }
 
-/// Whether the pointer is on the FPS button of a bar that has one.
+/// Whether `(x, y)` (client px) maps to `TransportPart::Fps` on the installed pin's bar; `false`
+/// when no bar/collapsed or not animated. Ignores `BarShape::wanted` -- `pinned_press_on` uses it
+/// to keep a press on the FPS button from closing the popup.
 pub(super) fn pin_point_is_fps_button(x: i32, y: i32) -> bool {
     pinned_transport_geometry().is_some_and(|bar| {
         y >= bar.top
@@ -1026,21 +1026,23 @@ pub(super) fn pin_point_is_fps_button(x: i32, y: i32) -> bool {
     })
 }
 
-/// The popup a pin's FPS button opens, as the pointer's questions about it need it: where it is,
-/// or nothing while it is not up.
-///
-/// It hangs off the FPS button's own box, the way the volume panel hangs off the volume button's,
-/// and the two are one panel placed from two boxes rather than two panels (see
-/// `pin_chrome::volume_popup_from_button`).
+/// FPS panel box for the installed pin (`pinned_fps_panel(pin)`): `None` only when no pin or
+/// `pinned_fps_button(pin)` is `None` (collapsed or not animated). GOTCHA: `PinFps::open` is not
+/// checked here -- paint gates on `paint.fps.open && fps_popup`, while `pinned_fps_press` /
+/// `pinned_fps_drag` hit-test the box as returned.
+/// XREF: panel placed by `pin_chrome::fps_popup_from_button` (same base panel as
+/// `volume_popup_from_button` plus the FPS readout top inset).
 pub(super) fn pinned_fps_geometry() -> Option<pin_chrome::VolumePopup> {
     let pinned = pin_state()?;
     pinned_fps_panel(pinned.pin()?)
 }
 
-/// Where this pin's FPS button opens its panel from (see `pinned_fps_geometry`).
+/// FPS popup geometry for the pin in hand: the drag-held box while `PinFps::dragging`, else the
+/// panel laid out above `pinned_fps_button` by `pin_chrome::fps_popup_from_button` (see
+/// `pinned_fps_geometry`).
 pub(super) fn pinned_fps_panel(pin: &PinnedPreview) -> Option<pin_chrome::VolumePopup> {
-    // A drag holds the box it began on, for the volume panel's own reason: chrome and card re-lay
-    // out under the hand, and a groove moved would draw the knob away from the pointer.
+    // GOTCHA: while dragging, keep the box the drag began on (`PinFps::held`); a chrome/card
+    // re-layout under the hand would otherwise move the groove out from under the knob.
     if pin.fps.dragging {
         return pin.fps.held;
     }
@@ -1052,7 +1054,9 @@ pub(super) fn pinned_fps_panel(pin: &PinnedPreview) -> Option<pin_chrome::Volume
     ))
 }
 
-/// Where the FPS button is drawn, in the window's own coordinates.
+/// FPS button box in window coordinates, or `None` when collapsed or `!transport_animated`.
+/// UNIT: physical px, window client space; `BarShape` strip layout shifted down by
+/// `strip_top = (height - pinned_transport_height(dpi, true)).max(0)`.
 pub(super) fn pinned_fps_button(pin: &PinnedPreview) -> Option<RECT> {
     if pin.collapsed || !pin.transport_animated {
         return None;
@@ -1066,8 +1070,9 @@ pub(super) fn pinned_fps_button(pin: &PinnedPreview) -> Option<RECT> {
         dpi: pin.dpi,
         interactive: false,
         animated: true,
-        // The pace's button is the bar's far end, which a picture that plays carries beside its
-        // own hold — neither of them the player's (see `BarShape::controllable`).
+        // GOTCHA: `BarShape::layout` reserves the start button for `interactive || controllable`;
+        // an animated pin's hold is `transport_controllable`, so pass it or this fps box drifts
+        // from the painted bar (`TransportState::controllable`).
         controllable: pin.transport_controllable,
         clock: pin_chrome::clock_width(pin_duration(&pin.transport), pin.dpi),
     }
@@ -1080,21 +1085,20 @@ pub(super) fn pinned_fps_button(pin: &PinnedPreview) -> Option<RECT> {
     })
 }
 
-/// Whether the FPS knob is being held.
+/// Whether the FPS knob drag is held; `false` with no pin or a poisoned lock.
 pub(super) fn pin_fps_dragging() -> bool {
     pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.fps.dragging))
         .unwrap_or(false)
 }
 
-/// Take the pace back to the file's own: what a double-click on the pace's slider does.
+/// Reset the pinned picture's pace to the file's own (`PinFps::detected`): the second press of a
+/// double-click on the pace slider (`pinned_fps_press`).
 ///
-/// A pace a hand set is a pace a second press takes back to the file's — the zero of this slider is
-/// the file rather than a level of nothing, so a reset is `wanted` cleared to `None` and the pace the
-/// pin opened at standing again (see `PinFps::detected`). The picture is rebased onto the clock here
-/// rather than left where it stood, because a drag or a wheel long enough to move the pace a long way
-/// would otherwise have the loop catch up a stretch of frames in one tick. The panel stays up: the
-/// press was on it, and what it says next is the file's own pace.
+/// Clears `PinFps::wanted` and `PinFps::target` to `None`, re-bases `PinFps::applied` on `pace()`
+/// in wheel units, clears `AnimationPlayback::wanted` and sets `media.last_frame_time` to now to
+/// rebase the frame clock (a long drag/wheel would otherwise make the loop catch up a burst of
+/// frames in one tick). `PinFps::open` is untouched: the panel stays up.
 pub(super) unsafe fn reset_pin_fps(hwnd: HWND) {
     let mut pace = None;
     with_pin(|pin| {
@@ -1118,13 +1122,13 @@ pub(super) unsafe fn reset_pin_fps(hwnd: HWND) {
     render_layered_preview(hwnd);
 }
 
-/// A press on a pin's FPS popup: the knob is taken hold where the hand landed, and the pace is
-/// drawn there.
+/// Left press on the FPS popup: hit-tests `popup.panel`; a pair (`double_click`) resets the pace via
+/// `reset_pin_fps` (no capture, no drag); otherwise captures, sets `PinFps::dragging` and
+/// `PinFps::held`, and applies
+/// `set_pin_fps(pin_chrome::fps_at(y, popup.track, current_animated_fps_max()))`.
 ///
-/// A press that is the second of a pair is the slider being put back to the file's own pace rather
-/// than a pace being set from the row it landed on (see `reset_pin_fps`). `double_click` is the
-/// caller's answer rather than this arm's own, because asking again would remember the press twice
-/// and there would never be a pair (see `pinned_press_on`).
+/// CONTRACT: `double_click` is the caller's `pin_double_click_press` answer; asking again here would
+/// overwrite `PinnedPreview::last_press` and no pair could ever form (see `pinned_press_on`).
 pub(super) unsafe fn pinned_fps_press(hwnd: HWND, x: i32, y: i32, double_click: bool) -> bool {
     let Some(popup) = pinned_fps_geometry() else {
         return false;
@@ -1153,7 +1157,9 @@ pub(super) unsafe fn pinned_fps_press(hwnd: HWND, x: i32, y: i32, double_click: 
     true
 }
 
-/// Carry a drag of the FPS knob: the knob follows the hand, and the picture's pace follows it.
+/// Carry a drag of the FPS knob: declines unless `pin_fps_dragging` holds; UNIT: pace from
+/// `pin_chrome::fps_at(y, popup.track, current_animated_fps_max())` (1..=max, bottom 1, top max),
+/// applied through `set_pin_fps`; trace logged only when the pace changed.
 pub(super) unsafe fn pinned_fps_drag(hwnd: HWND, y: i32) -> bool {
     if !pin_fps_dragging() {
         return false;
@@ -1170,7 +1176,9 @@ pub(super) unsafe fn pinned_fps_drag(hwnd: HWND, y: i32) -> bool {
     true
 }
 
-/// A release on a pin's FPS popup: the knob is let go, and the pace it was left at stands.
+/// Release on the FPS popup: clears `PinFps::dragging`/`PinFps::held` and gives the pointer back
+/// through `window`; declines without touching the pointer unless a drag was held. No settle: the
+/// pace was applied live by `set_pin_fps`.
 pub(super) unsafe fn pinned_fps_release(hwnd: HWND, window: &dyn PinWindow) -> bool {
     let dragging = {
         let Some(mut pinned) = pin_state() else {
@@ -1193,16 +1201,16 @@ pub(super) unsafe fn pinned_fps_release(hwnd: HWND, window: &dyn PinWindow) -> b
     true
 }
 
-/// Put the pace a hand asked for onto the picture on screen, and onto the frames it is to play from
-/// here: the delays the file's own frames wait are scaled by the pace asked for against the pace the
-/// file keeps, so that the relationship between them stays where its author put it (see
-/// `AnimationPlayback::delay_scale`).
+/// Put a hand-asked pace onto the pin and the picture: clamps to `1..=current_animated_fps_max()`,
+/// sets `PinFps::wanted = Some(pace)`, clears `PinFps::target` (no wheel glide) and re-bases
+/// `PinFps::applied` in wheel units; for an animation also sets `AnimationPlayback::wanted` so frame
+/// delays scale by `detected / wanted` (see `AnimationPlayback::delay_scale`).
 pub(super) fn set_pin_fps(pace: u32) {
     let pace = pace.clamp(1, current_animated_fps_max());
     with_pin(|pin| {
         pin.fps.wanted = Some(pace);
-        // A drag or a tray row is a pace in hand: it is played at once, and no glide left over from
-        // a wheel notch before it is carried on with (see `ramp_pin_fps`).
+        // A press or drag is a pace in hand: played at once, no wheel glide left over (`target`
+        // cleared, `applied` re-based in wheel units; see `ramp_pin_fps`, `fps_wheel_base_units`).
         pin.fps.target = None;
         pin.fps.applied = i64::from(pace) * WHEEL_FPS_UNITS_PER_FRAME;
     });
@@ -1215,7 +1223,8 @@ pub(super) fn set_pin_fps(pace: u32) {
     }
 }
 
-/// Open the FPS popup, or put it away: what a click on the FPS button does.
+/// Toggle the FPS popup (`PinFps::open`; read as `false` with no pin) through `set_pin_fps_open`;
+/// called from the FPS button's release arm (`pinned_transport_release`).
 pub(super) unsafe fn toggle_pin_fps(hwnd: HWND) {
     let open = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.fps.open))
@@ -1223,8 +1232,8 @@ pub(super) unsafe fn toggle_pin_fps(hwnd: HWND) {
     set_pin_fps_open(hwnd, !open);
 }
 
-/// Put the FPS popup away, answering whether it was open — which is whether the window owes a
-/// repaint for it.
+/// Close the FPS popup (`PinFps::open = false`, clears `dragging`/`held`); returns whether it was
+/// open, which is whether the caller owes a repaint (see `pinned_press_on`).
 pub(super) fn close_pin_fps() -> bool {
     let mut closed = false;
     if let Some(mut pinned) = pin_state() {
@@ -1255,8 +1264,9 @@ unsafe fn set_pin_fps_open(hwnd: HWND, open: bool) {
             pin.fps.dragging = false;
             pin.fps.held = None;
         }
-        // The hook reads the published box rather than this lock, so the panel's own box has to be
-        // out before the next notch arrives (see `publish_pin_fps_region`).
+        // WHY: the wheel hook reads `PIN_FPS_REGION` without this lock, so publish the panel's box
+        // while the pin is still held and before the next notch can arrive (see
+        // `publish_pin_fps_region`).
         publish_pin_fps_region(Some(pin));
     }
 
@@ -1266,18 +1276,16 @@ unsafe fn set_pin_fps_open(hwnd: HWND, open: bool) {
     render_layered_preview(hwnd);
 }
 
-/// Open the volume popup, or put it away: what a click on the volume button does.
+/// Toggle the volume popup (`PinVolume::open`; read as `false` with no pin) through
+/// `set_pin_volume_open`; called from the volume button's release arms (`pinned_transport_release`,
+/// `pinned_audio_control_release`).
 ///
-/// Opening it puts the pin's window above the player's, because what the panel floats over is the
-/// media — and the media of a video FFmpeg plays is a window of somebody else's standing in that
-/// band, asserted over this one. The tick that keeps that window in front of Explorer is held off
-/// while the popup is open (`pin_volume_open`), which is the whole of what the two windows owe each
-/// other; nothing has to be done when it closes, since the pin's window is transparent wherever it
-/// is not painting and the player is in front of it again on the tick.
-///
-/// For a sound the panel floats over this app's own card instead, so raising the window is
-/// harmless rather than necessary — which is why this function asks nothing about the kind (see
-/// `pinned_audio_volume_popup`).
+/// WHY raising: the panel floats over the media, and an FFmpeg-played video is another window
+/// asserted over the pin's band, so opening raises the pin (`raise_pinned_window`). While the popup
+/// is open the tick's player raise is held off (`pin_volume_open`); closing needs nothing, since the
+/// pin's window is transparent where it paints nothing and the next tick puts the player in front
+/// again. For a sound the panel floats over this app's own card, so raising is harmless rather than
+/// necessary — hence no kind check here (see `pinned_volume_panel`).
 pub(super) unsafe fn toggle_pin_volume(hwnd: HWND) {
     let open = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.volume.open))
@@ -1285,16 +1293,14 @@ pub(super) unsafe fn toggle_pin_volume(hwnd: HWND) {
     set_pin_volume_open(hwnd, !open);
 }
 
-/// Open the FPS popup where it is not already open: what a wheel notch over the FPS button does
-/// before it moves the pace, so the slider it is turning is the one the user sees (see
-/// `take_pin_fps_delta`).
+/// Open the FPS popup if not already open: what a wheel notch over the FPS button does before the
+/// pace moves, so the slider being turned is on screen (see `take_pin_fps_delta`).
 pub(super) unsafe fn open_pin_fps(hwnd: HWND) {
     set_pin_fps_open(hwnd, true);
 }
 
-/// Open the volume popup where it is not already open: what a wheel notch over the volume button
-/// does before it moves the level, so the slider it is turning is the one the user sees (see
-/// `take_pin_volume_delta`).
+/// Open the volume popup if not already open: what a wheel notch over the volume button does
+/// before the level moves, so the slider being turned is on screen (see `take_pin_volume_delta`).
 pub(super) unsafe fn open_pin_volume(hwnd: HWND) {
     set_pin_volume_open(hwnd, true);
 }
@@ -1316,8 +1322,9 @@ unsafe fn set_pin_volume_open(hwnd: HWND, open: bool) {
             pin.volume.dragging = false;
             pin.volume.held = None;
         }
-        // The hook reads the published box rather than this lock, so the panel's own box has to be
-        // out before the next notch arrives (see `publish_pin_volume_region`).
+        // WHY: the wheel hook reads `PIN_VOLUME_REGION` without this lock, so publish the panel's box
+        // while the pin is still held and before the next notch can arrive (see
+        // `publish_pin_volume_region`).
         publish_pin_volume_region(Some(pin));
     }
 
@@ -1325,23 +1332,22 @@ unsafe fn set_pin_volume_open(hwnd: HWND, open: bool) {
         raise_pinned_window(hwnd);
     }
 
-    // A sound's card is a media frame and its volume button is one of the card's own pixels: the
-    // card has to be painted again for a popup opening or closing to be seen at all, and
-    // repainting the window alone would redraw the old card (see `set_pin_volume`).
+    // GOTCHA: a sound's card is a media frame, not chrome — its volume button is a card pixel, so a
+    // popup open/close only shows if `AUDIO_CARD_DIRTY` makes the card repaint; repainting the window
+    // alone would redraw the cached card with the old button (see `set_pin_volume`).
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
     render_layered_preview(hwnd);
 }
 
-/// Put the pin's window above the window standing in its media band, without taking the focus and
-/// without moving anything: the order the tick keeps for the player, asked the other way round for
-/// as long as a volume popup is open.
+/// Raise the pin above the player window standing in its media band, without activation and
+/// without moving it: the tick's player order asked the other way round while a popup is open.
 ///
-/// **A pin that does not hold the front is not raised at all.** It holds no band there, and one
-/// put over every other window on the machine the moment its chrome came up — or its volume panel,
-/// or the film beneath it was placed — is a window in front of whatever the user is working in
-/// without having been asked to be. What the chrome and the panel are owed is the film's place, and
-/// the film is moved instead: put directly below the pin it is out of the way of both, and the pair
-/// keeps the place the user's own clicks gave it (see `put_player_under_the_pin`).
+/// CONTRACT: a pin that does not hold the front (`pin_holds_the_front`) is never raised — it holds
+/// no topmost band, and raising it would put it over whatever the user is working in; instead
+/// `put_player_under_the_pin` moves the film directly below it and the pair keeps the place the
+/// user's clicks gave it. Otherwise places the pair topmost through
+/// `pin_film_host::place_the_pin_in_the_band(hwnd, HWND_TOPMOST)` and re-asserts `hwnd`'s remembered
+/// box with `SWP_NOZORDER | SWP_NOACTIVATE`.
 pub(super) unsafe fn raise_pinned_window(hwnd: HWND) {
     if !pin_holds_the_front() {
         put_player_under_the_pin();
@@ -1349,10 +1355,10 @@ pub(super) unsafe fn raise_pinned_window(hwnd: HWND) {
     }
 
     if let Some((window, width, height)) = pinned_window_box() {
-        // The pair's band, then the chrome's own box: a film's host that owns the chrome takes the
-        // band and Windows puts the chrome in it, so the picture is raised with the chrome rather than
-        // left under the program the chrome was raised over (see
-        // `pin_film_host::place_the_pin_in_the_band`).
+        // ORDER: place the pair (a film host that owns the chrome, then the pin) in the topmost band
+        // first so the picture is raised with the chrome; then re-assert `hwnd`'s box without a
+        // z-order change (`SWP_NOZORDER | SWP_NOACTIVATE`). See
+        // `pin_film_host::place_the_pin_in_the_band`.
         pin_film_host::place_the_pin_in_the_band(hwnd, HWND_TOPMOST);
         let _ = SetWindowPos(
             hwnd,
@@ -1366,19 +1372,18 @@ pub(super) unsafe fn raise_pinned_window(hwnd: HWND) {
     }
 }
 
-/// Whether a press on a pinned window is the second of a double-click, remembering it as the one
-/// the press after it is read against.
+/// Whether a press on a pinned window is the second of a double-click; records every press in
+/// `PinnedPreview::last_press` for the next press to be read against.
 ///
-/// A double-click is two presses inside the time Windows reads one in and inside the box it lets
-/// the pointer wander in between them, and both of those are the machine's own answers rather than
-/// numbers chosen here — the same measures Windows itself would have counted on a window whose
-/// class had asked to be sent double-click messages (see `within_double_click`). The class has
-/// not, and cannot: that style takes the second `WM_LBUTTONDOWN` of every double press away, and a
-/// double press on a caption button is two commands on purpose (see `PinnedPreview::last_press`).
+/// A pair is two presses within Windows' own time and pointer-wander box, read live from the mouse
+/// settings (see `within_double_click`), because the pin's window class lacks `CS_DBLCLKS` and
+/// cannot gain it: that style swallows the second `WM_LBUTTONDOWN` of every double press, and two
+/// presses on a caption button must stay two commands (see `PinnedPreview::last_press`).
 ///
-/// Every press is remembered, wherever on the window it landed, and only the arms that would carry
-/// the window ask the answer: two presses of a caption button are two commands, and a pair of them
-/// there is not a request to move anything (see `press_carries_the_pin`).
+/// GOTCHA: only a press that reaches `pinned_press_on` is recorded — an `a_documents_press` or
+/// `pinned_volume_press` answer in `press_the_pin` skips it. `double_click` is then passed to
+/// `pinned_fps_press`, `pin_playlist::press` and the content arm; caption buttons and the other
+/// arms ignore it so two clicks stay two commands.
 pub(super) fn pin_double_click_press(x: i32, y: i32) -> bool {
     let now = Instant::now();
 
@@ -1397,14 +1402,13 @@ pub(super) fn pin_double_click_press(x: i32, y: i32) -> bool {
     double
 }
 
-/// Whether two presses of one window are one double-click, by the machine's own rule: the second
-/// inside the time Windows reads a double-click in, and inside the rectangle it lets the pointer
-/// wander in between the two — a rectangle read as its reach from the first press, which is half of
-/// what `GetSystemMetrics` answers with.
+/// Windows' own double-click rule for two presses: `now - then <= GetDoubleClickTime()` and
+/// `|point - at| <= SM_CXDOUBLECLK / 2` / `SM_CYDOUBLECLK / 2` per axis.
 ///
-/// Both are read from the mouse settings rather than written down here, because a hand that
-/// double-clicks a pin is the same hand double-clicking a folder in the listing behind it, and the
-/// two gestures have to mean the same thing to it.
+/// UNIT: time ms; `at`/`point` in the same px space; both limits read live from the mouse settings
+/// so a pin double-click means what an Explorer one behind it means. Callers:
+/// `pin_double_click_press`, `text_selection::begin_text_selection`,
+/// `text_find::press_the_field`.
 pub(super) fn within_double_click(
     then: Instant,
     at: (i32, i32),
@@ -1423,21 +1427,17 @@ pub(super) fn within_double_click(
         && (point.1 - at.1).abs() <= reach_y
 }
 
-/// What a press on the media does when the picture it shows is bigger than the window it is in: takes
-/// the pointer for the picture rather than for the window, answering whether there was one to take.
+/// Left press on the media when the wheel has a picture inside its window: takes the pointer for a
+/// pan of the picture rather than a move of the window; `true` iff a pan was begun.
 ///
-/// Whether there is one is the wheel's own view and nothing else: a picture that fills its window has
-/// nowhere to be carried, so a press on one is the window's own handle exactly as it has always been
-/// (see `PinZoom::picture_box` and `press_carries_the_pin`).
+/// CONTRACT: qualifies only when the pin has a `PinZoom` whose `PinZoom::picture_box(size)` differs
+/// from the whole client box `(0, 0, size.0, size.1)` — a picture that fills its window has nowhere
+/// to be carried, so the press stays the window's handle (see `press_carries_the_pin`). Pan is read
+/// here as the drag's `from`, not accumulated in `begin_pin_drag`: measuring from where the hand
+/// took hold is the same answer however many moves it is asked in.
 ///
-/// The pan is read out of the pin here and not into the drag by `begin_pin_drag`, because it is the
-/// place the drag is measured *from* rather than anything the window is asked: a drag that added the
-/// pointer's travel to the pan as it went would be a drag that accumulated its own rounding, and one
-/// measured from where the hand took hold is the same answer however many moves it is asked in.
-///
-/// It is behind `PinWindow` for the same reason `begin_pin_drag` is: what decides *whether* there is
-/// a pan to begin with is a question about the pin, and the pointer it is then taken with is the
-/// machine's — so the decision is the half a test can stand a window in front of.
+/// WHY `PinWindow`: the decision is the pin's, the pointer and capture are the machine's, so a test
+/// can stand a recorder behind the trait (same reason as `begin_pin_drag`).
 pub(super) fn begin_pin_pan(hwnd: HWND, window: &dyn PinWindow) -> bool {
     let pan = pin_state().and_then(|pinned| {
         let pin = pinned.pin()?;
@@ -1455,20 +1455,22 @@ pub(super) fn begin_pin_pan(hwnd: HWND, window: &dyn PinWindow) -> bool {
     true
 }
 
-/// What a press that would carry the window does: the drag the hand asked for — or, where the
-/// press is the second of a double-click and the configuration asks for it, the window put in the
-/// middle of the screen it stands on, with no drag begun and nothing carried. A pair asks the loop
-/// for the window's size back first wherever the configuration has that too, and is the move alone
-/// where it has not (see `reset_pinned_size` and `centre_pinned_window`).
+/// Left press that would carry the pin: begins a `PinDragAction::Move` drag, or — when the press is
+/// the second of a pair and `pin_double_click_center` is on — puts the pin in the middle of its
+/// screen with no drag begun and no capture taken.
 ///
-/// Nothing is taken hold of for a pair: the first press of the two was a drag the hand let go of
-/// where it began, and a window moved out from under a press still holding the pointer would have
-/// the next pointer move carry it back to where the first one started.
+/// CONTRACT: pair handling is `ask_pin(PinCommand::ResetSize)` when `pin_double_click_reset_size`
+/// is on (the loop runs `reset_pinned_size`, which resets size and centres), else
+/// `centre_pinned_window` directly (centres only). `pin_double_click_center` gates both;
+/// `pin_double_click_reset_size` is read only inside it. Nothing is taken hold of for a pair: the
+/// first press's drag was released where it began, and a drag begun here would let the next move
+/// carry the window back there.
 unsafe fn press_carries_the_pin(hwnd: HWND, double_click: bool, window: &dyn PinWindow) {
     if double_click && pin_double_click_center() {
-        // A size is what a media is laid out at rather than a place it is carried to, so the reset
-        // is asked for on the loop's own road — the one the maximize button asks its box on, where
-        // the file is measured off the pin's lock and the box is decided (see `reset_pinned_size`).
+        // WHY: a size is what the media is laid out at, not a place it is carried to, so the reset
+        // goes through the loop — `reset_pinned_size` reads the pin's facts, measures the file off
+        // the pin lock and decides the box, then answers `PreviewMessage::PinBox`, the same road the
+        // maximize command asks its box on.
         if pin_double_click_reset_size() {
             ask_pin(PinCommand::ResetSize);
             return;
@@ -1481,54 +1483,55 @@ unsafe fn press_carries_the_pin(hwnd: HWND, double_click: bool, window: &dyn Pin
     begin_pin_drag(hwnd, window, PinDragAction::Move, true);
 }
 
-/// A press on a pinned window, answering whether it was the pin's to act on.
+/// Left press on the pin's own window, answering whether it was the pin's to act on: dispatch in
+/// hit-test order, first match wins.
 ///
-/// Four things a press can be, in the order a hand finds them: an edge of the window, which begins
-/// a resize, one of the caption's buttons, the rest of the caption — which is a title bar, and
-/// beginning a move is what a title bar does — and the media itself, which moves the window under
-/// a hand that drags it. What is inside the media is left to the media: a text preview's scrollbar
-/// and its selection are the pointer's own, and a press on either is not a move.
+/// ORDER: `pin_double_click_press` records the press and yields `double_click`;
+/// `pinned_caption_geometry` (`None` when no pin or collapsed -> `false`); on a framed window the
+/// frame edge (`pin_resize_edge` over live `pin_film_thumbnail::client_size(hwnd)`, falling back to
+/// `PinnedPreview::resize_edge` -> `PinDragAction::Resize`); `pinned_fps_press`; then
+/// `pinned_volume_press`; close either popup on a press not on its button; `pinned_menu_press` in
+/// screen space (`client_to_screen`), which consumes every press while a menu is up and closes it
+/// outside the panel; `pin_playlist::press`, then `pin_playlist::blur_the_search` on any later
+/// press; the caption band `y < caption.height` (`text_caret::unfocus_page`, then
+/// `caption_button_at` when `caption.wanted` arms `pin.pressed` + capture, else
+/// `press_carries_the_pin`); `pinned_transport_press`; `pinned_audio_control_press`;
+/// `f3d_player::press_the_models_band`; and finally, only when `pinned_content_is_the_pins`
+/// (`false` for text pages, whose selection and scrollbar belong to the window procedure),
+/// `begin_pin_pan` unless `double_click` and then `press_carries_the_pin`.
 ///
-/// The frame is asked about before the caption, which is the order Windows itself has and the
-/// order the two are drawn in: the band along the top of a window is over the strip the caption is
-/// painted in, so a caption asked about first swallows the top edge and the two corners at the top
-/// of the window — three of the eight places a window can be resized from, and the three a hand
-/// reaches for on a window it wants wider. What the caption keeps is everything outside the band,
-/// which is where its buttons are: a corner's share of a button is a resize, and the rest of it is
-/// the button, exactly as it is on a window whose frame the system draws.
+/// GOTCHA: edge-before-popup holds inside this function only; `press_the_pin` (the window-proc
+/// entry) tests `a_documents_press`, then `pinned_volume_press`, before calling this, so via the
+/// window a document box or the volume panel wins over the edge. Direct callers (`pinned_press`
+/// tests) see the edge-first order.
 ///
-/// **The window is a parameter rather than a fact of the module**, because the two things a press asks
-/// of one — where the pointer is, and the capture the drag takes — are the half a test stands a
-/// recorder in front of (see `PinWindow`). Nothing else about the press is the window's: what a point
-/// means is the pin's.
+/// CONTRACT: `window: &dyn PinWindow` supplies the pointer, live box and capture so a test can
+/// stand a recorder behind it; everything else the press means is the pin's.
 pub(super) unsafe fn pinned_press_on(hwnd: HWND, x: i32, y: i32, window: &dyn PinWindow) -> bool {
-    // Whether this press is the second of a pair, asked before any of the arms below so that one
-    // answer serves the whole window: what a pair means is the window put in the middle of its
-    // screen, and the two arms it is put to are the two a press carries the window from (see
-    // `pin_double_click_press`).
+    // ORDER: asked before any arm so one answer (`double_click`) serves the whole press; consumed by
+    // `pinned_fps_press`, `pin_playlist::press` and the content arm (see `pin_double_click_press`).
     let double_click = pin_double_click_press(x, y);
 
-    // **An edge of the window is the window's before any panel floating over it**, since a panel is
-    // not a frame and a press in the frame's band is the only place a resize can begin. A panel hung
-    // off a bar reaches toward the window's right and bottom edges, and a press in that band taken by
-    // the panel is a window that cannot be resized from two of its four sides while the panel is up.
+    // ORDER (within this function): frame edge first, before panels floating over it — a panel is not
+    // a frame, and the frame band is the only place a resize can begin; popups reach toward the right
+    // and bottom edges, and a press in that band taken by a panel leaves those two sides unresizable.
+    // GOTCHA: `press_the_pin` asks `pinned_volume_press` before calling this function, so via the
+    // window procedure the volume panel can win over the edge; only direct callers see edge-first.
     //
-    // A pair on an edge belongs to the window's own road, as it always has: what a pair means is
-    // settled by the arms a press carries the window from (see `press_carries_the_pin`), which the
-    // `!double_click` below is what keeps the pan from taking the first press of.
+    // A pair on an edge still begins a resize: `double_click` is not consulted here; only the content
+    // arm's `!double_click` routes a pair to `press_carries_the_pin` instead of `begin_pin_pan`.
     let Some(caption) = pinned_caption_geometry() else {
         return false;
     };
     let framed = caption.frame != PinFrame::None;
 
     if framed {
-        // **The edge is found on the window that is really there**, whose client box is read live
-        // where one can be read — the same lesson `begin_pin_drag` is written on, and the one the
-        // pointer's own shape is read by: a window a maximize, a display change or a swap's held box
-        // has left a different size than the pin remembers is a window whose whole middle is an edge
-        // of the remembered box, so a press meant to carry the window resized it instead. The
-        // remembered box is the answer where no client box can be read, which is what a test's pin
-        // is (see `pinned_press_on` and `pin_resize_edge`).
+        // GOTCHA: resolve the edge against the live client box (`pin_film_thumbnail::client_size`),
+        // not `PinnedPreview::window_size` — after a maximize, display change or swap-held box the
+        // remembered box can differ, making the middle of the real window an edge of the remembered
+        // one and turning a carry press into a resize (same lesson as `begin_pin_drag`'s live
+        // `window_box`). Fall back to `PinnedPreview::resize_edge` (remembered size) only when no
+        // client box can be read (a test's fake window); see `pin_resize_edge`.
         let edge = pin_state().and_then(|pinned| {
             let pin = pinned.pin()?;
             let live = unsafe { pin_film_thumbnail::client_size(hwnd) };
@@ -1543,10 +1546,11 @@ pub(super) unsafe fn pinned_press_on(hwnd: HWND, x: i32, y: i32, window: &dyn Pi
         }
     }
 
-    // A panel the pace is being set on floats over the media the press would otherwise be aimed at,
-    // so it is answered before the bands and the corners are (see `pinned_fps_press`). The level's
-    // panel is the same answer one control along, and it is answered here rather than by
-    // `press_the_pin` so that a panel over an edge is still the edge's (see `pinned_volume_press`).
+    // Popups float over the media and are answered before the caption/transport/card arms: the FPS
+    // panel here (`pinned_fps_press`), then the volume panel (`pinned_volume_press`).
+    // GOTCHA: `press_the_pin` also calls `pinned_volume_press` before this function, so on the
+    // window path the volume panel (and a document box) beats the frame edge; this call is what
+    // serves direct callers (`pinned_press` tests).
     if pinned_fps_press(hwnd, x, y, double_click) {
         return true;
     }
@@ -1554,13 +1558,11 @@ pub(super) unsafe fn pinned_press_on(hwnd: HWND, x: i32, y: i32, window: &dyn Pi
         return true;
     }
 
-    // Anything but the volume button itself puts its popup away: the panel floats over the media,
-    // and a hand that has come for the picture, the title bar or an edge is not a hand on the
-    // level. The button is left out because a click on it is what puts the popup away — closing it
-    // here would have the release open it straight back up (see `pinned_transport_release`).
-    // Both panels are put away by a press anywhere but the two buttons they came out of, since
-    // either floats over the media a press is usually aimed at (see `pin_point_is_volume_button`
-    // and `pin_point_is_fps_button`).
+    // Close each popup on any press except its own button: the panel floats over the media and a
+    // hand on the picture/title bar/edge is not on the level. The button is excluded because a
+    // click on it is what toggles the popup — closing here would make the release reopen it at once
+    // (`pinned_transport_release` volume/fps arms). See `pin_point_is_volume_button`,
+    // `pin_point_is_fps_button`.
     if !pin_point_is_volume_button(x, y) && close_pin_volume() {
         render_layered_preview(hwnd);
     }
@@ -1568,53 +1570,45 @@ pub(super) unsafe fn pinned_press_on(hwnd: HWND, x: i32, y: i32, window: &dyn Pi
         render_layered_preview(hwnd);
     }
 
-    // The window's own menu, while its panel is up, and before the bands and the edges it is
-    // drawn over: a panel that reaches across the caption or the transport bar is a panel whose
-    // rows have to be answerable there too, and one asked about after them would be a row the
-    // chrome swallowed for a drag or a seek. A press the panel holds no row at is a press that has
-    // left the menu, which puts it away (see `pinned_menu_press`).
-    //
-    // It is answered on the screen rather than in the window's own coordinates, because that is
-    // where the panel is drawn: in a window of its own over the screen (see `pin_menu_window`).
+    // Menu while its panel is up: asked after the frame-edge/popup arms and before the caption,
+    // transport and card arms — rows over the caption or bar must be answerable there, not swallowed
+    // for a drag or a seek. Returns `true` for every press while the menu is up; a press outside the
+    // panel closes it (see `pinned_menu_press`).
+    // UNIT: screen coords (`client_to_screen`), because the panel is drawn in a window of its own
+    // over the screen (see `pin_menu_window`).
     let (menu_x, menu_y) = client_to_screen(hwnd, x, y);
     if pinned_menu_press(hwnd, menu_x, menu_y) {
         return true;
     }
 
-    // **And then the playlist band, before anything the card itself owns.** The band is the pin's own
-    // rows and none of it is the card's: a press on one picks it, a second press shows the file it is,
-    // and a press on either of the window's edges is the band's height being dragged. Asked after the
-    // card's arms instead, every one of those presses was a press on a card that has no rows down
-    // there — a band nothing could be clicked in, and nothing double-clicked either (see
-    // `pin_playlist::press`).
+    // ORDER: the playlist band is asked before anything the card owns. The band is the pin's own
+    // rows, not the card's: a press picks a row, a second press shows that file, and a press on a
+    // band edge drags the band's height. Asked after the card arms, every one of those presses would
+    // be a press on the card with no rows there (see `pin_playlist::press`).
     if pin_playlist::press(hwnd, x, y, double_click) {
         return true;
     }
 
-    // **A press the band did not take is the hand leaving its search field.** The block above answers a
-    // press on the band itself, and a press anywhere else on the pin is a caret moving out of the field
-    // — the query it typed stays applied, because the list under the press is the list it asked for (see
-    // `pin_playlist::blur_the_search`).
+    // A press the band did not take leaves the search field focused: `blur_the_search` drops the
+    // caret, keeping the typed query applied because the list under the press is the one it asked
+    // for (`pin_playlist::blur_the_search`). Does not consume the press.
     if pin_playlist::search_has_focus() {
         pin_playlist::blur_the_search();
         render_layered_preview(hwnd);
     }
 
-    // The window's own edge was asked about at the top of this function, before any panel floating
-    // over it, so a press in the frame's band has already begun its resize and is not asked again
-    // here (see the edge arm above and `pinned_caption_geometry`).
+    // NOTE: on a framed pin the edge arm above already answered any press in the frame band (a
+    // resize), so reaching here means the press is inside the frame; `pinned_caption_geometry`
+    // guarantees a caption height and `caption.wanted` gates the button hit test below.
     if y < caption.height {
-        // A press on the caption is the page letting go of the reader's focus: its walk, its buttons
-        // and the empty drag area alike, which is the whole of the scope the user chose for this. Every
-        // other place on the pin — an edge above this arm, the transport bar, the find bar, the
-        // scrollbar, the menu, the wheel — leaves the page focused (see `text_caret::page_has_focus`).
+        // CONTRACT: any press in the caption band (`y < caption.height`) drops text-page focus
+        // (`text_caret::unfocus_page`) — walk, buttons and empty drag area alike; caret/selection
+        // position is kept (see `text_caret::page_has_focus`). No other arm on the pin calls it.
         text_caret::unfocus_page();
 
-        // The buttons are drawn over the picture only while the chrome is there to be used: with
-        // it gone, the strip across the top of a pinned picture is the picture, and a press on it
-        // is the handle every other part of the media is (see `PinChrome`). A kind with no caption
-        // has no strip at all, so nothing is answered from here and every press below it is the
-        // card's own (see `pinned_caption_height`).
+        // GOTCHA: `caption.wanted` is false while the chrome is hidden — the top strip is then the
+        // picture, so a press there falls through to `press_carries_the_pin`. A kind with no caption
+        // (`caption.height == 0`, see `pinned_caption_height`) never enters this arm.
         if caption.wanted {
             let button = caption_button_at(x, y, &caption);
             if let Some(button) = button {
@@ -1633,32 +1627,31 @@ pub(super) unsafe fn pinned_press_on(hwnd: HWND, x: i32, y: i32, window: &dyn Pi
         return true;
     }
 
-    // The transport bar, which is the strip along the bottom of a kind that plays.
+    // Transport bar arm: the strip along the bottom of a kind that plays (see
+    // `pinned_transport_press`).
     if pinned_transport_press(hwnd, x, y) {
         return true;
     }
 
-    // And then the four controls a sound's card carries, which are drawn on the card rather than in
-    // a strip of their own, and so are asked of before the media becomes a handle for moving the
-    // window: a button is a button, and a hand on the rest of the card is still a hand carrying the
-    // window (see `pinned_audio_control_press`).
+    // Sound card controls (window buttons, row buttons and seek band; see
+    // `pinned_audio_control_press`): drawn on the card rather than a strip, asked before the media
+    // becomes a move handle — a hand on the rest of the card still carries the window.
     if pinned_audio_control_press(hwnd, x, y) {
         return true;
     }
 
-    // **A model's band is the scene's and never the window's**: a press there turns the model rather
-    // than carrying the pin, and it is asked last because the chrome's own rows above it are the pin's
+    // GOTCHA: a model's band belongs to the scene, never the window — a press there turns the model
+    // instead of carrying the pin; asked after the chrome arms because chrome rows belong to the pin
     // (see `f3d_player::press_the_models_band`).
     if f3d_player::press_the_models_band(hwnd, x, y) {
         return true;
     }
 
     if pinned_content_is_the_pins() {
-        // A picture the wheel has taken inside its window is carried by the hand rather than the
-        // window: the press that would move the window moves what is inside it instead. A pair of
-        // presses is left to the window's own road whatever the picture is doing — a double-click is
-        // what puts a window in the middle of its screen, and a pan begun under it would be the first
-        // press of the pair taken from the second (see `press_carries_the_pin`).
+        // A zoomed picture (box != client box) is carried by the hand, not the window: the press
+        // moves the picture instead. GOTCHA: a pair is always routed to `press_carries_the_pin`
+        // (`!double_click` skips `begin_pin_pan`) so the second press still centres/resets the window
+        // instead of starting a pan.
         if !double_click && begin_pin_pan(hwnd, window) {
             return true;
         }
@@ -1670,34 +1663,30 @@ pub(super) unsafe fn pinned_press_on(hwnd: HWND, x: i32, y: i32, window: &dyn Pi
     false
 }
 
-/// The press on this app's own window, for the tests that ask what a point of the pin means rather
-/// than what a window was asked to do (see `pinned_press_on`).
+/// Test wrapper around `pinned_press_on` with `Win32PinWindow`: asks what a point of the pin means
+/// without `press_the_pin`'s `a_documents_press`, `pinned_volume_press` or `pin_take_focus` gates.
 #[cfg(test)]
 pub(super) unsafe fn pinned_press(hwnd: HWND, x: i32, y: i32) -> bool {
     unsafe { pinned_press_on(hwnd, x, y, &Win32PinWindow) }
 }
 
-/// A press on a pinned window's own frame, and the keyboard the press asks for — **in that order, and
-/// the order is the whole of what this function is**.
+/// Left press on the pin's own window: dispatch through `a_documents_press`, `pinned_volume_press`
+/// and `pinned_press_on`, then take the keyboard if `wants_the_keyboard` — in that order.
 ///
-/// **The pointer is taken before any window work.** A pin the user has not clicked is not the window
-/// the foreground is in, and a press on one has two things to do: begin the drag or the resize the
-/// press means — which is the pointer taken for this window, so that the moves that follow arrive
-/// here — and make the pin the window the user is in. The second is window-manager work that is
-/// synchronous and can be long: `SetForegroundWindow` and `SetFocus` deliver messages back into this
-/// thread, and the window the keyboard is taken from is a window of this app's often enough that the
-/// ordinary window behind it has to be found (see `pin_take_focus`). Asked first, that work stands
-/// between the press and the pointer — and a first press whose moves have nowhere to go is a drag
-/// that does nothing until the hand lets go and presses again, which is the user's "the first
-/// click-and-hold does nothing, the second works".
+/// ORDER: the pointer/gesture work runs before `pin_take_focus`. A pin the user has not clicked is
+/// not the foreground window, so the press must first begin its drag/resize (taking capture) and
+/// only then do the synchronous window-manager work: `SetForegroundWindow`/`SetFocus` can deliver
+/// messages back into this thread and walk for the ordinary window behind the pin (see
+/// `pin_take_focus`). Asking for the keyboard first stood between press and pointer — the "first
+/// click-and-hold does nothing, second works" bug.
 ///
-/// `wants_the_keyboard` is the caller's answer to *the pin is not the window the user is in*: asked of
-/// Windows by the window procedure rather than here, and staged by a test that has no desktop.
+/// CONTRACT: `wants_the_keyboard` is the caller's answer to "the pin is not the window the user is
+/// in": `window_proc` passes `!pin_is_focused()`, tests stage it without a desktop.
 ///
-/// **A press inside a document's box is the document's**, and it is answered here rather than passed
-/// into the chrome: nothing is carried, nothing is resized, and the keyboard is not taken back from
-/// Chromium. Our chrome claims input only on its own strips — the caption row and the frame margin
-/// around the viewer — and the band between them is neither (see `a_documents_press`).
+/// CONTRACT: a press inside a document's box (`a_documents_press`) is answered `true` first — it is
+/// the Chromium viewer's: nothing is carried or resized and the keyboard is not taken from it. Chrome
+/// claims input only on its own strips, the band between them belongs to the viewer (see
+/// `a_documents_press` and `PIN_DOCUMENT_MARGIN_PIXELS`).
 pub(super) unsafe fn press_the_pin(
     hwnd: HWND,
     x: i32,
@@ -1719,16 +1708,14 @@ pub(super) unsafe fn press_the_pin(
     answered
 }
 
-/// Whether a press on this app's own window belongs to the document standing in its band rather than to
-/// the window.
+/// Whether a press on the pin's own window belongs to the document's viewer rather than the window:
+/// `true` only while a viewer is up for this pin (`crate::engines::pdf_viewer::is_up_for`) and the
+/// press (via `client_to_screen`) lands inside `the_documents_area` — the pin's content band less
+/// `PIN_DOCUMENT_MARGIN_PIXELS` on every side.
 ///
-/// **It is the box the viewer stands in, and nothing else**: the pin's content band less the margin the
-/// viewer is inset by, which leaves the caption row above it and that margin around it the pin's — a
-/// hand on either still carries and resizes the window, and a hand inside the document is Chromium's
-/// (see `the_documents_area` and `PIN_DOCUMENT_MARGIN_PIXELS`).
-///
-/// A pin with no viewer up answers no: with nothing of Chromium's in the band, the band is the pin's
-/// raster, and a press on it is the handle every other picture's band is.
+/// The margin and caption row stay the pin's, so presses there still carry/resize; inside the
+/// viewer's box the press is Chromium's (`true`, no focus/carry). No viewer up (or no content)
+/// answers `false`: the band is then the pin's own raster, a handle like any other picture's.
 unsafe fn a_documents_press(hwnd: HWND, x: i32, y: i32) -> bool {
     if !crate::engines::pdf_viewer::is_up_for(pinned_window().0 as isize) {
         return false;
@@ -1747,29 +1734,25 @@ unsafe fn a_documents_press(hwnd: HWND, x: i32, y: i32) -> bool {
         && screen_y < area.y + area.height
 }
 
-/// A press on one of the controls a pinned sound's card carries: the walk either side of the
-/// play/pause button, the bar itself, and the button that opens the volume popup — the four
-/// controls drawn on the card's own row rather than in a strip of the window, and the only way of
-/// moving a pinned sound within its own file or between files.
+/// Left press on any control a pinned sound's card carries (see `audio_preview::control_at`): the
+/// four window buttons in the top margin (`AlwaysOnTop`, `Detach`, `Minimize`, `Close`), the row
+/// buttons (`Volume`, `Previous`, `Play`, `Next`) and the seek band — the card's own ways to seek
+/// within the file and walk between files.
 ///
-/// The controls are asked of the card's own layout rather than of anything this app draws here,
-/// because the marks being pressed are ones the card's painter drew (see
-/// `audio_preview::control_at`). The seek is the odd one out: it is taken where it landed, with
-/// nothing captured and no drag following, since a bar on a card is a place to press rather than a
-/// thing to be carried — the whole of the window is already the thing to be carried, and a press on
-/// the rest of the card does that instead. The other three are held and clicked on the release, the
-/// rule every caption button of this app's follows (see `pinned_audio_control_release`).
+/// CONTRACT: hit-tested against the card's own layout with the pin's remembered options
+/// (`pinned_audio_options`), not re-derived here. `Seek` is taken on the press: writes
+/// `PIN_AUDIO_SEEK` for the loop (`settle_pinned_audio_seek`) and marks `AUDIO_CARD_DIRTY`, with no
+/// capture and no drag; a zero/unknown duration refuses the seek and nothing else. Every other
+/// control is held in `PinnedPreview::audio_pressed` with capture and clicked on release
+/// (`pinned_audio_control_release`).
 ///
-/// Nothing is *played* from here: the clock a card is drawn from and the player behind a sound this
-/// app plays are the preview loop's, so the play/pause is left for it and the seek with it (see
-/// `settle_pinned_audio_toggle` and `settle_pinned_audio_seek`).
+/// WHY deferred: card clock and sound player belong to the preview loop, so play/pause and seek are
+/// left for it (see `settle_pinned_audio_toggle`).
 pub(super) unsafe fn pinned_audio_control_press(hwnd: HWND, x: i32, y: i32) -> bool {
-    // Asked of the pin's own three facts rather than of the media's kind, so that this procedure —
-    // which the media's own lock can be held while, since the loop's audio block repaints the card
-    // under it — never has to take that lock to know what the window is showing (see
-    // `pin_shows_an_audio_card`). The pin's remembered options are taken in the same look,
-    // because they are the options the card is drawn at — the press is answered against the
-    // layout the card is drawn in, not the configuration's (see `pinned_audio_options`).
+    // GOTCHA: can run while the media lock is held (the loop's audio block repaints the card under
+    // it), so ask the pin's own facts, never `CURRENT_MEDIA`: `pin_shows_an_audio_card` (three pin
+    // fields) and the remembered `pinned_audio_options` for the same look — the press must match the
+    // layout the card was drawn in, not the current configuration.
     let (shows, options) = pin_state()
         .and_then(|pinned| {
             let pin = pinned.pin()?;
@@ -1780,9 +1763,9 @@ pub(super) unsafe fn pinned_audio_control_press(hwnd: HWND, x: i32, y: i32) -> b
         return false;
     }
 
-    // The card fills the pin's media box, because a card is its own size and is not framed into one
-    // (see `PinFrame`), so the box is the width the row is laid out across. The point is taken in
-    // the media's own coordinates, which is the frame the card is painted in (see `media_point`).
+    // UNIT: a sound has no `PinFrame` and no caption/transport, so the card fills the window and its
+    // media box width is `content.2 - content.0`; `media_point` maps the window point into the
+    // media frame the card is painted in.
     let Some(content) = pinned_content() else {
         return false;
     };
@@ -1791,12 +1774,10 @@ pub(super) unsafe fn pinned_audio_control_press(hwnd: HWND, x: i32, y: i32) -> b
     };
     let width = (content.2 - content.0).max(1) as u32;
 
-    // A file that does not say how long it is is drawn with a block crossing its track rather than
-    // a played part of it, and there is no second of such a file for a press to mean — so the *seek*
-    // is refused and nothing else is. That is a change from what this used to do, and it is the
-    // difference between a card whose whole row is dead and a card whose one dead control is the
-    // seek: the buttons either side of it are the caption's own walk and the level this window is
-    // playing at, and neither of them is a question about the length of a file.
+    // CONTRACT: a file with unknown/zero length (`pinned_audio_duration` `None` or `<= 0.0`) is
+    // drawn with a block across its track rather than a played part, so the seek arm refuses
+    // (`false`) while every other card control still answers: `Previous`/`Next` are the caption
+    // walk and `Volume` is this window's level, neither depending on file length.
     let duration = pinned_audio_duration(&path).filter(|length| *length > 0.0);
 
     let (media_x, media_y) = media_point(x, y);
@@ -1831,17 +1812,16 @@ pub(super) unsafe fn pinned_audio_control_press(hwnd: HWND, x: i32, y: i32) -> b
     true
 }
 
-/// What a release on a pinned sound's card's own controls does: a button is clicked where the
-/// pointer is still on it, the same rule every caption button of this app's follows — and the seek
-/// does nothing at all, because a seek was already taken where it was pressed.
-///
-/// The two ends of the walk are the caption's own walk rather than this card's: `PinCommand::
-/// PreviousFile` and `PinCommand::NextFile` are what the caption's arrows ask for, so a step from
-/// a button on the card and a step from a button on the caption are one walk and not two.
+/// Release on a pinned sound's card controls: takes `PinnedPreview::audio_pressed`, releases
+/// capture, and activates the control only if `pin_audio_control_at` still reports it under the
+/// pointer (the caption-button click rule); `Seek` is a no-op here because it was taken on press.
+/// CONTRACT: answers `true` whenever a press was armed, even if the pointer left the control
+/// (repaint still owed). `Previous`/`Next` enqueue `PinCommand::PreviousFile`/`NextFile`, the same
+/// caption walk; `Play` sets `PIN_AUDIO_TOGGLE` (`ask_pin_audio_toggle`); `Volume` toggles the
+/// popup; `AlwaysOnTop`/`Minimize`/`Detach`/`Close` act on the pin as their caption counterparts.
 pub(super) unsafe fn pinned_audio_control_release(hwnd: HWND, x: i32, y: i32) -> bool {
-    // No button of the card was held, so this arm has nothing to answer and nothing of the
-    // pointer's to give back: the capture a press took belongs to the arm that armed it, and a
-    // release here armed nothing (see `pinned_release`).
+    // No card button was armed: decline without touching the pointer — the capture belongs to the
+    // arm that took it, and `pinned_release`/`window_proc`'s `release_pin_capture` handle the rest.
     let Some(pressed) = pin_state().and_then(|mut pinned| pinned.pin_mut()?.audio_pressed.take())
     else {
         return false;
@@ -1858,26 +1838,24 @@ pub(super) unsafe fn pinned_audio_control_release(hwnd: HWND, x: i32, y: i32) ->
 
     if still_on_it {
         match pressed {
-            // The player's own state — whether it is going — is the loop's, so this is a door
-            // rather than a call (see `settle_pinned_audio_toggle`).
+            // WHY deferred: the player's state (whether it is going) belongs to the loop; this sets
+            // `PIN_AUDIO_TOGGLE`, drained by `settle_pinned_audio_toggle`.
             CardControl::Play => ask_pin_audio_toggle(),
             CardControl::Previous => ask_pin(PinCommand::PreviousFile),
             CardControl::Next => ask_pin(PinCommand::NextFile),
-            // The panel is over this app's own card rather than over a player's window, so raising
-            // the pin's window for it is harmless rather than necessary (see `toggle_pin_volume`).
+            // The panel floats over this app's own card, so raising the pin for it is harmless
+            // rather than necessary (see `toggle_pin_volume`).
             CardControl::Volume => toggle_pin_volume(hwnd),
             CardControl::AlwaysOnTop => {
                 super::pin_lifecycle::toggle_pin_always_on_top_from_the_pin();
             }
-            // The two window buttons in the top margin act on the pin rather than on the sound,
-            // and are the one way out of a pinned sound that does not ask for the keyboard: the
-            // minimize shrinks the pin into the bubble it leaves, and the close ends the pin, the
-            // player and the window together. Both are the pin's own commands, which the loop
-            // answers the way it answers a caption button (see `pin_command_request`).
+            // Minimize and Close act on the pin, not the sound: minimize collapses it
+            // (`collapse_pin`), close ends pin, player and window together. Both are `PinCommand`s
+            // queued for the loop, the same way the caption button arms ask them (see
+            // `pin_command_request`).
             CardControl::Minimize => ask_pin(PinCommand::Minimize),
-            // The window handed to a process of its own, the caption's own button by another name:
-            // a sound's card is a pin like any other, and this is the road that stops it being one
-            // (see `pin_detach`).
+            // Detach: the pin becomes a standalone window of this process, same as the caption
+            // button (see `pin_detach::detach_the_pinned_window`).
             CardControl::Detach => super::pin_detach::detach_the_pinned_window(),
             CardControl::Close => ask_pin(PinCommand::Close),
             CardControl::Seek => {}
@@ -1888,63 +1866,60 @@ pub(super) unsafe fn pinned_audio_control_release(hwnd: HWND, x: i32, y: i32) ->
     true
 }
 
-/// A release on a pinned window, answering whether it was the pin's to act on: the button a press
-/// landed on is clicked if the pointer is still on it, and a drag — which is over wherever the
-/// pointer left it — asks for the media to be laid out again at the box the window ended up with.
+/// Release on a pinned window, answering whether it was the pin's to act on: a pressed button
+/// activates only if the pointer is still on it; otherwise the drag ends through `finish_pin_drag`
+/// (a resize, or a text page whose display height changed, writes `PIN_BOX_REQUEST` for the tick's
+/// `relayout_pinned_media`; both re-assert the band and repaint).
 ///
-/// **An arm that declines does not touch the pointer, and only the arm that owns a press may give
-/// it back.** `ReleaseCapture` answers this window procedure before the call returns, so a release
-/// raised by an arm that has nothing to say would run `pin_capture_lost` before the caption's own
-/// arm had read what the press armed — and that road drops the pressed button, the bar's aim and
-/// the knob out from under the hand. Every button on a pinned window is a button that is pressed
-/// and then released while some arm before it has nothing to answer, which is why an arm's own
-/// refusal has to cost nothing at all. A press no arm owns is given back once, after every arm has
-/// declined, by the procedure's last resort (see `release_pin_capture`).
+/// INVARIANT: an arm that declines must not touch the pointer; only the arm that owns the press may
+/// release it. `ReleaseCapture` synchronously re-enters the window procedure with `WM_CAPTURECHANGED`
+/// -> `pin_capture_lost`, so releasing from an arm with nothing armed would drop `pin.pressed`, the
+/// bar's seek aim and the knob before the owning arm read them — every button on a pinned window
+/// would become a no-op. A press no arm owns is given back once after every arm declines, by
+/// `window_proc`'s last resort (`release_pin_capture`).
 pub(super) unsafe fn pinned_release(hwnd: HWND, x: i32, y: i32, window: &dyn PinWindow) -> bool {
-    // A hand-off a press on the card's menu armed first: it is the one arm that raises another
-    // program, so it is the one that must have the release rather than the window it raises (see
-    // `pin_menu_hand_off_release`).
+    // ORDER: the menu's armed hand-off first — it raises another program, so it must own the
+    // release rather than the window it raises (see `pin_menu_hand_off_release`).
     if pin_menu_hand_off_release(hwnd) {
         return true;
     }
-    // And a press the playlist band took: a drag of its height is over and the pointer given back,
-    // and a press on a row is over with nothing left to do (see `pin_playlist::release`).
+    // Then a press the playlist band took: a height drag ends and gives the pointer back; a row
+    // press has nothing left to do (see `pin_playlist::release`).
     if pin_playlist::release(hwnd) {
         return true;
     }
 
-    // A drag of the volume knob first, which is a hand on the level rather than on anything else:
-    // it is the one press on a pinned window that is let go of somewhere other than where it began
-    // (see `pinned_volume_press`).
+    // Volume knob drag: the press took capture and set `volume.dragging`; release settles the level
+    // wherever the pointer is (`pinned_volume_release` -> `settle_pin_volume`).
     if pinned_volume_release(hwnd, window) {
         return true;
     }
 
-    // And a drag of the pace's knob, which is the same gesture on the other of the bar's two own
-    // controls (see `pinned_fps_press`).
+    // FPS knob drag: the animated bar's own control, same gesture as the volume knob (see
+    // `pinned_fps_press`).
     if pinned_fps_release(hwnd, window) {
         return true;
     }
 
-    // The transport bar next: a bar a press has taken hold of is the bar's pointer until it lets
-    // go, whatever else is under it.
+    // Transport bar: whatever part a press took hold of (`transport.pressed`, `transport.seeking`,
+    // `fps.seeking`) is the bar's until release (see `pinned_transport_release`).
     if pinned_transport_release(hwnd, x, y, window) {
         return true;
     }
 
-    // And then the four buttons a sound's card carries, which are the same rule and the same
-    // order: a press that has taken hold of one is that button's until it lets go.
+    // Sound card controls next: same click-in-place rule; a press armed `pin.audio_pressed`
+    // (`pinned_audio_control_release`).
     if pinned_audio_control_release(hwnd, x, y) {
         return true;
     }
 
-    // Only the button is taken here. The drag is not, because letting go of one is the same work
-    // whichever end it is asked from, and `finish_pin_drag` is that work: a press that arrived as
-    // a message ends here, and one read off the hook's published button state is ended by the
-    // tick instead (see `settle_pinned_engine_drag`). A window's own press does not press a
-    // caption button and drag the window at once, so the two are not in competition.
-    // No pin at all is the tail's own answer rather than this gate's: `finish_pin_drag` below is
-    // reached either way, and it lets the pointer go of a capture it cannot find a drag for.
+    // Caption button gate: take `pin.pressed` (and the geometry it is hit-tested against) only;
+    // the drag is left to `finish_pin_drag`, the shared end for a delivered release and for a
+    // hook-carried drag ended by the tick (`settle_pinned_engine_drag`). A window press never arms
+    // a caption button and a drag at once, so the two do not compete.
+    // GOTCHA: a poisoned pin lock or state not `Up` returns `false` here without touching the
+    // pointer; `window_proc`'s `release_pin_capture` last resort then gives back any capture.
+    // `finish_pin_drag`'s no-drag path is what releases a capture with no drag record.
     let (pressed, caption_height, dpi, width, framed) = {
         let Some(mut pinned) = pin_state() else {
             return false;
@@ -1988,40 +1963,29 @@ pub(super) unsafe fn pinned_release(hwnd: HWND, x: i32, y: i32, window: &dyn Pin
                 pin_chrome::CaptionButton::Close => ask_pin(PinCommand::Close),
                 pin_chrome::CaptionButton::Previous => ask_pin(PinCommand::PreviousFile),
                 pin_chrome::CaptionButton::Next => ask_pin(PinCommand::NextFile),
-                // The window handed to a process of its own, on the file it is showing and at the
-                // box it is showing it in. It is done here rather than asked for as a command
-                // because what it leaves behind is another process: the ask is a thread's own, and
-                // the pin it came from is taken down by that process's first paint rather than by
-                // this press (see `pin_detach`).
+                // Detach: the standing pin becomes a standalone window of this process — tray pin
+                // state cleared, tray spawns a replacement hover viewer; the window and file stay
+                // put, nothing reopens. Called directly rather than queued as a `PinCommand` (no
+                // loop round trip needed); no-op when already detached, no pin, or no free seam
+                // viewer block (see `pin_detach::detach_the_pinned_window`).
                 pin_chrome::CaptionButton::Detach => super::pin_detach::detach_the_pinned_window(),
-                // The document's mode turned over through its own menu's road: the pin is ended
-                // and taken up again through a hover of its file in the other mode, with the
-                // setting left standing (see `pin_bubble::switch_document_mode`).
+                // Full Mode: the document's mode is turned over by repinning the file in the other
+                // mode (`ask_for_a_repin`); the pin ends on the loop and comes back through a
+                // synthetic hover, the setting left standing (see `pin_bubble::switch_document_mode`).
                 pin_chrome::CaptionButton::FullMode => super::pin_bubble::switch_document_mode(),
-                // The file is in hand here and the Shell takes it as it stands, so this one
-                // is asked for where it was pressed rather than written down for the loop
-                // to pick up: nothing about opening a file is the loop's business.
-                //
-                // Except the pin's end, which is the loop's own: a preview window left on
-                // screen is a window over the program the button was pressed to start, and
-                // nothing the program does afterwards is any of this app's business. So both
-                // buttons that open something hand the file over and then ask for the end,
-                // with no question asked of when the opened thing is finished with (see
-                // `show_open_with_dialog`).
-                //
-                // The end is asked for whatever came back, and that is a decision rather than
-                // an oversight, because the arrangement it replaces is the one that read the
-                // Shell's answer and kept the pin up on an error: a format with nothing
-                // filed against it left a preview standing over a file the user was still
-                // reading, and the list button's end had to be *detected* — a process
-                // parented to the rundll32 running the dialog, and the file's own handler
-                // read either side of it — which is a question about a window this app does
-                // not own, on a thread it does not run, and can come back empty for a
-                // cancelled dialog as readily as for a launch. So three things are given up
-                // to have the one that matters: a cancelled list leaves no pin, a hand-off
-                // that started nothing still takes the pin down, and nothing is left watching
-                // a process. Each costs a hover to undo. What is not given up is a topmost
-                // window sitting over the program the button exists to start.
+                // Open With: the Shell gets the file here and now (opening a file is not the loop's
+                // business), then `note_pin_handed_off` (the hook must not hover the program it
+                // starts) and `request_pin_end` always — the pin's end is the loop's own, and a pin
+                // left standing would be a topmost window over the program the press started.
+                // Neither hand-off waits for the opened program to finish (see
+                // `open_path_with_default_app`, `show_open_with_dialog`).
+                // WHY unconditional: the old road read the Shell's answer and kept the pin on error
+                // (a format with no association left a preview over the file), and detecting the
+                // list button's end (child of the `rundll32` dialog, handler read either side)
+                // depended on windows/threads this app does not own and could come back empty for a
+                // cancelled dialog too. Trade-off: a cancelled list or a launch that started
+                // nothing still takes the pin down (a hover to undo); the win is never leaving a
+                // topmost preview over the started program.
                 pin_chrome::CaptionButton::OpenWith => {
                     if let Some(path) = pinned_path() {
                         open_path_with_default_app(&path, hwnd);
@@ -2029,12 +1993,12 @@ pub(super) unsafe fn pinned_release(hwnd: HWND, x: i32, y: i32, window: &dyn Pin
                         request_pin_end();
                     }
                 }
-                // The Shell's own list, the same way round: the file is in hand, the dialog
-                // is the system's, and the pin comes down as the dialog goes up — carried
-                // onto the pin's display on a thread of its own, so the list stands where
-                // the pin stood rather than where the system centres it, and the press is
-                // not held waiting for a window this app does not own (see
-                // `carry_open_with_to`).
+                // Open With List: same order — `show_open_with_dialog` puts the Shell's list up,
+                // then `note_pin_handed_off` + `request_pin_end` bring the pin down without waiting
+                // for it. The list is carried onto the pin's box by a detached thread
+                // (`carry_open_with_to`) so it stands where the pin stood and the press is not held
+                // waiting for a window this app does not own; `open_with_snapshot` records dialogs
+                // already up so only this press's window is moved.
                 pin_chrome::CaptionButton::OpenWithList => {
                     if let Some(path) = pinned_path() {
                         let before = open_with_snapshot();
@@ -2054,10 +2018,10 @@ pub(super) unsafe fn pinned_release(hwnd: HWND, x: i32, y: i32, window: &dyn Pin
         return true;
     }
 
-    // A resize applies the pointer's last place once more, because the release can arrive before the
-    // move that carried that place was applied: the window is owed the box the hand actually let go
-    // on, and `apply_pin_drag` reads the pointer itself and passes for one that has not shifted since
-    // the last apply, so a drag that had already settled costs nothing here.
+    // Only a resize re-applies the pointer's last place before the drag ends: the release can arrive
+    // before the move that carried it, and the window is owed the box the hand let go on.
+    // `apply_pin_drag` reads the cursor itself and returns early when `drag.carried == point`, so an
+    // already-settled drag costs nothing.
     if carried_drag().is_some_and(|drag| matches!(drag.action, PinDragAction::Resize(_))) {
         apply_pin_drag(hwnd);
     }

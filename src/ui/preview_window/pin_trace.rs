@@ -1,14 +1,16 @@
-//! The FFPLAY video pin's own road, written down when `RHP_PIN_TRACE` asks for it: the take-up,
-//! the window and host it draws through, every decision to show or skip it, and what a hover's
-//! `Hide` does to a pin that is already standing.
+//! Pin/preview diagnostic trace: one timestamped line per pin-road event appended to
+//! `std::env::temp_dir()/rhp-pin-trace.log` when `RHP_PIN_TRACE` is set, plus a test-build line
+//! recorder (`NOTED`).
 //!
-//! **And what a window of the pin's is handed as a hand arrives on it**: the messages a click on the
-//! pair's taskbar button delivers, named by the window they arrive at rather than by a handle
-//! nothing can be read out of (see `window_name` and `note_a_message_of_a_window`) — and who held the
-//! foreground when it did, and what the z-order had directly over that window, read out of the
-//! handles rather than left as `other` (see `a_window_description`, `what_is_above`).
+//! Covers take-up, film host and player window, hide/end, band writes, swap boxes, film thumbnail,
+//! show/skip/raise decisions, and the messages a pin's window or film host receives
+//! (`note_a_message_of_a_window`, with windows named by `window_name` and foreign windows
+//! described by `a_window_description` / `what_is_above`).
 //!
-//! The gate is one atomic read: a run without the variable writes nothing and builds no line.
+//! GATE: `asked()` reads `RHP_PIN_TRACE` once and caches it; `wanted()` is `asked() || cfg!(test)`.
+//! The macro formats/writes only when `asked()`, so a non-test run without the variable builds no
+//! line. XREF: `src/shell/explorer_hook/probe_trace.rs::note_a_pin_trace_line` appends to the same
+//! file from the hook process with the same `{secs}.{millis:03} {line}` format.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
@@ -29,7 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 static READ: Once = Once::new();
 static ASKED: AtomicBool = AtomicBool::new(false);
 
-/// Whether `RHP_PIN_TRACE` asks for the pin's road to be written out.
+/// Whether `RHP_PIN_TRACE` is set in this process (`var_os().is_some()`; presence is enough).
+/// INVARIANT: read once on first call (`Once`) and cached in `ASKED`; later env changes are not seen.
 pub(super) fn asked() -> bool {
     READ.call_once(|| {
         ASKED.store(
@@ -40,8 +43,10 @@ pub(super) fn asked() -> bool {
     ASKED.load(Ordering::Relaxed)
 }
 
-/// Write one timestamped line to `%TEMP%\rhp-pin-trace.log`, appended and flushed so a run that
-/// ends badly leaves what it wrote.
+/// Append one `{stamp} {line}` record to `std::env::temp_dir()/rhp-pin-trace.log` and flush.
+/// UNIT: stamp = UNIX epoch seconds with a 3-digit millisecond fraction (`{secs}.{millis:03}`),
+/// not milliseconds. Open/write/flush errors are ignored; the file is created if missing.
+/// XREF: same file and format as `src/shell/explorer_hook/probe_trace.rs::note_a_pin_trace_line`.
 pub(super) fn write(line: &str) {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -58,29 +63,25 @@ pub(super) fn write(line: &str) {
     }
 }
 
-/// Whether a line is going anywhere at all: the log `RHP_PIN_TRACE` names, or — in a test build —
-/// the seam that reads a line back out of a run (see `NOTED`).
-///
-/// It is what a road asks *before* it works out what a line says. The macro is lazy about its own
-/// arguments, but a line whose parts are read into locals first (a state, a word, `GetFocus`) is read
-/// for nothing when nothing is going anywhere — and `asked` alone would keep a test from reading a
-/// line at all, because the tests run without the variable.
+/// Whether a trace line is going anywhere: `asked()` or `cfg!(test)` (`NOTED`).
+/// Callers ask this before computing trace-only locals (`what_is_above`, `a_window_description`,
+/// `GetFocus`, formatted words) so a run without `RHP_PIN_TRACE` skips that work. `asked()` alone
+/// would be false under test, where `note_pin_trace!` still records every line.
 pub(super) fn wanted() -> bool {
     asked() || cfg!(test)
 }
 
-/// Which of this app's windows a handle names, in the one word a line can be read by.
+/// Which of this app's windows `hwnd` names, as one word for a trace line: `"host"` (film host),
+/// `"pin"` (the pin's own window), `"preview"` (`PREVIEW_HWND`), `"bubble"` (collapsed pin's
+/// bubble), `"stand-in"` (taskbar button window), `"other"` (any other window), `"none"` (null).
 ///
-/// **An `HWND` is a number nothing can be read out of**, and the whole of what a line about one asks
-/// is *which* window a message arrived at: the pin's film host, the window the pin stands in, the
-/// preview's own window, the bubble a collapsed pin becomes, or the stand-in wearing its button.
-///
-/// **Asked by comparing handles, never by asking Windows about the window.** This runs from inside
-/// window procedures, where the window a message is about may be on its way out, and where a
-/// question that cost a call would be paid on every message of a hand on a button. Nothing here waits
-/// for the pin's lock — every handle read is a published one — so a procedure that is answering a
-/// message about the pin can still ask it. A handle that names none of these is `other`, and one that
-/// names nothing at all is `none`.
+/// INVARIANT: reads only atomically published handles (`film_host`, `pinned`, `pinned_window`,
+/// `PREVIEW_HWND`, `pin_bubble::showing_bubble_window`, `pin_taskbar::showing_taskbar_window`) and
+/// never takes the pin lock (`PIN_STATE`) or `CONFIG`, so window procedures may call it while
+/// answering a message about the pin. `showing_bubble_window`/`showing_taskbar_window` do call
+/// `IsWindowVisible` on their own handle.
+/// ORDER/GOTCHA: `pin` is checked before `preview`: a pin standing in the preview's window answers
+/// `pinned_window()` with `PREVIEW_HWND`, and checking `preview` first would name it `"preview"`.
 pub(super) fn window_name(hwnd: HWND) -> &'static str {
     if hwnd.0.is_null() {
         return "none";
@@ -90,9 +91,8 @@ pub(super) fn window_name(hwnd: HWND) -> &'static str {
         return "host";
     }
 
-    // **The pin's window is asked of the pin first**, because a pin that stands in this app's own
-    // window answers `pinned_window` with that window rather than with one of its own: named the
-    // other way round, the window a pin is in would read as a hover's (see `pinned_window`).
+    // ORDER: pin before preview — a pin in `PREVIEW_HWND` answers `pinned_window()` with that
+    // window; the other order would name it `preview` (see `pin_lifecycle::pinned_window`).
     if super::pinned() && super::pinned_window() == hwnd {
         return "pin";
     }
@@ -112,31 +112,31 @@ pub(super) fn window_name(hwnd: HWND) -> &'static str {
     "other"
 }
 
-/// A window described for a line, whoever it belongs to: `class:pid (image)` for any window Windows
-/// can still be asked about, the name of one of this app's own (see `window_name`), `none` for a
-/// handle that names no window, and `invalid` for one that names nothing any more.
-///
-/// **A line that can only say `other` about the window holding the foreground answers the one
-/// question a run has**: a pin was put down by *somebody*, and which program that was is the whole
-/// of the answer. The class is written rather than the title, because a title is the file's and the
-/// class is the program's.
-///
-/// Only ever asked behind `wanted`: it costs two calls and a process handle, which is not a price a
-/// window procedure pays per message of a hand on a button.
+/// Describe `hwnd` for a trace line: `"none"` for null, this app's own window name
+/// (`window_name`) when it names one, `"invalid"` when `GetClassNameW` fails (stale/destroyed
+/// handle), else `class:pid (image)` or `class:pid` when `process_image_name` fails.
+/// WHY class, not title: the class identifies the program, while a title is the file's (and may
+/// hold a sensitive name). Foreground descriptions answer "which program was in front".
+/// COST: `GetClassNameW` + `GetWindowThreadProcessId` + `OpenProcess`/`QueryFullProcessImageNameW`/
+/// `CloseHandle` for foreign windows. Hot message paths gate behind `wanted()`. Calls inside
+/// `note_pin_trace!` arguments are only evaluated when `asked()` (non-test) or under `cfg(test)`;
+/// `video_playback::trace_the_raised_film_with` is the exception, running its `line` closure
+/// (which calls `what_is_above`/`a_window_description`) on a changed answer regardless of
+/// `RHP_PIN_TRACE`.
 pub(super) fn a_window_description(hwnd: HWND) -> String {
     if hwnd.0.is_null() {
         return "none".to_string();
     }
 
-    // This app's own windows are named by what it knows of them, with nothing asked of Windows.
+    // This app's own windows are named by `window_name` before any class/pid query.
     let ours = window_name(hwnd);
     if ours != "other" {
         return ours.to_string();
     }
 
     let mut name = [0u16; 128];
-    // Safety: a question about a window Windows may be taking apart answers nothing, and is
-    // `invalid` rather than a fault.
+    // SAFETY: GetClassNameW only reads the window's class name; a window being destroyed or a
+    // stale handle returns 0, which is mapped to `invalid` rather than faulting.
     let length = unsafe { GetClassNameW(hwnd, &mut name) };
     if length <= 0 {
         return "invalid".to_string();
@@ -144,7 +144,7 @@ pub(super) fn a_window_description(hwnd: HWND) -> String {
 
     let class = String::from_utf16_lossy(&name[..length as usize]);
     let mut pid = 0u32;
-    // Safety: the process the desktop keeps for the window is read, nothing of the window's is.
+    // SAFETY: GetWindowThreadProcessId only reads the desktop's pid bookkeeping for the window.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     match process_image_name(pid) {
         Some(image) => format!("{class}:{pid} ({image})"),
@@ -152,12 +152,14 @@ pub(super) fn a_window_description(hwnd: HWND) -> String {
     }
 }
 
-/// The name of the file a process runs, for a line that has to say which program a window is.
+/// Base file name of the image `pid` runs (`QueryFullProcessImageNameW`, `PROCESS_NAME_WIN32`),
+/// or `None` when the process cannot be opened or queried (elevated, protected or exited).
 fn process_image_name(pid: u32) -> Option<String> {
     let mut name = [0u16; 260];
     let mut length = name.len() as u32;
-    // Safety: a process this app may not ask about — elevated, or already gone — is a handle that
-    // cannot be opened, and the line is still worth reading without the image.
+    // SAFETY: PROCESS_QUERY_LIMITED_INFORMATION is the least privilege that answers the query;
+    // OpenProcess may fail for elevated/protected/exited pids, mapped to `None`. The handle is
+    // closed before returning on both outcomes.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let asked = QueryFullProcessImageNameW(
@@ -174,22 +176,25 @@ fn process_image_name(pid: u32) -> Option<String> {
     Some(path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string())
 }
 
-/// The window directly above one in the z-order, described: what a raise left the window under, so
-/// that a strip that went down in a box change is read against what came over it (`none` for a
-/// window that is the front-most one there is).
+/// The window directly above `hwnd` in the z-order, described (`GetWindow(GW_HWNDPREV)`), or
+/// `"none"` when there is none (front-most, null or stale handle).
+/// XREF: `note_a_message_of_a_window` (`above=`), `video_playback::ensure_video_window_topmost`,
+/// `pin_film_host::{place_the_pin_in_the_band, trace_the_host_show}`, `pin_lifecycle` band/raise/
+/// chase/show lines, `pin_window` end/collapse lines.
 pub(super) fn what_is_above(hwnd: HWND) -> String {
-    // Safety: a question about the desktop's own z-order, which a window on its way out answers with
-    // nothing (see `a_window_description`).
+    // SAFETY: GetWindow only reads desktop z-order bookkeeping; null (front-most or invalid handle)
+    // is described as `none` by `a_window_description`.
     let above = unsafe { GetWindow(hwnd, GW_HWNDPREV) }.unwrap_or_default();
     a_window_description(above)
 }
 
-/// Whether a message a pin's window is handed is one a hand on the pair's taskbar button could
-/// arrive as, and so is worth a line: the activations, the system command and the size a window is
-/// put down by, the show and the enable, and the close. **Paint, erase, cursor, pointer, thumbnail
-/// and placement traffic is left out** — it is most of what a run of messages is, and none of it is a
-/// hand on a button. `WM_WINDOWPOSCHANGED` in particular is the placement tick's own: the pair is
-/// re-positioned constantly, and it was 538 of the 637 lines a traced click wrote.
+/// Whether `msg` is one a click on the pair's taskbar button could deliver and so is traced:
+/// `WM_ACTIVATE`, `WM_SETFOCUS`, `WM_KILLFOCUS`, `WM_ACTIVATEAPP`, `WM_NCACTIVATE`,
+/// `WM_SYSCOMMAND`, `WM_SIZE`, `WM_SHOWWINDOW`, `WM_QUERYOPEN`, `WM_MOUSEACTIVATE`, `WM_ENABLE`,
+/// `WM_CLOSE`.
+/// WHY: paint/erase/cursor/pointer/thumbnail/placement traffic is most of a message run and none
+/// of it is the button; `WM_WINDOWPOSCHANGED` in particular is the placement tick's own because
+/// the pair is re-positioned constantly.
 fn a_click_could_be_this(msg: u32) -> bool {
     matches!(
         msg,
@@ -208,7 +213,8 @@ fn a_click_could_be_this(msg: u32) -> bool {
     )
 }
 
-/// A message's name as Windows' own documentation gives it, so that a log can be read against it.
+/// Windows' documented name for a traced message (`"other"` for anything else), so a log can be
+/// read against the Win32 documentation.
 fn the_messages_name(msg: u32) -> &'static str {
     match msg {
         WM_ACTIVATE => "WM_ACTIVATE",
@@ -227,23 +233,23 @@ fn the_messages_name(msg: u32) -> &'static str {
     }
 }
 
-/// The word for what a message carries in its `wParam`, where the message has one: the activation
-/// state, the system command, or the size a window is reporting. `-` for every message whose
-/// `wParam` is a flag or a handle rather than one of those — the number itself is written beside it,
-/// and a name for something this app does not read would be a word nobody asked for.
+/// Decode `wParam` of a traced message where it carries a named value: activation state
+/// (`WM_ACTIVATE` low word), system command (`WM_SYSCOMMAND & 0xFFF0`), or size (`WM_SIZE`).
+/// CONTRACT: `"-"` for any other message (raw `wparam` is printed separately in the line); an
+/// unrecognised value is printed as its decimal number.
 fn the_messages_word(msg: u32, wparam: WPARAM) -> String {
     match msg {
-        // The low word is the activation state; the high word says whether the window arrived
-        // minimized, which is the same request (see `answer_an_activation_of_the_host`).
+        // UNIT: low word = activation state; high word = minimized flag, ignored here (a minimized
+        // window returning is the same activation; see
+        // `pin_film_host::answer_an_activation_of_the_host`).
         WM_ACTIVATE => match (wparam.0 & 0xFFFF) as u32 {
             WA_ACTIVE => "WA_ACTIVE".to_string(),
             WA_CLICKACTIVE => "WA_CLICKACTIVE".to_string(),
             WA_INACTIVE => "WA_INACTIVE".to_string(),
             other => other.to_string(),
         },
-        // The low four bits of a system command belong to whoever sent one, so the command is the
-        // word without them — the same mask the road that reads a minimize makes of it (see
-        // `pin_film_host::the_shell_put_the_host_down`).
+        // UNIT: low 4 bits are Shell flags; mask `0xFFF0` as
+        // `pin_film_host::the_shell_put_the_host_down` does.
         WM_SYSCOMMAND => match (wparam.0 & 0xFFF0) as u32 {
             SC_MINIMIZE => "SC_MINIMIZE".to_string(),
             SC_RESTORE => "SC_RESTORE".to_string(),
@@ -260,21 +266,21 @@ fn the_messages_word(msg: u32, wparam: WPARAM) -> String {
     }
 }
 
-/// Write one line about a message a window of the pin's is handed: **what a hand on the pair's
-/// taskbar button actually delivers**, which is the one thing a run of the toggle it was added for
-/// cannot answer from inside.
+/// Trace one message a pin window or its film host receives when `a_click_could_be_this(msg)` and
+/// `wanted()`: what a click on the pair's taskbar button actually delivers (assumed roads: host
+/// activation, Shell `SC_MINIMIZE`, `SIZE_MINIMIZED`; see `pin_film_host::the_shell_put_the_host_down`).
 ///
-/// **Three roads were assumed for that click** — an activation of the film host, the Shell's
-/// `SC_MINIMIZE`, and the `SIZE_MINIMIZED` a window reports as it is put down (see
-/// `pin_film_host::the_shell_put_the_host_down`) — and a click that still does nothing on a real
-/// desktop says which of them the mouse really takes, and which window answers it.
-///
-/// **What is written beside the message is the state every reading of one is a reading of**: whether
-/// this window is the pin's own host, what the pin is, where the window is, and which window the
-/// foreground and the caret are in — because the same `WM_ACTIVATE` is the keyboard handover on one
-/// state and the minimize on the other (see `pin_film_host::answer_a_second_click_on_the_hosts_button`).
-///
-/// `subject` is what the window is called in the line's own words (`film host`, `pin`).
+/// Fields after the message: `arg` (`the_messages_word`), raw `wparam`/`lparam`, `own-host`
+/// (`film_host() == Some(hwnd)`), `window` (`window_name`), `pinned`, `collapsed`
+/// (`pin_is_collapsed`, takes the pin lock), `pin-window` (`pin_is_its_own_window`),
+/// `always-on-top` (`pin_always_on_top`, reads `CONFIG`), `visible`/`iconic`/`enabled`
+/// (`IsWindowVisible`/`IsIconic`/`IsWindowEnabled`), `foreground`/`focus` (`a_window_description`),
+/// `above` (`what_is_above`).
+/// WHY: the same `WM_ACTIVATE` is the caret handover when `!pin_is_focused()` (see
+/// `pin_film_host::answer_an_activation_of_the_host`) and the taskbar minimize when the pin holds
+/// the keyboard (see `pin_film_host::answer_a_second_click_on_the_hosts_button`).
+/// CONTRACT: `subject` is the window's label in the line (`"film host"` from
+/// `pin_film_host::answer_a_host`, `"pin"` from `window_proc::window_proc`); answers nothing.
 pub(super) fn note_a_message_of_a_window(
     subject: &str,
     hwnd: HWND,
@@ -282,14 +288,14 @@ pub(super) fn note_a_message_of_a_window(
     wparam: WPARAM,
     lparam: LPARAM,
 ) {
-    // Nothing is built where nothing is going, and the message is asked first: it is the answer a
-    // window procedure gives most of the time (see `wanted`).
+    // ORDER: message filter first (cheap, rejects most messages), then `wanted()` so the
+    // trace-only locals below are skipped when tracing is off.
     if !a_click_could_be_this(msg) || !wanted() {
         return;
     }
 
-    // Safety: all three are questions about the desktop's own bookkeeping. None can fault, and a
-    // window that is not this app's is described rather than named (see `a_window_description`).
+    // SAFETY: GetForegroundWindow/GetFocus/GetWindow have no preconditions and cannot fault; a
+    // window that is not this app's is described, not named (`a_window_description`).
     let foreground = unsafe { GetForegroundWindow() };
     let focus = unsafe { GetFocus() };
     let above = what_is_above(hwnd);
@@ -307,7 +313,7 @@ pub(super) fn note_a_message_of_a_window(
         super::pin_is_collapsed() as u8,
         super::pin_is_its_own_window() as u8,
         super::pin_always_on_top() as u8,
-        // Safety: the window is one of this app's own, and these only read what Windows keeps of it.
+        // SAFETY: read-only queries on a window handle; an invalid handle reports false.
         unsafe { IsWindowVisible(hwnd) }.as_bool() as u8,
         unsafe { IsIconic(hwnd) }.as_bool() as u8,
         unsafe { IsWindowEnabled(hwnd) }.as_bool() as u8,
@@ -316,37 +322,37 @@ pub(super) fn note_a_message_of_a_window(
     );
 }
 
-/// A path as the name of the file in it: the folder is the same on both sides of every question a
-/// line asks, and a path long enough to be worth reading is a path too long to read.
+/// File name of `path` as a lossy `String`, or `"-"` when there is none (root/`..`).
+/// WHY: trace lines keep only the file name; the folder is shared noise and full paths are long.
 pub(super) fn path_name(path: &std::path::Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// A box on screen as a line says it — `<W>x<H>+<X>+<Y>`, the one spelling every box in the trace
-/// is written in, so that the box a swap measured and the box a take-up was handed read against
-/// each other rather than against two spellings of one number (see `note_a_swap_box`).
+/// Format a screen box as `<W>x<H>+<X>+<Y>` from `(left, top, right, bottom)`: the one spelling
+/// every trace box uses, so a swap box and a take-up box compare directly.
+/// UNIT: pixels; X/Y follow a literal `+` (negative coordinates render as `+-N`).
+/// XREF: `pin_swap::note_a_swap_box`.
 pub(super) fn a_box(region: super::ScreenRegion) -> String {
     let (left, top, right, bottom) = region;
     format!("{}x{}+{}+{}", right - left, bottom - top, left, top)
 }
 
-/// A pin's bound as a line says it: the side it names, or `none` for a window that has none yet (see
-/// `PinnedPreview::bound`).
+/// A pin's bound as a trace word: the longest side in px, or `"none"` while the pin has no bound.
+/// XREF: `pin_model::PinnedPreview::bound`.
 pub(super) fn a_bound(bound: Option<i32>) -> String {
     bound
         .map(|bound| bound.to_string())
         .unwrap_or_else(|| "none".to_string())
 }
 
-/// The lines a test run wrote, so a test can hold the road to what it said rather than to what the
-/// log happened to be configured to keep: the same seam `mpv_ipc` keeps its command lines with, and
-/// for the same reason (see `note_pin_trace`).
+/// Test-build log of every `note_pin_trace!` line, independent of `RHP_PIN_TRACE`, so tests assert
+/// on the road rather than on a log file. Mirrors `src/ui/preview_window/mpv_ipc.rs::NOTED`.
 #[cfg(test)]
 static NOTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Write one line down for a test that reads it (see `NOTED`).
+/// Push one line into `NOTED`; poisoned lock is ignored.
 #[cfg(test)]
 pub(super) fn note_a_line_for_a_test(line: String) {
     if let Ok(mut noted) = NOTED.lock() {
@@ -354,13 +360,13 @@ pub(super) fn note_a_line_for_a_test(line: String) {
     }
 }
 
-/// The lines this run has written (see `NOTED`).
+/// Clone of `NOTED`, or empty on a poisoned lock.
 #[cfg(test)]
 pub(super) fn noted_lines() -> Vec<String> {
     NOTED.lock().map(|noted| noted.clone()).unwrap_or_default()
 }
 
-/// Forget the lines written before a test (see `NOTED`).
+/// Clear `NOTED`; poisoned lock is ignored.
 #[cfg(test)]
 pub(super) fn clear_noted() {
     if let Ok(mut noted) = NOTED.lock() {
@@ -368,8 +374,10 @@ pub(super) fn clear_noted() {
     }
 }
 
-/// Write one line, and build nothing at all where the trace is off. A test run keeps every line it
-/// wrote, whether the log is on or not (see `NOTED`).
+/// Write one trace line, formatting only where it goes somewhere: non-test builds format only when
+/// `asked()`; test builds always format and push to `NOTED` (and also write when `asked()`).
+/// GOTCHA: the macro does not check `wanted()`; callers must pre-gate trace-only locals with
+/// `wanted()` (see `wanted`). In test builds with `RHP_PIN_TRACE` set the format runs twice.
 macro_rules! note_pin_trace {
     ($($line:tt)*) => {{
         if super::pin_trace::asked() {
@@ -386,11 +394,8 @@ pub(super) use note_pin_trace;
 mod tests {
     use super::*;
 
-    /// **A window is named and never numbered**: a line about a message says which window of this
-    /// app's answered it, and a handle names nothing at all — one that is no window is `none` and one
-    /// that is none of these windows is `other`. Both are asked with no pin state, because that is
-    /// what the naming has to answer from: the handles are published, and a window procedure asks
-    /// this about a window Windows may already be taking apart.
+    /// A window is named, never numbered: null -> `"none"`, unknown -> `"other"`, with no pin
+    /// state set (handle comparisons only, safe from a window procedure).
     #[test]
     fn a_window_is_named_by_what_this_app_knows_of_it() {
         assert_eq!(
@@ -405,9 +410,8 @@ mod tests {
         );
     }
 
-    /// **A window nobody can be asked about is described rather than named**, and the two handles a
-    /// line is written about with no window behind them are the two words a run has to tell apart: no
-    /// window at all versus a number that names none any more.
+    /// Null handle -> `"none"`; a stale handle -> `"invalid"` from `a_window_description` and
+    /// `"none"` from `what_is_above` (no z-order neighbour).
     #[test]
     fn a_window_no_question_can_be_asked_about_is_still_described() {
         assert_eq!(a_window_description(HWND(std::ptr::null_mut())), "none");

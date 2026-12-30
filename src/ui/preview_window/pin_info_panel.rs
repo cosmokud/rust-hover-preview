@@ -1,24 +1,24 @@
-//! The hover `Info Panel` that persists in Pin Mode (`Information -> Info Panel -> Persist in
-//! Pin Mode`).
+//! Persistent Pin Mode `Info Panel` (`Information -> Info Panel -> Persist in Pin Mode`): the
+//! hover `Info Panel` content/style carried beside the pin in its own top-level layered popup.
 //!
-//! The panel is the same panel a hover preview wears: the file's name and the captioned facts
-//! `Information -> Verbosity -> Hover Preview` asks for, arranged in `Position`'s side and
-//! `Columns`'s arrangement, painted in the chrome theme's palette. It is carried in a top-level
-//! layered popup of its own, owned by the pin's window, placed beside the pin's window on the side
-//! the settings name so it never covers the pin's media. It follows the pin's moves and resizes,
-//! hides with a collapsed or hidden pin, and reads the pin's own path and captured facts on every
-//! sync, so an update the pin takes on (a `Pin Mode -> Update Preview` pick, `Follow Selection` or
-//! a walk) repaints the panel with the new file's name and facts and lays it out again with the
-//! current tray `Position` and `Columns` settings.
+//! Content: pin file name + `pin.info.info_panel_facts_in(hover_info_mode)` facts, laid out by
+//! `hover_info_panel_{position,horizontal,vertical}` (`InfoPanelStyle`) and painted with
+//! `ChromePalette::current()`. Active only when `hover_info_panel_persist_in_pin_mode` is true and
+//! `hover_chrome_bar == HoverChromeBar::InfoPanel` (see `current_panel_config`).
 //!
-//! The text in the panel is selectable: a press on a line starts a selection drag that the panel
-//! itself captures, so the pointer can leave the text (or the panel) and the selection still walks
-//! the text rather than starting a window move; `Ctrl`+`C` copies what is selected. A press on
-//! the panel that is not on text is a press on the pin's background: it clears the selection and
-//! begins the same move drag a press on the pin's media begins, so the preview and the panel travel
-//! together. A right-click opens the pin's own themed menu on its `Info Panel` page: a
-//! `Copy Details` row above the pin's rows, which puts every fact the panel says about the file
-//! on the clipboard, whether or not any of it is selected.
+//! Window: `WS_POPUP` + `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, owned by the pin's
+//! window (`GWLP_HWNDPARENT`), painted through `UpdateLayeredWindow` (`ULW_ALPHA`). Placed by
+//! `plan_pin_info_panel` beside the pin on the configured side and clamped into the work area (a
+//! tight work area can clamp it over the pin window). `sync` re-reads the pin's path and facts on
+//! every call, so a pin update (`Pin Mode -> Update Preview` pick, `Follow Selection`, walk)
+//! repaints the new name/facts with current tray `Position`/`Columns`; a collapsed, hidden or
+//! minimized pin hides the panel.
+//!
+//! Input: text is selectable — a press on a line captures the panel and drags a selection across
+//! lines, and `Ctrl`+`C` copies it. A press off text clears the selection and begins the pin's own
+//! `PinDragAction::Move` drag so pin and panel travel together. Right-click opens the pin menu on
+//! `PinMenuPage::InfoPanel`: `Copy Details` above the pin's rows, copying every panel fact whether
+//! or not anything is selected.
 
 use super::*;
 use crate::config::config::{
@@ -50,24 +50,24 @@ static INFO_PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static INFO_PANEL_OWNER: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
-    /// The GDI surface the panel is painted into, kept between paints.
+    /// GDI DIB surface the panel paints into, kept between paints; freed by `release_surface`.
     static INFO_PANEL_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-    /// What the panel's layered surface was last painted from, so an unchanged panel only moves
-    /// when the pin is dragged.
+    /// Last painted snapshot (`PinInfoPanelPainted`: plan, content, palette, selection); `sync`
+    /// repaints only when `matches`/`matches_content` fails, so an unchanged panel only repositions.
     static INFO_PANEL_PAINTED: RefCell<Option<PinInfoPanelPainted>> = const { RefCell::new(None) };
-    /// The text lines the panel is showing, with their character columns, for hit-testing and a
-    /// selection; built from the same layout the surface was painted from.
+    /// Current `InfoPanelTextLine`s (text + char-boundary offsets) for hit-testing, selection and
+    /// copy; built from the same layout as the paint.
     static INFO_PANEL_TEXT: RefCell<Option<Vec<InfoPanelTextLine>>> = const { RefCell::new(None) };
-    /// The selection the reader made in the panel's text, if any.
+    /// Current text selection in the panel, if any.
     static INFO_PANEL_SELECTION: RefCell<Option<PanelTextSelection>> = const { RefCell::new(None) };
-    /// Whether the panel itself holds the pointer for a selection drag.
+    /// True while the panel holds mouse capture for a selection drag.
     static INFO_PANEL_SELECTING: Cell<bool> = const { Cell::new(false) };
-    /// Where the panel window was last placed and which band it was put in, so an unchanged panel
-    /// is not repositioned or re-shown on every sync a pin paint or move asks for.
+    /// Last `PanelPlacement` applied by `sync`; `SetWindowPos` runs only when
+    /// `!visible || shown_at != Some(wanted)`.
     static INFO_PANEL_SHOWN_AT: Cell<Option<PanelPlacement>> = const { Cell::new(None) };
 }
 
-/// Where the panel window was last put and whether it was put in the topmost band.
+/// Last applied panel placement: box + topmost band (`SetWindowPos` inputs).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PanelPlacement {
     x: i32,
@@ -77,9 +77,8 @@ struct PanelPlacement {
     topmost: bool,
 }
 
-/// Where the pin's persistent `Info Panel` goes for the pin window, its media box and the
-/// display's work area: the side, arrangement, box and place. It is a value of its own so the
-/// planning is testable without a window.
+/// Resolved panel placement for a pin window/media box/work area: side, mode and box; a value so
+/// `plan_pin_info_panel` is testable without windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PinInfoPanelBox {
     pub(super) side: hover_chrome::InfoPanelSide,
@@ -90,8 +89,7 @@ pub(super) struct PinInfoPanelBox {
     pub(super) height: i32,
 }
 
-/// How well a side leaves the panel room on the work area: whether it fits, then whether its
-/// orientation suits the pin's shape, then the outer side's rank.
+/// One side's placement scored lexicographically by `(fits, matches_aspect, side.rank())` for `Best`.
 #[derive(Clone, Copy)]
 struct Candidate {
     box_: PinInfoPanelBox,
@@ -106,10 +104,17 @@ impl Candidate {
     }
 }
 
-/// The panel's box for `side`: the horizontal (top/bottom) side spans the pin's width, the
-/// vertical (left/right) side asks for its natural width. A fixed vertical side narrows the
-/// configured column count one column at a time down to one while the border on that side has
-/// no room for it, mirroring the hover panel's fixed-side rule.
+/// Panel box for one `side`. A horizontal side spans the media box width (`content.2 - content.0`);
+/// a vertical side uses its natural width (columns request `0`; single-line natural clamped to work
+/// width).
+/// Fixed vertical side (`narrow`): with a columns mode configured, decrement columns (`clamp(1, 5)`)
+/// until panel width fits `room` beside the pin (`work.right - window.2` for Right,
+/// `window.0 - work.left` for Left) or columns == 1; mirrors `hover_chrome`'s fixed-side rule.
+/// `narrow` is false for `Best`.
+/// Placement: Right `(window.2, content.1)`, Left `(window.0 - w, content.1)`,
+/// Bottom `(window.0, window.3)`, Top `(window.0, window.1 - h)`, then clamped into `work`.
+/// CONTRACT: width/height >= 1; `fits` = raw box inside `work`; `matches_aspect` =
+/// `side.horizontal() != (content height >= content width)`.
 fn plan_pin_panel_side(
     window: ScreenRegion,
     content: ScreenRegion,
@@ -186,8 +191,10 @@ fn plan_pin_panel_side(
     }
 }
 
-/// Plan the persistent `Info Panel` around a pin's window and media box in its display's work
-/// area, following `context.style.position` and the per-orientation column settings.
+/// Plan the panel around a pin's window/media box in its display work area.
+/// CONTRACT: fixed `context.style.position` -> that side with `narrow = true`; `Best` -> tries
+/// `[Right, Left, Bottom, Top]` with `narrow = false` and picks the best
+/// `(fits, matches_aspect, side.rank())` (`Candidate::better_than`); result is clamped into `work`.
 pub(super) fn plan_pin_info_panel(
     window: ScreenRegion,
     content: ScreenRegion,
@@ -220,8 +227,9 @@ pub(super) fn plan_pin_info_panel(
     best.box_
 }
 
-/// The current panel configuration: whether the hover `Info Panel` persists in Pin Mode, where
-/// it goes and how it is arranged, and the verbosity its facts are read at.
+/// Current panel config: `None` when `CONFIG` is poisoned; else `(active, style, hover_info_mode)`
+/// with `active = hover_info_panel_persist_in_pin_mode && hover_chrome_bar == HoverChromeBar::InfoPanel`
+/// and `style` from `hover_info_panel_{position,horizontal,vertical}`.
 fn current_panel_config() -> Option<(bool, InfoPanelStyle, HoverInfoMode)> {
     let config = CONFIG.lock().ok()?;
     let active = config.hover_info_panel_persist_in_pin_mode
@@ -237,7 +245,7 @@ fn current_panel_config() -> Option<(bool, InfoPanelStyle, HoverInfoMode)> {
     ))
 }
 
-/// The box of a real window on the screen, or nothing where it cannot be read.
+/// `GetWindowRect` box of a live window; `None` on failure or empty box.
 fn window_region(hwnd: HWND) -> Option<ScreenRegion> {
     let mut rect = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
@@ -249,16 +257,16 @@ fn window_region(hwnd: HWND) -> Option<ScreenRegion> {
     ))
 }
 
-/// A place in the panel's text: a line in the order the panel placed them and a character
-/// boundary within it, from 0 to the number of characters in the line.
+/// Position in panel text: `line` index in `INFO_PANEL_TEXT` order, `character` = char boundary
+/// `0..=chars_in_line`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PanelTextPos {
     line: usize,
     character: usize,
 }
 
-/// One end of a text selection in the panel, kept as anchor and moving caret so a drag that runs
-/// backwards selects the same text as one that runs forwards.
+/// Selection endpoints: `anchor` (where the press began) and `caret` (moving end); `ordered()`
+/// sorts them so a backwards drag selects the same text as a forward one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PanelTextSelection {
     anchor: PanelTextPos,
@@ -283,9 +291,9 @@ fn line_character_count(line: &InfoPanelTextLine) -> usize {
     line.text.chars().count()
 }
 
-/// Whether a point in the panel's own coordinates is on the glyphs of this line. The one-pixel
-/// room the painter leaves before the run's origin belongs to the run, so the first pixel of a line
-/// is still a press on its text rather than the panel's background.
+/// Whether `(x, y)` in panel coordinates is on this line's text cell:
+/// `[line.x - 1, line.x + width.max(1))` x `[line.y, line.y + height.max(1))`. The 1px left margin
+/// belongs to the run because `InfoPanelTextLine.x` is the painter's origin (`layout line.x + 1`).
 fn line_contains_point(line: &InfoPanelTextLine, x: i32, y: i32) -> bool {
     let left = line.x - 1;
     let right = line.x + line.width.max(1);
@@ -294,8 +302,9 @@ fn line_contains_point(line: &InfoPanelTextLine, x: i32, y: i32) -> bool {
     x >= left && x < right && y >= top && y < bottom
 }
 
-/// The character boundary nearest `x` in this line, clamped to the line's ends so a pointer that
-/// has left the text keeps selecting the first or last character rather than stopping.
+/// Character boundary nearest `x` in `line` among `line.offsets` (`0..=chars`), clamped to the
+/// first/last boundary when `x` is outside the run; `0` when `offsets` is empty; ties pick the
+/// earlier boundary.
 fn character_near(line: &InfoPanelTextLine, x: i32) -> usize {
     if line.offsets.is_empty() {
         return 0;
@@ -314,8 +323,8 @@ fn character_near(line: &InfoPanelTextLine, x: i32) -> usize {
     best
 }
 
-/// The text position under a point of the panel, or nothing where the point is on the panel's
-/// background (its padding, the gaps between lines or between columns).
+/// Text position under panel point `(x, y)`: first line whose cell contains it, with nearest char
+/// boundary; `None` on panel background (padding, line gaps, column gaps).
 fn text_hit(lines: &[InfoPanelTextLine], x: i32, y: i32) -> Option<PanelTextPos> {
     lines.iter().enumerate().find_map(|(line, text)| {
         line_contains_point(text, x, y).then(|| PanelTextPos {
@@ -325,11 +334,10 @@ fn text_hit(lines: &[InfoPanelTextLine], x: i32, y: i32) -> Option<PanelTextPos>
     })
 }
 
-/// The text position nearest any point, even one well away from the text: the vertical distance
-/// to a line's cell picks the row (so a pointer level with a line reads that line rather than a
-/// wider one elsewhere), the horizontal distance to its glyphs picks the column, and the line's
-/// nearest character boundary picks the character. This is what keeps a selection drag begun on
-/// text a selection drag wherever the pointer goes.
+/// Nearest text position to any point, even outside the panel: line chosen by lexicographic
+/// `(dy^2, dx^2)` against each line's cell (vertical distance primary so a pointer level with a
+/// line reads that line), then `character_near(line, x)`. Keeps a selection drag begun on text
+/// walking text wherever the pointer goes. `None` when `lines` is empty.
 fn nearest_text_position(lines: &[InfoPanelTextLine], x: i32, y: i32) -> Option<PanelTextPos> {
     let mut best: Option<((i64, i64), usize)> = None;
     for (index, line) in lines.iter().enumerate() {
@@ -364,9 +372,8 @@ fn nearest_text_position(lines: &[InfoPanelTextLine], x: i32, y: i32) -> Option<
     })
 }
 
-/// What a selection takes out of the panel's text: the covered characters of each line, the two
-/// ends cut to the characters the selection names, joined the way Windows joins lines. Nothing is
-/// taken for an empty selection or one with no text under it.
+/// Selected text: per covered line the chars from `from` to `to` (ends clamped to the line's char
+/// count), joined with `\r\n`. `None` for an empty selection, no lines, or empty result.
 fn selection_text(lines: &[InfoPanelTextLine], selection: PanelTextSelection) -> Option<String> {
     if selection.is_empty() || lines.is_empty() {
         return None;
@@ -400,8 +407,9 @@ fn selection_text(lines: &[InfoPanelTextLine], selection: PanelTextSelection) ->
     (!text.is_empty()).then_some(text)
 }
 
-/// The rectangles the selection's wash covers, one per line range: the pixels from the first
-/// selected character's boundary to the last's, over that line's cell.
+/// Highlight rectangles for `selection`, one per covered line: x from `offsets[from]` to
+/// `offsets[to]` (indices clamped to `offsets.len() - 1`), y over the line's cell; empty for
+/// `None`/empty selection or zero-width/offset-less lines.
 fn selection_rects(
     lines: &[InfoPanelTextLine],
     selection: Option<PanelTextSelection>,
@@ -495,9 +503,8 @@ impl PinInfoPanelPainted {
         }
     }
 
-    /// Whether the panel's content and colours are what was last painted, without asking about
-    /// the selection laid over them: the text geometry and the view can be kept across a drag
-    /// that only moves the selection.
+    /// Whether plan, content, style and palette equal the last paint, ignoring `selection`: lets a
+    /// drag that only moves the selection skip rebuilding text lines and repainting content.
     fn matches_content(
         &self,
         plan: &PinInfoPanelBox,
@@ -534,8 +541,9 @@ impl PinInfoPanelPainted {
     }
 }
 
-/// Forget the selection and any selection capture the panel holds. Used when the panel hides, is
-/// made again, or its text changes so the places the selection named are gone.
+/// Clear `INFO_PANEL_SELECTION`/`INFO_PANEL_SELECTING` and release the panel's mouse capture if it
+/// holds it (`GetCapture() == INFO_PANEL_HWND`). Called when the panel hides, is recreated, or its
+/// text lines change (stored selection positions no longer name the same text).
 fn forget_selection() {
     INFO_PANEL_SELECTION.with(|cell| {
         *cell.borrow_mut() = None;
@@ -579,8 +587,12 @@ fn panel_cursor_over_text(hwnd: HWND) -> bool {
     panel_text_hit(point.x, point.y).is_some()
 }
 
-/// A press on the panel: on text it starts a selection the panel captures, off text it clears the
-/// selection and begins the pin's own move drag so the preview and the panel travel together.
+/// Left press on the panel at panel point `(x, y)`. On text: collapsed selection at the hit,
+/// selecting = true, `SetCapture(hwnd)`, focus the pin if `!pin_is_focused()`, `sync`. Off text:
+/// drop the selection, selecting = false, begin the pin's move drag
+/// (`begin_pin_drag(owner, &Win32PinWindow, PinDragAction::Move, true)`), focus the pin, `sync` if
+/// a selection was cleared. `owner` = recorded owner if a live window, else `pinned_window()`.
+/// SAFETY: `hwnd` is the panel's own window, called from its window procedure.
 unsafe fn panel_left_press(hwnd: HWND, x: i32, y: i32) {
     let owner = panel_owner()
         .filter(|owner| unsafe { IsWindow(*owner) }.as_bool())
@@ -613,27 +625,30 @@ unsafe fn panel_left_press(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-/// What the panel's `Copy Details` row puts on the clipboard for `pin`: every captioned fact the
-/// panel says about the file it stands beside, at the hover verbosity the panel is in, or empty
-/// when the persistent panel is not asked for. It is read off the pin rather than the painted
-/// lines so a single-line panel clipped by its width still copies every fact whole, and the pin
-/// is handed in so the menu's paint can ask without taking the pin's lock again.
+/// `Copy Details` text for `pin`: `pin.info.info_panel_facts_in(mode).1` (the ` · `-joined
+/// captioned facts) at `current_pin_info_panel_mode()` (hover verbosity); empty when the persistent
+/// panel is inactive or `CONFIG` is poisoned. Read off the pin, not the painted/clipped lines, so a
+/// clipped single-line panel still copies every fact; `pin` is passed in so a menu paint already
+/// holding the pin lock does not re-lock.
 pub(super) fn details_for(pin: &PinnedPreview) -> String {
     current_pin_info_panel_mode()
         .map(|mode| pin.info.info_panel_facts_in(mode).1)
         .unwrap_or_default()
 }
 
-/// The whole of the standing pin's details, read where no pin is in hand.
+/// Details text for the standing pin (`pin_state()` -> `details_for`), or empty when there is no
+/// pin or the lock is poisoned. Used by the panel menu's `Copy Details` press, which holds no pin
+/// borrow (`pin_menu::info_panel_menu_row_press`).
 pub(super) fn panel_details_text() -> String {
     pin_state()
         .and_then(|pinned| pinned.pin().map(details_for))
         .unwrap_or_default()
 }
 
-/// Open the pin's own themed right-click menu at the point a right-click landed on the panel:
-/// the panel's page stands above the pin's rows, drawn and answered by the same road as every
-/// other right-click menu a pinned window opens (see `pin_menu::open_pin_menu`).
+/// Open the pin's own themed menu on `PinMenuPage::InfoPanel` at the screen point of a panel
+/// right-click at panel point `(x, y)` (converted with `client_to_screen`); no-op when the owner is
+/// gone. Same menu road as every pinned window (`pin_menu::open_pin_menu`).
+/// SAFETY: called from the panel's window procedure on its own `hwnd`.
 unsafe fn show_panel_menu(hwnd: HWND, x: i32, y: i32) {
     let owner = panel_owner()
         .filter(|owner| unsafe { IsWindow(*owner) }.as_bool())
@@ -645,9 +660,11 @@ unsafe fn show_panel_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe { open_pin_menu(owner, screen_x, screen_y, PinMenuPage::InfoPanel) };
 }
 
-/// Extend the panel's selection while the panel holds the pointer for it. The point may be well
-/// outside the panel — or away from its text — and it still walks the nearest text place rather
-/// than ending the drag or becoming a window move.
+/// Extend the selection while `INFO_PANEL_SELECTING`: the caret follows `nearest_text_position`
+/// of the message point even outside the panel/text; `sync` runs when the caret moved.
+/// CONTRACT: returns false when not selecting (message falls through to `DefWindowProcW`), true
+/// otherwise (including when there are no text lines).
+/// SAFETY: `lparam` is the `WM_MOUSEMOVE` lParam of the panel's own window procedure.
 unsafe fn panel_selection_drag(lparam: LPARAM) -> bool {
     if !INFO_PANEL_SELECTING.with(|cell| cell.get()) {
         return false;
@@ -677,6 +694,10 @@ unsafe fn panel_selection_drag(lparam: LPARAM) -> bool {
     true
 }
 
+/// Panel window procedure: `WM_LBUTTONDOWN` -> `panel_left_press`; `WM_MOUSEMOVE` ->
+/// `panel_selection_drag`; `WM_LBUTTONUP` ends a selecting drag and releases capture;
+/// `WM_CAPTURECHANGED` clears selecting; `WM_RBUTTONDOWN` -> `show_panel_menu`; `WM_SETCURSOR`
+/// sets I-beam while selecting or over text, else arrow, and returns 1 (handled).
 unsafe extern "system" fn info_panel_proc(
     hwnd: HWND,
     message: u32,
@@ -725,9 +746,13 @@ unsafe extern "system" fn info_panel_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-/// The popup window, made the first time it is needed and kept: a top-level layered popup owned by
-/// the pin whose window it follows, interactive so its text can be selected and its background
-/// dragged as the pin's own.
+/// Panel window for `owner`, created on first use and kept. Recreates (destroys the existing
+/// window, forgets its layered surface + `PAINTED`/`TEXT`/`SHOWN_AT` + selection) when the stored
+/// handle is dead or its owner differs. Creates `WS_POPUP` +
+/// `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` (class `RustHoverPreviewPinInfoPanel`),
+/// sets `GWLP_HWNDPARENT = owner`, stores `INFO_PANEL_HWND`/`INFO_PANEL_OWNER`.
+/// ORDER: class registered once (`REGISTERED: Once`); `RegisterClassExW` failure is ignored (class
+/// may already exist), `CreateWindowExW` failure -> `None` (caller hides).
 unsafe fn ensure_panel(owner: HWND) -> Option<HWND> {
     let raw = INFO_PANEL_HWND.load(Ordering::SeqCst);
     if raw != 0 {
@@ -791,8 +816,11 @@ unsafe fn ensure_panel(owner: HWND) -> Option<HWND> {
     Some(hwnd)
 }
 
-/// Hide the panel window and forget what it was painted with. Safe to call from any thread: the
-/// window belongs to the preview loop, so it is asked asynchronously.
+/// Hide the panel window (if visible) and forget `PAINTED`/`TEXT`/`SHOWN_AT` and the selection.
+/// `ShowWindow(SW_HIDE)` on the window's owner thread, `ShowWindowAsync` otherwise;
+/// `INFO_PANEL_HWND`/`INFO_PANEL_OWNER` are kept so the next `sync` reuses the window.
+/// GOTCHA: TLS cells (`PAINTED`/`TEXT`/`SHOWN_AT`/selection) are cleared on the calling thread
+/// only; the preview-loop thread is the expected caller.
 pub(super) fn hide() {
     INFO_PANEL_PAINTED.with(|cell| {
         *cell.borrow_mut() = None;
@@ -823,8 +851,10 @@ pub(super) fn hide() {
     }
 }
 
-/// Whether the visible pin's window can carry a panel at all: there is a pin, it is not collapsed
-/// into its bubble, and its window is on the screen and not minimized.
+/// The visible, non-collapsed pin's window for the panel: `None` when `pinned_window()` is
+/// null/dead/invisible/iconic, `pin_state()` is absent, or `pin.collapsed`. Returns
+/// `(owner, window_box, content_box)`; `window_box` is `window_region(owner)` or
+/// `pin.window_box()`. Takes the pin lock via `pin_state()`.
 fn live_pin_window() -> Option<(HWND, ScreenRegion, ScreenRegion)> {
     let owner = pinned_window();
     if owner.0.is_null() || !unsafe { IsWindow(owner) }.as_bool() {
@@ -842,8 +872,26 @@ fn live_pin_window() -> Option<(HWND, ScreenRegion, ScreenRegion)> {
     Some((owner, window, pin.content))
 }
 
-/// Put the persistent `Info Panel` in line with the standing pin and the settings. Called after
-/// every pin paint, on the pin's own move, and once the pin is shown.
+/// Bring the panel window in line with the standing pin and config. Called from
+/// `pin_chrome_strips::sync_the_chrome_strips` (every pin paint / chrome sync), `window_proc`
+/// `WM_SIZE`, `show_pinned_window` once shown, and `follow_pin` on pin move.
+///
+/// ORDER: `current_panel_config` (inactive/poisoned -> `hide`) -> `live_pin_window` -> pin
+/// title/facts/dpi -> `work_area_at` at pin-window center -> `plan_pin_info_panel` ->
+/// `ChromePalette::current` -> `ensure_panel(owner)` -> layout/lines -> paint -> place -> band.
+/// Any missing piece hides and returns.
+/// CONTRACT: title = `pin.path` file name; facts = `pin.info.info_panel_facts_in(hover_info_mode)`;
+/// columns layout via `cached_info_panel_layout_for(requested = content width if horizontal else 0,
+/// dpi, title, items, columns)`; single-line via `single_line_info_panel_text_lines`.
+/// `PAINTED.matches_content` skips text rebuild/paint when plan/content/palette are unchanged;
+/// `PAINTED.matches` also compares selection. Text lines are recomputed only when content changed;
+/// if they changed, the selection is forgotten. A hidden strip (`!IsWindowVisible(strip)`) clears
+/// the selection and forces repaint + `SetWindowPos`.
+/// UNIT: surface pixels are `width * height * 4` bytes (32bpp DIB) copied into the layered surface;
+/// `UpdateLayeredWindow` uses `AC_SRC_ALPHA`/`ULW_ALPHA`.
+/// GOTCHA: `SetWindowPos` runs only when `!visible || INFO_PANEL_SHOWN_AT != wanted` (placement
+/// includes `topmost`); its result is ignored. Ends with `hover_chrome::finish_handover()` so the
+/// hover stand-in strip goes only after the pin's panel is on screen.
 pub(super) fn sync() {
     let Some((active, style, info_mode)) = current_panel_config() else {
         hide();
@@ -931,8 +979,8 @@ pub(super) fn sync() {
             forget_selection();
         }
     }
-    // A panel that was hidden behind this sync's back keeps no selection: the text it selected
-    // was taken off the screen with the panel.
+    // GOTCHA: a panel hidden behind this sync's back (e.g. owner hidden) keeps no selection; it is
+    // cleared and the panel is repainted/shown below.
     let visible = unsafe { IsWindowVisible(strip) }.as_bool();
     if !visible {
         forget_selection();
@@ -1056,13 +1104,14 @@ pub(super) fn sync() {
         };
         INFO_PANEL_SHOWN_AT.with(|cell| cell.set(Some(wanted)));
     }
-    // The pin's own panel is on screen: the hover's Info Panel strip that stood in for it during
-    // the handover can go now without a frame of desktop showing where the panel stands.
+    // ORDER: panel is painted/placed; release the hover Info Panel stand-in strip
+    // (`hover_chrome::finish_handover`) now so no frame shows desktop where it stood.
     hover_chrome::finish_handover();
 }
 
-/// Follow the pin's own motion: the popup is a top-level window owned by the pin, so a move
-/// repaints nothing and this puts it back beside the pin.
+/// Follow the pin's own motion (`WM_MOVE`/`WM_WINDOWPOSCHANGED`): the popup is a top-level owned
+/// window so a pin move repaints nothing; calls `sync()` when the panel is visible
+/// (`GWL_STYLE & WS_VISIBLE`) or the persistent panel config is active; otherwise no-op.
 pub(super) fn follow_pin() {
     let raw = INFO_PANEL_HWND.load(Ordering::SeqCst);
     let showing = raw != 0
@@ -1073,10 +1122,12 @@ pub(super) fn follow_pin() {
     }
 }
 
-/// Whether `Ctrl`+`C` has just been pressed for a non-empty selection in the persistent panel.
-/// Read from the keyboard the way the text preview's copy is, and only while the pin holds the
-/// keyboard (which a press on the panel asks for): a chord pressed in another window must not
-/// copy text out of a panel standing behind it.
+/// Whether `Ctrl`+`C` was just pressed with a non-empty panel selection and the pin focused.
+/// False while `text_find::is_open()`, without a selection, or when `!pin_is_focused()` (a chord
+/// pressed in another window must not copy a panel standing behind it).
+/// UNIT: polls `GetAsyncKeyState(VK_CONTROL)` high bit (down) and `VK_C` low bit (pressed since
+/// last poll, consumed by this read) — the panel never takes focus, so no key message arrives.
+/// XREF: same polling pattern as `text_selection::text_preview_copy_requested`.
 pub(super) fn copy_requested() -> bool {
     if text_find::is_open() {
         return false;
@@ -1093,7 +1144,8 @@ pub(super) fn copy_requested() -> bool {
     }
 }
 
-/// Put the panel's selected text on the clipboard, answering whether there was anything to copy.
+/// Copy the panel's selected text via `text_selection::write_clipboard_text` (owner = live panel
+/// window else `pinned_window()`); false when there is no non-empty selection text.
 pub(super) fn copy_selection() -> bool {
     let text = INFO_PANEL_TEXT.with(|text_cell| {
         let text = text_cell.borrow();
@@ -1114,9 +1166,9 @@ pub(super) fn copy_selection() -> bool {
     unsafe { text_selection::write_clipboard_text(hwnd, &text) }
 }
 
-/// Drop any selection the panel holds and paint the highlight away, for a press on the pin's own
-/// window: the panel's text is no longer what the hand is on, and a later `Ctrl`+`C` should copy
-/// what the pin itself holds rather than a selection left behind on the panel.
+/// Clear the panel selection/capture and repaint the highlight away when there was a selection.
+/// Called on a press on the pin's own window (`window_proc` `WM_LBUTTONDOWN`) so a later `Ctrl`+`C`
+/// copies the pin's own selection, not a stale panel selection.
 pub(super) fn clear_selection() {
     let had_selection = INFO_PANEL_SELECTION.with(|cell| cell.borrow_mut().take().is_some());
     let was_selecting = INFO_PANEL_SELECTING.with(|cell| cell.replace(false));
@@ -1134,7 +1186,9 @@ pub(super) fn clear_selection() {
     }
 }
 
-/// Give back the GDI surface the panel paints into once nothing of the app's is on screen.
+/// Drop the cached GDI surface and painted snapshot (`try_borrow_mut`, skipped if borrowed).
+/// Called from `release_idle_surfaces` when `nothing_is_on_screen_here`; does not clear
+/// `TEXT`/`SELECTION`/`SHOWN_AT`.
 pub(super) fn release_surface() {
     INFO_PANEL_SURFACE.with(|cell| {
         if let Ok(mut held) = cell.try_borrow_mut() {
@@ -1250,8 +1304,8 @@ mod tests {
 
     #[test]
     fn best_prefers_a_side_with_room_and_the_shape_of_the_pin() {
-        // A landscape pin with plenty of room everywhere prefers the right / bottom sides; the
-        // outer side wins when both leave the panel its room.
+        // Landscape pin with room everywhere: horizontal sides match the aspect (`matches_aspect`
+        // outranks `rank`), so Bottom beats Right; the assertion accepts either right/bottom.
         let content = (500, 300, 900, 525);
         let window = (500, 270, 900, 525);
         let plan = plan_pin_info_panel(
@@ -1273,8 +1327,8 @@ mod tests {
             plan.side
         );
 
-        // At the display's right edge, Best moves the panel to a side with room instead of
-        // clamping it over the pin.
+        // At the display's right edge, Best picks Left (a side with room) instead of clamping
+        // Right over the pin.
         let at_right = (1500, 300, 1900, 700);
         let window_at_right = (1500, 270, 1900, 700);
         let near_edge = plan_pin_info_panel(
@@ -1293,8 +1347,9 @@ mod tests {
 
     #[test]
     fn a_fixed_vertical_panel_narrows_columns_when_the_border_has_no_room() {
-        // The pin ends 60 px from the display's right edge: five columns cannot fit in 60 px,
-        // so the panel narrows until it does rather than spilling over the screen.
+        // The pin ends 60 px from the display's right edge (work.right - window.2): five columns
+        // cannot fit in 60 px, so columns narrow down to OneColumn; if even one column exceeds
+        // the room, clamping moves the panel left over the pin window, never off-screen.
         let work = ScreenBounds {
             left: 0,
             top: 0,
