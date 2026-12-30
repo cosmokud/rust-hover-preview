@@ -13,13 +13,15 @@ unsafe extern "system" fn a_window_proc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // Safety: the default procedure answers a message this test window's class never handles.
+    // SAFETY: `DefWindowProcW` answers a message this test window's class never handles.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// A window of this test's own, named after a class the Shell uses: class names are per process, so a
-/// name Explorer holds is free here and the tree is the part of the desktop the test is about. The
-/// window is made where no display is and is never shown.
+/// Test-owned window registered under a Shell class name (`Progman`, `SHELLDLL_DefView`,
+/// `SysListView32`); class names are per process, so names Explorer holds are free here.
+/// SAFETY: caller owns the returned HWND (children are destroyed with their parent) and must
+/// `DestroyWindow` it; created off-screen at `(-32000, -32000)` 320x240 and never shown;
+/// `WS_CHILD` when `parent` is `Some`, else `WS_POPUP` top-level.
 unsafe fn a_window(class: PCWSTR, parent: Option<HWND>) -> HWND {
     let instance = unsafe { GetModuleHandleW(None) }.expect("this module");
     let wc = WNDCLASSW {
@@ -49,13 +51,18 @@ unsafe fn a_window(class: PCWSTR, parent: Option<HWND>) -> HWND {
     .expect("a window of the test's own")
 }
 
-/// **The desktop's icon view is classified as its own listing**, out of the same tree the Shell draws
-/// it in: `Progman` -> `SHELLDLL_DefView` -> `SysListView32`. The window under the pointer is the list
-/// (or the view), the frame is `Progman`, and both name the listing the desktop answers by — so the
-/// pointer's item walk, the keyboard's, and the Shell view lookup all branch the same way.
+/// Desktop icon view classifies as `Listing::Desktop` out of the Shell's own tree
+/// `Progman` -> `SHELLDLL_DefView` -> `SysListView32` (`desktop::the_desktop_frame_of`,
+/// `shell_views::item_window_of`).
+/// Both the view and the list under `Progman` resolve to the same frame, and `Listing::of`
+/// classifies both as `Desktop`, so pointer walk, keyboard walk and Shell view lookup branch the
+/// same way.
+/// INVARIANT: the never-shown icon list is still `Listing::Desktop` but NOT
+/// `window_classes::desktop_listing_matches` (that requires the visible icon list), so a hidden
+/// icon view is no listing a preview is made in.
 #[test]
 fn a_desktop_icon_view_resolves_as_the_desktop_listing() {
-    // Safety: every window here is this test's own, made where no display is, and put away below.
+    // SAFETY: every window is this test's own, created off-screen; handles are destroyed below.
     let (desktop, def_view, list) = unsafe {
         let desktop = a_window(w!("Progman"), None);
         let def_view = a_window(w!("SHELLDLL_DefView"), Some(desktop));
@@ -86,7 +93,8 @@ fn a_desktop_icon_view_resolves_as_the_desktop_listing() {
          is made in"
     );
 
-    // Safety: every handle is this test's own and each is put away once here.
+    // SAFETY: every handle is this test's own; each is passed to `DestroyWindow` once (children
+    // cascade from `desktop`), errors ignored.
     unsafe {
         let _ = DestroyWindow(desktop);
         let _ = DestroyWindow(def_view);

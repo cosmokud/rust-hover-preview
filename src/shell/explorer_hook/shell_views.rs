@@ -1,24 +1,25 @@
-//! The Shell side of the same question: the views a window holds, the item at an index
-//! in one of them, and the path that item names.
+//! Shell-view side of hovered-item resolution: the views a window holds, the item at an index in
+//! one of them, and the file path that item names.
 //!
-//! Two ways to one file, because the UI Automation answer is the one that answers for
-//! a listing and the Shell one is the one that answers for everything else — a search
-//! result, a virtual folder, a pane drawn by something that is not a list at all.
+//! The item comes from `src/shell/explorer_hook/ui_elements.rs::uia_item_from_point` (UI Automation,
+//! or list reads for Everything/Q-Dir/Desktop). This module turns that `HoveredItem` into a path:
+//! Shell views by frame + `IFolderView2::GetItem` for Explorer folder windows, and the per-listing
+//! resolvers (`file_dialog`, `q_dir`, `everything`, `other_manager`, `desktop`) for listings no
+//! Shell view holds.
 
 use super::*;
 
-/// The window an item is resolved in, from the window under the pointer.
+/// Build the `ItemWindow` for the window under the pointer: root frame (`GetAncestor(GA_ROOT)`),
+/// the window itself (`drawn_in`), and `Listing::of(frame, window)`.
 ///
-/// Both handles come out of the one walk: the window under the pointer, and the root it
-/// belongs to. The root is the frame whose views can be holding the item — a Shell view
-/// has to belong to the window the pointer is over for the items it draws to be the ones
-/// under it — and the window under the pointer is what says which of those views is
-/// drawing it (see `ItemWindow`).
+/// CONTRACT: `None` when `window` or its root is invalid; otherwise `frame` is the root and
+/// `drawn_in` is the leaf window under the pointer (tooltip-stripped by
+/// `src/shell/window_classes.rs::the_window_under_the_point`), which is what tells a frame's views
+/// apart (`src/shell/explorer_hook/views.rs::ItemWindow`).
 ///
-/// The window is handed in rather than read here, because it is the tick's own reading of
-/// what the pointer is over: the item a tick resolves and the place it describes are about
-/// that one window, and a second reading of it would be a second answer to one question
-/// (see `PointerTick`).
+/// WHY input: the caller passes the tick's single `PointerTick::window`
+/// (`src/shell/explorer_hook/hover_location.rs::PointerTick`), so the resolved item and the place
+/// described for it come from one window sample, not two.
 pub(super) fn item_window_of(window: HWND) -> Option<ItemWindow> {
     unsafe {
         if window.is_invalid() {
@@ -38,28 +39,31 @@ pub(super) fn item_window_of(window: HWND) -> Option<ItemWindow> {
     }
 }
 
-/// Every Shell view registered for a window, deduplicated by the view's own
-/// identity.
+/// Every live Shell view registered for `frame`, deduplicated by raw `IUnknown` identity.
 ///
-/// A window that holds several tabs registers one Shell window per tab, and every
-/// one of them answers with the frame's own window — so the frame names a set of
-/// views rather than one, and something else has to say which of them is showing
-/// what the item is: the window the item is drawn in (see `ItemWindow`). Nothing
-/// here skips a tab that is not showing. This walk does not ask a view anything, it
-/// collects them, and which of them answers is settled afterwards.
+/// CONTRACT: walks `resolver.shell_windows` (capped at `SHELL_WINDOW_LIMIT` = 64,
+/// `src/shell/explorer_hook/view_sort.rs`) taking each registration whose `IWebBrowser2::HWND`
+/// equals `frame` and is visible and not minimized; then `QueryService(SID_STopLevelBrowser)` ->
+/// `QueryActiveShellView` -> cast `IFolderView2`. A window with tabs has one registration per tab,
+/// all reporting the frame HWND, so the result is a set and this walk never filters by which tab
+/// is showing (that is `ItemWindow::view_holding`). A view whose `GetWindow` fails is kept with
+/// `view_hwnd = 0`; a view that will not cast to `IFolderView2` is dropped. No view is asked for an
+/// item or folder here.
 ///
-/// What it costs is the reason it is kept rather than made per probe: every
-/// registration is crossed into for the view it holds and for the window that view
-/// is drawn in, so a window holding tabs costs a few calls per tab — and a window
-/// that holds eight of them is not one to walk three dozen times a second. The
-/// caller that keeps the set is `frame_views`.
+/// ORDER: desktop frames branch first, before `shell_windows` is touched — the desktop is not in
+/// `IShellWindows`' enumeration, so its view comes from
+/// `src/shell/explorer_hook/desktop.rs::views_for_desktop` (`FindWindowSW`).
+///
+/// WHY cached by caller: a few COM crossings per registration (per tab); `frame_views` keeps the
+/// result per window instead of re-walking every probe.
 pub(super) fn folder_views_for_window(
     resolver: &ItemResolver,
     frame: isize,
     registrations: Option<i32>,
 ) -> Vec<AnsweredView> {
-    // **The desktop's view is not in the collection**, so it is asked for by the desktop's own
-    // identity instead of by matching a registered browser's window (see `desktop`).
+    // Desktop view is not in `IShellWindows`' enumeration: resolve it by desktop identity
+    // (`src/shell/explorer_hook/desktop.rs::views_for_desktop`, `FindWindowSW`), not by matching a
+    // registered browser HWND.
     if crate::shell::window_classes::desktop_class_matches(HWND(frame as *mut core::ffi::c_void)) {
         return desktop::views_for_desktop(resolver, frame);
     }
@@ -71,10 +75,9 @@ pub(super) fn folder_views_for_window(
     note_probe(&PROBE_VIEW_WALKS);
 
     unsafe {
-        // The count the caller is already holding is the one used: asking the
-        // collection for it again is another crossing into the shell for a number
-        // that is already in hand. It is read here only for a caller that had none,
-        // and a caller in that position is a collection that could not answer.
+        // Reuse the caller's count (`shell_window_count`) instead of a second COM `Count()`
+        // crossing; `None` reaches `Count()` here (earlier count failed or caller had none) and a
+        // failed `Count()` yields an empty set.
         let count = match registrations {
             Some(registrations) => registrations,
             None => match shell_windows.Count() {
@@ -125,10 +128,8 @@ pub(super) fn folder_views_for_window(
                 continue;
             }
 
-            // The window the view is drawn in, which is what says which of a frame's
-            // views an item is drawn by. A view that will not name one is kept with no
-            // window rather than dropped: it can still answer the item question, which
-            // is all this walk asked it for before the window was read.
+            // `GetWindow` may fail: keep the view with `view_hwnd = 0` rather than dropping it —
+            // it can still answer the item question; it just cannot be anchored to `drawn_in`.
             let view_hwnd = shell_view
                 .GetWindow()
                 .map(|hwnd| hwnd.0 as isize)
@@ -151,43 +152,38 @@ pub(super) fn folder_views_for_window(
     candidates
 }
 
-/// How many Shell windows are registered, which is what says whether a window
-/// could be holding tabs.
+/// Number of Shell windows registered desktop-wide (`IShellWindows::Count`), or `None` when there
+/// is no collection or `Count()` fails.
 ///
-/// The number is read once and carried: the walk that looks a window's views up
-/// needs the same count, and asking the collection for it a second time would be a
-/// second crossing into the shell for it — see `folder_views_for_window`.
+/// WHY carried: callers pass it to `frame_views`/`folder_views_for_window` so the walk does not
+/// cross into the shell for it again; it is also the tab/window-change signal that invalidates the
+/// kept `WindowViews` set (see `frame_views`).
 pub(super) fn shell_window_count(resolver: &ItemResolver) -> Option<i32> {
     unsafe { resolver.shell_windows.as_ref()?.Count().ok() }
 }
 
-/// The views a window holds, from the set kept for it where that set still describes
-/// the window, and read from the Shell window collection where it does not.
+/// The views of `frame`: the kept `ItemResolver::window_views` set when it still describes the
+/// window, else a fresh `folder_views_for_window` walk.
 ///
-/// Keeping the set is what turns this path's cost from one paid per probe into one paid
-/// per window: reading it is a crossing into the shell for every Shell window the
-/// desktop holds — a few of them each, and one more for every tab a window is holding —
-/// while asking one of the views it holds for an item is a call or two. What is read
-/// again is read again for one of two reasons, and they are the only two that can leave
-/// the set describing a window that is no longer there: the window the set was read for
-/// is gone, hidden or minimized, or the desktop holds a different number of Shell
-/// windows than it did — which is the one cheap number that moves when a tab or a window
-/// is opened or closed, and the only thing that ever adds a view to a window or takes
-/// one away. Everything else a view does leaves the set alone: navigating is the same
-/// view holding another folder, and which of a frame's views is showing what the item
-/// is, is a question about the window the item is drawn in rather than about the set
-/// (see `ItemWindow`).
+/// CONTRACT: kept iff `set.frame == frame`, `set.is_live()` (frame valid, visible, not minimized;
+/// `src/shell/explorer_hook/views.rs::WindowViews::is_live`), and `registrations` is `None` or
+/// equals `set.registrations`. A non-empty walk is stored; an empty walk stores `None` (never an
+/// empty set). Returns `&[]` when there is no set. On store, `registrations` falls back to
+/// `views.len() as i32` when the caller had `None` (a later readable count that differs re-walks),
+/// and `anchor` resets to `None` because its index was into the old `views`.
 ///
-/// What is *not* kept is a walk that found no view at all. A window showing a folder has
-/// a view in it, so no views means the shell was met between two of them — a window that
-/// has just opened, or a folder change with the old view let go of and the new one not
-/// up yet — and a set of no views is not an answer, it is the absence of one: it can be
-/// asked for no item and it describes no place, and kept it would go on answering that
-/// for as long as the window was up, since neither of the two reasons above follows from
-/// it (the count has not moved, and the window is as live as it ever was). What that
-/// costs is a walk per caller while the shell is between views, which is what the walk
-/// is there for; what it saves is every preview in that window until the next tab, the
-/// next window, or the window being minimized (see `item_file_path`).
+/// INVARIANT: within this function the set is kept only while `frame` is unchanged, the window is
+/// live, and the Shell window count has not moved — the count being the one cheap signal that a
+/// tab or window opened/closed (view added/removed). Navigation keeps the same view object across
+/// folder changes, and which view is showing is decided per item by `ItemWindow::view_holding`
+/// rather than by this set. Explicit drops go through `ItemResolver::forget_window_views`
+/// (`src/shell/explorer_hook/resolver.rs`: main-loop place changes, pin watch, and the retry in
+/// `item_file_path`). An empty walk must never be stored: neither in-function check fires for it
+/// (count unchanged, window live), so the window would stay unanswered until the next tab, window,
+/// minimization, or explicit `forget_window_views`.
+///
+/// WHY: one walk crosses into the shell a few calls per registration (per tab); asking one kept
+/// view for an item is a call or two.
 pub(super) fn frame_views(
     resolver: &mut ItemResolver,
     frame: isize,
@@ -202,24 +198,19 @@ pub(super) fn frame_views(
     if kept {
         note_probe(&PROBE_VIEW_SETS_KEPT);
     } else {
-        // Timed at the walk rather than around the probe: what the shell is being held
-        // for is this, and an answer already in hand costs nothing worth timing.
+        // Time the walk only: a kept hit is cheap and is not a shell hold.
         let started = Instant::now();
         let views = folder_views_for_window(resolver, frame, registrations);
         note_probe_ms(&PROBE_VIEW_SLOWEST_MS, started.elapsed());
 
-        // A walk that found none is a shell between two views rather than a set to keep,
-        // and what is left in hand is nothing so that the next caller reads again (see
-        // the note on an empty walk above).
+        // Empty walk -> store `None`: a shell between two views is not a cacheable answer (see
+        // the `frame_views` INVARIANT).
         resolver.window_views = (!views.is_empty()).then(|| WindowViews {
             frame,
-            // A collection that will not say how many windows it holds leaves the number
-            // of views it produced, which the next probe's count will disagree with — the
-            // set is read again then, which is what a count that could not be read is
-            // worth.
+            // Unreadable count: store the view count produced; the next readable count that
+            // differs forces a re-walk (`registrations.is_none_or` above).
             registrations: registrations.unwrap_or(views.len() as i32),
-            // The views were found again, so the one the pointer was last inside of the
-            // old set says nothing about this one.
+            // New set -> drop the anchor: its index referred to the old `views`.
             anchor: None,
             views,
         });
@@ -231,88 +222,85 @@ pub(super) fn frame_views(
     }
 }
 
-/// The file an item stands for, asked of the view that is drawing it.
+/// The file an item stands for, dispatched to the resolver of its `Listing`.
 ///
-/// The view belongs to a window — the frame the pointer is over, or the one the focused
-/// item is drawn in — and a window that holds tabs registers one Shell window per tab,
-/// all of them answering with the frame's own window, so the frame names a set of views
-/// and not one. Which of them it is, is settled in two steps that must not be confused
-/// with each other.
+/// CONTRACT: non-Shell listings (`Listing::Dialog`, `Listing::QDir`, `Listing::Everything`,
+/// `Listing::OtherManager`, `Listing::Desktop`) answer before `item.index` is read, each through
+/// its own module. Shell listings then need `item.index` (one-based; zero-based `index =
+/// item.index - 1`), and an empty `item.name` is admitted only when `shell_window_count` is
+/// `Some(1)` (a single registered Shell window) because an unnamed item cannot be told from
+/// another tab's item.
 ///
-/// First the view: the window the item is drawn in is a window of exactly one of the
-/// frame's views — the tab that is showing — and that view, and nothing else, is asked
-/// (see `ItemWindow`). A view answers about its own folder's items whether it is showing
-/// or not, so a tab the item is not in is one whose answer is about something else: it
-/// is not asked, and its agreement is not waited for. What that leaves is a pointer in
-/// none of them — over the navigation pane, the toolbar, the details pane, none of which
-/// belongs to a tab — and there the views are told apart the way all of them were before
-/// the item's own window was read: each is asked, and what they answer has to agree.
+/// A frame with tabs registers one Shell window per tab, all reporting the frame HWND, so the
+/// frame names a set of views. Which view answers is two separate steps:
 ///
-/// A set that cannot answer for the window the item is drawn in — no view of it claims that
-/// window, or the one that does says the item at that position is another name — is read
-/// again once before the item is answered with nothing. The item is drawn in this window, so
-/// some view of it holds the item, and what answers otherwise is a set read while the window
-/// was between the two views of a folder change: the view the folder was left from, which
-/// goes on answering for its own folder and which nothing else can tell from a right one (see
-/// `frame_views`).
+/// First the view: `ItemWindow::view_holding` claims the one view whose window contains
+/// `window.drawn_in` (the showing tab), and only that view is asked — a view answers for its own
+/// folder whether or not it is showing, so another tab's agreement is neither asked for nor
+/// waited on. When no view claims `drawn_in` (pointer over navigation pane, toolbar, or details
+/// pane) or the window cannot single one out (all `view_hwnd == 0`, or two views claim
+/// `drawn_in`), every view is asked and answers must agree.
 ///
-/// Then the item: a candidate view is asked whether the item at that position is the
-/// item we are on, by name and nothing else. That is an identity question, and a folder
-/// answers it exactly as a file does — what the item *is* says nothing about which view
-/// holds it. Then, and only for the views that claimed the item, the file: the path the
-/// Shell hands over, gated to a file this app previews. A view that holds the item but
-/// has no file to show it (a folder, an archive, a document) is a *match* with nothing
-/// to preview, not a view that failed to match — treating it as the latter is how
-/// another tab's file gets shown while a folder is hovered. What several matches do has
-/// to agree: two tabs showing the same folder are one answer, while tabs that disagree —
-/// about the file, or about whether there is one at all — are a question the item cannot
-/// settle, and no answer is better than the wrong tab's file.
+/// Retry: a first-attempt result that cannot be trusted — `ViewItem::Unaskable`,
+/// `ViewItem::NotHeld`, or no view claiming `drawn_in` while at least one view names a window
+/// (`unclaimed`) — calls `ItemResolver::forget_window_views` + `ItemResolver::forget_item` and
+/// re-reads once. WHY: a set read while a folder change was mid-swap holds the view the folder was
+/// left from, which still answers for its old folder and is indistinguishable until the item
+/// disagrees. A second-attempt `Unaskable`/`NotHeld` returns `None`; a second-attempt `unclaimed`
+/// falls through to agreement. Sets with no view windows, or two views claiming `drawn_in`, are
+/// not retried.
 ///
-/// **A Common Item Dialog is not a frame with views at all**, so it is answered before
-/// any of this: it registers no Shell window, reports no position for its items, and the
-/// file they stand for is read from the folder it is showing (see
-/// `file_dialog::dialog_item_path`).
+/// Then the item: `view_item` first asks identity (display name vs `item.name`, trimmed,
+/// ASCII-case-insensitive; empty `expected_name` skips the name test) — what the item *is* is not
+/// part of identity, or a folder tab would abstain and another tab's file could answer. Only a
+/// claimed item is asked for its file (`SIGDN_FILESYSPATH`, gated by `normalize_media_path`). A
+/// claimed item with no previewable file (folder, non-previewable kind) is `ViewItem::NoFile`: a
+/// match with nothing to show, not a failed match. Agreement across matches: `matches == 0` ->
+/// `None`; any `NoFile` with more than one match or with differing `File` paths -> `None`; a
+/// single `NoFile` -> `None`; identical `File` paths (two tabs on one folder) -> that path.
 pub(super) fn item_file_path(
     resolver: &mut ItemResolver,
     window: &ItemWindow,
     item: &HoveredItem,
 ) -> Option<PathBuf> {
-    // **A dialog answers before the position is asked for, because it has none to report.**
-    // Its items are the shell's own rows in a `#32770` that registers no Shell window, so
-    // neither an `ItemIndex` nor a position in a view describes any of them — what the dialog
-    // shows is a display name, and the folder it is showing is what turns that name into a
-    // file (see `file_dialog::dialog_item_path`).
+    // Dialog answers before position: a `#32770` registers no Shell window and its rows report no
+    // `ItemIndex`. `src/shell/explorer_hook/file_dialog.rs::dialog_item_path` turns the display
+    // name into a file through the folder the dialog is showing.
     if window.is(Listing::Dialog) {
         return dialog_item_path(resolver, window, item);
     }
 
-    // **A Q-Dir row answers before the position is asked for too.** No Shell view holds the item: the
-    // rows are a list of Q-Dir's own process, and what turns the row into a file is the folder the
-    // pane is showing (see `q_dir::item_path`).
+    // Q-Dir answers before position too: its four `SysListView32` panes live in Q-Dir's own
+    // process and no Shell view holds the row.
+    // `src/shell/explorer_hook/q_dir.rs::item_path` re-reads the row by index and joins cell 0
+    // onto the pane's address-bar folder (or takes an absolute cell 0), gated by
+    // `src/shell/explorer_hook/locations.rs::normalize_media_path`.
     if window.is(Listing::QDir) {
         return q_dir::item_path(resolver, window, item);
     }
 
-    // **An Everything row answers before the position is asked for too, because the position is not a
-    // view's.** The list belongs to Everything rather than to the Shell, so no Shell view holds the item
-    // at that index; what the row draws is the file's path, and that is what turns it into a file (see
-    // `everything::item_path`). It is one function for every road — the pointer's row, the keyboard's and
-    // a walk by index — so all of them answer the same way.
+    // Everything answers before position: its result list lives in Everything's own process and no
+    // Shell view holds the row. `src/shell/explorer_hook/everything.rs::item_path` re-reads the row
+    // by index and `row_file` joins cell 0 (name) onto the first later cell that is an absolute
+    // existing directory. Sole entry point for pointer, keyboard, and selection roads via this
+    // dispatch.
     if window.is(Listing::Everything) {
         return everything::item_path(resolver, window, item);
     }
 
-    // **A GPU-drawn file manager answers before the position is asked for too.** Its rows are its own
-    // process's, not a Shell view's, so no position in a view describes them: the row's name is joined
-    // onto the folder the window shows, and the file's own entry vouches for it (see
-    // `other_manager::item_path`).
+    // GPU-drawn file managers (Arke, rustyfiles, other GPUI apps) answer before position: rows are
+    // not Shell view items. `src/shell/explorer_hook/other_manager.rs::item_path` first tries
+    // path-carrying name/value/description text, then joins candidate names onto a folder read
+    // from the window's own chrome, gated by `normalize_media_path`.
     if window.is(Listing::OtherManager) {
         return other_manager::item_path(resolver, window, item);
     }
 
-    // **A desktop icon answers through the desktop's own Shell view**, found by `FindWindowSW`
-    // rather than in the Shell window collection (see `desktop`). Its row index is the position
-    // `IFolderView2::GetItem` takes, and the view item's path is the file the icon stands for.
+    // Desktop icons answer before position through the desktop Shell view found by
+    // `IShellWindows::FindWindowSW(CSIDL_DESKTOP, SWC_DESKTOP, SWFO_NEEDDISPATCH)` — the desktop is
+    // not in the collection. `src/shell/explorer_hook/desktop.rs::item_path` maps one-based
+    // `item.index` to zero-based `IFolderView2::GetItem` and falls back to a bounded by-name walk
+    // (`find_item_by_name`) on `NotHeld`.
     if window.is(Listing::Desktop) {
         return desktop::item_path(resolver, window, item);
     }
@@ -320,24 +308,20 @@ pub(super) fn item_file_path(
     let index = item.index? - 1;
     let registrations = shell_window_count(resolver);
 
-    // An item with no name cannot be told from another tab's item, so only a window
-    // showing a single view can be answered without one.
+    // Identity is by name only, so an unnamed item cannot be told from another tab's copy: admit
+    // it only when exactly one Shell window is registered (`registrations == Some(1)`).
     if item.name.is_empty() && registrations != Some(1) {
         return None;
     }
 
-    // The view the item is drawn in answers alone. A set that cannot answer for the window
-    // the item is drawn in is read again, once, before what it answered is taken: no view
-    // of it claims that window at all, or the one that does says the item at that position
-    // is another name. Neither is an answer the item can be given — the item is drawn in
-    // this window, so some view of it holds the item — and both are what a set read while
-    // the window was between two views answers with: the walk met the shell as a folder was
-    // being changed, and what it collected was the view the folder was left from. Nothing
-    // else tells that set from a right one — a folder probe asks its place of the same
-    // view, so the view it describes as the place is the one that has been left — which is
-    // why the re-read is here rather than in the walk: it is the item that says the set is
-    // wrong, and every look at the item makes the question askable again (see `frame_views`).
-    // What the re-read costs is one walk of a collection this is holding for exactly that.
+    // Retry once on a set that fails against the item. A view that cannot be asked (`Unaskable`),
+    // names another item at `index` (`NotHeld`), or a set where no view claims `window.drawn_in`
+    // while at least one names a window (`unclaimed`, also true when `drawn_in == 0`) means the
+    // kept set may have been read mid folder swap: the old view answers for its old folder and is
+    // otherwise indistinguishable from a good set (`frame_views`). First failure drops both caches
+    // (`forget_window_views`, `forget_item`) and re-reads. On attempt 1, `Unaskable`/`NotHeld`
+    // returns `None`; `unclaimed` falls to the agreement pass. A set whose views name no window, or
+    // whose windows claim `drawn_in` twice, is not retried and goes straight to agreement.
     for attempt in 0..2 {
         let (asked, anchored, unclaimed) = {
             let views = frame_views(resolver, window.frame, registrations);
@@ -351,13 +335,11 @@ pub(super) fn item_file_path(
                         false,
                     )
                 }
-                // No view of the set claims the window the item is drawn in. Whether that is
-                // the set having been read wrong — which is what the re-read below is for — or
-                // a set whose views cannot be told apart by their windows at all: a set that
-                // names no window can be matched against the item's by nothing, and one whose
-                // windows the item is inside of more than once is a reading that is not
-                // trusted rather than one of several (see `ItemWindow`). Both answer through
-                // the questions below, so neither is read again.
+                // No view of the set claims `drawn_in`. `unclaimed` is true only when some view
+                // names a window and none contains `drawn_in` — the shape of a set read wrong
+                // (re-read below), and also of a pointer over chrome. A set with no view windows,
+                // or with two views claiming `drawn_in` (`view_holding` returns `None`), is
+                // `unclaimed = false`: not retried, answered by the agreement pass below.
                 None => (
                     None,
                     None,
@@ -367,31 +349,32 @@ pub(super) fn item_file_path(
             }
         };
 
-        // The view the item was drawn in is the view the pointer is in, which is what a
-        // probe that is in none of them is answered by: it is remembered here as well as by
-        // the hints, because a hand sweeping a list is this path many times a second and a
-        // folder probe once every few hundred milliseconds (see `WindowViews::anchor`).
+        // Remember the anchored view for probes that land in none of the frame's views (chrome):
+        // this sets `WindowViews::anchor`, which `anchored_view_context`
+        // (`src/shell/explorer_hook/locations.rs`) falls back to. The hint probe also calls
+        // `remember_view` at `FOLDER_PROBE_MS` (200 ms); this path runs on every pointer look, so
+        // it keeps the anchor fresh between hint probes.
         if let Some(anchored) = anchored {
             resolver.remember_view(window.frame, anchored);
         }
 
         match asked {
             Some(ViewItem::File(path)) => return Some(path),
-            // A view that holds the item and has no file to show for it answered what the
-            // item is: a folder, an application, a name no kind claims. That is an answer
-            // and not a reason to ask a tab the pointer is not in.
+            // Claimed item with no previewable file (folder, non-previewable kind), or `index < 0`
+            // from `view_item`: terminal `None`, not a reason to ask tabs the pointer is not in.
             Some(ViewItem::NoFile) => return None,
-            // A view that will not answer, and a view that answers that the item at that
-            // position is another name, are the two answers a set that does not describe
-            // this window gives (see above): both are read again, once.
+            // `Unaskable` and `NotHeld` are the two answers a stale/mid-swap set gives: retried
+            // once on attempt 0, `None` on attempt 1.
             Some(ViewItem::Unaskable | ViewItem::NotHeld) if attempt == 1 => return None,
             Some(ViewItem::Unaskable | ViewItem::NotHeld) => {
-                // The item an answer was read from goes with the set: an answer read
-                // through the views that have been left is about the item of the folder
-                // that has been left, which the pointer may be standing on all the same.
+                // Drop the kept item answer with the views: an answer read through the abandoned
+                // views describes the folder they were left from
+                // (`src/shell/explorer_hook/resolver.rs::ItemResolver::forget_item`).
                 resolver.forget_window_views();
                 resolver.forget_item();
             }
+            // No view claims `drawn_in` though some names a window: re-read once; on attempt 1
+            // this arm no longer matches and `None => break` falls to the agreement pass.
             None if attempt == 0 && unclaimed => {
                 resolver.forget_window_views();
                 resolver.forget_item();
@@ -409,9 +392,8 @@ pub(super) fn item_file_path(
         let views = frame_views(resolver, window.frame, registrations);
         for candidate in views {
             match view_item(&candidate.folder_view, index, &item.name) {
-                // A view that could not be asked answered nothing, which is how it was
-                // counted before the views could be told apart: another view may still
-                // answer, and if none does the item is not one of theirs.
+                // `Unaskable`/`NotHeld` count as nothing: another view may still answer, and
+                // `matches == 0` below means no view held the item.
                 ViewItem::Unaskable | ViewItem::NotHeld => continue,
                 ViewItem::NoFile => {
                     matches += 1;
@@ -422,7 +404,8 @@ pub(super) fn item_file_path(
                     match &answer {
                         None => answer = Some(path),
                         Some(existing) if !same_path(existing, &path) => disagreed = true,
-                        // Another tab showing the same folder is the same answer.
+                        // Same path (ASCII-case-insensitive, `locations.rs::same_path`): two tabs
+                        // showing the same folder agree.
                         Some(_) => {}
                     }
                 }
@@ -434,9 +417,10 @@ pub(super) fn item_file_path(
         return None;
     }
 
-    // Tabs that do not agree about what the item is — one holding a file, another
-    // holding a folder, a name that is in both at that position — cannot be told
-    // apart, and either answer could be the wrong tab's.
+    // Agreement pass: a `NoFile` match with any second match or disagreeing file paths -> `None`
+    // (one tab holds a file, another a folder at the same position); differing `File` paths ->
+    // `None`. A single `NoFile` falls through to `answer == None`; identical `File` paths keep the
+    // path.
     if matched_without_file > 0 && (matches > 1 || disagreed) {
         return None;
     }
@@ -447,10 +431,15 @@ pub(super) fn item_file_path(
     answer
 }
 
-/// The file system path the Shell holds for an item — the path the item *is*,
-/// rather than a name it is shown under. An item that stands for no file on disk
-/// (a library, a drive, a search root) has none, which is the Shell's own answer
-/// that there is nothing here to preview.
+/// The filesystem path the Shell holds for an item (`SIGDN_FILESYSPATH`): the path the item is,
+/// not the name it is shown under.
+///
+/// CONTRACT: `None` when `GetDisplayName(SIGDN_FILESYSPATH)` fails (virtual items such as a
+/// library), the string conversion fails, or the path is empty. A directory or
+/// drive that has a filesystem path still yields `Some`;
+/// `src/shell/explorer_hook/locations.rs::normalize_media_path` is the gate that rejects it later.
+///
+/// GOTCHA: the COM string is freed with `CoTaskMemFree` even when `to_string()` fails.
 pub(super) fn shell_item_filesystem_path(item: &IShellItem) -> Option<PathBuf> {
     unsafe {
         let display_name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -463,10 +452,12 @@ pub(super) fn shell_item_filesystem_path(item: &IShellItem) -> Option<PathBuf> {
     }
 }
 
-/// Whether the name a view shows an item under is the name that was asked about.
-/// Explorer labels a file with the name its view displays — the extension hidden
-/// when the user has chosen to hide it — so the item's own display name is what
-/// the asked-about name is compared with.
+/// Whether the item's own display name matches `expected_name` (`SIGDN_NORMALDISPLAY`).
+///
+/// CONTRACT: both names trimmed, compared ASCII-case-insensitively (`eq_ignore_ascii_case`);
+/// `false` when the display name cannot be read or converted. WHY display name: Explorer labels a
+/// file with the extension hidden when the user chose to hide it, so the view's shown name is
+/// what the accessibility tree reports and what must be compared.
 pub(super) fn item_display_name_matches(item: &IShellItem, expected_name: &str) -> bool {
     unsafe {
         let Ok(display_name) = item.GetDisplayName(SIGDN_NORMALDISPLAY) else {
@@ -480,30 +471,27 @@ pub(super) fn item_display_name_matches(item: &IShellItem, expected_name: &str) 
     }
 }
 
-/// What a view answers about the item at a position: whether it holds it, and what the
-/// item is if it does.
+/// What a view answers about the item at a position: whether it holds it, and what the item is if
+/// it does.
 ///
-/// The identity question comes first and is nothing else: the name the view shows the
-/// item under against the name the accessibility tree reports for it. What the item *is*
-/// is not part of it — a folder goes by its name exactly as a file does, and a view that
-/// holds a folder has to be seen as holding the item, or the tab that owns it abstains
-/// and another tab's file answers in its place. An item with no name to ask about is
-/// taken as held, which the caller has already established can only be asked of a window
-/// showing one view.
+/// ORDER: `index < 0` -> `NoFile` (terminal nothing-to-preview, not a failed ask). Otherwise one
+/// `IFolderView2::GetItem::<IShellItem>(index)` crossing serves both questions: a failed `GetItem`
+/// -> `Unaskable`; a non-empty `expected_name` that does not match the item's display name ->
+/// `NotHeld`; `shell_item_filesystem_path` + `normalize_media_path` -> `File(path)` or `NoFile`.
 ///
-/// Then the file, and only for the views that claimed the item: the path the Shell holds
-/// for the item at that position (`SIGDN_FILESYSPATH`, which for a search result is the
-/// real file wherever it lives), gated to a file this app previews. A folder reaches
-/// this point and stops here — held, with nothing to preview — which is what keeps the
-/// preview of a folder from being another tab's file.
+/// CONTRACT: identity is by display name only — what the item *is* plays no part, so a folder is
+/// claimed by name exactly as a file is; otherwise the owning tab would abstain and another tab's
+/// file could answer. Empty `expected_name` skips the name test (treated as held;
+/// `item_file_path` admits empty names only when `shell_window_count == Some(1)`).
+/// `SIGDN_FILESYSPATH` gives the real file for a search result wherever it lives; folders and
+/// non-previewable kinds reach `NoFile` (held, nothing to preview), which keeps a folder hover from
+/// showing another tab's file.
 ///
-/// Both answers are read off one item object, which is the whole of why the two
-/// questions are one function: the item at a position is what each of them is about, and
-/// fetching it twice was a crossing into the shell paid twice for every view asked.
+/// WHY one function: both answers are read from one item object; fetching it per question crossed
+/// into the shell twice per view asked.
 pub(super) fn view_item(folder_view: &IFolderView2, index: i32, expected_name: &str) -> ViewItem {
-    // A position that is not one is the answer the caller has already established it can
-    // be given: an item with no name is only asked about of a window showing one view,
-    // and what such a view is asked for is the file at that position.
+    // `index < 0` (a one-based `HoveredItem::index` of 0 becomes -1): terminal `NoFile`, not
+    // `Unaskable`/`NotHeld`, so it triggers neither the re-read nor a failed-match retry.
     if index < 0 {
         return ViewItem::NoFile;
     }
@@ -525,57 +513,50 @@ pub(super) fn view_item(folder_view: &IFolderView2, index: i32, expected_name: &
     }
 }
 
-/// The file the pointer is over, resolved once per point and kept while the pointer
-/// stays inside the item it was read from.
+/// The file the pointer is over, memoized per point (tick) and per item (across ticks).
 ///
-/// The pointer asks one question — what is under me — and the view under it
-/// answers by identity: the item the accessibility provider says the point is
-/// inside, the position that item holds in the view, and the file that position
-/// stands for. Nothing is looked up by name for the pointer, because a search
-/// across folders is full of names that belong to more than one file and a name
-/// is the one thing the view does not need. What follows the identity route is the
-/// same answer asked of the item itself: the accessible value it carries, when
-/// that value is a whole path.
+/// ORDER: `ItemResolver::probed_at` (exact point) -> `item_window_of(pointer.window)` ->
+/// `Everything`/`QDir`/`OtherManager` resolve without the item memo -> `ItemResolver::item_under`
+/// (`drawn_in` + box) -> `resolve_file_under_cursor` -> `remember_probe` (+ `remember_item`
+/// unless one of those three listings). Never looks up a bare name: a search spans folders and
+/// names repeat.
 ///
-/// What the answer is kept against is the item rather than the point, and that is what a
-/// hand sweeping a list is answered from: a `Details` row is as wide as the view, so a
-/// pointer moving along one is a new point on every tick and the same item on every one
-/// of them, and a file it has already been answered for is not asked about again while
-/// the pointer stays in the item — and in the window — that answer was read in. Everything
-/// that makes the item under a parked pointer a new question drops the answer with it
-/// (`forget_item`).
+/// CONTRACT: `Some(path)` or `None` (no previewable file, no item, or no view answer). The probe
+/// memo is cleared every tick by `ItemResolver::forget_probe`. The item memo (`AnsweredItem`) is
+/// keyed by the window the item is drawn in and the item box, so a `Details` row is answered once
+/// while the pointer moves along it; `forget_item` drops it on any new question (wheel, navigation,
+/// click), and a look that found no item sets the memo to `None` (`remember_item`).
+///
+/// Note: the item-window read happens before the item memo because a tab switched under a parked
+/// pointer puts another view/folder at the same box
+/// (`src/shell/explorer_hook/views.rs::AnsweredItem`).
 pub(super) fn get_file_under_cursor(
     resolver: &mut ItemResolver,
     pointer: &PointerTick,
 ) -> Option<PathBuf> {
     let point = pointer.point;
 
-    // A tick asks about the same point more than once — the move path asks for
-    // the file it latched and then for the one on screen — and the answer is the
-    // same both times. Nothing is carried past the tick: the list under a parked
-    // pointer may have moved on by the next one.
+    // Per-tick probe memo: one tick calls this for the same point more than once (the move path
+    // checks the suppressed file and then the file on screen; pin follow also asks). Cleared by
+    // `ItemResolver::forget_probe` at the top of every tick, so a list that scrolled under a parked
+    // pointer is re-read next tick.
     if let Some(answer) = resolver.probed_at(point) {
         return answer;
     }
 
-    // The window the pointer is in is read before the answer is, because it is half of
-    // what that answer is kept against: a tab switched under a parked pointer is another
-    // view drawing another folder at the same place, and the box alone cannot say the
-    // item under the pointer is the one this answer was read from. It is the window the
-    // tick already has, and not a second reading of a pointer that may have moved since
-    // (see `PointerTick`).
+    // Read `window` before the item memo: the memo is keyed by `drawn_in` + item box, so a tab
+    // switched under a parked pointer changes the view/folder at the same box. `pointer.window` is
+    // the tick's single reading (`PointerTick`), never a fresh cursor/window read.
     let window = item_window_of(pointer.window);
     let drawn_in = window
         .as_ref()
         .map(|window| window.drawn_in)
         .unwrap_or_default();
 
-    // **A row of Everything or of a Q-Dir pane is asked again on every tick**, which is the one place the
-    // answer below is not kept: the reads are 0.1 ms against the list itself, and what the memo is keyed
-    // by is the box the item is drawn in — so a query typed into Everything's search box puts another
-    // file at the same box under a parked pointer, and the memo would go on answering the file of the row
-    // that has gone (see `everything` and `q_dir`). A pane that navigates puts another file at the same
-    // box the same way.
+    // Everything / QDir / OtherManager skip the item memo: their rows are re-read out of the list
+    // itself (~0.1 ms a row) and can change at the same box while box and window stay the same (a
+    // query typed into Everything, Q-Dir/GPU-manager pane navigation), so the memo would keep
+    // answering a gone row. The probe memo above still covers repeats within the tick.
     if window.as_ref().is_some_and(|window| {
         window.is(Listing::Everything)
             || window.is(Listing::QDir)
@@ -598,26 +579,23 @@ pub(super) fn get_file_under_cursor(
     look.path
 }
 
-/// The file the pointer is over.
+/// One look at the pointer: the file under it, its item box, and the window it was read in.
 ///
-/// Two witnesses and no third: the item the pointer is on, turned into a file by
-/// the view that is showing it, and the item's own accessible value when that
-/// value is a whole path. Nothing is looked up by name, nothing is walked, and a
-/// name that nothing can vouch for is left unanswered rather than guessed at — a
-/// search across folders is full of names that belong to more than one file.
+/// ORDER: `PROBE_POINTER_RESOLUTIONS`; `uia_item_from_point(point, false)` — no item returns a look
+/// with `item_bounds: None` and publishes no box; publish the item box
+/// (`publish_pointer_item_box`); resolve `item_file_path` for `window` and confirm with a second
+/// `uia_item_from_point` whose `HoveredItem::same_item` (same `index` and `name`) agrees; then
+/// fall back to the item's own text, `item.value` then `item.name`, through
+/// `src/shell/explorer_hook/locations.rs::resolve_media_path_from_text` (whole trimmed text or a
+/// drive-letter suffix, `is_valid_file_path` + `is_media_file`).
 ///
-/// What it answers with is the file *and* the item it was read from, because the two
-/// leave together: the window and the box are what the pointer stays inside for the file
-/// to still be the one under it (see `AnsweredItem`), and a look that found no item at all
-/// answers for neither. The window is handed in rather than read here, because the caller
-/// reads it before the answer it is holding is asked about.
+/// CONTRACT: `item_bounds` is `Some(bounds)` for every look that found an item, `None` otherwise;
+/// `drawn_in` is `window.drawn_in` or 0 when `window` is `None` (view route skipped, text fallback
+/// still tried). Nothing is looked up by bare name.
 ///
-/// **An Everything window is answered by its own list rather than by that walk**, and it is
-/// answered there because the walk may never be made in one (see `everything`, and
-/// `uia_item_from_point`, which is where the branch is taken): the item, its box on the screen
-/// and the file its cells name all come back from the list's own messages, and everything below
-/// — the box published for the preview, the second look that says the item has not moved, the
-/// file read out of the row — is the answer it would have given for a view.
+/// Listings whose items `uia_item_from_point` reads through `list_view` messages (Everything,
+/// Q-Dir, Desktop) go through this same path: the second look is another `row_at`, and
+/// `item_file_path` dispatches to that listing's resolver.
 pub(super) fn resolve_file_under_cursor(
     resolver: &mut ItemResolver,
     point: POINT,
@@ -634,19 +612,20 @@ pub(super) fn resolve_file_under_cursor(
         };
     };
 
-    // The item the pointer is on, as the box the view draws it in, published for the
-    // preview thread to hold a reveal to and for this loop to read a move off: a
-    // pointer outside that box has left the item, whatever a distance says. It is
-    // published with every look at the item under the pointer — this one and the one
-    // the walk below makes — so what it holds is where the pointer is now rather than
-    // where the hover on screen was resolved from (see
-    // `preview_window::publish_pointer_item_box`).
+    // Publish the item box before resolving the file: the preview thread holds a reveal to it
+    // (`src/ui/preview_window/pointer.rs::pointer_item_holds`) and the hook reads a move off it
+    // (`src/shell/explorer_hook/probe_trace.rs::pointer_moved_off_the_hovered_item` — a pointer
+    // outside the box has left the item whatever the distance says). One publish per look keeps the
+    // box at the current pointer position rather than the hover on screen. A look that finds no
+    // item publishes nothing, leaving the previous box for
+    // `src/shell/explorer_hook/probe_trace.rs::read_failure_is_the_same_item`.
     //
-    // What is published is the part of that box the view actually shows: the item's box
-    // as it comes back from the walk is already the part of it that exists on screen
-    // (see `view_bounds`), so a pointer over the toolbar above a clipped item, or off the
-    // window below one, is outside it and has left the item — where the box the provider
-    // drew carries on saying it has not.
+    // GOTCHA: the published box is clipped to what the view shows: `walk_to_item` clips
+    // `HoveredItem::bounds` to the container rect via
+    // `src/shell/explorer_hook/ui_elements.rs::view_bounds` + `clip_box`. A pointer over the toolbar
+    // above a scrolled-out item, or below the window, is therefore outside the box and counts as
+    // having left the item even though the provider's raw rect still contains the point. List-view
+    // rows (Everything/Q-Dir/Desktop) get their box from `LVM_GETITEMRECT` instead.
     let bounds = (
         item.bounds.left,
         item.bounds.top,
@@ -655,10 +634,10 @@ pub(super) fn resolve_file_under_cursor(
     );
     publish_pointer_item_box(bounds);
 
-    // The view is asked twice: a wheel turns the list under a parked pointer, and an
-    // item that is no longer at the point the first answer described is not what that
-    // answer is about. The second look is made only where there is an answer to confirm:
-    // what a view could not answer for is not a file this loop has to take back.
+    // Second look confirms: a wheel can turn the list under a parked pointer between the two, so
+    // the file is kept only if another `uia_item_from_point` at the same point reports
+    // `same_item` (same `index` and `name`). `.filter` runs only on `Some(path)`: an unanswered
+    // item is not re-checked.
     let path = window
         .and_then(|window| item_file_path(resolver, window, &item))
         .filter(|_| {
@@ -667,9 +646,10 @@ pub(super) fn resolve_file_under_cursor(
                 .unwrap_or(false)
         });
 
-    // What the item says about itself: a search result carries the file's own path
-    // in its accessible value, and a name that is a whole path was come by the same
-    // way.
+    // Text fallback, tried after the view route (also when `item_file_path` returned `None`):
+    // `item.value` (a search result's legacy accessible value) then `item.name`, each parsed by
+    // `src/shell/explorer_hook/locations.rs::resolve_media_path_from_text` (whole text or a
+    // drive-letter suffix, gated by `is_valid_file_path` + `is_media_file`).
     let path = path
         .or_else(|| item.value.as_deref().and_then(resolve_media_path_from_text))
         .or_else(|| resolve_media_path_from_text(&item.name));
@@ -681,22 +661,23 @@ pub(super) fn resolve_file_under_cursor(
     }
 }
 
-/// The region a preview of the file under the pointer is kept off, as the `Avoid`
-/// setting has it for the item that file is — with whether that region is a column of
-/// the view, which is what says a placement steps off it to the side rather than over
-/// or under the item (see [`HoveredItem::avoid_box`]).
+/// The `Avoid` region for the file under the pointer: `(rect, is_column)`, or `None` when the
+/// setting is `AvoidMode::Off` or no item is found at `point`.
 ///
-/// Asked when a preview is about to be shown rather than with every probe. A probe
-/// answers which file the pointer is on, and that answer is what the rest of the loop
-/// runs on; where that file's name is drawn is a question only a preview asks, and it
-/// is asked here so that a pointer merely sweeping over a list pays nothing for it. A
-/// walk that finds no item at all leaves the preview placed as it always was.
+/// CONTRACT: delegates to `HoveredItem::avoid_box`
+/// (`src/shell/explorer_hook/views.rs::HoveredItem::avoid_box`); `is_column` means the region is a
+/// view column, so placement steps to its side rather than over/under it. Called only when a
+/// preview is about to be shown (`show_preview` in `src/shell/explorer_hook/main_loop.rs`), not on
+/// every probe: a pointer sweeping a list never pays the `uia_item_from_point(point, true)` text
+/// measurement. No item -> `None`, leaving the preview placed as before.
 pub(super) fn avoid_box_under_cursor(
     resolver: &mut ItemResolver,
     point: POINT,
 ) -> Option<((i32, i32, i32, i32), bool)> {
-    // Read before the walk as well as inside `avoid_box`: with the setting off there
-    // is no region to be had, so the item is never asked for one.
+    // Short-circuit before the UIA walk: `avoid_mode()` reads `CONFIG` and defaults to
+    // `AvoidMode::Off` on lock failure (`src/shell/explorer_hook/locations.rs::avoid_mode`). With
+    // `Off`, `HoveredItem::avoid_box` would also return `None`, so the item (and its text
+    // measurement) is never asked for.
     if avoid_mode() == AvoidMode::Off {
         return None;
     }

@@ -1,7 +1,9 @@
 use super::*;
 
-/// The folder these tests keep their files in, made fresh: the app's own scratch under `%TEMP%`,
-/// never a folder on the machine that a run would be reading (see ARCHITECTURE.md, "Test isolation").
+/// Fresh per-process scratch folder under `std::env::temp_dir()` (`%TEMP%`): name includes
+/// `std::process::id()`, old copy removed, then recreated. Private to this test file (the Everything
+/// copy in `src/shell/explorer_hook/tests/everything.rs` uses its own prefix); never touches a
+/// machine folder.
 fn a_folder_of_our_own(name: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(format!(
         "rust-hover-preview-dialog-{}-{name}",
@@ -12,18 +14,19 @@ fn a_folder_of_our_own(name: &str) -> PathBuf {
     folder
 }
 
-/// A file whose own first bytes say it is a picture, which is what every route here gates on:
-/// the name alone is not the kind (see `crate::formats::head::Facts`).
+/// Writes the 8-byte PNG signature into `folder/name`: content sniffing (`crate::formats::head::Facts`
+/// -> `is_media_file_with_facts` in `src/shell/explorer_hook/probe_trace.rs`) gates previewability,
+/// not the extension; the file is not a decodable image.
 fn a_picture(folder: &Path, name: &str) -> PathBuf {
     let path = folder.join(name);
     std::fs::write(&path, b"\x89PNG\x0d\x0a\x1a\x0a").expect("a picture");
     path
 }
 
-/// **The address prefix is the whole of what makes a breadcrumb an address.** `1001` names the
-/// address toolbar in an `Open`, and the name field in a `Save As` — so a string that happens to
-/// be a path is not the dialog's folder, and reading it as one would answer a hover from whatever
-/// the user had typed into a name field.
+/// Only the `Address: ` prefix (ASCII-case-insensitive, trimmed) makes a breadcrumb an address:
+/// automation id `1001` is the address toolbar in an `Open` but the name edit in a `Save As`, and
+/// a name edit can hold a bare path the user typed. Without the prefix `address_from_breadcrumb`
+/// returns `None` rather than treating a path as the dialog's folder.
 #[test]
 fn an_address_is_only_an_address_with_its_prefix() {
     assert_eq!(
@@ -53,17 +56,17 @@ fn an_address_is_only_an_address_with_its_prefix() {
     }
 }
 
-/// A name that is a whole path is used as it is: an item that carries its own path — the way a
-/// search result's accessible value does — needs no folder to be resolved against, and the dialog
-/// is never asked for one.
+/// A name that is a whole path resolves through `resolve_media_path_from_text` before
+/// `dialog_folder` is read: an item carrying its own path needs no folder, so `dialog_item_path`
+/// answers with `ItemResolver::default()` and a zero `frame`.
 #[test]
 fn a_name_that_is_a_whole_path_is_the_file_it_names() {
     let folder = a_folder_of_our_own("rooted");
     let picture = a_picture(&folder, "a-picture.png");
     let picture = std::fs::canonicalize(&picture).expect("the file the test made");
 
-    // A frame of no window: the dialog answers no folder at all, so what this proves is that the
-    // name was answered without one.
+    // `frame: 0` means `dialog_folder` can answer nothing; this proves the name path resolved
+    // before any folder read.
     let window = ItemWindow {
         frame: 0,
         drawn_in: 0,
@@ -80,9 +83,9 @@ fn a_name_that_is_a_whole_path_is_the_file_it_names() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **The name the dialog shows is joined onto the folder it is showing, and the file's own entry is
-/// what vouches for it.** A name that no file answers — a deleted row, a truncated name — is left
-/// unanswered rather than guessed at, and so is a file no kind of this build previews.
+/// `item_path_in_folder` joins the displayed name onto the dialog's folder and lets the file's own
+/// entry vouch for it (`normalize_media_path`): a name no file answers (`not-there.png`) and a
+/// non-previewable file (`notes.bin`) answer `None`; a hit returns the canonicalized path.
 #[test]
 fn a_name_joined_onto_the_folder_is_the_file_only_where_one_is_there() {
     let folder = a_folder_of_our_own("joined");
@@ -106,17 +109,18 @@ fn a_name_joined_onto_the_folder_is_the_file_only_where_one_is_there() {
         "and a file no kind previews is no preview either"
     );
 
-    // A folder drawn in the list is a name the dialog shows and nothing to show: its row is not a
-    // file's, and it is not answered as one.
+    // A folder row: `item_path_in_folder` checks `folder.join(name).is_dir()` first -> `None`, so it
+    // cannot fall through to a same-stem sibling match.
     std::fs::create_dir_all(folder.join("a-folder")).expect("a folder");
     assert_eq!(item_path_in_folder(&folder, "a-folder"), None);
 
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// The dialog hides extensions where the machine does, so an item shown as `holiday` stands for the
-/// one media file of that stem — and for nothing at all where the folder holds two, because a stem
-/// shared by two files names neither of them.
+/// Hidden-extension rows: an extensionless name matches the sole media file of that stem
+/// (`sole_media_file_of_stem`, ASCII-case-insensitive stem compare; non-media same-stem files are
+/// ignored by `normalize_media_path`). Two media files of the stem (`holiday.png` + `holiday.gif`)
+/// name neither, so the answer is `None`.
 #[test]
 fn a_name_with_no_extension_is_the_one_file_of_that_stem() {
     let folder = a_folder_of_our_own("stem");
@@ -139,7 +143,7 @@ fn a_name_with_no_extension_is_the_one_file_of_that_stem() {
         "a stem no file has is no file"
     );
 
-    // A second media file of the same stem: the name belongs to neither, so nothing is answered.
+    // Second previewable file of the same stem -> ambiguous name -> `None`.
     std::fs::write(folder.join("holiday.gif"), b"GIF89a\x01\x00\x01\x00")
         .expect("a second picture");
     assert_eq!(
@@ -151,8 +155,9 @@ fn a_name_with_no_extension_is_the_one_file_of_that_stem() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A dialog's item, as `uia_item_from_point` reports one: the display name and the box it is drawn
-/// in, and no position at all — which is the fact this whole route exists for.
+/// Dialog `HoveredItem` as `uia_item_from_point` (`src/shell/explorer_hook/ui_elements.rs`) reports
+/// one: display name + box, `index: None`, no value/description/text (`native_window: 0`). The
+/// missing position is the fact the dialog route exists for.
 fn a_dialog_item(name: &str) -> HoveredItem {
     HoveredItem {
         index: None,

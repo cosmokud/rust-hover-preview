@@ -1,25 +1,27 @@
-//! What the hook watches while a preview is pinned, so that the tray's
-//! `Pin Mode … Update Preview` can show the pin the file the user picks next.
+//! Pin-follow state the Explorer hook keeps while a preview is pinned, so the pin can be shown the
+//! file the user picks next (`Pin Mode → Update Preview`; `update_pinned_preview` in
+//! `src/ui/preview_window/requests.rs`).
 //!
-//! It is state of the same shape as the hover machinery beside it, and is kept apart
-//! from it rather than shared: a pin is not a hover. The latch that holds a re-hover
-//! back, the gate a folder change raises and the file a preview is "about" all describe
-//! a preview that is not on screen, and none of them is read unless a pin is up and the
-//! setting asks for one to follow.
+//! INVARIANT: separate from the hover side's state (`SuppressedHover`, `folder_change_time`,
+//! `last_file` in `src/shell/explorer_hook/hook_session.rs`) and not shared with it — a pin is not
+//! a hover. Nothing here is read unless a pin is up and `Update Preview` is on:
+//! `src/shell/explorer_hook/main_loop.rs` calls `PinUpdateWatch::follow` only in the pinned
+//! `update` branch. `PinUpdateWatch` writes no hover watch state, only itself, the shared
+//! focus-probe clock and `ItemResolver` caches. The shown file is read back from the preview loop
+//! (`crate::app::seam::PinnedPathReader` / `pinned_path`).
 
 use super::*;
 
-/// The frame of the window a press was made in: what a press that named no file puts the pin behind,
-/// as a handle because the answer names a window without this app's own types. Zero where the shell
-/// describes no window at all, which is no place to go behind.
+/// Root owner frame of the window a press landed in, as `isize` (`0` where `item_window_of` names no
+/// window): the place a press that named no file puts the pin behind (`pin_press_was_not_a_pick`).
 ///
-/// That window and not the foreground one, which is still the window the user came from while the
-/// click that made the press has not been dispatched yet (see `pin_press_was_not_a_pick`).
+/// WHY the frame and not the foreground: the click's activation has not landed when the hook reads
+/// the press, so the foreground is still the window the user came from
+/// (`src/ui/preview_window/requests.rs::pin_press_was_not_a_pick`).
 ///
-/// The owner chain is walked where the press landed on a window of the frame's own rather than in it
-/// — a menu the shell put over its rows is a top-level window owned by the frame — because the popup
-/// is not a place to go behind: it stands over the listing, and a pin put under it is a pin still
-/// over the listing.
+/// ORDER: `item_window_of(pointer.window)` (`frame` = `GA_ROOT`) -> `GetAncestor(GA_ROOTOWNER)`,
+/// falling back to the frame when no owner; an owned popup (shell menu over rows) walks to its owning
+/// frame, so a pin put behind a no-pick press goes behind the listing, not the popup.
 fn press_frame(pointer: &PointerTick) -> isize {
     let Some(root) = item_window_of(pointer.window) else {
         return 0;
@@ -30,173 +32,187 @@ fn press_frame(pointer: &PointerTick) -> isize {
     (if owner.is_invalid() { root } else { owner }).0 as isize
 }
 
-/// What the hook watches while a preview is pinned, so that the tray's `Pin Mode … Update Preview`
-/// can show the pin the file the user picks next.
+/// Per-pin follow state: watches what the user picks while a pin is up so the pin can be shown that
+/// file (`Pin Mode → Update Preview`); read only while a pin is up and the setting is on.
 ///
-/// It is state of the shape the hover machinery beside it keeps, and it is kept apart from it rather
-/// than shared: a pin is not a hover, so the latch that holds a re-hover back, the gate a folder
-/// change raises and the file a preview is "about" all describe a preview that is not on screen.
-/// Nothing here is read unless a pin is up and the setting asks for one to follow, and nothing of
-/// the hover machinery is written by it — what a pin does with an answer is the preview loop's
-/// business, and the file it is showing is read back from there (see `pinned_path`).
+/// INVARIANT: no hover state (`HookSession` latch, folder-change gate, hover "about" file) is read
+/// or written here; what the pin does with an offer is the preview loop's business, and the shown
+/// file is read back from there (`pinned_path`). `ItemResolver` caches (`forget_item`,
+/// `forget_window_views`) are the only shared state `follow` drops.
 ///
-/// One argument runs through all of it, and the three places it is asked about carry it in three
-/// shapes (`place`, `pending.place`, `sel_place`): a *listing* changing is not a *file* being
-/// picked. A folder, a tab and a window the user moves to each put the focus on a new item without
-/// a key having walked to it, and the item a fresh listing puts under a hand nobody moved is drawn
-/// exactly where the click landed — so a place is what tells a move from a landing, and a witness
-/// (a key, or a click standing as one) is what tells a landing from a pick. Where the shell
-/// describes no place, a look that answered nothing cannot answer either way, and each baseline is
-/// left as that read left it: the listing's own selection keeps its last answer, since a miss
-/// rather than a file means nothing has been seen to replace it, while the keyboard's item's place
-/// is dropped rather than kept, because the item has moved and the only place in hand is the one it
-/// moved out of (see `PinUpdateWatch::note_place`).
+/// INVARIANT: a listing changing (folder, tab, window move) is not a file being picked. The three
+/// baselines (`place` keyboard item, `pending.place` held click, `sel_place` listing selection) carry
+/// that distinction: a place tells a move from a landing (an item a fresh listing puts under an
+/// unmoved hand is drawn where the click landed), and a witness (a key walk, or a click standing as
+/// one) tells a landing from a pick.
+///
+/// CONTRACT: where the shell describes no place (`None`), the keyboard's `place` is cleared and
+/// `note_place(None)` returns `false` (the item moved; the only place in hand is the one it moved out
+/// of); the selection read returns early on `click_place == None` leaving `sel_place`/`sel_selected`
+/// as they were, and a `None` selection is a miss that keeps the baseline (see
+/// `PinUpdateWatch::note_place`, `note_selection`, `follow_selection`).
 #[derive(Default)]
 pub(super) struct PinUpdateWatch {
-    /// The file the pin was last seen showing: a take-up is a watch beginning, a swap is not
-    /// (see `PinUpdateWatch::note_shown`).
+    /// The file the pin was last seen showing; a change from `None` is a take-up (reset), from `Some`
+    /// a swap (`PinUpdateWatch::note_shown`).
     pub(super) showing: Option<PathBuf>,
-    /// The pointer as the last tick read it, or nothing on the first tick: what has been
-    /// measured since is how the hand has come.
+    /// Pointer point read on the previous tick (`None` on the first tick, after a swap, or after
+    /// `note_pin_box` clears it on a pin move); `moved` measures whether the hand has moved since.
     pub(super) pointer: Option<POINT>,
-    /// The window under the pointer as the tick before this one read it, or nothing on the
-    /// first tick. What a press is refused by when that window is gone or is a popup covering
-    /// the listing — a menu the press just dismissed, read on the tick it was up or on the tick
-    /// after it closed (see `press_is_a_listing`).
+    /// Window under the pointer read on the previous tick (`None` on the first tick or after a
+    /// swap). With `current_is_chrome`/`previous_was_chrome`, `window_is_gone` and
+    /// `press_is_on_the_pins_menu` it judges a press aimed at a destroyed window or menu/flyout chrome
+    /// (see `press_is_a_listing`).
     pub(super) window: Option<HWND>,
-    /// The box this app's own preview window stood in as the tick before this one read it, or
-    /// nothing on the first tick. It is what tells a window that has been *moved* under a hand
-    /// that has not moved from one that has stood still: a click held for a retry is an answer
-    /// about the window it was made against, and the file under the point after a move is
-    /// whatever the move uncovered (see `PinUpdateWatch::note_pin_box`).
+    /// Pin window box `(left, top, right, bottom)` read on the previous tick (`None` on the first tick
+    /// or after a swap). `note_pin_box` guards its first reading (`known`), so `the_pin_window_moved`
+    /// reports only a real move: a pin moved under an unmoved hand is not the window the pointer
+    /// readings were taken against, and a moved box drops them and refuses the tick's press.
     pub(super) pin_box: Option<(i32, i32, i32, i32)>,
-    /// When the pointer last moved, which is what a hover of what is under it is measured from.
+    /// Set to `Instant::now()` on every `moved` tick (including a watch's first tick); a hover is due
+    /// once `elapsed() >= hover_delay_ms`; cleared on a swap or pin move.
     pub(super) settled_at: Option<Instant>,
-    /// Whether the rest the hand is making has already been answered, so that it is not asked about
-    /// again: a pick resolves a file for it, and a press on a menu spends it outright (see
-    /// `PinUpdateWatch::follow` and `a_rest_is_a_hover`). Cleared when the hand moves.
+    /// Whether the current rest has been answered (`a_rest_is_a_hover(on_hover, arrived, probed,
+    /// settled)` checks `!probed`): set by `pick || (hovered && over_explorer)` in `follow` and by a
+    /// pin-button/pin-menu press; cleared when the hand moves, the pin moves, or the pin swaps.
     pub(super) probed: bool,
-    /// Whether the hand has moved at all since this watch began. A pointer parked on another
-    /// file while the pin goes up has not hovered anything.
+    /// Whether the hand has moved since the watch began (a watch's first tick does not count); a
+    /// pointer parked on another file while the pin goes up has not hovered anything. Kept on swap,
+    /// reset on take-up.
     pub(super) arrived: bool,
-    /// The item the keyboard was last seen on. What is on it when a watch begins is a
-    /// baseline and not a choice.
+    /// Item the keyboard was last seen on (`FocusedItemKey`: name + screen rect); the first item is a
+    /// baseline, not a pick. Kept on swap, reset on take-up.
     pub(super) focused: Option<FocusedItemKey>,
-    /// Whether the supported listing in front has an item of its file view focused, as the focus
-    /// probe last read it (see `focus_items::the_file_view_holds_the_keyboard`). Only
-    /// `Pin Mode → Shortcuts → In-Focus Only` reads this, through `app::seam`.
+    /// Whether the foreground listing has an item of its file view focused, as the focus probe read
+    /// it (`src/shell/explorer_hook/focus_items.rs::the_file_view_holds_the_keyboard`) or set by a
+    /// press landing on a UIA item; cleared when `explorer_foreground` is false. Read only through
+    /// `PinUpdateWatch::listing_item_focused` for `Pin Mode → Shortcuts → In-Focus Only`
+    /// (`crate::app::seam::PIN_LISTING_ITEM_FOCUSED`).
     pub(super) focused_listing_item: bool,
-    /// Whether a press that landed on no item of the listing's file view has hidden the focus
-    /// above until a press lands on an item or the focus probe sees one come in: a click on the
-    /// toolbar, navigation pane, address bar, search box, title bar or an empty view is no item,
-    /// even where the list behind it still reports a focused row.
+    /// Whether a press landed on no item of the listing's file view (toolbar, navigation pane, address
+    /// bar, search box, title bar, empty view, our window, another program); hides
+    /// `focused_listing_item` until cleared by a UIA item at the press point, a new/changed focused
+    /// item from the probe, or `!explorer_foreground`. Read only by `listing_item_focused`.
     pub(super) press_on_no_item: bool,
-    /// The place the keyboard's item was read in: the baseline `note_place` measures a
-    /// landing against.
+    /// Keyboard item's place baseline (`HoverLocation`): `note_place` measures a landing against it;
+    /// `None` clears it.
     pub(super) place: Option<HoverLocation>,
-    /// When a key that walks a listing was last seen, or nothing where something that moves the
-    /// focus by other means has been seen since. A time rather than a flag, so a witness
-    /// nothing made good on cannot outlive the press that gave it — and a key walking the
-    /// selection and nothing else that sets it, so an arrow pressed before an Enter does not
-    /// stand as the witness for the item that Enter lands the focus on.
+    /// When a key walking the listing was last seen (`FocusMoveInput::walked_by_key`), or `None`
+    /// after `note_focus_move` cleared it on `moved_otherwise || clicked`. A time rather than a flag
+    /// so a witness expires (`KEYBOARD_FOCUS_INPUT_GRACE_MS` via `focus_moved_by_key`); only keys
+    /// that walk the selection stamp it, so an arrow before an Enter is not Enter's witness. Kept on
+    /// swap, reset on take-up.
     pub(super) walk_at: Option<Instant>,
-    /// A click the tick it arrived on could not resolve, held for the short while the shell
-    /// takes to catch up rather than dropped with the press bit that is the only evidence it
-    /// happened. `None` wherever the click resolved, or the pin was given the answer.
+    /// Held click (`PendingClick`): set when a pick resolves nothing, re-armed/kept by `answer_click`
+    /// when a fresh `clicked` lands on the shown file; cleared when a non-shown file resolves, a pin
+    /// button/menu is pressed, the pin moves/swaps, or the retry releases it.
     pub(super) pending: Option<PendingClick>,
-    /// The listing the selection below was last read in: the baseline `note_selection`
-    /// measures a pick against.
+    /// Listing selection baseline (`HoverLocation`): `note_selection` measures a pick against it;
+    /// updated only by `follow_selection` (`!on_hover`) and the wheel rebaseline; cleared on a
+    /// wheel-advanced rebaseline (`selection_witness`) or take-up; kept on swap.
     pub(super) sel_place: Option<HoverLocation>,
-    /// The file the listing above last had selected, as the view's own selection pattern
-    /// reported it, whoever has the foreground.
+    /// File the view's own selection pattern last reported in `sel_place`
+    /// (`selected_file_in_view`), whoever has the keyboard; reset to the reported selection on a
+    /// new/changed-listing baseline, kept across a miss, cleared on wheel rebaseline or take-up.
     pub(super) sel_selected: Option<PathBuf>,
-    /// The keyboard-walk ticket the selection read last saw, or nothing until the watch's first
-    /// tick: a key that walks the listing is one witness that reads the selection without a click
-    /// (see `PinUpdateWatch::selection_witness`).
+    /// Last `src/app/seam.rs::last_keyboard_action` ticket the selection read saw (`None` until the
+    /// first selection read); a change is the `Keyboard` witness (`selection_witness_due`). Kept on
+    /// swap, reset on take-up.
     pub(super) sel_keyboard_ticket: Option<u64>,
-    /// The selection-event ticket the selection read last saw, or nothing until the watch's first
-    /// tick: a selection or focus change a listing reported after applying input is the other
-    /// witness on the keyboard side that reads the selection (see `selection_events`).
+    /// Last `src/app/seam.rs::selection_event_ticket` ticket the selection read saw (`None` until the
+    /// first selection read); bumped by
+    /// `src/shell/explorer_hook/selection_events.rs::listing_selection_changed` after the shell
+    /// applies a selection/focus change; a change is the `SelectionEvent` witness.
     pub(super) sel_event_ticket: Option<u64>,
-    /// The wheel count the selection read last saw, or nothing until the watch's first tick. A
-    /// wheel notch that advances with no click, key or selection-event witness means the list moved
-    /// under a parked hand, which is no pick, and marks `sel_needs_rebaseline`.
+    /// Last `src/app/seam.rs::wheel_ticks_seen` count the selection read saw (`None` until the first
+    /// selection read). A wheel advance with no click/key/selection-event witness means the list moved
+    /// under a parked hand (no pick) and sets `sel_needs_rebaseline`.
     pub(super) sel_wheel_ticket: Option<u64>,
-    /// Whether the selection baseline has to be taken again before the next read: set by a
-    /// scroll with no click/key witness so the next real click or key re-baselines
-    /// `sel_place`/`sel_selected` rather than offering against a baseline read before the scroll.
+    /// Set by `selection_witness` when `sel_wheel_ticket` advanced and no witness was due; the next
+    /// due witness clears `sel_place`/`sel_selected` first (non-click witnesses then baseline rather
+    /// than offer a stale pre-scroll change).
     pub(super) sel_needs_rebaseline: bool,
-    /// Where the pointer was when the last press was read, and when it was read, or nothing
-    /// where this watch has not seen one. It is what tells a press of its own from a later press
-    /// inside the same gesture — one gesture is two presses at one spot in one window of time,
-    /// not two choices (see `PinUpdateWatch::press_is_a_pick`).
-    ///
-    /// The spot and its clock are one record rather than two because one of them alone decides
-    /// nothing: a spot with no clock beside it is a spot that is never past, so every press
-    /// after it at that pixel is read as part of a gesture that ended long ago.
+    /// Last press `(point, Instant)` booked by `press_is_a_pick` (only when the pick expression
+    /// reaches it: raw click, not on pin chrome or inside the pin box); a later press at the same
+    /// spot within `double_click_ms()` and not moved (> threshold px) is the same gesture, not a
+    /// pick. One record because either half alone decides nothing: a spot with no clock is never
+    /// past (every press there reads as one gesture), a clock with no spot cannot tell a moved hand.
+    /// Kept on a pin move, reset on swap/take-up.
     pub(super) press_point: Option<(POINT, Instant)>,
 }
 
-/// What a tick's selection read is owed (see `PinUpdateWatch::selection_witness`).
+/// What a tick's selection read is owed: decided by `selection_witness_due`, spent by
+/// `PinUpdateWatch::selection_witness`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SelectionWitness {
-    /// A click this tick selected the file: read it and offer it as the click's pick.
+    /// The tick's `pick` (a click that passed the pick rule, not raw `clicked`): offer the reported
+    /// selection as that click's pick.
     Click,
-    /// A key walked the listing since the last tick: read it and offer a changed selection.
+    /// A keyboard-walk ticket advanced since the last selection read
+    /// (`src/app/seam.rs::last_keyboard_action`): offer a changed selection.
     Keyboard,
-    /// The listing reported a selection or focus change since the last tick (see
-    /// `selection_events`): read it and offer a changed selection.
+    /// A listing selection/focus event arrived since the last selection read
+    /// (`src/app/seam.rs::selection_event_ticket`,
+    /// `src/shell/explorer_hook/selection_events.rs::listing_selection_changed`): offer a changed
+    /// selection.
     SelectionEvent,
 }
 
-/// A click in hand: the three things that are always said of it together — when it was read,
-/// where the pointer was standing, and the place it was made in. All three or none, because a
-/// click held without the spot it landed on, or without the listing it was made in, can neither
-/// be retried nor told from a listing that has been replaced.
+/// A held click: the press point, its clock, and (when the shell described one) the place it was
+/// made in. `place` is optional: `None` leaves the click to its own point lookup and makes
+/// `click_place_changed`/`click_picked_item` false rather than guess a listing.
 pub(super) struct PendingClick {
-    /// When the press was read, which is the hold's own clock and is set by the click that
-    /// started it and by nothing else.
+    /// Hold clock (`Instant`): `now` of the tick that created the hold, or of the fresh click that
+    /// re-armed it on the shown file (`answer_click`); retries leave it untouched. Expires when
+    /// `now - at > PIN_CLICK_RETRY_MS` (strict, 500 ms).
     pub(super) at: Instant,
-    /// Where the pointer stood when the press was read: the spot the retry looks the file up
-    /// under, and what a hand that has since travelled is told from one that has not.
+    /// Press point (screen px): `moved` compares the current pointer against it (> threshold px),
+    /// `click_picked_item` tests it in the focused item's box (`point_in_box`, exclusive
+    /// right/bottom). The retry looks up the current tick's pointer, not this point.
     pub(super) point: POINT,
-    /// The place the click was made in, as the view under the pointer described itself then.
-    /// `None` where the shell described none, which leaves the click to its own look at the
-    /// point.
+    /// Place the click was made in (`click_place` at press time), or `None` when the view answered
+    /// no place fact; a fresh click on the shown file carries the previous `place` forward
+    /// (`answer_click`), never re-reads it.
     pub(super) place: Option<HoverLocation>,
 }
 
 impl PinUpdateWatch {
-    /// Whether the supported listing in front has an item of its file view focused, as the focus
-    /// probe and the last press read it: the `In-Focus Only` half of the pin shortcut's reach,
-    /// published by the hook as `app::seam::PIN_LISTING_ITEM_FOCUSED`.
+    /// Whether the foreground listing has an item of its file view focused (`focused_listing_item &&
+    /// !press_on_no_item`): the `In-Focus Only` half of the pin shortcut's reach, published by the
+    /// hook as `crate::app::seam::PIN_LISTING_ITEM_FOCUSED` and consumed by
+    /// `src/ui/preview_window/pin_lifecycle.rs::shortcut_reaches_the_pin`.
     pub(super) fn listing_item_focused(&self) -> bool {
         self.focused_listing_item && !self.press_on_no_item
     }
 
-    /// Follow a pin for one tick: whether the file the user has picked while it is up has changed,
-    /// and whether the reason is one the settings count.
+    /// Follow a pin for one tick: offer a picked file to the pin and keep the click hold (`pending`);
+    /// mutates the watch, returns nothing.
     ///
-    /// Three things are watched, and each of them is a way a file is picked in Explorer: a click,
-    /// which is the pointer acting on the view; the item the keyboard is on, which is what a key
-    /// the user presses moves; and — where `On Hover` asks for it — the file the pointer
-    /// settles on, at the delay and the settling the hover behind the pin would have been given.
-    /// A pin is not told about a file the pointer merely crosses, and not about one that was under
-    /// a pointer nobody moved.
+    /// CONTRACT: four sources are watched. Click press (`pick` + the press-answer block below): the
+    /// file under the click point is offered, and a click that resolved nothing is held in `pending`
+    /// for retry. Keyboard focus: probed every `KEYBOARD_FOCUS_PROBE_MS` while `explorer_foreground`,
+    /// offered only when `focus_pick` (key-walk witness + unchanged place) or `click_picked_item`
+    /// (held click) says the user put the focus there; a folder/tab/window move lands on an item with
+    /// neither witness. Hover: only where `on_hover` asks, via `a_rest_is_a_hover(on_hover, arrived,
+    /// probed, settled)` with `settled` = `settled_at.elapsed() >= hover_delay_ms`; a pointer merely
+    /// crossing, or parked before the pin went up, is not a hover. Listing selection: only when
+    /// `!on_hover`, through `follow_selection` on a click/keyboard/selection-event witness.
+    /// UNIT: `hover_delay_ms` ms; `src/shell/explorer_hook/main_loop.rs` passes
+    /// `max(hover_delay_ms, settling_delay_ms)`.
     ///
-    /// The first item a watch sees is a baseline rather than a pick — it is the item the keyboard
-    /// was already on when the watch began — and a swap does not begin a watch again, so the item
-    /// the pin was shown another file over is still the one the next key is measured against. That
-    /// is what leaves the first selection a user makes after pressing the pin to give it the
-    /// keyboard and then clicking back into Explorer a pick rather than a baseline, with the one
-    /// after it not the first that counts (see `PinUpdateWatch::note_shown`).
+    /// CONTRACT: the first item a watch sees is a baseline rather than a pick; a take-up (`showing`
+    /// was `None`) resets to `Self::default()`, a swap (`note_shown`) keeps the listing baselines
+    /// (`focused`, `place`, `arrived`, `focused_listing_item`, `press_on_no_item`, selection state,
+    /// `walk_at`) and resets the pointer-window readings.
     ///
-    /// A click is held for a moment rather than answered once: the press bit it comes from is
-    /// spent by the read, and the tick it is spent on is the only tick it is on — which is exactly
-    /// the tick a click that lands as a pin takes the focus away from Explorer, or as Explorer takes
-    /// it back, is asked about, with the shell not yet answering for the listing under it. Such a
-    /// click is held and asked again while the hand stays where it left it (see `pending`).
-    #[allow(clippy::too_many_arguments)] // The watch, the tick's input, and the two readings the loop already holds.
+    /// WHY the hold: the click event ticket (`FocusMoveInput::clicked`) advances once, so a click is
+    /// visible on one tick only — the tick on which Explorer's shell may still not answer for the
+    /// listing (focus leaving or returning to Explorer). Such a click is held in `pending` and
+    /// retried while the hand stays at the point (see the `if !pick` retry block below).
+    // Clippy allow: the loop hands self + resolver + the tick inputs (pointer, hover settings,
+    // focus-probe clock, focus-move input, foreground, showing); a one-use struct would only
+    // mirror the loop.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn follow(
         &mut self,
         resolver: &mut ItemResolver,
@@ -210,39 +226,39 @@ impl PinUpdateWatch {
     ) {
         let now = Instant::now();
 
-        // What the keyboard and the pointer did is noted before anything can return: one of the two
-        // takes the witness away, and a tick that takes it away has to be a tick that keeps it taken
-        // (see `walk_at`).
+        // ORDER: `note_focus_move` runs before any early return, so a tick that clears `walk_at`
+        // (`moved_otherwise || clicked`) keeps it cleared even when this tick returns (no pin, no
+        // pointer, swap) — see `walk_at`.
         self.note_focus_move(focus_move, now);
         let Some(showing) = showing else {
-            // Nothing is pinned, so there is nothing to show anybody: the watch starts again from
-            // what the next pin is showing (see `showing`).
+            // No pin up: full reset (`Self::default()`); the next pin re-baselines through
+            // `note_shown` from `showing == None` (take-up). A `walk_at` stamped above is wiped too.
             *self = Self::default();
             return;
         };
 
         if self.showing.as_deref() != Some(showing) {
-            // A pin taken up, and a pin shown another file — by this watch, or by a key the preview
-            // loop answered in between. What a swap from here is measured against is the file the
-            // pin has now, and the tick is not abandoned over it: the press bits this tick was
-            // given have already been spent by the read above, so a watch that returned here would
-            // drop the very pick they are the answer to — which is a click on the file the pin is
-            // being swapped to, arriving on the tick the swap is noticed on.
+            // Take-up or swap (`showing` changed — by this watch's own offer or by the preview loop):
+            // `note_shown` re-baselines against the new file. WHY no early return: this tick's
+            // `focus_move` (click ticket + key walk) was already consumed; returning would drop the
+            // click on the file the pin is being swapped to, which arrives on the tick the swap is
+            // noticed.
             self.note_shown(showing);
         }
 
-        // Where this app's own window stands, taken before anything about the pointer is: a pin
-        // that has moved under a hand that has not moved is not the window the readings below are
-        // measured against, and every one of them is about where the window was (see `note_pin_box`).
+        // ORDER: `note_pin_box` runs before the pointer early-return, so a moved pin drops
+        // `pending`/`pointer`/`settled_at`/`probed` even on a tick with no pointer; `pin_moved` feeds
+        // `press_is_the_pins_own_gesture` below (see `note_pin_box`).
         let pin_moved = self.note_pin_box(preview_window_rect());
 
         let Some(&pointer) = pointer else {
             return;
         };
 
-        // How far the hand has come since the last tick of the watch, by the tolerance the hover
-        // machinery measures a move with. The first tick of a watch has nothing to measure against,
-        // so it is that move: the pointer is taken as it is and the hand has arrived at nothing.
+        // UNIT: `threshold` logical px scaled by `dpi / 96` (`KeyboardPointerPause::move_threshold_px(false,
+        // dpi)` = `MOUSE_MOVE_PIXELS` 5.0 while the pause is not armed). `pointer == None` (first tick,
+        // after a swap, after a pin move) counts as moved and `first`: it sets `settled_at`/`probed`
+        // without setting `arrived`.
         let threshold = KeyboardPointerPause::default().move_threshold_px(false, pointer.dpi);
         let first = self.pointer.is_none();
         let moved = match self.pointer {
@@ -266,11 +282,11 @@ impl PinUpdateWatch {
 
         let clicked = focus_move.clicked;
 
-        // What the press was read on, on both ticks: a menu or flyout is chrome, whether it is the
-        // shell's own popup over its rows or this app's panel over them (see
-        // `window_is_menu_popup_chrome`), and the press bit is spent on whichever tick finds it.
-        // The class lookups are only needed by a press (pick and trace) and are skipped on the
-        // no-click ticks between.
+        // Both the current and previous tick's window are classified as menu/flyout chrome only on a
+        // press (`window_is_menu_popup_chrome`: shell popups/flyouts + this app's pin/bubble menus):
+        // a press on a popup is read either while it is still up (`current_is_chrome`) or on the poll
+        // after it closed, when the point reads as the listing it covered (`previous_was_chrome`).
+        // Used by `press_is_a_listing` and the `press read` trace; skipped on no-click ticks.
         let (current_is_chrome, previous_was_chrome) = if clicked {
             (
                 window_is_menu_popup_chrome(pointer.window),
@@ -280,101 +296,99 @@ impl PinUpdateWatch {
             (false, false)
         };
 
-        // Whether this app's own window is what the pointer is on. A pinned window stands over
-        // the listing it came from, and it stands over it *where the files are* — a click that
-        // lands on it is a click on the listing underneath, and a listing is what is being read
-        // for it. Left out, every such click answers "there is no listing here" and is asked
-        // again against the same answer until its hold runs out, which is the whole of why the
-        // first click after a pin was focused did nothing and the next one worked: whether the
-        // spot the hand was on happened to be under the window or beside it (see
-        // `click_is_over_a_listing`). Asked only of a press or a held click (the pending retry),
-        // the only two readings that consult it.
+        // Whether the pointer is on a window of this app's own (`is_our_own_window`: viewer-process
+        // windows such as the pin, film host, caption and taskbar stand-in, the bubble/menu slot
+        // windows, and the engine page window). `click_is_over_a_listing(over_explorer, over_our_own)`
+        // reads a press on such a window standing over a listing as a click on the listing
+        // underneath; `press_is_answered` excludes it (`!over_our_own`) so no pin is lowered for it.
+        // Computed only on a press or while a click is held (`pending.is_some()`), the only readers.
         let over_our_own = if clicked || self.pending.is_some() {
             is_our_own_window(pointer.window)
         } else {
             false
         };
 
-        // A press on one of the pin's own buttons — the caption's, or a sound's card's — is the
-        // pin's own button, not a pick of the file the chrome is drawn over: the hook reads a press
-        // on this app's own window as a press on the listing underneath, and the Minimize or Close
-        // the user aimed at would otherwise arrive with whatever Explorer item is under it. Asked
-        // of the same geometry the button's own press is (see `pin_button_covers`).
+        // A press on one of the pin's own buttons — the caption's Minimize/Close strip or a sound
+        // card's controls (`src/app/seam.rs::pin_button_covers`, published half-open boxes of the
+        // standing pin) — is the pin's, not a pick of the file drawn under it: the hook otherwise
+        // reads a press on this app's own window as a press on the listing underneath
+        // (`press_is_the_pins_chrome`).
         let on_a_pin_button = clicked && pin_button_covers((pointer.point.x, pointer.point.y));
         let on_the_pins_chrome = press_is_the_pins_chrome(clicked, on_a_pin_button);
 
-        // **A press inside the pin's own box is the pin's own, whatever is under the point.** A
-        // film's host answers `HTTRANSPARENT`, so the window read under the pin's picture is the
-        // listing the pin was fitted over, and a press read as that listing's is a press that picked
-        // nothing — which lowers the pin behind the listing it stands on (see `press_is_on_the_pin`,
-        // `pin_press_was_not_a_pick` and `lower_pinned_preview`).
+        // INVARIANT: a press inside the pin's box is the pin's own whatever the hit test names
+        // (`press_is_on_the_pin`). A film's host answers `HTTRANSPARENT`, so the window read under the
+        // pin's picture is the listing behind it; read as that listing's the press picks no file (a
+        // gap between rows) and `pin_press_was_not_a_pick` lowers the pin behind it (see
+        // `src/ui/preview_window/pin_lifecycle.rs::lower_pinned_preview`).
         let on_the_pin = press_is_on_the_pin(clicked, pointer.point, self.pin_box);
 
-        // **A press read on the very tick this app's own window moved is not the listing's press at
-        // all**: the hand did not move, and what is under the point now is whatever the move
-        // uncovered (see `press_is_the_pins_own_gesture`). Such a press answers neither a pick nor a
-        // no-pick below, so a pin resized or maximized by the hand over its own content can no
-        // longer lower itself behind the listing it has just moved over.
+        // `on_the_pins_menu`: the one-shot menu-press flag (`take_pin_menu_pressed` clears
+        // `PIN_MENU_PRESSED`, `src/ui/preview_window/pin_menu.rs::note_pin_menu_pressed`) or a press on
+        // the pin menu / bubble window this tick or the previous tick.
         let on_the_pins_menu = press_is_on_the_pins_menu(
             take_pin_menu_pressed(),
             clicked,
             pointer.window,
             previous_window,
         );
+        // `the_pins_own_press`: pin-button, inside-pin-box, pin/bubble-menu, or move-tick press
+        // (`press_is_the_pins_own_gesture(clicked, pin_moved)`: the pin moved under an unmoved hand,
+        // so the point reads whatever the move uncovered). Such a press is the pin's own gesture:
+        // excluded from `pick` and the press-answer block below, so a resize, maximize or
+        // double-clicked picture cannot lower the pin behind the listing it just moved over.
         let the_pins_own_press = on_the_pins_chrome
             || on_the_pin
             || on_the_pins_menu
             || press_is_the_pins_own_gesture(clicked, pin_moved);
 
-        // A press on one of this app's own panels spends the rest of the hand, so that the rest is not
-        // read as a hover of the file the panel was covering (see `a_rest_is_a_hover`). Asked on both
-        // ticks the press could be read on: while the panel is still up, and on the poll after the
-        // shell has taken it down and the point reads as the listing again (see
-        // `press_is_on_the_pins_own_menu`).
-        //
-        // The bubble's menu is read by the same rule: it is drawn in the bubble's own window rather
-        // than in a window of its own, so the window under the hand is the bubble on the tick the row
-        // is pressed and — the panel gone with the press — the listing the panel covered on the tick
-        // after it.
-        //
-        // Spent here rather than beside the press's own answer below, because the tick that reads the
-        // press is the tick that would offer the file: the rest is measured from this, once, below.
+        // A press on the pin's own chrome or menu spends the hand's rest (`probed = true`), so the
+        // tick's hover below does not offer the file the panel covered (`a_rest_is_a_hover`):
+        // otherwise a menu row's press leaves the hand over a file nobody chose and brings the pin
+        // back on it. Covers `press_is_on_the_pins_menu`'s shapes: recorded menu press, panel under
+        // the pointer, or panel-was-previous-window on the tick after it closed (the bubble carries
+        // its menu in the bubble's own window,
+        // `src/shell/explorer_hook/window_state.rs::bubble_window_is_at`). ORDER: before `hovered` is
+        // computed below, because the tick that reads the press is the tick that would offer.
         if on_the_pins_chrome || on_the_pins_menu {
             self.probed = true;
         }
 
-        // A button or menu press is not a pick, so nothing it did may be retried later: a click held from
-        // before it would else be answered out of the listing the chrome covers once the minimize
-        // has taken the pin off that listing (see the retry below).
+        // Clear a held click (`pending = None`) on a pin-button or pin-menu press: a hold from before
+        // would otherwise retry after the button's action (e.g. minimize) uncovers the listing, and
+        // answer with whatever file the chrome was covering.
         if on_the_pins_chrome || on_the_pins_menu {
             self.pending = None;
         }
 
-        // A press starts out saying the user is on no item of the listing's file view — a press in
-        // the toolbar, the navigation pane, the address or search bar, the title bar, an empty
-        // view, one of this app's own windows or another program — and the press answer below
-        // clears it only where the point names an item of the file view (see
-        // `PinUpdateWatch::listing_item_focused`). It holds for `In-Focus Only` alone.
+        // CONTRACT: every raw `clicked` tick starts with `press_on_no_item = true` (press on toolbar,
+        // navigation pane, address/search bar, title bar, empty view, our window or another program).
+        // Cleared later only by: a UIA item at the press point (`item_at_point.is_some()`, which also
+        // sets `focused_listing_item = true`), the focus probe seeing `focused_in_view &&
+        // !focused_listing_item` or a changed focused item, or `!explorer_foreground` (which also
+        // clears `focused_listing_item`). Only `listing_item_focused()` reads it (`In-Focus Only`).
         if clicked {
             self.press_on_no_item = true;
         }
 
-        // Whether this tick looks at what the pointer is on, and why. A click is the pointer acting
-        // on the view — what it does in Explorer is select, and the file it selected is the pin's to
-        // show — and it counts whatever else is on: it is the one reason the setting leaves on when
-        // a hover is not wanted. A hover is the file a hand has come to rest on, at the delay the
-        // previews behind the pin are given one, and it is only asked for where the setting asks.
+        // A hover is due only where `on_hover` (`Update Preview` with `On Hover` on and previews
+        // enabled, `src/shell/explorer_hook/main_loop.rs::pin_update_follows_hover`) and
+        // `a_rest_is_a_hover(on_hover, arrived, probed, settled)`: the hand has moved (`arrived`),
+        // this rest is not spent (`probed`), and `settled_at` is at least `hover_delay_ms` old
+        // (`main_loop` passes `max(hover_delay_ms, settling_delay_ms)`). A click is handled by `pick`
+        // below whatever `on_hover` says.
         let settled = self
             .settled_at
             .map(|at| at.elapsed() >= Duration::from_millis(hover_delay_ms))
             .unwrap_or(false);
         let hovered = a_rest_is_a_hover(on_hover, self.arrived, self.probed, settled);
 
-        // What is under the pointer is asked about only where a listing can be: the pinned window
-        // is this app's own and stands over the listing the file was picked in, and neither the
-        // desktop nor a player of this app's own is a file anybody picked. Only a click, a hover
-        // that is due, or a held click reads it here; the selection read asks for itself when a
-        // click or keyboard witness says so (see `follow_selection`).
+        // `over_explorer` = `is_cursor_over_explorer_full(pointer.window)`: the window (or up to 20
+        // `GetParent` hops) is a previewable listing (`is_explorer_window`: Explorer frame or owned
+        // popup, Common Item Dialog, Everything, Q-Dir, Arke, rustyfiles/GPUI, desktop icon view);
+        // this app's own window is tracked as `over_our_own` instead. Computed only on a click, a due
+        // hover, or a held click; `over_explorer_known` is `Some` there and reused by
+        // `follow_selection`'s closure, which otherwise recomputes it once a witness is due.
         let over_explorer_known = if clicked || hovered || self.pending.is_some() {
             Some(is_cursor_over_explorer_full(pointer.window))
         } else {
@@ -382,35 +396,33 @@ impl PinUpdateWatch {
         };
         let over_explorer = over_explorer_known.unwrap_or(false);
 
-        // Read by the tick that hands the watch its input rather than here, because the press bit is
-        // the one thing about a click that can only be read once a tick (see `pinned_mouse_buttons`).
+        // `pick` = this tick's click is a listing pick. `clicked` is `FocusMoveInput::clicked`: on
+        // the tick `click_ticket()` advances, `src/shell/explorer_hook/main_loop.rs` sets it to
+        // `click_outside_ours()` (`src/app/seam.rs::click_outside_ours`) and swaps the tick's pointer
+        // to `PointerTick::of(click_point())`; a click inside this app's own windows is stored as
+        // `outside_ours = false` (`src/shell/wheel_input.rs::note_a_press` -> `note_a_click`) and so
+        // reads as `clicked = false`. `pinned_mouse_buttons` only drains polled press bits and
+        // discards `picked`. The ticket advances once, so a click is visible on one tick only.
         //
-        // A press the hand has not moved for, and that landed inside the machine's own
-        // double-click window of the press before it, is another press of a gesture it has
-        // already read, and is not a pick of its own. That is what a double-click is: one
-        // gesture at one point in one window of time. Where the first press opened a folder, the
-        // second is answered out of the listing that first one put under a pointer nobody moved —
-        // a file the user never chose, and the one the new folder happens to have drawn there.
-        // Both doors a press comes through are closed by this one answer: the file under the
-        // point, and the listing's own selection (see `PinUpdateWatch::press_is_a_pick`).
+        // ORDER: `!on_the_pins_chrome && !on_the_pin` short-circuit before `press_is_a_pick`, so a
+        // press on a pin button or inside the pin box books nothing; `press_is_a_pick` runs before
+        // `press_is_a_listing`, so a press rejected by the listing gate still books `(point, now)`.
+        // `press_is_a_pick` refuses a press at the same spot within `double_click_ms()` when the hand
+        // has not moved (> `threshold` px): the second half of a double-click, where the first press
+        // opened a folder and the new listing put another row under the parked hand. Without the
+        // time window a spot-only rule refused every later click at that pixel while the pin stood
+        // there. `pick` gates both the point lookup below and the selection click witness
+        // (`follow_selection`'s `clicked`).
         //
-        // The window is what leaves the click *after* that folder change alone, though: it shares
-        // its pixel with the press that opened the folder and shares the listing under it, and
-        // only the time tells them apart. Without it the pin refuses every click at that spot for
-        // as long as the hand stays on it, and a pin standing over that spot stops following the
-        // listing — which is the fault, and the one this rule's own half above is written for.
+        // `press_is_a_listing` = `click_is_over_a_listing(over_explorer, over_our_own)` && the
+        // previous window was not destroyed (`window_is_gone(previous_window)`) && neither current
+        // nor previous window is menu/flyout chrome (`window_is_menu_popup_chrome`). Both ticks are
+        // checked because the press is read while the popup is up (`current_is_chrome`) or on the
+        // poll after it closed, when the point reads as the listing it covered
+        // (`previous_was_chrome`).
         //
-        // Where the press landed is the other half of what makes it a pick: a press is read off
-        // the key rather than off a window, so the window it landed on is the only thing that
-        // says a listing is under it (see `press_is_a_listing`). It is asked *after* the
-        // double-click rule rather than before, so a press refused for having landed somewhere
-        // else still books its point and cannot make the next press its own second half.
-        //
-        // Both ticks are asked about chrome, and the tick before is kept for it because a press
-        // on a menu is read on whichever tick the shell spends the press bit on: while the popup
-        // is still up, or on the poll after it has closed and the point reads as the listing it
-        // was covering. The hand does not move for either, and the file under it is not one it
-        // picked (see `window_is_menu_popup_chrome`).
+        // `!the_pins_own_press` excludes pin-button, inside-pin-box, pin/bubble-menu and move-tick
+        // presses (see above); the press-answer block below has the same gate.
         let pick = clicked
             && !on_the_pins_chrome
             && !on_the_pin
@@ -422,18 +434,16 @@ impl PinUpdateWatch {
                 current_is_chrome,
                 previous_was_chrome,
             )
-            // And a press read on the very tick this app's own window moved is not a pick either,
-            // which is the same gate the no-pick below is refused by: the hand did not move, and
-            // what is under the point now is whatever the move uncovered (see `note_pin_box` and
-            // `press_is_the_pins_own_gesture`). The point is booked above all the same, so the
-            // second press of the pair that moved the window is refused as the gesture it is
-            // rather than answered as a pick of its own.
+            // Move-tick press (same gate as the press-answer block): the pin moved under an unmoved
+            // hand, so the point is over whatever the move uncovered; `press_is_a_pick` booked
+            // `(point, now)` above, so the second press of the gesture is refused as its other half
+            // rather than answered as a pick (`press_is_the_pins_own_gesture`).
             && !the_pins_own_press;
 
-        // Whether the press was read at all, before anything is decided about it, and where
-        // the pointer was when it was. This is the one reading that says a click was lost
-        // before any of the rest had a chance to answer it, and it is not in any of the arms
-        // below because every one of them is reached only where something else already held.
+        // WHY: the `press read` trace line runs for every raw `clicked` tick before any gate — the
+        // only click trace for a click that reaches none of the arms below (another program, a
+        // window that is no listing, a press nothing answers); prints fg, point, window classes,
+        // gone, chrome.
         if clicked {
             note_pin_click!(
                 "press read  fg {}  at {},{}  win {}  prev win {}  gone {}  chrome {}/{}",
@@ -448,37 +458,38 @@ impl PinUpdateWatch {
             );
         }
 
-        // The drop the loop makes on the focus transition cannot cover a click: the press bit is
-        // spent the moment the button goes down, so the tick this drop is made on is a tick *after*
-        // the click that needed it, and a stale view set answers that click with the file the pin
-        // is already showing. The click carries the drop itself, once, here, for every shape it
-        // takes below (see `PinUpdateWatch::answer_click`).
+        // Drop item + view caches (`forget_item`, `forget_window_views`) on every raw `clicked` tick,
+        // before every press shape below: the loop's drop on `front.changed` fires only on a
+        // foreground flip (`src/shell/explorer_hook/pin_front.rs::PinFront`), and a press inside the
+        // already-active Explorer frame moves no foreground; a stale view set would answer the click
+        // with the file the pin already shows (`answer_click` would then hold the shown file instead
+        // of resolving the new one). The retry drops both again before its fresh lookup.
         if clicked {
             resolver.forget_item();
             resolver.forget_window_views();
         }
 
-        // A press in Explorer's own window is answered: it either names a file this app previews, in
-        // which case the pin is put back in front of the listing for it, or it names anything else —
-        // a folder, a file no kind previews, the tree, the toolbar, the header, the gap between the
-        // rows, the path bar, a tab, a menu the shell put over its own rows — and it is a press that
-        // picked no file, so the pin goes back behind the listing (see `PreviewMessage::PinNoPick`).
-        // Asked of every press rather than of the presses the pick rule accepts, because what the pin
-        // owes the listing is the answer to a press that did *not* pick: a press on the path bar
-        // picks nothing, and it was leaving the pin in front of the listing.
+        // Press-answer block: runs for a raw `clicked` tick whose window is a listing
+        // (`press_is_answered`: `over_explorer && !over_our_own && !window_is_gone(previous_window)`)
+        // and not `the_pins_own_press`. Every such press is answered whatever it named: a previewable
+        // media file raises the pin (`press_pinned_preview`), while a folder, a non-media file, or no
+        // row at all puts it behind (`pin_press_was_not_a_pick` -> `PreviewMessage::PinNoPick`, which
+        // lowers behind the press frame and ends the press's front debt). Not limited to `pick`: a
+        // press on the path bar/toolbar picks no file yet still owes the listing its lower, and
+        // leaving the pin in front of the listing was the fault.
         //
-        // What is read for the file under the point is still gated on the pick rule: the second half
-        // of a double-click and a press on a menu the shell put over its own rows both name a file
-        // neither of them picked, and the pin is neither raised nor taken behind for them. A row the
-        // shell has not named yet is left for the retry below rather than guessed at either way.
+        // The raise is gated on `pick`: a non-picked press (double-click's second half) that names a
+        // media file neither raises nor lowers (`picked = pick` is false and the media arm returns
+        // without lowering); a press on a shell menu over the rows is still `over_explorer` via its
+        // owner chain and is answered behind when the row lookup names no file.
         //
-        // A press the pin itself answers is left out: it is the pin being used rather than the
-        // listing under it being picked, and what the pin stands over is not changed by it. So is a
-        // press whose point is inside the pin's box, which is the same press read off the box where
-        // the hit test under it names the listing the pin stands on, and so is a press read on the
-        // tick this app's own window moved under a hand nobody moved (see `press_is_on_the_pin` and
-        // `press_is_the_pins_own_gesture`).
-        // Cache this tick's click resolution so the pick arm below does not re-query COM/UIA.
+        // A UIA row whose file the shell has not named yet (`Some(None)`) is left for the retry below
+        // rather than guessed either way: it is lowered only when the Everything pre-raise was made.
+        // A press the pin itself answers (`the_pins_own_press`) is excluded: the pin is being used
+        // and what it stands over does not change.
+        //
+        // Cache this tick's press-answer lookup (`Some(under_the_point)`, set only inside the block
+        // below) so the pick arm reuses it instead of re-querying COM/UIA.
         let mut click_resolved: Option<Option<PathBuf>> = None;
         if !the_pins_own_press
             && press_is_answered(
@@ -488,14 +499,13 @@ impl PinUpdateWatch {
                 window_is_gone(previous_window),
             )
         {
-            // **A press in Everything's results is raised before its row is read.** Everything's
-            // rows come out of its own process through a synchronous `LVM_*` (see `list_view`), so
-            // that read waits for the thread which is handling this very click — and the activation
-            // the click ends in is the listing put over the pin for the whole of the wait, which is
-            // the Everything window flashing over it before the file is read. The raise belongs to
-            // the press rather than to the file: a press that named none is answered behind by
-            // `pin_press_was_not_a_pick` below, in this same pass, so nothing is held in front for
-            // it. Every other listing answers from this process and is raised where its file is.
+            // WHY raise before the row read on an Everything pick: Everything's rows are read out of
+            // its own process via synchronous `LVM_*` (`SendMessageTimeoutW`,
+            // `src/shell/explorer_hook/list_view.rs`), so the read waits on the thread handling this
+            // click and the click's activation would put the Everything window over the pin for the
+            // whole wait. `raised_on_the_press` belongs to the press, not the file: a press that
+            // named no file is answered behind below in this same pass (`Some(None)` gives the raise
+            // back); every other listing answers in-process and is raised where its file is.
             let raised_on_the_press = pick
                 && item_window_of(pointer.window)
                     .is_some_and(|window| window.is(Listing::Everything));
@@ -503,18 +513,18 @@ impl PinUpdateWatch {
                 press_pinned_preview(press_frame(&pointer));
             }
 
-            // **The row the shell names can be a tick or ten behind the click**, so the file under the
-            // point is read for every press rather than only for the presses the row answered: a click
-            // the shell had not named yet is still the file the press picked, and answering it with "no
-            // pick" put the pin behind the listing it picked in and cleared the front it was owed (see
-            // `where_the_band_goes_back`). A gap between the rows still reads as no file either way, and
-            // so does a folder.
+            // Read the row (`under_the_point` + UIA `item_at_point`) for every press, not only the
+            // ones the shell's row answered: the shell's row can lag the click a tick or more, and a
+            // click it has not named yet is still the file the press picked — answering "no pick"
+            // lowered the pin behind the listing it picked in and ended the press's front debt
+            // (`pin_press_was_not_a_pick` -> `PreviewMessage::PinNoPick`, `PinFrontOwed`). A row gap
+            // and a folder still read as no file either way (`None` / `Some(Some(dir))`).
             let under_the_point = get_file_under_cursor(resolver, &pointer);
             let item_at_point = uia_item_from_point(resolver, pointer.point, false);
             if item_at_point.is_some() {
-                // The press landed on an item of the listing's file view: the user is selecting it,
-                // so `In-Focus Only` counts the listing as in focus at once rather than waiting
-                // out the focus probe's next turn.
+                // UIA names an item at the point: the user is selecting it, so `In-Focus Only`
+                // counts the listing as in focus at once instead of waiting out the next focus-probe
+                // tick (`press_on_no_item = false; focused_listing_item = true`).
                 self.press_on_no_item = false;
                 self.focused_listing_item = true;
             }
@@ -533,9 +543,9 @@ impl PinUpdateWatch {
                     pin_press_was_not_a_pick(press_frame(&pointer));
                     false
                 }
-                // A row that named no file is a press that picked nothing, and one already raised
-                // for the press is given back here rather than left held over Everything for the
-                // grace the raise began (see `raised_on_the_press`).
+                // UIA item with no file path: picked nothing; only an Everything pre-raise is given
+                // back here (`pin_press_was_not_a_pick` -> `PinNoPick`, which ends `PinFrontOwed`),
+                // never lowering a pin the press did not raise.
                 Some(None) => {
                     if raised_on_the_press {
                         pin_press_was_not_a_pick(press_frame(&pointer));
@@ -553,10 +563,10 @@ impl PinUpdateWatch {
             click_resolved = Some(under_the_point);
         }
 
-        // A pick is already a press that landed on a listing — that is what `press_is_a_listing`
-        // asked above — so this is the two ways a listing under the pointer is read, and neither
-        // of them asks again whether there is one. A hover is not a pick and is asked for
-        // separately, and only over Explorer's own window rather than over this app's.
+        // `pick` already passed `press_is_a_listing` (listing under the pointer, window alive, not
+        // chrome), so neither source below re-asks whether a listing is there. A hover is not a pick
+        // and is read only over a listing (`over_explorer`), not over this app's own window
+        // (`over_our_own`).
         if pick || (hovered && over_explorer) {
             self.probed = true;
 
@@ -565,8 +575,9 @@ impl PinUpdateWatch {
                 None => get_file_under_cursor(resolver, &pointer),
             };
             if let Some(path) = resolved_path {
-                // What was resolved is answered whatever it turned out to be — a file nothing can
-                // be shown for is one of them — so there is nothing here left to ask about again.
+                // A resolved path is answered however it turns out: `offer` skips the shown and
+                // non-previewable files (and an in-flight one); `answer_click` clears `pending` for
+                // any path != showing, or re-arms/keeps the hold on the shown file — nothing retried.
                 let offered = self.offer(&path, showing);
                 self.answer_click(&path, showing, pick, now, pointer.point);
                 trace_click(
@@ -579,12 +590,11 @@ impl PinUpdateWatch {
                     self.pending.as_ref().map(|held| now - held.at),
                 );
             } else if pick {
-                // The lookup answered nothing, and the click is the only evidence it happened: the
-                // press bit it came from has been spent by the read that gave this tick its input
-                // and is not on any later tick. Explorer is commonly still coming up when a click
-                // lands on it — a click that takes the focus out of the pinned window and a click
-                // back into Explorer are both read before the shell has caught up with either — so
-                // it is held and asked again below rather than spent for nothing.
+                // Pick resolved nothing: the click ticket is spent (one tick only) and no later tick
+                // sees it, while Explorer's shell commonly lags the click — focus leaving the pinned
+                // window and returning to Explorer are both read before UIA has caught up. Hold it
+                // in `pending` (`at = now`, click point, `click_place`) and retry on later `!pick`
+                // ticks below rather than drop it.
                 self.pending = Some(PendingClick {
                     at: now,
                     point: pointer.point,
@@ -602,32 +612,32 @@ impl PinUpdateWatch {
             }
         }
 
-        // The click above, asked again now that the shell may have caught up. It runs only where
-        // something is held, and only something a click put there, so a tick that never saw a
-        // pick offers nothing here — the held click is a user's pick and never a hover.
+        // Retry the held click once the shell may have caught up: runs only on a `!pick` tick and
+        // only while `pending` is `Some`; `pending` is set only by a click (`follow` /
+        // `answer_click`), never by a hover, so a tick that never saw a click offers nothing here.
         if !pick {
-            // The click's own facts, copied out before anything below is allowed to let it go.
+            // Copy the hold's own facts out before any release/`answer_click` below can mutate `pending`.
             let held = self.pending.as_ref().map(|held| (held.at, held.point));
 
             if let Some((at, point)) = held {
-                // Three ways a held click is let go, and one release for all of them. The place
-                // is only asked where the other two have not already answered it, because
-                // asking it is a walk out through the shell.
+                // Release conditions (any one -> `pending = None` + trace): `expired` (`now - at >
+                // PIN_CLICK_RETRY_MS`, strict, 500 ms), `moved` (current pointer vs `pending.point`
+                // > `threshold` px), `relisted` (`!expired && !moved && click_place_changed`). The
+                // place is not asked when the other two already answered because `click_place`
+                // queries the view (COM/UIA; URL + view handle, no folder walk).
                 let expired = now - at > Duration::from_millis(PIN_CLICK_RETRY_MS);
-                // The hand has moved on since the click: it is asking about whatever is under
-                // it now, and resolving the file it clicked on a moment ago would be a file
-                // the user has not picked.
+                // Hand left the click point beyond `threshold` px: release rather than resolve the
+                // file now under it (not the file clicked).
                 let moved = (pointer.point.x - point.x).abs() > threshold
                     || (pointer.point.y - point.y).abs() > threshold;
-                // The listing the click was made in is not the one under the pointer any more —
-                // a folder, a tab or a window moved to — so the click is let go rather than
-                // answered: what the point holds now is a file that arrived under a hand nobody
-                // has moved, which is not a file anybody picked.
+                // `click_place_changed` saw the listing under the pointer differ from
+                // `pending.place` (folder/tab/window move): what the point holds landed under an
+                // unmoved hand, so release rather than answer it.
                 let relisted = !expired && !moved && self.click_place_changed(resolver, &pointer);
 
                 if expired || moved || relisted {
-                    // Nothing has come of it by now, and what a click held for half a second is
-                    // not worth a stale file being shown beside it (see `PIN_CLICK_RETRY_MS`).
+                    // Expired/moved/relisted: release and trace; a click held past
+                    // `PIN_CLICK_RETRY_MS` (500 ms) is not worth showing a stale file beside it.
                     self.pending = None;
                     trace_click(
                         &pointer,
@@ -639,35 +649,30 @@ impl PinUpdateWatch {
                         Some(now - at),
                     );
                 } else if click_is_over_a_listing(over_explorer, over_our_own) {
-                    // The hand is where it clicked and Explorer is answering for it. The lookup is
-                    // kept only while it answers nothing: a file it does resolve is offered and
-                    // stops the retry, whatever the offer then does with it.
+                    // Hand at the click point, hold live, and `click_is_over_a_listing(over_explorer,
+                    // over_our_own)` (Explorer or one of our windows): the shell is asked what file is
+                    // at the point. Accepts `over_our_own` because the shell answers the file at the
+                    // point while a pin window stands over the listing as readily as over Explorer's;
+                    // gating on Explorer's own window made a click on a pinned window unanswerable
+                    // for the whole hold.
                     //
-                    // What is on top of the point is not asked again here, because it is not
-                    // what decides the question: the shell is asked what file is at the point,
-                    // and it will answer while this app's own window stands over the listing as
-                    // readily as while Explorer's does. Gating this on Explorer's own window
-                    // made a click that landed on a pinned window unanswerable for as long as
-                    // the hold lasted — the retry could not run, so the shell was never asked,
-                    // so nothing was ever resolved.
+                    // ORDER: drop both caches (`forget_item`, `forget_window_views`) before the
+                    // lookup, not just the item memo: a retry asks about a listing that has since
+                    // caught up. The item memo stores a no-file answer and a folder answer the same
+                    // way as a hit (`Option<PathBuf>`, `ItemResolver::remember_item`), and the view
+                    // set would re-run the stale walk. One walk per tick, only while held.
                     //
-                    // Both caches go before the ask rather than only the item's answer: a retry is
-                    // a question about a listing that has *since* caught up, and what the click was
-                    // answered out of is the listing as it was when the click landed. Keeping the
-                    // item's own memo would hand the retry back the very answer it exists to
-                    // replace — a look that finds an item and cannot name a file for it is kept
-                    // against that item exactly as it keeps the answer that an item is a folder,
-                    // and the two are told apart nowhere — and keeping the view set would ask the
-                    // stale walk the same question again. One walk a tick for as long as the hold
-                    // lasts, and only on a click that is not yet answered, is what a retry is.
+                    // CONTRACT: a resolved path is answered by `offer` + `answer_click` — path !=
+                    // showing clears `pending`; path == showing keeps the hold (retry leaves `at`,
+                    // raw `clicked` re-arms `at = now`) and `offer` declines it.
                     resolver.forget_item();
                     resolver.forget_window_views();
 
                     match get_file_under_cursor(resolver, &pointer) {
                         Some(path) => {
-                            // The click is answered with a folder — the item it landed on is one, and
-                            // no file is at the point — so it picked nothing the pin can show, and
-                            // the raise the press made is given back.
+                            // Resolved a folder: the click picked nothing the pin can show, so
+                            // `pin_press_was_not_a_pick` gives back the raise the press made;
+                            // `answer_click` then clears `pending` (folder != showing).
                             if path.is_dir() {
                                 pin_press_was_not_a_pick(press_frame(&pointer));
                             }
@@ -697,12 +702,17 @@ impl PinUpdateWatch {
             }
         }
 
-        // The keyboard's own answer: the item the focus is on, which is what a key the user presses
-        // moves. It is probed on the terms the hover path probes it — while Explorer has the
-        // foreground, and no more often than the hover path asks — and a focus that has moved onto
-        // another file is a file the user picked as surely as one a click selected: another folder,
-        // another tab and another window move the focus onto an item as well, and those are moves
-        // this setting does not follow.
+        // Keyboard-focus pick: probe the foreground listing's focused item every
+        // `KEYBOARD_FOCUS_PROBE_MS` while Explorer is foreground (shared
+        // `last_keyboard_focus_probe` throttle clock with the hover path). Unlike the hover path
+        // (`src/shell/explorer_hook/main_loop.rs`), this does not gate on
+        // `should_probe_keyboard_focus`'s recent-navigation window, so it also catches a focus
+        // change with no key input seen recently.
+        // A changed item is offered only when `focus_pick` (key walk in the same place) or
+        // `click_picked_item` (the held click) says the user put it there; a folder, tab or
+        // window move lands on an item without either witness. `focused_listing_item` here is
+        // the `In-Focus Only` probe result (`PinUpdateWatch::listing_item_focused`), cleared
+        // whenever Explorer is not foreground.
         if !explorer_foreground {
             self.focused_listing_item = false;
             self.press_on_no_item = false;
@@ -724,24 +734,22 @@ impl PinUpdateWatch {
 
                 if changed {
                     self.press_on_no_item = false;
-                    // Why the focus has moved, which is what tells a key the user pressed from a
-                    // folder, a tab or a window the user moved to. The place is read for the watch's
-                    // first item as much as for a move — a baseline is taken in a place too.
+                    // The place the focus landed in (`focused_item_location`): tells a key walk
+                    // from a folder/tab/window move (`focus_pick`). Read for the first item too —
+                    // a baseline is taken in a place.
                     let place = focused_item_location(resolver, &focused);
 
-                    // And a place is not the whole of it, which is why the keyboard's own keys are
-                    // asked as well: the place a focused item is read in is the view the *pointer*
-                    // was last seen working in rather than the one the item is drawn in — an item's
-                    // provider reports no window for a frame's views to be told apart by — so a tab
-                    // switched or a folder opened under the keyboard reads as the place the watch was
-                    // already watching. A move both facts call the keyboard's is a file the user
-                    // picked; one either of them calls somebody else's is not (see `focus_pick`).
+                    // A place alone cannot decide: an item provider often reports no `drawn_in`
+                    // window, so `focused_item_location` -> `anchored_view_context` falls back to
+                    // the frame's remembered view (the pointer's last tab) — a tab switch or an
+                    // Enter-opened folder can read as the watched place. Hence the key-walk
+                    // witness: `focus_pick` = prior item known && `note_place` reported no change
+                    // && walk live (`focus_moved_by_key`).
                     //
-                    // A click is the other thing that moves the focus onto a file, and it is read
-                    // here because it is the same change: what a click selects, the view reports as
-                    // the focus it moved — from its own side, where the watch's own look at the point
-                    // answers for whatever is standing on top. It carries its own witness, and a
-                    // click that is not this one is not a pick (see `click_picked_item`).
+                    // A click moves focus too and is read here because the view reports it as the
+                    // focus move, from its own side (where the point hit test answers for whatever
+                    // is on top): `click_picked_item` matches the held click's point/box/place;
+                    // any other click is not this pick.
                     let by_key = self.focus_pick(place.clone(), known, now);
                     let bounds = focused.item.bounds;
                     let by_click = self.click_picked_item(
@@ -754,9 +762,8 @@ impl PinUpdateWatch {
                         if let Some(path) = resolve_focused_item_to_path(resolver, &focused) {
                             let offered = self.offer(&path, showing);
 
-                            // Which of the two readings answered is the one thing a click lost to the
-                            // wrong reading cannot say for itself, so it is written down where a
-                            // trace is being written.
+                            // Trace `click` vs `key`: probe counters cannot tell a click that
+                            // was lost to the wrong reading.
                             note_pin_click!(
                                 "focus pick  by {}  at {},{}  file {}  offered {}",
                                 if by_click { "click" } else { "key" },
@@ -771,55 +778,38 @@ impl PinUpdateWatch {
             }
         }
 
-        // The selection's own answer, where the setting follows picks rather than hovers: the
-        // file the listing under the pointer holds selected, whoever has the keyboard. A hover
-        // needs the hand to settle on a file; a pick only needs the listing to hold one, so
-        // this runs on every such tick rather than only where the press or the focus above
-        // answered (see `PinUpdateWatch::follow_selection`).
+        // Selection pick: runs when `!on_hover` (`On Hover` off, or previews disabled — see
+        // `src/shell/explorer_hook/main_loop.rs::pin_update_follows_hover`); a pick only needs the
+        // listing's selection to change, so it runs every tick rather than only where the
+        // press/focus arms above answered (`PinUpdateWatch::follow_selection`).
         if !on_hover {
-            // The selection read's `is_cursor_over_explorer_full` is asked only when a click,
-            // keyboard or selection-event witness is due: on the ticks between,
-            // `over_explorer_known` is absent and the closure is not called.
+            // `over_explorer_known` is `Some` only on a click/held-click tick; otherwise the
+            // closure calls `is_cursor_over_explorer_full`, which `follow_selection` only invokes
+            // once a witness is due.
             self.follow_selection(resolver, &pointer, showing, pick, || {
                 over_explorer_known.unwrap_or_else(|| is_cursor_over_explorer_full(pointer.window))
             });
         }
     }
 
-    /// Whether the press that was just read is a pick of its own, rather than a later press in
-    /// the same gesture — one gesture at one point rather than two choices. The press is noted on
-    /// the way out, so the next one is measured against this one.
+    /// Whether the press just read is a pick of its own, or the later press of one gesture.
     ///
-    /// This is the whole of the rule that keeps a folder change from being answered as a pick.
-    /// A press is read against whatever is under the pointer at the tick it lands, and a
-    /// double-click that opened a folder leaves the new listing drawn exactly where the hand
-    /// already was: the second press was answered with a file that arrived under a pointer
-    /// nobody moved. The place cannot tell those apart, because by the time the second press
-    /// lands the folder has already changed and "where the press was made" and "where the
-    /// pointer is" are one place. The hand can, because a pick in a new listing is a file the
-    /// hand travelled to.
+    /// CONTRACT: a press is a pick iff no press was booked yet, or it is past the gesture
+    /// (`now - at > double_click_ms()`, the system double-click interval) or moved (`|dx|` or
+    /// `|dy|` > `threshold` px). Every press books `(point, now)` on the way out, so a
+    /// triple-click's third press is refused as well. The result gates both doors: the point
+    /// lookup (`pick` in `follow`) and the listing's selection witness (`pick` passed as
+    /// `clicked` to `follow_selection`).
     ///
-    /// A press within the move tolerance of the last one *and* inside the machine's own
-    /// double-click window is therefore the other half of a gesture already read, and is not
-    /// offered — through either door, the file under the point and the listing's own selection.
-    /// It is still noted, so the third press of a triple-click is refused the same way rather
-    /// than answering on the strength of the first.
-    ///
-    /// The window is the other half of what makes a double-click a double-click, and it is what
-    /// this rule was reading without. Measured on the spot alone, the second press of the
-    /// double-click that opened a folder is the same thing as the click a user makes on the file
-    /// that folder then drew under a hand they never moved: the same pixel, and the button went
-    /// down in both cases. So the folder opens and every click at that pixel after it is refused
-    /// for good — which is the whole of the fault, because the pin is standing over that pixel
-    /// and stops following the listing it is standing in. Read in time as well, the press that
-    /// opened the folder is still inside the gesture's own window while the click after it is
-    /// not, and a click past that window is a file the user chose however little the hand has
-    /// moved since.
-    ///
-    /// What this does not cost: a click on a different file is a different row, and the hand
-    /// crosses a row to reach it. A click on the file the pin already shows is declined in
-    /// silence by `offer` whatever this says, and a second click on one file — what a slow
-    /// double-click on a file is — has nothing new to ask for either.
+    /// WHY the time window: a double-click that opens a folder leaves the new listing drawn under
+    /// a hand that did not move; a spot-only rule refused every later click at that pixel (the
+    /// pin stands there and stops following), and the place cannot separate the two (both read the
+    /// new folder). With time, only the gesture's second press is refused and a click past the
+    /// window is a pick however still the hand was. No cost: a different row is crossed by hand; a
+    /// click on the shown file is declined by `offer`; a slow double-click on one file has nothing
+    /// new to ask for.
+    /// UNIT: `threshold` px (DPI-scaled via `KeyboardPointerPause::move_threshold_px`);
+    /// `now`/`at` `Instant`.
     pub(super) fn press_is_a_pick(&mut self, point: POINT, threshold: i32, now: Instant) -> bool {
         let pick = self.press_point.is_none_or(|(last, at)| {
             let past_the_gesture =
@@ -833,20 +823,21 @@ impl PinUpdateWatch {
         pick
     }
 
-    /// Begin again from the file a pin is showing now, and tell apart the two reasons the file can
-    /// be one the watch has not seen: a pin taken up, and a pin that has been shown another file
-    /// since the last tick.
+    /// Re-baseline the watch on the file the pin shows now (`showing`).
     ///
-    /// The pointer's own reading is taken again either way, because all of it is about what is
-    /// under the hand rather than about the pin: the settle and the probe were measured against a
-    /// window that has since moved, and the file under a pointer nobody moved is not a hover.
+    /// CONTRACT: previous `showing == None` (a pin taken up) starts from `Self::default()` —
+    /// keyboard item, place, `arrived`, selection state and `walk_at` all clear. A swap (previous
+    /// `showing` was `Some`) keeps the listing/hand state — `focused`, `place`, `arrived`,
+    /// `focused_listing_item`, `press_on_no_item`, `sel_place`, `sel_selected`, the three
+    /// `sel_*_ticket` fields, `sel_needs_rebaseline`, `walk_at` — and resets only the
+    /// pointer-window readings (`pointer`, `window`, `pin_box`, `settled_at`, `probed`,
+    /// `pending`, `press_point`).
     ///
-    /// A swap is not a new watch, though, and what a swap keeps — the item the keyboard is on, the
-    /// place it was read in, the selection, whether the hand has arrived — belongs to the listing
-    /// rather than to the pin. Forgetting it is what made the first selection a user makes after
-    /// pressing the pin read as a baseline rather than as a pick. A pin taken up is the watch
-    /// beginning, and it begins from nothing: what is on the keyboard when a pin comes up is a
-    /// baseline and not a choice, whatever the listing had on it.
+    /// WHY: the kept state belongs to the listing, not the pin; forgetting it made the first
+    /// selection after a swap read as a baseline instead of a pick. The pointer-window readings
+    /// are reset because a swap can move the window and a parked pointer is not a hover. A
+    /// take-up is a new watch: what the keyboard is on when a pin comes up is a baseline, not a
+    /// choice.
     pub(super) fn note_shown(&mut self, showing: &Path) {
         let mut next = Self {
             showing: Some(showing.to_path_buf()),
@@ -859,64 +850,57 @@ impl PinUpdateWatch {
             next.arrived = self.arrived;
             next.focused_listing_item = self.focused_listing_item;
             next.press_on_no_item = self.press_on_no_item;
-            // The selection the listing holds goes with the listing, for the same reason the
-            // keyboard's item does: a swap is the window being shown another file, and what the
-            // listing has selected is where it was — so the first pick after one is still a
-            // change, and still a pick (see `PinUpdateWatch::follow_selection`).
+            // Selection state belongs to the listing like the keyboard item: a swap is a new file
+            // in the same listing, so the next change is still a pick
+            // (`PinUpdateWatch::follow_selection`).
             next.sel_place = self.sel_place.clone();
             next.sel_selected = self.sel_selected.clone();
             next.sel_keyboard_ticket = self.sel_keyboard_ticket;
             next.sel_event_ticket = self.sel_event_ticket;
             next.sel_wheel_ticket = self.sel_wheel_ticket;
             next.sel_needs_rebaseline = self.sel_needs_rebaseline;
-            // The key that walked the listing belongs to the listing as well: a swap is not the
-            // focus moving by other means, and dropping the witness on it lost the focus pick a
-            // held key landed on the same tick the pin was shown the previous file.
+            // The key-walk witness belongs to the listing too: dropping it on a swap lost the
+            // focus pick of a held key on the tick the pin was shown another file.
             next.walk_at = self.walk_at;
         }
 
         *self = next;
     }
 
-    /// Note what the keyboard and the pointer did on one tick, as the witness a focus moved by the
-    /// keyboard is made of: a key walked a listing, or something moved the focus by other means.
-    /// Everything else takes that reading away from whatever key press came before it, which is
-    /// what a folder, a tab and a window are reached by (see `FocusMoveInput` and `walk_at`).
+    /// Record one tick's focus-move witness (`FocusMoveInput`): `walked_by_key` stamps
+    /// `walk_at = now`; `moved_otherwise || clicked` then clears it.
+    ///
+    /// ORDER: the clear runs after the stamp, so a chord (walked key plus modifier, e.g.
+    /// `Ctrl+PageDown`) reads as a command, not a walk. A tick with neither flag leaves `walk_at`
+    /// alone; the `KEYBOARD_FOCUS_INPUT_GRACE_MS` window expires it.
     pub(super) fn note_focus_move(&mut self, input: FocusMoveInput, now: Instant) {
         if input.walked_by_key {
             self.walk_at = Some(now);
         }
 
         if input.moved_otherwise || input.clicked {
-            // Noted after the key, so that a chord — a Ctrl+PageDown, say — is the command it is
-            // rather than the walk its keys look like.
+            // After the stamp: a chord (e.g. Ctrl+PageDown) is a command, not a walk.
             self.walk_at = None;
         }
     }
 
-    /// Note where this app's own window stands, and answer whether it has moved since the tick
-    /// before: a pin that has moved under a hand that has not moved is not the window this watch's
-    /// readings were taken against, so the click it is holding for a retry — the one reading here
-    /// that asks for anything — goes with the settle and the probe (see `note_shown`, whose rule
-    /// this is, and `the_pin_window_moved`).
+    /// Record the pin window's box and report whether it moved since the previous tick:
+    /// `known && the_pin_window_moved(old, new)`. The first reading is a baseline, not a move.
     ///
-    /// The first reading is a baseline rather than a move, the way the first item the keyboard is
-    /// on and the first selection a listing holds are: a pin that has just been taken up is a
-    /// window this watch has not seen before, and the click that put it there is not one a move
-    /// gave up.
-    ///
-    /// What the readings are cleared *to* is `note_shown`'s own state, and this is deliberately not
-    /// that call: a swap forgets the press in hand with the rest of them, while this move is one the
-    /// press itself asked for — the second press of a double-click — and the pair's own booking is
-    /// what refuses that press as the gesture's other half a tick later (see `press_point`).
+    /// CONTRACT: on a move clears `pending`, `pointer`, `settled_at` and `probed` (readings
+    /// taken against the old box) and keeps `arrived`, `press_point` and all listing baselines;
+    /// `pin_box` always takes the new value.
+    /// WHY not `note_shown`: a swap also forgets `press_point`, but the move a double-click
+    /// makes is asked for by that gesture's press — the booked press is what refuses the
+    /// gesture's next press as its other half (`press_is_a_pick`).
     pub(super) fn note_pin_box(&mut self, pin_box: Option<(i32, i32, i32, i32)>) -> bool {
         let known = self.pin_box.is_some();
         let moved = known && the_pin_window_moved(self.pin_box, pin_box);
         self.pin_box = pin_box;
 
         if moved {
-            // The click is let go of rather than answered: it was made against a window that is
-            // not there now, and what the hand is over is whatever the move uncovered.
+            // A held click was made against a window that is not there now; what the hand is over
+            // is whatever the move uncovered.
             self.pending = None;
             self.pointer = None;
             self.settled_at = None;
@@ -926,25 +910,15 @@ impl PinUpdateWatch {
         moved
     }
 
-    /// Whether a focus that has moved onto another item is a file the user picked with the
-    /// keyboard, out of the two facts that tell a key's move from a listing's own: the place the
-    /// item was read in is the one this watch is already watching, and a key that walks a listing
-    /// is what put the focus there (see `PinUpdateWatch::focus_moved_by_key`).
+    /// Whether a focus that moved onto another item is a keyboard pick: a prior focused item
+    /// existed (`known`), `note_place` reported no changed place, and the key-walk witness is
+    /// live (`focus_moved_by_key`).
     ///
-    /// The place is read and noted here rather than beside it, because **a place the shell cannot
-    /// answer for is not a place this watch is watching**. The item has moved and the read of where
-    /// it moved to has failed, so the place in hand describes the listing it came out of — a
-    /// listing that is no longer on screen. Leaving it standing is what made the first selection a
-    /// user makes after a folder change do nothing: the shell cannot describe a view while it is
-    /// navigating it, so the landing on the new folder's first item is read with no place at all,
-    /// and the *first* read that succeeds is the user's own key press — compared against the folder
-    /// that has been left and read as a move, so the pick it is was offered to nobody. The second
-    /// key press found the place already in hand and worked, which is the whole of what was seen:
-    /// one selection lost per folder change, every one after it answered.
-    ///
-    /// Dropping it costs nothing: with no place in hand the next read establishes one, and a move
-    /// the keyboard did not make is not offered either way — `focus_moved_by_key` is what separates
-    /// them, not the place.
+    /// WHY `note_place` drops the baseline on `None`: the shell cannot describe a view while it
+    /// navigates, so the landing on a new folder's first item has no place; keeping the old place
+    /// made the user's next key press read as another folder change and swallowed one pick per
+    /// folder change. With no place in hand the next read establishes a baseline; a move the
+    /// keyboard did not make is refused by `focus_moved_by_key` either way.
     pub(super) fn focus_pick(
         &mut self,
         place: Option<HoverLocation>,
@@ -956,15 +930,12 @@ impl PinUpdateWatch {
         known && !landed && self.focus_moved_by_key(now)
     }
 
-    /// Whether the keyboard's own keys are what put the focus where it is: a key that walks a
-    /// listing was seen within the window a key press is given to have moved something, and nothing
-    /// that moves the focus by other means has been seen since.
+    /// Whether a key walk is the live witness for a focus move: `walk_at` is within
+    /// `KEYBOARD_FOCUS_INPUT_GRACE_MS` of `now` (`recent_elapsed_within`, inclusive).
     ///
-    /// It is asked of a focus that has moved beside the place it moved in, because neither answers
-    /// alone. The place a focused item is read in is the view the *pointer* was last seen working in
-    /// rather than the one the item is drawn in — an item's provider reports no window for a frame's
-    /// views to be told apart by — which leaves a tab switched, a folder opened with Enter and a
-    /// window moved to reading as the place the watch was already watching.
+    /// WHY paired with the place: a focused item often reports no `drawn_in` window, so
+    /// `focused_item_location` falls back to the frame's remembered (pointer) view; a tab switch,
+    /// Enter-opened folder or window move can read as the watched place.
     pub(super) fn focus_moved_by_key(&self, now: Instant) -> bool {
         recent_elapsed_within(
             self.walk_at.map(|at| now.saturating_duration_since(at)),
@@ -972,21 +943,15 @@ impl PinUpdateWatch {
         )
     }
 
-    /// Whether the click in hand is what moved the focus onto this item: the click's own pick, read
-    /// out of the item the view has the focus on rather than out of the point under the hand.
+    /// Whether the held click (`pending`) is what moved the focus onto the item at `bounds`: hold
+    /// not expired (`now - pending.at <= PIN_CLICK_RETRY_MS`), click point inside `bounds`
+    /// (`point_in_box`, exclusive right/bottom), and both the click's `place` and `place`
+    /// answered and unchanged (`hover_location_changed`).
     ///
-    /// It is the pick the keyboard's own rule reads — an item the focus has moved to, in a place the
-    /// watch was already watching — asked of a click instead of a key, because a click *is* a focus
-    /// change the view reports and this app never sees: Explorer gives the item a click selects the
-    /// keyboard focus, and what the view says about it is answered from the view's own side, where
-    /// the hit test this watch's own look uses answers for whatever is standing on top.
-    ///
-    /// Three facts make a focus change this click's, and all three are needed: a click is in hand
-    /// and its hold has not run out; the item is drawn where the click landed, which is the box the
-    /// view gives it; and the item is read in the place the click was *made in*. The place is
-    /// asked of the click rather than of the watch because the watch's own place is where the
-    /// *keyboard* was last read, and the click is the one thing here that says which listing the
-    /// pointer was working in.
+    /// WHY read the focus: Explorer gives the clicked item keyboard focus, and the view reports
+    /// it from its own side, where the hit test answers for whatever window is on top. The
+    /// click's own `place` names the listing clicked — the watch's `place` is the keyboard's last
+    /// read.
     pub(super) fn click_picked_item(
         &self,
         bounds: (i32, i32, i32, i32),
@@ -1012,13 +977,13 @@ impl PinUpdateWatch {
         !hover_location_changed(clicked_in, here)
     }
 
-    /// Whether the listing the click in hand was made in is no longer the one under the pointer.
+    /// Whether the listing the held click was made in is no longer the one under the pointer:
+    /// compares `pending.place` with a fresh `click_place` via `hover_location_changed`.
     ///
-    /// The place is what a retry cannot say for itself: read without it, a listing that replaced
-    /// the one the click was made in answers the retry about the *point* with whatever the fresh
-    /// listing happens to have under a hand nobody moved. A click whose place was never read is not
-    /// answered as changed — a shell that did not describe the view is not a listing that moved,
-    /// and the click is left to its own look at the point (see `PendingClick::place`).
+    /// CONTRACT: false when the click recorded no `place` or `click_place` answers `None` (a
+    /// shell that described nothing is not a moved listing); the click is then left to its own
+    /// point lookup. WHY: a retry must not answer about the point out of a listing that replaced
+    /// the clicked one.
     fn click_place_changed(&self, resolver: &mut ItemResolver, pointer: &PointerTick) -> bool {
         let Some(clicked_in) = self.pending.as_ref().and_then(|held| held.place.as_ref()) else {
             return false;
@@ -1027,18 +992,14 @@ impl PinUpdateWatch {
         click_place(resolver, pointer).is_some_and(|here| hover_location_changed(clicked_in, &here))
     }
 
-    /// Note the place the item the keyboard has landed on was read in, and answer whether the focus
-    /// has landed somewhere the watch was not watching: another folder, another tab of one window,
-    /// another window. What such a move lands on is the baseline the next key is measured against
-    /// rather than a file the user picked — the three things this setting follows are a click, a
-    /// hover and the keyboard, and a listing that changed under the keyboard is none of them.
+    /// Record the place the keyboard-focused item was read in; true when the watch's `place` was
+    /// known and changed (`take_place`) — another folder, another tab, another window.
     ///
-    /// A look that answered nothing is `false` and takes the baseline with it, because the item has
-    /// moved and the only place in hand is the one it moved out of: a view cannot be described while
-    /// it is navigating, so the landing on a new folder's first item is read with no place at all,
-    /// and keeping the old one made the user's next key press — the first read since the listing was
-    /// replaced — read as the folder change rather than as the pick it is (see
-    /// `PinUpdateWatch::focus_pick`). With no place in hand the next read establishes one.
+    /// CONTRACT: `None` clears `self.place` and returns false; first `Some` baselines and returns
+    /// false; a changed `Some` returns true (a landing/baseline, not a pick).
+    /// WHY clear on `None`: the item moved and the only place in hand is the one it moved out of,
+    /// and a view mid-navigation cannot be described — keeping the old place made the next key
+    /// press read as that folder change rather than as a pick (see `focus_pick`).
     pub(super) fn note_place(&mut self, place: Option<HoverLocation>) -> bool {
         let Some(place) = place else {
             self.place = None;
@@ -1048,30 +1009,19 @@ impl PinUpdateWatch {
         take_place(&mut self.place, place)
     }
 
-    /// What an answer to a click does to the hold on it: an answer the pin is already showing
-    /// holds it, anything else ends it.
+    /// Update the click hold from the file resolved for it: the file the pin already shows
+    /// (`same_path`) with a click in hand (`clicked || pending.is_some()`) keeps/re-arms the hold;
+    /// any other resolved file clears `pending`.
     ///
-    /// The file the pin is already showing is not an answer, it is the *absence* of one, and
-    /// letting it end the hold is what made the first click after a pin was focused the one that
-    /// was lost: `offer` declines such a file in silence, and the decline was read as "resolved",
-    /// so nothing was offered, nothing waited, and the next click on another file — read a tick
-    /// later, against caches the click's own drop had by then cleared — was the first one answered.
-    /// Every time, on any file, the first click only.
+    /// CONTRACT: a fresh click (`clicked`) re-arms `pending` with `at = now`, the new `point`,
+    /// and the previous `pending.place` carried forward (never re-read). A retry (not clicked)
+    /// with a held click on the shown file leaves `at` untouched. A hover (not clicked, no
+    /// pending) on the shown file arms nothing.
     ///
-    /// So a click is held until the shell names a file that is not the one on screen, or until its
-    /// own window runs out (`PIN_CLICK_RETRY_MS`). A hand that clicks the file already on screen
-    /// pays for the hold and nothing else: the answer it keeps getting is the answer, and the pin
-    /// is left exactly as it was, which is what clicking the file you are already looking at is
-    /// supposed to do.
-    ///
-    /// A click in hand is one read on this tick or one already being held for a retry; a hover
-    /// is neither and arms nothing — a hand that settles on the file already on screen has asked
-    /// for nothing, so there is nothing to hold on its behalf.
-    ///
-    /// The hold's own clock is set by the click that started it and by nothing else. Re-arming it
-    /// on a retry would slide the window along with every tick told "not the file on screen", and
-    /// a click that is being spent rather than answered would then be held for as long as the
-    /// hand stayed still over it.
+    /// WHY: `offer` declines the shown file silently; treating that as `resolved` lost the first
+    /// click after a pin was focused every time. Hold until a non-shown file is named or
+    /// `PIN_CLICK_RETRY_MS` expires. WHY the clock never moves on a retry: re-arming would slide
+    /// the window on every tick and hold a spent click as long as the hand stayed still.
     pub(super) fn answer_click(
         &mut self,
         path: &Path,
@@ -1082,13 +1032,9 @@ impl PinUpdateWatch {
     ) {
         if same_path(path, showing) && (clicked || self.pending.is_some()) {
             if clicked {
-                // The place is carried forward rather than re-read. A second click on the file
-                // the pin already shows re-arms the hold on a *later* tick, and the listing it
-                // was made in is the same one: the press bit is spent, so this tick is a tick
-                // after the click that needed it, and by then the view under the pointer is the
-                // answer to the retry rather than a new place. Reading it fresh here would
-                // compare the retry against the listing that click itself produced, which never
-                // differs, and the click would never be released.
+                // Carry the previous `place` forward, never re-read: the press bit is already
+                // spent by this tick, and the view now answers for the retry — a fresh read would
+                // compare the retry against the listing the click produced and never release it.
                 let place = self.pending.take().and_then(|held| held.place);
                 self.pending = Some(PendingClick {
                     at: now,
@@ -1103,22 +1049,25 @@ impl PinUpdateWatch {
         self.pending = None;
     }
 
-    /// Offer a file to the pin that is up: the one thing this watch does, and the only
-    /// thing in it that asks for anything.
+    /// Offer `path` to the pin: the only place the watch asks for a preview swap.
     ///
-    /// Nothing is offered where the pin is already showing the file, and nothing where the file is
-    /// not one this app previews at all — a name no kind claims is a file Explorer selects and the
-    /// pin has nothing to show for, and a pin that went blank or took a hover of its own for one
-    /// would be worse than a pin that stayed as it was (see `is_media_file`). Which of the two it
-    /// was is returned, because the caller has to tell them apart: the first is the silence that a
-    /// stale listing answers with (see `PinUpdateWatch::answer_click`) and the second is an answer
-    /// (see `PinUpdateWatch::answer_click` again).
+    /// CONTRACT: false (no offer) when the pin window moved since the tick's box
+    /// (`the_pin_window_moved` vs `src/app/seam.rs::preview_window_rect`) or
+    /// `same_path(path, showing)`; true without calling
+    /// `src/ui/preview_window/requests.rs::update_pinned_preview` when the file is in flight
+    /// (`crate::app::seam::pin_is_on_its_way_to`) or not previewable (`is_media_file`). The bool
+    /// feeds only the trace `offered` field; `answer_click` decides the hold independently.
+    ///
+    /// WHY no swap for a non-previewable file: Explorer selects files no kind claims, and a blank
+    /// or self-hovered pin is worse than staying put. WHY in-flight returns true: the press named
+    /// a file the pin is already going to, and the preview loop drops it anyway
+    /// (`src/ui/preview_window/requests.rs::show_pinned_file`,
+    /// `src/app/seam.rs::PIN_FILE_IN_FLIGHT`); this branch avoids the send and traces
+    /// `PICK dropped`.
     fn offer(&self, path: &Path, showing: &Path) -> bool {
-        // A window that has moved since this tick read it is not the window the point was resolved
-        // against: the lookup walks the shell, and the pin may move while it does. The box is
-        // therefore asked again here, where the offer is made, and not only at the tick's opening —
-        // the double-click that puts the window back in the middle of its screen is the case, and
-        // what the move uncovered is a file the hand never clicked (see `note_pin_box`).
+        // Re-check the box at offer time: the lookup walks the shell and the pin can move while
+        // it does (the double-click restore is the case); what the move uncovered is a file the
+        // hand never clicked (`note_pin_box`).
         if the_pin_window_moved(self.pin_box, preview_window_rect()) {
             return false;
         }
@@ -1127,12 +1076,10 @@ impl PinUpdateWatch {
             return false;
         }
 
-        // **A file the pin is already on its way to is answered, not asked for again.** The pin's own
-        // path is the file it is *showing* and does not move until the incoming one is installed, so a
-        // press on the file being loaded or held reads as a new pick here — and a pick during a hold
-        // restarts the swap, which drops the film the pin was keeping across it (see
-        // `update_pinned_preview` and `pin_install::THE_FILE_IN_FLIGHT`). The answer is `true` rather
-        // than `false`: this press named a file, and the pin is already going to it.
+        // Already in flight: the pin's own path is the old showing until the new file is
+        // installed, so a press on the incoming file would otherwise read as a new pick. See
+        // `src/ui/preview_window/pin_install.rs::note_the_pin_file_in_flight` and
+        // `crate::app::seam::pin_is_on_its_way_to`; `show_pinned_file` drops the same fact.
         if crate::app::seam::pin_is_on_its_way_to(path) {
             note_pin_click!("PICK dropped: already in flight");
             return true;
@@ -1146,27 +1093,27 @@ impl PinUpdateWatch {
         true
     }
 
-    /// Follow the listing's own selection for one tick: the file the view under the pointer
-    /// holds selected, offered wherever it is another pick in the listing already watched.
+    /// Follow the listing's own selection for one tick: offer the file the view under the pointer
+    /// holds selected when it changed in the watched listing.
     ///
-    /// This is what a pin follows when `Update Preview` is on and `On Hover` is off, and it is
-    /// the selection's answer to the hover's reading: the first click after the pin takes the
-    /// focus is exactly the pick the press and the focus both miss, because the press is spent
-    /// before the shell has caught up with it and the focus is not read until Explorer is in
-    /// front again.
+    /// Runs when `Update Preview` is on and `!on_hover` (`On Hover` off, or previews disabled —
+    /// `src/shell/explorer_hook/main_loop.rs::pin_update_follows_hover`). It catches the first
+    /// click after the pin takes the focus, which the press (spent before the shell catches up)
+    /// and the focus read (only while Explorer is foreground) both miss.
     ///
-    /// **The selection is read only on a witness, never on a clock.** A click the mouse hook saw,
-    /// a key the keyboard hook saw walk the listing, or a selection or focus change the listing
-    /// itself reported after applying input (see `selection_events`) is what a pick is made of; a
-    /// wheel notch is not a witness, because it moves the list under a parked hand without
-    /// selecting anything, so a tick with no click, key or selection-event witness reads nothing
-    /// and offers nothing (see `PinUpdateWatch::selection_witness`). Nothing is asked where the
-    /// pointer is not over Explorer at all either: the selection of a listing the hand is not in
-    /// is not a file anybody just picked.
+    /// INVARIANT: selection is read only on a witness, never on a clock — a click ticket
+    /// (`FocusMoveInput::clicked`, `src/app/seam.rs::click_ticket`), a keyboard walk ticket
+    /// (`src/app/seam.rs::last_keyboard_action`), or a listing selection/focus event
+    /// (`src/shell/explorer_hook/selection_events.rs::listing_selection_changed`,
+    /// `src/app/seam.rs::selection_event_ticket`). A wheel notch is not a witness: an advance
+    /// only updates `sel_wheel_ticket` and, with no other witness due, sets `sel_needs_rebaseline`.
+    /// No witness due => no read, no offer; not over Explorer => no read (`over_explorer`), since
+    /// a listing the hand is not in holds no pick.
     ///
-    /// **A witness the tick cannot read is kept, not spent.** A pointer that is not over Explorer
-    /// or a place the shell cannot describe yet returns before the read, and the tickets stay
-    /// pending so the next tick that can make the read still makes it.
+    /// CONTRACT: a due keyboard/selection-event witness is not spent until `selection_witness`
+    /// runs after the `over_explorer()` and `click_place` gates, so a gated tick leaves it due;
+    /// the no-witness branch calls `selection_witness` early only to advance tickets/wheel
+    /// baseline. `Click` is this tick's flag, not a stored ticket.
     fn follow_selection(
         &mut self,
         resolver: &mut ItemResolver,
@@ -1179,8 +1126,8 @@ impl PinUpdateWatch {
         let selection_event_ticket = crate::app::seam::selection_event_ticket();
         let wheel_ticket = crate::app::seam::wheel_ticks_seen();
 
-        // A tick with no witness due reads nothing and records the wheel baseline for the next
-        // witness.
+        // No witness due: read nothing; `selection_witness` still advances tickets and the wheel
+        // baseline (a wheel advance sets `sel_needs_rebaseline`).
         if self
             .selection_witness_due(clicked, keyboard_ticket, selection_event_ticket)
             .is_none()
@@ -1197,12 +1144,11 @@ impl PinUpdateWatch {
             return;
         }
 
-        // The place is what a pick in this listing is told apart from a listing that replaced
-        // it by, and it is read without the folder walk the hover's own place pays for: the
-        // URL a view was opened with is the folder for a folder view and the query for a
-        // search, which is the comparison this needs (see `click_place`). A shell that
-        // describes nothing leaves the last baseline standing rather than answering either
-        // way.
+        // Place under the pointer (`src/shell/explorer_hook/locations.rs::click_place`): cheap
+        // look, no folder walk — `place_of_window` -> `anchored_view_context(..., false)` reads
+        // the view's URL + view handle (a folder view's URL names the folder; a search URL
+        // carries its query). `None` (no listing, or no answered fact) returns before the read
+        // and leaves the selection baseline untouched.
         let Some(place) = click_place(resolver, pointer) else {
             return;
         };
@@ -1218,12 +1164,10 @@ impl PinUpdateWatch {
 
         let clicked = witness == SelectionWitness::Click;
         if let Some(path) = self.note_selection(place, selected, clicked) {
-            // A folder the listing holds selected is not a file the pin can show, and a click
-            // that selected one picked no file: the pin goes back behind the listing the click
-            // put in front. A held click is what the demote waits for, because a press the point
-            // answered has been answered already — by the file it resolved, or by the folder's
-            // own `is_dir` there — and a stale folder read over a file that was just picked must
-            // not undo the pick (see `PinUpdateWatch::answer_click`).
+            // A folder is not a previewable file. Demote the pin only for a held click
+            // (`pending.is_some()`): a press already answered at the point (file or folder via
+            // `is_dir` there) cleared `pending`, and a stale folder selection must not undo that
+            // pick (`answer_click`).
             if path.is_dir() && self.pending.is_some() {
                 pin_press_was_not_a_pick(press_frame(pointer));
             }
@@ -1231,18 +1175,18 @@ impl PinUpdateWatch {
         }
     }
 
-    /// What this tick's selection read is owed, without spending the witnesses: a click the mouse
-    /// hook saw (see `FocusMoveInput::clicked` and `app::seam::click_ticket`), a keyboard walk the
-    /// keyboard hook saw (see `app::seam::last_keyboard_action`), or a selection or focus change a
-    /// listing reported after applying input (see `selection_events` and
-    /// `app::seam::selection_event_ticket`).
+    /// Which selection witness this tick is owed, without spending any ticket: `Click` when
+    /// `clicked` (mouse-hook click, `src/app/seam.rs::click_ticket`); else `Keyboard` when
+    /// `sel_keyboard_ticket` is `Some(seen)` and `src/app/seam.rs::last_keyboard_action`
+    /// advanced; else `SelectionEvent` when `sel_event_ticket` advanced against
+    /// `src/app/seam.rs::selection_event_ticket` (`src/shell/explorer_hook/selection_events.rs`);
+    /// else `None`.
     ///
-    /// **The tickets are spent by `selection_witness` only once the tick has passed the gates
-    /// before the read** — a pointer over Explorer and a place the shell can describe — so a
-    /// witness whose tick returns early stays due on the next tick rather than being lost (see
-    /// `PinUpdateWatch::follow_selection`). The first tick of a watch has seen no ticket yet and
-    /// is a baseline for all of them, so nothing that happened before the pin went up is a pick
-    /// while it is up.
+    /// ORDER: click > keyboard > selection event.
+    /// CONTRACT: tickets are `None` on the first tick of a watch, so nothing that happened before
+    /// the pin went up is a pick; spending happens only in `selection_witness`, after
+    /// `follow_selection`'s gates for a due keyboard/selection-event witness, so that witness
+    /// stays due on the next tick. `Click` is this tick's flag, not a stored ticket.
     pub(super) fn selection_witness_due(
         &self,
         clicked: bool,
@@ -1270,20 +1214,18 @@ impl PinUpdateWatch {
         None
     }
 
-    /// Whether this tick reads the listing's selection, from the three witnesses the hooks count:
-    /// a click the mouse hook saw (see `FocusMoveInput::clicked` and `app::seam::click_ticket`), a
-    /// keyboard walk the keyboard hook saw (see `app::seam::last_keyboard_action`), and a
-    /// selection or focus change a listing reported after applying input (see `selection_events`
-    /// and `app::seam::selection_event_ticket`).
+    /// Resolve this tick's witness and advance all three stored tickets (`sel_keyboard_ticket`,
+    /// `sel_event_ticket`, `sel_wheel_ticket`) to the current values.
     ///
-    /// A wheel notch is no witness: it moves the list under a parked hand without picking
-    /// anything, so a tick with no click, key or selection-event witness and a wheel that advanced
-    /// reads nothing and offers nothing, and marks the baseline for a fresh read on the next real
-    /// witness. The first tick of a watch is a baseline for all of them, so nothing that happened
-    /// before the pin went up is a pick while it is up.
+    /// CONTRACT: with no due witness, a wheel advance sets `sel_needs_rebaseline` and returns
+    /// `None`; a due witness is returned after clearing `sel_place`/`sel_selected` and the flag
+    /// if `sel_needs_rebaseline` was set (a scroll-only tick re-baselines instead of offering a
+    /// stale selection). On the first tick the ticket fields are `None`, so no ticket witness can
+    /// fire (a click still can).
     ///
-    /// The tickets are spent here, when the read is made; `follow_selection` asks
-    /// `selection_witness_due` first so a witness its gates cannot read yet stays due.
+    /// WHY a wheel is no witness: it scrolls the list under a parked hand without picking
+    /// anything (`src/shell/explorer_hook/selection_events.rs::is_a_listing_selection_event`
+    /// excludes `EVENT_OBJECT_SELECTIONWITHIN`).
     pub(super) fn selection_witness(
         &mut self,
         clicked: bool,
@@ -1316,22 +1258,18 @@ impl PinUpdateWatch {
         Some(witness)
     }
 
-    /// Note what the listing under the pointer has selected, and answer which file the pin is
-    /// owed, if any: the file itself where this sighting is a pick, and nothing where it is a
-    /// baseline or no change at all.
+    /// Record the listing's selected file and return the path the pin is owed, if any.
     ///
-    /// A sighting is a pick by two facts, and only two. The listing is the one already
-    /// watched — a folder, a tab or a window moved to is a fresh baseline, offered nothing,
-    /// the way a landing is (see `PinUpdateWatch::note_place`) — and, where the listing is a
-    /// new one, only a click in hand offers out of it: the click selects before the shell
-    /// reports it, so the selection a click has just made in a listing this watch has not
-    /// seen is still that click's pick. The very first sighting is a baseline too: which file
-    /// a listing holds before the hand does anything in it is not a file anybody picked.
+    /// CONTRACT: with `clicked`, `Some(path)` is offered whenever the shell names a selection —
+    /// even in a new listing (`take_place` still updates `sel_place`; it is that click's pick) —
+    /// and sets `sel_selected`; `None` returns `None` and keeps the old `sel_selected` standing
+    /// for the change read later. Without `clicked`: a first sighting (`!known`), a changed place,
+    /// or a first non-`None` selection after a miss re-baselines `sel_selected` and returns
+    /// `None`; a `None` selection is a miss and keeps the baseline; a different `Some(path)` is
+    /// the pick (`sel_selected` updated, path returned); the same file returns `None`.
     ///
-    /// A click whose selection the shell has not caught up with offers nothing either — the
-    /// sighting keeps the old selection, so the change answers on the tick the shell reports
-    /// it on. What the pin is already showing is answered the same way by the caller: it is
-    /// offered and declined, which is what clicking the file on screen is supposed to do.
+    /// WHY misses keep the baseline: a pointer over a gap, a UIA element naming no item or a
+    /// transient shell failure would else make the same file's return look like a pick.
     pub(super) fn note_selection(
         &mut self,
         place: HoverLocation,
@@ -1342,9 +1280,8 @@ impl PinUpdateWatch {
         let changed = take_place(&mut self.sel_place, place);
 
         if clicked {
-            // The click selects what it is on. Where the shell has caught up the selection
-            // is the pick; where it has not, `selected` is the old file or nothing, and the
-            // baseline above keeps the old answer standing for the change below.
+            // Click: the shell's selection is the pick once caught up; when `selected` is `None`
+            // the old `sel_selected` stays standing for the change read later.
             if let Some(path) = selected {
                 self.sel_selected = Some(path.clone());
                 return Some(path);
@@ -1358,17 +1295,14 @@ impl PinUpdateWatch {
         }
 
         let Some(path) = selected else {
-            // A poll that names no file in the listing already watched is a miss, not a
-            // deselection: keep the baseline standing so the next sighting of the same
-            // file is not read as a pick. A miss is what a pointer over a gap, a UIA
-            // element that names no item, or a transient shell failure answers with,
-            // and moving the mouse makes each of them likelier on every poll.
+            // `None` in the watched listing is a miss, not a deselection: keep the baseline so
+            // the same file's return is not read as a pick (gap under pointer, UIA miss,
+            // transient shell failure).
             return None;
         };
 
         if self.sel_selected.is_none() {
-            // The baseline above was a miss (the first sighting named no file): the
-            // first file actually seen is the baseline, not a pick.
+            // Baseline was a miss: the first file actually seen is the baseline, not a pick.
             self.sel_selected = Some(path);
             return None;
         }
@@ -1382,23 +1316,21 @@ impl PinUpdateWatch {
     }
 }
 
-/// Whether this app's own window has moved, out of two readings of its box: the rule a click held
-/// for a retry and a press read as the window moves are both answered by.
+/// Whether the pin window's box changed between two readings (`before != now`); the move rule
+/// behind `PinUpdateWatch::note_pin_box` (retry hold, settle, probe, press gesture) and the
+/// offer-time re-check in `PinUpdateWatch::offer`.
 ///
-/// A pin is a window the user put down, and the app itself moves it as readily as the hand does: a
-/// double-click puts it back in the middle of its screen, a caption button maximizes it, a swap
-/// gives it the box another file comes out at. Every one of those moves it *out from under a hand
-/// that has not moved*, and what the hand is over afterwards is whatever the move uncovered rather
-/// than anything it chose — so the readings that watch was holding are about a window that is not
-/// there any more. It is the rule a swap is already answered by, which forgets the settle and the
-/// probe for having been measured against a window that has since moved (see
-/// `PinUpdateWatch::note_shown`), extended to the click a retry is holding.
+/// CONTRACT: `Option` comparison; `None -> Some` and `Some -> None` both count as moved (a box
+/// that could not be read is a reading, not an absence — while a pin is up the window is expected
+/// to stand), and `None -> None` is not moved. `note_pin_box` guards its first reading (`known`),
+/// so its `None -> Some` is a baseline rather than a move.
 ///
-/// The box is handed in rather than read here, because the rule that can only be tested by putting
-/// a window on somebody's screen is a rule that goes untested (see `press_is_outside_the_pin_window`).
-/// A reading that could not be taken is a reading of its own and not an absence of an answer: what
-/// this app's window does between two ticks while a pin is up is stand, so a box that has gone is a
-/// window that is not where it was.
+/// WHY the box is a parameter: the rule is testable without a real window on screen
+/// (`src/shell/explorer_hook/tests/picks.rs`, like
+/// `src/shell/explorer_hook/window_state.rs::press_is_outside_the_pin_window`). The app moves the
+/// pin itself (double-click restore, caption maximize, swap box) out from under a hand that did
+/// not move; what the move uncovers is not a pick. Same rule `note_shown` applies by resetting the
+/// settle/probe on a swap.
 pub(super) fn the_pin_window_moved(
     before: Option<(i32, i32, i32, i32)>,
     now: Option<(i32, i32, i32, i32)>,

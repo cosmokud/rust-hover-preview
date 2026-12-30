@@ -1,9 +1,18 @@
+//! Tests for `hook_is_idle_for_backoff` (`src/shell/explorer_hook/main_loop.rs`) only: each
+//! condition that forces the full tick, the hover/settling delays, and the two input grace windows.
+//!
+//! GOTCHA: returning `true` here is necessary but not sufficient for idle backoff — the caller
+//! (`run_explorer_hook`) also requires `current_state == ExplorerState::ActiveFocus`,
+//! `idle_baseline.armed`, `!pointer_buttons_down`, `!inputs_changed()`, and the cursor still at the
+//! baseline position (`HookIdleBaseline`).
+
 use super::main_loop::hook_is_idle_for_backoff;
 use super::*;
 use crate::shell::explorer_hook::hook_session::HookSession;
 
-/// A session that is over Explorer, has just finished a stationary probe with
-/// nothing shown, and has been quiet long past the input grace windows.
+/// Session in `ActiveFocus` with nothing shown, stationary probe done, and `hover_start` plus both
+/// input timestamps 10 s old — past `HOVER_RESOLVER_INPUT_GRACE_MS` (1500 ms) and
+/// `KEYBOARD_FOCUS_INPUT_GRACE_MS` (500 ms), both in `src/shell/explorer_hook/view_sort.rs`.
 fn an_idle_session(now: Instant) -> HookSession {
     let mut session = HookSession::new(now, 0, ExplorerState::ActiveFocus);
     session.hover_start = Some(now - Duration::from_secs(10));
@@ -35,6 +44,10 @@ fn an_idle_session_with_nothing_shown_may_back_off() {
     );
 }
 
+/// Each field or flag that makes `hook_is_idle_for_backoff` return `false` (the full tick is kept):
+/// `pin_up`, `has_active_preview` (`last_file`/`keyboard_file`/`is_keyboard_hover`), suspension and
+/// probe flags, pointer freeze, engine drag, preview rect, and `PreviewCursorHover`
+/// (`any`/`custom_active`/`custom_settling`).
 #[test]
 fn a_pin_an_active_preview_or_any_pending_hover_keeps_the_full_tick() {
     let now = Instant::now();
@@ -210,6 +223,10 @@ fn a_pin_an_active_preview_or_any_pending_hover_keeps_the_full_tick() {
     );
 }
 
+/// Hover/settling dwell (`hover_start.elapsed()` against `hover_delay` and `settling_delay`) and the
+/// two input grace windows: `last_user_input_at` vs `HOVER_RESOLVER_INPUT_GRACE_MS` (1500 ms) and
+/// `last_keyboard_navigation_input_at` vs `should_probe_keyboard_focus` ->
+/// `KEYBOARD_FOCUS_INPUT_GRACE_MS` (500 ms).
 #[test]
 fn hover_delays_and_the_recent_input_graces_keep_the_full_tick() {
     let now = Instant::now();

@@ -1,28 +1,31 @@
-//! GPU-drawn file managers that are not Explorer, Everything or Q-Dir: **Arke**, **rustyfiles** and
-//! any other **GPUI** application the user turns the generic switch on for.
+//! GPU-drawn file managers that are not Explorer, Everything or Q-Dir: Arke, rustyfiles, and any
+//! other GPUI application behind the generic switch.
 //!
-//! **Nothing here is a Shell view and nothing here is a raw list.** These programs draw their rows
-//! themselves and expose them through AccessKit's Windows UI Automation provider, so the item under
-//! the pointer is read the same way a dialog's or a folder view's is — `ElementFromPoint` and the walk
-//! up to the row — and what turns that row into a file is the folder its window is showing.
+//! Nothing here is a Shell view or a raw list: these programs draw their own rows and expose them
+//! through AccessKit's Windows UI Automation provider, so the item under the pointer is read like a
+//! dialog's or folder view's (`ElementFromPoint` + walk up to the row) and the row becomes a file
+//! through the folder its window shows.
 //!
-//! **The folder is read by the one rule that keeps a multi-pane window honest**: a path line or a row
-//! of breadcrumb links is only read when it is drawn **above** the item and its box covers the item's
-//! centre across, and of those the nearest one above wins. A window with two panes, two columns or a
-//! navigation pane shows more than one path; the one that is not the pointer's would name another
-//! folder in which a file of the same name may exist, and no preview is better than the wrong file.
-//! Where the program states its folder as a property of the window rather than of the item (Arke's
-//! integration API, rustyfiles' address bar) that answer is taken only when it belongs to the item's
-//! own pane: Arke's list is named after the folder it shows, and rustyfiles' address bar is the active
-//! pane's — so a dual-pane window answers for the active pane and nothing for the other side.
+//! CONTRACT (folder rule): a path line or breadcrumb row is read only when drawn above the item
+//! (`bounds.bottom <= item.top + 4`) and its box spans the item's horizontal centre; of those the
+//! one with the largest bottom edge wins. A multi-pane, multi-column or navigation-pane window
+//! shows several paths; another pane's folder could name a same-named file in the wrong folder,
+//! and no preview beats a wrong file.
 //!
-//! **Every candidate path is vouched for by the file itself** (`normalize_media_path`, through
-//! `item_path_in_folder`), so a row's name is a hint and never a path on its own. A folder that tells
-//! this reader nothing leaves the hover unanswered, and Explorer's road is never touched.
+//! CONTRACT (window-level folder): when the program states its folder on the window rather than the
+//! item (Arke integration API, rustyfiles omnibar description), that answer is taken only when it
+//! belongs to the item's own pane — accepted when there is at most one listbox, when
+//! `HoveredItem::active_pane_vouched` is set, when the item's listbox holds the keyboard focus, or
+//! (Arke) when the listbox's name matches the folder (`list_name_matches_folder`).
 //!
-//! The managers it answers for are the classes in `window_classes::arke_class_matches` and
-//! `window_classes::gpui_class_matches`, each behind its own published switch (see
-//! `app::seam::a_listing_is_previewed`).
+//! GOTCHA: a row name is a hint, never a path on its own: a folder join is vouched by the file
+//! itself (`item_path_in_folder` -> `normalize_media_path`), a whole-path item by
+//! `resolve_media_path_from_text` (`is_media_file`). A folder that answers nothing leaves the hover
+//! unanswered; Explorer's road is never touched.
+//!
+//! XREF: classes `src/shell/window_classes.rs::{arke_class_matches, gpui_class_matches}`; switches
+//! `src/app/seam.rs::{arke_previews, rustyfiles_previews, gpui_app_previews}`, each behind its own
+//! arm of `src/app/seam.rs::a_listing_is_previewed`.
 
 use super::*;
 use windows::Win32::UI::Accessibility::IUIAutomationValuePattern;
@@ -31,18 +34,19 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 /// Which GPU-drawn program a window belongs to, and the switch that answers for it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Manager {
-    /// Arke (`github.com/Koimsurai/Arke`): its own `ArkeWindow` class and its own integration API.
+    /// Arke (`github.com/Koimsurai/Arke`): class `ArkeWindow` (`arke_class_matches`) + integration
+    /// API (`src/shell/explorer_hook/arke.rs`); switch `arke_previews`.
     Arke,
-    /// rustyfiles (`github.com/gelenmedya/rustyfiles`): a stock GPUI class and the `rustyfiles.exe`
-    /// process behind it.
+    /// rustyfiles (`github.com/gelenmedya/rustyfiles`): stock GPUI class (`gpui_class_matches`) +
+    /// process image `rustyfiles.exe`; switch `rustyfiles_previews`.
     Rustyfiles,
-    /// Any other GPUI application (the Zed editor and every program drawn by the same framework),
-    /// behind the generic switch.
+    /// Any other GPUI application (Zed or any GPUI program): stock GPUI class with process image
+    /// other than `rustyfiles.exe`; switch `gpui_app_previews` (off by default).
     Gpui,
 }
 
 impl Manager {
-    /// Whether this program's switch is on right now (see `app::seam::a_listing_is_previewed`).
+    /// Whether this program's published switch (`RunFact<AtomicBool>`, lock-free) is on.
     pub(super) fn is_enabled(self) -> bool {
         match self {
             Manager::Arke => crate::app::seam::arke_previews(),
@@ -52,12 +56,15 @@ impl Manager {
     }
 }
 
-/// Which program the frame of `hwnd` is, or nothing where it is none of the GPU-drawn file managers.
+/// Which GPU-drawn manager the frame of `hwnd` belongs to, or `None` when it is none of them.
 ///
-/// The classification is kept per frame for a second: the hook loop asks it on every tick, and the
-/// process lookup behind it (`OpenProcess` and `QueryFullProcessImageNameW`) is not a question to ask
-/// thirty times a second. A frame is stable for a second in the only sense this needs — a class does
-/// not change under a window and the process behind a frame does not change at all.
+/// Cached per frame HWND for 1 s (`CACHE`, cleared wholesale at 128 entries): the hook asks this
+/// every tick, and the GPUI path's process lookup
+/// (`src/shell/window_classes.rs::window_process_image_matches`: `GetWindowThreadProcessId`,
+/// `OpenProcess`, `QueryFullProcessImageNameW`, `CloseHandle`) must not be paid per tick.
+/// WHY 1 s is safe: a window's class and owning process do not change.
+/// GOTCHA: the key is the raw HWND; a handle recycled within the TTL can answer stale until the
+/// entry expires or the cache is cleared at 128 entries.
 pub(super) fn the_manager_of(hwnd: HWND) -> Option<Manager> {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -104,47 +111,56 @@ fn classify(frame: HWND) -> Option<Manager> {
     }
 }
 
-/// Whether the frame of `hwnd` is a GPU-drawn file manager whose switch is on — the classification
-/// the hook loop uses (`Listing::of`), cached for a second (see `the_manager_of`).
+/// Whether the frame of `hwnd` is a GPU-drawn manager whose switch is on (classification cached
+/// 1 s, see `the_manager_of`). Called by `Listing::of` (`src/shell/explorer_hook/views.rs`) and
+/// `src/shell/explorer_hook/ui_elements.rs::{uia_item_from_point, uia_item_from_focus}`.
 pub(crate) fn a_manager_frame_is_previewed(hwnd: HWND) -> bool {
     the_manager_of(hwnd).is_some_and(Manager::is_enabled)
 }
 
-/// How much of the window's width a line has to span to be read as a path line.
+/// Minimum width of a non-Edit element that may be read as a path line.
+/// UNIT: percent of the frame width (`(right - left) * 30 / 100`, min 1 px); Edit controls are
+/// exempt so a narrow window's address box is still read.
 const A_PATH_IS_WIDE: i32 = 30;
 
-/// How many descendants of a frame are read for its path lines and panes before the walk is given up
-/// on. A frame holds a title bar, a sidebar, a toolbar and the visible rows; the path bar and the file
-/// list are inside this many elements of the root.
+/// Cap on `FindAll` results read per frame walk (`read_candidates`, `selected_listbox_rows`).
+/// WHY 512: a frame's title bar, sidebar, toolbar and visible rows stay inside this many elements;
+/// the path bar and file list are reached before the cap.
 const THE_MOST_ELEMENTS_READ: i32 = 512;
 
-/// What a frame shows about the folders its panes hold, read once per `FOLDER_PROBE_MS`:
-///
-/// - `lines`: every element whose `FullDescription`, value or name names an existing folder, with the
-///   box it is drawn in;
-/// - `crumb_rows`: every row of links that joins into an existing folder, with the row's box and its
-///   last crumb's label;
-/// - `address_folder`: the folder the window's own address element names, wherever its box is — the
-///   answer a rustyfiles window states as the description of its omnibar group;
-/// - `listboxes`: every file-list pane in the frame, with its box and accessible name — what tells a
-///   dual-pane window's active side from the other one.
+/// What one frame shows about its folders, read once per `FOLDER_PROBE_MS`.
 #[derive(Clone, Default)]
 pub(super) struct FolderCandidates {
+    /// Elements whose text (checked in order: `FullDescription`; `Value` for Edit controls; `Name`)
+    /// names an existing absolute folder, with their screen box. Non-Edit elements must span
+    /// `A_PATH_IS_WIDE` percent of the frame width; Edit controls are read at any width.
     lines: Vec<(RECT, PathBuf)>,
+    /// Breadcrumb link rows (hyperlinks sorted by `(top, left)`, grouped while `top` is within 8 px
+    /// of the row's first top, joined left-to-right from the first drive-like label by
+    /// `folder_from_crumb_names`): row box, folder, last crumb label.
     crumb_rows: Vec<(RECT, PathBuf, String)>,
+    /// Folder named by the widest element whose `FullDescription` (or `Value` of an Edit) names an
+    /// existing folder — rustyfiles' omnibar group description; its position is not checked.
     address_folder: Option<PathBuf>,
+    /// Every List control with ARIA role `"listbox"` (AccessKit maps `ListBox` and `List` to one
+    /// UIA List control type; `element_aria_role` separates file lists from sidebars): box +
+    /// accessible name.
     listboxes: Vec<(RECT, String)>,
 }
 
-/// The folder candidates of one frame, kept against it for `FOLDER_PROBE_MS` (see
-/// `other_manager_folder`).
+/// Memo of `FolderCandidates` for one frame, held in `ItemResolver::other_manager_folder`
+/// (`src/shell/explorer_hook/views.rs`) for `FOLDER_PROBE_MS`
+/// (`src/shell/explorer_hook/view_sort.rs`).
 pub(super) struct FolderCandidatesMemo {
+    /// Frame HWND as `isize` the candidates were read for.
     pub(super) frame: isize,
     pub(super) candidates: FolderCandidates,
+    /// When the read finished; valid while `read_at.elapsed() < FOLDER_PROBE_MS`.
     pub(super) read_at: Instant,
 }
 
-/// The folder candidates of the frame, memoized per frame for `FOLDER_PROBE_MS`.
+/// Folder candidates of `frame`: the `resolver.other_manager_folder` memo when its frame matches and
+/// is younger than `FOLDER_PROBE_MS`, else a fresh `read_candidates` stored there.
 pub(super) fn folder_candidates(resolver: &mut ItemResolver, frame: isize) -> FolderCandidates {
     let kept = resolver
         .other_manager_folder
@@ -167,7 +183,10 @@ pub(super) fn folder_candidates(resolver: &mut ItemResolver, frame: isize) -> Fo
     candidates
 }
 
-/// Read the folder candidates of one frame through UI Automation.
+/// Read one frame's `FolderCandidates` through UI Automation: a single subtree
+/// `FindAllBuildCache` over Edit/Group/Text/Document/Hyperlink/Button/List controls, capped at
+/// `THE_MOST_ELEMENTS_READ`. Returns empty when the frame is invalid, `automation`/`cache` is
+/// missing, or `GetWindowRect`/`ElementFromHandle`/condition setup fails.
 fn read_candidates(resolver: &ItemResolver, frame: HWND) -> FolderCandidates {
     let mut candidates = FolderCandidates::default();
     if frame.is_invalid() {
@@ -179,7 +198,7 @@ fn read_candidates(resolver: &ItemResolver, frame: HWND) -> FolderCandidates {
     };
 
     let mut frame_rect = RECT::default();
-    // Safety: the rectangle is this call's own and a handle the desktop gave out is asked about.
+    // SAFETY: the rectangle is this call's own and a handle the desktop gave out is asked about.
     if unsafe { GetWindowRect(frame, &mut frame_rect) }.is_err() {
         return candidates;
     }
@@ -230,8 +249,9 @@ fn read_candidates(resolver: &ItemResolver, frame: HWND) -> FolderCandidates {
             let control_type = element_control_type(&element);
             let name = element_name(&element);
             let description = element_description(&element);
-            // AccessKit implements no LegacyIAccessible pattern, so `element_value` answers nothing
-            // for these programs; an edit field's text comes from the Value pattern (cached).
+            // GOTCHA: AccessKit provides no LegacyIAccessible pattern, so `ui_elements::element_value`
+            // returns None here; an Edit's text comes from the cached UIA Value pattern instead
+            // (`element_edit_text`; `resolver::rebuild_automation_parts` caches `UIA_ValuePatternId`).
             let value = (control_type == Some(UIA_EditControlTypeId))
                 .then(|| element_edit_text(&element))
                 .flatten();
@@ -271,8 +291,8 @@ fn read_candidates(resolver: &ItemResolver, frame: HWND) -> FolderCandidates {
 
             let width = bounds.right - bounds.left;
             if width < wide_enough {
-                // A small element can still be the address box (a narrow window), but a path line
-                // that is not wide is the title of something else.
+                // UNIT: non-Edit elements narrower than `wide_enough` are skipped; an Edit is still
+                // read (a narrow window's address box).
                 if control_type != Some(UIA_EditControlTypeId) {
                     continue;
                 }
@@ -306,8 +326,9 @@ fn read_candidates(resolver: &ItemResolver, frame: HWND) -> FolderCandidates {
         }
     }
 
-    // Breadcrumb rows: the link elements at one height, left to right, joined from the drive they
-    // start with. A row that does not join into a folder that is there answers nothing at all.
+    // Breadcrumb rows: hyperlinks sorted by (top, left), grouped when tops are within 8 px, joined
+    // left-to-right by `folder_from_crumb_names`; a row that does not join to an existing folder is
+    // dropped (GOTCHA: partial joins are never used).
     crumbs.sort_by_key(|(top, left, _, _, _)| (*top, *left));
     let mut rows: Vec<(i32, i32, i32, i32, Vec<String>)> = Vec::new();
     for (top, left, right, bottom, name) in crumbs {
@@ -346,7 +367,10 @@ fn read_candidates(resolver: &ItemResolver, frame: HWND) -> FolderCandidates {
     candidates
 }
 
-/// The folder of the item, from the candidates and the manager's own fallback.
+/// Folder the hovered item belongs to: the nearest candidate above it (`lines`/`crumb_rows` whose
+/// box spans the item's horizontal centre and `bottom <= item.top + 4`; largest bottom wins), else
+/// the manager's own fallback. Rustyfiles never uses `lines`/`crumb_rows` (its address bar is the
+/// only per-pane folder); Gpui has no fallback and answers `None` when no candidate matches.
 fn folder_for_item(
     resolver: &ItemResolver,
     frame: HWND,
@@ -357,9 +381,9 @@ fn folder_for_item(
     let center = (item.bounds.left + item.bounds.right) / 2;
     let above_limit = item.bounds.top + 4;
 
-    // The nearest path line or breadcrumb row drawn above the item whose box covers its centre.
-    // rustyfiles has no per-pane path line: the one path its window states is the active pane's
-    // address bar, and that is read below where the pane it belongs to can be checked.
+    // Nearest line/crumb above the item whose box spans the item's horizontal centre (max bottom
+    // wins). Rustyfiles skips both: its only folder is the active pane's address bar, read in the
+    // fallback below where its pane can be checked.
     let mut nearest: Option<(i32, PathBuf)> = None;
     if manager != Manager::Rustyfiles {
         for (bounds, path) in &candidates.lines {
@@ -376,6 +400,9 @@ fn folder_for_item(
         for (bounds, path, last_crumb) in &candidates.crumb_rows {
             if bounds.left <= center && center <= bounds.right && bounds.bottom <= above_limit {
                 if manager == Manager::Arke {
+                    // Arke split/columns views: accept a crumb row only when the item's listbox is
+                    // named after the row's last crumb (`list_name_matches_crumb`); no listbox or an
+                    // empty label accepts.
                     if let Some(list_name) = listbox_name_holding(candidates, item.bounds) {
                         if !list_name_matches_crumb(&list_name, last_crumb) {
                             continue;
@@ -395,9 +422,10 @@ fn folder_for_item(
     match manager {
         Manager::Arke => {
             let folder = arke::the_folder_arke_shows(frame)?;
-            // A single file list is one pane, so its active pane is the item's own. With more than
-            // one (a split tab or a columns view) the list the item is in has to agree with the
-            // folder: named after it, or holding the keyboard focus the active pane has.
+            // Single listbox -> the item's pane is the active pane. With several (split tab or
+            // columns view) the window-level folder is accepted only if `active_pane_vouched`, the
+            // item's listbox is the focused one, or its name matches the folder
+            // (`list_name_matches_folder`).
             if candidates.listboxes.len() <= 1
                 || item.active_pane_vouched
                 || item_is_in_focused_listbox(resolver, frame, candidates, item.bounds)
@@ -410,6 +438,8 @@ fn folder_for_item(
             }
         }
         Manager::Rustyfiles => {
+            // CONTRACT: no `address_folder` -> no answer; several listboxes require the same pane
+            // proof as Arke (<= 1, `active_pane_vouched`, or the focused listbox).
             let folder = candidates.address_folder.clone()?;
             if candidates.listboxes.len() <= 1
                 || item.active_pane_vouched
@@ -424,7 +454,8 @@ fn folder_for_item(
     }
 }
 
-/// Whether `item` is inside one of the frame's file-list panes.
+/// Whether the item's centre lies in any `FolderCandidates::listboxes` box
+/// (`left..right`, `top..bottom`, right/bottom exclusive).
 fn item_is_in_a_listbox(candidates: &FolderCandidates, item: RECT) -> bool {
     let center = ((item.left + item.right) / 2, (item.top + item.bottom) / 2);
     candidates.listboxes.iter().any(|(bounds, _)| {
@@ -435,8 +466,8 @@ fn item_is_in_a_listbox(candidates: &FolderCandidates, item: RECT) -> bool {
     })
 }
 
-/// The accessible name of the listbox holding `item` (the smallest one whose box holds the item's
-/// centre), or nothing where no listbox does.
+/// Accessible name of the listbox holding `item`'s centre — the smallest by clamped area
+/// (`width.max(0) * height.max(0)`), or `None` when no listbox holds the centre.
 fn listbox_name_holding(candidates: &FolderCandidates, item: RECT) -> Option<String> {
     let center = ((item.left + item.right) / 2, (item.top + item.bottom) / 2);
     candidates
@@ -454,8 +485,9 @@ fn listbox_name_holding(candidates: &FolderCandidates, item: RECT) -> Option<Str
         .map(|(_, name)| name.clone())
 }
 
-/// Whether the listbox holding `item` is the one the keyboard focus is in, asked of the frame's own
-/// focused element.
+/// Whether the listbox holding `item`'s centre is the one the keyboard focus is in: compares the
+/// smallest holding listbox against `focused_listbox(resolver, frame)` with `same_rect` (2 px
+/// tolerance per edge).
 fn item_is_in_focused_listbox(
     resolver: &ItemResolver,
     frame: HWND,
@@ -481,14 +513,16 @@ fn item_is_in_focused_listbox(
     focused_listbox(resolver, frame).is_some_and(|focused| same_rect(&focused, item_box))
 }
 
-/// The box of the listbox the keyboard focus is in, where the focused element is inside one of the
-/// frame's file lists.
+/// Box of the listbox the keyboard focus is in, where the focused element is inside one of the
+/// frame's file lists: `GetFocusedElementBuildCache`, then up to `POINTER_ITEM_ANCESTOR_LIMIT`
+/// parent hops (`src/shell/explorer_hook/view_sort.rs`) looking for List control type + ARIA role
+/// `"listbox"`; its bounds are returned only if its centre is inside `frame`'s window rect.
 fn focused_listbox(resolver: &ItemResolver, frame: HWND) -> Option<RECT> {
     let automation = resolver.automation.as_ref()?;
     let cache = resolver.cache.as_ref()?;
     let walker = resolver.walker.as_ref()?;
     let mut frame_rect = RECT::default();
-    // Safety: the rectangle is this call's own and a handle the desktop gave out is asked about.
+    // SAFETY: the rectangle is this call's own and a handle the desktop gave out is asked about.
     if unsafe { GetWindowRect(frame, &mut frame_rect) }.is_err() {
         return None;
     }
@@ -514,6 +548,7 @@ fn focused_listbox(resolver: &ItemResolver, frame: HWND) -> Option<RECT> {
     None
 }
 
+/// Whether two boxes agree within 2 px on every edge.
 fn same_rect(a: &RECT, b: &RECT) -> bool {
     (a.left - b.left).abs() <= 2
         && (a.top - b.top).abs() <= 2
@@ -521,9 +556,10 @@ fn same_rect(a: &RECT, b: &RECT) -> bool {
         && (a.bottom - b.bottom).abs() <= 2
 }
 
-/// Whether a listbox's accessible name is the folder it shows: Arke names its file list after the
-/// folder shown, so an item in the list is in that folder's pane and not in the other
-/// side of a split tab.
+/// Whether a listbox's accessible name names the folder: Arke names each file list after the folder
+/// it shows. CONTRACT: empty label -> false; a drive label (`drive_of`) matches only the folder's
+/// drive; otherwise the last path component is compared ASCII-case-insensitively (not the full
+/// path).
 fn list_name_matches_folder(list_name: &str, folder: &Path) -> bool {
     let label = list_name.trim();
     if label.is_empty() {
@@ -538,8 +574,10 @@ fn list_name_matches_folder(list_name: &str, folder: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(label))
 }
 
-/// Whether the last crumb of a breadcrumb row is the folder the item's own list is named after (see
-/// `list_name_matches_folder`).
+/// Whether a breadcrumb row's last crumb is the folder the item's listbox is named after.
+/// CONTRACT: empty label or empty crumb -> true (permissive; caller filters only when a listbox is
+/// found); match is ASCII-case-insensitive with trailing `\`/`/` trimmed, else equal drives via
+/// `drive_of`. Unlike `list_name_matches_folder`, this compares label to label, not to a `Path`.
 fn list_name_matches_crumb(list_name: &str, crumb: &str) -> bool {
     let label = list_name.trim();
     let crumb = crumb.trim();
@@ -559,9 +597,12 @@ fn list_name_matches_crumb(list_name: &str, crumb: &str) -> bool {
     }
 }
 
-/// The folder a window is showing, for the place a probe compares (see `anchored_view_context`): the
-/// active pane's folder where the program states it, else the first folder its own path lines or
-/// breadcrumbs name.
+/// Folder the window is showing, for the place comparison
+/// (`src/shell/explorer_hook/locations.rs::anchored_view_context`).
+/// CONTRACT: `None` when the frame is not a GPU-drawn manager or its switch is off. Per manager:
+/// Arke -> `arke::the_folder_arke_shows` else first `crumb_rows`; Rustyfiles -> `address_folder`
+/// else first `crumb_rows`; Gpui -> first `crumb_rows` else first `lines`. `lines` is never a
+/// fallback for Arke or Rustyfiles.
 pub(super) fn folder_of_window(resolver: &mut ItemResolver, frame: isize) -> Option<PathBuf> {
     let frame_window = HWND(frame as *mut core::ffi::c_void);
     let manager = the_manager_of(frame_window)?;
@@ -590,12 +631,12 @@ pub(super) fn folder_of_window(resolver: &mut ItemResolver, frame: isize) -> Opt
     }
 }
 
-/// Which selected row belongs to the active pane of a GPU-drawn listing.
-///
-/// With one file list the answer is that list's selected row. With several (a split tab) the
-/// listboxes' own names do not tell the panes apart, so the row has to name a file in the folder the
-/// window's address bar states — the active pane's — and only one such row is accepted. Two matches
-/// are two panes' rows and answer nothing rather than guess a file.
+/// Selected row belonging to the active pane of a GPU-drawn listing.
+/// CONTRACT: `listbox_count <= 1` -> `Some` only when exactly one row was selected; several
+/// listboxes (split tab) -> `active_folder` required (the window's address bar folder) and exactly
+/// one row whose `candidate_names` resolves inside it (`item_path_in_folder`) is accepted; zero or
+/// two-plus matches -> `None` (no guessing between panes). `rows` carries each listbox's selected
+/// row from `selected_listbox_rows`.
 fn the_selected_row_of_the_active_pane(
     listbox_count: usize,
     active_folder: Option<&Path>,
@@ -606,8 +647,10 @@ fn the_selected_row_of_the_active_pane(
     rows.into_iter().nth(at)
 }
 
-/// Which of the selected row names belongs to the active pane (see
-/// `the_selected_row_of_the_active_pane`).
+/// Index into `names` of the selected row belonging to the active pane (see
+/// `the_selected_row_of_the_active_pane`): `<= 1` listbox requires `names.len() == 1`; otherwise
+/// `active_folder` must exist and exactly one name must resolve through `candidate_names` +
+/// `item_path_in_folder`.
 fn selected_row_index_of_active_pane(
     listbox_count: usize,
     active_folder: Option<&Path>,
@@ -627,8 +670,10 @@ fn selected_row_index_of_active_pane(
     matches.next().is_none().then_some(at)
 }
 
-/// Every file-list pane's selected row in a GPU-drawn frame, as the listbox's own Selection pattern
-/// reports it.
+/// Selected row of every listbox-role List control in a GPU-drawn frame, read through
+/// `selected_item_of_focused_list` (UIA Selection pattern: first focused named element else first
+/// named selected element). Skips non-listbox roles and nameless/container rows; capped at
+/// `THE_MOST_ELEMENTS_READ`.
 fn selected_listbox_rows(
     resolver: &ItemResolver,
     frame: HWND,
@@ -679,13 +724,18 @@ fn selected_listbox_rows(
     rows
 }
 
-/// The item a GPU-drawn file manager has selected when its accessibility focus does not name a row.
+/// Selected item of a GPU-drawn manager when UIA's focused element does not name a row (fallback
+/// after the focused element answered nothing; caller `uia_item_from_focus` when the focused
+/// control is the window root).
 ///
-/// rustyfiles draws keyboard focus on an element with no accessible role, so GPUI's tree reports no
-/// focused node and the row's active descendant is never exposed; the focused element UIA answers
-/// with is the window root, which names no item. The file list is still a `ListBox` whose rows carry
-/// `aria_selected` through the Selection pattern, so the selected row of its listbox is read here.
-/// Only used as the fallback after the focused element itself answered nothing.
+/// GOTCHA: rustyfiles draws keyboard focus on an element with no accessible role, so GPUI's tree
+/// reports no focused node and exposes no active descendant; UIA's focused element is the window
+/// root. The file list is still a `ListBox` whose rows carry `aria_selected` through the Selection
+/// pattern, read here by `selected_listbox_rows` + `the_selected_row_of_the_active_pane`.
+///
+/// CONTRACT: returns `None` unless the frame is a GPU-drawn manager whose switch is on; walks the
+/// accepted row with `walk_to_item(resolver, &row, None, true, true)` and sets
+/// `active_pane_vouched = true` (the selection already proved the active-pane folder).
 pub(super) fn selected_item_in_gpu_frame(
     resolver: &mut ItemResolver,
     frame: HWND,
@@ -712,8 +762,15 @@ pub(super) fn selected_item_in_gpu_frame(
     Some(item)
 }
 
-/// The file the hovered row of a GPU-drawn file manager stands for, or nothing where nothing vouches
-/// for it.
+/// File a hovered GPU-drawn row stands for, or `None` when nothing vouches for it.
+///
+/// ORDER: (1) `the_manager_of` + switch check; (2) `item.name`, `item.value`, `item.description`
+/// through `resolve_media_path_from_text` (whole paths answer before any folder or listbox check);
+/// (3) load `folder_candidates`; (4) Arke/Rustyfiles rows outside a listbox answer `None`;
+/// (5) Arke search pane (`the_item_arke_has_under_the_pointer` normalized) when `<= 1` listbox or
+/// the item is in the focused listbox; (6) empty/`is_container_name` name -> `None`;
+/// (7) `folder_for_item` + longest-first `candidate_names` through `item_path_in_folder`.
+/// Logs an `arke search item` or `gpui item` line via `note_pin_click!`.
 pub(super) fn item_path(
     resolver: &mut ItemResolver,
     window: &ItemWindow,
@@ -721,8 +778,8 @@ pub(super) fn item_path(
 ) -> Option<PathBuf> {
     let frame = HWND(window.frame as *mut core::ffi::c_void);
     let manager = the_manager_of(frame)?;
-    // The switch is read here as well as where the window was classified, because a tick that
-    // classified the window while its switch was on must answer nothing after it is turned off.
+    // CONTRACT: switch re-checked here, not only at classification (`the_manager_of` caches 1 s):
+    // a tick classified while the switch was on must answer nothing after it is turned off.
     if !manager.is_enabled() {
         return None;
     }
@@ -743,19 +800,20 @@ pub(super) fn item_path(
 
     let candidates = folder_candidates(resolver, window.frame);
 
-    // **A row of the sidebar or the toolbar is not a file row**, even where the program draws it as a
-    // list item: Arke and rustyfiles both list their places in a list of their own, and joining one of
-    // those names onto the folder the window shows would name a file nobody pointed at. Their file
-    // rows are the ones inside a listbox (see `FolderCandidates::listboxes`).
+    // GOTCHA: for Arke/rustyfiles a row outside every `listboxes` box is sidebar/toolbar chrome,
+    // even when drawn as a list item; joining its name onto the window's folder would invent a
+    // file nobody pointed at. File rows are the ones inside a listbox
+    // (`FolderCandidates::listboxes`).
     if matches!(manager, Manager::Arke | Manager::Rustyfiles)
         && !item_is_in_a_listbox(&candidates, item.bounds)
     {
         return None;
     }
 
-    // A search pane is the one place Arke names the file itself: its selection is the result under
-    // the cursor, as a full path. It is the active pane's selection, so a split tab answers it only
-    // where the item is in the pane holding the keyboard focus (or there is one pane at all).
+    // Arke search pane: `arke::the_item_arke_has_under_the_pointer` returns the selection entry
+    // (already a full path) via the integration API; it is the active pane's selection, so with
+    // several listboxes only the focused listbox's row may use it. Tried before the folder join;
+    // `normalize_media_path` vouches for the file.
     if manager == Manager::Arke
         && (candidates.listboxes.len() <= 1
             || item_is_in_focused_listbox(resolver, frame, &candidates, item.bounds))
@@ -790,7 +848,9 @@ pub(super) fn item_path(
     answer
 }
 
-/// The folder a piece of text names, whole or as one of its ` - ` / ` | ` parts.
+/// Folder named by free text: the trimmed text or one of its ` - ` / ` | ` parts, with a leading
+/// `Address: ` (ASCII-case-insensitive, 9 bytes) stripped. CONTRACT: only an existing absolute
+/// directory that also passes `is_valid_file_path` (no `search-ms:`/`shell:`/`::{` prefix).
 pub(super) fn folder_in_text(text: &str) -> Option<PathBuf> {
     let text = text.trim();
     let whole = std::iter::once(text);
@@ -810,13 +870,11 @@ pub(super) fn folder_in_text(text: &str) -> Option<PathBuf> {
         .find(|path| path.is_absolute() && path.is_dir())
 }
 
-/// The folder a row of crumb names stands for, where the row starts at a drive and joins into a
-/// folder that is there.
-///
-/// A crumb row may start with places that are not on the path (`This PC`, `Home`), so the path is
-/// started at the first name that reads as a drive — `C:`, `C:\` or `Local Disk (C:)` — and every
-/// name after it is a folder. The whole row has to join into a folder that exists: a partial join is
-/// a parent folder that may hold a same-named file, and no preview is better than that.
+/// Folder a breadcrumb row stands for: skips leading non-path crumbs (`This PC`, `Home`) to the
+/// first drive-like label (`drive_of`: `C:`, `C:\` or `Local Disk (C:)`), starts at `<DRIVE>\` and
+/// pushes every later crumb with trailing `\`/`/` stripped. CONTRACT: the whole row must join into
+/// an existing directory (`is_dir`); a partial join is refused because a parent folder may hold a
+/// same-named file.
 pub(super) fn folder_from_crumb_names(names: &[&str]) -> Option<PathBuf> {
     let start = names.iter().position(|name| drive_of(name).is_some())?;
     let mut path = PathBuf::from(format!("{}\\", drive_of(names[start])?));
@@ -826,7 +884,9 @@ pub(super) fn folder_from_crumb_names(names: &[&str]) -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// The drive a crumb names: `C:` out of `C:`, `C:\` or a label that ends in `(C:)`.
+/// Drive a crumb names: `C:` from `C:`, `C:\` or a label ending in `(C:)` — `None` otherwise.
+/// CONTRACT: the drive letter must be ASCII alphabetic and is uppercased; only a bare two-char
+/// name or a parenthesised two-char suffix is accepted.
 fn drive_of(name: &str) -> Option<String> {
     let name = name.trim();
     let letter_of = |text: &str| {
@@ -845,9 +905,10 @@ fn drive_of(name: &str) -> Option<String> {
         .flatten()
 }
 
-/// The names a row's accessible name may stand for, longest first: the whole row, then the row up to
-/// each `, ` in it from the last one back — because a row reads `name, type, size, date` and a file
-/// name may hold a comma itself, so the whole name is tried before any shorter prefix of it.
+/// Candidate file names a row's accessible name may stand for, longest first: the trimmed whole
+/// row, then the trimmed prefixes before every `, `, longest to shortest. WHY: a row reads
+/// `name, type, size, date` while a file name may contain `, `, so the whole name is tried before
+/// any shorter prefix.
 pub(super) fn candidate_names(row: &str) -> Vec<&str> {
     let row = row.trim();
     let mut names: Vec<&str> = row
@@ -860,8 +921,9 @@ pub(super) fn candidate_names(row: &str) -> Vec<&str> {
     names
 }
 
-/// The value of an edit element through the UIA Value pattern, which is how AccessKit exposes a text
-/// input (its LegacyIAccessible pattern does not exist, so `element_value` answers nothing there).
+/// Text of an Edit element through the UIA Value pattern (cached first, then current), non-empty
+/// trimmed only. WHY: AccessKit exposes text inputs through the Value pattern and implements no
+/// LegacyIAccessible pattern, so `ui_elements::element_value` returns `None` for these programs.
 fn element_edit_text(element: &IUIAutomationElement) -> Option<String> {
     unsafe {
         let pattern = element
@@ -946,9 +1008,9 @@ mod tests {
         assert_eq!(folder_in_text("not a folder at all"), None);
     }
 
-    /// **A row name with a comma in it is tried whole before any shorter prefix of it**: a folder
-    /// holding both `report.png` and `report, final.png` must answer the row `report, final.png` with
-    /// the file the row names, not with the shorter name a stem search would find first.
+    /// A row name with a comma in it is tried whole before any shorter prefix: a folder holding both
+    /// `report.png` and `report, final.png` must answer the row `report, final.png` with the file the
+    /// row names, not with the shorter name a stem search would find first.
     #[test]
     fn a_row_name_with_a_comma_answers_the_longest_name_that_is_a_file() {
         let folder = std::env::temp_dir().join(format!(
@@ -991,10 +1053,9 @@ mod tests {
         assert!(!list_name_matches_folder("another-folder", &folder));
     }
 
-    /// **A selected row of a split window answers only when its pane is the active one.** One list is
-    /// the item's own and answers its selected row; with two, a row whose name is not in the active
-    /// pane's folder is the other pane's and answers nothing, and two rows that both name files in the
-    /// active folder are ambiguous rather than guessed.
+    /// A split window's selected row answers only when its pane is the active one: with one listbox
+    /// the single selected row answers; with two, a row not in the active folder is the other
+    /// pane's (no answer), and two rows naming files in the active folder are ambiguous (no answer).
     #[test]
     fn a_dual_pane_selection_answers_only_for_the_active_panes_file() {
         let folder = std::env::temp_dir().join(format!(

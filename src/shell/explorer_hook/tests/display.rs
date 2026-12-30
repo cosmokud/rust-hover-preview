@@ -1,8 +1,9 @@
 use super::*;
 
-/// What the chrome rule refuses, and the windows it must leave alone: the class name is the
-/// only thing that tells a popup from the listing it covers, and the listing's own windows
-/// are the ones a press has to keep answering for.
+/// `window_state::class_is_menu_popup_chrome` (class-name half of `window_is_menu_popup_chrome`)
+/// matches lowercase substrings: `#32768`, `sitebridge`, `popup`, `flyout`, `menu`. Chrome classes
+/// are refused; listing/frame/view/own-preview classes pass so presses keep answering for the
+/// listing beneath.
 #[test]
 fn a_popup_class_is_chrome_and_a_listing_class_is_not() {
     for chrome in [
@@ -20,16 +21,19 @@ fn a_popup_class_is_chrome_and_a_listing_class_is_not() {
     }
 
     for listing in [
-        // The view itself, and the DirectUI frame the toolbar and the rows are drawn in.
+        // List row host and the shell view's DirectUI host (`SHELLDLL_DefView` -> `DirectUIHWND`
+        // or `SysListView32`, see `window_classes::file_dialog_class_matches`).
         "SysListView32",
         "DirectUIHWND",
-        // The frame and the file list, under whatever Explorer is showing.
+        // Explorer folder frames (`window_classes::explorer_class_matches`).
         "CabinetWClass",
         "ExplorerWClass",
-        // This app's own, standing over the listing — a press on it *is* a press on the
-        // listing, so a name of our own must not be mistaken for a popup's.
+        // This app's own preview class (`src/ui/preview_window/event_loop.rs::PREVIEW_CLASS`); a
+        // click landing on it is read as a click on the listing underneath
+        // (`window_state::is_our_own_window`), so its name must not read as popup chrome.
         "RustHoverPreviewWindow",
-        // What a tick that read no window, or could not read one, is logged as.
+        // Synthetic class strings for no window / unreadable class
+        // (`probe_trace::window_class_of`).
         "none",
         "unreadable",
     ] {
@@ -40,8 +44,9 @@ fn a_popup_class_is_chrome_and_a_listing_class_is_not() {
     }
 }
 
-/// A signature of one display, which is all the tests here need: what is compared
-/// is a display's own place and scale, not what the desktop adds up to.
+/// Build a `DisplaySignature` of `(dpi, primary)` pairs, every entry sharing the fixed
+/// `(0, 0, 1920, 1080)` rect: tests isolate per-display scale/primary changes, which a union of
+/// display bounds would hide (`views::DisplaySignature`).
 fn signed(displays: &[(u32, bool)]) -> DisplaySignature {
     DisplaySignature {
         displays: displays
@@ -55,9 +60,9 @@ fn signed(displays: &[(u32, bool)]) -> DisplaySignature {
     }
 }
 
-/// What the signature is for: a display rescaled, or another one made the primary,
-/// rearranges everything Explorer is drawing without moving the desktop's own
-/// bounds — so both are changes, and a desktop that did not change is not.
+/// `probe_trace::display_signature_changed` compares whole `DisplaySignature`s: any per-display
+/// rect/dpi/primary change is a change (a union rect would miss a rescale), an identical
+/// signature is not, and a `None` previous (first look) is never a change.
 #[test]
 fn a_display_change_is_a_rescale_or_another_primary_display() {
     let before = signed(&[(96, true), (96, false)]);
@@ -85,7 +90,8 @@ fn a_display_change_is_a_rescale_or_another_primary_display() {
     );
 }
 
-/// One state's counts, from the numbers `explorer_state_from_counts` decides by.
+/// Build `ExplorerWindowCounts` directly; `explorer_state_from_counts` reads only
+/// `total`/`visible`/`reachable` plus its flags, never `cover`.
 fn counts(
     total: usize,
     visible: usize,
@@ -100,8 +106,9 @@ fn counts(
     }
 }
 
-/// The region a maximized window on the primary display covers, which is what a
-/// hidden answer is measured against.
+/// Stand-in `cover` rect: a 1920x1080 region at the origin (a maximized window on the primary
+/// display). Tests supply the resulting `reachable` count directly; production
+/// `window_state::window_is_behind_cover` is what reads `cover`.
 fn primary_display() -> Option<RECT> {
     Some(RECT {
         left: 0,
@@ -111,11 +118,10 @@ fn primary_display() -> Option<RECT> {
     })
 }
 
-/// The case this was fixed for: a maximized window on one display leaves an
-/// Explorer window on the display beside it reachable, so the state has to be the
-/// one that keeps asking where the cursor is. Answered as hidden, the loop hides
-/// the preview and sleeps without ever asking, and a pointer that crossed over to
-/// the second display shows nothing at all until the click that focuses Explorer.
+/// A maximized window covering one display leaves an Explorer window on another display
+/// reachable (`reachable == 1`), so the state must be `VisibleNotFocused` — the row that keeps
+/// probing the pointer. Answering `HiddenByForeground` hid the preview and slept, so a pointer
+/// crossing to the second display showed nothing until Explorer was clicked.
 #[test]
 fn a_window_beside_the_one_in_front_leaves_explorer_reachable() {
     assert_eq!(
@@ -124,9 +130,9 @@ fn a_window_beside_the_one_in_front_leaves_explorer_reachable() {
     );
 }
 
-/// A pin standing over a listing is that listing being worked in, so the loop is paced as it
-/// is rather than as a window nobody is in. What it is *not* is an answer for a minimized
-/// Explorer or one behind a maximized window: those keep the deep and long rows.
+/// With reachable Explorer windows, `pin_up` yields `ActiveFocus` (the fast row). The
+/// `visible == 0` and `reachable == 0` rows are decided before `pin_up` is consulted, so a pin
+/// cannot change a minimized or covered Explorer.
 #[test]
 fn a_pin_over_a_reachable_listening_is_the_active_arrangement() {
     assert_eq!(
@@ -135,9 +141,8 @@ fn a_pin_over_a_reachable_listening_is_the_active_arrangement() {
         "a pin in front of a listing is that listing in use"
     );
 
-    // Which is what the ladder reads as the fast row, and only on the fast row: the two
-    // states a pin cannot make anything of are asked before the pin is looked at, so they
-    // are the same with and without one.
+    // `ActiveFocus` is paced by the tick's own clock; the rows `pin_up` cannot affect are
+    // decided before it is consulted.
     let active = explorer_pace(ExplorerState::ActiveFocus, 15);
     assert_eq!(
         explorer_pace(
@@ -161,49 +166,43 @@ fn a_pin_over_a_reachable_listening_is_the_active_arrangement() {
     }
 }
 
-/// **The table a Common Item Dialog walks**, which is the whole of what the listing argument of
-/// `explorer_state_from_counts` is: a dialog in front is a listing in use whichever of the two holds
-/// the keyboard, and every other arrangement is the one it was.
-///
-/// The dialog answers `ActiveFocus` with no folder window open at all, which is the row the fix is for:
-/// a `#32770` is no Explorer window, so the counts read `NoExplorerWindows` and the loop hid the
-/// preview and never asked where the pointer was — a hover of a file in Chrome's or Notepad's `Ctrl`+`O`
-/// could not happen at all, and the file the user was looking at was one no preview was ever put up for.
-///
-/// A foreground that is neither — Chrome's own window, a message box, a program's settings page —
-/// keeps the rows it had, and there is nothing to add here: it is not a window this loop can read a
-/// file in, and where an Explorer window is reachable beside it the pointer may still cross to that
-/// window, so the row stays the one that asks where the pointer is rather than dropping to the deep
-/// pace. What cannot happen is a dialog reaching `HiddenByForeground`: a listing covers nothing, so
-/// `foreground_cover_rect` answers `None` for one (see `a_foreground_of_this_class_covers_what_is_behind`).
+/// `foreground_is_a_listing` table for `window_state::explorer_state_from_counts`: any listing in
+/// front (`a_listing_is_previewed`: Explorer frame, dialog, Everything, Q-Dir, GPU-drawn manager,
+/// visible desktop icon view) returns `ActiveFocus` before counts or `pin_up` are read.
+/// WHY: a `#32770` dialog registers no Explorer window, so the counts read `NoExplorerWindows`
+/// and the loop slept without probing the pointer — a file in a program's `Ctrl`+`O` dialog got
+/// no preview. `foreground_cover_rect` answers `None` for a dialog/listing via
+/// `focus_items::is_explorer_window` (not via `a_foreground_of_this_class_covers_what_is_behind`,
+/// which is the class-only `Progman`/`WorkerW` gate), so a dialog cannot reach
+/// `HiddenByForeground`.
+/// A non-listing foreground leaves the counts/pin rows unchanged; with a reachable Explorer
+/// window present it stays `VisibleNotFocused` (the pointer row), not a deep pace.
 #[test]
 fn a_dialog_in_front_is_the_active_arrangement() {
-    // A dialog in front, no pin, no folder window open: the row the pointer has to be read on, and the
-    // case the `#32770` was invisible to.
+    // Dialog in front, no pin, no Explorer window open: still `ActiveFocus` (the pointer row), the
+    // case a `#32770` was invisible to the counts in.
     assert_eq!(
         explorer_state_from_counts(&counts(0, 0, 0, None), false, true, false),
         ExplorerState::ActiveFocus,
         "a dialog is a listing with or without a folder window behind it"
     );
 
-    // And with a pin up, which is the arrangement a pick in the dialog leaves: the pin is over a listing
-    // the user is working in, exactly as it is over a folder view.
+    // Pin up too: `pin_up` is not consulted once the foreground is a listing.
     assert_eq!(
         explorer_state_from_counts(&counts(0, 0, 0, None), true, true, false),
         ExplorerState::ActiveFocus,
         "a pin over a dialog is the pin over a listing it followed"
     );
 
-    // A dialog in front of a folder window which a maximized window would otherwise have been read as
-    // covered: the dialog is what the user is in, and that is the row, not the covered one.
+    // Dialog in front with `reachable == 0` (`cover` supplied): the listing answer precedes the
+    // `reachable` check.
     assert_eq!(
         explorer_state_from_counts(&counts(2, 2, 0, None), false, true, false),
         ExplorerState::ActiveFocus,
         "no window covers anything while the listing itself is in front"
     );
 
-    // Every row a foreground that is no listing can reach is unchanged: the two answered before the
-    // counts, the hidden row, and the two that ask where the pointer is.
+    // `foreground_is_a_listing == false`: every counts/pin row is unchanged.
     for (counts, expected) in [
         (counts(0, 0, 0, None), ExplorerState::NoExplorerWindows),
         (
@@ -230,8 +229,7 @@ fn a_dialog_in_front_is_the_active_arrangement() {
         );
     }
 
-    // And the pace each row is answered with, read through the same table: a dialog's row is the tick's
-    // own, which is what makes the hover machinery run at all while one is in front.
+    // Pace follows the state: a dialog's `ActiveFocus` == the tick's own pace.
     let active = explorer_pace(ExplorerState::ActiveFocus, 15);
     assert_eq!(
         explorer_pace(
@@ -243,13 +241,16 @@ fn a_dialog_in_front_is_the_active_arrangement() {
     );
 }
 
-/// **A window of this app's own in front asks where the pointer is instead of counting Explorer
-/// windows.** A detached window takes the foreground without being a listing, and every listing
-/// that is not Explorer's own — Arke, rustyfiles, Everything, Q-Dir — is in none of the counts.
-/// Reading those counts while a detached window holds the foreground made a closed or minimized
-/// File Explorer answer `NoExplorerWindows`/`AllMinimized`, which sleeps without ever reading the
-/// pointer: a hover in one of those listings did nothing at all until a File Explorer window was
-/// opened. The pointer row is the one that keeps asking; a pin's own window keeps the active row.
+/// `foreground_is_ours` (a window of this app's — `window_state::is_our_own_window` preview, pin
+/// menu, engine window/child — or a tracked pin window) answers before the counts:
+/// `VisibleNotFocused` without a pin (the row that keeps probing the pointer), `ActiveFocus` with
+/// `pin_up`.
+/// WHY: counts cover Explorer folder windows + the visible desktop icon view only — Arke,
+/// rustyfiles, Everything, Q-Dir and dialogs are in none of them — so a detached window in front
+/// over a closed/minimized Explorer read `NoExplorerWindows`/`AllMinimized` and slept, disabling
+/// hovers in those listings until a folder window opened.
+/// ORDER: `foreground_is_a_listing` is checked before `foreground_is_ours`; all-false leaves
+/// the rows unchanged (`NoExplorerWindows`).
 #[test]
 fn a_window_of_ours_in_front_asks_where_the_pointer_is() {
     for counts in [
@@ -292,8 +293,9 @@ fn a_window_of_ours_in_front_asks_where_the_pointer_is() {
     );
 }
 
-/// Every window Explorer has showing behind the window in front is the one case
-/// that may sleep without asking: there is nothing left for the pointer to reach.
+/// Every visible Explorer window behind a covering foreground (`reachable == 0`) is
+/// `HiddenByForeground`: the state that may sleep without probing the pointer, since nothing is
+/// reachable.
 #[test]
 fn every_window_behind_the_one_in_front_is_hidden() {
     assert_eq!(
@@ -302,17 +304,19 @@ fn every_window_behind_the_one_in_front_is_hidden() {
     );
 }
 
-/// The region the desktop covers when it is the window in front: the whole display, which is what
-/// made it read as a fullscreen window over every listing on it.
+/// Stand-in cover rect for a foreground desktop: the whole primary display `(0, 0, 1920, 1080)`,
+/// the box that once made `Progman` read as a fullscreen window over every listing on it.
 fn the_desktop_in_front() -> Option<RECT> {
     primary_display()
 }
 
-/// **A desktop left in front is no window over the listing.** `Progman` and `WorkerW` are drawn over
-/// the whole display, so a gate that reads the window in front by its rectangle alone answers every
-/// Explorer window as hidden behind it — and the loop then hides the preview and sleeps, which is a
-/// hover that does nothing at all until the user clicks some other window. That is the state a
-/// player of this app's leaves behind when it is killed while it holds the foreground.
+/// Desktop classes never cover a listing: `a_foreground_of_this_class_covers_what_is_behind`
+/// rejects `Progman`/`WorkerW` case-insensitively and accepts every other class (including an
+/// empty class). WHY: the desktop spans the whole display, so reading it as an ordinary
+/// fullscreen foreground answered every Explorer window as hidden and the loop slept — the state
+/// left when a player of this app's is killed while it holds the foreground.
+/// Final assert shows the counts rule itself: a cover rect over every listing still gives
+/// `HiddenByForeground`; only the class gate keeps the desktop from supplying one.
 #[test]
 fn the_desktop_in_front_hides_no_listing() {
     for desktop in ["Progman", "WorkerW", "progman"] {
@@ -322,8 +326,7 @@ fn the_desktop_in_front_hides_no_listing() {
         );
     }
 
-    // The same box under any other class is a window over the listing, which is the whole of what
-    // the two classes above are kept out of.
+    // Any other class is a window that may hide what is behind it.
     for window in [
         "CabinetWClass",
         "Chrome_WidgetWin_1",
@@ -336,8 +339,8 @@ fn the_desktop_in_front_hides_no_listing() {
         );
     }
 
-    // And what the gate does with the region: the desktop's own rectangle, read as a window's, is the
-    // answer the state went hidden on.
+    // What the counts rule does with the region: the desktop's own rect, read as a cover, gives
+    // `HiddenByForeground` — which is why the class gate must reject it.
     assert_eq!(
         explorer_state_from_counts(&counts(1, 1, 0, the_desktop_in_front()), false, false, false),
         ExplorerState::HiddenByForeground,
@@ -345,8 +348,8 @@ fn the_desktop_in_front_hides_no_listing() {
     );
 }
 
-/// A foreground window that hides nothing — an ordinary one — leaves every
-/// Explorer window reachable, whatever display it is on.
+/// With no covering foreground (`reachable == 1`), visible Explorer windows are
+/// `VisibleNotFocused`.
 #[test]
 fn a_window_that_hides_nothing_leaves_explorer_visible() {
     assert_eq!(
@@ -355,8 +358,10 @@ fn a_window_that_hides_nothing_leaves_explorer_visible() {
     );
 }
 
-/// No Explorer window at all is answered before anything the window in front
-/// does: there is nothing to be hidden and nothing to ask about.
+/// With an ordinary foreground (`foreground_is_a_listing == false`,
+/// `foreground_is_ours == false`), `counts.total == 0` returns `NoExplorerWindows` before
+/// `visible`, `reachable` or `pin_up` are read. (A listing or own window in front is answered
+/// earlier — see the other tests.)
 #[test]
 fn no_window_is_answered_before_the_window_in_front() {
     assert_eq!(
@@ -365,7 +370,8 @@ fn no_window_is_answered_before_the_window_in_front() {
     );
 }
 
-/// Every Explorer window minimized is minimized whatever the window in front is.
+/// `counts.visible == 0` returns `AllMinimized` (before `reachable`/`pin_up`) when the foreground
+/// is neither a listing nor ours.
 #[test]
 fn every_window_minimized_is_answered_as_minimized() {
     assert_eq!(
@@ -374,9 +380,9 @@ fn every_window_minimized_is_answered_as_minimized() {
     );
 }
 
-/// A region holds a window that is inside it — including one that covers it whole —
-/// and does not hold one on the display beside it, or one that reaches past its
-/// edge: what a window in front hides is what its own rectangle holds.
+/// `window_state::rect_contains` is inclusive rectangle containment: an inner rect equal to
+/// `outer` or strictly inside holds; a rect beside it or reaching past an edge does not. What a
+/// window in front hides is what its own rectangle holds.
 #[test]
 fn a_region_holds_only_what_is_inside_it() {
     let display = RECT {
@@ -425,16 +431,13 @@ fn a_region_holds_only_what_is_inside_it() {
     );
 }
 
-/// The counts a run is measured by are written where it asked for them, once a
-/// second rather than once a probe, and the line carries the numbers themselves
-/// rather than only being evidence that something ran — see
-/// `flush_probe_counts`.
-///
-/// One test rather than two: the counters are process-wide, and two tests adding
-/// to them at the same time would be asserting about each other's numbers. What
-/// is asserted is a floor for the same reason — the probe test beside this one
-/// walks a real shell and adds to some of the same counters, so a run holding
-/// both would otherwise be reading the other test's totals.
+/// `probe_trace::flush_probe_counts` appends one line to `path` at most once per 1000 ms (gate
+/// on `last`), carrying the named counters + per-kind slowest ms, then swaps the counters to 0;
+/// it writes nothing when `walks`/`items`/`points` are all 0. The `RHP_HOOK_TRACE` gate
+/// (`hook_trace_path`) lives in the caller; this test calls it directly with a temp file.
+/// Single test rather than two: the `PROBE_*` statics are process-wide, and the ignored probe
+/// test below also increments `PROBE_VIEW_WALKS`/`PROBE_VIEW_SETS_KEPT`, so assertions are floors
+/// (`>=`), not exact totals.
 #[test]
 fn the_probe_counts_are_written_once_a_second_where_the_trace_asks() {
     let path = std::env::temp_dir().join(format!("rhp-hook-trace-{}.log", std::process::id()));
@@ -455,9 +458,8 @@ fn the_probe_counts_are_written_once_a_second_where_the_trace_asks() {
 
     let first = std::fs::read_to_string(&path).expect("the counts are written");
 
-    /// The number written after one label of the line, which is the whole of what
-    /// this is reading: the fields are named rather than positional so that one
-    /// being added does not silently shift another one's number into its place.
+    /// Parse the number after `label` in the trace line; fields are named, not positional, so an
+    /// added field cannot shift another's number. Trims `,`/`)`/`ms`.
     fn written(line: &str, label: &str) -> u64 {
         line.split(label)
             .nth(1)
@@ -473,9 +475,8 @@ fn the_probe_counts_are_written_once_a_second_where_the_trace_asks() {
     assert!(written(&first, "sets kept ") >= 4, "sets kept: {first}");
     assert!(written(&first, "anchored ") >= 3, "anchored: {first}");
     assert!(written(&first, "item memo ") >= 6, "item memo: {first}");
-    // Two slowest figures, and the first of them belongs to the item walks: read
-    // by name so that one field being added cannot shift another's number into
-    // its place.
+    // Two slowest figures read by name: item walks `(slowest 11ms)` first, view walks
+    // `(windows 7, slowest 9ms)` second.
     assert!(
         first.contains("(slowest 11ms)"),
         "the item walks are timed apart from the view walks: {first}"
@@ -485,8 +486,7 @@ fn the_probe_counts_are_written_once_a_second_where_the_trace_asks() {
         "the view walks carry their own slowest: {first}"
     );
 
-    // A second flush inside the same second writes nothing more: what a run being
-    // measured costs is a line a second, not a line a tick.
+    // A second flush within the same second writes nothing (one line per second, not per tick).
     PROBE_VIEW_WALKS.fetch_add(1, Ordering::Relaxed);
     flush_probe_counts(now, &mut last, &path);
 
@@ -496,24 +496,20 @@ fn the_probe_counts_are_written_once_a_second_where_the_trace_asks() {
     assert_eq!(second.lines().count(), 1, "one line a second: {second}");
 }
 
-/// The probe against the shell the machine is actually running — the part of this
-/// no unit test reaches: a real window collection, the views a real window holds, and
-/// what the view the pointer is in is then asked.
+/// Ignored manual probe against the real desktop shell: a real `IShellWindows` collection, the
+/// views a real window holds, and `anchored_view_context` for the window under the pointer.
+/// The only ignored test under `src/shell/explorer_hook/tests/`; needs a desktop. Run with
+/// `cargo test -- --ignored the_probe_reads_the_place`.
 ///
-/// Ignored because it needs a desktop, which is the same reason the other probes
-/// here are. Run by hand: `cargo test -- --ignored the_probe_reads_the_place`.
-///
-/// What it asserts is about the shape of the probe rather than about the answer,
-/// because the answer is whatever this machine happens to have under its pointer:
-/// that a place is read out of the views the pointed-at window holds, and that a
-/// second probe of the same place reads no view set again — the property the whole
-/// arrangement is for, and the one an argument cannot settle.
+/// Asserts probe shape, not the machine-specific answer: any `Some` context names a non-zero view
+/// window; a second probe of the same place either reuses the kept view set (no new view walk,
+/// `PROBE_VIEW_SETS_KEPT` up) or, when the first walk found no view, walks again
+/// (`PROBE_VIEW_WALKS` up) rather than answering from an empty set.
 #[test]
 #[ignore = "reads the shell of the desktop it runs on"]
 fn the_probe_reads_the_place_out_of_the_window_the_pointer_is_in() {
-    // Every call on this path is a Shell object's, so the thread needs an
-    // apartment before any of it is asked for — the same one the hook thread
-    // takes, which never pumps either.
+    // Every call on this path is Shell COM, so the thread needs an STA apartment — the same
+    // `hook_session::ComGuard::init_sta()` the hook thread takes; neither pumps messages.
     if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
         println!("no apartment: nothing could be asked of the shell");
         return;
@@ -535,18 +531,17 @@ fn the_probe_reads_the_place_out_of_the_window_the_pointer_is_in() {
     let context = anchored_view_context(&mut resolver, window, true);
     let walks = PROBE_VIEW_WALKS.load(Ordering::Relaxed);
 
-    // An answer names a view, and a view is a window: an answer with no window
-    // behind it would be one that came from somewhere no view was ever found.
+    // An answer names a view, and a view is a window: zero `shell_view_hwnd` would mean an
+    // answer that came from no view (`views::ItemWindow::view_holding` requires `view_hwnd != 0`).
     if let Some(context) = &context {
         assert_ne!(context.shell_view_hwnd, 0, "an answer names a window");
     }
 
-    // The second probe of an unmoved pointer is answered out of the set the first
-    // one read: a window's views are its own until a tab or a window is opened or
-    // closed, and reading them again for every probe is the cost that grows with
-    // how many tabs are open. What is not kept is a walk that found no view at all —
-    // the shell met between two of them — and there the second probe reads again
-    // rather than being answered from a set that has nothing in it (see `frame_views`).
+    // Second probe of the same place: a non-empty set kept by the first call
+    // (`resolver.window_views`, window live, registration count unchanged) is reused by
+    // `shell_views::frame_views` — no new `PROBE_VIEW_WALKS`, `PROBE_VIEW_SETS_KEPT` increments.
+    // A walk that found no view is not kept (`frame_views` stores `(!views.is_empty())`), so the
+    // second probe walks again and `PROBE_VIEW_WALKS` increments instead.
     let held_views = resolver
         .window_views
         .as_ref()
@@ -572,9 +567,8 @@ fn the_probe_reads_the_place_out_of_the_window_the_pointer_is_in() {
         );
     }
 
-    // Said out loud rather than only asserted: a run whose pointer is in none of the
-    // Shell windows passes the assertions above without describing anything, and the
-    // numbers are how that is told apart from a run that answered.
+    // Printed, not only asserted: when the pointer is in no Shell view the assertions can pass
+    // (`held_views == 0` -> re-walk) without describing anything; the numbers tell the cases apart.
     match &context {
         Some(context) => println!(
             "the pointer is in view {} with folder {:?} (view walks {walks} before it)",

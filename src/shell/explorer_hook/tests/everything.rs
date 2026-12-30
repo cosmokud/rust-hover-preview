@@ -1,7 +1,10 @@
 use super::*;
 
-/// The folder these tests keep their files in, made fresh: the app's own scratch under `%TEMP%`,
-/// never a folder on the machine that a run would be reading (see ARCHITECTURE.md, "Test isolation").
+/// Fresh per-process scratch folder under `std::env::temp_dir()` (`%TEMP%`): name includes
+/// `std::process::id()`, old copy removed, then recreated. Never touches a machine folder (contrast
+/// the app-folder guards under Test isolation in `ARCHITECTURE.md`).
+///
+/// Shared: `pub(super)` so `src/shell/explorer_hook/tests/q_dir.rs` can import it.
 pub(super) fn a_folder_of_our_own(name: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(format!(
         "rust-hover-preview-everything-{}-{name}",
@@ -12,16 +15,17 @@ pub(super) fn a_folder_of_our_own(name: &str) -> PathBuf {
     folder
 }
 
-/// A file whose own first bytes say it is a picture, which is what every route here gates on: the
-/// name alone is not the kind (see `crate::formats::head::Facts`).
+/// Writes the 8-byte PNG signature into `folder/name`: content sniffing (`crate::formats::head::Facts`
+/// -> `is_media_file_with_facts` in `src/shell/explorer_hook/probe_trace.rs`) gates previewability,
+/// not the extension; the file is not a decodable image.
 pub(super) fn a_picture(folder: &Path, name: &str) -> PathBuf {
     let path = folder.join(name);
     std::fs::write(&path, b"\x89PNG\x0d\x0a\x1a\x0a").expect("a picture");
     path
 }
 
-/// The cells a details row of a search over one folder is drawn with: the name, the folder the file
-/// is in, and the three columns Everything's default layout puts beside them.
+/// Synthetic Everything `Details` row cells: `[name, folder, size, date, date]` (size/date values
+/// arbitrary; `row_file` ignores cells that are not absolute directories).
 fn a_row(folder: &Path, name: &str) -> Vec<String> {
     vec![
         name.to_string(),
@@ -32,8 +36,8 @@ fn a_row(folder: &Path, name: &str) -> Vec<String> {
     ]
 }
 
-/// **The row's own text is the whole witness**, and the two facts it holds are the name and the folder
-/// — a search spans folders, so nothing else in the listing says where the file is.
+/// The row's own cells are the only witness: cell 0 name + the folder cell resolve to the file
+/// (`row_file` in `src/shell/explorer_hook/everything.rs`).
 #[test]
 fn the_name_and_the_folder_cells_name_the_file() {
     let folder = a_folder_of_our_own("name-and-folder");
@@ -46,8 +50,8 @@ fn the_name_and_the_folder_cells_name_the_file() {
     );
 }
 
-/// A row drawn for a folder is a name with nothing to preview: a folder is no file's name, and a
-/// preview of whatever happens to be inside it was never pointed at.
+/// A row naming a directory has nothing to preview: `normalize_media_path` rejects it (`Facts::is_file`
+/// false), even when a picture sits inside it.
 #[test]
 fn a_folder_row_answers_nothing() {
     let folder = a_folder_of_our_own("folder-row");
@@ -62,10 +66,9 @@ fn a_folder_row_answers_nothing() {
     );
 }
 
-/// **A size or a date is never read as the folder**, whatever the user's columns are: the folder is the
-/// first cell that *is* one — absolute, and a directory — and the details columns Everything draws by
-/// default are neither. Nothing is mistaken for a path, and a row whose folder cell has been removed
-/// answers nothing at all rather than joining a name onto a number.
+/// Only a cell that is an absolute existing directory counts as the folder: size/date cells, empty
+/// cells, relative cells (`.`) and rows with no folder cell all answer `None` rather than joining the
+/// name onto a non-path.
 #[test]
 fn a_size_or_a_date_is_never_taken_for_the_folder() {
     let folder = a_folder_of_our_own("no-folder-cell");
@@ -79,8 +82,8 @@ fn a_size_or_a_date_is_never_taken_for_the_folder() {
         ],
         vec!["holiday.png".to_string()],
         vec!["holiday.png".to_string(), "".to_string()],
-        // A relative cell is not a place: it is read against whatever folder this process happens to
-        // be in, which is nobody's answer.
+        // A relative cell is not a place: `Path::is_absolute` rejects it, so it is never resolved
+        // against this process's current folder.
         vec!["holiday.png".to_string(), ".".to_string()],
     ] {
         assert_eq!(
@@ -91,8 +94,8 @@ fn a_size_or_a_date_is_never_taken_for_the_folder() {
     }
 }
 
-/// The folder need not be the second cell: the columns of a list are the user's arrangement, so the
-/// path is found wherever it is drawn.
+/// Folder cell position is user-configurable: `row_file` scans every later cell for the first
+/// absolute directory, so the folder at cell 2 still resolves.
 #[test]
 fn the_folder_is_found_wherever_the_columns_put_it() {
     let folder = a_folder_of_our_own("folder-not-second");
@@ -107,8 +110,8 @@ fn the_folder_is_found_wherever_the_columns_put_it() {
     assert_eq!(row_file(&cells), normalize_media_path(picture));
 }
 
-/// A name is a name, whatever it is spelled in: Everything draws the file's own name and the join is
-/// the filesystem's.
+/// Non-ASCII name resolves verbatim: Everything's cell 0 name is joined as-is, with no escaping or
+/// decoding, and the filesystem accepts it.
 #[test]
 fn a_unicode_name_resolves() {
     let folder = a_folder_of_our_own("unicode");
@@ -121,8 +124,10 @@ fn a_unicode_name_resolves() {
     );
 }
 
-/// A file whose kind nothing previews answers nothing, and so does a name no file has: the gate is the
-/// file's own entry, not the row's word for it.
+/// A row whose name has no file behind it answers `None` (`normalize_media_path` gates the join on
+/// the file's own entry).
+/// GOTCHA: `notes.txt` is written as a non-previewable control but never asserted here; only the
+/// missing `gone.png` row is checked.
 #[test]
 fn a_row_naming_no_previewable_file_answers_nothing() {
     let folder = a_folder_of_our_own("nothing-to-preview");
@@ -135,12 +140,13 @@ fn a_row_naming_no_previewable_file_answers_nothing() {
     );
 }
 
-/// **Everything's hit test names a row whether or not the point is on one**, and its answer is only
-/// taken where the row's own box holds the point — the two phantom answers measured on the live window
-/// are a point above the first row (`iItem` 0) and one below the last row drawn.
+/// `LVM_HITTEST` names a row whether or not the point is on one (measured phantoms: a point above
+/// the first row reports `iItem` 0; a point below the last drawn row reports that row), so the hit
+/// answer is taken only where the candidate's own box holds the point (`row_held_by` in
+/// `src/shell/explorer_hook/list_view.rs`).
 #[test]
 fn only_a_row_whose_own_box_holds_the_point_answers_it() {
-    // Row n's box, drawn the way the live list draws them: 19 px tall, the first one 26 px down.
+    // Row n's box as measured on the live list: 19 px tall, first row top at 26 px.
     let box_of_row = |index: i32| {
         Some(RECT {
             left: 0,
@@ -150,24 +156,24 @@ fn only_a_row_whose_own_box_holds_the_point_answers_it() {
         })
     };
 
-    // The header strip: the hit test answers row 0 for a point above it, and row 0's own box does not
-    // reach there.
+    // Header strip: the hit test answers row 0, but row 0's box starts at y=26 and does not hold
+    // y=10.
     assert_eq!(
         row_held_by(POINT { x: 5, y: 10 }, 0, 0, 100, box_of_row),
         None,
         "a point above the first row is on no row, whatever the hit test names"
     );
 
-    // A point inside a row, on a list that has not been scrolled.
+    // Unscrolled list: point (5, 54) is inside row 1's box [45, 64).
     assert_eq!(
         row_held_by(POINT { x: 5, y: 54 }, 1, 0, 100, box_of_row),
         Some(1),
         "the row the hit test named, where its box holds the point"
     );
 
-    // The same point on a list scrolled by ten rows, where the hit test numbered its answer from the
-    // row it has scrolled to: the box of row 1 is drawn above the window, and the row the point is on
-    // is the first row drawn plus the answer.
+    // Same point, list scrolled down 10 rows: `top = 10`, so candidates are `hit` 1 and `hit + top`
+    // 11. Scrolled row 1's box is above the window (-145..-126); row 11's box [45, 64) holds the point
+    // -> `Some(11)`.
     let scrolled = |index: i32| {
         Some(RECT {
             left: 0,
@@ -182,7 +188,8 @@ fn only_a_row_whose_own_box_holds_the_point_answers_it() {
         "an answer numbered from the top of a scrolled list is the row below it"
     );
 
-    // A point on a wide row, which Everything answers with `LVHT_NOWHERE` and the right item.
+    // Wide row: `LVM_HITTEST` reports `LVHT_NOWHERE` yet item 1; flags are ignored and the row's
+    // box answers.
     assert_eq!(
         row_held_by(POINT { x: 1900, y: 54 }, 1, 0, 100, box_of_row),
         Some(1),
@@ -190,8 +197,9 @@ fn only_a_row_whose_own_box_holds_the_point_answers_it() {
     );
 }
 
-/// An index a list answered is only a row where the list has one: a results list that emptied under the
-/// answer, a hit test's `-1`, and an index past the end are all no row at all.
+/// An index is a row only inside `0..count` (`row_is_in_the_list`): hit test `-1`, index at
+/// `count`, and an empty list (`count == 0`) yield `None`; `hit_rows` drops out-of-range
+/// candidates.
 #[test]
 fn an_index_outside_the_list_is_no_row() {
     assert!(!row_is_in_the_list(-1, 10), "no item is no index");

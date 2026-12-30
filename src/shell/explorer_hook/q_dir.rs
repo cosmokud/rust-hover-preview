@@ -1,22 +1,27 @@
-//! **Q-Dir**'s panes: a listing that is nobody's Shell window either, and the second one read out of
-//! its own address space (see `list_view`).
+//! Q-Dir panes: listings that are nobody's Shell window; rows are read cross-process through
+//! `src/shell/explorer_hook/list_view.rs` (`LVM_*` in the list's own address space).
 //!
-//! **A frame holds four panes.** The frame's class is `ATL:00000001401C5A80` — an ATL host's own
-//! class, whose name carries the address of its window procedure — and each pane is
-//! `WTL_XSplitterWindow`×3 → `#32770` → three `ATL:` windows → `SHELLDLL_DefView` → `SysListView32`.
-//! So the list is always found **from the item's or the point's own window** and never as "the first
-//! list in the frame": four panes, four lists, and answering with the first would preview the file
-//! drawn in another pane at the same place.
+//! A frame holds four panes. Its class is `ATL:<hex address>` (e.g. `ATL:00000001401C5A80`, an ATL
+//! host's class naming its window procedure's address); `window_classes::q_dir_class_matches`
+//! matches the `ATL:` prefix + at least 8 hex digits because the address moves with ASLR/updates.
+//! Measured on 12.83, a pane is `WTL_XSplitterWindow` x3 -> `#32770` -> three `ATL:` hosts ->
+//! `SHELLDLL_DefView` -> `SysListView32`; the code relies only on `#32770` being an ancestor of the
+//! list within `THE_PANE_ANCESTOR_LIMIT` (`the_pane_container`) and `SHELLDLL_DefView` ->
+//! `SysListView32` being direct children of an ancestor (`a_list_under`).
 //!
-//! `Shell.Windows()` holds nothing for those panes and their rows carry no `ItemIndex` and no path, so
-//! what replaces the walk is the list's own messages (see `list_view`) — and the folder a row is in is
-//! the pane's address bar: the visible `Edit` inside the same `#32770` the list is in, whose text is
-//! the absolute path that pane is showing. Q-Dir navigates by rewriting that `Edit`, which is what the
-//! memo's TTL covers.
+//! INVARIANT: the list is always resolved from the item's or point's own window, never "the first
+//! list in the frame": four panes hold four lists, and the first would preview a file drawn in
+//! another pane at the same place.
 //!
-//! A row's cell 0 is the shell's display name, so it carries the extension only while Windows shows
-//! one: a name with no extension is answered the way a dialog's is, by the sole media file of that stem
-//! in the pane's folder (see `file_dialog::item_path_in_folder`).
+//! `Shell.Windows()` holds nothing for these panes and rows carry no `ItemIndex`/path, so
+//! `list_view` replaces the walk. A row's folder is its pane's address bar: the first visible
+//! descendant whose class contains `edit` inside the same `#32770` as the list, holding the
+//! absolute path that pane shows (`pane_folder_from_edit_text`). Q-Dir navigates by rewriting that
+//! `Edit`, which only the memo TTL (`FOLDER_PROBE_MS`) and `ItemResolver::forget_window_views` see.
+//!
+//! Cell 0 is the shell display name, carrying the extension only while Windows shows extensions;
+//! an extensionless name falls back to the sole media file of that stem
+//! (`src/shell/explorer_hook/file_dialog.rs::item_path_in_folder`).
 
 use windows::core::PCWSTR;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -26,11 +31,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::*;
 
-/// The `#32770` a pane's rows are drawn in, out of the list itself.
+/// The `#32770` a pane's rows are drawn in: walks `GetParent` up from `list` at most
+/// `THE_PANE_ANCESTOR_LIMIT` times and returns the first ancestor whose class contains `#32770`
+/// (ASCII-case-insensitive substring, `utf16_contains_ascii_ignore_case`). `None` if none/invalid.
 fn the_pane_container(list: HWND) -> Option<HWND> {
     let mut at = list;
     for _ in 0..THE_PANE_ANCESTOR_LIMIT {
-        // Safety: asks the desktop about a handle it gave out, and dereferences nothing.
+        // SAFETY: queries the desktop about a handle it gave out; no pointer dereference.
         let parent = unsafe { GetParent(at) }.ok()?;
         if parent.is_invalid() {
             return None;
@@ -38,7 +45,7 @@ fn the_pane_container(list: HWND) -> Option<HWND> {
         at = parent;
 
         let mut class_name = [0u16; 256];
-        // Safety: as above, into this function's own buffer.
+        // SAFETY: writes at most class_name.len() UTF-16 units into this function's own buffer.
         let len = unsafe { GetClassNameW(at, &mut class_name) };
         if len > 0
             && crate::shell::window_classes::utf16_contains_ascii_ignore_case(
@@ -53,15 +60,16 @@ fn the_pane_container(list: HWND) -> Option<HWND> {
     None
 }
 
-/// How far up a pane's own chrome the search for its `#32770` walks: the measured chain from the list
-/// to it is five windows long, and a frame is nowhere near this high.
+/// Maximum ancestors walked from a list to its `#32770` (`the_pane_container`).
+/// UNIT: parent hops, 16. Measured chain on 12.83 is 5 hops (list -> `SHELLDLL_DefView` -> three
+/// `ATL:` hosts -> `#32770`), well inside this bound.
 const THE_PANE_ANCESTOR_LIMIT: usize = 16;
 
-/// The folder one pane is showing, read out of the address bar of the container its rows are in.
-///
-/// The `Edit` is the one *visible* one whose text is an absolute path that is there: the frame's other
-/// `ComboBox`es are history dropdowns, and a pane's own address bar is
-/// `ComboBoxEx32` → `ComboBox` → `Edit` inside its own `#32770`.
+/// Folder one pane is showing, read from the address bar in the `#32770` container of its rows
+/// (`the_pane_container`). Enumerates descendants (`EnumChildWindows`) and returns the first
+/// visible window whose class contains `edit` whose text is an absolute existing directory
+/// (`pane_folder_from_edit_text`). GOTCHA: the frame's other `ComboBox`es are history dropdowns; a
+/// pane's address bar is `ComboBoxEx32` -> `ComboBox` -> `Edit` in its own `#32770`.
 fn the_pane_folder(list: HWND) -> Option<PathBuf> {
     struct TheSearch {
         found: Option<PathBuf>,
@@ -74,7 +82,7 @@ fn the_pane_folder(list: HWND) -> Option<PathBuf> {
         }
 
         let mut class_name = [0u16; 256];
-        // Safety: the class name is this window's and is written into this callback's own buffer.
+        // SAFETY: writes at most class_name.len() UTF-16 units into this callback's own buffer.
         let len = GetClassNameW(hwnd, &mut class_name);
         if len <= 0
             || !crate::shell::window_classes::utf16_contains_ascii_ignore_case(
@@ -85,21 +93,22 @@ fn the_pane_folder(list: HWND) -> Option<PathBuf> {
             return BOOL(1);
         }
 
-        // Safety: asks the desktop about a window it enumerated, and dereferences nothing.
+        // SAFETY: queries a window handle; no pointer dereference.
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
 
-        // **`WM_GETTEXT`, and not `GetWindowTextW`.** The address bar is another process's control
-        // and Q-Dir keeps its text in the control rather than in the window's own title, which is
-        // what `GetWindowTextW` answers for a window of somebody else's process: it reads the
-        // desktop's copy of the title and not the control's, and it answers nothing here. A message
-        // is what crosses processes, and it is bounded so that a pane busy painting answers nothing
-        // rather than holding the tick.
+        // GOTCHA: send `WM_GETTEXT` (0x000D), not `GetWindowTextW`: the address bar is another
+        // process's control and Q-Dir keeps its text in the control, not in the window title;
+        // `GetWindowTextW` reads the desktop's copy of a foreign window's title and returns empty
+        // for a foreign control. `SendMessageTimeoutW` bounds the cross-process read so a busy pane
+        // answers nothing instead of stalling the tick.
         let mut text = [0u16; 1024];
         let mut answer = 0usize;
-        // `wParam` is how many characters may be copied, and a message that copies none answers
-        // empty whatever the bar says.
+        // UNIT: `wParam` = max UTF-16 units copied (`text.len()` = 1024); `sent.0 == 0` means
+        // timeout or zero chars copied -> skip this Edit.
+        // SAFETY: WM_GETTEXT args match (max chars, writable UTF-16 buffer in this frame); the
+        // timeout bounds the cross-process send.
         let sent = unsafe {
             SendMessageTimeoutW(
                 hwnd,
@@ -127,8 +136,8 @@ fn the_pane_folder(list: HWND) -> Option<PathBuf> {
 
     let container = the_pane_container(list)?;
     let mut search = TheSearch { found: None };
-    // Safety: the callback is a plain function of this module's, and it is handed a pointer to a
-    // struct that lives on this frame until the enumeration is over.
+    // SAFETY: `the_address_edit` is this module's extern "system" fn; `search` lives on this
+    // stack frame for the synchronous enumeration.
     unsafe {
         let _ = EnumChildWindows(
             container,
@@ -140,19 +149,16 @@ fn the_pane_folder(list: HWND) -> Option<PathBuf> {
     search.found
 }
 
-/// How long the address bar has to answer before its pane is left for the next tick.
-///
-/// Its own number rather than the row reader's (`list_view::ANSWER_MS`), because the two failures are
-/// not the same failure: a list that will not answer is a listing that cannot be read at all, while a
-/// bar that will not answer is a pane whose folder is not known yet — the rows are still there, and
-/// the next tick asks again.
+/// Timeout for one address-bar `WM_GETTEXT` (`SendMessageTimeoutW`).
+/// UNIT: ms, 250. Separate from `list_view::ANSWER_MS` (also 250) because the failures differ: a
+/// list that will not answer cannot be read at all, while a bar that will not answer only means
+/// this pane's folder is unknown — the rows still exist and the read retries once the
+/// `FOLDER_PROBE_MS` (200 ms) memo of the `None` answer expires (see `pane_folder`).
 const THE_ADDRESS_BAR_MS: u32 = 250;
 
-/// The folder an address bar's text names, or nothing where it names none.
-///
-/// Trimmed and absolute and there, and nothing else: a pane's bar also reads `&Abbrechen` under a
-/// German shell, `https://…` under a view of the web, and a bare relative name while the user is
-/// still typing — none of those is a folder a row could be joined onto.
+/// Folder an address bar's text names: `Some` iff the trimmed text is an absolute existing
+/// directory (`Path::is_absolute` + `is_dir`). Everything else (`&Abbrechen`, `https://...`, bare
+/// relative names while typing, empty, `C:`) is `None`.
 pub(super) fn pane_folder_from_edit_text(text: &str) -> Option<PathBuf> {
     let text = text.trim();
     if text.is_empty() {
@@ -167,13 +173,14 @@ pub(super) fn pane_folder_from_edit_text(text: &str) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
-/// The folder the list's pane is showing, memoized against **the list** for `FOLDER_PROBE_MS`.
+/// Folder the pane holding `list` is showing, memoized against the list HWND for
+/// `FOLDER_PROBE_MS` (`DialogFolderMemo::frame` stores the list key, not a frame).
 ///
-/// **Against the list rather than the frame**, because a frame holds four panes and four folders: one
-/// answer for the frame would join a row of one pane onto another pane's folder. The refresh is the
-/// dialog's (`file_dialog::dialog_folder`) and for the same reason: the read is a walk of another
-/// process's windows, so it is kept, and Q-Dir navigates by rewriting that `Edit` rather than by moving
-/// its windows — which is a change nothing but this TTL and `forget_window_views` can see.
+/// WHY keyed by list: a frame has four panes and four folders; a frame-keyed answer would join a
+/// row of one pane onto another pane's folder. The read walks another process's windows, so it is
+/// cached; Q-Dir navigates by rewriting its address `Edit` rather than moving windows, so only the
+/// TTL and `ItemResolver::forget_window_views` (`src/shell/explorer_hook/resolver.rs`) see a
+/// change. CONTRACT: a failed read (`None`) is memoized too, for the same TTL.
 pub(super) fn pane_folder(resolver: &mut ItemResolver, list: HWND) -> Option<PathBuf> {
     let list_key = list.0 as isize;
 
@@ -199,13 +206,12 @@ pub(super) fn pane_folder(resolver: &mut ItemResolver, list: HWND) -> Option<Pat
     answer
 }
 
-/// The file a row's cells name in the folder the pane is showing, or nothing where they name none.
-///
-/// Cell 0 is the name, and everything after it is a date or a kind rather than a folder — the pane
-/// shows one folder, so the folder is the pane's and not the row's. An absolute name is taken as the
-/// path it is; anything else is joined the way a dialog's display name is (`item_path_in_folder`),
-/// which refuses a folder row, gates the join on the file's own entry, and answers an extensionless
-/// name through the sole media file of that stem.
+/// File a row's cells name in the pane's `folder`, or `None`.
+/// CONTRACT: cell 0 trimmed is the name; later cells are date/kind and never a folder. An absolute
+/// cell 0 goes through `normalize_media_path` (must exist, be a regular file, not a cloud
+/// placeholder, and pass the preview gate); anything else goes through `item_path_in_folder`
+/// (refuses folder rows, gates on `normalize_media_path`, and resolves an extensionless name only
+/// to the sole media file of that stem).
 pub(super) fn row_file_in_folder(cells: &[String], folder: &Path) -> Option<PathBuf> {
     let name = cells.first()?.trim();
     if name.is_empty() {
@@ -219,21 +225,26 @@ pub(super) fn row_file_in_folder(cells: &[String], folder: &Path) -> Option<Path
     item_path_in_folder(folder, name)
 }
 
-/// The file the item `item_file_path` was handed stands for, in the Q-Dir pane it was read in: the row
-/// the item names, joined onto the folder that pane is showing (see `row_file_in_folder`).
+/// File for a Q-Dir row: converts the one-based `HoveredItem::index` to a zero-based list row
+/// (`item.index? - 1`, `list_view::row_of_list`), reads the row from the pane's list resolved from
+/// `window.drawn_in` (fallback `item.native_window`, both via `the_q_dir_list_of`), and joins cell
+/// 0 onto the pane's address-bar folder (`row_file_in_folder`).
+///
+/// CONTRACT: gated on `src/app/seam.rs::q_dir_previews()` here as well as at classification, so a
+/// tick classified while the switch was on answers nothing after it is turned off. Logs one
+/// `q-dir item ...` click-trace line via `note_pin_click!` (`-` when unanswered).
 pub(super) fn item_path(
     resolver: &mut ItemResolver,
     window: &ItemWindow,
     item: &HoveredItem,
 ) -> Option<PathBuf> {
-    // The switch is read here as well as where the window was classified, because a tick that
-    // classified a Q-Dir window while it was on must answer nothing after it is turned off (see
-    // `app::seam::a_q_dir_is_previewed`).
+    // CONTRACT: switch re-checked here, not only at classification (`a_q_dir_is_previewed`).
     if !crate::app::seam::q_dir_previews() {
         return None;
     }
 
-    // The pane the item is drawn in, from the item's own window: a frame holds four of them.
+    // Pane list's window: `window.drawn_in` (item's pointer leaf) when known, else the row's own
+    // list window `item.native_window`; `the_q_dir_list_of` walks up to the pane's list.
     let drawn_in = if window.drawn_in != 0 {
         window.drawn_in
     } else {
@@ -244,8 +255,8 @@ pub(super) fn item_path(
     let answer = row_of_list(resolver, list, item.index? - 1)
         .and_then(|row| row_file_in_folder(&row.cells, &folder));
 
-    // The row the answer was read from against the file it named, because an unanswered row is the
-    // ordinary case here — a folder, a name no file answers, a kind nothing previews.
+    // Trace row name, pane folder and answer (`-` for the ordinary no-answer cases: folder row,
+    // unknown name, non-previewable kind).
     note_pin_click!(
         "q-dir item  {}  in {}  -> {}",
         item.name,
@@ -258,25 +269,18 @@ pub(super) fn item_path(
     answer
 }
 
-/// The list the **keyboard's own** focus is on, out of the frame the keyboard is driving — or nothing
-/// where that frame is no Q-Dir frame, or where no pane is holding the focus.
+/// List of the pane holding the keyboard in the Q-Dir frame `hwnd` belongs to, or `None`.
 ///
-/// **A pane holds the keyboard itself.** Q-Dir puts the file's own `SysListView32` down as the focused
-/// window of its thread, so `GetGUIThreadInfo` names the list a key pressed at that moment goes to. The
-/// panes beside it are drawn the same way and hold no focus, which is what tells the pane the user is
-/// walking from the panes that merely have a row selected from before: Q-Dir leaves a pane's selection
-/// exactly as it was when **a click in another pane** moved to it, and one of those is drawn in the
-/// shell's grey inactive colour rather than the blue of the listing the keyboard is in (measured on
-/// 12.83: `active` and `focus` both name the pane's list, and every other pane is a list with a row
-/// still selected).
-///
-/// The focus is read of the **thread** rather than of the foreground window, because the two are not the
-/// same question: `GetFocus` answers for the thread that calls it — the app's own — and the window in
-/// front is not the thread's to answer for.
-///
-/// A frame whose list the keyboard is in and whose panes say nothing about a focus answers nothing here,
-/// which is left to the caller rather than to a second rule: a pane that is not the one the keyboard is
-/// in must never be previewed in, so a guess is worse than no preview at all.
+/// A pane holds the keyboard itself: Q-Dir sets the pane's own `SysListView32` as the focused
+/// window of its UI thread (`GUITHREADINFO::hwndFocus`, read for that thread via
+/// `GetGUIThreadInfo`). GOTCHA: `GetFocus` only answers for the calling thread's queue, so it
+/// cannot be used on Q-Dir's UI thread. GOTCHA: other panes keep their last selected row (drawn
+/// grey/inactive; measured on 12.83: `active` and `focus` both name the focused pane's list while
+/// other panes still have a selected row), so selection cannot identify the keyboard's pane.
+/// CONTRACT: `None` when the frame is invalid, `a_q_dir_is_previewed(frame)` is off, the thread id
+/// is 0, `GetGUIThreadInfo` fails, `hwndFocus` is invalid or outside `frame`, `the_q_dir_list_of`
+/// finds no list, or `hwnd` is neither the list nor an ancestor/descendant of it
+/// (`hwnd_is_same_or_ancestor`); callers must not fall back to another pane.
 pub(super) fn focused_list(hwnd: HWND) -> Option<HWND> {
     let frame = crate::shell::window_classes::the_frame_of(hwnd);
     if frame.is_invalid() || !crate::app::seam::a_q_dir_is_previewed(frame) {
@@ -284,8 +288,7 @@ pub(super) fn focused_list(hwnd: HWND) -> Option<HWND> {
     }
 
     let mut q_dir_pid = 0u32;
-    // Safety: asks the desktop which thread draws the frame it gave the handle of, into this
-    // function's own integer and dereferencing nothing.
+    // SAFETY: writes the frame's thread id into this function's own integer; no dereference.
     let thread = unsafe { GetWindowThreadProcessId(frame, Some(&mut q_dir_pid)) };
     if thread == 0 {
         return None;
@@ -295,8 +298,8 @@ pub(super) fn focused_list(hwnd: HWND) -> Option<HWND> {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    // Safety: the struct is this frame's own and is filled by the call it is handed to; it names no
-    // window of another process's to be read through, it is asked about one.
+    // SAFETY: `info` is a live GUITHREADINFO on this frame with cbSize set; the call only writes
+    // into it.
     if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err() {
         return None;
     }
@@ -306,28 +309,27 @@ pub(super) fn focused_list(hwnd: HWND) -> Option<HWND> {
         return None;
     }
 
-    // The list the focused window **is**, or the one it is drawn in: Q-Dir leaves the pane its whole
-    // focus — the list on 12.83 — and a shell that puts the focus on a window holding it is the same
-    // pane either way.
+    // `the_q_dir_list_of(focus)` accepts the focused window itself or an ancestor holding the
+    // pane's list (measured on 12.83: the focus is the list itself).
     let list = the_q_dir_list_of(focus)?;
 
-    // **And the window handed in is answered only where it is that pane's own.** A frame is asked about
-    // whichever pane holds the keyboard, and a window inside one of its panes is asked about that pane:
-    // the other panes hold no keyboard, so nothing of theirs is a listing a key was pressed in.
+    // CONTRACT: answer only when `hwnd` is the focused pane's list or inside/around it
+    // (`hwnd_is_same_or_ancestor` either direction); other panes hold no keyboard and must not be
+    // read as the focused one.
     let relates = hwnd_is_same_or_ancestor(list, hwnd) || hwnd_is_same_or_ancestor(hwnd, list);
 
     relates.then_some(list)
 }
 
-/// The list a pane draws its rows in, out of the window an item of it reports as its own.
+/// `SysListView32` of the pane that owns `window`: checks `a_list_under(window)` and each
+/// `GetParent` ancestor up to and including `the_frame_of(window)`.
 ///
-/// **The pane is found from the window handed in, never from the frame.** A frame holds four panes, so
-/// "the first list in the frame" is the file drawn in another pane — the one under the pointer is the
-/// one whose list is above that point, and each ancestor of it is asked for its own
-/// `SHELLDLL_DefView`/`SysListView32` until the frame is reached.
+/// INVARIANT: the pane is resolved from the window handed in, never from the frame: a frame holds
+/// four panes, and "the first list in the frame" belongs to another pane at another place.
+/// CONTRACT: `None` when `window` is invalid or its frame's Q-Dir switch is off.
 pub(super) fn the_q_dir_list_of(window: HWND) -> Option<HWND> {
-    // Asked in the setting's own form rather than of the class alone, so that a Q-Dir pane is read no
-    // further the moment `Enable in Q-Dir` is off (see `app::seam::a_q_dir_is_previewed`).
+    // Gated on setting + class (`src/app/seam.rs::a_q_dir_is_previewed`), so nothing is read once
+    // the tray's `Enable in Q-Dir` switch is off (`docs/tray.md`).
     if window.is_invalid()
         || !crate::app::seam::a_q_dir_is_previewed(crate::shell::window_classes::the_frame_of(
             window,
@@ -346,7 +348,7 @@ pub(super) fn the_q_dir_list_of(window: HWND) -> Option<HWND> {
             return None;
         }
 
-        // Safety: asks the desktop for the parent of a handle it gave out; dereferences nothing.
+        // SAFETY: queries the desktop for the parent of a handle it gave out; no pointer dereference.
         let parent = unsafe { GetParent(at) }.ok()?;
         if parent.is_invalid() {
             return None;
@@ -355,33 +357,31 @@ pub(super) fn the_q_dir_list_of(window: HWND) -> Option<HWND> {
     }
 }
 
-/// The list the point's own window is in, where that window is in a Q-Dir pane.
-///
-/// The point's own reading is the window and not the desktop's hit test, so a tooltip standing over
-/// a pane's row is taken off the answer and the row under it is still the pane's (see
-/// `window_classes::the_window_under_the_point`).
+/// List of the Q-Dir pane under `point`: `window_classes::the_window_under_the_point` returns the
+/// leaf window at the point (stepping off a tooltip over a row), then `the_q_dir_list_of` walks
+/// up. `None` when the window is in no Q-Dir pane.
 pub(super) fn the_q_dir_list_under(point: POINT) -> Option<HWND> {
-    // Safety: asks the desktop what is drawn at a point of the display, with the tooltip that may
-    // stand over it taken off; dereferences nothing.
     the_q_dir_list_of(crate::shell::window_classes::the_window_under_the_point(
         point,
     ))
 }
 
-/// The visible `SysListView32` below `ancestor`, through the `SHELLDLL_DefView` the pane draws its
-/// rows in — or nothing where that ancestor holds no pane.
+/// `SysListView32` under `ancestor` via its direct `SHELLDLL_DefView` child (`FindWindowExW`, class
+/// match only). Returns it only when `is_a_list_to_read` accepts it: class `SysListView32`,
+/// visible, client area at least `THE_LIST_EDGE_PX` (50 px) in both dimensions
+/// (`src/shell/explorer_hook/list_view.rs`); `None` if either lookup fails or the list is rejected.
 fn a_list_under(ancestor: HWND) -> Option<HWND> {
-    // Safety: two lookups of a window the desktop already holds, by class and nothing else.
+    // SAFETY: two FindWindowExW lookups by class name only; no pointer arguments are dereferenced.
     let def_view =
         unsafe { FindWindowExW(ancestor, None, w!("SHELLDLL_DefView"), PCWSTR::null()) }.ok()?;
     if def_view.is_invalid() {
         return None;
     }
 
-    // Safety: as above.
+    // SAFETY: as above.
     let list =
         unsafe { FindWindowExW(def_view, None, w!("SysListView32"), PCWSTR::null()) }.ok()?;
-    // The visible one with room to draw a row: a pane that is not showing draws no rows, and a list
-    // with no room in it is not the one the user is pointing at (see `is_a_list_to_read`).
+    // GOTCHA: `FindWindowExW` matches the direct child only; visibility + 50 px client area
+    // (`is_a_list_to_read`) reject a hidden pane or a focus stand-in with no room to draw a row.
     is_a_list_to_read(list).then_some(list)
 }

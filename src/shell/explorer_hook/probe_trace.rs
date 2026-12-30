@@ -1,91 +1,86 @@
-//! What a run costs, when `RHP_HOOK_TRACE` asks for it: the crossings into the shell
-//! that were counted, and the file they are written to.
+//! Probe cost tracing and probe gates for the Explorer hook.
 //!
-//! The questions that decide whether a probe is worth making at all sit beside them,
-//! and so does the gate that admits a file as one this app draws a preview for: a run
-//! that paid for a probe of a file no engine is started for has bought nothing.
+//! `RHP_HOOK_TRACE` enables the cross-shell counters (`note_probe`/`note_probe_ms`) and the
+//! once-a-second flush to `%TEMP%\rhp-hook-trace.log` (`hook_trace_path`/`flush_probe_counts`).
+//! `RHP_PIN_TRACE` enables the pin road's lines (`note_a_pin_trace_line` -> `%TEMP%\rhp-pin-trace.log`);
+//! the click trace (`note_pin_click!` -> `%TEMP%\rhp-pin-click-trace.log`) opens on
+//! `RHP_HOOK_TRACE || RHP_PIN_TRACE`. Counters increment regardless of the variables.
+//! Also holds the hook's probe gates (`should_probe_*`, `pointer_moved_off_the_hovered_item`,
+//! `read_failure_is_the_same_item`), display-signature change detection, and `is_media_file` — the
+//! gate admitting a file as previewable (probing a file no engine starts for buys nothing).
 
 use super::*;
 
-/// Whether `RHP_HOOK_TRACE` asks for what the probes cost to be written out.
-///
-/// A run without the variable set writes nothing anywhere. The counters below are
-/// kept either way and this is only what says whether they are ever written down:
-/// what they are for is a run that is being measured, and what a hover costs is
-/// otherwise only reasoned about. One of them in particular — how often the view
-/// that answered last is the answer rather than a walk — is the number a measurement
-/// settles and an argument does not.
+/// Whether `RHP_HOOK_TRACE` is set, read once (`Lazy`). Only decides whether `hook_trace_path()`
+/// returns `%TEMP%\rhp-hook-trace.log`; the counters themselves always increment. WHY: a run
+/// without the variable writes nothing; a measured run reads how often the kept view set answers
+/// instead of a walk (`flush_probe_counts` line).
 pub(super) static HOOK_TRACE: Lazy<bool> =
     Lazy::new(|| std::env::var_os("RHP_HOOK_TRACE").is_some());
 
-/// The crossings into the shell a probe has made since the last line was written:
-/// the window collections walked, the windows those walks passed between them,
-/// the probes answered from a set of views already read, the probes whose place or item
-/// was answered by the one view the pointer is in, the item walks through the view's
-/// provider, the points resolved, and the looks answered from the item under the pointer
-/// without asking the shell again.
+/// Shell window collection walks (`shell_views::folder_views_for_window`,
+/// `desktop::views_for_desktop`).
 ///
-/// The pair to read together is the walks against the sets kept: reading a window's
-/// views is one crossing into the shell per Shell window the desktop holds, and a
-/// window that holds tabs is one registration per tab — so a set read again on every
-/// probe is the cost that grows with how many tabs are open, and a set kept is what
-/// says that cost is paid once for a window rather than once for a tick. Beside them,
-/// the anchored count against the points resolved says how often the window an item and
-/// a place are read in was enough to tell a frame's views apart — a window holding tabs
-/// answered by one view rather than by all of them.
+/// Read against `PROBE_VIEW_SETS_KEPT`: one walk crosses into the shell per Shell window the
+/// desktop holds and one registration per tab, so a set re-read every probe costs in proportion
+/// to open tabs; a kept set pays that once per window (see `frame_views`).
 pub(super) static PROBE_VIEW_WALKS: AtomicU64 = AtomicU64::new(0);
+/// Shell windows inspected inside a collection walk (`PROBE_VIEW_WALKS`); the desktop's single
+/// `FindWindowSW` counts one.
 pub(super) static PROBE_VIEW_WINDOWS: AtomicU64 = AtomicU64::new(0);
-/// The probes a frame's views answered without being read again, and the probes the view
-/// the pointer is in was asked for rather than every view of the frame — see `frame_views`
-/// and `ItemWindow`.
+/// Probes answered from the kept view set without a new walk (`frame_views` kept branch).
 pub(super) static PROBE_VIEW_SETS_KEPT: AtomicU64 = AtomicU64::new(0);
+/// Probes where exactly one view of the kept set contains the item's (or place's) drawn-in window
+/// (`ItemWindow::view_holding` in `shell_views::item_file_path` and
+/// `locations::anchored_view_context`) and only that view was asked — how often tabs are told
+/// apart by window rather than by asking every view.
 pub(super) static PROBE_VIEW_ANCHORED: AtomicU64 = AtomicU64::new(0);
+/// UI Automation item walks through a view's provider (`ui_elements::uia_item_from_point`,
+/// `uia_item_from_focus`); list-view reads (Everything, Q-Dir, desktop) return before this.
 pub(super) static PROBE_ITEM_WALKS: AtomicU64 = AtomicU64::new(0);
+/// Pointer resolutions (`shell_views::resolve_file_under_cursor`).
 pub(super) static PROBE_POINTER_RESOLUTIONS: AtomicU64 = AtomicU64::new(0);
-/// The looks the item under the pointer was answered from, without the shell being
-/// asked at all: a hand moving along one row of a list is many points and one item, and
-/// this is what says how much of a sweep that answers for — see `AnsweredItem`.
+/// Looks answered from `ItemResolver::item` (the item memo, `AnsweredItem`) without asking the
+/// shell again; skipped for Everything, Q-Dir and OtherManager windows whose rows can change under
+/// a parked pointer (`shell_views::get_file_under_cursor`).
 pub(super) static PROBE_ITEM_MEMO_HITS: AtomicU64 = AtomicU64::new(0);
 
-/// The slowest of the view walks since the last line, in milliseconds — what a probe
-/// costs in time rather than in calls, which is the number that says whether the
-/// shell was held long enough for anyone to feel it.
+/// Slowest view read since the last flush line, in milliseconds (`note_probe_ms` max; reset by the
+/// `flush_probe_counts` swap). Timed around `folder_views_for_window` in `frame_views`, and around
+/// `frame_views` + `describe` in `locations::anchored_view_context`.
 pub(super) static PROBE_VIEW_SLOWEST_MS: AtomicU64 = AtomicU64::new(0);
 
-/// The slowest of the item walks since the last line, in milliseconds, and timed apart
-/// from the walks above on purpose: they are different work against different providers
-/// — one walks Explorer's window collection, the other walks its accessibility tree —
-/// and one of them being cheap says nothing about the other.
+/// Slowest UI Automation item walk since the last flush line, in milliseconds. Timed apart from
+/// `PROBE_VIEW_SLOWEST_MS`: one walks the shell collection (COM), the other a view's accessibility
+/// provider (UIA), so cheapness of one says nothing about the other.
 pub(super) static PROBE_ITEM_SLOWEST_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Count one of those crossings.
-///
-/// Counted whether or not the trace is on. It is one relaxed add to a counter this
-/// thread owns, set against the crossings the counters are counting, which are calls
-/// into another process — and gating it would buy nothing while making the numbers
-/// depend on when the variable happened to be read.
+/// Increment one probe counter (Relaxed).
+/// CONTRACT: counted whether or not `RHP_HOOK_TRACE` is set — one relaxed add beside
+/// cross-process shell calls is free, and gating it would make counts depend on when the env var
+/// was read.
 pub(super) fn note_probe(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Note how long one of those crossings took, keeping the slowest of them.
+/// Record a duration against a slowest-so-far counter (`fetch_max`, Relaxed).
+/// UNIT: whole milliseconds (`as_millis` truncated).
 pub(super) fn note_probe_ms(counter: &AtomicU64, elapsed: Duration) {
     counter.fetch_max(elapsed.as_millis() as u64, Ordering::Relaxed);
 }
 
-/// Where the probe counts are written, or nothing at all when `RHP_HOOK_TRACE` did
-/// not ask for them. Resolved once, since where a file goes does not change under a
-/// run, and read by the loop rather than by every count.
+/// Path of the probe-count log (`%TEMP%\rhp-hook-trace.log`) when `RHP_HOOK_TRACE` is set, else
+/// `None`. Called once by `main_loop::run_explorer_hook` before its loop and held in a local, so
+/// the temp path is not rebuilt per tick.
 pub(super) fn hook_trace_path() -> Option<PathBuf> {
     HOOK_TRACE.then(|| std::env::temp_dir().join("rhp-hook-trace.log"))
 }
 
-/// Write what the probes have cost since the last line to `path`, at most once a
-/// second.
-///
-/// Once a second rather than once a probe, because this writes a file and a file
-/// written per probe is the one thing a hover must never do — the counters are here
-/// to say what a hover costs, and they must not be what makes it cost more.
+/// Flush probe counters to `path` at most once per second (`now - *last >= 1000 ms`; `*last = now`
+/// happens even when no line is written). Swaps every counter (and both slowest counters) to 0;
+/// appends one line only when at least one of `walks`, `items`, `points` is non-zero — the other
+/// counters are still reset. WHY once a second: this does file I/O, and a file per probe must
+/// never be what makes a hover cost more.
 pub(super) fn flush_probe_counts(now: Instant, last: &mut Instant, path: &Path) {
     if now.duration_since(*last) < Duration::from_millis(1000) {
         return;
@@ -119,29 +114,24 @@ pub(super) fn flush_probe_counts(now: Instant, last: &mut Instant, path: &Path) 
     }
 }
 
-/// Write one line about what a click in the listing did to a pinned window, and write
-/// nothing at all where `RHP_HOOK_TRACE` did not ask for it: the line is built inside the
-/// guard, so a run with no trace pays nothing for one. A second file rather than more
-/// lines in the first, because this is a sequence to read in order and that one is a count
-/// to read once.
+/// Append one click-trace line to `%TEMP%\rhp-pin-click-trace.log`, gated on
+/// `RHP_HOOK_TRACE || RHP_PIN_TRACE` (read directly with `std::env::var_os`, not via `HOOK_TRACE`,
+/// so the macro works outside this module too); the line is formatted inside the guard.
 ///
-/// This is the question the counters cannot answer: they say how many crossings the shell
-/// was asked for, and not whether the click was seen at all, whether the pointer was over
-/// a listing, what the lookup made of it, or whether the pin was asked for another file.
-/// A click lost to a race reads, in a counter, exactly like a click that never happened.
+/// WHY a second file: this is an ordered sequence (click -> retry -> answer) while
+/// `rhp-hook-trace.log` is per-second counts. The counters cannot say whether a click was seen at
+/// all or what the lookup made of it; a click lost to a race reads like one that never happened.
+///
+/// GOTCHA: the preview side also sends lines through `TrayMessage::PinClick`
+/// (`src/app/seam.rs::note_a_pin_click`); this process writes those only under `RHP_PIN_TRACE`
+/// (`note_a_pin_click_line`), while the macro here opens on either variable.
 macro_rules! note_pin_click {
     ($($line:tt)*) => {
-        // The gate is read here rather than through `HOOK_TRACE`, so the
-        // macro stands on its own wherever it is written from: the preview
-        // loop's take of the dismissal ask writes one too, and that is a
-        // part of the app this module is not in scope of. The line itself
-        // is still built inside the guard, so a run with no trace pays
-        // nothing for one.
-        //
-        // **The pin road's own variable opens it as well**, because a hover
-        // that never appears is read from the same run as the pin it came
-        // after: a sequence that stops at the pin's close says nothing about
-        // the pointer unless the run was also asked for these.
+        // WHY env read here, not `HOOK_TRACE`: the macro is used outside this module too
+        // (`main_loop.rs` dismissal/loop/hover lines, `pin_watch.rs`, `everything.rs`,
+        // `file_dialog.rs`, `desktop.rs`); formatting stays inside the guard.
+        // GOTCHA: `RHP_PIN_TRACE` alone also opens it, so a run traced for the pin road still
+        // gets the hover lines around it.
         if std::env::var_os("RHP_HOOK_TRACE").is_some() || std::env::var_os("RHP_PIN_TRACE").is_some() {
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
@@ -155,23 +145,21 @@ macro_rules! note_pin_click {
     };
 }
 
-// The pin's own click traces are written from the two parts that watch it, so the macro
-// travels with the counter it is written beside.
+// Re-exported so hook modules call `note_pin_click!` unqualified through the flat namespace
+// (`src/shell/explorer_hook.rs` re-exports it crate-wide for the preview/pin writers too).
 pub(crate) use note_pin_click;
 
-/// Whether `RHP_PIN_TRACE` asks for the pin's road to be written out — asked here, of this process's
-/// own environment, rather than of the preview side's gate.
-///
-/// An environment variable is a process's own, and the step after this one makes the two sides two
-/// processes: the preview side reads its own copy of this and the hook reads this one, both writing the
-/// same file, and neither one asking the other whether the run wanted it at all.
+/// Whether `RHP_PIN_TRACE` is set in this process (read on each call, no cache).
+/// WHY per-process: env vars are per process; in two-process mode the preview side reads its own
+/// copy (`src/ui/preview_window/pin_trace.rs::asked`) while the hook reads this one, both appending
+/// to `%TEMP%\rhp-pin-trace.log` and neither asking the other whether tracing was wanted.
 pub(super) fn pin_trace_asked() -> bool {
     std::env::var_os("RHP_PIN_TRACE").is_some()
 }
 
-/// Write one line of that road's log: `%TEMP%\rhp-pin-trace.log`, stamped, appended and flushed so a run
-/// that ends badly leaves what it wrote — the same file and the same form the preview side writes its
-/// own lines in, so a run reads one sequence rather than two.
+/// Append `{secs}.{millis:03} {line}` to `%TEMP%\rhp-pin-trace.log`, flushed after each line so a
+/// run that ends badly keeps what it wrote. Same file and format as the preview side's
+/// `src/ui/preview_window/pin_trace.rs::write`, so a run reads one sequence.
 pub(super) fn note_a_pin_trace_line(line: &str) {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -188,26 +176,28 @@ pub(super) fn note_a_pin_trace_line(line: &str) {
     }
 }
 
-/// Write one line the preview side asked to be written here (see `TrayMessage::PinClick`), gated the
-/// same way: a line whose sender already gave up on the gate is not written twice, and a run with no
-/// trace writes nothing at all.
+/// Append one line sent by the preview side (`TrayMessage::PinClick(line)`, consumed in
+/// `src/shell/explorer_hook/main_loop.rs::answer_what_the_preview_side_asked`), gated on
+/// `pin_trace_asked()` (`RHP_PIN_TRACE` of this process).
+/// GOTCHA: the sender gates on `RHP_HOOK_TRACE || RHP_PIN_TRACE` of its own process
+/// (`src/app/seam.rs::note_a_pin_click`), so a message sent because the viewer saw only
+/// `RHP_HOOK_TRACE` is dropped here unless this process also sees `RHP_PIN_TRACE`.
 pub(super) fn note_a_pin_click_line(line: &str) {
     if pin_trace_asked() {
         note_a_pin_trace_line(line);
     }
 }
 
-/// A path as the name of the file in it, for the lines above: the folder is the same on
-/// both sides of every question they ask, and a path long enough to be worth reading is a
-/// path too long to read.
+/// Last path component of `path` as a lossy string, or `"-"` when it has none (e.g. a root).
+/// WHY: trace lines only need the file name; the folder is common to both sides of the question.
 pub(super) fn trace_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// The class of the window under the pointer, so that a click the shell never heard of
-/// says so rather than reading like a click that found nothing.
+/// Class name of `window` for trace lines: `"none"` for an invalid handle, `"unreadable"` when
+/// `GetClassNameW` fails, else the lossy UTF-16 class name (buffer 96 `u16`).
 pub(crate) fn window_class_of(window: HWND) -> String {
     if window.is_invalid() {
         return "none".to_string();
@@ -222,10 +212,12 @@ pub(crate) fn window_class_of(window: HWND) -> String {
     String::from_utf16_lossy(&buffer[..written as usize])
 }
 
-/// The one line a tick of a click in hand is written as, out of the facts the loop has
-/// already read for its own reasons. `clicked` is zero on every tick of the retry, and on
-/// every tick of a run in which the press was never read at all — the one reading that says
-/// the click was lost before any of this had a chance to answer it.
+/// Append one click-trace line from the facts the watch already read for this tick.
+/// CONTRACT: `clicked` is the tick's `pick` flag — `1` only on the tick the press landed
+/// (including the first pending line when a pick resolved nothing), `0` on hover looks and on
+/// every pending retry tick (`PinUpdateWatch::follow`). `held_for` is `Some(age)` while a click is
+/// pending (`0ms` on the first pending line), else `None`; `resolved` prints `-` when absent. A
+/// press never read at all therefore produces no `clicked 1` line — only hover lines.
 pub(super) fn trace_click(
     pointer: &PointerTick,
     showing: &Path,
@@ -250,20 +242,19 @@ pub(super) fn trace_click(
     );
 }
 
-/// End the engines held by a preview loop that has stopped ticking, which is what the
-/// loop's own idle tiers would have done had it been running.
+/// End the engines of a preview loop that stopped ticking (`main_loop::run_explorer_hook` calls
+/// this once per stall when `preview_stall_ms() >= PREVIEW_STALL_MS`, until the loop ticks again).
 ///
-/// Engines only, and never the player a video preview ran: what ends that is the
-/// dismissal that hid it, by id (see `engine_processes`). The one engine left alone is
-/// a browser drawing a document — that window *is* the preview while it is up, with
-/// this app's own window hidden behind it — so a document being read is not an engine
-/// being kept, and a loop that has stopped could not put it back. Nothing here waits
-/// on anything, and nothing is written anywhere but the trace.
+/// CONTRACT: `engine_processes::terminate_all_owned()` ends `Kind::Engine` records only — never a
+/// `Kind::Player` (a video/audio player is ended by its hover dismissal or the next run's reaper).
+/// Returns early (no kill, no trace line) while `webview_preview::is_showing()`: a browser-drawn
+/// document *is* the preview while it is up, and a stalled hook loop could not restore it.
+/// Non-blocking; `note_stalled_preview` writes only when `trace` is `Some`.
 pub(super) fn end_engines_of_a_stalled_preview(quiet_ms: u64, trace: Option<&Path>) {
-    // Whether a page is on screen at all, which is the engine's own answer as the viewer publishes it:
-    // the document this must not end is drawn in the other process, and only its being there is asked.
-    // The name it holds is the viewer's to keep and never asked for here (see
-    // `crate::app::seam::ENGINE_SHOWING`).
+    // GOTCHA: a showing WebView2 document lives in the viewer process;
+    // `webview_preview::is_showing()` reads `crate::app::seam::ENGINE_SHOWING` (published atomic,
+    // no cross-process lock). When true, end nothing: the browser window *is* the preview and a
+    // stalled hook cannot bring it back.
     if webview_preview::is_showing() {
         return;
     }
@@ -272,10 +263,9 @@ pub(super) fn end_engines_of_a_stalled_preview(quiet_ms: u64, trace: Option<&Pat
     note_stalled_preview(trace, quiet_ms);
 }
 
-/// Note a preview loop that stopped ticking, where a trace is being written: how long
-/// it had been quiet, and that the engines it was holding were ended for it. Written
-/// once for the stall, like everything else here — the trace is there to say what a
-/// hover costs, and must never be what makes it cost more.
+/// Append `preview loop quiet {quiet_ms}ms: its engines were ended from the hook` to `path` when
+/// `Some` (no-op for `None`). Called once per stall by `end_engines_of_a_stalled_preview`; one line
+/// so tracing never becomes the cost it measures.
 pub(super) fn note_stalled_preview(path: Option<&Path>, quiet_ms: u64) {
     let Some(path) = path else {
         return;
@@ -294,9 +284,12 @@ pub(super) fn note_stalled_preview(path: Option<&Path>, quiet_ms: u64) {
     }
 }
 
-/// Drop what describes a view: the folder the last probe remembered for a window,
-/// and whether a window is one of Explorer's. The window the pointer is in is
-/// resolved again the next time it is asked about.
+/// Clear the two HWND-keyed caches owned here: `EXPLORER_WINDOW_CACHE` (whether an HWND is a
+/// previewable listing, `focus_items::is_explorer_window`) and `EXPLORER_LAST_REAL_FOLDERS`
+/// (HWND -> last usable folder, `locations.rs`; both in `view_sort.rs`).
+/// Called on Explorer restart, display-signature change and place change (`main_loop`); the
+/// `ItemResolver` memos (`dialog_folder`, `pane_folder`, `other_manager_folder`) are cleared
+/// separately by `ItemResolver::forget_window_views`/`rebuild_shell`.
 pub(super) fn clear_shell_view_probe_caches() {
     if let Ok(mut cache) = EXPLORER_WINDOW_CACHE.lock() {
         cache.clear();
@@ -306,12 +299,16 @@ pub(super) fn clear_shell_view_probe_caches() {
     }
 }
 
-/// `MONITORINFOF_PRIMARY`, which the Windows bindings do not name: the flag
-/// `GetMonitorInfo` sets on the display new windows open on.
+/// `MONITORINFOF_PRIMARY` (0x1), not exposed as a named constant by the `windows` bindings:
+/// `GetMonitorInfoW` sets it in `MONITORINFO::dwFlags` for the primary display.
 pub(super) const MONITORINFOF_PRIMARY_FLAG: u32 = 0x1;
 
-/// One display, as `EnumDisplayMonitors` walks them, added to the list the signature
-/// is being built from. The list is what the caller's `LPARAM` points at.
+/// `EnumDisplayMonitors` callback: append one `DisplayEntry` (monitor rect, effective DPI, primary
+/// flag) to the `Vec<DisplayEntry>` behind `data`.
+///
+/// SAFETY: `data` must point to a live `Vec<DisplayEntry>` for the whole enumeration
+/// (`current_display_signature` guarantees this); returns `BOOL(1)` to continue. Skips a monitor
+/// whose `GetMonitorInfoW` fails; `dpi` is 0 when `GetDpiForMonitor(MDT_EFFECTIVE_DPI)` fails.
 pub(super) unsafe extern "system" fn collect_display(
     monitor: HMONITOR,
     _dc: HDC,
@@ -346,10 +343,14 @@ pub(super) unsafe extern "system" fn collect_display(
     BOOL(1)
 }
 
+/// Snapshot of every display (`DisplayEntry`: rect, effective DPI, primary) for change detection;
+/// `None` on enumeration failure or no displays.
 pub(super) fn current_display_signature() -> Option<DisplaySignature> {
     let mut displays: Vec<DisplayEntry> = Vec::new();
 
     unsafe {
+        // SAFETY: `data` points at `displays`, which outlives this synchronous enumeration;
+        // `collect_display` only pushes into it. None/None asks for all monitors.
         let data = LPARAM(&mut displays as *mut Vec<DisplayEntry> as isize);
         if !EnumDisplayMonitors(None, None, Some(collect_display), data).as_bool() {
             return None;
@@ -359,6 +360,8 @@ pub(super) fn current_display_signature() -> Option<DisplaySignature> {
     (!displays.is_empty()).then_some(DisplaySignature { displays })
 }
 
+/// Whether the desktop's display layout changed against a baseline: a first look (`None`) is never
+/// a change; otherwise any rect, DPI or primary-flag difference.
 pub(super) fn display_signature_changed(
     previous: Option<&DisplaySignature>,
     current: &DisplaySignature,
@@ -368,16 +371,21 @@ pub(super) fn display_signature_changed(
         .unwrap_or(false)
 }
 
+/// Whether `elapsed` is `Some` and `<= limit_ms`; `None` (no recent input) is `false`.
 pub(super) fn recent_elapsed_within(elapsed: Option<Duration>, limit_ms: u64) -> bool {
     elapsed
         .map(|elapsed| elapsed <= Duration::from_millis(limit_ms))
         .unwrap_or(false)
 }
 
+/// Whether keyboard-focus probing is still armed: navigation input within
+/// `KEYBOARD_FOCUS_INPUT_GRACE_MS` (500 ms, `view_sort.rs`).
 pub(super) fn should_probe_keyboard_focus(recent_navigation_elapsed: Option<Duration>) -> bool {
     recent_elapsed_within(recent_navigation_elapsed, KEYBOARD_FOCUS_INPUT_GRACE_MS)
 }
 
+/// Hover resolver gate: `preview_active || cursor_moved || input within
+/// HOVER_RESOLVER_INPUT_GRACE_MS` (1500 ms, `view_sort.rs`).
 pub(super) fn should_probe_hover_resolver(
     preview_active: bool,
     cursor_moved: bool,
@@ -392,8 +400,12 @@ pub(super) fn should_probe_stationary_hover(already_probed: bool) -> bool {
     !already_probed
 }
 
-/// The pointer probe only matters while a mouse preview can be under the
-/// pointer. Keyboard previews and a frozen pointer never trigger it.
+/// Whether the cursor-preview hover read (`cursor_preview_hover`) should run this tick.
+/// CONTRACT: `!pointer_frozen && (mouse_preview_active || suppress_until_cursor_leaves)`.
+/// `pointer_frozen` is `is_keyboard_hover() || pointer_pause.freezes_pointer()`, so keyboard
+/// previews and a frozen pointer never probe; `suppress_until_cursor_leaves` keeps probing so the
+/// tick can tell when the cursor has left the preview (`over_any_preview` false clears the flag in
+/// `main_loop::run_explorer_hook`).
 pub(super) fn should_probe_preview_hover(
     pointer_frozen: bool,
     mouse_preview_active: bool,
@@ -402,23 +414,15 @@ pub(super) fn should_probe_preview_hover(
     !pointer_frozen && (mouse_preview_active || suppress_until_cursor_leaves)
 }
 
-/// Whether the pointer has left the item the preview on screen is about, which is the
-/// mouse having moved whatever the distance says.
+/// Whether the pointer has left the item the on-screen preview is about.
 ///
-/// How far a hand has come is a measurement of jitter, and one that is deliberately
-/// coarse while the keyboard drives — a pointer resting on a desk must not end a
-/// keyboard preview — so a pointer can cross to the row below, and another file, and
-/// never count as moved at all: the preview of the file it has left stays on screen
-/// with nothing taking it down, since the probe that would have is closed behind it.
-/// What a preview is about is not a distance but the box the view draws its item in,
-/// which the hook publishes with every look at the item under the pointer (see
-/// `preview_window::publish_pointer_item_box`); a pointer outside that box has left
-/// the item, and the tick that sees it is treated as the move it is — so the preview
-/// is taken down and the item now under the pointer is asked about like any other.
-///
-/// A pointer that the preview itself is holding is not one that has left: a text
-/// frame being read, or the spinner a page is being waited behind, is the pointer
-/// where it means to be, whatever box the item under it draws.
+/// CONTRACT: `preview_active && !pointer_hold && !pointer_on_the_item`. `pointer_on_the_item` is
+/// `preview_window::pointer_item_holds` against the published `POINTER_ITEM_BOX`
+/// (`src/ui/preview_window/pointer.rs::publish_pointer_item_box`), not a move-distance threshold:
+/// the threshold is deliberately coarse while the keyboard drives, so a pointer crossing to the
+/// row below — another file at the same distance — would leave the old preview on screen.
+/// A pointer inside the preview's hold regions (`pointer_hold`: text preview, engine page,
+/// waiting spinner) has not left, whatever the item box says.
 pub(super) fn pointer_moved_off_the_hovered_item(
     preview_active: bool,
     pointer_hold: bool,
@@ -427,27 +431,19 @@ pub(super) fn pointer_moved_off_the_hovered_item(
     preview_active && !pointer_hold && !pointer_on_the_item
 }
 
-/// Whether a look that came back with nothing is a look at the item the preview on screen
-/// is about.
+/// Whether a look that returned no file (`None`) is a failed read of the item the preview on
+/// screen is about, rather than a different item the pointer moved onto.
 ///
-/// The answer a look gives is a file or nothing, and nothing is two different things. One
-/// is a read that failed — the walk out through the shell that answers nothing on a volume
-/// slow to answer, a view busy drawing the item it was just asked for — where the pointer
-/// is still on the file the preview is about, and what that file is owed is the question
-/// asked again rather than the preview taken down and put back, which is a blink. The
-/// other is an item that is not a file this app previews at all: an application, a folder,
-/// a name no kind claims. That look answered properly and there is nothing to show for it,
-/// and the preview of the file the pointer has left has to go with it.
+/// CONTRACT: `false` when `hover_box` is `None`; otherwise true iff `published_box == hover_box`
+/// and `point` is inside `hover_box` (`left <= x < right`, `top <= y < bottom`). `hover_box` is
+/// `HookSession::hover_item_box` (`src/shell/explorer_hook/hook_session.rs`); `published_box` is
+/// `POINTER_ITEM_BOX` from the latest look (`pointer_item_box()`).
 ///
-/// What tells the two apart is the item rather than the answer. Every look publishes the
-/// box of the item it found, so a look that found the same item leaves that box exactly
-/// where it was, while a look that found another item publishes another box — and an item
-/// with no preview of its own is an item all the same, which is the case that makes the
-/// published box on its own the wrong question (see `POINTER_ITEM_BOX`). A preview is
-/// therefore spared only where the box under the pointer is the box the preview was
-/// resolved from *and* still holds the pointer; another item, another box, no box at all
-/// are all read as the pointer having left, which is the reading that cannot leave a
-/// preview on screen for good.
+/// WHY both checks: a failed read (slow shell walk, busy view) still publishes the same item box,
+/// so the preview is kept and the ask retried instead of blinking off/on; an item with no preview
+/// of its own (application, folder) publishes another box or none, so the old preview goes with
+/// it — the published box alone is not enough because a look over a non-previewable item also
+/// publishes a box.
 pub(super) fn read_failure_is_the_same_item(
     hover_box: Option<(i32, i32, i32, i32)>,
     published_box: Option<(i32, i32, i32, i32)>,
@@ -462,22 +458,9 @@ pub(super) fn read_failure_is_the_same_item(
     published_box == Some(hover) && holds
 }
 
-/// Whether a preview may be shown for `path`: the kind of preview it would get,
-/// and whether that kind is switched on in the tray's `Preview Types`
-/// submenu.
-///
-/// The kinds are not worked out here: they are asked of the one table that answers for
-/// every side of the app, so the hook, the loader and the layout cannot disagree about
-/// what a file is (see `formats::routing`). The lists come from the configuration this
-/// already holds rather than from the gates' own lookups, which would take the same lock
-/// again — and nothing in the router reads the configuration itself.
-///
-/// What the file's content says it is comes ahead of all of that, where it disagrees
-/// with the name: a `.docx` whose bytes are an MP4 is a video, and the engine it is
-/// handed to is the one that plays videos (see `content_type`). Both questions are asked
-/// with the one copy of the configuration this gate takes — the content question is handed
-/// the lists rather than taking them itself, which is what makes a second acquisition on this
-/// thread impossible (see `content_type::of`).
+/// Whether `path` may be previewed at all: reads its directory entry
+/// (`formats::head::Facts::read`) and delegates to `is_media_file_with_facts`. `false` when the
+/// entry cannot be read.
 pub(super) fn is_media_file(path: &Path) -> bool {
     match crate::formats::head::Facts::read(path) {
         Some(facts) => is_media_file_with_facts(path, &facts),
@@ -485,9 +468,25 @@ pub(super) fn is_media_file(path: &Path) -> bool {
     }
 }
 
-/// The same question asked of a file whose own entry has already been read: what the file's
-/// content says it is, decided the way it is decided everywhere else (see
-/// `crate::formats::head::Facts`).
+/// Preview gate for a file whose `Facts` were already read (one `Facts::read` serves this and
+/// `normalize_media_path`). ORDER (first match wins):
+/// 1. `!facts.is_file()` -> false;
+/// 2. `config.excludes(path)` -> false;
+/// 3. `formats::routing::is_custom_preview(path, config)` -> true (custom preset claims by
+///    extension and its program resolves, whatever content/lists say);
+/// 4. `content_type::of_with_facts(path, facts, &config)`: `Content::Kind(kind)` ->
+///    `kind.enabled_in(&config)`; `Content::Foreign` -> false (no kind previews it; no engine
+///    starts); `Content::Unknown` -> fall through to the name;
+/// 5. `formats::routing::kind_of(path, &config).is_some_and(|kind| kind.enabled_in(&config))`.
+///
+/// CONTRACT (locking): one `CONFIG` guard is held across steps 2-5 (a poisoned lock -> `false`);
+/// `is_custom_preview`, `of_with_facts` and `kind_of` take `&config` and never lock `CONFIG` (a
+/// non-reentrant `Mutex`; a second lock on this thread would deadlock). `of_with_facts` reuses
+/// `facts`; `kind_of` passes `entry: None` and so re-reads `Facts` (`kind_of_with_facts` is the
+/// no-re-read form).
+///
+/// XREF: the kinds' switches are the tray `Preview Types` rows (`src/config/config/setting_types.rs::PreviewType::enabled_in`);
+/// content override in `src/formats/content_type.rs`.
 pub(super) fn is_media_file_with_facts(path: &Path, facts: &crate::formats::head::Facts) -> bool {
     if !facts.is_file() {
         return false;
@@ -497,17 +496,14 @@ pub(super) fn is_media_file_with_facts(path: &Path, facts: &crate::formats::head
         return false;
     };
 
-    // **The user's global exclusion list outranks everything below** — every kind's list, every
-    // custom preview preset and the file's own bytes: a name it holds is never worth a hover.
+    // INVARIANT: global exclusions outrank presets, content bytes and every kind list.
     if config.excludes(path) {
         return false;
     }
 
-    // **A custom preview is the user's own answer and outranks everything below.** A file a
-    // preset claims is previewed by that preset's program whatever its content says and
-    // whatever list would have claimed the name — so it is a file worth a hover, and the
-    // preset's own extension is the whole of the question (see
-    // `formats::routing::custom_preset_for` and `ui::preview_window::custom_preview`).
+    // INVARIANT: a custom preset claim (extension-only, program must resolve —
+    // `routing::is_custom_preview`, `src/formats/routing.rs::custom_preset_for`) outranks content
+    // and lists; a claimed file is worth a hover regardless of bytes.
     if crate::formats::routing::is_custom_preview(path, &config) {
         return true;
     }
@@ -516,17 +512,15 @@ pub(super) fn is_media_file_with_facts(path: &Path, facts: &crate::formats::head
 
     match content {
         crate::formats::content_type::Content::Kind(kind) => return kind.enabled_in(&config),
-        // A format no kind of this app previews is no preview at all: nothing is shown
-        // and no engine of this app's is started for it.
+        // Content no kind previews (`Content::Foreign`): no preview, no engine.
         crate::formats::content_type::Content::Foreign => return false,
-        // Nothing was recognized, or the content and the name agree: the name decides,
-        // which is what the lists below are for.
+        // `Content::Unknown`: no opinion (no match, content agrees with name, unreadable head);
+        // the name decides below.
         crate::formats::content_type::Content::Unknown => {}
     }
 
-    // The kind is the router's answer and the router's order is the only one — a video first,
-    // then a page, on through the boxes and the documents to the pictures last — so what this
-    // gate admits is what the loader will draw (see `formats::routing`). Every list is asked
-    // of the copy in hand, and the switch the kind is under is the gate that decides it.
+    // The router's claim order is the single source of truth (`formats::routing::kind_of` /
+    // `CLAIMS`), so what this gate admits is what the loader will draw; each kind's own switch
+    // (`PreviewType::enabled_in`) decides last.
     crate::formats::routing::kind_of(path, &config).is_some_and(|kind| kind.enabled_in(&config))
 }

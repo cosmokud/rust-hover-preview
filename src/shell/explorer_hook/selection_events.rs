@@ -1,17 +1,18 @@
-//! The listing's own selection and focus changes, witnessed by Windows instead of guessed
-//! from the key that asked for them.
+//! Listing selection/focus changes witnessed by an out-of-context WinEvent hook instead of
+//! guessed from the key press that asked for them.
 //!
-//! **The keyboard hook counts a navigation key when it is pressed, before Explorer has moved
-//! anything.** A held arrow key repeats, and a pinned tick that reads the selection between a
-//! press and Explorer applying it answers the old file and spends the key's ticket — so the
-//! file the key lands on is never read. This is the other, event-based witness: an
-//! out-of-context `SetWinEventHook` on a thread of its own, turned into one run-wide ticket and
-//! a wake of the Explorer hook. It fires once the shell has applied the change, so what the
-//! woken tick reads is the landed selection.
+//! WHY: the keyboard hook counts a navigation key when pressed
+//! (`src/shell/key_input.rs::note_a_keyboard_navigation_action`), before Explorer has moved
+//! anything. A held arrow key repeats, and a pinned tick that reads the selection between the
+//! press and Explorer applying it answers the old file and spends the key's ticket
+//! (`PinUpdateWatch::selection_witness_due`), so the file the key lands on is never read. This
+//! hook fires once the shell has applied the change: it bumps the run-wide ticket
+//! (`src/app/seam.rs::note_a_listing_selection_event`) and wakes the hook loop
+//! (`src/app/seam.rs::wake_tray`), so the woken tick reads the landed selection.
 //!
-//! **Nothing is polled and nothing is timed**: the hook thread blocks in its message pump
-//! between events, and a run with no pin following a listing pays one lock-free fact per event
-//! and no lookups at all (see `listing_selection_changed`).
+//! INVARIANT: nothing is polled and nothing is timed — the hook thread blocks in `GetMessageW`
+//! between events, and with no pin following a listing `listing_selection_changed` pays one
+//! atomic load (`the_pin_follows_the_listing`) per event and no lookups at all.
 
 use super::*;
 use windows::Win32::Foundation::WPARAM;
@@ -23,11 +24,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_SKIPOWNPROCESS, WM_QUIT,
 };
 
-/// The out-of-context WinEvent hook that witnesses a listing's selection and focus changes, on
-/// a message thread of its own.
+/// Out-of-context WinEvent hook witnessing listing selection/focus changes, on a dedicated
+/// message thread.
 ///
-/// Started with `run_explorer_hook` and dropped with it: `Drop` posts `WM_QUIT` to the thread's
-/// queue and joins it, so the hook is unhooked and the thread never outlives the loop.
+/// Lifetime: started in `run_explorer_hook` and dropped when it returns; `Drop` posts `WM_QUIT`
+/// to the thread queue (only when a non-zero id was published) and joins, so the hook is
+/// unhooked and the thread never outlives the loop.
 pub(super) struct SelectionEventWatch {
     thread_id: u32,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -37,9 +39,9 @@ impl SelectionEventWatch {
     pub(super) fn start() -> Self {
         let (ready, installed) = std::sync::mpsc::channel::<u32>();
         let thread = std::thread::spawn(move || run_selection_event_hook(ready));
-        // The thread publishes its id once the hook is installed and the queue exists, which is
-        // what `Drop` posts its quit message to; a thread that could not install the hook drops
-        // the sender and ends, leaving nothing to post to.
+        // The thread publishes its id only after the hook is installed and its message queue
+        // exists; a thread that could not install the hook drops the sender and exits, leaving
+        // `recv()` with `Err` -> id 0 -> `Drop` posts nothing and only joins.
         let thread_id = installed.recv().unwrap_or(0);
         Self {
             thread_id,
@@ -51,8 +53,8 @@ impl SelectionEventWatch {
 impl Drop for SelectionEventWatch {
     fn drop(&mut self) {
         if self.thread_id != 0 {
-            // Safety: the thread is the watcher's own, and its message queue was made before the
-            // id was published.
+            // SAFETY: `thread_id` is this watcher's own thread, and its message queue was made
+            // before the id was published (`run_selection_event_hook`).
             unsafe {
                 let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
@@ -63,11 +65,11 @@ impl Drop for SelectionEventWatch {
     }
 }
 
-/// The watcher thread's whole body: install the hook, publish the thread's id, pump messages
-/// until the quit arrives, and unhook.
+/// Watcher thread body: install the hook, publish the thread id, pump messages until quit,
+/// unhook on exit.
 fn run_selection_event_hook(ready: std::sync::mpsc::Sender<u32>) {
-    // Safety: an out-of-context hook for the whole desktop's listings, with a callback that reads
-    // atomics and the class of the window the event is about and nothing else.
+    // SAFETY: out-of-context hook over all processes/threads; `listing_selection_changed` reads
+    // only atomics and class names.
     let hook = unsafe {
         SetWinEventHook(
             EVENT_OBJECT_FOCUS,
@@ -84,15 +86,16 @@ fn run_selection_event_hook(ready: std::sync::mpsc::Sender<u32>) {
         return;
     }
 
-    // The thread's queue has to exist before its id is published: `PostThreadMessageW` to a
-    // thread that has not made one fails, and that is the message that ends the loop below.
+    // ORDER: create this thread's message queue (`PeekMessageW(PM_NOREMOVE)`) before publishing
+    // the thread id: `PostThreadMessageW` to a thread with no queue fails, and that is the
+    // `WM_QUIT` that ends the loop below.
     let mut queued = MSG::default();
-    // Safety: asks this thread's own queue to be made and peeks at nothing.
+    // SAFETY: asks this thread's own queue to be created and peeks at nothing.
     let _ = unsafe { PeekMessageW(&mut queued, None, 0, 0, PM_NOREMOVE) };
-    // Safety: asks for this thread's own id and reads nothing.
+    // SAFETY: reads only this thread's own id.
     let thread_id = unsafe { GetCurrentThreadId() };
     if ready.send(thread_id).is_err() {
-        // Safety: unhooks the event hook this thread installed.
+        // SAFETY: unhooks the hook this thread installed.
         unsafe {
             let _ = UnhookWinEvent(hook);
         }
@@ -100,34 +103,35 @@ fn run_selection_event_hook(ready: std::sync::mpsc::Sender<u32>) {
     }
 
     let mut message = MSG::default();
-    // Safety: pumps this thread's own queue, which is where out-of-context events are delivered;
-    // `GetMessageW` blocks between them, so an idle run costs nothing.
+    // SAFETY: pumps this thread's own queue (where out-of-context events are delivered);
+    // `GetMessageW` blocks between events, so an idle run costs nothing.
     loop {
-        // Zero is `WM_QUIT`, and -1 a failure that leaves the message empty: neither is a message
-        // to dispatch, and both end the loop rather than spinning on a failed queue for ever.
+        // 0 = `WM_QUIT`, -1 = failure with an empty message: neither is dispatched; both end the
+        // loop rather than spinning on a failed queue forever.
         if unsafe { GetMessageW(&mut message, None, 0, 0) }.0 <= 0 {
             break;
         }
-        // Safety: dispatches this thread's own message.
+        // SAFETY: dispatches this thread's own message.
         unsafe {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
 
-    // Safety: unhooks the event hook this thread installed before the thread ends.
+    // SAFETY: unhooks the hook this thread installed before the thread exits.
     unsafe {
         let _ = UnhookWinEvent(hook);
     }
 }
 
-/// The WinEvent hook callback: one run-wide ticket and a wake when a listing reports a selection
-/// or focus change after applying input.
+/// WinEvent hook callback: bump the run-wide ticket and wake the hook loop when a listing
+/// reports a selection/focus change after applying input.
 ///
-/// **A run with no pin following a listing pays one atomic load per event and nothing else.**
-/// The class and frame lookups below are syscalls, and they are made only while a pin that
-/// follows the listing is up; a focus move in another program's chrome or in Explorer's own
-/// toolbar and address bar is then refused without touching the woken loop.
+/// INVARIANT: with no pin following a listing (`the_pin_follows_the_listing`) this returns after
+/// one atomic load — the class/frame lookups below are syscalls made only while a pin following
+/// the listing is up. Focus moves in another program's chrome or in Explorer's toolbar/address
+/// bar are refused before touching the woken loop (`is_a_listing_selection_event`,
+/// `a_listing_is_previewed`).
 unsafe extern "system" fn listing_selection_changed(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -145,13 +149,13 @@ unsafe extern "system" fn listing_selection_changed(
     }
 
     let mut class_name = [0u16; 256];
-    // Safety: the class name is this window's and is written into this function's own buffer.
+    // SAFETY: writes this window's class name into this function's own buffer.
     let len = unsafe { GetClassNameW(window, &mut class_name) };
     if len <= 0 || !is_a_listing_selection_event(event, &class_name[..len as usize]) {
         return;
     }
-    // The class names a control, not the program it belongs to: a `SysListView32` in another
-    // program's window is not a listing this app answers for.
+    // A class names a control, not its program: a `SysListView32` in another program's window is
+    // not a listing this app answers for (`a_listing_is_previewed` asks the frame/window).
     if !crate::app::seam::a_listing_is_previewed(window) {
         return;
     }
@@ -160,17 +164,18 @@ unsafe extern "system" fn listing_selection_changed(
     crate::app::seam::wake_tray();
 }
 
-/// Whether a WinEvent is a listing's own selection or focus change: an event in
-/// `EVENT_OBJECT_FOCUS..=EVENT_OBJECT_SELECTIONREMOVE`, raised by a window whose class is one of
-/// the shell's item hosts.
+/// Whether a WinEvent is a listing's own selection/focus change: `event` in
+/// `EVENT_OBJECT_FOCUS..=EVENT_OBJECT_SELECTIONREMOVE` and `class_name` one of the shell's item
+/// hosts.
 ///
-/// **`EVENT_OBJECT_SELECTIONWITHIN` is outside the range on purpose.** It reports a change within
-/// a control that is not a different item picked, and the list's own scrolling can raise it; a
-/// wheel notch is no witness to a pick (see `PinUpdateWatch::selection_witness`). The item hosts
-/// are the windows the shell's rows are drawn in: Explorer's `DirectUIHWND` file view and the
-/// `SHELLDLL_DefView` it stands under, and the `SysListView32` of Everything and Q-Dir's result
-/// lists and any older list view. The frame's chrome — `ToolbarWindow32`, `Edit`, the address
-/// band — is none of them, so a focus move there wakes nothing.
+/// WHY `EVENT_OBJECT_SELECTIONWITHIN` (0x8009) is outside the range: it reports a change within a
+/// control, not a different item picked, and list scrolling can raise it; a wheel notch is not a
+/// pick witness (`PinUpdateWatch::selection_witness`).
+/// Hosts: Explorer's file view `DirectUIHWND` and the `SHELLDLL_DefView` above it, plus
+/// `SysListView32` (Everything, Q-Dir panes, older list views). Frame chrome (`ToolbarWindow32`,
+/// `Edit`, the address band) matches none, so focus there wakes nothing.
+/// CONTRACT: class match is exact length + ASCII case-insensitive
+/// (`starts_with_ascii_ignore_case`); no substring matching.
 pub(super) fn is_a_listing_selection_event(event: u32, class_name: &[u16]) -> bool {
     if !(EVENT_OBJECT_FOCUS..=EVENT_OBJECT_SELECTIONREMOVE).contains(&event) {
         return false;
