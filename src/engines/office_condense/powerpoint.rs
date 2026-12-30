@@ -1,9 +1,15 @@
-//! PowerPoint OOXML packages: keep the first slide and the layout, master, theme and media
-//! it reaches, and drop every other slide.
+//! PowerPoint OOXML (`.pptx`) condensing: keep the first slide plus the layout, master, theme
+//! and media it reaches; drop every other slide and the parts only they reach.
 //!
-//! The cut is exact because a presentation lists its slides in `ppt/presentation.xml`: the
-//! first `<p:sldId>` of `<p:sldIdLst>` is the slide a hover shows, so the rest of the list
-//! and the parts reachable only from the dropped slides go with it.
+//! WHY exact: `ppt/presentation.xml` lists slides in `<p:sldIdLst>`; the first element child
+//! named `sldId` is the slide a hover shows (`condense_presentation_xml` splices the list to
+//! that one element), and the relationship closure keeps only what the remaining parts
+//! reference. CONTRACT: `prune_pptx` returns `true` only when `opc::finish_package` wrote
+//! `target`; `false` on any failure (malformed zip/XML/rels, missing
+//! `ppt/presentation.xml` or `sldIdLst`/`sldId`, self-closing `sldIdLst`, no kept main
+//! `slide` relationship, a slide/layout XML part over `XML_PART_CAP`, or budget overrun), so
+//! `src/engines/office_condense/mod.rs::prepare_for_hover` falls back to the original deck.
+//! Element tag names are matched by local name throughout (namespace prefixes not checked).
 
 use super::opc::{
     close_tag_start, finish_package, internal_target, open_tag_end, referenced_ids_of_xml,
@@ -13,7 +19,9 @@ use roxmltree::Document;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-/// Keep the first slide of a `.pptx` package in a condensed package at `target`.
+/// Condense the `.pptx` at `source` into `target`.
+/// CONTRACT: `true` only when the condensed package was written (`opc::finish_package`);
+/// `false` leaves `target` unwritten (`opc::write_package` removes its temp file on failure).
 pub(crate) fn prune_pptx(source: &Path, target: &Path) -> bool {
     prune_pptx_inner(source, target).is_some()
 }
@@ -34,6 +42,8 @@ fn prune_pptx_inner(source: &Path, target: &Path) -> Option<()> {
         condensed_xml.into_bytes(),
     );
 
+    // Presentation-level auxiliary parts kept whenever present, independent of the main
+    // relationship list.
     for name in [
         "ppt/presProps.xml",
         "ppt/viewProps.xml",
@@ -44,6 +54,11 @@ fn prune_pptx_inner(source: &Path, target: &Path) -> Option<()> {
         }
     }
 
+    // Main presentation relationships: external rels survive only when referenced by the
+    // condensed `presentation.xml`; internal rels survive when referenced, auxiliary
+    // (`is_presentation_auxiliary`), or pointing at a part already in `kept` (the by-name aux
+    // parts above); missing targets are dropped. CONTRACT: at least one kept main relationship
+    // must have local kind `slide`, else the deck is refused (`None`).
     let main_rels_name = rels_path_for("ppt/presentation.xml")?;
     let had_main_rels = package.has(&main_rels_name);
     let main_rels = relationships_for(&mut package, "ppt/presentation.xml")?;
@@ -83,10 +98,17 @@ fn prune_pptx_inner(source: &Path, target: &Path) -> Option<()> {
         kept.insert(main_rels_name);
     }
 
-    // Follow relationships from kept parts. A slide keeps its layout and the media or
-    // charts it actually references; notes and comments are dropped. A layout keeps its
-    // master and what it references. A master keeps its whole relationship list so every
-    // layout it owns stays reachable.
+    // Relationship closure from kept parts.
+    // CONTRACT: a slide or layout part is parsed and keeps external rels only when their id is
+    // referenced in its XML (`referenced_ids_of_xml`), and internal rels only when referenced,
+    // structural (`slideLayout` for a slide, `slideMaster` for a layout), or `themeOverride` —
+    // so notes/comments slides (not referenced from slide XML) are dropped. Every other kept
+    // part (master, theme, chart, media, ...) keeps every external rel and every internal
+    // target that exists in the package; a master keeps its whole relationship list so every
+    // layout it owns stays reachable. Missing targets are skipped. Each popped part's rels part
+    // is rewritten into `modified` and added to `kept` even when unchanged or empty; malformed
+    // rels, malformed slide/layout XML, or a slide/layout XML part over `XML_PART_CAP` fails the
+    // whole prune (`?`).
     while let Some(part) = queue.pop_front() {
         if !package.has(&part) {
             continue;
@@ -153,15 +175,19 @@ fn prune_pptx_inner(source: &Path, target: &Path) -> Option<()> {
     finish_package(&mut package, &mut kept, &mut modified, target)
 }
 
-/// Add a part to the kept set and queue it for its relationship closure.
+/// Add `part` to `kept` and queue it for its relationship closure; a part already in `kept`
+/// is not queued again, which keeps cyclic relationship walks finite.
 fn include_part(part: &str, kept: &mut HashSet<String>, queue: &mut VecDeque<String>) {
     if kept.insert(part.to_owned()) {
         queue.push_back(part.to_owned());
     }
 }
 
-/// Whether a presentation relationship names a master, theme or presentation-level property
-/// part that a first-slide copy keeps even when the slide XML does not reference its id.
+/// Whether a main `ppt/presentation.xml` relationship kind (local name after the last `/`) is
+/// a presentation-level auxiliary kept even when the condensed XML does not reference its id:
+/// `slideMaster`, `notesMaster`, `handoutMaster`, `theme`, `themeOverride`, `presProps`,
+/// `viewProps`, `tableStyles`, or any resolved `target` under `ppt/theme/`. `target` is the
+/// resolved package part name, not the raw `Target`.
 fn is_presentation_auxiliary(kind: &str, target: &str) -> bool {
     let kind = kind.rsplit('/').next().unwrap_or(kind);
     matches!(
@@ -185,7 +211,14 @@ fn is_layout_part(part: &str) -> bool {
     part.starts_with("ppt/slideLayouts/") && part.ends_with(".xml")
 }
 
-/// Rewrite `ppt/presentation.xml` to list only its first slide.
+/// Rewrite `ppt/presentation.xml` to keep only the first element child named `sldId` of the
+/// first element named `sldIdLst`.
+/// CONTRACT: output = bytes up to `sldIdLst`'s opening-tag end + `\n` + the original first
+/// `sldId` slice + `\n` + bytes from `sldIdLst`'s closing tag to EOF; whitespace/other children
+/// between `sldIdLst`'s open tag and the first `sldId` are dropped, as are all later children.
+/// `None` when the XML does not parse, `sldIdLst` or an element `sldId` child is missing,
+/// `sldIdLst` is self-closing (`close_tag_start`), a tag scan fails, or the first `sldId` range
+/// falls outside the `sldIdLst` inner bounds. The kept `sldId` is copied verbatim.
 fn condense_presentation_xml(xml: &str) -> Option<String> {
     let document = Document::parse(xml).ok()?;
     let slide_list = document

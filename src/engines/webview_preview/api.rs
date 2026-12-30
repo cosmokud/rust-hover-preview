@@ -18,25 +18,24 @@ use crate::formats::text_formats;
 use crate::readers::svg_preview;
 use crate::CONFIG;
 
-/// The window class the engine's window is made from. It exists to refuse activation, and
-/// the refusal is a default rather than a fixed answer: a document and a specimen never
-/// take the keyboard away from what the pointer is over, and a page that runs is the one
-/// thing a browser is brought here for — so a window of this class asks whether it is
-/// holding a page before it says no (see `mouse_activate_answers`).
+/// Window class of the engine's host window; registered with
+/// `src/engines/webview_preview/environment.rs::window_proc`.
+/// CONTRACT: `WM_MOUSEACTIVATE` is answered by `mouse_activate_answers(RUNNING_DOCUMENT)`:
+/// a running page may activate on click, a looked-at document/specimen stays `MA_NOACTIVATE`.
 pub(super) const WEBVIEW_CLASS: PCWSTR = w!("RustHoverPreviewWebView");
 
-/// The browser arguments this app passes. The first answers for no host at all, so
-/// nothing a document links to is fetched from anywhere (see `create_environment`); the
-/// second keeps a scrollbar out of a preview if a document is ever a pixel larger than
-/// the window it was given; the third bounds the browser's disk cache at 32 MiB so a
-/// long-lived warm engine does not grow its profile folder without limit. Each is quoted
-/// where it holds a space because the browser's command line is a command line.
+/// WebView2 browser arguments for this engine (`Host::create` ->
+/// `src/engines/webview_host.rs::create_environment_and_new_browsers`; an elevated run
+/// appends `--no-sandbox` in `create_environment`).
+/// CONTRACT: `--host-resolver-rules="MAP * ~NOTFOUND"` maps every host to not-found (links a
+/// page keeps fetch nothing); `--hide-scrollbars`; `--disk-cache-size=33554432` caps the
+/// profile disk cache at 32 MiB. Quoted values keep the space-bearing argument intact.
 pub(super) const BROWSER_ARGUMENTS: &str =
     "--host-resolver-rules=\"MAP * ~NOTFOUND\" --hide-scrollbars --disk-cache-size=33554432";
 
-/// What one engine cost to begin and to point at a document, in milliseconds. It is
-/// kept for the same reason the other probes exist: "the preview is slow" is answered
-/// by a number, and this is the module the number belongs to.
+/// Engine startup and navigation costs recorded for probes.
+/// UNIT: milliseconds; `environment_ms` and `controller_ms` from `Host::create`,
+/// `navigate_ms` from `Host::show`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Timings {
     pub(crate) environment_ms: u64,
@@ -44,100 +43,88 @@ pub(crate) struct Timings {
     pub(crate) navigate_ms: u64,
 }
 
+/// Latest `Timings` written by the engine thread; test probes read it via `last_timings`.
 pub(super) static LAST_TIMINGS: Lazy<Mutex<Timings>> = Lazy::new(|| Mutex::new(Timings::default()));
 
-/// Whether the runtime is on this machine, answered once: the check reads the version
-/// of the installed runtime, and that does not change while the app runs.
+/// Installed WebView2 runtime version, resolved once by `runtime_version`.
+/// CONTRACT: `Some(version)` iff the runtime is installed; `is_available` and `can_draw`
+/// read it.
 static RUNTIME: Lazy<Option<String>> = Lazy::new(runtime_version);
 
-/// Whether the engine's window is on screen. The preview loop reads this to know when
-/// to take its own window down, so it is an atomic rather than a message.
-///
-/// **The atomic is the seam's**, read here and in the tray out of one word: the other thing that asks it
-/// is the hook's stalled-preview sweep, which must not end a browser that is drawing a document the user
-/// is reading, and the browser is a process of the viewer's on the far side of the split (see
-/// `crate::app::seam::ENGINE_SHOWING`).
+/// Whether the engine window is on screen; alias of the seam's cross-process fact
+/// `crate::app::seam::ENGINE_SHOWING`.
+/// WHY seam fact: the browser/window live in the viewer process while the tray reads the
+/// bool for the Explorer hook's stalled-preview sweep
+/// (`src/shell/explorer_hook/probe_trace.rs::end_engines_of_a_stalled_preview` via
+/// `is_showing`) and `src/app/updates.rs::the_app_is_idle_with`. Written by `publish` (and
+/// `hide` via `publish(None)`) and the test stand-ins; the engine thread also reads it
+/// directly (5 ms poll while showing; idle reaping skipped while showing).
 pub(super) use crate::app::seam::ENGINE_SHOWING as SHOWING;
 
-/// Whether the document the engine's window is showing right now is one that runs, and so may
-/// take the pointer and the keyboard: the window is made `WS_EX_NOACTIVATE` and refuses
-/// activation for `WM_MOUSEACTIVATE`, which is right for a document that is only looked at and
-/// wrong for a page whose own scripts are reading keys and whose own pointer is dragging it
-/// about, so both of those answers are about what the window is holding rather than about the
-/// window.
-///
-/// It is a fact about the document on screen, kept by the thread that puts the window up, and
-/// read by the window procedure, which is that thread's own — an atomic rather than a
-/// message because the two are the same thread at different moments, and because a window
-/// procedure that had to ask the engine's lock to answer a click would be a click answered
-/// late. Nothing is set when the window comes down: a window that is not on screen cannot be
-/// clicked into, so the next document to be put up is what sets it again.
+/// Whether the shown document is a running page (HTML handed to the browser as a page), and
+/// so may activate: set to `page_runs(path)` by `Host::show` on the engine thread.
+/// Read by `window_proc` (`WM_MOUSEACTIVATE` -> `mouse_activate_answers`) and
+/// `the_shown_page_runs`; atomic because the latter is read from paint and a pin's band check
+/// without the engine lock. Not cleared on hide/close (`the_shown_page_runs` ANDs with
+/// `SHOWING`); the next `Host::show` overwrites it.
 pub(super) static RUNNING_DOCUMENT: AtomicBool = AtomicBool::new(false);
 
-/// Where the engine's window is while it is on screen, in screen coordinates: the box
-/// the document was last handed over in. Kept as a rectangle rather than as the window
-/// handle, because a rectangle is what the preview loop asks about a preview.
+/// Engine window box while on screen, screen coordinates `(left, top, right, bottom)` px;
+/// `None` when nothing is shown. Written by `publish`/`publish_rect` (`Host::place`), read by
+/// `screen_rect`.
 static SHOWING_RECT: Lazy<Mutex<Option<ScreenRect>>> = Lazy::new(|| Mutex::new(None));
 
-/// A rectangle in screen coordinates, as the preview loop asks about one.
+/// Screen-space rectangle `(left, top, right, bottom)` in pixels.
 type ScreenRect = (i32, i32, i32, i32);
 
-/// The engine's thread, once one has been started.
+/// Engine command sender and thread handle once started (`pages::show` starts it and
+/// `pages::close_the_engine` takes it on shutdown/release); `None` before the first show or
+/// after a dead sender.
 pub(super) static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
 
-/// Where the engine is asked to put its window, in screen coordinates.
+/// Engine window box in screen pixels: `x`/`y` top-left, `width`/`height`.
 pub(crate) use crate::engines::webview_host::Area;
 
-/// The document the preview loop wants drawn, as the one thing that is wanted: the file,
-/// the backdrop its page is written for, the box the wait has ended up in, and the
-/// generation this want was made under.
-///
-/// What this is for is a pointer that crosses a folder of documents or specimens: every
-/// file it settles on is one the loop asks for, one after another, and an engine that
-/// draws one document at a time and can be a tenth of a second about it would otherwise
-/// draw each of them in turn — showing a file the hand has already left before the one it
-/// is on, for as long as the hand keeps moving.
-///
-/// One cell rather than a queue, so what the engine takes up is the newest file rather than
-/// the oldest — the rule `PLACED` and `PLACE_ASKED` follow for a box rather than a document.
-/// A want is a generation of its own only where the *document* is another one: a box that
-/// moved while the same document was being navigated to is the same want, and counting it as
-/// another would throw away the navigation it is waiting for (see `show`).
+/// Newest document the preview loop wants drawn: one cell (not a queue) holding path,
+/// backdrop, box and generation. Every `src/engines/webview_preview/pages.rs::show`
+/// replaces it; the engine thread takes only the newest, so a pointer crossing a folder
+/// skips intermediate files.
+/// INVARIANT: `pages::show` reuses a generation only when path and background both match the
+/// held want; a changed backdrop is a new generation and a new navigation. A moved box for
+/// the same document updates `Wanted::area` in place (`pages::wanted_here`).
+/// GOTCHA: background is part of the want identity, not only the path.
 pub(super) static WANTED: Lazy<Mutex<Option<Wanted>>> = Lazy::new(|| Mutex::new(None));
 
-/// The generation of the newest want. Every request carries the generation it was made
-/// under, and one that is not this is not carried out — which is the question the engine's
-/// thread asks of a navigation that is still running, in the middle of pumping a browser's
-/// messages and unable to take a lock the loop may be holding.
+/// Generation of the newest want (`0` before any show), bumped by a new document/backdrop in
+/// `pages::show`, by `pages::hide` and by `pages::close_the_engine`.
+/// CONTRACT: `is_wanted(generation)` is an atomic load; `Command::Show` and
+/// `src/engines/webview_preview/host.rs::wait_for_navigation` drop/supersede a stale
+/// generation. Must stay lock-free because the engine thread polls it while pumping browser
+/// messages.
 pub(super) static WANTED_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// The box a document the engine is *holding* is to be moved to, published under one cell
-/// rather than a queue (see `WANTED`).
-///
-/// A drag is many placements and only the place the hand let go at is worth putting up. This
-/// is what a placement is made of, and it is deliberately not a want: a want names a document
-/// and is replaced only by another document, while this is the same document in another box.
-/// Publishing a new one here therefore *replaces* what was there, which is the whole of the
-/// coalescing — kept apart from `WANTED` because a document that has landed keeps its want
-/// and a box is asked for far more often than a document is (see `place`, `ask_place`).
+/// Newest box for a document the engine is already holding (pin drag/resize/maximize): one
+/// cell replaced by each `pages::ask_place`, so only the latest box is carried out. Separate
+/// from `WANTED`: a want names a document + backdrop and survives box moves; this is the same
+/// document in another box and is published far more often.
+/// `pages::place`/`ask_place` publish it; `take_placement` hands it to `Host::place`.
 pub(super) static PLACED: Lazy<Mutex<Option<Placement>>> = Lazy::new(|| Mutex::new(None));
 
-/// Whether a placement has been asked of the engine's thread and not yet taken up, so that a
-/// drag which outruns the engine leaves one placement owed rather than a queue of them.
-///
-/// The engine's thread takes one command per pass, and a document that animates is a browser
-/// already busy compositing — so a queue of placements is a queue it can never drain. What
-/// falls behind is not the box but the whole browser: the window stops following the hand,
-/// and then the engine stops answering altogether, which is the same answer as one that hung
-/// (see `NAVIGATION_TIMEOUT`). One outstanding placement is the bound, and the cell above is
-/// what makes satisfying it cheap: the ask that finds one already outstanding publishes a
-/// newer box and returns, and that newer box is what the outstanding one is answered with.
+/// Bound on outstanding placements: `true` while one `Command::Place` is queued or being
+/// served. `pages::ask_place` publishes the box into `PLACED` first, then swaps this to `true`
+/// and returns if it was already set, keeping at most one placement command in flight during
+/// a drag.
+/// GOTCHA: must be cleared whenever the outstanding box is taken (`take_placement`), dropped
+/// (`drop_placement`) or its send fails (`pages::ask_place`); left `true` it freezes all later
+/// placements. One command per pass and an animating page's busy compositor are why a queue
+/// would back up into a hung engine (`src/engines/webview_preview/host.rs::NAVIGATION_TIMEOUT`,
+/// `Host::is_hung`).
 pub(super) static PLACE_ASKED: AtomicBool = AtomicBool::new(false);
 
-/// A box a document the engine is holding is to be moved to, with the two facts it is
-/// published under: the file it is for, so a box left behind by a document the preview has
-/// moved on from is not carried out, and the backdrop, which is the page's own as well as the
-/// controller's and so can make a placement a page to write again (see `Host::needs_page`).
+/// One box for a held document to move to: `path` must match both the held document and the
+/// current want (`src/engines/webview_preview/engine.rs::carry_out_placement`), `area` is the
+/// new box, and a `background` differing from `Host.current` turns it into a page rewrite via
+/// `Host::show` rather than a move via `Host::place` (`Host::needs_page`).
 #[derive(Clone)]
 pub(super) struct Placement {
     pub(super) path: PathBuf,
@@ -145,23 +132,21 @@ pub(super) struct Placement {
     pub(super) area: Area,
 }
 
-/// The newest placement asked for, taken back for the engine's thread to carry out, and the
-/// flag that says one is owed released — the two are taken together because a placement left
-/// owed with nothing behind it is a window that would never move again.
+/// Take the newest `Placement` for the engine thread and release `PLACE_ASKED`. Both happen
+/// together because a placement flag left owed with no box behind it freezes moves (see
+/// `PLACE_ASKED`).
+/// ORDER: clear `PLACE_ASKED` before reading `PLACED`, so a concurrent `ask_place` that
+/// publishes after the clear re-arms the flag and sends its own `Command::Place`.
 pub(super) fn take_placement() -> Option<Placement> {
     PLACE_ASKED.store(false, Ordering::Release);
 
     PLACED.lock().ok().and_then(|mut placed| placed.take())
 }
 
-/// Throw a published placement away without carrying it out, and give back the flag that says
-/// one is owed.
-///
-/// This is what a hide and a shutdown both do: the window the box was for is off screen or
-/// gone, so the box belongs to nothing, and leaving it would have it applied to the next
-/// document put up rather than dropped. The flag goes back for the same reason it is given
-/// back when a send fails — a flag left owed is a window that stops following the hand for
-/// the rest of the run.
+/// Discard a published placement and release `PLACE_ASKED`. Called by `Host::hide` (window
+/// off screen), `engine_thread` start (fresh engine thread), `pages::close_the_engine`
+/// (shutdown/release) and tests. Without it a stale box could be applied to a later window,
+/// and a stuck `true` flag would freeze later placements.
 pub(super) fn drop_placement() {
     PLACE_ASKED.store(false, Ordering::Release);
 
@@ -170,21 +155,22 @@ pub(super) fn drop_placement() {
     }
 }
 
-/// The engine thread's id, once it is running: what a want published while that thread is
-/// parked on `GetMessage` is posted to, so that the wait a navigation is in the middle of
-/// ends the moment what is wanted is not what it is waiting for.
+/// Engine thread id (`GetCurrentThreadId`), stored on start and cleared to `0` on exit.
+/// `wake_engine_thread` posts `ENGINE_WAKE` to it (`PostThreadMessageW`) to break a
+/// `GetMessageW` wait in `src/engines/webview_host.rs::pump_until` during navigation/suspend.
 pub(super) static ENGINE_THREAD: AtomicU32 = AtomicU32::new(0);
 
-/// What a wakeup to the engine's thread is: a message the window procedure ignores, whose
-/// whole job is to bring `GetMessage` back so a wait can look at what is wanted now.
+/// Thread-directed wake message (`WM_APP`) posted by `wake_engine_thread`. It has no window:
+/// `pump_until`'s `GetMessageW`/`DispatchMessageW` consumes it as a no-op and the wait's
+/// probe re-runs.
 const ENGINE_WAKE: u32 = WM_APP;
 
-/// Wake the engine's thread if it is waiting on something.
-///
-/// A want published while that thread is parked on `GetMessage` would otherwise be noticed
-/// only when the browser happened to say something — which, for a navigation that never
-/// lands, is never. A post is not lost by the thread being between two messages: it waits
-/// in the queue and brings the next `GetMessage` back at once.
+/// Post `ENGINE_WAKE` to the engine thread if it has one; no-op while `ENGINE_THREAD == 0`.
+/// Needed when a want is published or hidden while the thread is blocked in a navigation wait
+/// (`wait_for_navigation` -> `pump_until` in `GetMessageW`): `is_wanted` is only rechecked
+/// when that wait wakes. The post queues, so it is not lost if the thread is between messages.
+/// GOTCHA: `PostThreadMessageW` wakes only the `GetMessageW` pump, not the `Engine` channel
+/// `recv` the thread sleeps in when idle; callers send a `Command` for that.
 pub(super) fn wake_engine_thread() {
     let thread = ENGINE_THREAD.load(Ordering::Acquire);
 
@@ -195,36 +181,33 @@ pub(super) fn wake_engine_thread() {
     }
 }
 
-/// The document the engine's window is showing, when one is: the file a landed navigation
-/// was for, kept until the window comes down.
+/// File of the document the engine window is showing (`Some` after `Host::show` lands,
+/// cleared by `Host::hide`/`Drop` via `publish(None)`), kept until the window comes down.
 ///
-/// The preview loop reads it to tell its own document landing from another hover's. A
-/// document that lands is what a wait ends on, and a wait is for one file: a page that
-/// arrives for a hover the loop has already left would otherwise take down the wait it is
-/// in the middle of and put a file the pointer has left on screen — see
-/// `preview_window`'s handover.
+/// The preview loop's tick hides its own hover window (when not pinned) whenever
+/// `showing_path()` is `Some`, but ends a pending hover wait only when the shown path equals
+/// the pending hover's path (`src/ui/preview_window/event_loop.rs`). Without that check a
+/// page landing for an already left hover ended the current wait and put the old file on
+/// screen.
 static SHOWN: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
 
-/// The engine's window handle, while it has one: what a hit test needs to know whether the
-/// pointer is on a document's preview, which is a preview of this app's in every way but
-/// the window it is drawn in.
-///
-/// The handle is the seam's word, written here where it moves and read by the tray's own hit tests and
-/// by the key hook's stand-down: a copy kept here would be `0` in a run whose previews are drawn in
-/// another process (see `crate::app::seam::ENGINE_HWND`).
+/// Alias of the seam's cross-process `crate::app::seam::ENGINE_HWND` (raw HWND as `isize`,
+/// `0` when none). Written by `Host::create`/`close`/`Drop` in `host.rs`; read via
+/// `showing_hwnd`.
+/// WHY seam fact: the window belongs to the browser/viewer process; a local copy would read
+/// `0` in the tray (key hook compares it in
+/// `src/shell/explorer_hook/window_state.rs::engine_owns_the_keyboard`; hit tests in
+/// `src/ui/preview_window/pin_drag.rs::engine_window_is_at`).
 pub(super) use crate::app::seam::ENGINE_HWND as HOST_HWND;
 
-/// The process the engine's pages are drawn by, while it is running: the browser the host
-/// started, which is the one process that owns every window a document is drawn in.
-///
-/// A hit test needs it because the window it finds under the pointer is not the host's: a page
-/// is drawn by the browser's windows, which are the browser's to create however the host is
-/// placed. `IsChild` answers for a window that is still the host's in the tree; the process
-/// answers for one that is not, and a pid the host wrote down is only ever this app's engine.
+/// Browser process id owned by the engine's host (`0` when no host); the first pid from
+/// `create_environment_and_new_browsers` in `Host::create`, cleared in `Host::close`/`Drop`.
+/// Read via `browser_pid` by `src/ui/preview_window/pin_drag.rs::engine_window_is_at`: a page
+/// window that is neither `HOST_HWND` nor a child of it still belongs to the page when its
+/// process is this pid (`the_engines_window`).
 pub(super) static BROWSER_PID: AtomicU32 = AtomicU32::new(0);
 
-/// The document the loop wants drawn, as the engine's thread takes it up: the want and the
-/// generation it was made under, or nothing when nothing is wanted.
+/// One want as stored in `WANTED`: generation, document path, backdrop and box at publication.
 #[derive(Clone)]
 pub(super) struct Wanted {
     pub(super) generation: u64,
@@ -233,19 +216,18 @@ pub(super) struct Wanted {
     pub(super) area: Area,
 }
 
-/// What is wanted this moment, for the engine's thread to take up.
+/// Snapshot of `WANTED` (clone); `None` when no want is published or the lock is poisoned.
 pub(super) fn wanted() -> Option<Wanted> {
     WANTED.lock().ok().and_then(|wanted| wanted.clone())
 }
 
-/// Whether what was asked for under `generation` is still what is wanted.
+/// Whether `generation` is still the newest want (`WANTED_GENERATION` load, Acquire).
 pub(super) fn is_wanted(generation: u64) -> bool {
     WANTED_GENERATION.load(Ordering::Acquire) == generation
 }
 
-/// The box the newest want for `generation` asks for, when that is still the newest want:
-/// where a navigation that has just landed puts its window, since a pointer that moved
-/// while the document was being drawn has moved the preview with it.
+/// Area of `WANTED` when its generation is still `generation`; used after a navigation lands
+/// (`Host::show`) so the window goes to the latest box for that want, not the initial one.
 pub(super) fn wanted_area(generation: u64) -> Option<Area> {
     WANTED
         .lock()
@@ -259,15 +241,18 @@ pub(super) fn wanted_area(generation: u64) -> Option<Area> {
         .map(|(_, area)| area)
 }
 
-/// The version of the WebView2 runtime on this machine, or nothing when it is not
-/// installed — which is what decides whether an SVG document can be previewed at all.
+/// Installed WebView2 runtime version string from
+/// `GetAvailableCoreWebView2BrowserVersionString`, or `None` when the runtime is not
+/// installed (or the string conversion fails). Cached by `RUNTIME`.
+/// CONTRACT: a successful call may return a null version pointer (runtime absent); the
+/// `CoTaskMem` buffer is freed on every success path, null included.
 pub(crate) fn runtime_version() -> Option<String> {
     unsafe {
         let mut version = PWSTR::null();
         GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version).ok()?;
 
-        // A null string is a runtime that is not installed, and the buffer is freed either
-        // way: it is allocated with `CoTaskMem` on this thread and does not outlive this call.
+        // A null string means the runtime is not installed; the `CoTaskMem` buffer is freed
+        // even when null (`CoTaskMemFree(NULL)` is a no-op).
         let text = if version.is_null() {
             None
         } else {
@@ -279,37 +264,37 @@ pub(crate) fn runtime_version() -> Option<String> {
     }
 }
 
-/// Whether a document can be handed to the engine at all.
+/// Whether the WebView2 runtime is installed (cached `RUNTIME` is `Some`).
 pub(crate) fn is_available() -> bool {
     RUNTIME.is_some()
 }
 
-/// Whether the engine has a window on screen.
+/// Whether the engine window is on screen (`SHOWING` load, Acquire).
 pub(crate) fn is_showing() -> bool {
     SHOWING.load(Ordering::Acquire)
 }
 
-/// Whether the page on screen is one that runs, and so one the user works in: a pin's band is a hole for
-/// it and the pin's own claim on the pixel for everything else (see `RUNNING_DOCUMENT`).
-///
-/// Asked as one question and answered by two atomics, because the caller is a paint that must not take
-/// the engine's or the configuration's lock to know it.
+/// Whether the shown document is a running page: `SHOWING && RUNNING_DOCUMENT`.
+/// Read by paint (`src/ui/preview_window/paint.rs::a_pages_band_is_hit_testable`) and
+/// `src/ui/preview_window/pin_lifecycle.rs::a_running_page_holds_the_band`. The paint caller
+/// must not take the engine/config lock, hence two atomics.
 pub(crate) fn the_shown_page_runs() -> bool {
     SHOWING.load(Ordering::Acquire) && RUNNING_DOCUMENT.load(Ordering::Acquire)
 }
 
-/// Stand that answer in for a test whose subject is the band a page that runs keeps and the pin a page it
-/// carries is: no engine is begun for either (see `the_shown_page_runs`). `false` is the answer for a
-/// machine with nothing on screen, which is what a test leaves behind it.
+/// Test-only stand-in for `the_shown_page_runs`: sets `SHOWING` and `RUNNING_DOCUMENT` to
+/// `runs`. Used by pin-band tests in
+/// `src/ui/preview_window/tests/pin_bubble_space.rs`; callers leave `false` behind.
 #[cfg(test)]
 pub(crate) fn stand_the_shown_page_in(runs: bool) {
     SHOWING.store(runs, Ordering::Release);
     RUNNING_DOCUMENT.store(runs, Ordering::Release);
 }
 
-/// Stand the document the engine's window is showing — and whether it is showing one at all — in for a test
-/// whose subject is a file the engine has published or has not (see `showing_path` and `is_showing`). `None`
-/// is the answer for a machine with no page on screen, which is what a test leaves behind it.
+/// Test-only stand-in for `showing_path` + `is_showing`: sets `SHOWN` to `path` and `SHOWING`
+/// to `path.is_some()` without an engine. Used by
+/// `src/ui/preview_window/tests/pin_page_raised.rs`; `None` is the no-page state callers leave
+/// behind.
 #[cfg(test)]
 pub(crate) fn stand_the_shown_document_in(path: Option<&Path>) {
     if let Ok(mut shown) = SHOWN.lock() {
@@ -318,45 +303,45 @@ pub(crate) fn stand_the_shown_document_in(path: Option<&Path>) {
     SHOWING.store(path.is_some(), Ordering::Release);
 }
 
-/// Where the engine's window is, when it has one on screen: the box the document was
-/// last handed over in, in screen coordinates.
-///
-/// The preview loop reads it for the reason it reads its own window's rectangle: a
-/// preview that is under the parked pointer is one a keyboard hover placed there, and a
-/// document the engine draws is a preview of this app's even though the window is not.
+/// Engine window box in screen px `(left, top, right, bottom)` when on screen, else `None`
+/// (`SHOWING_RECT`).
+/// Read by `src/ui/preview_window/requests.rs::preview_screen_rect` (published each tick as
+/// `PREVIEW_SCREEN_RECT` for the hook's pointer hold): an engine-drawn document has its own
+/// window rather than this app's hover window.
 pub(crate) fn screen_rect() -> Option<ScreenRect> {
     SHOWING_RECT.lock().ok().and_then(|rect| *rect)
 }
 
-/// The document the engine's window is showing, when it is showing one: the file the page
-/// that landed was written for.
-///
-/// The preview loop asks this to tell its own document from another hover's: a page that
-/// arrives is what a wait ends on, and a wait is for one file — one that lands for a hover
-/// the loop has left is not a wait that has ended (see `SHOWN`).
+/// File the engine window is currently showing (`SHOWN` clone), or `None` when nothing is
+/// shown or the lock is poisoned.
+/// Read by the preview loop to match a landing to its pending hover
+/// (`src/ui/preview_window/event_loop.rs`), by
+/// `src/ui/preview_window/pin_lifecycle.rs::the_pins_page_is_on_the_screen`, by
+/// `src/ui/preview_window/pin_drag.rs`, and for the loop's `ENGINE_PAGE_RUNS` publication.
 pub(crate) fn showing_path() -> Option<PathBuf> {
     SHOWN.lock().ok().and_then(|shown| shown.clone())
 }
 
-/// The window the engine draws in, when it has one: the handle a hit test compares against
-/// the window under the pointer, so that a document the engine draws is touched the way
-/// this app's own preview is — the window is the engine's, and the preview is this app's.
-/// The process the engine's pages are drawn by, or zero while the engine has none: what a hit
-/// test asks about a window the host's tree does not answer for (see `BROWSER_PID`).
+/// Browser process id of the engine's host, or `0` when no host is running (`BROWSER_PID`).
+/// Read by `src/ui/preview_window/pin_drag.rs::engine_window_is_at` for browser-owned windows
+/// outside the host's HWND tree.
 pub(crate) fn browser_pid() -> u32 {
     BROWSER_PID.load(Ordering::Acquire)
 }
 
+/// Engine host window handle as raw `isize`, or `0` when none (`HOST_HWND`).
+/// Hit tests compare it with the window under the pointer and its children
+/// (`src/ui/preview_window/pin_drag.rs::engine_window_is_at`).
 pub(crate) fn showing_hwnd() -> isize {
     HOST_HWND.load(Ordering::Acquire)
 }
 
-/// Say what the engine's window is showing and where it is, or that it is showing nothing
-/// and is nowhere: the three things the preview loop asks a preview about, published together
-/// because they are one fact and are read together (see `is_showing`, `showing_path`,
-/// `screen_rect`).
-///
-/// Nothing is published as the window comes down, which is what `hide` is for.
+/// Publish the shown document and its box (`Some((path, area))`) or nothing (`None`): writes
+/// `SHOWN`, `SHOWING` and `SHOWING_RECT` (`publish_rect`). `Host::hide`/`Drop` call
+/// `publish(None)` as the window comes down.
+/// ORDER: `SHOWN` -> `SHOWING` -> rect; `None` clears in the same order.
+/// GOTCHA: the three are not one atomic word; `is_showing` is the gate and `showing_path`/
+/// `screen_rect` are read separately.
 pub(super) fn publish(shown: Option<(PathBuf, Area)>) {
     if let Ok(mut path) = SHOWN.lock() {
         *path = shown.as_ref().map(|(path, _)| path.clone());
@@ -367,16 +352,17 @@ pub(super) fn publish(shown: Option<(PathBuf, Area)>) {
     publish_rect(shown.map(|(_, area)| area));
 }
 
-/// Say where the engine's window is — or that it is nowhere — for `screen_rect` to answer
-/// with. The one half of `publish` a window being *moved* is also owed.
+/// Publish only the window box (`None` clears it): `SHOWING_RECT` =
+/// `(x, y, x + width, y + height)`. Called by `publish` and by `Host::place` after a move
+/// (`SHOWN`/`SHOWING` stay).
 pub(super) fn publish_rect(area: Option<Area>) {
     if let Ok(mut rect) = SHOWING_RECT.lock() {
         *rect = area.map(|area| (area.x, area.y, area.x + area.width, area.y + area.height));
     }
 }
 
-/// What the engine cost last time it was asked for a document. Read by the probe: it
-/// is the number that says whether the engine is worth keeping warm at all.
+/// Last recorded `Timings` (copy), or `Timings::default()` if the lock is poisoned.
+/// Test-only probe accessor (`src/engines/webview_preview/tests.rs::webview_probe`).
 #[cfg(test)]
 pub(crate) fn last_timings() -> Timings {
     LAST_TIMINGS
@@ -385,57 +371,41 @@ pub(crate) fn last_timings() -> Timings {
         .unwrap_or_default()
 }
 
-/// Whether a file is one the engine draws: the runtime is on the machine, the file is a
-/// document or a font, and the engine is not in one of its own bad spells.
-///
-/// A page of HTML is the third of those, and only while `render_html` asks for it — which is
-/// what `page_runs` answers. A machine with no runtime answers no for all three alike, which
-/// is what leaves such a file its text preview (see `load_media_of_kind`).
+/// Whether `path` is a file the engine draws right now: `can_draw()` (runtime installed and
+/// not in failure standdown) && (SVG document || font file || `page_runs`).
+/// CONTRACT: HTML counts only while `render_html` is on (`page_runs`). With no runtime or in
+/// standdown `draws` is false for all three; HTML then falls to the text preview in
+/// `src/ui/preview_window/load_dispatch.rs::load_media_of_kind`, while SVG/font render nothing
+/// (`src/ui/preview_window/engine_render.rs::engine_kind_of`).
 pub(crate) fn draws(path: &Path) -> bool {
     can_draw()
         && (svg_preview::is_svg_file(path) || font_formats::is_font_file(path) || page_runs(path))
 }
 
-/// Whether `path` is a page this app hands to the browser as a page rather than as an image,
-/// and runs the code in it.
-///
-/// It is the one kind of document that is given to a browser whole: a document with a size of
-/// its own and a specimen of a font are both pictures, and a picture in a browser is never
-/// anything but a picture — no code in it, no pointer of its own, nothing outside itself. A
-/// page of HTML has none of that as a picture, and a page that draws itself with WebGL, or
-/// lays itself out from a script, is a page that nothing but a run can show at all: run with
-/// the page withheld and it comes up blank. So the script is given here and nowhere else, and
-/// it is given to this one kind because it is the one kind this app ever opens in a browser's
-/// hands rather than in a frame of its own making — the wrapper is a file of this run's
-/// profile folder and the document is another file, so nothing a document runs can reach the
-/// page that framed it.
-///
-/// The two names are the two the text lists already claim, read through the same helper they
-/// are read by, and the switch is `render_html`: the same file is a page of text without it,
-/// so the name alone does not make a page run — it is the tray, or `config.ini`, that says a
-/// page of HTML is drawn at all, and a preview that is not being drawn has no engine to run
-/// anything in. The question is about the document's kind and the switch, not about the
-/// machine: whether a browser is here to draw it is `can_draw`, which is deliberately not
-/// folded in, because the answer a caller wants here is the rule and not whether it can be
-/// carried out.
+/// Whether `path` is an HTML page the engine runs as a page (scripts enabled, wrapper iframe)
+/// rather than drawing as an image: `renders_html() && text_formats::is_html_extension(path)`.
+/// CONTRACT: only `htm`/`html` (case-insensitive, `src/formats/text_formats.rs::is_html_extension`)
+/// and only while `render_html` is on; no runtime/machine check (`can_draw`/`draws` own that).
+/// WHY run: a scripted/WebGL page is blank without scripts; `pages::html_page` wraps it in an
+/// own-origin iframe with `allow-same-origin allow-scripts` and no top navigation, and
+/// `Host::navigate` calls `environment::set_scripts(webview, page_runs(path))` before
+/// navigating. The wrapper is a separate file from the document, so pages are separate
+/// origins and the document cannot reach the wrapper.
 pub(crate) fn page_runs(path: &Path) -> bool {
     page_runs_under(renders_html(), path)
 }
 
-/// The same question as `page_runs`, with the switch handed in rather than read.
-///
-/// The two names a page goes by and the switch that says a page is drawn at all are two
-/// separate questions, and only one of them is about a name: which names count is a matter
-/// of the text lists, and can be asked — and answered — of any file at any time. The switch
-/// belongs to the tray, or to `config.ini`, and is kept behind this app's one configuration
-/// lock, so handing it in is what lets the part of the rule that is about a name be asked
-/// without the configuration at all. A test that took the lock to ask it would be waiting on
-/// the lock it is already holding.
+/// Name+switch half of `page_runs`: `renders_html && is_html_extension(path)`.
+/// WHY argument: lets the name rule be asked without `CONFIG`'s lock (`renders_html`), so a
+/// test or caller already holding `CONFIG` cannot deadlock on it
+/// (`src/engines/webview_preview/tests.rs`).
 pub(super) fn page_runs_under(renders_html: bool, path: &Path) -> bool {
     renders_html && text_formats::is_html_extension(path)
 }
 
-/// Whether the configuration asks for a page of HTML to be drawn rather than its markup.
+/// Whether `render_html` asks for HTML pages to run as pages rather than as text markup
+/// (`src/config/config/app_config.rs::AppConfig::render_html`, default `false`); false on a
+/// poisoned `CONFIG` lock.
 pub(super) fn renders_html() -> bool {
     CONFIG
         .lock()
@@ -443,67 +413,57 @@ pub(super) fn renders_html() -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the engine still owes `path`: a want published for it that has not been
-/// superseded, and the engine not in one of its own bad spells.
-///
-/// A *want* is what is owed rather than what is drawn, and the two are different for as
-/// long as a browser takes to come up: `showing_hwnd` is zero until the host exists, so a
-/// document that was asked for a moment ago is one the engine owes and has no window for
-/// yet (see `is_behind`, which is the question a pinned preview asks).
+/// Whether the engine still owes `path`: not in failure standdown (`is_failing`) and
+/// `WANTED.path == path`.
+/// CONTRACT: owed is the want, not the drawn page; `showing_hwnd()` can still be 0 while the
+/// browser starts (`is_behind` checks both).
 pub(super) fn owed(path: &Path) -> bool {
     !is_failing() && wanted().is_some_and(|wanted| wanted.path == path)
 }
 
-/// Whether the engine still stands behind this document: the window it draws in exists —
-/// up, or hidden because the pin that shows it is a bubble — or the document is still on
-/// its way and no failure has stood the engine down.
-///
-/// It is what a pinned window asks to know whether the thing it is a window onto is still
-/// there, and the window alone is not the answer: a browser being begun has no window yet,
-/// and reading that as "gone" closed a pin the moment it was shown a document the engine
-/// had to start one for.
+/// Whether the engine still stands behind `path`: not in failure standdown and either the
+/// host window exists (`showing_hwnd != 0`, even hidden) or `owed(path)`.
+/// Read by `src/ui/preview_window/pin_lifecycle.rs::pin_media_is_alive` for `EngineSvg`/
+/// `EngineFont`: a browser still starting has no window yet, so a window-only check would
+/// close the pin on its first document.
 pub(crate) fn is_behind(path: &Path) -> bool {
     !is_failing() && (showing_hwnd() != 0 || owed(path))
 }
 
-/// Whether the engine can draw anything at all.
-///
-/// The runtime is what draws a document or a specimen, so a machine without it — or one the
-/// engine has stood down on — has neither: this is the question the layout asks before it
-/// measures one, and answering no is what keeps a hover from opening a box that nothing
-/// would be drawn into.
+/// Whether the engine can draw anything at all: runtime installed (`is_available`) and not
+/// in `ENGINE_RETRY_AFTER` failure standdown (`!is_failing`).
+/// Read by layout (`src/ui/preview_window/dimensions.rs`) before measuring SVG/font boxes;
+/// false means no box and no hover for them.
 pub(crate) fn can_draw() -> bool {
     is_available() && !is_failing()
 }
 
-/// How long the engine is left alone after it has failed to come up.
-///
-/// The reason it can fail is a folder, not the document: one user data folder is one
-/// browser at a time, and a browser left behind by an earlier run — one whose app was
-/// ended before it could take its browser with it — holds it until it goes. What that
-/// must not cost is more than it has to: an engine that cannot be had draws no document
-/// at all, so for this long afterwards an SVG hover opens nothing, and the engine is
-/// asked again once the window has passed.
+/// How long a failed engine start stands the engine down: `is_failing()` is true for this
+/// long after `note_failure` (60 s) unless `note_engine_up` clears the stamp first.
+/// WHY: `Host::create` can fail (window creation, environment, controller retries within
+/// `HOST_CREATION_TIMEOUT`, `CoreWebView2`); without a cooldown every hover would retry the
+/// same failing start. While failing, `draws`/`can_draw` answer false (HTML stays text).
 const ENGINE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// When the engine last failed to come up.
+/// Instant of the last `note_failure` (cleared by `note_engine_up`); `is_failing` compares
+/// `elapsed() < ENGINE_RETRY_AFTER`.
 static ENGINE_FAILED_AT: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
 
-/// Whether the preview loop has not yet been told that the engine has something to
-/// answer for.
+/// One-shot failure signal for the preview loop (`take_failure_notice` swaps it false).
+/// Set by `note_failure` (engine stood down) and `note_document_failed` (single document
+/// failed); sticky until consumed.
 static FAILURE_NOTICE: AtomicBool = AtomicBool::new(false);
 
-/// Whether the engine has failed since this was last asked.
-///
-/// One signal for the two ways it can: an engine that could not be started at all, which
-/// stands it down for a while, and one that could not put a document up, which costs
-/// that hover and nothing else. What the preview loop does with either is the same,
-/// because this app draws no document itself: the wait a hover was given goes, rather
-/// than staying a spinner over nothing.
+/// Take and clear the failure notice (`FAILURE_NOTICE` swap, AcqRel): true if `note_failure`
+/// or `note_document_failed` ran since the last take.
+/// Read once per tick in `src/ui/preview_window/event_loop.rs`: ends the hover wait (this app
+/// draws no document itself) or closes a pin whose engine kind is not showing.
 pub(crate) fn take_failure_notice() -> bool {
     FAILURE_NOTICE.swap(false, Ordering::AcqRel)
 }
 
+/// True while `ENGINE_FAILED_AT` is within `ENGINE_RETRY_AFTER`; false when clear or the lock
+/// is poisoned.
 fn is_failing() -> bool {
     ENGINE_FAILED_AT
         .lock()
@@ -512,13 +472,9 @@ fn is_failing() -> bool {
         .is_some_and(|failed| failed.elapsed() < ENGINE_RETRY_AFTER)
 }
 
-/// The engine could not be started at all: the runtime is on the machine, but no browser
-/// could be had for it, which is the profile folder being held by one that is not this
-/// app's.
-///
-/// It stands the engine down for `ENGINE_RETRY_AFTER` — no document is handed over in
-/// that window, because every one of them would fail the same way — and tells the
-/// preview loop, whose hover has nothing left to wait for.
+/// Record that the engine could not be started (`Host::create` returned `None`): stamps
+/// `ENGINE_FAILED_AT = now`, standing the engine down for `ENGINE_RETRY_AFTER`, and sets
+/// `FAILURE_NOTICE` so the preview loop ends the waiting hover.
 pub(super) fn note_failure() {
     if let Ok(mut failed) = ENGINE_FAILED_AT.lock() {
         *failed = Some(Instant::now());
@@ -527,16 +483,16 @@ pub(super) fn note_failure() {
     FAILURE_NOTICE.store(true, Ordering::Release);
 }
 
-/// One document could not be put up: its page could not be written, or the engine did
-/// not arrive at it.
-///
-/// The engine itself is fine, so this is not a failure to stand down for — the next
-/// document is drawn as this one was meant to be. What it costs is the hover that was
-/// waiting on it, and the notice is what takes that wait down.
+/// Record one document failure without standing the engine down: sets `FAILURE_NOTICE`.
+/// Called from `Host::show` (`Arrival::Failed`/`TimedOut`) and `pages::show` failure paths
+/// (not drawable, poisoned `WANTED`/`ENGINE` lock, dead sender); `TimedOut` also marks the
+/// host hung, which the engine thread closes. The next document still tries the engine.
 pub(super) fn note_document_failed() {
     FAILURE_NOTICE.store(true, Ordering::Release);
 }
 
+/// Clear the engine failure standdown: a host was created (`engine.rs` after `Host::create`
+/// returned `Some`). Does not touch `FAILURE_NOTICE`.
 pub(super) fn note_engine_up() {
     if let Ok(mut failed) = ENGINE_FAILED_AT.lock() {
         *failed = None;

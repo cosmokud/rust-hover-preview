@@ -1,11 +1,14 @@
-//! Reading and writing the Open Packaging Conventions (OPC) container that OOXML documents
-//! are: a zip holding XML parts, their relationship parts and the content-types table.
+//! Open Packaging Conventions (OPC) container reader/writer for OOXML packages: a zip
+//! holding XML parts, their `.rels` relationship parts and the `[Content_Types].xml` table.
 //!
-//! A condensed package is built from the parts of the original and nothing else: XML parts
-//! that are kept unchanged are streamed from the original zip into the new one, and only
-//! the handful of parts whose contents change (the main document, relationship parts and
-//! the content-types table) are edited. Only entries the kept content reaches are copied;
-//! the rest of a large package is never decompressed.
+//! A condensed package is built from parts of the original and nothing else: unchanged parts
+//! (media, theme/style XML, auxiliary parts) are streamed from the original zip into the new
+//! one as `OutputPart::Copy`, and only parts whose contents change (the main document, kept
+//! relationship parts, `[Content_Types].xml`) are rewritten as `OutputPart::Bytes`. Only
+//! entries the kept set reaches are copied; the rest of a large package is never decompressed.
+//! CONTRACT: fallible helpers return `None` on malformed XML/rels, missing required parts, or
+//! input over the caps below; a family pruner that hits `None` returns `false` so
+//! `src/engines/office_condense/mod.rs::prepare_for_hover` falls back to the original file.
 
 use crate::config::config::decode_budget_bytes;
 use roxmltree::{Document, Node};
@@ -16,31 +19,37 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-/// The most entries a package may hold before this reader gives up on it as a zip bomb or
-/// a container too large to walk for one hover.
+/// Maximum number of zip members `Package::open` accepts (`archive.len() > MAX_ENTRIES` ->
+/// `None`), blocking zip bombs and containers too large to walk for one hover.
 const MAX_ENTRIES: usize = 50_000;
-/// The largest XML part this module will parse or edit. Document, sheet and relationship
-/// parts of a first-pages copy are far below this; a part past it is one whose pages are
-/// not small enough to make a useful condensed copy from.
+/// Largest XML part this module reads or parses; `Package::read_bytes` refuses a declared or
+/// actual size above `cap`. UNIT: bytes (64 MiB).
 pub(crate) const XML_PART_CAP: u64 = 64 * 1024 * 1024;
 
-/// The largest number of uncompressed bytes a condensed package may carry. It is bounded by
-/// the configured decode budget and by a ceiling of this module's own, so a first-page copy
-/// whose kept media happens to be a large video does not become a second copy of the file.
+/// Ceiling on `package_budget()`. UNIT: uncompressed bytes (128 MiB); caps the configured
+/// decode budget so a first-page copy whose kept media is a large video cannot become a
+/// second copy of the file.
 const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// The bytes a condensed package may write, keeping a package's kept content within both
-/// the app's decode budget and this module's own ceiling.
+/// Uncompressed-byte budget a condensed package may write: `decode_budget_bytes()` (read from
+/// `CONFIG` per call, `src/config/config/defaults.rs::decode_budget_bytes`) capped by
+/// `MAX_PACKAGE_BYTES`. Used by `write_package` (declared sizes before writing, actual bytes
+/// while streaming) and by `src/engines/office_condense/legacy_doc.rs` (media and package
+/// write budgets).
 pub(crate) fn package_budget() -> u64 {
     decode_budget_bytes().min(MAX_PACKAGE_BYTES)
 }
 
-/// What a package member's own bytes looked like when the archive was opened.
+/// Declared uncompressed size of one zip member, from the central directory when the package
+/// opens (`ZipFile::size`); used for budget pre-checks and to cap copy reads. Actual bytes are
+/// checked separately on read (`Package::read_bytes`, `write_package`).
 struct Member {
     size: u64,
 }
 
-/// An OOXML package opened for reading a few parts at a time.
+/// OOXML package opened for lazy part reads; `indices` and `members` map validated part names
+/// to zip entry index and declared size. No member data is read until `read_bytes` or
+/// `write_package`.
 pub(crate) struct Package {
     archive: ZipArchive<File>,
     indices: HashMap<String, usize>,
@@ -48,9 +57,11 @@ pub(crate) struct Package {
 }
 
 impl Package {
-    /// Open the package at `path`, reading only its zip directory. A container with no
-    /// central directory, duplicate member names or an implausible number of members is
-    /// refused rather than guessed at.
+    /// Open the package at `path`, reading only its zip directory (no member data
+    /// decompressed).
+    /// CONTRACT: `None` on unreadable/not-a-zip file, more than `MAX_ENTRIES` members, any
+    /// member name failing `valid_part_name` (empty, leading `/`, backslash, or an empty/`.`/`..`
+    /// segment), or a duplicate member name.
     pub(crate) fn open(path: &Path) -> Option<Self> {
         let file = File::open(path).ok()?;
         let mut archive = ZipArchive::new(file).ok()?;
@@ -77,18 +88,21 @@ impl Package {
         })
     }
 
-    /// Whether the package holds a member with this exact name.
+    /// Whether the package holds a member with this exact (case-sensitive) name.
     pub(crate) fn has(&self, name: &str) -> bool {
         self.indices.contains_key(name)
     }
 
-    /// The declared uncompressed size of a member, if the package holds it.
+    /// Declared uncompressed size of `name` from the central directory, `None` if the package
+    /// does not hold it. UNIT: bytes.
     pub(crate) fn size(&self, name: &str) -> Option<u64> {
         self.members.get(name).map(|member| member.size)
     }
 
-    /// A member's uncompressed bytes, read only when its declared size fits `cap` and the
-    /// bytes actually read fit it as well.
+    /// A member's uncompressed bytes.
+    /// CONTRACT: `None` if absent, declared size (`Member::size` or entry size) exceeds `cap`,
+    /// a read error occurs, or actual bytes read exceed `cap` (reads at most `cap + 1` bytes
+    /// to detect overflow). UNIT: `cap` in uncompressed bytes.
     pub(crate) fn read_bytes(&mut self, name: &str, cap: u64) -> Option<Vec<u8>> {
         let index = *self.indices.get(name)?;
         if self
@@ -110,7 +124,8 @@ impl Package {
         (bytes.len() as u64 <= cap).then_some(bytes)
     }
 
-    /// A member's bytes as UTF-8 XML text, with a UTF-8 byte-order mark removed.
+    /// A member's bytes as UTF-8 XML text with one leading UTF-8 BOM (`U+FEFF`) stripped.
+    /// CONTRACT: `None` on `read_bytes` failure or invalid UTF-8.
     pub(crate) fn read_string(&mut self, name: &str, cap: u64) -> Option<String> {
         let bytes = self.read_bytes(name, cap)?;
         let text = String::from_utf8(bytes).ok()?;
@@ -122,8 +137,8 @@ impl Package {
     }
 }
 
-/// One part of the condensed package: new bytes to write, or a member to copy from the
-/// original package under its own name.
+/// One part of the condensed package: rewritten `Bytes` written from memory, or `Copy` streamed
+/// unchanged from the original zip under the same member name.
 pub(crate) enum OutputPart {
     Bytes { name: String, bytes: Vec<u8> },
     Copy { name: String },
@@ -148,9 +163,16 @@ impl OutputPart {
     }
 }
 
-/// Write `parts` into a zip at `target`, streaming copied members without holding them in
-/// memory. A partial file left by an error is removed and the finished file is moved into
-/// place under its own name only after the zip is complete.
+/// Write `parts` into a zip at `target`, streaming `OutputPart::Copy` members through the
+/// original archive without buffering them.
+/// ORDER: pre-checks the declared-size total against `package_budget()` before creating the
+/// temp file; validates each part name (`valid_part_name`) and re-enforces the budget while
+/// writing to `target.with_extension("writing")`; renames to `target` only after
+/// `ZipWriter::finish()` succeeds; removes the temp file on any failure, leaving an existing
+/// `target` untouched.
+/// CONTRACT: `None` if a part name fails `valid_part_name`, a `Copy` name is absent from the
+/// package, declared sizes or actual written bytes exceed the budget (actual `Copy` bytes
+/// are capped at `min(declared, remaining budget)`), or any zip I/O fails.
 pub(crate) fn write_package(
     package: &mut Package,
     target: &Path,
@@ -218,8 +240,9 @@ pub(crate) fn write_package(
     result
 }
 
-/// A part name a zip may carry and this module will write: relative, forward-slash
-/// separated, with no empty, `.` or `..` segment and no backslash.
+/// Whether `name` is a zip part name this module accepts and writes: non-empty, not starting
+/// with `/`, no backslash, and every `/`-separated segment non-empty and not `.` or `..` (so
+/// directory entries ending in `/` and double slashes are rejected).
 fn valid_part_name(name: &str) -> bool {
     if name.is_empty() || name.starts_with('/') || name.contains('\\') {
         return false;
@@ -228,8 +251,9 @@ fn valid_part_name(name: &str) -> bool {
         .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
-/// The relationship part that belongs to `part`: `_rels/.rels` for the package root and
-/// `<dir>/_rels/<file>.rels` for any other part.
+/// Relationship part path for `part`: `_rels/.rels` for the package root (`""`), else
+/// `<dir>/_rels/<file>.rels` (root-level parts -> `_rels/<file>.rels`).
+/// CONTRACT: `None` only when the derived path fails `valid_part_name`.
 pub(crate) fn rels_path_for(part: &str) -> Option<String> {
     if part.is_empty() {
         return Some("_rels/.rels".to_owned());
@@ -246,8 +270,12 @@ pub(crate) fn rels_path_for(part: &str) -> Option<String> {
     valid_part_name(&rels).then_some(rels)
 }
 
-/// The package path a relationship's `Target` names, resolved against `part`'s folder.
-/// External targets and paths that would leave the package answer `None`.
+/// Resolve a relationship `Target` against `part`'s folder into a package-relative part name.
+/// CONTRACT: a leading `/` makes `target` package-root absolute; otherwise `part`'s folder
+/// segments are prepended (none for a root-level `part`); `""` and `.` segments are dropped;
+/// `..` pops one segment and yields `None` if that would leave the package; `None` for an
+/// empty target, a backslash in `target`, or a result with no segments. Does NOT check
+/// `Relationship.external` (callers go through `internal_target`) or that the part exists.
 pub(crate) fn resolve_target(part: &str, target: &str) -> Option<String> {
     if target.is_empty() || target.contains('\\') {
         return None;
@@ -274,7 +302,9 @@ pub(crate) fn resolve_target(part: &str, target: &str) -> Option<String> {
     (!segments.is_empty()).then(|| segments.join("/"))
 }
 
-/// One relationship in a `.rels` part.
+/// One `<Relationship>` entry of a `.rels` part: `id` (`Id`), `kind` (`Type` URI), `target`
+/// (raw `Target` string, unresolved), `external` (`TargetMode` equals `External` ignoring
+/// ASCII case).
 pub(crate) struct Relationship {
     pub(crate) id: String,
     pub(crate) kind: String,
@@ -282,8 +312,11 @@ pub(crate) struct Relationship {
     pub(crate) external: bool,
 }
 
-/// Parse a relationship part. A part that is not valid XML or lacks its `Relationship`
-/// elements is refused rather than treated as an empty list.
+/// Parse a `.rels` part into its relationships.
+/// CONTRACT: `None` on malformed XML, a root element whose local name is not `Relationships`,
+/// or any `Relationship` child missing `Id`/`Type`/`Target`. Local names only (namespace
+/// ignored); non-`Relationship` element children are skipped; `TargetMode="External"` matches
+/// ASCII case-insensitively; a root with zero `Relationship` children returns `Some(vec![])`.
 pub(crate) fn parse_relationships(xml: &str) -> Option<Vec<Relationship>> {
     let document = Document::parse(xml).ok()?;
     let root = document.root_element();
@@ -311,7 +344,11 @@ pub(crate) fn parse_relationships(xml: &str) -> Option<Vec<Relationship>> {
     Some(relationships)
 }
 
-/// Write a relationship part from `relationships`.
+/// Serialize `relationships` as a `.rels` part: XML declaration plus a `Relationships` root
+/// in the package relationships namespace, one self-closing `Relationship` per entry with
+/// `Id`/`Type`/`Target` escaped by `escape_xml`, and `TargetMode="External"` only when
+/// `external` is set (any other original TargetMode is lost on rewrite). No newlines between
+/// elements or at EOF.
 pub(crate) fn write_relationships(relationships: &[Relationship]) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
@@ -335,7 +372,9 @@ pub(crate) fn write_relationships(relationships: &[Relationship]) -> String {
 }
 
 /// Read and parse the relationship part belonging to `part` (`""` for the package root).
-/// A package part with no relationship part is an empty list; a malformed one is `None`.
+/// CONTRACT: a package with no relationship part for `part` yields `Some(vec![])`; `None`
+/// when `rels_path_for` fails, the part is unreadable, over `XML_PART_CAP` or invalid UTF-8,
+/// or `parse_relationships` refuses it.
 pub(crate) fn relationships_for(package: &mut Package, part: &str) -> Option<Vec<Relationship>> {
     let name = rels_path_for(part)?;
     if !package.has(&name) {
@@ -345,8 +384,9 @@ pub(crate) fn relationships_for(package: &mut Package, part: &str) -> Option<Vec
     parse_relationships(&xml)
 }
 
-/// The relationship ids referenced by the XML element (or any descendant attribute in the
-/// officeDocument relationships namespace).
+/// Relationship ids referenced by `node` and its descendants: values of every attribute whose
+/// namespace URI contains `relationships` (e.g. `r:id`, `r:embed`, `r:link`), inserted
+/// verbatim with no target or existence validation.
 pub(crate) fn referenced_relationship_ids(node: Node) -> HashSet<String> {
     let mut ids = HashSet::new();
     for descendant in node.descendants() {
@@ -362,8 +402,9 @@ pub(crate) fn referenced_relationship_ids(node: Node) -> HashSet<String> {
     ids
 }
 
-/// A relationship id's target part name for `relationships`, if it is internal and stays
-/// inside the package.
+/// Package part name `relationship` points to, resolved against `part`; `None` for an external
+/// relationship or a target `resolve_target` rejects/escapes the package. Does not check that
+/// the target part exists in the package (callers call `Package::has`).
 pub(crate) fn internal_target(part: &str, relationship: &Relationship) -> Option<String> {
     if relationship.external {
         return None;
@@ -371,8 +412,14 @@ pub(crate) fn internal_target(part: &str, relationship: &Relationship) -> Option
     resolve_target(part, &relationship.target)
 }
 
-/// Rewrite `[Content_Types].xml` so its overrides name only parts in `kept`. The default
-/// extension declarations are kept as they are; an override for a dropped part is removed.
+/// Rewrite `[Content_Types].xml`, re-emitting only its `Default` and `Override` element
+/// children: every `Default` is kept as-is, an `Override` only when
+/// `PartName.trim_start_matches('/')` is in `kept` (original `PartName` spelling kept, all
+/// values escaped by `escape_xml`). Output is freshly serialized (original formatting and
+/// prefixes are not preserved).
+/// CONTRACT: `None` on malformed XML, root local name != `Types`, or a `Default`/`Override`
+/// missing `Extension`/`ContentType` or `PartName`/`ContentType` (even one that would have
+/// been filtered out); other element children are dropped.
 pub(crate) fn content_types_with_only(xml: &str, kept: &HashSet<String>) -> Option<String> {
     let document = Document::parse(xml).ok()?;
     let root = document.root_element();
@@ -413,15 +460,16 @@ pub(crate) fn content_types_with_only(xml: &str, kept: &HashSet<String>) -> Opti
     Some(out)
 }
 
-/// The relationship ids referenced by the XML document's attributes (relationship namespace
-/// attributes such as `r:id`, `r:embed` and `r:link`).
+/// Parse `xml` and return `referenced_relationship_ids` of its root element; `None` on
+/// malformed XML.
 pub(crate) fn referenced_ids_of_xml(xml: &str) -> Option<HashSet<String>> {
     let document = Document::parse(xml).ok()?;
     Some(referenced_relationship_ids(document.root_element()))
 }
 
-/// Where the opening tag of `element` ends (just past its `>`), respecting quoted
-/// attributes so a `>` inside an attribute value is not taken for the tag end.
+/// Byte index just past the `>` ending `element`'s opening tag (or the `/>` of a self-closing
+/// tag), scanned from `element.range().start`; tracks quotes (`"` or `'`) so a `>` inside an
+/// attribute value does not end the tag. `None` if no `>` is found.
 pub(crate) fn open_tag_end(xml: &str, element: Node) -> Option<usize> {
     let start = element.range().start;
     let bytes = xml.as_bytes();
@@ -446,8 +494,11 @@ pub(crate) fn open_tag_end(xml: &str, element: Node) -> Option<usize> {
     None
 }
 
-/// Where the closing tag of `element` starts, or `None` for a self-closing element. The
-/// tag name is read verbatim (prefix included) so a prefixed document is spliced faithfully.
+/// Byte index of the `<` starting `element`'s closing tag: `rfind` of `</<name>` (the name
+/// read verbatim from the opening tag, prefix included) inside `element.range()`.
+/// CONTRACT: `None` for a self-closing opening tag, an unterminated opening tag
+/// (`open_tag_end`), or a range with no `</<name>` (prefix match only; the byte after the name
+/// is not checked).
 pub(crate) fn close_tag_start(xml: &str, element: Node) -> Option<usize> {
     let start = element.range().start;
     let open_end = open_tag_end(xml, element)?;
@@ -465,9 +516,16 @@ pub(crate) fn close_tag_start(xml: &str, element: Node) -> Option<usize> {
         .map(|offset| start + offset)
 }
 
-/// Write the package once the kept parts and modified XML parts are known: root
-/// relationships and document properties are filtered against the kept set, content types
-/// are rewritten to name only parts that remain, and the zip is written under `target`.
+/// Assemble and write the condensed package from the kept part set and the rewritten parts.
+/// ORDER: (1) `_rels/.rels` is required (`None` if absent/malformed); external root
+/// relationships are kept unconditionally, internal ones only when their target is in `kept`
+/// or is a `docProps/*` part that exists and is <= 1 MiB (promoted into `kept`); the rewritten
+/// root rels are always stored in `modified` and `kept`. (2) `[Content_Types].xml` is required
+/// and rewritten via `content_types_with_only` against `kept`. (3) Parts are emitted with
+/// `[Content_Types].xml` first, then remaining `kept` names sorted: a name in `modified` is
+/// written as `Bytes`, otherwise a member present in the package is written as `Copy`; kept
+/// names that are neither modified nor present are silently skipped.
+/// CONTRACT: `None` on missing/malformed required parts or when `write_package` fails.
 pub(crate) fn finish_package(
     package: &mut Package,
     kept: &mut HashSet<String>,
@@ -543,7 +601,8 @@ pub(crate) fn finish_package(
     write_package(package, target, parts)
 }
 
-/// XML text escaping for an attribute or element content.
+/// Escape XML text for attribute values and element content: `&`, `<`, `>`, `"`, `'` become
+/// `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` (both quote styles always escaped).
 pub(crate) fn escape_xml(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {

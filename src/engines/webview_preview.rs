@@ -1,46 +1,45 @@
-//! Drawing a document — or a font specimen — in the browser engine that is already on the
-//! machine.
+//! WebView2-backed preview engine for SVG documents, font specimens, and HTML pages when
+//! `render_html` is on.
 //!
-//! Every document this app previews is drawn here — still, gzipped or animated: this app
-//! rasterizes none of them, so what a document needs is the WebView2 runtime Windows 11
-//! ships with, which is Chromium, and which is the only complete implementation of SVG
-//! that is on the machine without installing anything. A machine without the runtime has
-//! no SVG preview at all, which is the answer a file that will not decode gets.
+//! No SVG, font, or HTML page is rasterized by this app: the engine draws them with the WebView2
+//! runtime Windows 11 ships (Chromium), the only complete SVG implementation available without
+//! installing anything. A machine without the runtime has `is_available`/`can_draw` false and no
+//! SVG/font/HTML preview (`api::draws`).
 //!
-//! A font is drawn by the same engine for the same reason, and it is one of the two kinds
-//! this app draws rather than rasterizes: the five formats a font goes by are one container
-//! or another around the same outlines, and the browser reads all of them. What the page
-//! carries for one is a specimen — the font's own name and the lines its character map
-//! covers, worked out on this side by `font_preview` — and a collection is answered with the
-//! face the setting names written out as a font of its own, because no page can name a face
-//! inside one.
+//! Fonts: all five formats (`otf,ttc,ttf,woff,woff2`) are containers around outlines the browser
+//! reads directly. The page is a specimen built from `src/readers/font_preview.rs` tables (font
+//! name + character-map sample lines, `font_preview::probe_face`). A collection (`.ttc`) cannot
+//! have a face named from a page, so the face selected by `config.ttc_face` is extracted to a
+//! standalone font by `font_preview::browser_source`, and that file is what the page loads.
 //!
-//! What lives here is the engine and the window it draws in, not the preview loop: the
-//! loop measures the document for the layout, hands it over with the box the layout came
-//! out with, and this answers with a window of its own. That window is its own because
-//! the preview window is a layered one, and a layered window has no window tree to put a
-//! child in — the same shape as the video path, where the player's own window is the
-//! preview.
+//! Layout loop vs engine: the preview loop measures the document and publishes a want with the
+//! layout's screen box (`pages::show`, `pages::wanted_here`, `pages::place`); the engine thread
+//! owns a separate top-level `WS_POPUP` host window and navigates it. The window is separate
+//! because the preview surface is a layered (`WS_EX_LAYERED`) window that cannot host a browser
+//! child — same shape as hosted video players.
 //!
-//! One engine is kept warm between documents and let go after `webview_idle`, which is the
-//! AFK timer until the user gives it a time of its own: beginning one costs a browser start,
-//! and pointing a warm one at
-//! another file costs a few milliseconds, so what a hover pays for a second document is
-//! nothing worth measuring — and what a hover pays for the *first* one is a browser
-//! start, which is what the waiting spinner is shown for. What is let go of is the
-//! engine and not the thread that holds it, which stays parked on its channel for the
-//! run and begins a new engine for the next document: a thread that ended with its
-//! browser would leave every document after the first idle timeout with nobody to draw
-//! it, which is no preview for the rest of the run. An app left alone has no browser
-//! process and one thread asleep — and the settings it is given are the app's own rules
-//! rather than a browser's: a document is drawn and not run, and nothing about it is a
-//! way out of the preview. A page of HTML is the one exception to that, and the exception
-//! is deliberate rather than a leak: it is handed to the browser as a page rather than as an
-//! image, a page that draws itself is nothing without a run, and what a run is given stops
-//! at everything that is a way out of the frame it is in (see `html_page`, `page_runs`).
+//! TTL: one engine and thread are kept warm between documents. The browser (`Host`) is let go after
+//! `AppConfig::webview_idle` (tray `WebView2 TTL`; default `EngineIdle::Away` = run away or browser
+//! idle reaching `afk_timer_seconds`; `Seconds(n)`; `Indefinite`), never while the window is
+//! showing (`engine.rs::engine_thread`). Cold start creates the WebView2 environment/controller
+//! (hover shows its waiting spinner); a warm navigate costs milliseconds. Idle expiry drops only
+//! the `Host`/browser: the engine thread stays parked on its command channel for the run and starts
+//! a new host for the next document (a thread that exited with its browser would leave no drawer
+//! for the rest of the run). `pages::release` (resume from sleep) and `pages::shutdown` end the
+//! thread too.
 //!
-//! What is kept between documents is the browser, not the work it was doing, and
-//! `Host::hide`/`Host::wake` are what stop and start it (see `suspend`).
+//! Rules the browser runs under: `api::BROWSER_ARGUMENTS` includes
+//! `--host-resolver-rules="MAP * ~NOTFOUND"` (nothing remote is fetched), `--hide-scrollbars`, and
+//! a 32 MiB disk-cache cap. SVG (`pages::frame_page`) and font specimen (`pages::font_page`) pages
+//! are non-scripted (`environment::set_scripts(..., page_runs(path))` is false for both). HTML is
+//! the one deliberate exception: with `render_html` on (`api::page_runs`), `pages::html_page`
+//! frames the file in `<iframe sandbox="allow-same-origin allow-scripts">` and scripts run (no top
+//! navigation, popups, or forms), because a self-drawing page is a blank frame without a run.
+//!
+//! Between documents the browser is kept but suspended: `host::Host::hide` hides the window then
+//! calls `Host::suspend` (`TrySuspend` + low memory target); `host::Host::wake` restores the memory
+//! target and resumes. `api::page_runs` / `api::the_shown_page_runs` decide whether the on-screen
+//! page is interactive (a running page holds its band; SVG and fonts never do).
 
 mod api;
 mod engine;
@@ -60,8 +59,8 @@ pub(crate) use pages::{
     hide, hide_html_preview, place, raise, release, show, shutdown, wake, wanted_here,
 };
 
-// What the tests below and the pinned-preview tests elsewhere reach for, out of the five
-// submodules this is split across.
+// Test-only access to internals, for the tests in this module and the pinned-preview tests under
+// `src/ui/preview_window/tests/`; five submodules: api, engine, environment, host, pages.
 #[cfg(test)]
 pub(crate) use api::stand_the_shown_document_in;
 #[cfg(test)]
@@ -80,8 +79,9 @@ use pages::{
 #[cfg(test)]
 pub(crate) use pages::{clear_want_for_test, publish_want_for_test};
 
-/// The page placement the pin has asked for, read without taking it: what a test of a road that
-/// puts the page back above the pin holds the road to.
+/// Current page placement (`PLACED`) without taking it: the (path, area) a pin asked the engine to
+/// move its page to. Used by pinned-preview tests (`src/ui/preview_window/tests/pin_bubble_space.rs`)
+/// to check a placement road asked for a box.
 #[cfg(test)]
 pub(crate) fn placed_for_test() -> Option<(PathBuf, Area)> {
     PLACED
@@ -90,7 +90,8 @@ pub(crate) fn placed_for_test() -> Option<(PathBuf, Area)> {
         .and_then(|placed| placed.as_ref().map(|p| (p.path.clone(), p.area)))
 }
 
-/// Clear the page placement so that a test can tell its own ask from one left by a road before it.
+/// Clear `PLACED`/`PLACE_ASKED` (`drop_placement`) so a test can tell its own placement ask from one
+/// left by an earlier road.
 #[cfg(test)]
 pub(crate) fn clear_placement_for_test() {
     drop_placement();

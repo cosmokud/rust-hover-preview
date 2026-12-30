@@ -1,69 +1,49 @@
-//! Archive listings produced by an installed PeaZip.
+//! Archive listings produced by an installed PeaZip; lists archive formats in-app readers lack.
 //!
-//! This app reads the archives people meet — a zip, a 7z, a rar, a tar — from their own tables of
-//! contents, and shows a page of what each holds. Everything else is a format no reader here has:
-//! a cabinet file out of a driver package, the arj of an old backup, an `lzh`, an iso, a wim, a
-//! vhd, the `.deb` and `.rpm` of a Linux download, the single-stream `.gz`, `.bz2`, `.xz` and
-//! `.zst` a file is put through before it is sent. PeaZip is the tool that opens them, and what it
-//! is asked for here is the one thing that page needs: what is in the file.
+//! XREF: `src/formats/peazip_formats.rs::Backend` (`of` routes by extension; `is_engine_archive`
+//! gates on bytes first, name after), `src/readers/archive_listing.rs::{engine_listing,
+//! arc_listing, zpaq_listing, zstd_listing, stream_listing, remember_engine_listing, is_listed}`,
+//! `src/config/config/defaults.rs::engine_give_up` (`engine_give_up_seconds` in `config.ini`,
+//! default `60` s, clamp `1..=3600`).
 //!
-//! What is asked, and of which of the tools PeaZip ships, is settled by the name a file carries —
-//! see `peazip_formats::Backend`, which answers it for every name this kind is gated by. Most
-//! names are the console archiver's: the 7-Zip console PeaZip carries in `res\bin\7z`, which reads
-//! more formats than anything else it ships and can be asked for a report meant to be read by
-//! something other than a person. Three belong to the backends beside it, each of which reads a
-//! format that one cannot open at all — FreeArc's archiver for an `.arc`, zpaq for a `.zpaq`, and
-//! Zstandard's own tool for a `.zst`, which the archiver reads too but without saying how large the
-//! stream was before it was compressed, which is the whole of what a hover on one is for.
+//! CONTRACT: in-app readers own zip, 7z, rar, tar and `.tar.gz`; `[peazip]` names (`cab`, `iso`,
+//! `wim`, `vhd`, `.deb`/`.rpm`, single-stream `.gz`/`.bz2`/`.xz`/`.zst`, ...) are listed by the
+//! user's own PeaZip tools; nothing is bundled or linked. `Backend::of(path)` routes: SevenZip
+//! `res\bin\7z\7z.exe` (`l -slt --`) for most names; Arc `res\bin\arc\Arc.exe` (`v --`) for
+//! `.arc`; Zpaq `res\bin\zpaq\zpaq.exe` (`l`, no `--`) for `.zpaq`; Zstd
+//! `res\bin\zstd\zstd.exe` (`-l` frame table) for `zst`/`tzst`/`zstd`. `br`/`bcm`/`lpaq8` have no
+//! listing command: `list` returns `stream_listing` (single member name from the file name, size
+//! 0, no process); `request` still requires the routed tool (`available_for`) before running.
 //!
-//! And three have no listing to ask for at all. A `.br`, a `.bcm` and an `.lpaq8` are single
-//! streams: the tools that write them put one file into one file and have no command that prints
-//! what is inside, because there is nothing inside but the bytes. What this module answers for one
-//! of those is the member an extraction would write — its name, taken from the file's own name the
-//! way every single-stream name here is, and no size, since the only way to learn that one is to
-//! decompress — and no process is started for it: the page is this app's own answer, and what says
-//! the name may be previewed at all is the tool being there.
+//! CONTRACT: a tool's printed table of contents is parsed into the same `Listing` shape and
+//! in-memory `LISTINGS` cache in `src/readers/archive_listing.rs` under the same path+size+mtime
+//! key as in-app readers, and drawn by the same archive page (`src/text/archive_preview.rs`);
+//! nothing of the tool itself reaches the screen. A second hover of an unchanged archive is a
+//! cache lookup (`is_listed`) and starts nothing.
 //!
-//! What a tool hands back is the answer it prints for an archive — the archive's table of contents,
-//! entry by entry, as text — and that text is what this module carries back to the rest of the app.
-//! It is read into the same listing every other archive's is read into (see `archive_listing`),
-//! held in the same cache under the same key, and drawn by the same page: a `.cab` is previewed
-//! exactly like a `.zip`, because that is what it is, a list of what the file holds. Nothing of a
-//! tool reaches the screen and nothing of it is kept: what is kept between hovers is the listing,
-//! and a second hover of the same archive is a lookup that starts nothing at all.
+//! ORDER: `request` returns immediately on the preview loop; one listing runs at a time on
+//! `WORKER` (`Worker::new(None)`; a queued request is replaced by a newer one). `contents` spawns
+//! the tool, publishes the run via `supervisor::begin(Adapter::PeaZip, source, pid)`, waits with
+//! `supervisor::wait(&mut child, engine_give_up(), LISTING_POLL)` and clears it with
+//! `supervisor::stop`; `request` calls `supervisor::end_hung` first. A missing tool, failed
+//! spawn, timeout/give-up, `decode_budget()` overflow, empty/unparseable report or panic leaves no
+//! listing (a non-zero exit after a parsed report yields a listing marked `read_truncated`);
+//! `request` then stores the file version in `REFUSED` (in-memory `BoundedCache`, cap
+//! `ANSWERS_MAX_ENTRIES`, `Key` = path+len+mtime) and still sends
+//! `src/ui/preview_window/requests.rs::notify_peazip_ready(path, generation, ok)` so the waiting
+//! hover is answered. `REFUSED` is cleared on sleep resume by `clear_refused`
+//! (`src/ui/preview_window/event_loop.rs`, `RESUME_FROM_SLEEP` branch) and lost on restart; a
+//! rewritten file (new size/mtime) is asked again.
 //!
-//! Nothing is bundled with this app and nothing is linked against: the tools are the user's own
-//! installation of PeaZip, looked for where it installs and beside `config.ini` for a portable
-//! copy, and run as the user runs them. A name is answered only where the tool that reads it is
-//! there, so a portable copy carrying a few of them shows the names those few read and no others.
-//! What a listing costs is a launch — a fraction of a second for an ordinary archive — and it is
-//! not one a preview can wait on: the caller is the preview loop, and a loop held inside a launch
-//! is a hover that does not come up, a tray that does not answer and a pointer that cannot leave
-//! the file it is on. So a tool runs on a thread of its own. What the loop asks is [`request`],
-//! which returns at once, and what it waits for is the answer that thread sends back through the
-//! preview channel — the same wait a page an engine drew has, in the same box, with the hover
-//! replayed when the answer lands. One listing runs at a time, and the file waiting behind it is
-//! the newest one asked for.
+//! GOTCHA: zpaqfranz shipped in PeaZip 10.9.0 never returns on a non-zpaq file; the give-up bound
+//! ends it and refuses that file version. `peazip.exe` is a windowed frontend whose `-ext2list`
+//! switch shows a window; it is never launched, only the bundled archivers are.
 //!
-//! An engine that has stopped answering is the other half of that. A file one of these tools cannot
-//! open does not always fail quickly — a damaged archive, or one whose format it reads through a
-//! delegate this machine was never given, can leave a listing running past any bound a hover is
-//! owed — so a listing that has outrun the give-up bound (`engine_give_up_seconds` in `config.ini`)
-//! is ended where it stands, and the file
-//! it was on is remembered as one the engine will not list: the launch is paid for once and never
-//! again, and the hover that asked for it is answered rather than left spinning. What is
-//! remembered lives for the run rather than on disk, like the answer itself. One of these tools was
-//! measured doing exactly that rather than failing, and it is worth naming: the zpaq PeaZip 10.9.0
-//! ships — zpaqfranz — does not come back at all from a file that is not a zpaq, so a `.zpaq` whose
-//! bytes are something else is a hover the give-up answers.
-//!
-//! What this module is *not* is a process the app keeps. It is the shape `imagemagick_render` has
-//! rather than the shape `libreoffice_render` has, and for the same reason: each of these tools is
-//! a converter — it is handed an archive, prints what is inside it and exits — so there is nothing
-//! to hold open between files and nothing for an idle time to bound. What a user who wants their
-//! archives to open faster changes is not a TTL but the listing cache: a second hover of an archive
-//! whose listing is still held costs no tool at all. See the `Engine` submenu, where the engines
-//! that *are* kept have their `… TTL` rows and this one has none.
+//! WHY no TTL: this is a converter (given an archive, prints, exits), shaped like
+//! `src/engines/imagemagick_render.rs`, not a kept engine like
+//! `src/engines/libreoffice_render.rs`; nothing is held open between files. The `Engine` submenu
+//! (`src/shell/tray/menus.rs`) has `… TTL` rows for Office/WebView/MPV/f3d and none for PeaZip;
+//! faster repeat hovers come from the listing cache (see `docs/tray.md`).
 
 use crate::config::config::engine_give_up;
 use crate::engines::supervisor::{self, Adapter, Worker};
@@ -74,39 +54,31 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime};
 
-/// How often the give-up wait looks.
+/// Poll interval passed to `supervisor::wait` while a listing runs.
+/// UNIT: milliseconds (50).
 const LISTING_POLL: Duration = Duration::from_millis(50);
 
-/// How long the report the engine wrote is waited for once the process that wrote it has ended.
-///
-/// The report is read from the engine's own output as it is written, on a thread of its own, so
-/// that a directory of twenty thousand entries does not deadlock against the pipe between the two
-/// processes: what is waited for here is the last of those bytes, which arrive as the process
-/// closes its end. A process that has ended has closed it, so the wait is a formality — it is
-/// bounded rather than endless for the one way it cannot be: a tool that leaves something else
-/// holding that end.
+/// Bound on waiting for the stdout reader thread after the child has ended.
+/// UNIT: seconds (5).
+/// WHY: report bytes are drained on a separate thread so a 20k-entry listing cannot deadlock on the
+/// pipe; a normal exit closes the pipe so this is a formality, except for a tool that leaves
+/// another process holding the write end.
 const OUTPUT_WAIT: Duration = Duration::from_secs(5);
 
-/// What the engine's answers about a run are held for: which files it listed, and which it would
-/// not. One hover of one file asks for one answer, and a folder is swept a file at a time, so the
-/// list is a session's worth of files rather than a scan's.
+/// Capacity (`BoundedCache` LRU entries) of `REFUSED` only; caps refused file versions for the run.
+/// (Listed archives are held separately by `src/readers/archive_listing.rs::LISTINGS`.)
 const ANSWERS_MAX_ENTRIES: usize = 512;
 
-/// The folder PeaZip installs into, under each program directory.
+/// PeaZip installation folder name under the two Program Files roots (portable roots use lowercase
+/// `peazip` beside `config.ini` / the executable).
 const ENGINE_FOLDER: &str = "PeaZip";
 
-/// The tools of this machine's PeaZip, looked for under the folders it installs into.
+/// Installed PeaZip tools located once at startup; `None` for any tool this installation lacks.
 ///
-/// It is not PeaZip's own executable that is looked for. `peazip.exe` is the windowed frontend, and
-/// what it does when it is pointed at an archive is open a window — its `-ext2list` switch has it
-/// *show* a listing rather than print one, in a window of its own, which is neither a preview nor
-/// something a hover may do, and nothing of it would reach a pipe anyway. The work is done by the
-/// archivers PeaZip carries beside it, and which of them a file is handed to is settled by the name
-/// it carries — see `Backend`.
-///
-/// Each tool is looked for separately, so an installation missing one of them — a portable copy
-/// carrying a few — still answers for the names the others read, and a name whose own tool is not
-/// there shows nothing rather than a page of something else.
+/// GOTCHA: never launches `peazip.exe` itself: it is a windowed frontend whose `-ext2list` switch
+/// shows a listing window rather than printing to stdout; only the bundled archivers
+/// (`Backend::program`) are run. Each tool is probed separately, so a portable copy carrying a few
+/// still answers for the names those few read and shows nothing for the rest.
 struct Backends {
     seven_zip: Option<PathBuf>,
     arc: Option<PathBuf>,
@@ -118,7 +90,7 @@ struct Backends {
 }
 
 impl Backends {
-    /// The tool this machine has for a file, or nothing where the installation carries none.
+    /// Tool path for `backend`, or `None` when this installation does not carry it.
     fn program(&self, backend: Backend) -> Option<&Path> {
         match backend {
             Backend::SevenZip => self.seven_zip.as_deref(),
@@ -132,15 +104,11 @@ impl Backends {
     }
 }
 
-/// The folders a PeaZip installation is looked for under: the two the installer writes to, and the
-/// two a portable copy sits in.
-///
-/// The two program directories are where the installer puts it — `C:\Program Files\PeaZip` and its
-/// 32-bit sibling — and the portable copies are the two places every other engine of this app's is
-/// looked for beside: the folder `config.ini` lives in, and the folder the app runs from. Nothing
-/// is guessed at from the `PATH`: a tool this app runs is the one inside a PeaZip installation, and
-/// a `7z.exe` found on the `PATH` is another program's copy of the same archiver — one with no
-/// PeaZip codecs beside it and no PeaZip the user installed.
+/// Roots searched for a PeaZip installation, in order.
+/// ORDER: 64-bit Program Files `PeaZip`, 32-bit Program Files `PeaZip`, `<config.ini dir>\peazip`,
+/// `<exe dir>\peazip` (the last two are portable copies beside `config.ini` and the app).
+/// GOTCHA: `PATH` is never searched: a `7z.exe` from another product has no PeaZip codecs beside it
+/// and is not the user's PeaZip installation.
 fn installation_folders() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = vec![
         Path::new(r"C:\Program Files").join(ENGINE_FOLDER),
@@ -160,7 +128,8 @@ fn installation_folders() -> Vec<PathBuf> {
     roots
 }
 
-/// One tool of the installation, looked for under each folder in turn.
+/// Locate `backend.program()` under `installation_folders()` in order; first `is_file()` wins,
+/// `None` if absent everywhere.
 fn find_program(backend: Backend) -> Option<PathBuf> {
     installation_folders()
         .into_iter()
@@ -168,14 +137,16 @@ fn find_program(backend: Backend) -> Option<PathBuf> {
         .find(|program| program.is_file())
 }
 
-/// The folder `config.ini` lives in, which is where a portable engine is looked for beside.
+/// Directory containing `config.ini` (`AppConfig::config_path().parent()`); `installation_folders`
+/// probes `<dir>\peazip` under it. `None` if no config path.
 fn config_folder() -> Option<PathBuf> {
     crate::config::config::AppConfig::config_path()
         .and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
-/// Every tool this machine has, looked for once: the answer is a fact about an installation rather
-/// than a question about a hover.
+/// Installed tools probed once per process (`Lazy`); `src/formats/codecs.rs::engines` ORs in
+/// winget-installed PeaZip for the Install row, but this Lazy does not re-probe after a mid-run
+/// install.
 static BACKENDS: Lazy<Backends> = Lazy::new(|| Backends {
     seven_zip: find_program(Backend::SevenZip),
     arc: find_program(Backend::Arc),
@@ -186,22 +157,21 @@ static BACKENDS: Lazy<Backends> = Lazy::new(|| Backends {
     lpaq: find_program(Backend::Lpaq),
 });
 
-/// Whether an engine is installed to list these archives with: the console archiver, which is what
-/// the list is mostly made of and what the tray's own row is about. A name one of the other tools
-/// reads is asked about where it is routed, by `available_for`.
+/// Whether the console archiver (`SevenZip`) is installed: the tool most `[peazip]` names route
+/// to, and the engine's `available` for the Install row (`src/formats/codecs.rs::engines`).
+/// Per-name availability is `available_for(path)`, not this.
 pub fn available() -> bool {
     BACKENDS.seven_zip.is_some()
 }
 
-/// Whether the tool that reads this file is installed, which is what says a hover onto it may be
-/// answered at all. A machine without PeaZip has none of them, and a portable copy carrying a few
-/// answers for the names those few read.
+/// Whether the tool routed to `path` by `Backend::of(path)` is installed; gates hovers on this
+/// name. A machine without PeaZip has none; a portable copy carrying a few answers only for the
+/// names those few read.
 pub fn available_for(path: &Path) -> bool {
     BACKENDS.program(Backend::of(path)).is_some()
 }
 
-/// A file and the version of it an answer is about: its path, what it weighed and when it was last
-/// written, which is what says it is a file to list again.
+/// Refusal key: file path + size (`len`) + `modified` time; a rewritten file gets a new key.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     path: PathBuf,
@@ -210,6 +180,8 @@ struct Key {
 }
 
 impl Key {
+    /// Build the key from `path`'s metadata; missing/unreadable metadata yields `len = 0`,
+    /// `modified = None`.
     fn of(path: &Path) -> Self {
         let metadata = std::fs::metadata(path).ok();
 
@@ -224,16 +196,17 @@ impl Key {
     }
 }
 
-/// The files the engine would not list, by file and version.
+/// File versions the engine will not list again this run (`BoundedCache` LRU, cap
+/// `ANSWERS_MAX_ENTRIES`), keyed by `Key`.
 ///
-/// It is what keeps a name the list was wrong about — one whose format the engine reads through a
-/// delegate this machine was not given, an archive whose table of contents is encrypted, a file
-/// that is not an archive at all — from starting an engine on every hover to reach the same
-/// answer.
+/// WHY: formats needing a missing delegate, encrypted tables of contents, non-archives and panics
+/// yield no listing; without the mark every hover would launch the engine again for the same
+/// answer. INVARIANT: in-memory only (not disk); cleared by `clear_refused` on resume, lost on
+/// restart; `Key` includes size+mtime so a rewritten file is asked again.
 static REFUSED: Lazy<Mutex<crate::cache::BoundedCache<Key, ()>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(ANSWERS_MAX_ENTRIES)));
 
-/// Whether the engine has already turned this file down, for this version of it.
+/// Whether `REFUSED` holds this file version; poisoned lock -> `false` (ask again).
 pub fn refused(path: &Path) -> bool {
     let key = Key::of(path);
 
@@ -243,32 +216,28 @@ pub fn refused(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Give the refused marks back, which is what a resume from sleep asks for: a listing that was
-/// in flight when the machine slept can have been failed by the suspend rather than by the
-/// archive, and a refusal remembered for the run would deny that one file/version its listing
-/// until the app restarted. The next hover asks the engine again; a file it genuinely cannot
-/// list is refused again once.
+/// Clear all refusal marks (`REFUSED`); called on sleep resume from
+/// `src/ui/preview_window/event_loop.rs` (`RESUME_FROM_SLEEP` branch).
+/// WHY: a listing in flight across suspend can fail because of the suspend rather than the
+/// archive; without clearing, that file version would be denied for the rest of the run. A file
+/// that genuinely cannot be listed is refused again on its next hover.
 pub(crate) fn clear_refused() {
     if let Ok(mut refused) = REFUSED.lock() {
         refused.clear();
     }
 }
 
-/// Whether a listing for this file is already in hand, wherever it came from.
-///
-/// It is the question the request side asks before it asks the engine for one — an archive whose
-/// listing is held is an archive there is nothing to ask about — and the answer is the listing
-/// cache's own (see `archive_listing::is_listed`), so a listing this app's own readers produced
-/// answers it exactly as one the engine did.
+/// Whether `src/readers/archive_listing.rs::LISTINGS` already holds a listing for `path` (cache
+/// probe only, no archive read); forwards to `is_listed`. Covers both in-app and engine listings.
+/// XREF: checked by `request` and `src/ui/preview_window/engine_render.rs::peazip_render_is_due`.
 pub fn listed(path: &Path) -> bool {
     crate::readers::archive_listing::is_listed(path)
 }
 
-/// Ask the engine for a listing of `path`.
-///
-/// Nothing is waited on and nothing is answered: the run happens on the engine thread below, and
-/// what a caller watches for is the message it sends when it is done — or the mark that says the
-/// listing is not coming. A hover that asked for one is replayed when the answer lands.
+/// Ask the engine for a listing of `path`; returns immediately, answer arrives later via
+/// `remember_engine_listing` (success) or `refuse` (failure) plus `notify_peazip_ready` replay.
+/// CONTRACT: no-op unless `is_engine_archive(path)`, `available_for(path)`, not `refused`, and not
+/// `listed`. A request for the file already in flight (`supervisor::running_source`) is a no-op.
 pub fn request(path: &Path, generation: u64) {
     if !crate::formats::peazip_formats::is_engine_archive(path)
         || !available_for(path)
@@ -278,24 +247,23 @@ pub fn request(path: &Path, generation: u64) {
         return;
     }
 
-    // A listing that has been inside one file for longer than any of them takes has stopped
-    // answering, so it is ended here rather than queued behind: what that frees is the thread it
-    // was holding and the file that is waiting for it.
+    // ORDER: end a run that has outrun the give-up bound before queueing; killing it frees the
+    // worker thread and the slot for the file now waiting.
     supervisor::end_hung(Adapter::PeaZip, engine_give_up());
 
-    // A request for the file already being listed is that request. One that arrives while another
-    // waits replaces it, the way the loader's slot does: the newest hover is the one the pointer
-    // is on, and a file whose hover has gone is one nobody is waiting for.
+    // CONTRACT: a request for the file already being listed is a duplicate no-op; a request queued
+    // while another runs sits in `WORKER`'s one slot and is replaced by a newer request (newest
+    // hover wins).
     if supervisor::running_source(Adapter::PeaZip).as_deref() == Some(path) {
         return;
     }
 
     let file = path.to_path_buf();
     WORKER.request(move || {
-        // Whatever the engine answers — a listing, or a run that reported none — the hover
-        // waiting on this file is told either way. A panic is contained here for the reason the
-        // loader contains one: one file's failure is that file's, and the thread goes on to the
-        // next hover.
+        // INVARIANT: the hover waiting on this file is answered on every path.
+        // `src/engines/supervisor.rs::Worker::run` already catches panics to keep the thread alive;
+        // this inner catch is what still records the refusal and sends
+        // `notify_peazip_ready(..., false)` when `list` panics, so the spinner is released.
         let listing =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| list(&file))).unwrap_or(None);
 
@@ -310,19 +278,17 @@ pub fn request(path: &Path, generation: u64) {
     });
 }
 
-/// The thread listings run on, and the one file waiting behind whatever is being listed now.
-/// Nothing is done between listings but the wait, so the thread is asked for nothing there.
+/// Single listing thread (`on_idle = None`): waits on its slot between runs; queued work is replaced
+/// by newer requests (`src/engines/supervisor.rs::Worker::request`).
 static WORKER: Lazy<Worker> = Lazy::new(|| Worker::new(None));
 
-/// List a file, by asking the tool of the installation that reads it the way a user would.
-///
-/// What comes back is the archive's table of contents read into the shape the rest of the app reads
-/// a listing in, or nothing where the tool reported none — which is the answer for an archive it
-/// cannot open, one whose own table of contents is encrypted, a run that was given up on, and a
-/// process that could not be started at all. And for a single-stream file — a `.br`, a `.bcm`, an
-/// `.lpaq8` — there is no tool to ask and nothing to ask it: what comes back is the member an
-/// extraction would write, derived from the file's own name (see
-/// `archive_listing::stream_listing`).
+/// List `path` with the backend routed by `Backend::of(path)`.
+/// CONTRACT: `None` on missing metadata, missing routed tool (for a listing backend), failed
+/// spawn, give-up/timeout, `decode_budget()` overflow, or an empty/unparseable report (archives the
+/// tool cannot open, encrypted tables of contents). Single-stream `br`/`bcm`/`lpaq8`
+/// (`!has_a_listing`) return `stream_listing(path, file_size)` without starting a process.
+/// CONTRACT: a parsed listing gets `read_truncated = true` when the tool exit status is non-zero or
+/// the parser already flagged truncation.
 fn list(path: &Path) -> Option<crate::readers::archive_listing::Listing> {
     let backend = Backend::of(path);
     let file_size = std::fs::metadata(path).ok()?.len();
@@ -341,49 +307,36 @@ fn list(path: &Path) -> Option<crate::readers::archive_listing::Listing> {
         Backend::Arc => crate::readers::archive_listing::arc_listing(&report, file_size),
         Backend::Zpaq => crate::readers::archive_listing::zpaq_listing(&report, file_size),
         Backend::Zstd => crate::readers::archive_listing::zstd_listing(&report, path, file_size),
-        // A tool with no listing is never run, so there is never a report of its to read: the arm
-        // is here because a name has to be routed to something.
+        // GOTCHA: unreachable while `has_a_listing()` returned early above; arm kept for exhaustive
+        // routing.
         Backend::Brotli | Backend::Bcm | Backend::Lpaq => None,
     }?;
 
-    // A run that reported a table of contents and then ended badly — an archive it could read part
-    // of and not the rest — is a listing that stops where the tool stopped, which is the caveat the
-    // page states in its own words.
+    // CONTRACT: a non-zero exit after a parsed report marks the listing truncated (the page states
+    // the caveat); a failed or given-up run already returned `None` from `contents`.
     listing.read_truncated = !status.success() || listing.read_truncated;
 
     Some(listing)
 }
 
-/// Ask a tool what is in `source`, and answer the report it printed and how it ended.
+/// Run the backend's listing command on `source` and return `(report_text, exit_status)`.
 ///
-/// What each is asked is a decision of its own, measured against PeaZip 10.9.0:
-///
-/// * The console archiver is asked for a technical listing — `-slt`, the form meant to be read by
-///   something other than a person — and FreeArc for its verbose one, `v`, which is the only one of
-///   its three listings that carries a folder's attributes. Both are given `--` to end the
-///   switches, so a file whose own name begins with a dash is still a file rather than an argument.
-/// * zpaq is asked to list (`l`) with no `--` after it, because it takes none: given one it prints
-///   its usage instead, which this side reads as no report at all and remembers as a file that
-///   could not be listed.
-/// * And zstd is asked for `-l`, its frame table, which is the whole reason `.zst` is routed to it
-///   rather than to the archiver: the archiver lists a `.zst` too, and leaves the sizes blank.
-///
-/// What is shared is what every one of them needs:
-///
-/// * The report is read from the tool's own output as it is written, on a thread of its own, so that
-///   an archive holding twenty thousand entries does not deadlock against the pipe between the two
-///   processes. It is bounded like every other read of this app, by the ceiling one hover may
-///   decode for, so a tool answering with more text than any listing is costs the budget rather
-///   than the machine.
-/// * Its input is closed (`Stdio::null()`) and that is not a detail: an archive whose table of
-///   contents is encrypted makes one of these ask for a password on its own input, and a process
-///   asking a question nobody can answer is a preview that never comes up. Reading from nothing, it
-///   is answered with an end of input and gives up on the file, which is the answer this side wants
-///   and the reason it is safe to ask at all.
-/// * And it is started without a console window of its own (`CREATE_NO_WINDOW`): these are console
-///   programs and this app is not, so Windows would otherwise give every listing a window of its
-///   own — a black rectangle over whatever the pointer was on, for as long as the launch lasted.
-///   See `engine_processes` for the flag and for what it is said of.
+/// CONTRACT: args per backend (measured against PeaZip 10.9.0): SevenZip `l -slt --`; Arc `v --`;
+/// Zpaq `l` (no `--`: zpaq prints usage on `--`, parsed as no report); Zstd `-l` (frame table, which
+/// reports uncompressed size SevenZip leaves blank). `--` keeps a dash-leading file name an
+/// argument. Brotli/Bcm/Lpaq return `None` without spawning.
+/// CONTRACT: stdin and stderr are `Stdio::null()`: an encrypted archive prompts for a password on
+/// stdin, and null stdin ends input so the tool gives up instead of hanging the preview.
+/// GOTCHA: spawned through `supervisor::hidden_command` (`CREATE_NO_WINDOW`, see
+/// `src/app/engine_processes.rs::CREATE_NO_WINDOW`), so console archivers show no console window
+/// over the pointer; `adopt(child.id())` puts the child in the job object
+/// (`src/app/engine_processes.rs::adopt`) without a disk record (short-lived listing).
+/// ORDER: spawn -> adopt -> stdout reader thread (`supervisor::read_stdout_within_budget` with
+/// `decode_budget()`) -> `supervisor::begin(Adapter::PeaZip, source, pid)` -> `supervisor::wait`
+/// with `engine_give_up()`/`LISTING_POLL` -> `supervisor::stop` -> `recv_timeout(OUTPUT_WAIT)`.
+/// CONTRACT: `None` if stdout cannot be taken, reader sent `None` (I/O error or bytes over
+/// `decode_budget()`), `supervisor::wait` returned `None` (outran give-up or wait error), or the
+/// reader thread did not send within `OUTPUT_WAIT`.
 fn contents(backend: Backend, program: &Path, source: &Path) -> Option<(String, ExitStatus)> {
     let mut command = supervisor::hidden_command(program);
 
@@ -411,11 +364,9 @@ fn contents(backend: Backend, program: &Path, source: &Path) -> Option<(String, 
         .spawn()
         .ok()?;
 
-    // A process this app started is put in the job every other engine is put in, so that whatever
-    // ends the app ends it. It is adopted rather than recorded, the way a video's probes are: a
-    // listing lives a fraction of a second and writing it down would be a record made and struck
-    // off again inside the hover that started it, and the job is what answers for one left by a
-    // run that ended badly (see `engine_processes`).
+    // GOTCHA: adopted into the job object without a disk record: a listing lives a fraction of a
+    // second, so recording it would write and strike a record inside the hover, while the job still
+    // answers for a process left behind (`src/app/engine_processes.rs::adopt`).
     crate::app::engine_processes::adopt(child.id());
 
     let output = child.stdout.take()?;
@@ -425,8 +376,8 @@ fn contents(backend: Backend, program: &Path, source: &Path) -> Option<(String, 
         let _ = written.send(report);
     });
 
-    // What the engine is reading, published for the threads that may decide it has stopped
-    // answering while this one waits.
+    // ORDER: publish the run (`supervisor::begin`) before waiting so another thread's
+    // `supervisor::end_hung` can verify and end this pid while this thread blocks in `wait`.
     supervisor::begin(Adapter::PeaZip, source, child.id());
 
     let status = supervisor::wait(&mut child, engine_give_up(), LISTING_POLL);
@@ -437,18 +388,19 @@ fn contents(backend: Backend, program: &Path, source: &Path) -> Option<(String, 
 
     let (report, status) = (report?, status?);
 
-    // What the engine read is text, and a report that is not text at all is not a report: the run
-    // is answered as one that reported nothing rather than as one that reported nonsense.
+    // CONTRACT: report bytes are decoded lossily (`from_utf8_lossy`, invalid bytes -> U+FFFD); the
+    // parser (`engine_listing` etc.) decides whether the text yields a listing.
     Some((String::from_utf8_lossy(&report).into_owned(), status))
 }
 
-/// The ceiling one hover may read for, in bytes, read from the configuration each time so that an
-/// edit applies without a restart.
+/// Current `decode_budget_bytes()` (bytes one hover may read), read from `CONFIG` on every listing
+/// so an edited `decode_budget_gb` applies without restart.
 fn decode_budget() -> u64 {
     crate::config::config::decode_budget_bytes()
 }
 
-/// Remember that the engine will not list this file, so that it is not asked twice.
+/// Insert `key` into `REFUSED`; no-op if the mutex is poisoned. `BoundedCache::insert` evicts the
+/// least-recently-used key at `ANSWERS_MAX_ENTRIES`.
 fn refuse(key: &Key) {
     let Ok(mut refused) = REFUSED.lock() else {
         return;
@@ -462,9 +414,9 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    /// The engine is never started for a name its own list does not hold: an archive this app
-    /// reads itself, a picture, a document and a video are all somebody else's, and asking an
-    /// archiver about one would cost a launch and answer nothing.
+    /// `is_engine_archive` rejects formats in-app readers and other preview kinds own (zip/7z/rar/
+    /// tar.gz, png, mp4, svg, pdf, txt, ttf, pmd, swf) and accepts `[peazip]` names (cab, iso, msi,
+    /// bz2, zst).
     #[test]
     fn asks_the_engine_only_about_the_names_it_reads() {
         for name in [
@@ -501,8 +453,7 @@ mod tests {
         }
     }
 
-    /// And a name it does not read is not queued either: nothing about a file is asked of the
-    /// engine that its list has not claimed.
+    /// A name `is_engine_archive` rejects puts nothing in `WORKER`'s queue (`photo.png`).
     #[test]
     fn queues_nothing_for_a_name_it_does_not_read() {
         assert!(
@@ -518,9 +469,8 @@ mod tests {
         );
     }
 
-    /// What a file's refusals are remembered by: the file and the version of it that was read. A
-    /// file saved again is a file to list again — and one the engine would not list is asked about
-    /// once, not once per hover.
+    /// `REFUSED` keyed by path+size+mtime: other paths miss; `clear_refused` clears the mark; a
+    /// rewritten file (new version) is not refused.
     #[test]
     fn remembers_a_refusal_for_the_version_of_the_file_it_was_read_from() {
         let folder = std::env::temp_dir()
@@ -535,27 +485,25 @@ mod tests {
         assert!(refused(&archive));
         assert!(!refused(&folder.join("other.cab")));
 
-        // A resume gives the refusal back so a listing failed by the suspend is asked again.
+        // CONTRACT: clear_refused (sleep resume) clears the mark so the file is asked again.
         clear_refused();
         assert!(!refused(&archive));
         refuse(&Key::of(&archive));
         assert!(refused(&archive));
 
-        // Saved again: what was known about the file it was is not what it is now.
+        // CONTRACT: rewriting the file changes size/mtime -> new Key -> not refused.
         std::fs::write(&archive, b"a cabinet, edited and then some").expect("a written file");
         assert!(!refused(&archive));
 
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// What the engine ends is only what it started, and only once that run has had its chance. A
-    /// process that stays up stands in for the engine — a test is not going to make a real one
-    /// spin on an archive — recorded the way the engine is, by image name, which is the check that
-    /// keeps an id from being acted on by itself.
-    ///
-    /// The bound is the one this engine gives itself rather than the one the give-up is decided by
-    /// (`supervisor`): what is being asked here is that the two ends of the decision reach the
-    /// process, and the number that decides is that module's business and tested there.
+    /// `supervisor::end_hung(Adapter::PeaZip, ..)` reaches only a process this app started and only
+    /// after it outruns the bound: a `ping -n 30` stand-in recorded as `ping.exe` (verified image
+    /// name) is left alone while fresh and terminated once `end_hung` is called with
+    /// `Duration::ZERO`; `supervisor::stop` clears the in-flight table.
+    /// Locks `src/app/engine_processes.rs::STAND_IN` and `src/engines/supervisor.rs::IN_FLIGHT_TAKEN`
+    /// to avoid cross-test races.
     #[test]
     fn ends_a_listing_only_once_it_has_outrun_the_give_up() {
         let _stand_in = crate::app::engine_processes::STAND_IN
@@ -577,7 +525,7 @@ mod tests {
         );
         crate::app::engine_processes::record("ping.exe", pid);
 
-        // A listing that has just started is a file being read, and is left to it.
+        // Fresh run (bound = engine_give_up()): not outrun, so left running.
         supervisor::begin(Adapter::PeaZip, Path::new("backup.cab"), pid);
         supervisor::end_hung(Adapter::PeaZip, crate::config::config::engine_give_up());
         assert!(
@@ -585,9 +533,7 @@ mod tests {
             "a listing that has just started is not an engine to end"
         );
 
-        // One that has outrun the give-up is an engine that has stopped answering. A bound of
-        // nothing is the shortest a run can be outrun by, which says the same thing about the
-        // decision without waiting half a minute to say it.
+        // CONTRACT: `Duration::ZERO` makes the run outrun immediately; `end_hung` terminates it.
         supervisor::end_hung(Adapter::PeaZip, Duration::ZERO);
         assert!(
             !crate::app::engine_processes::is_running(pid),
@@ -598,10 +544,10 @@ mod tests {
         let _ = engine.wait();
     }
 
-    /// Every tool of the installation is found inside a PeaZip folder and nowhere else: what the app
-    /// runs are the archivers PeaZip carries, and a `7z.exe` another program installed is not one
-    /// of them. Whatever this machine has is what the expectations are written from, and the rule
-    /// is what is asserted.
+    /// Every tool found lives inside a `PeaZip` folder and is the file name `Backend::program`
+    /// names (the installation's own archivers, never a same-named binary from elsewhere);
+    /// `available()` tracks `BACKENDS.seven_zip`, and `available_for` routes by extension
+    /// (`zpaq` -> zpaq, `cab` -> seven_zip). Expectations adapt to whichever tools this machine has.
     #[test]
     fn finds_the_tools_inside_an_installation_and_never_one_of_its_own() {
         for backend in [
@@ -623,9 +569,9 @@ mod tests {
                 Backend::Lpaq => &BACKENDS.lpaq,
             };
 
-            // A tool this installation does not carry is nothing to have expectations about: the
-            // names it reads are answered with no preview, which the routing test in
-            // `peazip_formats` is the one that says.
+            // Tool not carried: skip; routing is asserted by
+            // `src/formats/peazip_formats.rs::tests::routes_a_name_to_the_tool_that_reads_it` and
+            // `available_for` below.
             let Some(program) = program else {
                 continue;
             };
@@ -645,8 +591,7 @@ mod tests {
                 "{backend:?} runs under the name its own path inside the installation ends with"
             );
 
-            // And it is inside a folder called what the installation root is called, which is what
-            // a copy on the `PATH` would not be.
+            // Path must contain a `\PeaZip\` segment (case-insensitive), which a PATH copy would not.
             let inside = program.to_string_lossy().replace('/', "\\");
             assert!(
                 inside
@@ -662,9 +607,8 @@ mod tests {
             "and whether an engine is installed is the answer the tray's own row goes by"
         );
 
-        // A name is asked about where it is routed rather than of the installation as a whole, so
-        // a machine carrying the archiver and not the backends still answers for the archiver's
-        // names and shows nothing for the others.
+        // CONTRACT: `available_for` checks the routed tool per name: a machine with only SevenZip
+        // answers for `.cab` and not `.zpaq`.
         assert_eq!(
             available_for(Path::new("backup.zpaq")),
             BACKENDS.zpaq.is_some(),
@@ -677,11 +621,10 @@ mod tests {
         );
     }
 
-    /// What a listing is asked for, measured against the installed engine: an archive no reader
-    /// here has is answered with its table of contents, a file that is not an archive is answered
-    /// with nothing at all, and neither leaves anything on the disk. Ignored because it starts the
-    /// installed PeaZip, and run when the command is being looked at:
-    /// `cargo test -- --ignored --nocapture engine_listing_probe`.
+    /// Probe of `list` against the installed SevenZip: a generated `.xz` is expected to yield a
+    /// table of contents, a text `.cab` to yield `None`; neither writes a cache/refusal mark, and
+    /// the probe folder is removed at the end. Ignored (`starts the installed PeaZip`); run manually
+    /// with `cargo test -- --ignored --nocapture engine_listing_probe`.
     #[test]
     #[ignore = "starts the installed PeaZip"]
     fn engine_listing_probe() {
@@ -694,11 +637,9 @@ mod tests {
         let folder = std::env::temp_dir().join("rust-hover-preview-peazip-probe");
         std::fs::create_dir_all(&folder).expect("a probe folder");
 
-        // An archive to list, made with the same engine: what is being measured is the listing
-        // rather than the format it is asked about, and every format is asked about the same way.
-        // What is made is an xz of a text file — a format no reader of this app's own has, and a
-        // single-stream one, which is the shape whose member carries no name inside it to read
-        // (see `archive_listing::stream_member_name`).
+        // Create `probe-source.txt.xz` with the same SevenZip (`a -txz -y`): `.xz` has no in-app
+        // reader and is single-stream (no member name inside; `stream_member_name` derives it from
+        // the archive name, `src/readers/archive_listing/engine_reports.rs::stream_member_name`).
         let source = folder.join("probe-source.txt");
         std::fs::write(&source, b"a text file, to be compressed\n").expect("a written file");
 
@@ -732,7 +673,8 @@ mod tests {
             }
         }
 
-        // And a file that is not an archive at all: nothing is reported and nothing is held.
+        // Non-archive `.cab`: `list` returns `None` and writes no cache or refusal mark (that is
+        // `request`'s worker, not `list`).
         let broken = folder.join("probe.cab");
         std::fs::write(&broken, b"not an archive at all").expect("a written file");
         println!("a file it cannot read: {:?}", list(&broken));

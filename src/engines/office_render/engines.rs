@@ -23,13 +23,13 @@ use super::renderers::{
 };
 use super::worker::{pump_messages, wait_for_message};
 
-/// How long the engines are kept after each family's last page, which is the
-/// tray's `Engine → Office Engine TTL` setting — the one Office setting, asked
-/// here beside LibreOffice's engine thread (see `libreoffice_render`).
+/// Office engine TTL setting: `AppConfig::office_engine_idle` (tray `Engine → Office Engine TTL`),
+/// shared with the LibreOffice kept-engine thread (`src/engines/libreoffice_render.rs::kept_idle`).
 ///
-/// Read rather than captured, so a change applies to engines that are already
-/// warm: the worker asks this of every engine it holds whenever it looks, and a
-/// configuration change wakes it to look.
+/// Read live under `CONFIG`, never captured, so a changed setting applies to warm engines: the
+/// worker re-reads it on every pass, and `apply_config_reload_diff` in
+/// `src/ui/preview_window/event_loop.rs` calls `office_render::wake` after a config reload.
+/// Fallback on lock poison: `EngineIdle::Away`.
 fn engine_idle() -> EngineIdle {
     CONFIG
         .lock()
@@ -37,69 +37,62 @@ fn engine_idle() -> EngineIdle {
         .unwrap_or(EngineIdle::Away)
 }
 
-/// The value that switches macro execution off entirely.
+/// `msoAutomationSecurityForceDisable` = 3: switch macro execution off entirely.
 const MSO_AUTOMATION_SECURITY_FORCE_DISABLE: i32 = 3;
 
-/// The window class Office shows its progress bars in — the wide, short
-/// "Publishing…" window an export puts on the desktop. See
-/// [`ProgressWindowHider`].
+/// Window class of Office's export progress bar ("Publishing…" on the desktop).
 ///
-/// It is the class that is matched and not the title: a title is the machine's
-/// language, and this is not.
+/// WHY class, not title: the title is localized; the class is constant. See [`ProgressWindowHider`].
 const MSO_PROGRESS_WINDOW_CLASS: &str = "CMsoProgressBarWindow";
-/// How long the progress hider waits on its thread's queue between looks at the
-/// render it is watching. It is woken by the events it is hooked to, so this is
-/// only how promptly it notices that the render is over.
+/// Progress-hider queue wait between checks of the stop flag; UNIT: ms. The WinEvent hook wakes
+/// `wait_for_message` when the bar is shown; this timeout only bounds noticing that the render ended.
 const PROGRESS_WAIT_MS: u32 = 5;
-/// How often the progress hider sweeps the process's windows as well as watching
-/// for them being shown. The event is what makes the bar never part of a frame;
-/// the sweep is what does not depend on an event arriving.
+/// Interval between `EnumWindows` sweeps of the watched process; UNIT: duration (100 ms). The
+/// event hook catches the bar the moment it appears; the sweep is the fallback if no event arrives.
 const PROGRESS_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
-/// The longest class name `GetClassNameW` is given room for.
+/// Buffer capacity (UTF-16 code units) passed to `GetClassNameW`.
 const MAX_CLASS_NAME: usize = 256;
 
 // ------------------------------------------------------------------ engines
 
-/// An automation instance, and what it takes to leave it as it was found.
+/// One Office automation instance plus what is needed to leave the user's instance as found.
 pub(super) struct Engine {
+    /// Office family this instance serves; selects the renderer and image name.
     app_kind: OfficeApp,
+    /// Late-bound `IDispatch` wrapper (see `src/engines/office_render/com.rs::Object`).
     app: Object,
-    /// Whether the instance was already running for the user when it was reached.
-    /// Such an instance is never hidden, never quit, and never ended.
+    /// CONTRACT: `true` when activation attached to an instance already running for the user.
+    /// An attached instance is never hidden, quit, or ended; render settings are still restored.
     pub(super) attached: bool,
-    /// The processes this app started, when it started them: what may be ended if the
-    /// engine stops answering, and what must never be ended otherwise. Empty while an
-    /// owned activation's process is still starting — `pending_id` keeps it watched.
+    /// Processes this app started for this instance and recorded in `engine_processes`.
+    /// Ended via `terminate_owned` only when the engine is abandoned or does not exit after `Quit`.
+    /// Empty while an owned activation's process is still starting (`pending_id` watches it).
     pub(super) owned_pids: Vec<u32>,
-    /// The pending activation record watching this engine's still-starting process.
+    /// `PendingActivation` record id watching this engine's still-starting process.
     pending_id: Option<u64>,
-    /// The pre-activation timestamp a still-pending process must have started after.
+    /// Pre-activation timestamp a late process must start at/after; UNIT: FILETIME ticks (100 ns).
     pending_cutoff: Option<u64>,
-    /// When this engine last drew a page. Each family's engine is on its own
-    /// clock, so the family asked for most recently is the one that outlives the
-    /// others rather than one idle time standing for all of them.
+    /// When this engine last drew a page (set at creation and by `worker.rs` after each render).
+    /// Each family's engine runs on its own clock, so the most recently used family outlives others.
     pub(super) idle_since: Instant,
-    /// Whether the automation settings a render needs are on the instance right
-    /// now. They are taken for a render and put back when it is over, so this is
-    /// `false` whenever the engine is sitting idle — which is what an engine kept
-    /// for an hour, or for good, spends almost all of its life doing.
+    /// Whether render settings are currently applied and await `restore_settings`; `false` while
+    /// the engine sits warm/idle between documents.
     settings_taken: bool,
-    /// What the instance said about those settings before the render took them,
-    /// read fresh for each render rather than once at creation.
+    /// `DisplayAlerts`/`AutomationSecurity` values read from the instance before the current render,
+    /// held for `restore_settings` (read fresh per render, never cached from creation).
     previous_alerts: Option<VARIANT>,
     previous_security: Option<VARIANT>,
-    /// Whether this engine is being let go because it refused a page rather than
-    /// because it has been idle. A refusal is what an instance that has lost its
-    /// automation state answers with, and it is ended rather than quit — see
-    /// [`Self::abandon`] and the drop below.
+    /// Set by `abandon`: the engine refused a page (lost automation state), so `Drop` ends its owned
+    /// processes with `terminate_owned` instead of calling `Quit` (which could hang).
     abandoned: bool,
 }
 
-/// Whether an engine of `app_kind` is let go: `idle` has expired and, where that is the away
-/// timer, the local preview is not showing a document of the family.
+/// Whether an engine of `app_kind` may be let go: `afk::engine_is_idle(idle, idle_for)` plus, for
+/// `EngineIdle::Away` only, no local preview of this family on screen.
 ///
-/// `Away` spares the family the hover or pin on this process's screen is drawn by; an unused
-/// sibling family is still let go. `Seconds` and `Indefinite` keep their own answers unchanged.
+/// `Seconds(n)` expires at `idle_for >= n`; `Indefinite` never; `Away` expires when the run is away
+/// (`src/app/afk.rs::the_run_is_away`) or `idle_for >= afk_timer_seconds`, but spares the family
+/// the local hover/pin is showing while it stays up. An unused sibling family is still let go.
 pub(super) fn the_engine_is_idle(
     idle: EngineIdle,
     app_kind: OfficeApp,
@@ -109,35 +102,38 @@ pub(super) fn the_engine_is_idle(
         && !(idle == EngineIdle::Away && a_local_preview_shows_family(app_kind))
 }
 
-/// The processes of `image_name` that were not running before an automation object was
-/// created, looked for over a brief window after it returns.
-///
-/// COM activation can return once the object is registered while the application's
-/// process is still appearing in a process snapshot, so the process is not looked for
-/// only once. The worker is apartment-threaded and pumps messages while it looks, so the
-/// server is not held up by the wait.
+/// UNIT: duration (500 ms) that `harvest_new_processes` keeps polling after `Object::create`
+/// returns, because COM activation can return before the application process appears in a snapshot.
 const OWNED_PID_HARVEST_WINDOW: Duration = Duration::from_millis(500);
+/// UNIT: ms message-queue wait between harvest polls; the worker pumps messages each round so the
+/// apartment-threaded server is not blocked while it looks.
 const OWNED_PID_HARVEST_POLL_MS: u32 = 25;
 
-/// How far a process's start time may fall before the timestamp taken just before
-/// `CoCreateInstance` and still belong to that activation. Both are read from the same
-/// system clock, but rounding at their two edges can move one by a few milliseconds.
+/// Tolerance between a process start time and the pre-activation cutoff; UNIT: FILETIME ticks
+/// (100 ns), 20_000_000 = 2 s. Both come from the system clock; the tolerance absorbs rounding
+/// and snapshot delay at the boundary. A process with `created == 0` (unreadable) never counts as
+/// new (`is_new_since`).
 const OWNERSHIP_SKEW_TICKS: u64 = 20_000_000;
 
-/// How long an abandoned activation is watched for an Office process that appears
-/// after the worker that asked for it has been given up on.
+/// UNIT: duration (10 s) an abandoned activation record stays after abandonment so a late-starting
+/// Office process can still be swept (`PendingActivation::remove_at`).
 const PENDING_ACTIVATION_GRACE: Duration = Duration::from_secs(10);
+/// UNIT: ms sleep between sweeps in `pending_sweeper_main` (200 ms).
 const PENDING_SWEEP_INTERVAL: Duration = Duration::from_millis(200);
-/// The longest after its activation a late Office process can still be swept: an
-/// activation abandoned long afterwards must not reach processes another app's
-/// automation began in the meantime.
+/// Maximum time after its activation (`cutoff`) a late Office process may still be attributed to
+/// it; UNIT: FILETIME ticks (100 ns), 150_000_000 = 15 s. Bounds the sweep so an old abandoned
+/// activation cannot claim processes started by a later one.
 const ACTIVATION_SPAWN_WINDOW_TICKS: u64 = 150_000_000; // 15 seconds
 
+/// Latest creation tick attributed to an abandoned activation: `min(now, cutoff + 15 s)`. Processes
+/// created after this belong to a later activation (`sweep_pending_activations` skips them).
 fn activation_sweep_upper_bound(cutoff: u64, now: u64) -> u64 {
     now.min(cutoff.saturating_add(ACTIVATION_SPAWN_WINDOW_TICKS))
 }
 
-/// A process that appeared after an activation, as ownership sees it.
+/// Process snapshot data used to classify ownership of an activation.
+/// UNIT: `created` = FILETIME ticks (100 ns); `parent_image` = parent image name, `None` when the
+/// parent pid is absent from the snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Candidate {
     pub(super) pid: u32,
@@ -156,26 +152,32 @@ pub(super) enum Ownership {
     Owned(Vec<u32>),
 }
 
+/// Whether `created` (FILETIME ticks) is at/after `cutoff` within `OWNERSHIP_SKEW_TICKS`;
+/// `created == 0` (unreadable start time) is never new.
 fn is_new_since(created: u64, cutoff: u64) -> bool {
     created != 0 && created.saturating_add(OWNERSHIP_SKEW_TICKS) >= cutoff
 }
 
+/// DCOM-launched Office processes appear as children of `svchost.exe`.
 fn is_automation_launched(parent_image: Option<&str>) -> bool {
     parent_image.is_some_and(|parent| parent.eq_ignore_ascii_case("svchost.exe"))
 }
 
+/// A process launched by `explorer.exe` is a concurrent user launch of Office.
 fn is_explorer_launched(parent_image: Option<&str>) -> bool {
     parent_image.is_some_and(|parent| parent.eq_ignore_ascii_case("explorer.exe"))
 }
 
 /// Decide whether an activation attached to the user's instance or owns new processes.
 ///
-/// Pure so the rule can be tested without Office: an empty `before` never answers
-/// `Attached` — an instance that did not exist before `CoCreateInstance` succeeded is this
-/// app's own even while its process has not shown up yet — and a non-empty `before` with
-/// nothing new is the user's own instance. Every new process is listed, with automation
-/// launches (DCOM's `svchost.exe` parent) preferred over a concurrent user launch from
-/// `explorer.exe`.
+/// Pure so the rule is testable without Office. Candidates are processes not in `before` and new
+/// since `cutoff` (`is_new_since`). `com_pid` (window owner COM reported) is owned if not in
+/// `before`, even when the harvest missed it. Otherwise preference order: automation launches
+/// (`svchost.exe` parent); if none, non-Explorer fresh processes; an Explorer-parented launch while
+/// `before` is non-empty is ignored as a concurrent user launch (`Attached`); with `before` empty,
+/// all fresh processes are owned. An empty `before` with nothing new is `Owned(vec![])`, never
+/// `Attached`: an instance absent before `CoCreateInstance` succeeded is this app's even while its
+/// process has not appeared yet.
 pub(super) fn classify_ownership(
     before: &[u32],
     candidates: &[Candidate],
@@ -238,7 +240,8 @@ pub(super) fn classify_ownership(
     }
 }
 
-/// The window handle an automation object exposes, where its family exposes one.
+/// Window handle exposed by an automation object: tries `Hwnd`, `HWND`, `ActiveWindow.Hwnd`, then
+/// `Windows(1).Hwnd`. Non-positive or non-integer values yield `None`.
 fn hwnd_from_com(app: &Object) -> Option<HWND> {
     let value = app
         .value("Hwnd")
@@ -265,8 +268,9 @@ fn hwnd_from_com(app: &Object) -> Option<HWND> {
     Some(HWND(raw as isize as *mut core::ffi::c_void))
 }
 
-/// The process id of the automation object's own window, when the family exposes one and
-/// the window belongs to a fresh process of that family.
+/// Process id of the automation object's own window, when the family exposes one and the window
+/// belongs to a fresh process of `app_kind`'s image: pid not in `before` and
+/// `is_new_since(fact.created, cutoff)`. `resolve_pending_once` calls this with an empty `before`.
 fn owned_pid_from_com(
     app: &Object,
     app_kind: OfficeApp,
@@ -288,6 +292,7 @@ fn owned_pid_from_com(
         .map(|fact| fact.pid)
 }
 
+/// Fresh `image_name` processes not in `before` and new since `cutoff`, as ownership candidates.
 fn candidates_from_facts(image_name: &str, before: &[u32], cutoff: u64) -> Vec<Candidate> {
     engine_processes::processes_with_facts(image_name)
         .into_iter()
@@ -300,11 +305,12 @@ fn candidates_from_facts(image_name: &str, before: &[u32], cutoff: u64) -> Vec<C
         .collect()
 }
 
-/// Collect every new process of `image_name` that appears during the harvest window.
+/// Collect every new process of `image_name` appearing during `OWNED_PID_HARVEST_WINDOW`.
 ///
-/// The poll does not stop at the first one: an Office activation can bring up more than
-/// one process, and the ones that appeared are all adopted before anything else is asked
-/// of the instance.
+/// COM activation can return before the application's process appears in a process snapshot, so
+/// polling runs for the whole window rather than stopping at the first hit; one activation may
+/// start several processes. The worker pumps messages between polls so the apartment-threaded
+/// server is not blocked.
 fn harvest_new_processes(image_name: &str, before: &[u32], cutoff: u64) -> Vec<Candidate> {
     let deadline = Instant::now() + OWNED_PID_HARVEST_WINDOW;
     let mut found: Vec<Candidate> = Vec::new();
@@ -332,25 +338,38 @@ fn harvest_new_processes(image_name: &str, before: &[u32], cutoff: u64) -> Vec<C
 /// abandoned (or switched off). Kept only so a late-appearing automation-launched Office
 /// process can be swept without touching any process that existed before the activation.
 struct PendingActivation {
+    /// Record id returned by `register_pending`; held by `Engine::pending_id` until resolved.
     id: u64,
+    /// Office executable name (e.g. `WINWORD.EXE`) this activation was for.
     image: &'static str,
+    /// Pre-activation start-time cutoff; UNIT: FILETIME ticks (100 ns).
     cutoff: u64,
+    /// Pids running before activation; never swept.
     before_pids: Vec<u32>,
+    /// `None` while active; after abandonment: upper creation tick (FILETIME) still attributed to
+    /// this activation (`activation_sweep_upper_bound`).
     abandoned_after: Option<u64>,
+    /// Grace deadline after abandonment; `sweep_pending_activations` drops the record once passed.
     remove_at: Option<Instant>,
 }
 
+/// Next `PendingActivation::id`; unique ids only, relaxed ordering is enough.
 static NEXT_PENDING_ID: AtomicU64 = AtomicU64::new(1);
+/// INVARIANT: at most one `pending_sweeper_main` thread; claimed by `ensure_pending_sweeper`,
+/// released/re-claimed under `PENDING_ACTIVATIONS` on exit in `pending_sweeper_main`.
 static PENDING_SWEEPER_RUNNING: AtomicBool = AtomicBool::new(false);
+/// All pending activations; guarded by `pending_lock` (poison recovered).
 static PENDING_ACTIVATIONS: Lazy<Mutex<Vec<PendingActivation>>> =
     Lazy::new(|| Mutex::new(Vec::new()));
 
+/// Lock `PENDING_ACTIVATIONS`, recovering a poisoned mutex (a panic elsewhere must not wedge sweeps).
 fn pending_lock() -> std::sync::MutexGuard<'static, Vec<PendingActivation>> {
     PENDING_ACTIVATIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Record an activation before `CoCreateInstance`; returns its id for `complete_pending`/`abandon_pending`.
 fn register_pending(image: &'static str, before_pids: Vec<u32>, cutoff: u64) -> u64 {
     let id = NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed);
     pending_lock().push(PendingActivation {
@@ -364,8 +383,9 @@ fn register_pending(image: &'static str, before_pids: Vec<u32>, cutoff: u64) -> 
     id
 }
 
-/// Remove a pending activation once its engine has resolved. `false` means it was already
-/// abandoned while the activation was in flight.
+/// Remove a pending activation once its engine resolved. Returns `false` when the record is missing
+/// or was already abandoned (`abandoned_after.is_some()`): the sweeper then owns late processes and
+/// the caller must not adopt or hide them.
 fn complete_pending(id: u64) -> bool {
     let mut pending = pending_lock();
     let Some(position) = pending.iter().position(|entry| entry.id == id) else {
@@ -375,6 +395,8 @@ fn complete_pending(id: u64) -> bool {
     entry.abandoned_after.is_none()
 }
 
+/// Mark one pending activation abandoned: set its attribution upper bound and removal grace, start
+/// the sweeper if needed, sweep once. No-op if the record is gone.
 fn abandon_pending(id: u64) {
     {
         let mut pending = pending_lock();
@@ -391,6 +413,8 @@ fn abandon_pending(id: u64) {
     sweep_pending_activations();
 }
 
+/// Mark every active pending activation abandoned and sweep once. Called from `end_owned_office`
+/// when a worker is given up on, the Office tier switches off, or the app shuts down.
 fn abandon_all_pending() {
     let now = engine_processes::filetime_now();
     let mut any = false;
@@ -410,6 +434,7 @@ fn abandon_all_pending() {
     }
 }
 
+/// Start `pending_sweeper_main` unless already running (`PENDING_SWEEPER_RUNNING`).
 fn ensure_pending_sweeper() {
     if PENDING_SWEEPER_RUNNING.swap(true, Ordering::AcqRel) {
         return;
@@ -417,6 +442,11 @@ fn ensure_pending_sweeper() {
     std::thread::spawn(pending_sweeper_main);
 }
 
+/// Sweeper loop: sweep, then sleep `PENDING_SWEEP_INTERVAL` while any abandoned record exists.
+///
+/// GOTCHA: releasing `PENDING_SWEEPER_RUNNING` and re-checking/claiming it under the lock prevents
+/// a lost wake when `abandon_pending` races the exit; a lost re-claim means another thread took
+/// over, so this one exits.
 fn pending_sweeper_main() {
     loop {
         sweep_pending_activations();
@@ -439,8 +469,13 @@ fn pending_sweeper_main() {
     }
 }
 
-/// End DCOM-launched Office processes that appeared for an abandoned activation, and drop
-/// pending records whose grace window is over.
+/// End automation-launched Office processes attributable to abandoned activations, then drop
+/// records past `remove_at`.
+///
+/// A process is swept only when: pid not in `before_pids`; not already recorded in
+/// `engine_processes` (`recorded_created` is `None`); `is_new_since(created, cutoff)`;
+/// `created <= abandoned_after` (a later process belongs to a newer activation); parent image is
+/// `svchost.exe` (`is_automation_launched`). Ends via `terminate_verified(pid, image, Some(created))`.
 fn sweep_pending_activations() {
     let snapshot: Vec<(&'static str, u64, Vec<u32>, u64)> = pending_lock()
         .iter()
@@ -478,13 +513,14 @@ fn sweep_pending_activations() {
     pending_lock().retain(|entry| entry.remove_at.is_none_or(|remove_at| now < remove_at));
 }
 
-/// End every Office automation process this app started and recorded, waiting for each to
-/// go, and sweep any abandoned activation whose process appears late.
+/// End every recorded Office automation process this app started (`engine_processes::end_recorded`),
+/// wait for them to go, and sweep abandoned pending activations.
 ///
-/// Scoped to the three Office images rather than `terminate_all_owned`: a worker given up
-/// on, an Office tier switched off, or the app shutting down while the worker is stuck is
-/// about Office, and must never end the LibreOffice engine, a WebView2 browser, a converter
-/// or a player the rest of the app is holding.
+/// Scoped to the three Office images (`OfficeApp::image_name()`) rather than
+/// `engine_processes::terminate_all_owned`: it runs when a worker is abandoned, the Office tier is
+/// switched off, or shutdown finds the worker stuck, and must never end the LibreOffice engine, a
+/// WebView2 browser, a converter, or a player held by the rest of the app.
+/// Callers: `src/engines/office_render/worker.rs` (`shutdown`, `stop_engines`, `abandon_generation`).
 pub(super) fn end_owned_office() {
     for app in [OfficeApp::Word, OfficeApp::Excel, OfficeApp::PowerPoint] {
         engine_processes::end_recorded(app.image_name());
@@ -492,11 +528,11 @@ pub(super) fn end_owned_office() {
     abandon_all_pending();
 }
 
-/// Whether this process's own preview — the hover or the pin on its screen — is showing a
-/// document of `app_kind`'s family.
+/// Whether this process's own preview (hover or pin on this screen) shows a document of
+/// `app_kind`'s family.
 ///
-/// **This process's preview only**, so a detached window spares the engine its own pin is drawn
-/// by and never one another process is showing.
+/// This process's preview only: a detached window in another process spares its own pin's engine,
+/// never this process's. XREF: `src/ui/preview_window/requests.rs::a_local_preview_shows`.
 fn a_local_preview_shows_family(app_kind: OfficeApp) -> bool {
     crate::ui::preview_window::a_local_preview_shows(|path| {
         crate::formats::office_formats::app_for(path) == Some(app_kind)
@@ -507,10 +543,9 @@ impl Engine {
     pub(super) fn create(app_kind: OfficeApp) -> Option<Self> {
         let image = app_kind.image_name();
 
-        // What is running before the instance is created, and when that snapshot was
-        // taken, so the processes this app starts can be told from the user's own —
-        // including one that starts slowly and is not yet in a snapshot when
-        // `CoCreateInstance` returns.
+        // Snapshot the family's running pids and the pre-activation timestamp so processes this
+        // activation starts can be told from the user's own — including a slow starter not yet in a
+        // snapshot when `CoCreateInstance` returns.
         let cutoff = engine_processes::filetime_now();
         let before: Vec<u32> = engine_processes::processes_with_facts(image)
             .into_iter()
@@ -523,20 +558,18 @@ impl Engine {
             return None;
         };
 
-        // Ask the automation object for its own window first (the exact process that
-        // answered), and fall back to every new process of this family that appeared
-        // over the harvest window. A process that was not there before activation and
-        // began at or after it is this app's: an instance that did not exist before
-        // `CoCreateInstance` succeeded is ours even while its process is still starting.
+        // Ask COM for its own window's pid first (the exact process that answered), then fall back
+        // to every new process of this family over the harvest window. New-since-cutoff processes
+        // not in `before` are ours; an instance absent before `CoCreateInstance` succeeded stays
+        // ours even while its process is still starting.
         let com_pid = owned_pid_from_com(&app, app_kind, &before, cutoff);
         let candidates = harvest_new_processes(image, &before, cutoff);
         let ownership = classify_ownership(&before, &candidates, com_pid, cutoff);
 
         let keep_pending = matches!(&ownership, Ownership::Owned(pids) if pids.is_empty());
         if !keep_pending && !complete_pending(pending_id) {
-            // The activation was abandoned while it was still starting. Whatever
-            // appeared belongs to the abandoned activation's sweeper, not to this stale
-            // worker.
+            // Activation was abandoned while still starting: whatever appeared belongs to the
+            // sweeper, not to this stale worker.
             return None;
         }
 
@@ -548,8 +581,8 @@ impl Engine {
             engine_processes::record(image, *pid);
         }
 
-        // An instance the user already had open is never hidden: hiding it would take
-        // their windows away. One this app started is hidden here, before it can show.
+        // User's own instance is never hidden (that would take their windows away); an owned
+        // instance is hidden here, before it can show.
         if !attached {
             let _ = app.set("Visible", VARIANT::from(false));
         }
@@ -569,10 +602,11 @@ impl Engine {
         })
     }
 
-    /// Resolve an owned engine whose process had not appeared when activation returned:
-    /// ask COM for its window once more and take one process snapshot. Called on every
-    /// render step and before the engine is dropped, so a slow-spawning Office process is
-    /// still hidden, recorded, adopted and cleaned up.
+    /// Resolve an owned engine whose process had not appeared at activation: ask COM for its window
+    /// once more and take one process snapshot. Called at the start and end of `render` and
+    /// `render_whole` and from `Drop` (non-attached), so a slow-spawning Office process is still
+    /// hidden, recorded and adopted. If the activation was abandoned meanwhile, `complete_pending`
+    /// returns false and the sweeper keeps ownership of late processes.
     fn resolve_pending_once(&mut self) {
         let Some(id) = self.pending_id else {
             return;
@@ -611,16 +645,12 @@ impl Engine {
     ) -> bool {
         self.resolve_pending_once();
 
-        // What a render needs of the instance it runs in is taken for the render
-        // and put back as soon as it is over. Nothing of the user's is therefore
-        // held reconfigured while the engine sits warm between documents, which is
-        // what an engine kept for an hour — or for good — would otherwise be doing
-        // for almost the whole of its life.
+        // Settings are taken per render and restored right after: a warm engine (kept an hour or
+        // forever) must not hold the user's Office reconfigured while idle.
         self.take_settings();
 
-        // The one part of a render that is on screen is Office's own progress
-        // window, and only for a process this app started — see
-        // `ProgressWindowHider`.
+        // The only screen-visible part of a render is Office's own progress window, and only for
+        // processes this app started (`owned_pids`); see `ProgressWindowHider`.
         let _hiders: Vec<ProgressWindowHider> = self
             .owned_pids
             .iter()
@@ -639,9 +669,9 @@ impl Engine {
         rendered
     }
 
-    /// The whole document as one PDF, for a pin's Full Mode viewer: the same
-    /// hygiene as `render`, over the export that lays out every page, slide or
-    /// sheet rather than the first one.
+    /// Export the whole document as one PDF for a pin's Full Mode viewer: same settings and
+    /// progress-window hygiene as `render`, over `renderers::render_*_whole` (all pages/slides/sheets
+    /// rather than the first page). Caller: `src/engines/office_render/worker.rs::render_whole_request`.
     pub(super) fn render_whole(&mut self, source: &Path, target: &RenderTarget) -> bool {
         self.resolve_pending_once();
         self.take_settings();
@@ -663,14 +693,13 @@ impl Engine {
         rendered
     }
 
-    /// Suppress dialogs and switch macros off for the render that is about to run,
-    /// keeping what the instance said so it can be put back.
+    /// Suppress dialogs and disable macros for the coming render, saving the instance's current
+    /// `DisplayAlerts` and `AutomationSecurity` for `restore_settings`.
     ///
-    /// These are read here rather than once at creation because they are not the
-    /// engine's to hold. An instance may be the user's own Word or Excel, which
-    /// they may have changed themselves since the engine was created, and what is
-    /// put back afterwards should be what the instance says now rather than what it
-    /// said an hour ago.
+    /// WHY read per render, not once at creation: the instance may be the user's own Word/Excel whose
+    /// settings changed since; restoring must put back what the instance says now. Sets
+    /// `AutomationSecurity` to `MSO_AUTOMATION_SECURITY_FORCE_DISABLE` and `DisplayAlerts` via
+    /// `renderers::alerts_off`; setter errors are ignored (property may be absent).
     fn take_settings(&mut self) {
         if self.settings_taken {
             return;
@@ -688,12 +717,10 @@ impl Engine {
         self.settings_taken = true;
     }
 
-    /// Put back what [`Self::take_settings`] kept, leaving the process warm.
-    ///
-    /// This is the state an engine kept for a long time rests in: the settings
-    /// belong to a render rather than to a process, and an instance that is doing
-    /// nothing this app's business has no business holding another application's
-    /// dialogs off or its macros switched off.
+    /// Put back the `DisplayAlerts` and `AutomationSecurity` values saved by `take_settings` and
+    /// clear `settings_taken`, leaving the process warm. No-op when `settings_taken` is false.
+    /// Settings belong to a render, not to a process: an idle engine must not hold another app's
+    /// dialogs off or macros disabled.
     fn restore_settings(&mut self) {
         if !self.settings_taken {
             return;
@@ -708,29 +735,23 @@ impl Engine {
         self.settings_taken = false;
     }
 
-    /// Whether this engine has been kept as long as the settings say it may be.
+    /// Whether this engine has been kept as long as the Office TTL setting allows
+    /// (`the_engine_is_idle(engine_idle(), app_kind, idle_since.elapsed())`).
     ///
-    /// Two rules, one per value of the family's TTL setting. An engine set to `Away` is let go
-    /// once the run has gone the AFK timer without hover, preview or pin activity, with its idle
-    /// time not consulted at all — except for the family the local hover or pin preview is still
-    /// showing, which is spared while it stays on screen; any other value is the idle time the
-    /// engine is kept by, and `Indefinitely` one that never has.
+    /// `Away` expires when the run is away (`afk::the_run_is_away`) OR this engine's idle reaches
+    /// `afk_timer_seconds`, and spares the family a local preview is showing; `Seconds(n)` expires
+    /// after n seconds idle; `Indefinite` never expires.
     ///
-    /// What is let go of is the engine rather than what it drew: a rendered page is held in
-    /// `RENDERS` and not in the automation object, so a preview on screen stays on screen
-    /// while the engine that produced it goes.
+    /// Only the COM engine is dropped; rendered pages live in `src/engines/document_cache.rs`
+    /// (stored by `worker.rs`), so a preview on screen stays while its engine goes.
     fn is_idle(&self) -> bool {
         the_engine_is_idle(engine_idle(), self.app_kind, self.idle_since.elapsed())
     }
 
-    /// Let go of an engine that has just refused a page.
-    ///
-    /// The process this app started is ended rather than asked to quit: a quit is
-    /// another call into the instance that refused — and an unanswered one holds
-    /// the worker for as long as it is waited on — while the instance is one
-    /// nothing is owed to, since it holds no document of the user's. An instance
-    /// the user is working in is never one this app created, and is not ended by
-    /// this: `attached` is what stops it, the same as everywhere else.
+    /// Mark the engine as refused-a-page and let `Drop` end it: an instance that lost its automation
+    /// state answers refusals, and `Quit` would be another call into it that can hang the worker.
+    /// Owned processes are ended via `engine_processes::terminate_owned`; an attached user instance
+    /// is still only restored (`Drop` checks `attached` first).
     pub(super) fn abandon(mut self) {
         self.abandoned = true;
     }
@@ -742,23 +763,20 @@ impl Drop for Engine {
             self.resolve_pending_once();
         }
         if let Some(id) = self.pending_id.take() {
-            // The process never showed while this engine lived: keep the activation
-            // watched so one that appears late is still swept.
+            // The process never showed while this engine lived: keep the activation watched so a
+            // late-appearing process is still swept.
             abandon_pending(id);
         }
 
-        // The user's own instance is left as it was found: only the settings a render
-        // took are put back, and it is never hidden, quit or ended.
+        // User's own instance: restore any render settings and leave it exactly as found — never
+        // hidden, quit, or ended.
         if self.attached {
             self.restore_settings();
             return;
         }
 
-        // An engine that refused a page and is this app's own process is ended
-        // where it stands: asking it to quit costs seconds when it does not
-        // answer — the quit is pumped for a while before the process is ended
-        // anyway — and there is nothing to put back in a process that is about to
-        // go. Every process recorded for it is ended, not only the first.
+        // Refused engine: end every recorded process in place. No `Quit` (another call it may not
+        // answer); nothing to restore in a process about to go.
         if self.abandoned {
             for pid in &self.owned_pids {
                 engine_processes::terminate_owned(*pid);
@@ -766,9 +784,9 @@ impl Drop for Engine {
             return;
         }
 
-        // Alerts stay suppressed across `Quit`: putting them back first lets Word pop a
-        // Save or Recovery dialog that the Quit then waits on forever. Nothing of the
-        // settings is put back in a process that is about to go.
+        // GOTCHA: keep DisplayAlerts suppressed across `Quit`; restoring alerts first lets Word pop
+        // a Save/Recovery dialog and `Quit` waits on it forever. Nothing is restored in a process
+        // about to go.
         let _ = self.app.set("DisplayAlerts", alerts_off(self.app_kind));
         self.settings_taken = false;
         self.previous_alerts = None;
@@ -778,37 +796,29 @@ impl Drop for Engine {
 
         for pid in self.owned_pids.clone() {
             let created = engine_processes::recorded_created(pid).filter(|&created| created != 0);
-            // An Office application finishes quitting while its automation client
-            // is pumping: one that is told to quit and then abandoned can sit there
-            // for good, which is what an Excel instance left behind every time
-            // looks like. So the quit is given a moment of pumping, and a process
-            // that is still there after it — one this app started, and verified as
-            // still being that application — is ended rather than left running.
+            // An Office app finishes quitting only while its automation client pumps messages; a
+            // `Quit` that is not pumped can leave the process forever (seen with Excel). Pump for up
+            // to 2 s (`wait_for_exit`); a process still alive after that is ended via
+            // `terminate_owned`, which verifies image and recorded start time before terminating.
             if wait_for_exit(pid, created) {
                 engine_processes::forget(pid);
             } else {
-                // Still there after being asked to quit, so it is ended rather than
-                // left running. What it costs if it outlasts that too is a record
-                // kept until something sees it gone, which is what stops the next
-                // engine of this family from being started beside it.
+                // Still alive after `Quit`: end it. If it outlasts termination too, its
+                // `engine_processes` record stays until something observes it gone; while recorded,
+                // `worker.rs` refuses to start a second engine of this family beside it.
                 engine_processes::terminate_owned(pid);
             }
         }
     }
 }
 
-/// The engines the tier is holding, one per family.
+/// The tier's held engines: one slot per Office family.
 ///
-/// A family's engine is only ever asked for its own documents — Word cannot open
-/// a workbook and Excel cannot open a deck — so one slot for the whole tier meant
-/// a folder holding one of each cost an Office start every time the pointer
-/// crossed between them, with the family it had just left quit on the way out.
-/// Each family keeps its own engine instead: three at the very most, since three
-/// is how many families a preview can ask about, and only for the ones actually
-/// being asked for pages.
-///
-/// Each is let go on its own clock rather than the tier having one idle time
-/// between them, so the family last asked for is the one that outlives the rest.
+/// WHY per-family: Word cannot open a workbook and Excel cannot open a deck, so a single slot cost
+/// an Office start every time the pointer crossed between families (with the previous family quit
+/// on the way out). At most three (one per `OfficeApp` variant), created only for families actually
+/// asked for pages, each reaped on its own `idle_since` clock so the most recently used family
+/// outlives the rest.
 pub(super) struct Engines {
     word: Option<Engine>,
     excel: Option<Engine>,
@@ -840,8 +850,7 @@ impl Engines {
         }
     }
 
-    /// The three slots, for the sweeps that act on every engine rather than on
-    /// one family's.
+    /// The three slots, for sweeps that act on every engine rather than one family's.
     fn all_mut(&mut self) -> [&mut Option<Engine>; 3] {
         [&mut self.word, &mut self.excel, &mut self.powerpoint]
     }
@@ -852,14 +861,18 @@ impl Engines {
             .flatten()
     }
 
-    /// Whether any engine has gone long enough without a page to be let go.
+    /// Whether any held engine is due to be let go (`Engine::is_idle`).
     pub(super) fn has_idle(&self) -> bool {
         self.iter().any(Engine::is_idle)
     }
 
-    /// How long until the next held engine may be let go, or `None` when nothing is owed:
-    /// no engine is held, every one is kept indefinitely, or the only deadlines belong to
-    /// families a local preview is still showing (whose going wakes the worker).
+    /// Time until the next held engine may be let go, or `None` when nothing is owed: no engine
+    /// held, every engine `Indefinite`, or only `Away` families spared because a local preview shows
+    /// them (`src/ui/preview_window/requests.rs` wakes the worker when the preview changes).
+    ///
+    /// `Seconds(n)` -> `idle_since + n`. `Away` -> earlier of `until_away()` (`now + left`, absent
+    /// when no activity has been recorded yet) and the per-engine cap `idle_since +
+    /// afk::timer_duration()`. Saturates at zero. Caller: `worker.rs::wait_for_the_next_idle_expiry`.
     pub(super) fn next_idle_in(&self) -> Option<Duration> {
         let idle = engine_idle();
         let now = Instant::now();
@@ -891,8 +904,8 @@ impl Engines {
         next.map(|deadline| deadline.saturating_duration_since(now))
     }
 
-    /// Let go of every engine that has been idle long enough. Each drop is a COM
-    /// call of its own, which is why the caller does this inside the work marker.
+    /// Drop every engine due to be let go (`Engine::is_idle`). Each `Drop` calls COM (`Quit`), so
+    /// `worker.rs` wraps this in the work marker (`begin_work`/`end_work`) for the stuck watchdog.
     pub(super) fn drop_idle(&mut self) {
         for engine in self.all_mut() {
             if engine.as_ref().is_some_and(Engine::is_idle) {
@@ -905,17 +918,17 @@ impl Engines {
         self.iter().next().is_none()
     }
 
-    /// Let go of every engine that is left, which is what the worker does as it
-    /// ends: the thread owns them, so they go with it.
+    /// Drop every held engine; the worker calls this as it ends or when the Office tier is switched
+    /// off (the thread owns the engines, so they go with it).
     pub(super) fn drop_all(&mut self) {
         for engine in self.all_mut() {
             *engine = None;
         }
     }
 
-    /// Let go of every engine an abandoned worker owns: each is dropped with its
-    /// abandonment flag set, so its own processes are ended without asking a dead COM
-    /// object to quit, and without touching the current worker's state.
+    /// Drop every engine an abandoned worker owns, each with `abandon()` set: owned processes are
+    /// ended without calling COM `Quit` on a dead object, and without touching the current worker's
+    /// state. Caller: `worker.rs` exit path when `!is_current_worker(generation)`.
     pub(super) fn abandon_and_drop_all(&mut self) {
         for engine in self.all_mut() {
             if let Some(engine) = engine.take() {
@@ -925,11 +938,12 @@ impl Engines {
     }
 }
 
-/// Give a process a moment to exit, pumping messages while it does — which is what
-/// an Office application that has been asked to quit may be waiting for. `true`
-/// when that same process is gone: the identity check is the recorded start time, not
-/// the bare id, so an id that has been handed to another process does not hold the
-/// wait open.
+/// Pump messages for up to 2 s while `pid` exits; `true` once the process is gone.
+///
+/// Pumps with `wait_for_message(50)` because Office finishes quitting while its automation client
+/// pumps messages. `created` is the recorded start time (`None` when unknown/0, matching by pid
+/// only via `is_running_match`); a nonzero value verifies creation time, so a reused pid does not
+/// hold the wait open.
 pub(super) fn wait_for_exit(pid: u32, created: Option<u64>) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
 
@@ -943,19 +957,17 @@ pub(super) fn wait_for_exit(pid: u32, created: Option<u64>) -> bool {
     !engine_processes::is_running_match(pid, created)
 }
 
-/// Take Office's own progress window off the screen for as long as a render lasts.
+/// Hides Office's export progress window (`MSO_PROGRESS_WINDOW_CLASS`, "Publishing…") for the
+/// lifetime of a render.
 ///
-/// Exporting a page is work Office shows a progress bar for — the wide, short
-/// "Publishing…" window in the middle of the desktop — and it shows it whether or
-/// not the application it belongs to is visible, and through every setting this
-/// engine holds: alerts, screen updating and the automation security mode were all
-/// measured against it, and none of them keeps it off the screen. What the window
-/// is, though, is a progress bar — nothing about the export depends on it being
-/// seen — so it is hidden while the render runs. It is hidden only in a process
-/// this app started: an instance the user is working in keeps every window it
-/// owns, the same as it keeps its dialogs and its macros.
+/// WHY: exporting shows this wide, short progress bar on the desktop even when the Office app is
+/// invisible, and DisplayAlerts/ScreenUpdating/AutomationSecurity do not suppress it (measured);
+/// hiding it is safe because the export does not depend on it being seen. Constructed only for
+/// `owned_pids`, so a user's own Office keeps every window (as it keeps its dialogs and macros).
 struct ProgressWindowHider {
+    /// Set true by `Drop`; the watcher thread exits after its current `PROGRESS_WAIT_MS` wait.
     stop: Arc<AtomicBool>,
+    /// Watcher thread; `Drop` joins it so the hook is unhooked before the render returns.
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -965,12 +977,10 @@ impl ProgressWindowHider {
         let watching = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             unsafe {
-                // The bar is taken down the moment it is put up, so it is never
-                // part of a frame a display is showing: a sweep of the process's
-                // windows cannot be that prompt — the bar is up for a moment
-                // between the two, and that moment is what a hover used to show —
-                // and the sweep below is only what does not depend on an event
-                // arriving.
+                // GOTCHA: catch the bar the instant it is shown (WinEvent hook, out-of-context ->
+                // delivered through this thread's queue); an EnumWindows sweep alone is too slow
+                // (the bar was visible for a frame before the sweep). The periodic sweep stays as
+                // the fallback if an event never arrives.
                 let hook = SetWinEventHook(
                     EVENT_OBJECT_SHOW,
                     EVENT_OBJECT_SHOW,
@@ -983,9 +993,9 @@ impl ProgressWindowHider {
 
                 let mut swept = Instant::now();
                 while !watching.load(Ordering::Acquire) {
-                    // The thread has to pump messages for the hook to be called at
-                    // all, and what it pumps is nothing else: no window belongs to
-                    // this thread.
+                    // ORDER: pump messages so the out-of-context hook callback runs at all; this
+                    // thread owns no windows, so pumping dispatches only the hook's messages. Sweep
+                    // every PROGRESS_SWEEP_INTERVAL, wait up to PROGRESS_WAIT_MS, re-check `stop`.
                     pump_messages();
                     if swept.elapsed() >= PROGRESS_SWEEP_INTERVAL {
                         swept = Instant::now();
@@ -1009,6 +1019,8 @@ impl ProgressWindowHider {
 
 impl Drop for ProgressWindowHider {
     fn drop(&mut self) {
+        // ORDER: set stop, then join; the join waits at most one wait+sweep interval and ensures
+        // `UnhookWinEvent` ran before the render returns.
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -1016,10 +1028,8 @@ impl Drop for ProgressWindowHider {
     }
 }
 
-/// Hide the window an event is about, when it is Office's progress bar.
-///
-/// The hook this is called by was made for one process's windows, so nothing else
-/// can reach it, and only a window being *shown* is reported.
+/// WinEvent callback (`EVENT_OBJECT_SHOW`) scoped by `SetWinEventHook` to the watched pid's
+/// windows; only a window being shown is reported.
 unsafe extern "system" fn progress_window_shown(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -1029,8 +1039,7 @@ unsafe extern "system" fn progress_window_shown(
     _thread: u32,
     _time: u32,
 ) {
-    // `OBJID_WINDOW` and `CHILDID_SELF`: the bar itself, rather than one of the
-    // accessibility objects inside it.
+    // `OBJID_WINDOW` (0) and `CHILDID_SELF` (0): the window itself, not an accessibility child.
     if object != 0 || child != 0 {
         return;
     }
@@ -1038,9 +1047,8 @@ unsafe extern "system" fn progress_window_shown(
     hide_when_progress_bar(window);
 }
 
-/// Hide one window, when it is the progress bar of the process being watched.
-/// Every other window is left where it is and the walk goes on: a window that is
-/// not this one says nothing about the windows after it.
+/// `EnumWindows` callback: hide `window` when its owner pid equals `pid` and it is the progress
+/// bar; always returns `BOOL(1)` so the walk continues regardless.
 unsafe extern "system" fn hide_progress_window(window: HWND, pid: LPARAM) -> BOOL {
     let mut owner = 0u32;
     GetWindowThreadProcessId(window, Some(&mut owner));
@@ -1051,7 +1059,8 @@ unsafe extern "system" fn hide_progress_window(window: HWND, pid: LPARAM) -> BOO
     BOOL(1)
 }
 
-/// Take a window off the screen when it is Office's progress bar and it is on it.
+/// Hide `window` (`SW_HIDE`) when it is visible and its class equals `MSO_PROGRESS_WINDOW_CLASS`;
+/// every other window is left untouched.
 unsafe fn hide_when_progress_bar(window: HWND) {
     if !IsWindowVisible(window).as_bool() {
         return;

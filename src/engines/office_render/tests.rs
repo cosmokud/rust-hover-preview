@@ -1,17 +1,15 @@
 use super::*;
 
-/// A request rendered where no worker is running, which is where these tests are.
-///
-/// The generation is the one the counter holds, so the check that a worker which
-/// has been given up on starts nothing is satisfied: what these tests are asking
-/// about is a render, not the worker that would normally make it.
+/// Call `worker::render_request` directly (no worker thread/queue) with the current
+/// `WORKER_GENERATION`, so `is_current_worker(generation)` passes; these tests exercise the
+/// render, not the worker.
 fn render_here(engines: &mut Engines, request: &RenderRequest) -> RenderOutcome {
     render_request(engines, request, WORKER_GENERATION.load(Ordering::Acquire))
 }
 
-/// A document of this module's own, in a folder the tests share: a page is kept by the
-/// document it was drawn for, so the names are what keep one test's document out of
-/// another's.
+/// Write a dummy source to `<temp>/rust-hover-preview-office-tests/documents/<name>`.
+/// Names must be distinct per test: the cache key hashes the path
+/// (`src/engines/document_cache.rs::key`).
 fn document(name: &str) -> PathBuf {
     let folder = std::env::temp_dir()
         .join("rust-hover-preview-office-tests")
@@ -24,12 +22,10 @@ fn document(name: &str) -> PathBuf {
     path
 }
 
-/// A slide is exported at the width the render was asked for, so a deck that was
-/// first previewed on a smaller display holds a page a larger one is right to ask
-/// for again — and one exported at the cap is not, which is what keeps asking for
-/// it from being a loop. A workbook's picture is the other raster Office draws, and
-/// it is nobody's export: it is the used range at the range's own size, so a larger
-/// display is not a reason to ask for one.
+/// `page_is_narrower_than` is true only for a PNG that is not a workbook picture and whose
+/// cached export width is below `slide_export_width(width)` (clamped to `MAX_SLIDE_EXPORT_WIDTH`).
+/// CONTRACT: a 1280-wide slide asks again for 1920/3840 boxes, not for 1200; a slide stored
+/// at the 1920 cap never asks again; a workbook's picture (used-range PNG) never asks again.
 #[test]
 fn asks_for_a_slide_again_when_a_wider_display_wants_one() {
     let source = document("wider.pptx");
@@ -67,10 +63,9 @@ fn asks_for_a_slide_again_when_a_wider_display_wants_one() {
         "a page already at the cap is not asked for again"
     );
 
-    // A workbook's picture is the other PNG a family draws, and it has no export width to
-    // ask again for: what it is is the used range at the size the range came out at,
-    // whatever box the render was asked for — so a second render would write the same
-    // picture, and asking for one would be a render paid on every hover.
+    // A workbook's picture is the other PNG a family draws: used-range PNG at the range's own
+    // size, not an export sized for the box (`page_is_workbook_picture`), so a larger display
+    // never asks for another render.
     let workbook = document("wider.xlsx");
     let picture = document_cache::store(
         &workbook,
@@ -89,7 +84,8 @@ fn asks_for_a_slide_again_when_a_wider_display_wants_one() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// A PNG of one colour, written the way a slide's export and a workbook's picture are.
+/// Uniform RGBA PNG bytes (10, 20, 30, 255) at `width` x `height`; the same PNG kind a slide
+/// export and a workbook's picture (`write_png`) store.
 fn picture_bytes(width: u32, height: u32) -> Vec<u8> {
     let mut written = std::io::Cursor::new(Vec::new());
     image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]))
@@ -99,8 +95,9 @@ fn picture_bytes(width: u32, height: u32) -> Vec<u8> {
     written.into_inner()
 }
 
-/// The engine's own lifecycle: one is started for each family, let go, and
-/// nothing is left behind.
+/// Manual probe (ignored; starts installed Office): for each family prints processes before,
+/// creates one `Engine`, prints `attached`/`owned_pids`, drops it, sleeps 3 s and prints
+/// processes after. No assertions.
 #[test]
 #[ignore = "starts the installed Office"]
 fn engine_lifecycle_probe() {
@@ -133,30 +130,29 @@ fn engine_lifecycle_probe() {
     }
 }
 
-/// A page that cannot be read is not a page: the side that draws a preview drops
-/// it, so the document is rendered again rather than answered with a preview that
-/// blinks away every time it is hovered.
+/// An unreadable kept page is dropped by the preview side
+/// (`src/readers/office_preview.rs::usable_page` via `source_kind`/`measure`), so the document
+/// is rendered again instead of every hover showing a frame that fails to decode.
 #[test]
 fn forgets_a_page_it_cannot_read() {
     use crate::readers::office_preview::{measure, source_kind, SourceKind};
 
-    // The test is about a page this tier produced, and what a hover asks of it: what the
-    // app's own `config.ini` holds is not what it is about, so the engine choice is the
-    // one that asks the tier (see `office_formats::page_engine`).
+    // This tier's page is the subject; pin `config.office_engine = MicrosoftOffice` so
+    // `page_engine` selects the tier when Office is installed
+    // (`src/formats/office_formats.rs::page_engine`).
     if let Ok(mut config) = crate::CONFIG.lock() {
         config.office_engine = crate::config::config::OfficeEngine::MicrosoftOffice;
     }
 
-    // And a choice is read where a preview is begun rather than off the setting of now, so
-    // the roads below are asked under the one pinned above only where it is read here too
-    // (see `engines_in_effect`).
+    // The engine choice is read through the latched snapshot once one exists, so latch the
+    // pin above (`src/config/config/engines_in_effect.rs::latch_engines`).
     crate::config::config::latch_engines();
 
     let source = document("held.xlsx");
 
-    // A picture that can be read is a page, and its own size is what the layout
-    // places the preview by — and it is a picture rather than a page in the layout's
-    // eyes, since what a workbook is answered with is only as good as its pixels.
+    // A readable workbook PNG is a page with a measurable size (`measure` reads the kept
+    // 2x2 page), but `source_kind` reports `Raster`: `page_is_workbook_picture` says a
+    // workbook picture is not enlarged.
     document_cache::store(
         &source,
         OfficeEngine::MicrosoftOffice.as_str(),
@@ -167,7 +163,8 @@ fn forgets_a_page_it_cannot_read() {
     assert_eq!(measure(&source), Some((2, 2)), "a page that can be read");
     assert_eq!(source_kind(&source), SourceKind::Raster);
 
-    // One that cannot is dropped, and the answer is that nothing is rendered yet.
+    // Unreadable PNG: `usable_page` forgets the kept page (`document_cache::forget`), so
+    // `source_kind` is `None` and `held_page` is `None` (a re-render is needed).
     document_cache::store(
         &source,
         OfficeEngine::MicrosoftOffice.as_str(),
@@ -181,14 +178,13 @@ fn forgets_a_page_it_cannot_read() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// A file that was downloaded carries a zone identifier, which is what puts
-/// Word and Excel into Protected View — where a page cannot be exported — so it
-/// is rendered from a copy made without it. A file that was never downloaded
-/// must not be copied: a large document is expensive to copy for nothing.
+/// Downloaded files carry a `Zone.Identifier` alternate data stream, which puts Word/Excel
+/// into Protected View and blocks export; `src/engines/office_render/renderers.rs::PreparedSource::new`
+/// copies such files (and paths >= `MAX_OFFICE_PATH` chars) to temp, and the copy loses the
+/// stream. A short path with no zone stream is used in place (no copy).
 #[test]
 fn sees_a_zone_identifier() {
-    // A folder of this module's own: the tests run beside each other, and one
-    // of them clearing its fixtures must not take another's with it.
+    // Per-module subfolder: tests run in parallel and must not clear each other's fixtures.
     let folder = std::env::temp_dir()
         .join("rust-hover-preview-office-tests")
         .join("zones");
@@ -199,8 +195,8 @@ fn sees_a_zone_identifier() {
     let plain = path.to_string_lossy().to_string();
     assert!(!has_zone_identifier(&plain), "nothing marks it yet");
 
-    // The stream Windows writes beside a downloaded file, written the way any
-    // process could write it.
+    // The ADS Windows writes beside a downloaded file (`<path>:Zone.Identifier`):
+    // `[ZoneTransfer] ZoneId=3` (internet zone).
     std::fs::write(
         format!("{plain}:Zone.Identifier"),
         b"[ZoneTransfer]\r\nZoneId=3\r\n",
@@ -211,18 +207,17 @@ fn sees_a_zone_identifier() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// Renders documents that are already on disk, named in `RHP_OFFICE_PROBE`
-/// (separated by `;`), through the real code path and reports what happened.
-///
-/// Ignored like the smoke test, and the way to look at a document that will not
-/// preview:
-/// `$env:RHP_OFFICE_PROBE = "C:\docs\one.xlsx;C:\docs\two.xls"`
+/// Manual probe (ignored; starts installed Office): renders paths from `RHP_OFFICE_PROBE`
+/// (split on `;`) through `worker::render_request` directly (`render_here`; no worker
+/// thread/slot), then measures and draws the page in a spawned MTA thread. Prints outcome,
+/// engine pids, `last_failure`, held page and draw result. Example (PowerShell):
+/// `$env:RHP_OFFICE_PROBE = "docs\one.xlsx;docs\two.xls"`
 /// `cargo test -- --ignored --nocapture office_render_probe`
 #[test]
 #[ignore = "starts the installed Office"]
 fn office_render_probe() {
-    // What the app's own `config.ini` holds is not what this probe is about: it measures
-    // this tier, so the setting that asks the tier is the one it runs under.
+    // Pin `config.office_engine = MicrosoftOffice` so `page_engine` selects this tier for
+    // the later measure/draw (`src/formats/office_formats.rs::page_engine`).
     if let Ok(mut config) = crate::CONFIG.lock() {
         config.office_engine = crate::config::config::OfficeEngine::MicrosoftOffice;
     }
@@ -288,9 +283,9 @@ fn office_render_probe() {
             None => println!("page: none"),
         }
 
-        // The half a hover does after the render: measure it, then draw it —
-        // on a thread of its own, in a multithreaded apartment, which is where
-        // the app does both.
+        // The hover's second half on a separate MTA thread (`initialize_apartment` is
+        // `COINIT_MULTITHREADED`): measure the kept page, then draw it at 1200x900. This
+        // thread stays STA for the COM automation above.
         let drawing = path.clone();
         let (measured, drawn) = std::thread::spawn(move || {
             crate::readers::pdf_preview::initialize_apartment();
@@ -313,12 +308,12 @@ fn office_render_probe() {
     }
 }
 
-/// A document of the given family, written by the application itself, with a
-/// little content in it so that a page has something to show.
+/// Write a minimal sample of `app_kind` at `path` via Office automation: Word empty document,
+/// Excel 3x2 table on sheet 1, PowerPoint one slide.
 fn write_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
     let app = Object::create(app_kind.prog_id())?;
-    // The hygiene the engine applies, which a fixture that leaves it out hangs
-    // on: an alert is a dialog no one is present to answer.
+    // Match the engine's render hygiene (`alerts_off`): without `DisplayAlerts` off the
+    // fixture can block on a dialog nobody answers.
     let _ = app.set("DisplayAlerts", alerts_off(app_kind));
 
     let collection = app.member(match app_kind {
@@ -392,17 +387,16 @@ fn write_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
     saved.map(|_| ())
 }
 
-/// One document of each family, written and then rendered through the real
-/// code path, reporting what every step did.
-///
-/// Ignored because it starts the installed Office and writes sample documents
-/// into the scratchpad. Run it when a document produces no page:
+/// Manual probe (ignored; starts installed Office): writes one sample per family under
+/// `COMMANDCODE_SCRATCHPAD/office-smoke-test` (or temp), renders it through
+/// `worker::render_request` directly, prints state before/after render, and draws the page
+/// on a spawned MTA thread.
 /// `cargo test -- --ignored --nocapture office_render_smoke_test`.
 #[test]
 #[ignore = "starts the installed Office and writes sample documents"]
 fn office_render_smoke_test() {
-    // What the app's own `config.ini` holds is not what this probe is about: it measures
-    // this tier, so the setting that asks the tier is the one it runs under.
+    // Pin `config.office_engine = MicrosoftOffice` so `page_engine` selects this tier for
+    // the measure/draw below (`src/formats/office_formats.rs::page_engine`).
     if let Ok(mut config) = crate::CONFIG.lock() {
         config.office_engine = crate::config::config::OfficeEngine::MicrosoftOffice;
     }
@@ -438,9 +432,8 @@ fn office_render_smoke_test() {
             }
         }
 
-        // What the hover would show before anything is rendered: nothing, so the
-        // spinner's own box is what the layout places, and the page is asked for
-        // in the box that family's pages have.
+        // Pre-render state: `source_kind` is `None`; `measure` yields `WAITING_BOX` (36 px
+        // spinner box) while rendering, and `default_page_size` is the family fallback box.
         println!(
             "before a render: source {:?}, spinner box {}, render box {:?}",
             crate::readers::office_preview::source_kind(&path),
@@ -464,8 +457,8 @@ fn office_render_smoke_test() {
             started.elapsed()
         );
 
-        // What the engine made of the instance: an attached one is the user's
-        // and is never hidden, quit or ended; one this app started is.
+        // `Engine.attached`: a user instance is never hidden, quit or ended; `owned_pids` are
+        // processes this app started.
         match engines.get(app_kind) {
             Some(engine) => println!(
                 "engine: attached={} owned_pids={:?}",
@@ -491,10 +484,9 @@ fn office_render_smoke_test() {
             None => println!("held page: none"),
         }
 
-        // Drawing happens on a thread of its own, in a multithreaded
-        // apartment, which is where the app draws too: this thread is
-        // apartment-threaded for the automation above, and a WinRT call waited
-        // on from a single-threaded apartment deadlocks without a pump.
+        // Draw on a separate MTA thread (`pdf_preview::initialize_apartment` = MTA): this
+        // thread is STA for Office automation, and a WinRT wait on an STA without a message
+        // pump deadlocks.
         let drawing = path.clone();
         let started = Instant::now();
         let drawn = std::thread::spawn(move || {
@@ -518,8 +510,8 @@ fn office_render_smoke_test() {
     }
 }
 
-/// Every Office family Office draws has a whole-document export for a pin's Full
-/// Mode viewer: Word, Excel and PowerPoint. A name outside those families is not.
+/// `whole_supported` is `app_for(path).is_some()` (`src/engines/office_render/worker.rs`):
+/// Word/Excel/PowerPoint extension families only; `.txt`/`.pdf` are not.
 #[test]
 fn whole_export_covers_every_office_family() {
     for name in [
@@ -539,9 +531,9 @@ fn whole_export_covers_every_office_family() {
     }
 }
 
-/// The whole document a pin opens lives under the `-full` cache name, apart from
-/// the hover's first page: keeping or forgetting one never answers for the other,
-/// and a refusal is read from the whole artifact's own mark.
+/// Whole-document artifact lives under `document_cache::whole_engine` (`<engine>-full`),
+/// separate from the hover page key: storing/forgetting one never affects the other; a
+/// refusal is per-key (`document_cache::refuse`).
 #[test]
 fn keeps_the_whole_document_apart_from_the_hover_page() {
     let source = document("whole-held.doc");
@@ -595,6 +587,9 @@ fn keeps_the_whole_document_apart_from_the_hover_page() {
     let _ = std::fs::remove_file(&source);
 }
 
+/// A whole-document refusal mark (`document_cache::refuse` under the `-full` key) answers
+/// `whole_refused` only and does not mark the hover page refused (`document_cache::refused`
+/// under the plain engine key).
 #[test]
 fn reads_a_whole_document_refusal_from_its_own_mark() {
     let source = document("whole-refused.doc");
@@ -615,8 +610,9 @@ fn reads_a_whole_document_refusal_from_its_own_mark() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// A legacy `.doc`, `.xls` or `.ppt` written by the installed Office with some
-/// content, so the whole export can be told from the hover's first page.
+/// Write a content-bearing legacy file (`.doc`/`.xls`/`.ppt`) via Office automation so a
+/// whole-document export differs from the hover's first page: Word inserts a page break,
+/// Excel adds a second sheet (`SecondSheetMarker`), PowerPoint adds two slides.
 fn write_legacy_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
     let app = Object::create(app_kind.prog_id())?;
     let _ = app.set("DisplayAlerts", alerts_off(app_kind));
@@ -657,8 +653,8 @@ fn write_legacy_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
                     }
                 }
             }
-            // A second sheet so a whole-workbook export can be told from a page of
-            // the first sheet alone.
+            // Second sheet with a marker so a whole-workbook export can be told from page 1
+            // of sheet 1.
             if let Some(second) = document
                 .member("Worksheets")
                 .and_then(|sheets| sheets.call("Add", &[]))
@@ -703,19 +699,21 @@ fn write_legacy_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
     saved.map(|_| ())
 }
 
-/// Exports the whole document for the files named in `RHP_OFFICE_WHOLE_PROBE`
-/// (separated by `;`) through `office_render::request_whole`, the worker queue and the
-/// PDF viewer's own resolver, reporting what each step produced.
-///
-/// Ignored because it starts the installed Office. Run it when a whole export needs
-/// looking at:
+/// Manual probe (ignored; starts installed Office): for paths from `RHP_OFFICE_WHOLE_PROBE`
+/// (split on `;`), or when unset for legacy samples written under
+/// `COMMANDCODE_SCRATCHPAD/office-whole-smoke` (or temp), drives `office_render::request_whole`
+/// through the worker queue and polls `held_whole_page`/`whole_refused` (45 s timeout),
+/// printing `page_engine`, `whole_pdf_is_owed`, `viewer_pdf_for`, landed page and dimensions.
+/// Example:
 /// ```
-/// RHP_OFFICE_WHOLE_PROBE="C:\docs\one.doc;C:\docs\two.ppt" \
+/// RHP_OFFICE_WHOLE_PROBE="docs\one.doc;docs\two.ppt" \
 ///   cargo test -- --ignored --nocapture office_whole_probe
 /// ```
 #[test]
 #[ignore = "starts the installed Office"]
 fn office_whole_probe() {
+    // Pin and latch the engine choice so `page_engine` below reports Microsoft Office
+    // (`src/config/config/engines_in_effect.rs::latch_engines`).
     if let Ok(mut config) = crate::CONFIG.lock() {
         config.office_engine = crate::config::config::OfficeEngine::MicrosoftOffice;
     }
@@ -833,15 +831,14 @@ fn office_whole_probe() {
     crate::engines::office_render::stop_engines();
 }
 
-/// The engines the tier holds, one per family, side by side.
+/// Manual probe (ignored; starts installed Office): writes a sample and a copy per family,
+/// renders a cold pass (one family after another) and a warm pass (each copy) through
+/// `render_here` with one `Engines` holder, printing rendered/time/engine count, and asserts
+/// every rendered family's engine is still held at the end.
 ///
-/// A folder can hold a document, a workbook and a deck, and one engine for the
-/// whole tier meant the pointer crossing between them quit one application and
-/// started another every time it did. Each family keeps its own now, so what
-/// the second pass below times is an engine that is already there rather than a
-/// cold start, and what it counts is three engines held at once.
-///
-/// Ignored because it starts the installed Office and writes sample documents.
+/// WHY: `Engines` keeps one engine slot per family
+/// (`src/engines/office_render/engines.rs::Engines`) so crossing Word/Excel/PowerPoint does
+/// not quit and restart an application each time.
 /// `cargo test -- --ignored --nocapture office_engines_side_by_side`
 #[test]
 #[ignore = "starts the installed Office and writes sample documents"]
@@ -856,8 +853,8 @@ fn office_engines_side_by_side() {
         .join("office-engines");
     std::fs::create_dir_all(&folder).expect("a scratch folder");
 
-    // A sample per family and a copy of it: the copy is another path, so the
-    // page cache cannot answer for it and the second pass really renders.
+    // A sample per family and a copy under another path: the cache key hashes the path
+    // (`src/engines/document_cache.rs::key`), so the warm pass really renders.
     let mut samples: Vec<(&str, OfficeApp, PathBuf, PathBuf)> = Vec::new();
     for (app_kind, name) in [
         (OfficeApp::Word, "sample.docx"),
@@ -877,7 +874,7 @@ fn office_engines_side_by_side() {
         samples.push((name, app_kind, path, again));
     }
 
-    // One holder across all three families, which is what the tier keeps.
+    // One `Engines` holder across families, as the worker keeps.
     let mut engines = Engines::new();
 
     let render_one = |engines: &mut Engines, path: &Path| {
@@ -913,8 +910,7 @@ fn office_engines_side_by_side() {
         );
     }
 
-    // What the tier is for: the family rendered first is still held after the
-    // other two have been asked for.
+    // INVARIANT: every rendered family's engine is still held after all three were asked.
     for (name, app_kind, _, _) in &samples {
         assert!(
             engines.get(*app_kind).is_some(),
@@ -925,14 +921,11 @@ fn office_engines_side_by_side() {
     engines.drop_all();
 }
 
-/// Renders several documents one after another on a single warm engine, which
-/// is what the tier does across hovers, and reports what each render cost.
-///
-/// The list is `RHP_WARM_PROBE`, separated by `;`. Every path must be distinct
-/// — a page that is already held answers from the cache and never reaches the
-/// engine — so the same workbook is listed once under two names.
-///
-/// Ignored because it starts the installed Office.
+/// Manual probe (ignored; starts installed Office): renders paths from `RHP_WARM_PROBE`
+/// (split on `;`) one after another through `render_here` reusing the kept family engines
+/// in one `Engines`, printing rendered/page kind/owned pids before->after/last failure.
+/// Every path must be distinct: the cache key hashes the path, so a repeated path answers
+/// from cache without reaching the engine (pass the same workbook under two names).
 /// `cargo test -- --ignored --nocapture excel_warm_render_probe`
 #[test]
 #[ignore = "starts the installed Office"]
@@ -987,21 +980,14 @@ fn excel_warm_render_probe() {
     engines.drop_all();
 }
 
-/// `xlCalculationManual`: the setting that says a workbook is not to be worked
-/// out again, whose reach the probe below measures.
+/// Excel `xlCalculationManual` constant (-4135): keeps manual calculation on.
 const XL_CALCULATION_MANUAL: i32 = -4135;
 
-/// Whether a workbook really is opened without being recalculated.
-///
-/// The workbook this measures is saved *stale*: one cell is changed while
-/// calculation is manual, so the cell beside it keeps the value it had rather
-/// than being worked out again. What is on disk is then a workbook whose stored
-/// value and whose computed value differ — which is the only thing that makes a
-/// recalculation on open visible. A formula of the time would say nothing: a
-/// volatile one is recalculated whenever a workbook is opened, whatever the
-/// calculation mode is.
-///
-/// Ignored because it starts the installed Excel and writes a workbook.
+/// Manual probe (ignored; starts installed Excel): measures whether opening a stale workbook
+/// recalculates. With `Calculation = xlCalculationManual` and `CalculateBeforeSave = false`:
+/// A1=1, B1=`=A1+1` (B1=2), then A1=5 (B1 stays 2), SaveAs; reopens with manual vs default
+/// setting via `read_saved` and prints B1. Prints only: 6 = recalculated on open, 2 = stale
+/// value preserved. A volatile formula would say nothing (recalculates on open in any mode).
 /// `cargo test -- --ignored --nocapture excel_calculation_probe`
 #[test]
 #[ignore = "starts the installed Excel and writes a workbook"]
@@ -1026,9 +1012,8 @@ fn excel_calculation_probe() {
         let _ = app.set("DisplayAlerts", alerts_off(OfficeApp::Excel));
         with_a_workbook(&app, || {
             let _ = app.set("Calculation", VARIANT::from(XL_CALCULATION_MANUAL));
-            // Saving recalculates a workbook unless it is told not to, which would
-            // leave the file holding the worked-out value rather than the stale one
-            // this needs it to hold.
+            // `CalculateBeforeSave = false`: otherwise SaveAs recalculates and the file
+            // holds the worked-out value (6) instead of the stale one (2).
             let _ = app.set("CalculateBeforeSave", VARIANT::from(false));
         });
 
@@ -1049,7 +1034,7 @@ fn excel_calculation_probe() {
         set_cell(&sheet, "B1", VARIANT::from("=A1+1"));
         println!("B1 once entered:        {:?}", read_cell(&sheet, "B1"));
 
-        // The change manual calculation is supposed to hide.
+        // The A1 change manual calculation is meant to hide (B1 should stay 2).
         set_cell(&sheet, "A1", VARIANT::from(5i32));
         println!("B1 after A1 became 5:   {:?}", read_cell(&sheet, "B1"));
 
@@ -1071,7 +1056,7 @@ fn excel_calculation_probe() {
     println!("(a recalculation is the 6; the saved value is the 2)");
 }
 
-/// One cell of a worksheet, by address.
+/// Read one worksheet cell's `Value2` as a string, by address (`A1`).
 fn read_cell(sheet: &Object, address: &str) -> Option<String> {
     sheet
         .call_args("Range", &[VARIANT::from(address)])
@@ -1089,15 +1074,18 @@ fn set_cell(sheet: &Object, address: &str, value: VARIANT) {
     }
 }
 
-/// One cell of a workbook on disk, opened with — or without — the setting the
-/// engine applies first.
+/// Read one cell of `path` on disk in a fresh Excel instance (`ReadOnly`) and close. When
+/// `manual` is true, sets `Calculation = XL_CALCULATION_MANUAL` first through the test-only
+/// `with_a_workbook`; that helper opens a scratch workbook because Excel refuses
+/// `Application.Calculation` with no workbook open.
 fn read_saved(path: &Path, address: &str, manual: bool) -> Option<String> {
     let app = Object::create(OfficeApp::Excel.prog_id())?;
     let _ = app.set("DisplayAlerts", alerts_off(OfficeApp::Excel));
 
     if manual {
-        // The engine's own step, through the same helper it uses: Excel answers
-        // for its calculation mode only while a workbook is open.
+        // Excel refuses `Application.Calculation` with no workbook open; `with_a_workbook`
+        // (test-only; the engine no longer sets manual calculation) opens/closes a scratch
+        // workbook just for this set.
         with_a_workbook(&app, || {
             let _ = app.set("Calculation", VARIANT::from(XL_CALCULATION_MANUAL));
         });
@@ -1126,9 +1114,11 @@ fn read_saved(path: &Path, address: &str, manual: bool) -> Option<String> {
     value
 }
 
-/// Under `Away`, the Office family a local hover is still showing is spared from being let go,
-/// while every unused sibling family is dropped — and the family goes once the hover has gone.
-/// `Seconds` and `Indefinite` keep their own answers unchanged.
+/// `the_engine_is_idle(idle, idle_for)` = `afk::engine_is_idle(idle, idle_for)` &&
+/// !(idle == Away && `a_local_preview_shows_family(app_kind)`). With `afk_timer_seconds = 60`
+/// and activity backdated 60 s (run away), a local hover showing `report.docx` spares Word
+/// under `Away`; Excel and PowerPoint are idle; clearing the hover makes Word idle too;
+/// `Seconds(0)` is idle and `Indefinite` never.
 #[test]
 fn the_away_timer_spares_the_office_family_a_local_hover_is_showing() {
     use crate::app::afk;
@@ -1185,8 +1175,8 @@ fn the_away_timer_spares_the_office_family_a_local_hover_is_showing() {
     afk::reset_activity_for_test();
 }
 
-/// And a local pin spares the family it is showing the same way, dropping its unused siblings and
-/// letting its own family go once the pin has closed.
+/// Same `the_engine_is_idle` rule as the hover test with a local pin showing `book.xlsx`:
+/// Excel is spared under `Away` while Word is idle, and Excel is idle once the pin closes.
 #[test]
 fn the_away_timer_spares_the_office_family_a_local_pin_is_showing() {
     use crate::app::afk;
@@ -1228,9 +1218,10 @@ fn the_away_timer_spares_the_office_family_a_local_pin_is_showing() {
     afk::reset_activity_for_test();
 }
 
-/// Under `Away`, an Office engine is capped by its own idle time even while the user is present:
-/// hovering unrelated files does not keep it warm forever. The local preview of its family still
-/// spares it, and `Seconds` and `Indefinite` keep their own answers.
+/// Under `Away` with the user present (`afk::note_activity()`): `engine_is_idle(Away, t)` is
+/// `t >= afk_timer_seconds` (60 s), so hovering unrelated files cannot keep an engine warm
+/// forever. A local hover on `report.docx` still spares Word; `Seconds(30)` expires at >= 30 s
+/// and not at 29 s; `Indefinite` never expires.
 #[test]
 fn the_away_timer_caps_an_office_engine_while_the_user_is_present() {
     use crate::app::afk;

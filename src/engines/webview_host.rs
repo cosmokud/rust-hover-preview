@@ -1,8 +1,10 @@
-//! Shared WebView2 STA host infrastructure for both `webview_preview` and `pdf_viewer`.
+//! Shared WebView2 STA host layer for `src/engines/webview_preview.rs` (hover SVG/font/HTML pages)
+//! and `src/engines/pdf_viewer.rs` (pinned Full Mode PDFs).
 //!
-//! Owns the COM STA apartment guard, Win32 message-pump helpers, host HWND class registration and
-//! creation, WebView2 environment/controller creation, controller bounds sync, and the
-//! `NavigationCompleted` reveal state machine.
+//! Owns: COM STA apartment guard (`StaApartment`), Win32 message pumps (`pump_messages`,
+//! `pump_until`), host window class registration/creation, WebView2 environment/controller
+//! creation, browser-PID attribution, `WebView2Host` bounds/visibility controls, `PlacementSync`,
+//! and the `NavigationCompleted` reveal state machine (`RevealState`/`RevealStep`).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::engine_processes;
 
-/// Screen-space rectangle a WebView2 host window is placed in.
+/// Screen-space rectangle (pixels) a WebView2 host window is placed in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Area {
     pub(crate) x: i32,
@@ -43,10 +45,14 @@ pub(crate) struct Area {
 }
 
 /// RAII COM STA apartment + primed Win32 message queue for a WebView2 host thread.
+///
+/// INVARIANT: entered on the host thread before any WebView2/controller call; `Drop` calls
+/// `CoUninitialize` on that same thread.
 pub(crate) struct StaApartment;
 
 impl StaApartment {
-    /// Initialize COM as STA and ensure the thread message queue exists before anything posts to it.
+    /// Initialize COM as STA and prime this thread's message queue (`PeekMessageW(..., PM_NOREMOVE)`)
+    /// so another thread's `PostThreadMessageW` is not refused. `CoInitializeEx` result is ignored.
     pub(crate) fn enter() -> Self {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let mut message = MSG::default();
@@ -65,7 +71,8 @@ impl Drop for StaApartment {
     }
 }
 
-/// Non-blocking Win32 message pump for the thread that owns WebView2 controllers.
+/// Non-blocking Win32 message pump for the thread that owns WebView2 controllers: drains
+/// `PeekMessageW(..., PM_REMOVE)` and dispatches. WebView2 callbacks arrive on this thread's queue.
 pub(crate) fn pump_messages() {
     let mut message = MSG::default();
     unsafe {
@@ -79,11 +86,18 @@ pub(crate) fn pump_messages() {
 /// Why a bounded message-pump wait ended without an answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Unanswered {
+    /// `timeout` elapsed before `probe` returned `Some`.
     TimedOut,
+    /// `GetMessageW` returned <= 0 (`WM_QUIT` or error): the thread's message queue is gone.
     Gone,
 }
 
-/// Pump this thread's messages until `probe` returns `Some`, `timeout` expires, or the queue ends.
+/// Pump this thread's messages until `probe` returns `Some`, `timeout` expires, or the queue ends
+/// (`Unanswered::Gone`).
+///
+/// GOTCHA: the thread timer (`SetTimer` with a NULL HWND) exists only so `GetMessageW` returns a
+/// `WM_TIMER` at the deadline instead of blocking forever; `timer` must be a nonzero id distinct per
+/// concurrent wait on this thread, and `KillTimer` runs on every exit path. `timeout` truncates to ms.
 pub(crate) fn pump_until<T>(
     timeout: Duration,
     timer: usize,
@@ -127,7 +141,10 @@ pub(crate) fn pump_until<T>(
     answer
 }
 
-/// Register a WebView2 host window class once.
+/// Register a Win32 window class once per process (`registered` latches via swap).
+///
+/// GOTCHA: `RegisterClassW` failure is ignored and `registered` stays latched; the failure surfaces
+/// later as `create_host_window` returning `None`.
 pub(crate) fn register_host_class(registered: &AtomicBool, class_name: PCWSTR, wnd_proc: WNDPROC) {
     if registered.swap(true, Ordering::AcqRel) {
         return;
@@ -144,7 +161,8 @@ pub(crate) fn register_host_class(registered: &AtomicBool, class_name: PCWSTR, w
     }
 }
 
-/// Create a hidden `WS_POPUP` host window for a WebView2 controller.
+/// Create a `WS_POPUP` host window at `area` (screen pixels); no `WS_VISIBLE` (starts hidden).
+/// `None` if `CreateWindowExW` fails (e.g. the class was not registered).
 pub(crate) fn create_host_window(
     ex_style: WINDOW_EX_STYLE,
     class_name: PCWSTR,
@@ -189,19 +207,18 @@ pub(crate) fn new_browser_pids(before: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// Serializes environment creation and the browser-PID snapshot around it across both engines
-/// of this process, so the hover browser and a PDF pin's browser cannot attribute each other's
-/// newly started processes.
+/// Serializes environment creation and its browser-PID snapshot/diff across both WebView2 engines of
+/// this process (`src/engines/webview_preview` and `src/engines/pdf_viewer.rs`), so neither can
+/// attribute the other's newly spawned browser processes. Poison recovered.
 static ENVIRONMENT_CREATION: Mutex<()> = Mutex::new(());
 
-/// Create a WebView2 environment with its newly spawned browser PIDs attributed under a
-/// process-wide lock.
+/// Create a WebView2 environment under `user_data_folder` with `arguments`, bounded by `deadline`,
+/// and return the browser child PIDs spawned during the call.
 ///
-/// The snapshot, the environment creation and the new-pid diff are one critical section: both the
-/// hover engine and the PDF viewer start browsers as children of this process, and two creations
-/// interleaved would let one engine record the other's PID as its own. The returned PIDs are the
-/// ones that appeared during this creation, even when the environment itself failed, so a
-/// failed attempt can end them rather than leave them unowned.
+/// ORDER: snapshot `before` -> create environment -> diff `new_browser_pids`, all under
+/// `ENVIRONMENT_CREATION`; two concurrent creations in this process would otherwise attribute each
+/// other's PIDs. CONTRACT: the returned PID list is computed even when environment creation fails,
+/// so the caller can record or end what was spawned instead of leaving it unowned.
 pub(crate) fn create_environment_and_new_browsers(
     user_data_folder: &Path,
     deadline: Instant,
@@ -218,15 +235,13 @@ pub(crate) fn create_environment_and_new_browsers(
 
 /// Create a WebView2 environment with `arguments` under `user_data_folder`, bounded by `deadline`.
 ///
-/// **An elevated run is told to turn the browser's sandbox off, or it has no browser at all.**
-/// WebView2 refuses to start its own process from a token at a higher integrity level than the one
-/// the browser was meant to run at — the check is Chromium's, and it fails whichever account ran
-/// the UAC prompt — so a document, an ebook, a page or a font would be drawn by nothing on the one
-/// machine where this app was started as an administrator. `--no-sandbox` is what turns that check
-/// off, and there is nothing left for it to protect here: the browser draws a file the user already
-/// opened, in a window of this app's that is never navigated anywhere else, with the resolver rule
-/// above making sure nothing it links to is fetched. It is added here rather than at each caller so
-/// that every engine of this app's — the hover's, the PDF pin's — is answered the same way.
+/// GOTCHA: an elevated run appends `--no-sandbox`, without which WebView2/Chromium refuses to start
+/// its browser process from a higher-integrity token (`crate::app::elevation::is_elevated`) — no
+/// SVG, font, HTML or PDF preview at all. Safe here because the browser only draws local files this
+/// app opened in windows this app controls, and `BROWSER_ARGUMENTS`
+/// (`src/engines/webview_preview/api.rs`) passes `--host-resolver-rules="MAP * ~NOTFOUND"` so no
+/// remote host is reachable. Appended here (not per caller) so hover and PDF engines get the same
+/// rule. Returns `None` on async error or channel timeout.
 pub(crate) fn create_environment(
     user_data_folder: &Path,
     deadline: Instant,
@@ -268,7 +283,8 @@ pub(crate) fn create_environment(
     receiver.recv_timeout(remaining(deadline)).ok()?.ok()
 }
 
-/// Create a WebView2 controller bound to `hwnd`, bounded by `deadline`.
+/// Create a WebView2 controller bound to `hwnd`, bounded by `deadline` via channel `recv_timeout`.
+/// Returns `None` on async error or timeout. Call on the host STA thread that owns the HWND.
 pub(crate) fn create_controller(
     environment: ICoreWebView2Environment,
     hwnd: HWND,
@@ -293,7 +309,11 @@ pub(crate) fn create_controller(
     receiver.recv_timeout(remaining(deadline)).ok()?.ok()
 }
 
-/// Register a `NavigationCompleted` handler delivering `args.IsSuccess()` to `callback`.
+/// Subscribe a `NavigationCompleted` handler that calls `callback(args.IsSuccess())`.
+///
+/// CONTRACT: returns the handler object and its token; the caller must keep the handler alive and
+/// later call `remove_NavigationCompleted(token)` (dropping the handler does not unsubscribe).
+/// `IsSuccess` failure or missing args reports `false`.
 pub(crate) fn register_navigation_completed(
     webview: &ICoreWebView2,
     mut callback: impl FnMut(bool) + 'static,
@@ -318,10 +338,11 @@ pub(crate) fn register_navigation_completed(
     Some((handler, token))
 }
 
-/// Local absolute path encoded as a `file://` URL (stripping `\\?\` verbatim prefixes).
+/// Local absolute path as a `file://` URL, stripping `\\?\` verbatim prefixes.
 ///
-/// The one spelling a browser and a custom preview's program both take, so it is asked of
-/// [`crate::paths::file_url`] here rather than written twice.
+/// Delegates to `crate::paths::file_url` (the single encoder shared with custom preview's
+/// `Path Method` = `file_url`, `src/config/config/custom_presets.rs::CustomPathMethod::FileUrl`).
+/// `None` for non-absolute paths.
 pub(crate) fn file_url(path: &Path) -> Option<String> {
     crate::paths::file_url(path)
 }
@@ -331,7 +352,9 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Shared host surface owning a Win32 host HWND paired with a WebView2 controller and WebView.
+/// Owning surface for a host HWND + WebView2 controller + WebView.
+///
+/// INVARIANT: `close` is idempotent (`closed` latch); controller and HWND live until then.
 pub(crate) struct WebView2Host {
     hwnd: HWND,
     controller: ICoreWebView2Controller,
@@ -365,7 +388,8 @@ impl WebView2Host {
         &self.webview
     }
 
-    /// Synchronize controller bounds to an explicit `Area` size.
+    /// Set controller bounds to `(0, 0, area.width, area.height)`; `area.x`/`area.y` are ignored
+    /// (controller bounds are client-relative). Callers move the HWND separately (`move_window`).
     pub(crate) fn set_bounds(&self, area: Area) {
         unsafe {
             let _ = self.controller.SetBounds(RECT {
@@ -377,7 +401,8 @@ impl WebView2Host {
         }
     }
 
-    /// Synchronize controller bounds to the host window's current client rect (min 1x1).
+    /// Set controller bounds to the host window's current client rect, clamped to at least 1x1;
+    /// leaves bounds unchanged if `GetClientRect` fails.
     pub(crate) fn set_bounds_to_client(&self) {
         let mut client = RECT::default();
         if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() {
@@ -394,12 +419,15 @@ impl WebView2Host {
         }
     }
 
+    /// Toggle controller visibility (`SetIsVisible`), which stops browser rendering when false;
+    /// `show_window` toggles the HWND instead.
     pub(crate) fn set_visible(&self, visible: bool) {
         unsafe {
             let _ = self.controller.SetIsVisible(visible);
         }
     }
 
+    /// Show (`SW_SHOWNOACTIVATE`) or hide (`SW_HIDE`) the host HWND; never steals focus.
     pub(crate) fn show_window(&self, visible: bool) {
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -420,6 +448,7 @@ impl WebView2Host {
         }
     }
 
+    /// Resume a suspended WebView (`ICoreWebView2_3::Resume`); no-op on runtimes lacking it or on error.
     pub(crate) fn resume(&self) {
         if let Ok(webview) = self.webview.cast::<ICoreWebView2_3>() {
             unsafe {
@@ -428,11 +457,9 @@ impl WebView2Host {
         }
     }
 
-    /// Ask the browser to keep its working set at a low memory target while it is hidden.
-    ///
-    /// `ICoreWebView2_19` is newer than some runtimes this app runs on: the cast fails there and
-    /// the request is not supported, which is answered `false` rather than reported as success.
-    /// A failing `SetMemoryUsageTargetLevel` HRESULT is `false` as well.
+    /// Ask the browser to lower its working set (`..._LOW`) while hidden.
+    /// CONTRACT: `false` when the runtime lacks `ICoreWebView2_19` or the HRESULT failed — an
+    /// unsupported request is never reported as success.
     pub(crate) fn lower_memory_target(&self) -> bool {
         let Ok(webview) = self.webview.cast::<ICoreWebView2_19>() else {
             return false;
@@ -441,10 +468,8 @@ impl WebView2Host {
             .is_ok()
     }
 
-    /// Restore the browser's normal memory target before it is shown or navigated again.
-    ///
-    /// Answered `false` where the runtime has no `ICoreWebView2_19` or the HRESULT failed, exactly
-    /// as the lowering is (see `lower_memory_target`).
+    /// Restore the browser's normal memory target (`..._NORMAL`) before showing or navigating again;
+    /// same `false` contract as `lower_memory_target`.
     pub(crate) fn restore_memory_target(&self) -> bool {
         let Ok(webview) = self.webview.cast::<ICoreWebView2_19>() else {
             return false;
@@ -453,7 +478,8 @@ impl WebView2Host {
             .is_ok()
     }
 
-    /// Idempotently close the controller and destroy the host HWND.
+    /// Close the controller then destroy the host HWND, idempotently (`closed` latch).
+    /// ORDER: `controller.Close()` before `DestroyWindow(hwnd)`.
     pub(crate) fn close(&mut self) {
         if self.closed {
             return;
@@ -467,7 +493,8 @@ impl WebView2Host {
     }
 }
 
-/// Tracks the latest placement box and whether size changed or a box arrived since navigation.
+/// Tracks the latest placement box, whether its size changed, and whether a box has been recorded
+/// since the last `reset_placed` (navigation).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PlacementSync {
     area: Area,
@@ -492,11 +519,13 @@ impl PlacementSync {
         self.placed
     }
 
+    /// Clear `placed` on a new navigation so `RevealState::navigated` waits for a fresh box.
     pub(crate) fn reset_placed(&mut self) {
         self.placed = false;
     }
 
-    /// Record a new placement box; returns `true` if `(width, height)` changed since last recorded size.
+    /// Record a new placement box; `true` when `(width, height)` differs from the previous recorded
+    /// size (always `true` on the first record). Sets `placed = true`.
     pub(crate) fn record(&mut self, area: Area) -> bool {
         let size = (area.width, area.height);
         let resized = self.last_size != Some(size);
@@ -507,7 +536,8 @@ impl PlacementSync {
     }
 }
 
-/// `NavigationCompleted` reveal state machine shared by hosted WebView2 viewers.
+/// `NavigationCompleted` reveal state machine for hosted WebView2 viewers; currently used by
+/// `src/engines/pdf_viewer.rs` (not `webview_preview`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RevealState {
     /// Created hidden and navigating; not yet revealed.
@@ -520,7 +550,7 @@ pub(crate) enum RevealState {
     Closed,
 }
 
-/// Action owed by a [`RevealState`] transition.
+/// Action owed by a [`RevealState`] transition; `Nothing` = no-op.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum RevealStep {
     Reveal,
@@ -531,7 +561,11 @@ pub(crate) enum RevealStep {
 }
 
 impl RevealState {
-    /// Handle `NavigationCompleted` outcome; reveals only once both `arrived` and `placed` hold.
+    /// Feed a `NavigationCompleted` outcome; returns the owed [`RevealStep`].
+    ///
+    /// CONTRACT: only acts in `Arriving` (else `Nothing`); `!arrived` -> `Closed` + `Close`
+    /// immediately; otherwise stays `Arriving` (`Nothing`) until both `arrived` and a box has been
+    /// `placed` since navigation, then `Shown` + `Reveal`.
     pub(crate) fn navigated(&mut self, arrived: bool, placed: bool) -> RevealStep {
         if *self != Self::Arriving {
             return RevealStep::Nothing;
@@ -550,7 +584,8 @@ impl RevealState {
         RevealStep::Reveal
     }
 
-    /// Transition between `Shown` and `Suspended` based on whether the host is on screen.
+    /// Reconcile `Shown`/`Suspended` with whether the host is on screen: `Shown`+false ->
+    /// `Suspended`+`Suspend`; `Suspended`+true -> `Shown`+`Resume`; otherwise `Nothing`.
     pub(crate) fn settle(&mut self, on_screen: bool) -> RevealStep {
         match (*self, on_screen) {
             (Self::Shown, false) => {
@@ -565,7 +600,7 @@ impl RevealState {
         }
     }
 
-    /// Transition to `Closed` once; subsequent calls return `RevealStep::Nothing`.
+    /// Move to `Closed` once (from any state): first call returns `Close`, later calls `Nothing`.
     pub(crate) fn closed(&mut self) -> RevealStep {
         if *self == Self::Closed {
             return RevealStep::Nothing;

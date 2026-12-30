@@ -6,22 +6,23 @@ use windows::Win32::System::Com::{
     DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, EXCEPINFO,
 };
 
-/// What a property put is identified by, in the parameter block that carries it.
+/// COM's fixed `DISPID_PROPERTYPUT` (-3): required in `rgdispidNamedArgs` for a property put.
 const DISPID_PROPERTYPUT: i32 = -3;
 
-// ----------------------------------------------------------- late binding
+// ------------------------------------------------------------ late binding (IDispatch)
 
-/// A late-bound automation object: an `IDispatch`, called by name.
+/// Late-bound Office automation object: an `IDispatch` called by member name.
 ///
-/// Every Office application is available through `IDispatch`, so nothing here
-/// depends on a type library, a build step or an interface this app would have to
-/// keep in step with the installed Office. The price is that a parameter is named
-/// as a string — and a name this Office does not know is dropped rather than
-/// failing the call, since every parameter wanted here is optional and the
-/// document's own name is the one that is not.
+/// WHY: every Office app exposes `IDispatch`, so nothing here depends on a type library or a
+/// per-version interface. `Object::call` drops parameter names `GetIDsOfNames` does not resolve
+/// (versions differ on optional parameters); required parameters (document/workbook path) resolve
+/// by name, and members whose parameter names do not resolve go through `Object::call_args`
+/// positionally.
 pub(super) struct Object(IDispatch);
 
 impl Object {
+    /// Create a local-server COM instance from a ProgID; `None` if the ProgID is unregistered or
+    /// activation fails.
     pub(super) fn create(prog_id: &str) -> Option<Self> {
         let wide: Vec<u16> = prog_id.encode_utf16().chain(std::iter::once(0)).collect();
         let class = unsafe { CLSIDFromProgID(PCWSTR(wide.as_ptr())).ok()? };
@@ -41,6 +42,7 @@ impl Object {
         Some(Self(IDispatch::try_from(&value).ok()?))
     }
 
+    /// Dispatch id (DISPID) of member `name`; `None` when Office does not know the name.
     fn dispatch_id(&self, name: &str) -> Option<i32> {
         let wide = wide_string(name);
         let mut id = 0i32;
@@ -54,9 +56,11 @@ impl Object {
         Some(id)
     }
 
-    /// A parameter's dispatch ID, asked for with its member: the names go in as
-    /// the member followed by the parameter, and the answer for the parameter is
-    /// the second one.
+    /// Dispatch id of named parameter `parameter` of `member`, or `None` when Office does not know
+    /// that parameter name.
+    ///
+    /// `GetIDsOfNames` takes the member name followed by its parameter names and returns one id per
+    /// name; the parameter's id is `ids[1]`.
     fn parameter_dispatch_id(&self, member: &str, parameter: &str) -> Option<i32> {
         let member = wide_string(member);
         let parameter = wide_string(parameter);
@@ -95,8 +99,8 @@ impl Object {
             cNamedArgs: ids.len() as u32,
         };
         let mut result = VARIANT::new();
-        // An automation failure carries its reason in the exception, not in the
-        // HRESULT, so it is asked for rather than left behind.
+        // GOTCHA: a failed automation call returns `DISP_E_EXCEPTION`; the reason is in `EXCEPINFO`
+        // (`pExceptionInfo`), not in the HRESULT.
         let mut exception = EXCEPINFO::default();
 
         let outcome = unsafe {
@@ -112,9 +116,8 @@ impl Object {
             )
         };
 
-        // A failed call is remembered with its reason: what it costs is one string
-        // per failure, and what it buys is a document that can be looked at instead
-        // of guessed about.
+        // Record the reason in the thread-local `LAST_FAILURE` (one string per failed call), read
+        // by `last_failure` in the ignored probes in `src/engines/office_render/tests.rs`.
         if let Err(error) = &outcome {
             record_failure(name, error, &exception);
         }
@@ -123,19 +126,17 @@ impl Object {
         Some(result)
     }
 
-    /// A property's value.
+    /// Read a property by name (`DISPATCH_PROPERTYGET`).
     pub(super) fn value(&self, name: &str) -> Option<VARIANT> {
         let member = self.dispatch_id(name)?;
         self.invoke(name, member, DISPATCH_PROPERTYGET, &mut [], &mut [])
     }
 
-    /// An item out of a collection, reached the way VBA reaches it when it writes
-    /// `Slides(1)`.
+    /// Item `index` of a collection, as VBA's `Slides(1)` reaches it.
     ///
-    /// Some collections expose `Item` as a property and others as a method —
-    /// PowerPoint's `Slides` is the second kind, and asking it as a property is
-    /// answered with "member not found" — so the invoke says it may be either,
-    /// which is what both kinds answer to.
+    /// GOTCHA: some collections expose `Item` as a property, others as a method (PowerPoint's
+    /// `Slides`); `DISPATCH_PROPERTYGET | DISPATCH_METHOD` is answered by both, while asking for a
+    /// property alone returns "member not found".
     pub(super) fn item(&self, index: i32) -> Option<Self> {
         let member = self.dispatch_id("Item")?;
         let mut values = [VARIANT::from(index)];
@@ -150,11 +151,12 @@ impl Object {
         Self::from_variant(value)
     }
 
-    /// A call with positional arguments, in the order they are written here: the
-    /// parameter block carries them reversed, which is what the server expects.
+    /// Invoke `name` with positional arguments in the order written here.
     ///
-    /// It is the way to reach the members whose parameter names do not resolve —
-    /// `Range("A1:B2")` is one — and it needs no names to be right.
+    /// CONTRACT: `args` are reversed into `DISPPARAMS.rgvarg` (COM passes positional arguments
+    /// right-to-left). Reaches members whose parameter names do not resolve via `GetIDsOfNames`
+    /// (e.g. `Resize`, `CopyPicture` in `src/engines/office_render/renderers.rs`; `Range` in
+    /// `src/engines/office_render/tests.rs`).
     pub(super) fn call_args(&self, name: &str, args: &[VARIANT]) -> Option<VARIANT> {
         let member = self.dispatch_id(name)?;
         let mut values: Vec<VARIANT> = args.iter().rev().cloned().collect();
@@ -168,11 +170,12 @@ impl Object {
         )
     }
 
-    /// An object property.
+    /// Read an object-valued property and wrap its `IDispatch`.
     pub(super) fn member(&self, name: &str) -> Option<Self> {
         Self::from_variant(self.value(name)?)
     }
 
+    /// Set a property; `DISPID_PROPERTYPUT` rides in `rgdispidNamedArgs` or `Invoke` rejects the put.
     pub(super) fn set(&self, name: &str, value: VARIANT) -> Option<()> {
         let member = self.dispatch_id(name)?;
         let mut values = [value];
@@ -182,7 +185,11 @@ impl Object {
         Some(())
     }
 
-    /// A method call, with its arguments passed by name.
+    /// Invoke a method with named arguments.
+    ///
+    /// CONTRACT: parameter names `GetIDsOfNames` does not resolve are skipped (`ids` and `values`
+    /// stay parallel), so an optional parameter unknown to the installed Office does not fail the
+    /// call.
     pub(super) fn call(&self, name: &str, args: &[(&str, VARIANT)]) -> Option<VARIANT> {
         let member = self.dispatch_id(name)?;
 
@@ -204,22 +211,27 @@ fn wide_string(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// `VARIANT` holding `path` as a `BSTR` (lossy UTF-16 conversion).
 pub(super) fn path_variant(path: &Path) -> VARIANT {
     VARIANT::from(path.to_string_lossy().as_ref())
 }
 
 thread_local! {
-    /// What the last automation call failed with. It is kept because a render that
-    /// produces nothing is otherwise silent — the file is simply left alone for a
-    /// while — and this is what says which call refused and why: the diagnostic
-    /// below prints it, and a failure remembered for a file carries it.
+    /// Last failed automation call on this worker thread (`name: 0xHRESULT detail`).
+    ///
+    /// WHY kept in production: a render that produces no page is otherwise silent (the worker only
+    /// backs the file off via `src/engines/office_render/worker.rs::remember_failure`, whose
+    /// `Failure` holds version metadata only). The ignored probes in
+    /// `src/engines/office_render/tests.rs` print `last_failure()` to name the call and reason.
+    /// Thread-local because COM automation objects are apartment-thread-bound.
     static LAST_FAILURE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
 fn record_failure(name: &str, error: &windows::core::Error, exception: &EXCEPINFO) {
-    // An automation failure's reason is in the exception rather than in the
-    // HRESULT, which for a failed call is only DISP_E_EXCEPTION.
+    // GOTCHA: the reason is in `EXCEPINFO.bstrDescription`; the HRESULT alone is only
+    // `DISP_E_EXCEPTION`. Format `name: 0xHRESULT message — description` (description omitted if
+    // empty).
     let description = exception.bstrDescription.to_string();
     let detail = if description.is_empty() {
         error.message()
@@ -232,8 +244,8 @@ fn record_failure(name: &str, error: &windows::core::Error, exception: &EXCEPINF
     });
 }
 
-/// What the last automation call failed with, if one did. Read by the diagnostic
-/// below: a render that produces nothing is otherwise silent.
+/// Test-only read of `LAST_FAILURE`: `name: 0xHRESULT detail` for the last failed call.
+/// Callers: probe diagnostics in `src/engines/office_render/tests.rs`.
 #[cfg(test)]
 pub(super) fn last_failure() -> Option<String> {
     LAST_FAILURE.with(|slot| slot.borrow().clone())

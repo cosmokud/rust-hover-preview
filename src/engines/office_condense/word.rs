@@ -1,12 +1,18 @@
-//! Word OOXML packages: keep the first few pages of `word/document.xml`, the styles and
-//! the media those pages reach, and drop everything after them.
+//! Word OOXML (`.docx`) condensing: keep the first few pages of `word/document.xml` plus the
+//! styles and the media those pages reach; drop everything after the cut.
 //!
-//! The cut is made between top-level body elements — whole paragraphs, tables and other
-//! blocks — so a paragraph or table is never left half written. Word records where its
-//! pages broke in `w:lastRenderedPageBreak`; explicit page breaks, `w:pageBreakBefore` and
-//! paragraph-level section breaks count the same way. A document written by something that
-//! records none of those is cut on a generous text budget instead, which over-extracts
-//! rather than ever cutting page 1.
+//! The cut is made only between top-level body element children (`condense_document_xml`), so
+//! a paragraph or table is never split. Page boundaries counted per top-level element
+//! (`count_page_boundaries`): `w:lastRenderedPageBreak`, `w:br w:type="page"`,
+//! `w:pageBreakBefore` (unless `w:val` is exactly `false`/`0`/`off`), and any `w:sectPr` start
+//! tag (paragraph-level section breaks). The loop stops once a top-level element brings the
+//! total to `PAGE_BOUNDARIES_TO_KEEP`, or characters/elements reach the fallback budgets; a
+//! document with no markers is cut on those budgets, which over-extracts rather than ever
+//! cutting page 1. CONTRACT: `prune_docx` returns `true` only when `opc::finish_package`
+//! wrote `target`; `false` on any failure (malformed zip/XML/rels, missing
+//! `word/document.xml`, no `body`, self-closing `body`, a required part over `XML_PART_CAP`,
+//! or budget overrun), so `src/engines/office_condense/mod.rs::prepare_for_hover` falls back
+//! to the original file. Local names are matched throughout (namespace prefixes ignored).
 
 use super::opc::{
     close_tag_start, escape_xml, finish_package, internal_target, open_tag_end,
@@ -17,18 +23,26 @@ use roxmltree::{Document, Node};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-/// How many page boundaries to pass before the cut is made: the hover shows page 1, and
-/// keeping pages 2 and 3 as well leaves room for layout differences and automatic breaks.
+/// Number of page boundaries the kept body must reach before the cut is made (the element
+/// containing the boundary is kept whole, so the cut lands after a complete top-level block).
+/// WHY 3: the hover shows page 1; pages 2 and 3 absorb layout differences and automatic breaks.
 pub(crate) const PAGE_BOUNDARIES_TO_KEEP: usize = 3;
-/// A fallback text budget for documents with no page-break markers at all: several ordinary
-/// pages' worth of characters, far past page 1.
+/// Fallback character budget, ORed with `PAGE_BOUNDARIES_TO_KEEP` and
+/// `FALLBACK_ELEMENT_BUDGET`: approximate chars of kept top-level content (see the `GOTCHA` in
+/// `condense_document_xml`). UNIT: Unicode scalar values (`chars().count()`). WHY: several
+/// ordinary pages' worth, so a document with no page-break markers still keeps far past page 1.
 const FALLBACK_CHAR_BUDGET: usize = 60_000;
-/// A fallback top-level block budget for documents of many tiny or empty paragraphs.
+/// Fallback top-level element-count budget, ORed with the other cut triggers: bounds documents
+/// of many tiny or empty paragraphs (`elements` counts element children only, including the
+/// one that reaches the limit).
 const FALLBACK_ELEMENT_BUDGET: usize = 5_000;
 
-/// Parts that a Word document keeps for its styles and layout, by part name. They are small
-/// and are needed for the kept pages to look like the original; their relationship parts
-/// (themes and fonts may carry media) are followed by the same closure as every other part.
+/// Part names kept whenever present in the package, whether or not
+/// `word/_rels/document.xml.rels` names them; queued for the same relationship closure as
+/// every other kept part (so e.g. a theme's images follow). Absent names are skipped. Because
+/// `kept` is consulted in the main-relationship loop (`kept.contains(&part)`), any main
+/// relationship pointing at one of these parts is kept even if its kind is not
+/// `is_word_auxiliary`.
 const WORD_AUX_PART_NAMES: &[&str] = &[
     "word/styles.xml",
     "word/stylesWithEffects.xml",
@@ -41,7 +55,9 @@ const WORD_AUX_PART_NAMES: &[&str] = &[
     "word/comments.xml",
 ];
 
-/// Keep the first pages of a `.docx` package in a condensed package at `target`.
+/// Condense the `.docx` at `source` into `target`.
+/// CONTRACT: `true` only when the condensed package was written (`opc::finish_package`);
+/// `false` leaves `target` unwritten (`opc::write_package` removes its temp file on failure).
 pub(crate) fn prune_docx(source: &Path, target: &Path) -> bool {
     prune_docx_inner(source, target).is_some()
 }
@@ -51,7 +67,8 @@ fn prune_docx_inner(source: &Path, target: &Path) -> Option<()> {
     let document_xml = package.read_string("word/document.xml", XML_PART_CAP)?;
     let condensed_xml = condense_document_xml(&document_xml)?;
 
-    // Rebuild the package around the kept document.
+    // ORDER: seed `kept`/`modified` with word/document.xml, then by-name auxiliary parts, then
+    // the main relationships, then the relationship closure, then `finish_package`.
     let mut kept: HashSet<String> = HashSet::new();
     let mut modified: HashMap<String, Vec<u8>> = HashMap::new();
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -64,24 +81,29 @@ fn prune_docx_inner(source: &Path, target: &Path) -> Option<()> {
 
     let referenced_ids = referenced_ids_of_xml(&condensed_xml)?;
 
-    // Auxiliary parts this document has are kept whole, whether or not the main
-    // relationship part names them; a package that is missing its relationship for one
-    // still has the part and Word can find it when the relationship is present. Parts
-    // that are absent are skipped.
+    // Auxiliary parts present by name are kept whole and queued for closure even when the
+    // main relationship part does not name them; the main-rels loop below then keeps any
+    // relationship whose target is already in `kept` (`kept.contains(&part)`). Absent names
+    // are skipped.
     for name in WORD_AUX_PART_NAMES {
         if package.has(name) {
             include_part(name, &mut kept, &mut queue);
         }
     }
+    // Theme parts kept by fixed name (theme1/theme2 only); theme3+ survive only when a kept
+    // relationship reaches them.
     for theme in ["word/theme/theme1.xml", "word/theme/theme2.xml"] {
         if package.has(theme) {
             include_part(theme, &mut kept, &mut queue);
         }
     }
 
-    // Main document relationships: auxiliary parts and anything the kept document XML
-    // references survive; everything else (other pages' images, headers, charts, OLE
-    // objects, VBA, custom XML) is dropped.
+    // Main document relationships: keep external rels only when referenced by the condensed
+    // document XML; keep internal rels when referenced, auxiliary by kind (`is_word_auxiliary`),
+    // or pointing at a part already in `kept` (the by-name aux parts). Missing targets
+    // (`!package.has`) are dropped even if referenced. Everything else — unreferenced
+    // media/charts/OLE objects/VBA/custom XML, and headers/footers the kept XML does not
+    // reference — is dropped.
     let main_rels_name = rels_path_for("word/document.xml")?;
     let had_main_rels = package.has(&main_rels_name);
     let main_rels = relationships_for(&mut package, "word/document.xml")?;
@@ -113,9 +135,11 @@ fn prune_docx_inner(source: &Path, target: &Path) -> Option<()> {
         kept.insert(main_rels_name);
     }
 
-    // Follow the relationship parts of every kept part, keeping each internal target that
-    // exists in the original package. This is what carries a header's logo, a chart's
-    // embedded workbook and a theme's images along with the part that names them.
+    // Relationship closure: walk each queued kept part's `.rels` part (`?` fails the prune on a
+    // malformed rels part). External rels are kept unconditionally; internal rels only when the
+    // target exists in the original package. This carries a header's logo, a chart's embedded
+    // workbook and a theme's images. Each popped part that has a rels part is rewritten into
+    // `modified` and added to `kept` even when its list is empty or unchanged.
     while let Some(part) = queue.pop_front() {
         if !package.has(&part) {
             continue;
@@ -151,16 +175,19 @@ fn prune_docx_inner(source: &Path, target: &Path) -> Option<()> {
     finish_package(&mut package, &mut kept, &mut modified, target)
 }
 
-/// Add a part to the kept set and queue it for its relationship closure. A part already
-/// kept is not queued twice, which is what keeps a cyclic relationship walk finite.
+/// Add `part` to `kept` and queue it for its relationship closure; a part already in `kept`
+/// is not queued twice, which keeps cyclic relationship walks finite.
 fn include_part(part: &str, kept: &mut HashSet<String>, queue: &mut VecDeque<String>) {
     if kept.insert(part.to_owned()) {
         queue.push_back(part.to_owned());
     }
 }
 
-/// Whether a main-document relationship names a part that belongs to styles and layout
-/// rather than to page content.
+/// Whether a main `word/document.xml` relationship is a styles/layout auxiliary rather than
+/// page content: local kind name (after the last `/`) is one of `styles`, `stylesWithEffects`,
+/// `theme`, `themeOverride`, `fontTable`, `numbering`, `settings`, `webSettings`, `footnotes`,
+/// `endnotes`, `comments`, `people`, or the resolved `target` part starts with `word/theme/`.
+/// `target` is the resolved package part name, not the raw `Target`.
 fn is_word_auxiliary(kind: &str, target: &str) -> bool {
     let kind = kind.rsplit('/').next().unwrap_or(kind);
     matches!(
@@ -180,7 +207,14 @@ fn is_word_auxiliary(kind: &str, target: &str) -> bool {
     ) || target.starts_with("word/theme/")
 }
 
-/// Rewrite `word/document.xml` to its first few pages.
+/// Rewrite `word/document.xml` to its first few pages: everything before the chosen cut is
+/// copied byte-for-byte from `xml` (document root and body open tag unchanged), then, if the
+/// final body-level `w:sectPr` starts at/after the cut, `\n` + that element's original bytes +
+/// `\n`, then the bytes from `body`'s closing tag to EOF.
+/// CONTRACT: `None` when XML does not parse, no `body` element exists, `body` is self-closing
+/// (`close_tag_start`), or the body tag scans fail. Local names only (prefixes ignored).
+/// The final body-level `sectPr` (last direct element child named `sectPr`) is never counted as
+/// content: the loop breaks at it, so it is always kept even when earlier children are cut.
 fn condense_document_xml(xml: &str) -> Option<String> {
     let document = Document::parse(xml).ok()?;
     let body = document
@@ -189,8 +223,9 @@ fn condense_document_xml(xml: &str) -> Option<String> {
     let body_open_end = open_tag_end(xml, body)?;
     let body_close_start = close_tag_start(xml, body)?;
 
-    // The final body-level `w:sectPr` carries page size, margins, headers and footers for
-    // the section; it is always kept even when the body children before it are cut.
+    // The last body-level `w:sectPr` carries page size, margins, headers and footers for the
+    // section; the cut loop stops at it so it is always re-emitted, even when every child
+    // before it is cut. Earlier/paragraph-level `sectPr` elements count as page boundaries.
     let mut final_sect_pr: Option<(usize, usize)> = None;
     for child in body.children().filter(Node::is_element) {
         if child.tag_name().name() == "sectPr" {
@@ -215,6 +250,10 @@ fn condense_document_xml(xml: &str) -> Option<String> {
 
         if child.is_element() {
             elements += 1;
+            // GOTCHA: roxmltree `Node::text()` is `Some` for elements only when the first
+            // child is a text node (returning that child's text), and for comment nodes too,
+            // so `descendants()` double-counts a leading text run and adds comment text; a
+            // conservative over-count for a fallback budget.
             characters += child
                 .descendants()
                 .filter_map(|node| node.text())
@@ -225,6 +264,7 @@ fn condense_document_xml(xml: &str) -> Option<String> {
             characters += text.chars().count();
         }
 
+        // The child that reaches any budget is kept whole: `cut_end` is set before the check.
         if boundaries >= PAGE_BOUNDARIES_TO_KEEP
             || characters >= FALLBACK_CHAR_BUDGET
             || elements >= FALLBACK_ELEMENT_BUDGET
@@ -235,6 +275,8 @@ fn condense_document_xml(xml: &str) -> Option<String> {
 
     let mut out = String::with_capacity(xml.len().min(2 * 1024 * 1024));
     out.push_str(&xml[..cut_end]);
+    // Re-attach the final body-level `sectPr` (the loop broke before it); it is never part of
+    // `cut_end`.
     if let Some((start, end)) = final_sect_pr {
         if start >= cut_end {
             out.push('\n');
@@ -246,8 +288,12 @@ fn condense_document_xml(xml: &str) -> Option<String> {
     Some(out)
 }
 
-/// Count the page boundaries a top-level body element contains. Every boundary is counted
-/// conservatively: an element may contribute more than one, which only ever over-extracts.
+/// Count page boundaries inside one top-level body element's raw XML slice.
+/// UNIT/CONTRACT: start tags are matched by local name only (prefix ignored):
+/// `lastRenderedPageBreak` +1; `br` only with attribute `type="page"` (matches `w:type` too)
+/// +1; `pageBreakBefore` +1 unless `val` is exactly `false`, `0` or `off`; any `sectPr` +1.
+/// Closing tags count nothing. Multiple markers in one element all count (only ever
+/// over-extracts).
 fn count_page_boundaries(xml: &str) -> usize {
     let bytes = xml.as_bytes();
     let mut count = 0usize;
@@ -257,7 +303,8 @@ fn count_page_boundaries(xml: &str) -> usize {
             index += 1;
             continue;
         }
-        // Comments, CDATA and processing instructions are not elements.
+        // Skips comments, CDATA, processing instructions and `<!...>` declarations so their
+        // contents are not read as tags.
         if xml[index..].starts_with("<!--") {
             index = xml[index + 4..]
                 .find("-->")
@@ -323,8 +370,8 @@ fn count_page_boundaries(xml: &str) -> usize {
     count
 }
 
-/// The position just past the `>` of the tag beginning at `start`, respecting quoted
-/// attribute values.
+/// Byte index just past the `>` of the tag starting at `start`, tracking `"`/`'` quotes so a
+/// `>` inside an attribute value does not end the tag; `None` if no `>` is found.
 fn tag_end_from(xml: &str, start: usize) -> Option<usize> {
     let bytes = xml.as_bytes();
     let mut index = start;
@@ -348,7 +395,10 @@ fn tag_end_from(xml: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// Whether a raw tag has an attribute with local name `name` and value `value`.
+/// Whether raw tag text `tag` has an attribute whose local name (after any `prefix:`) is
+/// `name` and whose quoted value is exactly `value` (case-sensitive; `"` or `'` accepted).
+/// GOTCHA: raw substring scan — it can false-positive on text inside another attribute's
+/// quoted value that looks like ` name='value'`.
 fn attribute_is(tag: &str, name: &str, value: &str) -> bool {
     let bytes = tag.as_bytes();
     let needle = name.as_bytes();
@@ -387,13 +437,17 @@ fn attribute_is(tag: &str, name: &str, value: &str) -> bool {
     false
 }
 
-/// A synthetic minimal Word package is useful outside this module too (the legacy `.doc`
-/// reader writes one), so the shared part-building pieces live here as well.
+/// Synthetic minimal Word package parts shared outside this module: the legacy `.doc` reader
+/// (`src/engines/office_condense/legacy_doc.rs::to_minimal_docx`) assembles its `.docx` from
+/// these builders.
 pub(crate) mod minimal {
     use super::*;
 
-    /// The content types of a minimal Word package, with an override for each optional part
-    /// named and a default for the image extensions present.
+    /// `[Content_Types].xml` for a minimal Word package: fixed `rels`/`xml` defaults, one image
+    /// default per known extension in `image_extensions` (sorted/deduped; only png/jpg/jpeg/gif/
+    /// bmp/tif/tiff/emf/wmf are emitted, unknown extensions skipped), always overrides for
+    /// `/word/document.xml` and `/word/styles.xml`, plus `/word/header1.xml` when `has_header`
+    /// and `/word/footer1.xml` when `has_footer`.
     pub(crate) fn content_types(
         image_extensions: &[&str],
         has_header: bool,
@@ -439,7 +493,8 @@ pub(crate) mod minimal {
         out
     }
 
-    /// The package root relationships of a minimal Word package.
+    /// Package root relationships (`_rels/.rels`) for a minimal Word package: single
+    /// `officeDocument` relationship `rId1` -> `word/document.xml`.
     pub(crate) fn root_relationships() -> String {
         write_relationships(&[Relationship {
             id: "rId1".into(),
@@ -451,8 +506,9 @@ pub(crate) mod minimal {
         }])
     }
 
-    /// The document relationships of a minimal Word package: style plus one relationship per
-    /// embedded image, in the order the images were numbered.
+    /// `word/_rels/document.xml.rels` for a minimal Word package: `rIdStyles` -> `styles.xml`,
+    /// then `rIdHeader` -> `header1.xml` if `has_header` and `rIdFooter` -> `footer1.xml` if
+    /// `has_footer`, then one `image` relationship per `(id, target)` pair in order.
     pub(crate) fn document_relationships(
         image_ids: &[(String, String)],
         has_header: bool,
@@ -495,8 +551,10 @@ pub(crate) mod minimal {
         write_relationships(&relationships)
     }
 
-    /// A minimal `word/styles.xml` whose document defaults are the given font name and
-    /// half-point size, plus a Normal paragraph style.
+    /// Minimal `word/styles.xml` with docDefaults font `default_font` in `rFonts`
+    /// ascii/hAnsi/eastAsia/cs and `w:sz`/`w:szCs` = `default_size_half_points`, plus a `Normal`
+    /// paragraph style (`w:default="1"`). UNIT: `default_size_half_points` is half-points; the
+    /// font name is XML-escaped by `escape_xml`.
     pub(crate) fn styles_document(default_font: &str, default_size_half_points: u32) -> String {
         let font = escape_xml(default_font);
         format!(
@@ -643,7 +701,8 @@ mod tests {
         let p = |n: usize| {
             format!("<w:p><w:r><w:t>Page{n}</w:t></w:r><w:r><w:lastRenderedPageBreak/></w:r></w:p>")
         };
-        // Page 4 has a drawing that names `after.png`; that part must not be copied.
+        // Page 4 (dropped) names `rIdAfter`, which has no relationship; `word/media/after.png`
+        // is an orphan member, so it must not be copied.
         let p4 = "<w:p><w:r><w:t>Page4</w:t></w:r><w:r><w:drawing><a:blip xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"rIdAfter\"/></w:drawing></w:r></w:p>";
         let p1 = "<w:p><w:r><w:t>Page1</w:t></w:r><w:r><w:drawing><a:blip xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"rIdImage\"/></w:drawing></w:r><w:r><w:lastRenderedPageBreak/></w:r></w:p>";
         let body = bound_document(
