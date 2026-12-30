@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-/// Path to `.env.local` beside the running executable (`<exe_dir>\.env.local`).
+/// `<exe_dir>\.env.local` beside the running executable; `None` if `current_exe` or its parent is
+/// unavailable.
 pub fn exe_local_env_path() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
@@ -8,7 +9,10 @@ pub fn exe_local_env_path() -> Option<PathBuf> {
         .map(|dir| dir.join(".env.local"))
 }
 
-/// Path to `.env.local` inside local AppData or portable data directory.
+/// `.env.local` in the data folder, in order: portable root (`src/paths.rs::data_root`, i.e.
+/// `<exe_dir>\rust-hover-preview` when `.portable` exists beside the exe), then
+/// `%LOCALAPPDATA%\rust-hover-preview` via `directories::BaseDirs` (or the `LOCALAPPDATA` env var
+/// fallback). `None` when neither can be resolved.
 pub fn local_env_path() -> Option<PathBuf> {
     if let Some(portable) = crate::paths::data_root() {
         return Some(portable.join(".env.local"));
@@ -22,6 +26,8 @@ pub fn local_env_path() -> Option<PathBuf> {
         .map(|dir| dir.join(".env.local"))
 }
 
+/// Windows paths compare case-insensitively as lossy strings; other platforms compare `Path`
+/// equality (no canonicalization).
 fn same_env_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     if cfg!(windows) {
         a.to_string_lossy()
@@ -31,6 +37,9 @@ fn same_env_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Candidate `.env.local` paths in precedence order: exe-local first, then the data-folder path if
+/// present and distinct (`same_env_path` dedupes case-insensitively on Windows). Order matters:
+/// `load_from_paths` never overwrites an already-set variable, so the first definition wins.
 fn candidate_env_paths(exe_env: Option<PathBuf>, data_env: Option<PathBuf>) -> Vec<PathBuf> {
     let mut paths = Vec::with_capacity(2);
     if let Some(path) = exe_env {
@@ -44,10 +53,12 @@ fn candidate_env_paths(exe_env: Option<PathBuf>, data_env: Option<PathBuf>) -> V
     paths
 }
 
-/// Parses key-value pairs from lines in `.env` syntax.
+/// Parse `.env`-style `KEY=VALUE` lines in file order (duplicates kept).
 ///
-/// Ignores comments (`#`), empty lines, and supports optional `export ` prefix.
-/// Strips surrounding matching single or double quotes from values.
+/// Skips trimmed blank lines and lines whose trimmed start is `#` (an inline `#` stays in the
+/// value). Strips one exact lowercase `export ` prefix after trimming, splits at the first `=`
+/// (lines without one skipped), trims key and value, skips empty keys, and removes one matching
+/// outer `"` or `'` pair when len >= 2. No escapes, variable expansion, or BOM stripping.
 pub fn parse_env_lines(contents: &str) -> Vec<(String, String)> {
     let mut entries = Vec::new();
 
@@ -79,6 +90,12 @@ pub fn parse_env_lines(contents: &str) -> Vec<(String, String)> {
     entries
 }
 
+/// Seed process environment variables from each readable file in `paths`.
+///
+/// ORDER: paths in slice order, entries in line order; `std::env::var_os` is checked per entry, so
+/// an existing process variable or earlier definition is never overwritten. Missing/unreadable or
+/// non-UTF-8 files are silently skipped. Mutates the process environment: call before spawning
+/// threads (`load` is called first in `main`, `src/main.rs`).
 fn load_from_paths(paths: &[PathBuf]) {
     for path in paths {
         let Ok(content) = std::fs::read_to_string(path) else {
@@ -92,8 +109,12 @@ fn load_from_paths(paths: &[PathBuf]) {
     }
 }
 
-/// Reads `<exe_dir>\.env.local` and `local_env_path()` (skipping duplicates) if present,
-/// populating any environment variables not already set in the current process.
+/// Load `<exe_dir>\.env.local` then `local_env_path()` (duplicate path skipped), seeding only
+/// environment variables not already set in this process.
+///
+/// Precedence: process environment > exe-local file > data-folder file (first definition wins via
+/// `load_from_paths`). ORDER: called first in `main` (`src/main.rs`) before threads exist, because
+/// it mutates the process environment.
 pub fn load() {
     let paths = candidate_env_paths(exe_local_env_path(), local_env_path());
     load_from_paths(&paths);

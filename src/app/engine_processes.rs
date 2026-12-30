@@ -1,34 +1,28 @@
-//! The processes this app starts, and how they are made to go with it.
+//! Process ownership for everything this app starts: kill-on-close job object plus per-run disk
+//! records.
 //!
-//! What this app starts would otherwise outlive it: the Office application that
-//! draws a document's page, the browser that draws an SVG document, the player a
-//! video preview runs in, and the probes that size one. Each of them is ended where
-//! it is ended deliberately — an engine let go for idle, a player stopped — and what
-//! this module is for is the ways an app does not get to choose: ended from Task
-//! Manager, taken down by a crash, closed by a logoff.
+//! Owned processes: Office apps, the WebView2 browser (`BROWSER_IMAGE`, used by
+//! `src/engines/webview_preview`, `src/engines/pdf_viewer.rs`, `src/engines/webview_host.rs`),
+//! video/audio players (`ffplay`, `mpv`), and probes/helpers. Deliberate ends (idle release, player
+//! stop) happen at callers; this module answers for ends the app cannot choose: Task Manager kill,
+//! crash, logoff.
 //!
-//! Two mechanisms, covering different halves of that.
+//! - Job (`JOB`): every adopted process is assigned to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job
+//!   whose handle is never closed; this process ending (however) closes the handle and the OS ends
+//!   every process in the job.
+//! - Disk record: each run writes `<state_folder>/<pid>.state` with lines `run <pid> <created>` and
+//!   `engine <image> <pid> <created>`. `state_folder` resolves `RHP_ENGINE_STATE`, then portable
+//!   `<exe-dir>/rust-hover-preview/engines`, else `%LOCALAPPDATA%\rust-hover-preview\engines`.
+//!   `reap_leftovers` (startup) ends records of dead runs; live runs' files are skipped because
+//!   another session is another run.
 //!
-//! A job object holds every process adopted here, with `KILL_ON_JOB_CLOSE` set. The
-//! handle is never closed by this app, so what closes it is this process ending —
-//! however it ends — and the system ends everything in the job with it. That is the
-//! only mechanism that asks nothing of a process that is dying, which is exactly
-//! what a crash is: nothing of ours runs, and the OS does the rest.
+//! INVARIANT: never act on a PID alone. A recorded process is ended only when image file name and
+//! creation time both match (`terminate_verified`); a record with `created == 0` is never killed by
+//! name. `is_running_match` treats `Some(0)` as "no time check", so callers map 0 to `None`.
 //!
-//! A record on disk covers what the job cannot: a process the job would not take,
-//! and a process left by a run of this app that is already gone. Each run writes
-//! what it started to `%LOCALAPPDATA%\rust-hover-preview\engines\<pid>.state`, and
-//! the next run reads every file there — ending what the runs that are gone left
-//! behind, and leaving alone what a run that is still alive is holding, because
-//! another session of the same user is another run and its engines are its own.
-//!
-//! What is never done is acting on a process id by itself. An id recorded hours ago
-//! may belong to something else by now, so a record is acted on only when the
-//! process still runs the image the record names *and* started when the record says
-//! it did. The browser is the one thing looked for by name, and it is found by its
-//! parent — one of our own runs — with the further condition that that run is dead:
-//! a live parent means the browser belongs to an app that is running, which is not
-//! ours to end.
+//! The browser (`BROWSER_IMAGE`) is the only process found by image name: as a child of a run pid
+//! (`end_browsers_started_by_run` for dead runs; `end_our_browsers` for this run's own tree).
+//! Another run's browsers are ended only when that run is confirmed dead.
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -56,29 +50,34 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
 
-/// The browser the animated-document engine runs as, by image name.
+/// Image name of the WebView2 browser (`msedgewebview2.exe`): the one process this module finds by
+/// name rather than by record.
+///
+/// Recorded as an engine by `src/engines/webview_preview/host.rs` and `src/engines/pdf_viewer.rs`;
+/// parent lookup in `src/engines/webview_host.rs`.
 pub const BROWSER_IMAGE: &str = "msedgewebview2.exe";
 
-/// How a console program of this app's is started: without a console window of its own.
+/// Win32 `CREATE_NO_WINDOW` (`0x0800_0000`): start a console program with no console window.
 ///
-/// Every engine here that is asked for a file rather than for a document — `magick.exe` above
-/// all, and FFmpeg's `ffprobe` and `ffplay` — is a console program, and this app is not: a
-/// console program started by a program that has no console is given one of its own by
-/// Windows, which is a window that appears for as long as the launch lasts. What says no to it
-/// is this flag, on every spawn of one; a program that draws its own window, like the Office
-/// applications and LibreOffice's launcher, is a program of the other kind and is started as
-/// it is.
+/// WHY: a console program started from a windowed process (this app has no console) otherwise gets
+/// a console window of its own for the launch. Applied through `hidden_command` to every engine
+/// console program: `magick.exe`, `ffprobe`/`ffplay`, PeaZip, Calibre, CLI Office, and
+/// `soffice --headless`. GUI programs (Office via COM, `explorer.exe`, the viewer) draw their own
+/// windows and are unaffected by the flag.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// A `Command` for a program that must not put a window on the screen: the flag above, where
-/// there is a flag to set, and an ordinary command everywhere else.
+/// `std::process::Command` for a program that must not put a console window on screen:
+/// `CREATE_NO_WINDOW` on Windows, plain `Command` elsewhere.
 ///
-/// Every console program this app or its tests start goes through here rather than through
-/// `Command::new` - a probe, an engine, an installer, a stand-in process a test needs to be a
-/// real process - because the one thing all of them have in common is that a window appearing
-/// for as long as the launch lasts is the last thing any of them wants, and in a test suite it
-/// is a console window flashing over whatever the machine is doing, taking the keyboard with
-/// it. A program that draws a window of its own is unaffected either way.
+/// Used by every engine adapter via `src/engines/supervisor.rs::hidden_command`, by
+/// `src/ui/preview_window/audio_engine.rs`, `src/app/hand_off.rs`, `src/app/viewer.rs`, and by
+/// tests that spawn real stand-in processes (`ping.exe`).
+///
+/// GOTCHA: not the only spawn path. `src/app/winget.rs` uses `Command::new(comspec)` with
+/// `CREATE_NEW_CONSOLE` for the visible install window, and
+/// `src/ui/preview_window/custom_preview.rs::spawn_detached_normal` and
+/// `src/shell/explorer_hook/arke.rs` set the same creation flag themselves on `Command::new`. A GUI
+/// program given `CREATE_NO_WINDOW` still shows its own windows.
 pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut command = std::process::Command::new(program);
 
@@ -91,38 +90,42 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
     command
 }
 
-/// The longest image path `QueryFullProcessImageNameW` is given room for.
+/// Buffer size for `QueryFullProcessImageNameW`, in UTF-16 code units (MAX_PATH).
+///
+/// GOTCHA: a longer image path fails the query, so `image_path` answers `None` and
+/// `terminate_verified` sees an image mismatch (never kills).
 const MAX_IMAGE_PATH: usize = 260;
 
-/// What `GetExitCodeProcess` reports for a process that is still running.
+/// `GetExitCodeProcess` sentinel (259) for a process that has not exited.
 const STILL_ACTIVE: u32 = 259;
 
-/// How long a process that has been asked to end is given to go. A terminate is a
-/// request, and what waits on it here is the start of its replacement: two engines
-/// of one family at once is the thing being avoided, so the wait is short and the
-/// answer to a process that outlasts it is to start nothing.
+/// Time a terminated process (or a whole batch in one sweep) is given to actually exit.
+/// UNIT: seconds (2). One shared deadline per sweep in `end_recorded` (`false` => caller refuses to
+/// start the replacement, keeping one engine per family) and in `reap_records_with` (still-running
+/// records stay in the state file).
 const PROCESS_GONE_WAIT: Duration = Duration::from_secs(2);
 
-/// How often the wait above looks.
+/// Poll interval for every wait loop here (`wait_until_gone`, `end_recorded`, `reap_records_with`,
+/// `end_browser_tree`). UNIT: milliseconds (25).
 const PROCESS_GONE_POLL: Duration = Duration::from_millis(25);
 
-/// How long a browser tree that has been asked to end is given to actually leave, shared by
-/// the whole tree. `terminate_verified` only requests the end, and a WebView2 profile folder a
-/// browser is still unloading is one the next environment cannot be created over: without a
-/// moment's wait, a hover landing just after a resume let the browser go can fail to start an
-/// environment and leave the engine stood down for `ENGINE_RETRY_AFTER`. Waiting is bounded and
-/// short: a browser that ignores a terminate is not one a longer wait here would help.
+/// Time a browser tree that has been asked to end gets to actually leave; one shared deadline for
+/// the whole tree. UNIT: milliseconds (500).
+///
+/// WHY: `terminate_verified` only requests the end, and a WebView2 profile folder still unloading
+/// cannot be created over. Without the wait, a hover right after a release can fail to start an
+/// environment and stand the engine down for
+/// `src/engines/webview_preview/api.rs::ENGINE_RETRY_AFTER`. A browser ignoring terminate would not
+/// leave on a longer wait either.
 const BROWSER_GONE_WAIT: Duration = Duration::from_millis(500);
 
 // ------------------------------------------------------------------- the job
 
-/// The job every process adopted here is put in, or nothing when one could not be
-/// made — which costs the immediate end a crash would otherwise get, and nothing
-/// else, since the record below is the other half.
+/// Job every adopted process is placed in, or `None` when creating it failed (costs only the
+/// kill-on-crash path; disk records are the other half).
 ///
-/// The handle is kept as a number so that it can live in a `static`, and it is
-/// deliberately never closed: closing it is what ends every process in the job, and
-/// what closes it is this process ending, which is when that is wanted.
+/// INVARIANT: stored as `usize` for `static` storage and deliberately never closed. Closing the
+/// handle kills every process in the job; this process ending is what closes it.
 static JOB: Lazy<Option<usize>> = Lazy::new(create_job);
 
 fn job() -> Option<HANDLE> {
@@ -152,15 +155,18 @@ fn create_job() -> Option<usize> {
     }
 }
 
-/// Put a process in the job, so that whatever ends this app ends it too.
+/// Put a process this app started in `JOB`, so whatever ends this app ends it too.
 ///
-/// Best effort, and only ever a process this app started: a refusal — a process
-/// already inside a job that will not nest is the way that happens — costs the
-/// immediate end and leaves the record to do it on the next start, so nothing here
-/// is reported. What is adopted without being recorded is a probe — the `ffprobe`
-/// and the cropdetect `ffmpeg` a video's geometry is read by — which lives a few
-/// dozen milliseconds and has no window to leave behind: writing one down would be a
-/// record made and struck off again inside the hover that started it.
+/// CONTRACT: best effort; returns whether `AssignProcessToJobObject` succeeded. A missing job or a
+/// refusal (e.g. a process already in a non-nesting job) is silent: recorded processes fall back to
+/// the disk record on the next run, unrecorded helpers just lose the kill-on-crash path. Callers
+/// pass only pids this app spawned.
+///
+/// Adopted without a record: `src/app/viewer.rs` (the viewer child), and short-lived probes/helpers
+/// (`ffprobe`/cropdetect `ffmpeg` in `src/ui/preview_window/audio_engine.rs`, `magick` conversion in
+/// `src/engines/imagemagick_render.rs`, listing in `src/engines/peazip_render.rs`, bubble stream in
+/// `src/ui/preview_window/bubble_stream.rs`). Recording one would be a record written and struck
+/// off inside the same hover.
 pub fn adopt(pid: u32) -> bool {
     let Some(job) = job() else {
         return false;
@@ -180,34 +186,37 @@ pub fn adopt(pid: u32) -> bool {
 
 // --------------------------------------------------------------- the records
 
-/// What a recorded process is, which is what decides how far an ending reaches.
+/// What a recorded process is; decides which sweeps may end it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// An engine: a process that draws something for this app, ended with its tier
-    /// when that tier is let go of — including every one of them at once.
+    /// Engine drawing for this app: ended with its tier, and by `terminate_all_owned` sweeps.
     Engine,
-    /// The player a video preview runs in. It is the picture the user is watching,
-    /// so what ends it is its hover ending and not a tier going away.
+    /// Player a video/audio preview runs in: excluded from `terminate_all_owned`; ended by its
+    /// hover ending or by the next run's reaper.
     Player,
 }
 
-/// A process this app started, and what it takes to know it again later.
+/// In-memory record of one owned process: the identity re-verified before any kill.
 #[derive(Clone)]
 struct Owned {
-    /// The image it runs, by file name, which is also what says what it is: Word,
-    /// Excel, PowerPoint, the browser, the player.
+    /// Executable file name only (`EXCEL.EXE`, `msedgewebview2.exe`, `ffplay.exe`); matched
+    /// case-insensitively.
     image: String,
     pid: u32,
-    /// When the process started, in the ticks the state file carries. Zero when that
-    /// could not be read, which is a record that can only be matched by name.
+    /// Start time in FILETIME ticks (see `creation_time`); 0 when unreadable and never killed by
+    /// name alone.
     created: u64,
     kind: Kind,
 }
 
+/// Process-wide list of owned processes; every access holds `owned_lock()`.
+///
+/// INVARIANT: a record stays until `forget` is called after the process is confirmed gone; a pid
+/// from here is only trusted after `is_running_match` because pids are recycled.
 static OWNED: Lazy<Mutex<Vec<Owned>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// Serializes writes to this run's state file and its sibling temporary file, so a
-/// record and a forget happening together cannot interleave their renames.
+/// Serializes state-file writes through the `.state.tmp` sibling (and `remove_run_file`), so
+/// concurrent record/forget/reap writers cannot interleave a rename or delete.
 static STATE_IO: Mutex<()> = Mutex::new(());
 
 fn owned_lock() -> MutexGuard<'static, Vec<Owned>> {
@@ -222,42 +231,38 @@ fn state_io_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A lock the tests that stand a real process in for an engine take, so that one of them runs
-/// at a time.
+/// Serializes tests that spawn a real stand-in process (`ping.exe`), because `OWNED` is process-wide.
 ///
-/// The record above is one list for the whole process and the stand-ins every engine's tests
-/// use are the same image — `ping.exe`, the sleep Windows ships — so two of those tests
-/// running at once is one test's ending reaching another test's process: a sweep of every
-/// recorded engine ends a stand-in another test is still waiting on, and a test that answers
-/// the wrong status fails in a way that says nothing about the code it is testing. Nothing in
-/// the app shares a stand-in; only the tests do, and only because a stand-in is a real process
-/// and the record is process-wide. Held for the length of one test, which is under a second.
+/// WHY: every engine test that needs a real process uses the same image (`ping.exe`), so tests
+/// running in parallel would reap each other's stand-ins: `terminate_all_owned` ends every recorded
+/// engine, including a stand-in another test is still waiting on. Held for the whole test (<1 s).
+/// Used by tests in this module, `src/engines/supervisor.rs`,
+/// `src/engines/imagemagick_render/tests.rs`, `src/engines/libreoffice_render/tests.rs`, and
+/// `src/engines/peazip_render.rs`.
 #[cfg(test)]
 pub(crate) static STAND_IN: Mutex<()> = Mutex::new(());
 
-/// Take charge of an engine this app started: put it in the job, hold it, and write
-/// it down.
+/// Record an engine this app started: adopt into `JOB`, hold in `OWNED`, persist to the state file.
+///
+/// CONTRACT: ignores pid 0; a repeated call with the same identity does not rewrite the file.
 pub fn record(image: &str, pid: u32) {
     record_as(Kind::Engine, image, pid);
 }
 
-/// Take charge of the player a video preview runs in.
+/// Record the player a video/audio preview runs in (`Kind::Player`).
 ///
-/// Written down the way an engine is, so that a run which never got to end it —
-/// killed, crashed, or closed with the player still up — is answered for by the next
-/// one. It is the record that makes this worth doing where the job alone was not:
-/// the job takes the player with the app, but a process the job would not take is a
-/// looping player left on screen, and the only thing that reaches one of those is
-/// the next run.
-///
-/// The kind is the difference that matters: the player is held in the same list as
-/// the engines and is kept out of `terminate_all_owned`, because a preview type
-/// switched off or a worker given up on is nothing to do with a video that is
-/// playing.
+/// Callers: `src/ui/preview_window/audio_engine.rs`,
+/// `src/ui/preview_window/video_playback.rs::note_player_started`,
+/// `src/ui/preview_window/mpv_resident.rs`, `src/ui/preview_window/custom_preview.rs`. Written to
+/// disk like an engine so a run that never ended it (kill, crash) is answered for by the next run's
+/// `reap_leftovers`; the job alone misses a process the job refused. `Kind::Player` keeps it out of
+/// `terminate_all_owned` and tier sweeps: only its hover ending or the next run's reaper ends a
+/// player.
 pub fn record_player(image: &str, pid: u32) {
     record_as(Kind::Player, image, pid);
 }
 
+/// Shared body of `record`/`record_player`: adopt, read start time (0 on failure), dedupe, persist.
 fn record_as(kind: Kind, image: &str, pid: u32) {
     if pid == 0 {
         return;
@@ -267,11 +272,9 @@ fn record_as(kind: Kind, image: &str, pid: u32) {
 
     let created = creation_time(pid).unwrap_or(0);
     let mut owned = owned_lock();
-    // The record that is already there is the record this would write, and the file is
-    // the expensive part of this: what a start path asks twice about one process is a
-    // whole file rewritten with no line of it changed. Everything the file carries is
-    // what is compared — the image, the id, the moment it started and what it is — so
-    // a record that says something else about the same process is still written.
+    // Idempotence: compare every field the file carries (image, pid, created, kind); a repeated
+    // record of the same process does not rewrite the state file. A differing record replaces the
+    // pid's old entry (`owned.retain` below).
     let held = owned.iter().any(|held| {
         held.pid == pid && held.created == created && held.kind == kind && held.image == image
     });
@@ -289,10 +292,10 @@ fn record_as(kind: Kind, image: &str, pid: u32) {
     persist_records(&owned);
 }
 
-/// Stop holding a process, which is what a caller does once it has seen it go.
+/// Drop `pid` from `OWNED` and rewrite the state file (delete it when nothing remains).
 ///
-/// The state file is rewritten with what is still held — and removed once nothing is
-/// held — so a file left on disk never names a process this run has already let go of.
+/// CONTRACT: no-op when `pid` is not held. Callers invoke once the process is confirmed gone, so
+/// the file never names a released process.
 pub fn forget(pid: u32) {
     let mut owned = owned_lock();
     let held_before = owned.len();
@@ -308,12 +311,12 @@ pub fn forget(pid: u32) {
     }
 }
 
-/// End a process this app started, if it is still there and still the one recorded.
-/// `true` when it is gone — ended here, or already gone when it was asked about.
+/// End a recorded process (re-verified by image and start time); `true` when gone or kill requested.
 ///
-/// A record is kept while the process it names may still be alive, because a
-/// terminate is a request: what has to know about a process that has not gone yet is
-/// whatever is about to start its replacement.
+/// CONTRACT: unrecorded `pid` => `true`. `created == 0` => never terminated, returns whether the pid
+/// is already absent. Calls `terminate_verified` then `is_running_match`; `forget`s when gone;
+/// returns `requested || gone`. `false` means a process still holds the pid and no kill was
+/// requested/succeeded: its record stays for the caller's retry or `end_recorded`.
 pub fn terminate_owned(pid: u32) -> bool {
     let Some((image, created)) = record_of(pid) else {
         return true;
@@ -330,28 +333,27 @@ pub fn terminate_owned(pid: u32) -> bool {
     requested || gone
 }
 
-/// End every engine this app started that is still recorded.
+/// End every recorded engine (`Kind::Engine` only; players excluded).
 ///
-/// Engines and not everything held: the player a video preview runs in is recorded
-/// too, and it is the one process in this list the user is looking at. What this is
-/// called for is a tier being let go of — a preview type switched off in the tray, a
-/// worker given up on — and a video that is playing has nothing to do with either.
-/// What ends a player is its hover ending, and what answers for one this app never
-/// got to end is the record.
+/// Caller: `src/shell/explorer_hook/probe_trace.rs::end_engines_of_a_stalled_preview`, called from
+/// `src/shell/explorer_hook/main_loop.rs` when the preview loop stopped ticking. WHY players
+/// excluded: a video player is not an idle engine; its hover dismissal or the next run's reaper
+/// ends it.
 pub fn terminate_all_owned() {
     for pid in recorded_pids(None, Some(Kind::Engine)) {
         terminate_owned(pid);
     }
 }
 
-/// End whatever this app still holds that runs this image, and say whether anything
-/// of it is left.
+/// End every recorded process (engine or player) running `image`, waiting up to `PROCESS_GONE_WAIT`
+/// for them to exit.
 ///
-/// This is what keeps one engine per family: a process this app started for a family
-/// is ended here, and its replacement is started only once it is gone. What the
-/// answer is used for is refusing to start a second engine beside one that would not
-/// end — a preview that does not render this time, which is nothing next to two
-/// Office processes on the machine.
+/// CONTRACT: `true` when no matching record is still running (also when none is held); `false` when
+/// one outlasts the shared deadline. `forget`s records confirmed gone. Image match is
+/// case-insensitive on file name.
+///
+/// Callers (`src/engines/office_render`, `src/engines/libreoffice_render.rs`) refuse to start a
+/// replacement engine on `false`, keeping one engine per family/Office process count.
 pub fn end_recorded(image: &str) -> bool {
     let records = recorded_records(Some(image), None);
     if records.is_empty() {
@@ -381,13 +383,13 @@ pub fn end_recorded(image: &str) -> bool {
     all_gone
 }
 
-/// Whether this process is one this app began for a film and is still running: the question a
-/// window's owner is asked where a window under the pointer has to be told from a program standing
-/// over the pin (see `pin_chrome_occluded`).
+/// Whether `pid` is a process `record_player` registered as `Kind::Player` and still runs as that
+/// process (start time verified when known).
 ///
-/// The record is the app's own — the players `record_player` took charge of and nothing has
-/// confirmed gone — and the live check is what keeps a record whose id a program has since been
-/// given from answering for that program.
+/// Callers: `src/ui/preview_window/pin_chrome_layout.rs::a_window_of_the_pins_own` (a player window
+/// over the pin counts as the pin's own) and `src/ui/preview_window/pin_lifecycle.rs`
+/// (`a_window_of_ours`, `a_foreground_to_give_back`: a player's window is the app's own and must not
+/// be handed the foreground). The live check rejects a pid since recycled to another program.
 pub fn holds_a_player(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -412,13 +414,13 @@ fn record_of(pid: u32) -> Option<(String, u64)> {
         .map(|owned| (owned.image.clone(), owned.created))
 }
 
-/// When the process recorded under `pid` started, when this run recorded it.
+/// Creation tick `pid` was recorded with (0 when unreadable), or `None` when not recorded.
 pub fn recorded_created(pid: u32) -> Option<u64> {
     record_of(pid).map(|(_, created)| created)
 }
 
-/// The records this app is holding, for one image or for all of them, and for one kind
-/// of process or for both.
+/// Clone held records matching `image` (case-insensitive, when `Some`) and `kind` (when `Some`),
+/// as `(image, pid, created)`.
 fn recorded_records(image: Option<&str>, kind: Option<Kind>) -> Vec<(String, u32, u64)> {
     owned_lock()
         .iter()
@@ -431,8 +433,7 @@ fn recorded_records(image: Option<&str>, kind: Option<Kind>) -> Vec<(String, u32
         .collect()
 }
 
-/// The ids this app is holding, for one image or for all of them, and for one kind of
-/// process or for both.
+/// Pids of held records matching `image` (case-insensitive, when `Some`) and `kind` (when `Some`).
 fn recorded_pids(image: Option<&str>, kind: Option<Kind>) -> Vec<u32> {
     recorded_records(image, kind)
         .into_iter()
@@ -442,15 +443,14 @@ fn recorded_pids(image: Option<&str>, kind: Option<Kind>) -> Vec<u32> {
 
 // --------------------------------------------------------------- the record on disk
 
-/// The folder the run files live in.
+/// Folder holding this process's run state files (`<pid>.state`).
 ///
-/// `RHP_ENGINE_STATE` names a folder for one run, the way `RHP_WEBVIEW_PROFILE` names
-/// a profile, and it is there for the same reason: a run must be able to reap what it
-/// wrote without being confused with the records of the app somebody is actually
-/// running. A *test* names its folder on its own thread instead, because the
-/// environment is one value for the whole process (see `StateFolderOfItsOwn`), and a
-/// test build that names nothing at all falls back to a folder of the tests' own,
-/// never the machine's — the folder a run of the app is reaping from.
+/// ORDER: `#[cfg(test)]` thread-local `TEST_FOLDER` (set by `StateFolderOfItsOwn`); then the
+/// `RHP_ENGINE_STATE` env var (one folder for every thread; same idea as `RHP_WEBVIEW_PROFILE` in
+/// `src/engines/webview_preview/environment.rs::user_data_folder`); then release builds:
+/// `crate::paths::data_root()` (portable `<exe-dir>/rust-hover-preview`) + `engines`, else
+/// `%LOCALAPPDATA%\rust-hover-preview\engines`; test builds fall back to `test_folder()`, never
+/// the machine's folder (which a real run reaps).
 fn state_folder() -> Option<PathBuf> {
     #[cfg(test)]
     {
@@ -480,8 +480,8 @@ fn state_folder() -> Option<PathBuf> {
     }
 }
 
-/// Where a test build keeps its run files while a test does not name a folder of its
-/// own: one folder of the tests' own, never the machine's.
+/// Test-build fallback state folder: `%TEMP%\rust-hover-preview-tests-<pid>\engines`, never the
+/// machine's real folder.
 #[cfg(test)]
 fn test_folder() -> PathBuf {
     std::env::temp_dir()
@@ -489,31 +489,27 @@ fn test_folder() -> PathBuf {
         .join("engines")
 }
 
-/// The run-files folder a test has stood in, in place for as long as the guard lives.
+/// Thread-local state-folder guard for tests: points this thread at `folder` until drop.
 ///
-/// **It is the thread's rather than the process's, and that is the whole of what it is for.** A
-/// test that asks whether the folder holds a file — and one does, because the file's absence is
-/// what proves a record was not written (see `state_files_are_rewritten_and_removed_as_records_come_and_go`)
-/// — is asking about a folder no other test may write into. Names for this folder lived in the
-/// environment, which is one value for every thread in the process: a test running beside this one
-/// that records a player of its own (the preview window's swap tests do, through
-/// `note_player_started`) wrote a line into the folder whose file was just proved absent, and the
-/// absence went with it — a flake, in a file nothing about the test's own subject had changed. A
-/// folder kept on the test's own thread is not reachable from another test's, so the answer is the
-/// test's own again.
+/// WHY thread-local rather than the env var: `RHP_ENGINE_STATE` is one value for the whole process,
+/// so a parallel test recording a player (`record_player`, e.g. the pin film host tests in
+/// `src/ui/preview_window/tests/pin_film_host_window.rs`, or a test-build noted player through
+/// `note_player_started` in `src/ui/preview_window/video_playback.rs`) wrote into the folder whose
+/// file was just proved absent in
+/// `src/app/engine_processes.rs::tests::state_files_are_rewritten_and_removed_as_records_come_and_go`.
+/// `TEST_FOLDER` is per thread, so another test's record cannot reach this test's folder.
 ///
-/// The configuration's folder of its own is process-wide with a turn against it, and it can be,
-/// because the only tests that read that one are the tests that take the turn (see
-/// `ConfigFolderOfItsOwn`).
+/// XREF: `ConfigFolderOfItsOwn` (`src/config/config/settings_io.rs`) is process-wide with a turn,
+/// because the tests that read that folder all take the turn.
 #[cfg(test)]
 struct StateFolderOfItsOwn {
-    /// What was standing on this thread before, put back as the guard goes.
+    /// Thread-local folder that was standing before this guard; restored on drop.
     previous: Option<PathBuf>,
 }
 
 #[cfg(test)]
 impl StateFolderOfItsOwn {
-    /// Stand `folder` in as the folder this thread's run files live in.
+    /// Point this thread's state folder at `folder`; the guard restores the previous value on drop.
     fn stood_at(folder: PathBuf) -> Self {
         let previous = TEST_FOLDER.with(|held| held.replace(Some(folder)));
 
@@ -530,30 +526,29 @@ impl Drop for StateFolderOfItsOwn {
 
 #[cfg(test)]
 thread_local! {
-    /// The folder `state_folder` answers a thread whose test has stood one in, and nothing on a
-    /// thread that has not (see `StateFolderOfItsOwn`).
+    /// State-folder override for the current test thread; `None` outside a `StateFolderOfItsOwn`.
     static TEST_FOLDER: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-/// This run's file, named by its own process id.
+/// This run's state file: `<state_folder>/<this pid>.state`.
 fn run_file() -> Option<PathBuf> {
     run_file_for(std::process::id())
 }
 
-/// The state file a given run writes, named by its process id.
+/// State file of a given run: `<state_folder>/<run_pid>.state`; `None` without a state folder.
 fn run_file_for(run_pid: u32) -> Option<PathBuf> {
     Some(state_folder()?.join(format!("{run_pid}.state")))
 }
 
-/// Write what this run is holding, so that a run which never gets to end them can
-/// still be answered for.
+/// Persist `owned` to this run's state file, whole (best effort; no-op without a state folder).
 ///
-/// Best effort, and rewritten whole rather than appended to: a file written while a
-/// process is being started is the file as it was a moment ago, which is the half
-/// that matters — what it leaves off is a process nobody recorded, which is what a
-/// crash between the two would have left anyway. The write goes to a sibling
-/// temporary file and is renamed over the state file, so a reaper never reads a
-/// half-written file.
+/// WIRE FORMAT: `run <this-pid> <creation_time_self>` then one `engine <image> <pid> <created>` per
+/// record. GOTCHA: `Kind` is not persisted; a player record is written as an `engine` line and a
+/// dead run's reaped player is therefore treated as an engine (which is why `record_player` relies
+/// on the next run's reaper).
+///
+/// Atomic via `write_state_file_atomic`, so a reaper never reads a half-written file. A process
+/// spawned but not yet recorded is simply absent, as it would be after a crash.
 fn persist_records(owned: &[Owned]) {
     let Some(path) = run_file() else {
         return;
@@ -570,7 +565,8 @@ fn persist_records(owned: &[Owned]) {
     write_state_file_atomic(&path, &text);
 }
 
-/// Write one state file whole, through a sibling `.tmp` file renamed over it.
+/// Write `text` to `path` atomically: create parent dirs, write sibling `<run>.state.tmp`, rename
+/// over `path`, under `state_io_lock`. Returns false on any failure (temp file removed).
 fn write_state_file_atomic(path: &Path, text: &str) -> bool {
     let _io = state_io_lock();
     let Some(folder) = path.parent() else {
@@ -591,6 +587,7 @@ fn write_state_file_atomic(path: &Path, text: &str) -> bool {
     renamed
 }
 
+/// Delete this run's state file and its `.state.tmp` sibling, under `state_io_lock`.
 fn remove_run_file() {
     let _io = state_io_lock();
     if let Some(path) = run_file() {
@@ -599,22 +596,24 @@ fn remove_run_file() {
     }
 }
 
-/// Remove this run's state file, for a clean shutdown that has let go of everything.
+/// Delete this run's state file (and `.state.tmp`) after a clean shutdown that ended everything.
+///
+/// Callers: `src/main.rs` exit paths and `src/engines/office_render/worker.rs::shutdown` after
+/// ending owned Office processes. A crash leaves the file for `reap_leftovers`.
 pub fn remove_own_state_file() {
     remove_run_file();
 }
 
-/// End what the runs that are gone left behind, and take their files with them.
+/// Startup sweep: reap every dead run's state file in `state_folder` and end its browser tree.
 ///
-/// Called once at startup, before anything of this run can start a process: what a
-/// previous run could not end — because it was killed, or crashed, or lost power —
-/// is ended here instead, and it is ended before this run could add another beside
-/// it. A file whose records could not all be confirmed gone is rewritten with the
-/// ones that remain rather than removed.
+/// ORDER: called once from `src/main.rs` before this run starts any process. For each `*.state`
+/// file: `run_line` must parse with nonzero `run_created`, and `run_is_alive` must be false (live
+/// runs are skipped; another session is another run). `reap` ends recorded engines; leftover records
+/// are written back (`rewrite_state_file`) or the file removed when none remain;
+/// `end_browsers_started_by_run` ends the dead run's browsers.
 ///
-/// A file with no readable `run` line, or one whose run start time is unknown, is
-/// left alone: it cannot be vouched for, and what that costs is a stale file, which
-/// is nothing next to ending a process that is not ours.
+/// CONTRACT: a file with no readable `run` line or `run_created == 0` is left untouched (cannot be
+/// vouched for; a stale file is safer than ending a foreign process).
 pub fn reap_leftovers() {
     let Some(folder) = state_folder() else {
         return;
@@ -640,8 +639,7 @@ pub fn reap_leftovers() {
             continue;
         }
 
-        // A file whose run is still alive is that run's. Another session of the same
-        // user is another run, and what it is holding is not this one's to end.
+        // Live run's file: another session is another run, its engines are not ours to end.
         if run_is_alive(&text) {
             continue;
         }
@@ -656,7 +654,7 @@ pub fn reap_leftovers() {
     }
 }
 
-/// Write a reaped run's file with only the records that could not be confirmed gone.
+/// Rewrite a reaped run's file in the same wire format, keeping only the leftover records.
 fn rewrite_state_file(path: &Path, run_pid: u32, run_created: u64, remaining: &[RecordedLine]) {
     let mut text = format!("run {run_pid} {run_created}\n");
     for record in remaining {
@@ -668,11 +666,14 @@ fn rewrite_state_file(path: &Path, run_pid: u32, run_created: u64, remaining: &[
     write_state_file_atomic(path, &text);
 }
 
-/// Reap the engines a specific dead run recorded, and end the browsers it started.
+/// Reap one named dead run: end its recorded engines and browser tree, then drop or rewrite its file.
 ///
-/// `run_created` is the dead run's own start time when the caller has it; a live
-/// process holding the same id with a different start time is a reused id, and the
-/// state file is only read when its run line belongs to the run that was named.
+/// CONTRACT: no-op when `run_pid == 0` or the run is still alive (`is_running_match` with
+/// `run_created` when nonzero, else `is_running`). No readable state file => only
+/// `end_browsers_started_by_run(run_pid, run_created)`. Otherwise the file's `run` line must match
+/// `run_pid` and (when `run_created` is given) `run_created`, with a nonzero file created, and the
+/// run must not be alive by it, or the file is left untouched and no browser sweep runs. Caller:
+/// `src/app/viewer.rs::reap_the_dead_viewer`.
 pub fn reap_run(run_pid: u32, run_created: Option<u64>) {
     if run_pid == 0 {
         return;
@@ -724,20 +725,19 @@ pub fn reap_run(run_pid: u32, run_created: Option<u64>) {
     }
 }
 
-/// Whether the run that wrote this file is still that process, rather than one that
-/// has since been given its id.
+/// Whether the state file's `run` line names a live process with the same start time (not a reused
+/// pid); a zero or missing start time is never taken as alive.
 fn run_is_alive(text: &str) -> bool {
     let Some((pid, created)) = run_line(text) else {
         return false;
     };
 
-    // A run whose own start could not be read is one that cannot be told from a
-    // process that took its id: it is not counted as alive, and the reaper leaves its
-    // file alone for the same reason.
+    // A run whose own start time could not be read cannot be told from a process that took its id:
+    // false here, and `reap_leftovers` leaves such a file alone before calling this.
     created != 0 && is_running_match(pid, Some(created))
 }
 
-/// One engine record as a state file carries it.
+/// One recorded process as a state file carries it: `engine <image> <pid> <created>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecordedLine {
     image: String,
@@ -745,9 +745,12 @@ struct RecordedLine {
     created: u64,
 }
 
-/// End the engines recorded in `text`, returning the records that could not be
-/// confirmed gone. A record without a start time is never ended by image alone, and
-/// is kept while a process holding its id is still there.
+/// End the records in `text` (state-file format) and return those not confirmed gone.
+///
+/// CONTRACT: only `engine` lines are reaped; `run` lines are ignored. `terminate` sees all records
+/// first, then `alive` is polled to one shared `PROCESS_GONE_WAIT` deadline. A record with
+/// `created == 0` is never terminated (terminate closure requires created != 0) and is kept while
+/// any process holds its pid (`is_running_match(pid, None)`).
 fn reap(text: &str) -> Vec<RecordedLine> {
     let records: Vec<RecordedLine> = text
         .lines()
@@ -766,6 +769,9 @@ fn reap(text: &str) -> Vec<RecordedLine> {
     )
 }
 
+/// Run `terminate` on every record, then poll `alive` to one shared `PROCESS_GONE_WAIT` deadline.
+///
+/// Returns the records still alive at the deadline, in input order (the ones to keep on disk).
 fn reap_records_with(
     records: Vec<RecordedLine>,
     mut terminate: impl FnMut(&str, u32, u64) -> bool,
@@ -791,7 +797,13 @@ fn reap_records_with(
     remaining
 }
 
-/// End the browsers started by a run that was verified dead by its own start time.
+/// End the browser tree whose parent is `run_pid`, if that run is confirmed dead.
+///
+/// CONTRACT: returns when `run_pid == 0`. With nonzero `run_created`: returns when
+/// `is_running_match(run_pid, Some(run_created))`. Without a start time: a live pid is treated as
+/// the run itself (returns) only when its image matches this app's own
+/// (`std::env::current_exe`); a different image means a reused pid and proceeds; an unreadable
+/// image counts as same (returns). Ends `end_browser_tree(run_pid)`.
 pub fn end_browsers_started_by_run(run_pid: u32, run_created: Option<u64>) {
     if run_pid == 0 {
         return;
@@ -802,8 +814,8 @@ pub fn end_browsers_started_by_run(run_pid: u32, run_created: Option<u64>) {
             return;
         }
     } else if is_running(run_pid) {
-        // Without a start time, a live process that runs a different image from this
-        // app is a reused id rather than the run whose browser is being ended.
+        // Without a start time: a live process running a different image than this app is a reused
+        // pid, not the run whose browser tree is being ended (same image => assume the run is alive).
         let ours = std::env::current_exe()
             .ok()
             .map(|exe| exe.to_string_lossy().to_string());
@@ -819,13 +831,12 @@ pub fn end_browsers_started_by_run(run_pid: u32, run_created: Option<u64>) {
     end_browser_tree(run_pid);
 }
 
-/// End the browsers started by a run that is over.
+/// End the browser tree of `run_pid`, using the start time from its state file when readable.
 ///
-/// The browser is the one process looked for by name, and what makes that safe is
-/// the two conditions together: its parent is one of our own runs, and that run is
-/// gone. A live parent is an app that is running — another session's, or this run's
-/// own before it has closed its engine — and a browser it is holding is not ours to
-/// end.
+/// Caller: `src/main.rs` startup sweep over
+/// `src/engines/webview_preview/environment.rs::stale_profile_pids` (runs that left a profile
+/// folder but no readable state record). A live run is still skipped by
+/// `end_browsers_started_by_run`.
 pub fn end_browsers_started_by(run_pid: u32) {
     if run_pid == 0 {
         return;
@@ -840,19 +851,18 @@ pub fn end_browsers_started_by(run_pid: u32) {
     end_browsers_started_by_run(run_pid, created);
 }
 
-/// End every browser this app started, whether or not it was recorded.
+/// End this run's own browser tree: `BROWSER_IMAGE` processes whose parent is `std::process::id()`,
+/// plus descendants.
 ///
-/// The browser is the one process looked for by name, and the parent is what makes
-/// that safe: a browser the WebView2 loader starts runs as a child of the process
-/// that asked for it, and a browser started by anything else is a child of that
-/// something else. What this catches is the engine whose browser could not be told
-/// apart from an earlier one's — which is a browser that was never recorded, and so
-/// would otherwise be left to the next run's reaper.
+/// Callers: `src/engines/webview_preview/pages.rs::{shutdown,release}` and
+/// `src/engines/pdf_viewer.rs::shutdown`. WHY by parent: WebView2 starts its browser as a child of
+/// the requesting process, so only this process's browsers match; this catches browsers never
+/// recorded (not distinguishable from an earlier engine's) that the next run's reaper would owe.
 pub fn end_our_browsers() {
     end_browser_tree(std::process::id());
 }
 
-/// A browser process as the tree walk sees it: id, its parent's id, and when it started.
+/// Browser process as `browser_tree` sees it: pid, parent pid, start time (FILETIME ticks, nonzero).
 #[derive(Clone, Debug)]
 struct BrowserNode {
     pid: u32,
@@ -860,6 +870,10 @@ struct BrowserNode {
     created: u64,
 }
 
+/// Every running `BROWSER_IMAGE` process with a readable nonzero start time.
+///
+/// GOTCHA: a browser whose start time cannot be read is dropped here and never ended by
+/// `end_browser_tree` (verification requires the start time).
 fn browser_tree() -> Vec<BrowserNode> {
     every_process()
         .into_iter()
@@ -879,9 +893,13 @@ fn browser_tree() -> Vec<BrowserNode> {
         .collect()
 }
 
-/// End the browser processes whose parent is `parent`, and their descendants, from
-/// the leaves up. Every termination is verified by image and start time, and a child
-/// only belongs to a parent that started before it did.
+/// End `BROWSER_IMAGE` processes whose parent is `parent` and their descendants, deepest first.
+///
+/// ORDER: DFS post-order; a child is terminated before its parent (a leaf before the parent that
+/// could start another). Every kill is `terminate_verified(node.pid, BROWSER_IMAGE, Some(created))`.
+/// GOTCHA: root nodes match by parent pid alone; each descendant edge requires
+/// `child.created >= parent.created` to reject pid reuse. Then waits up to one shared
+/// `BROWSER_GONE_WAIT` deadline for every node to leave, so the profile folder is free.
 fn end_browser_tree(parent: u32) {
     let nodes = browser_tree();
     let mut order: Vec<BrowserNode> = Vec::new();
@@ -916,8 +934,8 @@ fn end_browser_tree(parent: u32) {
         terminate_verified(node.pid, BROWSER_IMAGE, Some(node.created));
     }
 
-    // A terminate is a request: give the tree its bounded moment to leave so the profile folder
-    // it was holding is free before the next browser is asked to start over it.
+    // A terminate is only a request: give the tree its bounded moment to leave so the profile
+    // folder it held is free before the next browser starts over it.
     let deadline = Instant::now() + BROWSER_GONE_WAIT;
     for node in &order {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -928,12 +946,13 @@ fn end_browser_tree(parent: u32) {
     }
 }
 
-/// The process ids of the folders a previous run left its browser's state in.
+/// Run pids parsed from the browser profile folders under `root`, excluding this run.
 ///
-/// Every folder under the browser's profile root was made by one of our runs and
-/// named for the run that made it, so a folder that is not this run's names a run
-/// whose browser may still be holding it. This is what reaches a browser left by a
-/// version of this app that did not write a record of it.
+/// CONTRACT: directory entries only; the leading number of the folder name before `-` is the run
+/// pid (e.g. `<pid>-pin-<instance>`); unparsable names are ignored; result sorted and deduped.
+/// Caller: `src/engines/webview_preview/environment.rs::stale_profile_pids` (startup sweep in
+/// `src/main.rs` -> `end_browsers_started_by`), which reaches a browser left by a version that
+/// wrote no state record.
 pub fn stale_run_pids(root: &Path) -> Vec<u32> {
     let ours = std::process::id();
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -943,8 +962,9 @@ pub fn stale_run_pids(root: &Path) -> Vec<u32> {
     let mut pids: Vec<u32> = entries
         .flatten()
         .filter(|entry| entry.path().is_dir())
-        // A folder is named for its run, and a pin's PDF viewer keeps one of its own beside the
-        // hover engine's (`<pid>-pin`): the run is the number the name begins with either way.
+        // Folder names: `<pid>` for the run's hover engine, `<pid>-pin-<instance>` for a pin's PDF
+        // viewer (`src/engines/webview_preview/environment.rs::a_pins_profile_folder`); the run pid
+        // is the leading number in both.
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
             name.split('-').next()?.parse::<u32>().ok()
@@ -956,7 +976,7 @@ pub fn stale_run_pids(root: &Path) -> Vec<u32> {
     pids
 }
 
-/// The run line of a state file: the process that wrote it, and when it started.
+/// Parse the `run <pid> <created>` line of a state file; `None` when absent or malformed.
 fn run_line(text: &str) -> Option<(u32, u64)> {
     let line = text.lines().find(|line| line.starts_with("run "))?;
     let mut parts = line.split_whitespace();
@@ -971,7 +991,7 @@ fn run_line(text: &str) -> Option<(u32, u64)> {
     Some((pid, created))
 }
 
-/// An engine line of a state file: the image it runs, its id, and when it started.
+/// Parse an `engine <image> <pid> <created>` line; `None` for any other line.
 fn engine_line(line: &str) -> Option<(String, u32, u64)> {
     let mut parts = line.split_whitespace();
 
@@ -988,13 +1008,13 @@ fn engine_line(line: &str) -> Option<(String, u32, u64)> {
 
 // ------------------------------------------------------------- the processes
 
-/// End a process, having first confirmed it is the one the record names.
+/// Terminate `pid` only after verifying its image file name and (when `Some`) its start time.
 ///
-/// The creation time is the half that makes this safe to do to an id read from a
-/// file: ids are recycled, and the name alone is not enough when the process being
-/// asked about was recorded hours ago. A record without one — the start could not be
-/// read when it was written — has `created == Some(0)`, which matches no process and
-/// is therefore never ended by name alone.
+/// CONTRACT: `created == Some(0)` never matches (unreadable start time => never kill by name alone);
+/// `created == None` skips the time check (image-only match); `Some(t)` requires
+/// `creation_time_of(process) == Some(t)`. `image` is compared case-insensitively with the file name
+/// of `QueryFullProcessImageNameW`. Returns `true` only when `TerminateProcess` succeeded — a
+/// request, not proof of exit (see `is_running_match`, `wait_until_gone`).
 pub fn terminate_verified(pid: u32, image: &str, created: Option<u64>) -> bool {
     unsafe {
         let Ok(process) = OpenProcess(
@@ -1002,8 +1022,7 @@ pub fn terminate_verified(pid: u32, image: &str, created: Option<u64>) -> bool {
             false,
             pid,
         ) else {
-            // One that cannot be opened is one that is gone, or one that is not ours
-            // to end; either way there is nothing here to do.
+            // Cannot open: gone, or not ours to end; nothing to do either way.
             return false;
         };
 
@@ -1014,13 +1033,10 @@ pub fn terminate_verified(pid: u32, image: &str, created: Option<u64>) -> bool {
             .is_none_or(|created| created != 0 && creation_time_of(process) == Some(created));
 
         let ended = named && same && TerminateProcess(process, 1).is_ok();
-        // **And whether the end was answered, where a trace asked for it.** A process is ended with a
-        // request, and what is written beside the request is whether it had taken effect by the time
-        // the call returned — read as an exit code rather than waited for, because a wait is the one
-        // thing this road cannot have and the handle here carries no right to make one anyway. It is
-        // the same read a sweep makes of a process it is not sure about (see `is_running`). Nothing is
-        // done with the answer but record it: a kill nobody confirmed is a process that may still be
-        // holding what it held.
+        // Trace only: record whether the terminate took effect by the time this returned. Read as an
+        // exit code (`STILL_ACTIVE`), not waited for: this path must not block, and the handle has
+        // no SYNCHRONIZE right anyway. Same read as `is_running`. Unconfirmed kill = the process may
+        // still hold what it held.
         let mut code = 0u32;
         let confirmed =
             ended && GetExitCodeProcess(process, &mut code).is_ok() && code != STILL_ACTIVE;
@@ -1036,14 +1052,14 @@ pub fn terminate_verified(pid: u32, image: &str, created: Option<u64>) -> bool {
     }
 }
 
-/// The executable a process is running, by its whole path, where that can be read.
+/// Full executable path Windows reports for `pid`, or `None` when it cannot be opened/queried.
 ///
-/// **The path as Windows gives it and not its last element**, because the one caller reads it
-/// beside a session identifier to say what that identifier's image really is: a name alone
-/// cannot be told from another build's, and the identifier's own copy of the path is the
-/// machine's device spelling of it rather than a path anybody can look at (see
-/// `ui::preview_window::audio_session`). Nothing but a traced line is ever given it, so an
-/// untraced run opens no handle here at all.
+/// WHY the whole path and not its last element:
+/// `src/ui/preview_window/audio_session.rs::the_identity_of` records it beside a session identifier
+/// so the identifier's image can be checked against a real file — a name alone cannot tell two
+/// builds apart, and the identifier's own copy is Windows' device spelling. Other caller:
+/// `end_browsers_started_by_run` (compares image names when a run has no start time). Opens a
+/// `PROCESS_QUERY_LIMITED_INFORMATION` handle on every call.
 pub fn image_path_of(pid: u32) -> Option<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -1054,18 +1070,21 @@ pub fn image_path_of(pid: u32) -> Option<String> {
     }
 }
 
-/// Whether a process is still running, by id. Only a process the machine says does not
-/// exist — or one whose exit code is no longer `STILL_ACTIVE` — is gone: a refused open
-/// (access denied) is not proof a process has ended, and treating it as gone would let
-/// a live engine be forgotten or replaced.
+/// Whether any process with this pid is running (`is_running_match(pid, None)`).
+///
+/// CONTRACT: `ERROR_INVALID_PARAMETER` from `OpenProcess` (no such process) => `false`; any other
+/// open failure (e.g. access denied) => `true`; a failed `GetExitCodeProcess` also counts as
+/// running. Conservative so a live engine is not forgotten or replaced on an access refusal.
 pub fn is_running(pid: u32) -> bool {
     is_running_match(pid, None)
 }
 
-/// Whether the process with this id is still running, and — when `created` carries a
-/// start time — is the same process that started then. A different process holding the
-/// same id is not the one the record names. A refused open is conservatively taken as
-/// still there rather than as the process being gone.
+/// Whether `pid` is running and, when `created` is a nonzero start time, is the same process.
+///
+/// CONTRACT: `created == None` or `Some(0)` skips the start-time check (pid-only match); `Some(t)`
+/// with `t != 0` requires `creation_time_of(process) == Some(t)`, so a recycled pid does not match.
+/// Open failure: `ERROR_INVALID_PARAMETER` => `false`; any other error => `true` (conservative, see
+/// `is_running`). A failed exit-code query counts as running.
 pub fn is_running_match(pid: u32, created: Option<u64>) -> bool {
     unsafe {
         match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -1088,10 +1107,11 @@ pub fn is_running_match(pid: u32, created: Option<u64>) -> bool {
     }
 }
 
-/// Wait for a process to be gone, up to `timeout`.
+/// Wait until `pid` (with optional `created` identity) is gone or `timeout` expires.
 ///
-/// A terminate is a request, and this is how a caller that is about to start its replacement
-/// confirms the one before it has answered before it starts anything.
+/// CONTRACT: polls `is_running_match` every `PROCESS_GONE_POLL`; returns `true` as soon as gone,
+/// `false` at the deadline. Used before starting a replacement
+/// (`src/engines/libreoffice_render.rs`) and by `end_browser_tree`.
 pub fn wait_until_gone(pid: u32, created: Option<u64>, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
 
@@ -1107,22 +1127,24 @@ pub fn wait_until_gone(pid: u32, created: Option<u64>, timeout: Duration) -> boo
     }
 }
 
-/// One process as a snapshot sees it, with the facts ownership and tree walks decide by.
+/// One process as a snapshot sees it: identity and parent facts used by ownership checks and tree walks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessFact {
     pub pid: u32,
     pub parent_pid: u32,
     pub image: String,
+    /// Parent's image name from the same snapshot; `None` when the parent pid is not in the snapshot.
     pub parent_image: Option<String>,
-    /// When the process started, in FILETIME ticks, or 0 when it could not be read.
+    /// Start time in FILETIME ticks (UTC, 100 ns); 0 when it could not be read.
     pub created: u64,
 }
 
-/// The processes running `image_name`, each with its start time and its parent's image.
+/// Processes running `image_name` (case-insensitive), with start time and parent image from one
+/// snapshot.
 ///
-/// **A refused open is not a process with no start time to hide:** the facts still
-/// carry `created = 0`, which the ownership rule refuses to call a new process, and
-/// no disk record kills by name alone.
+/// GOTCHA: a refused open still yields a fact with `created = 0`. Ownership treats that as not new
+/// (`src/engines/office_render/engines.rs::is_new_since`), and `terminate_verified` with `Some(0)`
+/// never matches, so nothing is killed by name alone.
 pub fn processes_with_facts(image_name: &str) -> Vec<ProcessFact> {
     let snapshot = every_process();
     let mut facts = Vec::new();
@@ -1149,18 +1171,20 @@ pub fn processes_with_facts(image_name: &str) -> Vec<ProcessFact> {
     facts
 }
 
-/// When a process started, in FILETIME ticks, where that can be read.
+/// Start time of `pid` in FILETIME ticks; `None` when unreadable.
 pub fn process_created(pid: u32) -> Option<u64> {
     creation_time(pid)
 }
 
-/// When the process a handle names started — readable even after the process has
-/// exited, as long as the handle is held open.
+/// Start time of the process `handle` names, in FILETIME ticks; readable after exit while the handle
+/// is held (needs `PROCESS_QUERY_LIMITED_INFORMATION`). Caller: `src/app/viewer.rs`.
 pub fn creation_time_of_handle(handle: HANDLE) -> Option<u64> {
     creation_time_of(handle)
 }
 
-/// The current UTC time in the ticks a process start time is given in.
+/// Current UTC time in FILETIME ticks (100 ns since 1601-01-01 UTC), comparable with `process_created`.
+///
+/// Used as an ownership cutoff in `src/engines/office_render/engines.rs`.
 pub fn filetime_now() -> u64 {
     const FILETIME_UNIX_EPOCH_DIFFERENCE_SECS: u64 = 11_644_473_600;
     const TICKS_PER_SEC: u64 = 10_000_000;
@@ -1174,7 +1198,9 @@ pub fn filetime_now() -> u64 {
         + u64::from(since_unix_epoch.subsec_nanos() / 100)
 }
 
-/// The processes running an image of this name, by executable name.
+/// Pids of processes running `image_name` (case-insensitive), from one snapshot.
+///
+/// Test-only in practice (`#[cfg_attr(not(test), allow(dead_code))]`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn processes_named(image_name: &str) -> Vec<u32> {
     processes_with_parent(image_name)
@@ -1183,7 +1209,9 @@ pub fn processes_named(image_name: &str) -> Vec<u32> {
         .collect()
 }
 
-/// The processes running an image of this name whose parent is `parent`.
+/// Pids of processes running `image_name` whose parent pid is `parent`.
+///
+/// Callers: `src/engines/libreoffice_render.rs::engine_child`, `src/engines/webview_host.rs`.
 pub fn processes_named_by_parent(image_name: &str, parent: u32) -> Vec<u32> {
     processes_with_parent(image_name)
         .into_iter()
@@ -1192,8 +1220,7 @@ pub fn processes_named_by_parent(image_name: &str, parent: u32) -> Vec<u32> {
         .collect()
 }
 
-/// The processes running an image of this name, each with the process that started
-/// it.
+/// Pids and parent pids of every process running `image_name` (case-insensitive), from one snapshot.
 fn processes_with_parent(image_name: &str) -> Vec<(u32, u32)> {
     every_process()
         .into_iter()
@@ -1202,15 +1229,16 @@ fn processes_with_parent(image_name: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// The processes `parent` started, whatever image each of them is running.
+/// Pids of processes whose parent pid is `parent`, whatever image they run.
 ///
-/// **Which processes a pid started is not in any record this app keeps** — `note_player_process`
-/// records a player and its creation time and nothing of its children — so it is walked from the
-/// machine when it is asked for. Its one caller asks once per launch and only where a traced run
-/// found no audio session for a player at all: a session belongs to the pid that made it, and the
-/// mixer can group a child's session under its parent, so counting the sessions of a player's
-/// children is what separates "nothing was ever started" from "something started where nobody
-/// looked" (see `ui::preview_window::audio_session`).
+/// WHY walked from a snapshot: no record keeps a process's children (`note_player_process` stores
+/// only a player pid and creation time). Callers:
+/// - `src/ui/preview_window/audio_session.rs::the_children_among`: counts sessions the mixer groups
+///   under a child of the player, separating "nothing started" from "not looked at".
+/// - `src/ui/preview_window/custom_preview.rs::process_tree_to`: custom-preview child tree walk.
+///
+/// GOTCHA: raw parent links from one snapshot; a reused parent pid can appear here (creation-time
+/// verification belongs to callers such as `descendants_of`).
 pub fn children_of(parent: u32) -> Vec<u32> {
     every_process()
         .into_iter()
@@ -1219,14 +1247,14 @@ pub fn children_of(parent: u32) -> Vec<u32> {
         .collect()
 }
 
-/// The processes descended from `root`, deepest first, each verified to have started at or
+/// Descendants of `root` (excluding `root`), deepest first, each verified to have started at or
 /// after its parent.
 ///
-/// **A child is only taken as one when its own start time is not before its parent's.** The
-/// machine's parent links outlive the process they name and a pid is handed out again, so a
-/// process whose parent id was reused would otherwise be swept as a descendant of something
-/// that has nothing to do with it. Deepest first is the order to end them in: a leaf goes
-/// before the parent that could start another.
+/// CONTRACT: empty when `root == 0` or `root_created == 0`. Each edge requires
+/// `child.created != 0 && child.created >= parent.created`: parent links outlive processes and pids
+/// are reused, so a reused parent id would otherwise sweep an unrelated process.
+/// ORDER: deepest first — a leaf goes before the parent that could start another.
+/// Callers: `src/engines/supervisor.rs`, `src/engines/libreoffice_render.rs`.
 pub fn descendants_of(root: u32, root_created: u64) -> Vec<ProcessFact> {
     if root == 0 || root_created == 0 {
         return Vec::new();
@@ -1238,7 +1266,10 @@ pub fn descendants_of(root: u32, root_created: u64) -> Vec<ProcessFact> {
     })
 }
 
-/// The descendant walk over one process snapshot, with start times supplied by `created_of`.
+/// Descendant walk over one process snapshot: BFS levels from `root`, returned deepest level first.
+///
+/// `created_of` supplies each candidate's start time; a child with `created == 0` or
+/// `< parent_created` is rejected. `parent_image` is read from the same snapshot.
 fn tree_below(
     snapshot: &[(u32, u32, String)],
     root: u32,
@@ -1296,23 +1327,22 @@ fn tree_below(
     levels.into_iter().rev().flatten().collect()
 }
 
-/// Every process the machine is running, by id, in one snapshot — `None` where the machine
-/// would not list them.
+/// Pids of every process on the machine from one `ToolHelp` snapshot; `None` when the snapshot fails.
 ///
-/// **A snapshot rather than `is_running` per id**, because the ids asked about here are the pids a
-/// mixer's audio sessions were listed under rather than this app's own engines: a process this app
-/// may not open a handle to is not a process that has ended, and a session written as dead by an
-/// access refusal would be a finding invented by the reader. A tool-help snapshot lists what is
-/// running whatever a handle to it would have answered, and a machine always has processes, so an
-/// empty list is the machine's own refusal and is said as nothing rather than as every process on
-/// it having ended.
+/// WHY a snapshot rather than `is_running` per id: callers ask about pids a mixer's audio sessions
+/// were listed under (`src/ui/preview_window/audio_session.rs`), which this app may not be able to
+/// open a handle to; an access refusal must not read as "ended". A running machine always has
+/// processes, so an empty snapshot means the snapshot failed => `None`, not "everything ended".
+/// Callers: `src/ui/preview_window/audio_session.rs`, `src/ui/preview_window/custom_preview.rs`.
 pub fn running() -> Option<Vec<u32>> {
     let running: Vec<u32> = every_process().into_iter().map(|(pid, _, _)| pid).collect();
 
     (!running.is_empty()).then_some(running)
 }
 
-/// Every process on the machine, each with the process that started it and the image it is running.
+/// Every process as `(pid, parent_pid, image)` from one `ToolHelp` snapshot; empty on snapshot failure.
+///
+/// GOTCHA: `szExeFile` is NUL-padded UTF-16; callers trim trailing `\0` before comparing.
 fn every_process() -> Vec<(u32, u32, String)> {
     let mut found = Vec::new();
 
@@ -1345,8 +1375,8 @@ fn every_process() -> Vec<(u32, u32, String)> {
     found
 }
 
-/// When a process started, in the ticks a `FILETIME` counts. Nothing when that
-/// cannot be read.
+/// Start time of `pid` in FILETIME ticks from `GetProcessTimes`; `None` when it cannot be opened or
+/// queried.
 fn creation_time(pid: u32) -> Option<u64> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -1357,7 +1387,7 @@ fn creation_time(pid: u32) -> Option<u64> {
     }
 }
 
-/// When this process started.
+/// Start time of this process in FILETIME ticks; 0 when unreadable.
 fn creation_time_self() -> u64 {
     unsafe { creation_time_of(GetCurrentProcess()).unwrap_or(0) }
 }
@@ -1375,6 +1405,8 @@ fn creation_time_of(process: HANDLE) -> Option<u64> {
     Some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
 }
 
+/// Full image path of `process` via `QueryFullProcessImageNameW`; `None` on failure (e.g. a path
+/// longer than `MAX_IMAGE_PATH`).
 fn image_path(process: HANDLE) -> Option<String> {
     let mut name = [0u16; MAX_IMAGE_PATH];
     let mut length = name.len() as u32;
@@ -1392,9 +1424,8 @@ fn image_path(process: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&name[..length as usize]))
 }
 
-/// A path's last element, which is what a record names an image by: what is stored
-/// is the name and not the folder, so an Office installed somewhere else is still
-/// the same application.
+/// Last `\`/`/`-separated element of `path`: records store image file names only, so an install in
+/// another folder is still the same application.
 fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
@@ -1416,9 +1447,8 @@ mod tests {
         assert_eq!(run_line("engine EXCEL.EXE 5150 133800"), None);
     }
 
-    /// A file whose run cannot be vouched for is left alone rather than acted on:
-    /// what it costs is a file left lying, which is nothing next to ending a process
-    /// that is not ours.
+    /// A file whose `run` line lacks a nonzero start time is left alone: a stale file is safer than
+    /// ending a process that is not ours.
     #[test]
     fn a_run_with_no_start_time_is_not_taken_for_a_live_one() {
         assert!(!run_is_alive("run 4242 0\n"));
@@ -1433,8 +1463,8 @@ mod tests {
         assert_eq!(file_name(""), "");
     }
 
-    /// This process is one the module can answer for: the checks the reaper is built
-    /// on, against something whose answers are known.
+    /// This process is a known-good subject for the module's own checks (`creation_time`,
+    /// `is_running`, `is_running_match`, `creation_time_self`).
     #[test]
     fn knows_this_process_is_running_and_when_it_started() {
         let pid = std::process::id();
@@ -1449,9 +1479,8 @@ mod tests {
         assert_eq!(creation_time_self(), created);
     }
 
-    /// The two answers a session is read against: the image a pid is running, whole, and the set of
-    /// processes still there — the second one holding the first one's pid, since this process is one
-    /// of them.
+    /// `image_path_of` returns the whole path of this process's image (same file name as
+    /// `current_exe`), `running` includes this pid, and pid 0 has no image.
     #[test]
     fn knows_this_processes_image_and_the_processes_still_running() {
         let pid = std::process::id();
@@ -1477,8 +1506,7 @@ mod tests {
         );
     }
 
-    /// The one thing that makes an id from a file safe to act on: a process that is
-    /// not the one recorded is never ended.
+    /// A process not matching the recorded image, start time, or both is never terminated.
     #[test]
     fn will_not_end_a_process_that_is_not_the_one_recorded() {
         let pid = std::process::id();
@@ -1498,9 +1526,8 @@ mod tests {
         assert!(is_running(pid), "and it is still running");
     }
 
-    /// A process that stays up long enough to be asked about, standing in for an
-    /// engine: what the reaper does to one it was told about is the same whatever the
-    /// process is, and a test is not going to start an Office application to find out.
+    /// Spawns `ping -n 30 127.0.0.1` (a real process outliving the test's checks) as an engine
+    /// stand-in; `ping.exe` is what every engine test's stand-in is.
     fn stand_in() -> std::process::Child {
         hidden_command("ping")
             .args(["-n", "30", "127.0.0.1"])
@@ -1509,7 +1536,7 @@ mod tests {
             .expect("a stand-in process")
     }
 
-    /// The image name a record for this process would carry.
+    /// Executable file name of `pid`, as a record stores it.
     fn image_of(pid: u32) -> String {
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
             .expect("the stand-in to be openable");
@@ -1524,14 +1551,11 @@ mod tests {
         image
     }
 
-    /// The whole point of the reaper, and the line it must not cross: what a run that
-    /// is gone left behind is ended, and what a run that is still alive is holding is
-    /// not touched — another session of the same user is another run.
+    /// A dead run's recorded process is ended and its file removed; a live run's process and file
+    /// are left alone (another session is another run).
     ///
-    /// One test rather than two, because the two halves are one walk of one folder. It holds the
-    /// stand-ins' lock because the processes it reaps are the stand-ins every other engine's test
-    /// is using, and the folder it reaps from is the thread's own rather than the environment's for
-    /// the reason `StateFolderOfItsOwn` gives.
+    /// One test for both halves: one walk of one folder. Holds `STAND_IN` because it reaps real
+    /// stand-in processes shared with other tests, and uses a thread-local `StateFolderOfItsOwn`.
     #[test]
     fn reaps_a_run_that_is_gone_and_leaves_a_live_one_alone() {
         let _stand_in = STAND_IN
@@ -1548,8 +1572,7 @@ mod tests {
         let mut abandoned = stand_in();
         let mut held = stand_in();
 
-        // One run that is gone — an id no process holds — holding the first process,
-        // and one that is alive — this one — holding the second.
+        // Dead run: pid 999999999 holds the first stand-in. Live run: this process holds the second.
         std::fs::write(
             folder.join("gone.state"),
             format!(
@@ -1595,13 +1618,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// What a run writes down is what it has started, and what it writes is written when
-    /// the file would change: a record the file already carries is not written again,
-    /// forgetting one rewrites the file without it, and forgetting the last removes the
-    /// file. Writes go through a sibling `.tmp` file and are renamed into place.
+    /// `record` writes `<image> <pid> <created>` into `<this pid>.state` via a `<pid>.state.tmp`
+    /// rename; an identical re-record writes nothing; `forget` rewrites the file without that pid;
+    /// the last forget or `remove_own_state_file` deletes it.
     ///
-    /// The file's absence is what proves a write did not happen. Equal bytes say nothing
-    /// either way, and a write puts the file back.
+    /// The file's absence proves a write did not happen (equal bytes would say nothing); the test
+    /// deletes it before re-recording to observe the no-op.
     #[test]
     fn state_files_are_rewritten_and_removed_as_records_come_and_go() {
         let _stand_in = STAND_IN
@@ -1632,14 +1654,12 @@ mod tests {
             "the temporary file is renamed over the state file"
         );
 
-        // The same process, the same image, the same start: there is nothing in the file
-        // this would change.
+        // Same pid, image, and start: nothing in the file would change.
         std::fs::remove_file(&file).expect("the file this run wrote");
         record("ping.exe", pid);
         assert!(!file.exists(), "a record already held is not written again");
 
-        // A second record rewrites the file whole, and forgetting the first removes its
-        // line from what is on disk.
+        // A second record rewrites the file whole; forgetting the first drops only its line.
         let mut second = stand_in();
         let second_pid = second.id();
         record("ping.exe", second_pid);
@@ -1663,8 +1683,7 @@ mod tests {
             "and the one still held is: {written}"
         );
 
-        // Forgetting the last record removes the run's file, and the clean-shutdown
-        // helper does the same.
+        // Last forget removes the run's file; `remove_own_state_file` does the same.
         forget(second_pid);
         assert!(!file.exists(), "the last forget removes the file");
 
@@ -1680,8 +1699,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// A disk record whose start time could not be read is never killed by image name
-    /// alone, and stays in the file while its process is there to be asked about.
+    /// A record with `created == 0` is never killed by image name (`terminate_verified` matches none)
+    /// and stays in the file while its process is alive (reaper rewrites, keeping it).
     #[test]
     fn a_record_with_no_start_time_is_not_killed_and_is_kept() {
         let _stand_in = STAND_IN
@@ -1724,8 +1743,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// A state file with no readable `run` line, or whose run start time is unknown, is
-    /// left alone: the reaper does not act on a file it cannot vouch for.
+    /// A state file with no readable `run` line, or `run_created == 0`, is left untouched by
+    /// `reap_leftovers`.
     #[test]
     fn malformed_and_missing_run_files_are_left_alone() {
         let _stand_in = STAND_IN
@@ -1764,8 +1783,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// The reaper keeps a record whose process could not be confirmed gone, and only
-    /// drops one whose identity says it is no longer there.
+    /// `reap_records_with` keeps only records whose `alive` check reports still present at the
+    /// deadline.
     #[test]
     fn the_reaper_keeps_unconfirmed_records() {
         let records = vec![
@@ -1798,8 +1817,8 @@ mod tests {
         );
     }
 
-    /// Reaping one dead run removes its state file and cleans its records, while a file
-    /// belonging to another start that reused the same id is left untouched.
+    /// `reap_run` removes the dead run's file and cleans its records; a state file whose `run` start
+    /// time differs from the caller's (same pid, another run) is left untouched.
     #[test]
     fn reap_run_cleans_the_named_run_and_respects_a_reused_id() {
         let _stand_in = STAND_IN
@@ -1820,8 +1839,8 @@ mod tests {
         let dead_run = 999_999_997u32;
         let file = folder.join(format!("{dead_run}.state"));
 
-        // The file names the dead run, but its engine record carries a different start
-        // time from the live stand-in: it is not this stand-in's record.
+        // The file names the dead run, but its engine record's start time differs from the live
+        // stand-in's, so the stand-in is not that record (and not alive by it).
         std::fs::write(
             &file,
             format!("run {dead_run} 1\nengine {image} {pid} {}\n", created + 1),
@@ -1833,7 +1852,7 @@ mod tests {
         assert!(is_running(pid), "the stand-in is not the process recorded");
         assert!(!file.exists(), "the dead run's file is removed");
 
-        // A state file belonging to a different run start under the same id is left alone.
+        // A file whose run start time differs from `run_created`: another run's file, untouched.
         std::fs::write(&file, format!("run {dead_run} 2\n{}\n", "engine x 1 1"))
             .expect("a written file");
         reap_run(dead_run, Some(1));
@@ -1844,14 +1863,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// The folder a test stands in is its own thread's, and that is what makes the assertion above
-    /// answerable: another test running beside this one records players of its own, and every one
-    /// of those records would otherwise be written into the folder this test is asking about — a
-    /// file it has just proved absent, put back under it.
+    /// `StateFolderOfItsOwn` is thread-local, so a record written from another thread cannot land
+    /// in the folder this test stood in (the absence assertion in
+    /// `state_files_are_rewritten_and_removed_as_records_come_and_go` would break if it could).
     ///
-    /// Nothing here stands a real process in, so the stand-ins' lock is not taken: what the two
-    /// records name is a pair of ids no process holds, which is the shape a test build's noted
-    /// players already have (see `spawn_player`).
+    /// No `STAND_IN`: the pids used (`0x7fff_ff01`, `0x7fff_ff02`) are held by no process, the shape
+    /// a test build's noted player has (`src/ui/preview_window/video_playback.rs::spawn_player`).
     #[test]
     fn a_record_from_beside_a_test_does_not_reach_the_folder_it_stood_in() {
         let folder = std::env::temp_dir()
@@ -1860,7 +1877,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let _folder = StateFolderOfItsOwn::stood_at(folder.clone());
 
-        // A record this thread makes is this folder's, which is what says the folder is standing.
+        // This thread's record lands in the folder it stood in, proving the folder is standing.
         let mine = 0x7fff_ff01;
         record("ping.exe", mine);
         let file = folder.join(format!("{}.state", std::process::id()));
@@ -1871,8 +1888,8 @@ mod tests {
             "the record this test made is in the folder it stood in: {written}"
         );
 
-        // And one made beside it is not: it goes to the folder a test build uses when no folder is
-        // stood in at all, because nothing a thread holds is visible from another thread.
+        // A record made on another thread does not: it goes to the test-build fallback folder,
+        // because nothing thread-local is visible from another thread.
         let theirs = 0x7fff_ff02;
         std::thread::spawn(move || record("beside.exe", theirs))
             .join()
@@ -1885,8 +1902,8 @@ mod tests {
             "a record from beside this test does not reach the folder it stood in: {written}"
         );
 
-        // The record beside it was written somewhere — a test's records are not simply dropped —
-        // and where it went is the folder every other test build record goes to.
+        // The other thread's record was still written — to the folder every unguarded test-build
+        // record goes to, `test_folder()`.
         let beside = test_folder().join(format!("{}.state", std::process::id()));
         let written =
             std::fs::read_to_string(&beside).expect("the file the record beside this test wrote");
@@ -1900,13 +1917,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// The folder a test build falls back to is one of the tests' own, never the
-    /// machine's: the folder a run of the app somebody is actually running is reaping
-    /// from, which a test must not write into.
+    /// A test build falls back to `%TEMP%\rust-hover-preview-tests-<pid>\engines`, never the
+    /// machine's `%LOCALAPPDATA%\rust-hover-preview\engines` (which a real run reaps).
     ///
-    /// No stand-ins' lock is taken here: what it reads is the fallback for a run that names nothing,
-    /// and no test names a folder in the environment any more — a folder stood in for a test is its
-    /// own thread's (see `StateFolderOfItsOwn`).
+    /// No `STAND_IN`: reads `state_folder()` only, and no test sets `RHP_ENGINE_STATE` in the
+    /// environment any more (per-test folders are thread-local, `StateFolderOfItsOwn`).
     #[test]
     fn a_tests_own_engine_state_folder_is_never_the_machines() {
         let folder = state_folder().expect("a state folder of the test's own");
@@ -1929,10 +1944,12 @@ mod tests {
         );
     }
 
-    /// **A descendant is taken only when it started after its parent, and ended deepest first.**
-    /// The synthetic snapshot holds a child older than the root (its parent id reused), a
-    /// grandchild older than its parent (the same race one level down), and a real chain under
-    /// the root.
+    /// `tree_below` drops a child older than its parent (reused parent pid, either level) and returns
+    /// descendants deepest first, each with the verified `parent_image`.
+    ///
+    /// Synthetic snapshot: root 10 (created 100); 30 (90) is older than root and 50 (110) older than
+    /// parent 40 (120), so both are rejected; the real chain 20 (110) -> 40 (120) -> 60 (130) comes
+    /// back `[60, 40, 20]` with `40.parent_image == Some("child.exe")`.
     #[test]
     fn a_descendant_tree_is_verified_by_start_time_and_ordered_deepest_first() {
         let snapshot = vec![

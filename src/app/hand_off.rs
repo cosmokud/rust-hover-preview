@@ -1,43 +1,39 @@
-//! What this app hands over to a program of the user's own — and, on an elevated run, the token it
-//! is handed with.
+//! Hand-offs: the programs this app starts for the user (not preview engines), and the token they
+//! get on an elevated run.
 //!
-//! **A child inherits its parent's token, and an elevated token is an administrator's.** Every
-//! program this app starts while it is elevated is therefore a program running with administrator
-//! rights that nobody was prompted for: a browser, an editor, a media player, an archive tool — and
-//! `winget`, which installs into the profile of whichever administrator the token belongs to rather
-//! than into this user's own. That is not what any of those rows means: `Open in Default App` is
-//! "look at this file in the program I chose", not "give that program my administrator's account".
+//! A child inherits its parent's token; an elevated token is an administrator's. A hand-off started
+//! directly while this app is elevated would therefore run as administrator with no prompt: a
+//! browser, an editor, a media player, an archive tool, `winget` (installing into the
+//! administrator's profile rather than this user's), and an update's installer. That is not what
+//! `Open in Default App` or the other open rows mean.
 //!
-//! **The token to hand over is the Shell's own.** `explorer.exe` is the one process in the session
-//! that is certainly the desk the user is sitting at, and it runs with that account's ordinary token:
-//! duplicated from it, a program this app starts is started as the desktop user rather than as the
-//! caller (see [`as_the_desktop_user`]). A path is not a program, so it is handed to `explorer.exe`
-//! instead, whose own `ShellExecute` is what turns it into one — and which starts it with the same
-//! ordinary token, whether the Explorer that performs it is the copy already running or a second one
-//! this process begins (see [`open_as_the_desktop_user`]).
+//! The token handed over is the Shell's own: `explorer.exe` (`GetShellWindow`) is the desk's process
+//! and runs with the desktop user's ordinary token. Duplicated with `DuplicateTokenEx`, it starts
+//! the child as the desktop user (`as_the_desktop_user`). A path or URL is not a program, so it is
+//! handed to `explorer.exe` itself (`open_as_the_desktop_user`): the Shell's `ShellExecute` resolves
+//! it with the same desktop token, whether the existing Explorer performs it or a second instance
+//! forwards the path to it.
 //!
-//! **The Shell's automation object is not that road on this platform, measured.** `Shell.Application`
-//! is the object the well-known "start this unelevated" trick names, and it is registered here with
-//! an in-process server (`shell32.dll`) and **no** `LocalServer32`: `CoCreateInstance` with
-//! `CLSCTX_LOCAL_SERVER` answers `REGDB_E_CLASSNOTREG` (`0x80040154`), so a call through it is a
-//! hand-off that silently never happens. An in-process object would run with this process's own
-//! token anyway. What is written here is the mechanism rather than the name: a token taken from the
-//! process that is already at the desk.
+//! GOTCHA (measured): `Shell.Application` is not that road on this platform — it is registered with
+//! an in-process server (`shell32.dll`) and no `LocalServer32`, so `CoCreateInstance` with
+//! `CLSCTX_LOCAL_SERVER` answers `REGDB_E_CLASSNOTREG` (`0x80040154`) and a hand-off through it
+//! silently never happens; an in-process object would run with this process's token anyway.
 //!
-//! **It is a setting, and it starts off.** `elevate_hand_offs` — the tray's
-//! `System → Elevate Hand-Offs (Warning)` row — is off by default, which means every hand-off here is
-//! started as the desktop user; on, the app starts them itself, with the token it has. The warning in
-//! that label is what the on state is: some program of a user's own really is one that only works as
-//! an administrator, and there is no way for this app to know which.
+//! Setting: `elevate_hand_offs` (`System -> Elevate Hand-Offs (Warning)`, default `false` in
+//! `src/config/config/defaults.rs::DEFAULT_ELEVATE_HAND_OFFS`). `through_the_shell()` is `false` on
+//! an unelevated run, so `open`/`run` use this process's own token. Elevated + off: `through_the_shell()`
+//! is true and hand-offs use the desktop user's Shell token. Elevated + on: hand-offs inherit this
+//! process's administrator token. `start_a_copy` always de-elevates regardless of the setting.
 //!
-//! **A preview engine is not a hand-off and keeps this process's token.** `mpv`, `ffplay`,
-//! LibreOffice, ImageMagick, calibre, PeaZip and f3d are started to be *looked at*, not used: the
-//! window is composited into the hover, a hook DLL is written into the process, a pipe is read and a
-//! job object holds it. Every one of those crossings needs the two processes to be of one integrity
-//! level — an injected DLL cannot be loaded into a process of another, and a hand-written starter
-//! with a duplicated token would have to carry the pipes, the job and the hook along with it — so an
-//! engine is started by `app::engine_processes` as it always was. What is de-elevated is exactly what
-//! leaves this app's hands for the user's.
+//! Preview engines are not hand-offs and keep this process's token: `mpv`, `ffplay`, LibreOffice,
+//! the CLI office converters (ONLYOFFICE Document Builder, `WordCraft`, `GridCraft`, `DeckCraft`),
+//! ImageMagick, `calibre`, `PeaZip` and `f3d` are started to be looked at, not used. The window is
+//! composited into the hover; an injected hook DLL, pipes and a job object are involved — those
+//! crossings need both processes at one integrity level (an injected DLL cannot load across
+//! integrity levels, and a duplicated-token starter would have to carry the pipes, job and hook
+//! along). Engines are therefore started by `src/app/engine_processes.rs::hidden_command` and its
+//! wrappers with this process's token. What is de-elevated is what leaves this app's hands for the
+//! user's.
 
 use std::os::windows::process::CommandExt;
 
@@ -56,12 +52,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-/// Whether a hand-off should be started as the desktop user rather than with this process's token.
+/// Whether a hand-off must be started with the desktop user's Shell token.
 ///
-/// Two facts decide it, and both are read every time a hand-off is made: an app that is not elevated
-/// has nothing to de-elevate, and a user who ticked `Elevate Hand-Offs (Warning)` has asked for the
-/// opposite. Nothing is cached, because the two are one atomic read and a file read, and a hand-off
-/// is a click rather than a frame.
+/// True iff `elevation::is_elevated()` and `elevate_hand_offs` is false (the default): an
+/// unelevated run has nothing to de-elevate, and the setting on asks to inherit this process's
+/// token. `is_elevated()` is cached in a `OnceLock`; `CONFIG` is read through its mutex, no file
+/// I/O. GOTCHA: a poisoned `CONFIG` lock maps to `false` (`elevate_hand_offs` off), so an elevated
+/// run keeps de-elevating.
 pub(crate) fn through_the_shell() -> bool {
     if !crate::app::elevation::is_elevated() {
         return false;
@@ -73,14 +70,16 @@ pub(crate) fn through_the_shell() -> bool {
         .unwrap_or(false)
 }
 
-/// Open `file` the way a hand-off of this app's always has — the Shell's `open` verb on that path or
-/// address — with one difference: on an elevated run the desktop user performs it, so the program
-/// that comes up is the desk's rather than an administrator's.
+/// Open `file` (path or URL) with the Shell's `open` verb; returns `false` if the Shell call fails.
 ///
-/// `monitor` is the display a preview was standing on, which is what a pin's own open asks for; the
-/// Shell's own open takes no display hint, so a hand-off made as the desktop user lands wherever the
-/// program decides. That is the one thing given up for the token, and it is the right way round: a
-/// window on the wrong display is moved by hand, an administrator's browser is not.
+/// If `through_the_shell()` holds, delegates to `open_as_the_desktop_user` and drops `monitor`: the
+/// Shell-mediated open takes no display hint (a window on the wrong display can be moved by hand; an
+/// administrator's browser cannot be de-elevated after launch). Otherwise uses `ShellExecuteExW`
+/// with `SEE_MASK_ASYNCOK`, plus `SEE_MASK_HMONITOR`/`hMonitor` when `monitor` is `Some`.
+/// UNIT: `monitor` is an `HMONITOR` cast to `isize`
+/// (`src/ui/preview_window/pin_walk.rs::open_path_with_default_app` passes
+/// `MonitorFromWindow(...).0`); `nShow` is `SW_SHOWNORMAL`. GOTCHA: `SEE_MASK_ASYNCOK` means the
+/// call does not wait for the launched program or return its process handle.
 pub(crate) fn open(file: &str, monitor: Option<isize>) -> bool {
     if through_the_shell() {
         return open_as_the_desktop_user(file);
@@ -106,16 +105,19 @@ pub(crate) fn open(file: &str, monitor: Option<isize>) -> bool {
         info.Anonymous.hMonitor = HANDLE(monitor as *mut core::ffi::c_void);
     }
 
-    // Safety: the two strings are this function's own buffers living past the call, and the monitor
-    // is a number read off a window rather than a pointer this side keeps.
+    // SAFETY: `verb`/`file` are NUL-terminated buffers owned by this frame; `monitor` is a caller
+    // `HMONITOR` value cast into the union field, not memory this function owns or frees.
     unsafe { ShellExecuteExW(&mut info) }.is_ok()
 }
 
-/// Start `program` with `arguments`, owned by the desktop user on an elevated run and by this
-/// process otherwise — what `winget` and an update's installer are started with.
+/// Start `program` with the raw command-line suffix `arguments`; uses the desktop user's token
+/// when `through_the_shell()` holds, otherwise spawns it hidden (`hidden_command`,
+/// `CREATE_NO_WINDOW`). Returns whether the start call succeeded; no wait/tracking.
 ///
-/// `arguments` is handed over as one command line, which is what both of those are: `winget` with
-/// its own switches, and the installer with `/S /R`.
+/// CONTRACT: `arguments` is appended verbatim (`raw_arg` on the direct path; inside a quoted command
+/// line on the token path), so any path with spaces must already be quoted. Callers: update
+/// installer `"/S /R"` (`src/app/updates.rs::run_installer`), and `winget`'s `cmd.exe /c "<script>"`
+/// (`src/app/winget.rs::run`, Shell-token path only).
 pub(crate) fn run(program: &str, arguments: &str) -> bool {
     if through_the_shell() {
         return as_the_desktop_user(program, &format!("\"{program}\" {arguments}"));
@@ -127,22 +129,20 @@ pub(crate) fn run(program: &str, arguments: &str) -> bool {
         .is_ok()
 }
 
-/// Start a copy of this app as the desktop user, which is what a tray replacing itself needs: the
-/// copy that comes back is the unelevated one a launch by hand would start.
+/// Start a fresh copy of this app (`exe`) as the desktop user; used when a tray replaces itself
+/// after an elevated-start row is turned off (`src/app/startup.rs::start_through_the_entry`).
 ///
-/// It is [`open`]'s sibling rather than its caller: the row that asks for it is turning an
-/// administrator's token **off**, so the token cannot be the thing the setting decides — a restart
-/// that came back elevated would leave the tray standing as the state the row has just stopped
-/// asking for.
+/// Ignores `elevate_hand_offs` on purpose: the row is turning an administrator's token off, so a
+/// restart that came back elevated would leave the tray in the state the row just stopped asking
+/// for. Tries `as_the_desktop_user` with the quoted exe, then falls back to `explorer.exe <exe>`.
 pub(crate) fn start_a_copy(exe: &str) -> bool {
     if as_the_desktop_user(exe, &format!("\"{exe}\"")) {
         return true;
     }
 
-    // The token could not be had — a Shell this process may not open, or a machine whose Secondary
-    // Logon service will not start. The Shell is asked to open the path instead: an Explorer begun
-    // here is a second instance that forwards the path to the one already running, which is the
-    // desk's own and starts the copy with its token.
+    // Token duplication failed — e.g. the Shell process cannot be opened, or the token cannot be
+    // duplicated/used. Fallback: spawn `explorer.exe <exe>`; a second Explorer forwards the path to
+    // the running instance, which starts the copy with the desktop token.
     let explorer = explorer_path();
     crate::app::engine_processes::hidden_command(&explorer)
         .arg(exe)
@@ -150,12 +150,13 @@ pub(crate) fn start_a_copy(exe: &str) -> bool {
         .is_ok()
 }
 
-/// Open a path or an address with the desktop user's token: `explorer.exe` is handed it as its one
-/// argument, and the Shell that performs it turns it into the program the user's own settings say.
+/// Open `file` (path/URL) as the desktop user by handing it to `explorer.exe` as its argument; the
+/// Shell resolves it with the user's own associations and programs.
 ///
-/// **A path is not a program, so it is not started as one.** What is started is the Shell with the
-/// path, which is the same call `Start → Run` makes; what it opens is the desktop user's program,
-/// because both the Explorer already running and a second one begun here run with that token.
+/// A path is not a program, so it is not started as one: the Shell is started with the path (the
+/// same shape as `Start -> Run`). First tries `as_the_desktop_user` on `explorer.exe` with the
+/// quoted path; on failure falls back to spawning `explorer.exe <file>` with this process's token —
+/// the running Explorer still performs the open with its own desktop token.
 fn open_as_the_desktop_user(file: &str) -> bool {
     let explorer = explorer_path();
 
@@ -163,28 +164,29 @@ fn open_as_the_desktop_user(file: &str) -> bool {
         return true;
     }
 
-    // The token could not be had: the Shell is begun with this process's own, and it is still the
-    // running Explorer that performs the open, so the child is the desk's either way.
+    // Token duplication failed: the spawned explorer.exe uses this process's token, but the
+    // already-running Explorer receives the path and performs the open with the desktop token.
     crate::app::engine_processes::hidden_command(&explorer)
         .arg(file)
         .spawn()
         .is_ok()
 }
 
-/// Start `program` with `command_line` as the account at the desk, by duplicating the Shell's own
-/// token and starting the process with it.
+/// Start `program` with `command_line` as the desktop user: open the Shell process, duplicate its
+/// primary token, call `CreateProcessWithTokenW` with `LOGON_WITH_PROFILE`, and close all handles.
 ///
-/// **The token is the whole of it.** `CreateProcessWithTokenW` needs `SeImpersonatePrivilege`, which
-/// an elevated administrator's token carries and an ordinary run never asks for; a token that cannot
-/// be duplicated, or a process the machine refuses to start with it, answers `false` so that the
-/// caller can fall back rather than pretend.
+/// `command_line` is the full quoted command line (`"program" args`). `CreateProcessWithTokenW`
+/// requires `SeImpersonatePrivilege` (present on an elevated administrator token; ordinary tokens
+/// typically lack it). Returns `false` on any failure so callers can fall back (token cannot be
+/// duplicated, process cannot start); the child's handles are closed and nothing is waited on.
 fn as_the_desktop_user(program: &str, command_line: &str) -> bool {
     let Some(shell) = crate::app::elevation::shell_process_id() else {
         return false;
     };
 
-    // Safety: every handle this call opens is closed here, the two strings live past the call, and
-    // the structures are this function's own.
+    // SAFETY: every handle opened below is closed on every path, the UTF-16 buffers outlive the
+    // call (the command line is mutable because the callee may modify it), and the
+    // STARTUPINFO/PROCESS_INFORMATION structs are locals.
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell) else {
             return false;
@@ -192,7 +194,7 @@ fn as_the_desktop_user(program: &str, command_line: &str) -> bool {
 
         let mut token = HANDLE::default();
         let opened = OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token);
-        // Safety: the handle `OpenProcess` made and nothing else holds.
+        // SAFETY: the handle `OpenProcess` made and nothing else holds.
         let _ = CloseHandle(process);
 
         if opened.is_err() {
@@ -208,7 +210,7 @@ fn as_the_desktop_user(program: &str, command_line: &str) -> bool {
             TokenPrimary,
             &mut primary,
         );
-        // Safety: the handle `OpenProcessToken` made and nothing else holds.
+        // SAFETY: the handle `OpenProcessToken` made and nothing else holds.
         let _ = CloseHandle(token);
 
         if duplicated.is_err() {
@@ -235,15 +237,15 @@ fn as_the_desktop_user(program: &str, command_line: &str) -> bool {
             &mut info,
         );
 
-        // Safety: the duplicated token this call made, which the process does not keep.
+        // SAFETY: the duplicated token handle this call made; the new process does not keep it.
         let _ = CloseHandle(primary);
 
         if started.is_err() {
             return false;
         }
 
-        // Safety: the two handles `CreateProcessWithTokenW` answered with, which nothing here waits
-        // on: the copy is the desktop user's process, not a child whose exit this app has a use for.
+        // SAFETY: the two handles `CreateProcessWithTokenW` answered with; nothing waits on them —
+        // the copy is the desktop user's process, not a child whose exit this app needs.
         let _ = CloseHandle(info.hThread);
         let _ = CloseHandle(info.hProcess);
 
@@ -251,8 +253,8 @@ fn as_the_desktop_user(program: &str, command_line: &str) -> bool {
     }
 }
 
-/// The Shell's own executable, which is the program a path is handed to when what is wanted is for
-/// the Shell to open it.
+/// Path to `explorer.exe`: `%SystemRoot%\explorer.exe` (falls back to the standard Windows
+/// directory when `SystemRoot` is unset), converted lossily to UTF-8 `String`.
 fn explorer_path() -> String {
     std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
@@ -262,7 +264,7 @@ fn explorer_path() -> String {
         .into_owned()
 }
 
-/// A string as the platform's calls want it: UTF-16, terminated.
+/// Encode `text` as NUL-terminated UTF-16 code units (`Vec<u16>`) for Win32 wide-string APIs.
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -271,13 +273,12 @@ fn wide(text: &str) -> Vec<u16> {
 mod tests {
     use super::*;
 
-    /// The one call that makes this module worth having: it is only asked for where a hand-off has
-    /// something to de-elevate, and never by an ordinary run.
+    /// An unelevated run never asks the Shell to start hand-offs, so `through_the_shell()` is
+    /// `false` there regardless of `elevate_hand_offs`.
     #[test]
     fn an_ordinary_run_hands_nothing_to_the_shell() {
-        // A run that is not elevated has no elevated token for a child to inherit, so the token it
-        // hands over is the same one either way — and the road that keeps the monitor hint and the
-        // job object is the one an ordinary run takes.
+        // No elevated token exists to de-elevate, so the ordinary road keeps this process's token
+        // and the monitor hint (`SEE_MASK_HMONITOR`) regardless of the setting.
         if !crate::app::elevation::is_elevated() {
             assert!(
                 !through_the_shell(),
@@ -288,7 +289,7 @@ mod tests {
 
     #[test]
     fn a_path_the_shell_is_handed_is_utf16_terminated() {
-        // A folder with a space in it, spelled the way the Shell takes a path.
+        // A path with a space, as the Shell receives it (backslash-separated).
         let path = String::from("C:")
             + &char::from(92).to_string()
             + "a b"
@@ -300,8 +301,8 @@ mod tests {
         assert_eq!(String::from_utf16_lossy(&wide[..wide.len() - 1]), path);
     }
 
-    /// The Shell is named by the machine rather than by a path this app decided, and the answer is
-    /// the one file that exists on every Windows install.
+    /// `explorer_path` derives from `%SystemRoot%` and ends in an existing `explorer.exe` on this
+    /// machine.
     #[test]
     fn the_shell_is_the_one_the_machine_names() {
         let explorer = explorer_path();

@@ -1,18 +1,20 @@
-//! How long since the last hover, preview or pin activity, which is what bounds an engine set to
-//! `Until away` — the `Engine → Away Timer` setting — and, for a user who asked for it, every
-//! cache this app keeps in RAM.
+//! Away clock: time since the run's last hover/preview/pin activity. Bounds `Until away` engines
+//! (`Engine → Away Timer`, `config.afk_timer_seconds`) and, with `config.respect_away_timer` on,
+//! the RAM caches given back by `app::away_flush`.
 //!
-//! The clock is the last real hover/preview/pin event the run saw, kept in the run's own facts so
-//! that the process that saw the event and the process that keeps an engine warm for it read one
-//! number (see `seam::LAST_ACTIVITY_TICK_MS`). It is `GetTickCount64`'s milliseconds since the
-//! machine started rather than an `Instant` because the two ends may be two processes, and rather
-//! than the wall clock because an NTP or manual clock step must not make the run jump away or sit
-//! present for hours; it is written by `note_activity` where a preview is shown, changed or taken
-//! down — a preview that simply stands open stamps nothing, so the timer runs out over a window
-//! left alone and the engines still drawing it are spared by their own guards.
+//! INVARIANT: the clock lives in the run's shared facts (`crate::app::seam::LAST_ACTIVITY_TICK_MS`,
+//! a `RunFact<AtomicU64>`), so the process that sees activity and the process keeping an engine
+//! warm read one value. UNIT: `GetTickCount64` ms since machine start — monotonic, unlike
+//! `Instant`, across processes, and immune to wall-clock steps (WHY: an NTP/manual clock change
+//! must not make the run jump away or stay present for hours).
+//! GOTCHA: `note_activity` stamps only on preview/pin show, change or hide (never while a preview
+//! just stands open), so the timer runs out over an untouched window; engines whose family that
+//! window still shows are spared by their own on-screen guards
+//! (`src/engines/office_render/engines.rs::the_engine_is_idle`,
+//! `src/engines/libreoffice_render.rs::the_kept_engine_is_let_go`).
 //!
-//! Nothing is written to disk and nothing outlives the run. A run starts with no activity
-//! recorded, which answers as a user who is present rather than one who is away.
+//! Not persisted: nothing outlives the run. A fresh run has `0` (no activity recorded) and answers
+//! as a present user (`until_away` -> `None`), never as away.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -21,26 +23,27 @@ use crate::app::seam;
 use crate::config::config::{EngineIdle, DEFAULT_AFK_TIMER_SECS};
 use crate::CONFIG;
 
-/// Note that the user has just hovered, previewed or pinned a file: the clock the away timer
-/// counts from starts now.
+/// Stamp the away clock with now (`GetTickCount64` ms): a hover/preview/pin was shown, changed or
+/// taken down.
 pub(crate) fn note_activity() {
     seam::LAST_ACTIVITY_TICK_MS.store(seam::tick_millis(), Ordering::Release);
 }
 
 /// Whether the run has gone longer than `afk_timer_seconds` without hover/preview/pin activity.
 ///
-/// The setting is read from the configuration each time rather than captured, so an edit applies
-/// to engines that are already warm — the same reason the idle times are read live. A run that
-/// has recorded no activity yet has not been away: `last == 0` answers `false`.
+/// CONTRACT: no activity recorded yet (`last == 0`) answers `false` — a fresh run is present, not
+/// away. `afk_timer_seconds` is read live from `CONFIG` each call (WHY: an edit applies to engines
+/// already warm), the same as every idle time.
 pub(crate) fn the_run_is_away() -> bool {
     until_away().is_some_and(|left| left.is_zero())
 }
 
-/// How long until the run has gone `afk_timer_seconds` without hover, preview or pin activity, or
-/// `None` while no activity has been recorded yet: a fresh run is not away, and nothing starts the
-/// clock until the first event does.
+/// Time left until the run is away (`afk_timer_seconds` since last activity), or `None` while no
+/// activity has been recorded yet (fresh run: clock never started).
 ///
-/// The setting is read from the configuration each time, so an edit applies at once.
+/// CONTRACT: `Some(0)` once elapsed >= timer (never negative/panic).
+/// UNIT: ms; `saturating_sub`/`saturating_mul` guard overflow and a stored tick ahead of `now`.
+/// Setting is read live from `CONFIG` each call.
 pub(crate) fn until_away() -> Option<Duration> {
     let last = seam::LAST_ACTIVITY_TICK_MS.load(Ordering::Acquire);
     if last == 0 {
@@ -53,7 +56,9 @@ pub(crate) fn until_away() -> Option<Duration> {
     Some(Duration::from_millis(timer_ms.saturating_sub(elapsed_ms)))
 }
 
-/// The away timer's length as configured right now.
+/// `afk_timer_seconds` from `CONFIG` now; `DEFAULT_AFK_TIMER_SECS` (60) if the lock is poisoned.
+/// UNIT: seconds (loaded value clamped `0..=86400` by
+/// `src/config/config/setting_types.rs::sanitize_afk_timer_secs`).
 fn timer_seconds() -> u64 {
     CONFIG
         .lock()
@@ -61,17 +66,18 @@ fn timer_seconds() -> u64 {
         .unwrap_or(DEFAULT_AFK_TIMER_SECS)
 }
 
-/// How long the away timer is, as a duration.
+/// The away timer's current length as a `Duration`.
 pub(crate) fn timer_duration() -> Duration {
     Duration::from_secs(timer_seconds())
 }
 
 /// Whether an engine kept under `idle` has been kept as long as that setting allows.
 ///
-/// `Away` honours the away timer on both clocks: the run has gone the timer without hover,
-/// preview or pin activity (`the_run_is_away`), or the engine itself has gone the timer without
-/// drawing a page — a per-engine cap, so hovering unrelated files does not keep an engine warm
-/// forever. `Seconds` and `Indefinite` keep their own answers (see `EngineIdle::has_expired`).
+/// CONTRACT: `Away` expires on either clock — run away (`the_run_is_away`) OR this engine's own
+/// `idle_for >= timer_duration()` (per-engine cap; WHY: hovering unrelated files must not keep an
+/// engine warm forever). `Seconds(n)` expires at `idle_for >= n`; `Indefinite` never.
+/// GOTCHA: `src/config/config/setting_types.rs::EngineIdle::has_expired` checks only the run clock
+/// for `Away`; production reaping calls this function and then adds its own on-screen family guard.
 pub(crate) fn engine_is_idle(idle: EngineIdle, idle_for: Duration) -> bool {
     match idle {
         EngineIdle::Away => the_run_is_away() || idle_for >= timer_duration(),
@@ -81,14 +87,14 @@ pub(crate) fn engine_is_idle(idle: EngineIdle, idle_for: Duration) -> bool {
 }
 
 #[cfg(test)]
-/// Stand the activity clock at `ms` milliseconds on the machine's monotonic tick count, for tests
-/// that need the away timer to have run out without sleeping.
+/// Test-only: set the activity clock to `ms` on the `GetTickCount64` timeline, e.g. a backdated
+/// stamp to make the run away without sleeping.
 pub(crate) fn note_activity_at_tick_ms(ms: u64) {
     seam::LAST_ACTIVITY_TICK_MS.store(ms, Ordering::Release);
 }
 
 #[cfg(test)]
-/// Forget that any activity was recorded, the way a fresh run starts.
+/// Test-only: store `0` — no activity recorded, the way a fresh run starts.
 pub(crate) fn reset_activity_for_test() {
     seam::LAST_ACTIVITY_TICK_MS.store(0, Ordering::Release);
 }
@@ -97,8 +103,8 @@ pub(crate) fn reset_activity_for_test() {
 mod tests {
     use super::*;
 
-    /// A fresh run has recorded nothing and is not away; activity stamps the wall clock and brings
-    /// it back; a backdated stamp makes it away.
+    /// CONTRACT: fresh run (`0`) is not away; `note_activity` stamps now (present); a stamp at
+    /// `now - timer` is away (boundary >=), one at `now - (timer - 1)` is not.
     #[test]
     fn the_away_timer_counts_from_the_last_recorded_activity() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -131,8 +137,9 @@ mod tests {
         reset_activity_for_test();
     }
 
-    /// Under `Away`, an engine is let go once it has itself gone the away timer without a page
-    /// even while the user is present, while `Seconds` and `Indefinite` keep their own answers.
+    /// CONTRACT: with the user present, `Away` expires at `idle_for >= timer` (59s no, 60s yes);
+    /// once the run is away it expires even at `Duration::ZERO`; `Seconds(30)` at 30s yes / 29s no;
+    /// `Indefinite` never.
     #[test]
     fn away_caps_the_engines_own_idle_time_while_the_user_is_present() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();

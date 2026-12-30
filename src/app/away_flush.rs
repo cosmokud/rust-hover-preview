@@ -1,55 +1,48 @@
-//! Giving back what a sweep of a folder left in memory, once the user has been away long enough —
-//! the `Performance → Memory → Respect Away Timer` row.
+//! Away memory flush: gives back the RAM caches a hover left behind once the run is away — the
+//! `Performance → Memory → Respect Away Timer` row (`config.respect_away_timer`, default `true`).
 //!
-//! **`Engine → Away Timer` was a rule about processes and is now a rule about memory too.** An
-//! engine set to `Until away` is a process let go once the run has gone that long without hover,
-//! preview or pin activity (`app::afk`), which is the app deciding it is no longer being used. The
-//! caches a hover leaves behind are the other half of that: a decoded frame, a run of an animation,
-//! a parsed page, an archive's listing are all held for a hover nobody is there to make, and every
-//! one of them is bounded by a budget under `Memory` that says how much may be held — not how
-//! long. With this row on, the same moment the engines are let go is the one those caches are
-//! given back at.
+//! `Engine → Away Timer` (`config.afk_timer_seconds`) is the shared `Until away` clock: engines set
+//! to `EngineIdle::Away` expire on it (`app::afk::engine_is_idle`) and, with this row on, so do
+//! the caches. Budgeted caches (`Performance → Memory` limits in bytes, not time) plus the
+//! preview thread's unbudgeted idle caches hold hovers nobody is there to make; the flush answers
+//! the run-away half of that clock. WHY: a cache trimmed to a budget is still memory held for a
+//! hover nobody is there to make.
 //!
-//! **It fires once per away period and not on every tick.** What it is for is a machine left alone:
-//! nothing accumulates while nobody is at the keyboard, so the flush that matters is the first, and
-//! the latch is re-armed the moment activity is recorded again. A flush on every look would be the
-//! app doing work for the whole of an evening to keep a cache that is already empty.
+//! CONTRACT: at most one flush per away period (`FLUSHED_THIS_AWAY`, a per-process latch). Only
+//! `flush_the_caches` spends it; `the_user_is_back` re-arms it from a tick where
+//! `!app::afk::the_run_is_away()`. WHY: flushing every tick would keep the app busy all evening
+//! for an already-empty cache.
 //!
-//! **Nothing on screen is ever taken by it.** A window of this app's that is up — pinned, minimized
-//! into the taskbar, put away as a bubble, or detached into a process of its own — is a window its
-//! process keeps drawing, and what it is drawing is held by the window rather than by these caches;
-//! but a window that is *open* is also a window the user can come back to in a second, and the
-//! frames it may be shown next are the ones this would take. So a process with anything on screen
-//! flushes nothing, and — because the user is still away — keeps the flush it owed rather than
-//! losing it: the latch lives in the process that holds the clock, and the flush is made on the
-//! first tick after that process is empty.
-//!
-//! The predicate is a function of its own rather than an `if` inside the tick for the reason this
-//! app writes every such rule down: a rule about what may be given back can only be tested by
-//! giving something back, and the ticks that would test it are the ones with a window on screen.
+//! INVARIANT: nothing on screen is taken. `flush_the_caches` runs only when the tick found nothing
+//! of ours on screen (`the_flush_is_owed`), the frame caches hand out `Arc` references the window
+//! keeps, and `release_idle_surfaces`/`clear_idle_caches` re-check
+//! `src/ui/preview_window.rs::nothing_is_on_screen_here` and skip otherwise. A process with
+//! anything on screen (pinned, taskbar, bubble, detached window) flushes nothing and, while the
+//! user stays away, keeps the owed flush latched: it fires on the first tick where that process is
+//! empty. Each preview-loop process owns its own latch — a detached window's process never empties
+//! while its pin is up, and a viewer begun after the flush starts with no caches held.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether this process has already flushed for the away period it is in.
 ///
-/// One per process, because one per process is what flushes: a viewer that has become a window of
-/// its own holds its own caches, and the tray's own preview thread holds its own while it draws the
-/// hovers. A viewer begun *after* the flush starts with nothing held, so the latch is only ever
-/// about the one process it lives in.
+/// One per process: caches are per process, so a viewer that became a detached window holds its
+/// own, and in the single-process fallback (`src/main.rs` `two_processes`) the tray's own preview
+/// thread holds its own while it draws hovers. A viewer begun after the flush starts with nothing
+/// held, so the latch only concerns the process it lives in.
 static FLUSHED_THIS_AWAY: AtomicBool = AtomicBool::new(false);
 
-/// Whether a process that is `away`, asks for the flush (`respects_the_timer`), has nothing on
-/// screen (`something_is_on_screen`) and has not yet flushed for this away period owes the flush.
+/// Whether the flush is owed: all four must hold — run `away`, row `respects_the_timer`, screen
+/// empty (`!something_is_on_screen`), and not `already_flushed`.
 ///
-/// Four answers, and each of them is one road out:
+/// CONTRACT:
+/// - present user -> false (caches exist for the next hover);
+/// - row off -> false (behaves as before the row existed);
+/// - window up -> false now but keeps what it owes: still the same away period, and the first
+///   empty tick of it flushes;
+/// - period already flushed -> false (nothing held since).
 ///
-/// * a user who is present owes nothing — the whole of what a cache is for is the next hover;
-/// * a row turned off owes nothing, which is what makes this the same app it was before the row
-///   existed;
-/// * a window that is up owes nothing *and keeps what it owes*, because the away period is still
-///   the one it is in and the first empty tick of it is still to come;
-/// * and a period that has already been flushed for owes nothing, because nothing has been held
-///   since.
+/// WHY pure fn: testable without a tick that would need a window on screen.
 pub(crate) fn the_away_flush_is_owed(
     away: bool,
     respects_the_timer: bool,
@@ -59,21 +52,18 @@ pub(crate) fn the_away_flush_is_owed(
     away && respects_the_timer && !something_is_on_screen && !already_flushed
 }
 
-/// Whether this process owes the flush now, asked of the run's own away clock and the file
-/// (see `the_away_flush_is_owed`).
+/// Whether this process owes the flush now, reading the run clock and config live.
 ///
-/// `nothing_is_on_screen` is the loop's own answer that no window, hover, media or preview
-/// surface of this process is showing anything — the moment a flush is owed. It is the fuller
-/// answer (`nothing_of_ours_is_on_screen`), so a tick where `flush_the_memory_caches` would skip
-/// the idle surfaces and unbudgeted caches is not a tick that spends the latch. It is not named
-/// for what the predicate takes because the tick has always spoken of the empty screen: passing
-/// it straight through as `something_is_on_screen` inverted the rule, and a process with nothing
-/// on screen then owed nothing while a process drawing a window flushed (see
-/// `the_flush_is_owed_when_nothing_is_on_screen_and_not_while_a_window_is_up` in the tests).
-///
-/// The setting is read from the configuration each time rather than captured, the way every budget
-/// and idle time here is: a row clicked while the machine is away is honoured on the next tick
-/// rather than at the next start.
+/// `nothing_is_on_screen` is the caller's `nothing_of_ours_is_on_screen` (loop's
+/// `nothing_is_on_screen && nothing_is_on_screen_here()` in `src/ui/preview_window/event_loop.rs`)
+/// — the fuller answer, so a tick where `flush_the_memory_caches` would skip idle surfaces and
+/// unbudgeted caches never spends the latch.
+/// GOTCHA: the parameter is the positive empty-screen answer, while `the_away_flush_is_owed` takes
+/// the inverted `something_is_on_screen` — it is negated here. Passing it straight through once
+/// inverted the rule; regression test
+/// `the_flush_is_owed_when_nothing_is_on_screen_and_not_while_a_window_is_up` (module `tests`).
+/// `respect_away_timer` is read from `CONFIG` each call (WHY: a row clicked while away is honoured
+/// on the next tick, not at the next start).
 pub(crate) fn the_flush_is_owed(nothing_is_on_screen: bool) -> bool {
     let respects_the_timer = crate::CONFIG
         .lock()
@@ -88,30 +78,39 @@ pub(crate) fn the_flush_is_owed(nothing_is_on_screen: bool) -> bool {
     )
 }
 
-/// Give back every cache this flush is about, and note that this away period has been answered.
+/// Give back every held cache this flush covers, then mark the away period answered
+/// (`FLUSHED_THIS_AWAY`).
 ///
-/// What is given back is everything under `Performance → Memory` that is *held* rather than being
-/// drawn: the decoded stills, the run a pinned picture was walked into and the one a drag is
-/// kept in, the timings of a picture that plays, the preview thread's idle surfaces and unbudgeted
-/// caches, and the three caches under `Others`. The process's working set is trimmed once they
-/// are gone.
+/// INVARIANT: called only when `the_flush_is_owed` held (nothing of ours on screen). Frames on
+/// screen are separate `Arc` references the window keeps, never taken; the called functions that
+/// re-check `nothing_is_on_screen_here` are no-ops otherwise.
+/// Scope:
+/// - `src/ui/preview_window.rs::flush_the_memory_caches`: decoded stills (`clear_image_cache`),
+///   pinned-picture walk run (`pin_index::forget`), drag scrub run (`pin_scrub::forget`), default
+///   app names (`pin_model::clear_app_names`), preview thread's idle GDI/layered surfaces and
+///   unbudgeted caches (`release_idle_surfaces`, `clear_idle_caches`);
+/// - `src/others_cache.rs::flush`: the three `Others` groups — parsed documents (also listing
+///   texts and syntax progress), archive listings, the ImageMagick developed picture;
+/// - `src/formats/animation_frames.rs::clear_timelines`: walked frame runs/timings;
+/// - safe metadata memos below, re-read lazily on the next hover: film probed geometry and stream
+///   facts, measured boxes, heads and content-type answers, audio-only marks, playability answers,
+///   sound track and gain memos (disk memo stays), audio seek memory (disk file stays), caption
+///   compact facts, PDF/comic/EPS/project sizes, SVG measurements, font specimens, document folder
+///   index and page sizes, text level metrics, ImageMagick developed sizes.
 ///
-/// **The safe metadata memos are given back too**, since no window is on screen and the next hover
-/// reads them again lazily: a film's probed geometry and stream facts, measured boxes, a file's
-/// head and content-type answer, the audio-only marks, playability answers, the sound track and
-/// gain memos (their disk entry stays), the audio seek memory (its disk file stays), the compact
-/// facts for captions, the PDF/comic/EPS/project sizes, SVG measurements, font specimens, the
-/// document folder index and page sizes, the default app names, the text level metrics, and the
-/// image converter's developed sizes. The refusal, failure and codec-probe tables are deliberately
-/// kept: they are the one thing here whose loss costs an engine launch or a probe rather than a
-/// read.
+/// GOTCHA: refusal/failure/codec-probe tables are deliberately NOT flushed — losing them costs an
+/// engine launch or a probe rather than a file read: `src/engines/imagemagick_render.rs::REFUSED`,
+/// `src/engines/peazip_render.rs::REFUSED`, `src/engines/office_render/worker.rs::FAILURES`,
+/// `src/formats/codecs.rs::PROBED_CODECS`, and the on-disk `.none` marks of
+/// `src/engines/document_cache.rs` (only its in-memory folder index is cleared by `clear_index`).
+/// The working set is trimmed last (`trim_the_working_set`).
 pub(crate) fn flush_the_caches() {
     crate::ui::preview_window::flush_the_memory_caches();
     crate::others_cache::flush();
     crate::formats::animation_frames::clear_timelines();
 
-    // The safe metadata memos are caches of answers read from the file again on the next hover;
-    // none is a refusal or a failed-probe mark (see the note above).
+    // Safe metadata memos below: answers re-read lazily from the file on the next hover. None is a
+    // refusal, failure or codec-probe mark (those stay; see the GOTCHA above).
     crate::ui::preview_window::clear_video_geometry_cache();
     crate::ui::preview_window::clear_measured_boxes();
     crate::formats::head::clear_heads();
@@ -131,18 +130,17 @@ pub(crate) fn flush_the_caches() {
     crate::engines::imagemagick_render::clear_developed_sizes();
     crate::text::text_paint::clear_level_metrics();
 
-    // Everything held has been given back, and the preview thread's own surfaces and unbudgeted
-    // caches are gone with it; asking the system to trim the working set hands the pages they
-    // were using back now rather than leaving them resident until the next hover touches them.
+    // All held caches are gone; ask Windows to trim the working set so their pages go back now
+    // instead of staying resident until the next hover touches them.
     crate::ui::preview_window::trim_the_working_set();
 
     FLUSHED_THIS_AWAY.store(true, Ordering::Release);
 }
 
-/// Note that a flush is owed again — which is what a user coming back is.
+/// Re-arm the latch: the user is back, so this away period is over and the next one flushes again.
 ///
-/// Called from the tick that finds the user present again: the away period is over, whatever it
-/// answered has been spent, and the next one is a flush of its own.
+/// Called by the tick whenever `the_flush_is_owed` is false and `the_run_is_away` is false
+/// (`src/ui/preview_window/event_loop.rs`), i.e. once activity is recorded within the timer.
 pub(crate) fn the_user_is_back() {
     FLUSHED_THIS_AWAY.store(false, Ordering::Release);
 }
@@ -151,8 +149,7 @@ pub(crate) fn the_user_is_back() {
 mod tests {
     use super::*;
 
-    /// **All four answers are needed for the flush to be owed**, and each of them on its own is
-    /// enough to say it is not — which is the whole of what the row means.
+    /// CONTRACT: all four inputs must be true to owe the flush; any single false input denies it.
     #[test]
     fn the_flush_needs_the_timer_the_row_the_empty_screen_and_a_period_not_yet_answered() {
         assert!(the_away_flush_is_owed(true, true, false, false));
@@ -171,10 +168,9 @@ mod tests {
         }
     }
 
-    /// **A window that is up keeps the flush it owes rather than losing it.** The user is still
-    /// away, so the period is still the one this process is in: the tick that takes the window
-    /// down is the one that flushes, and a process that answered "nothing to do" because the
-    /// screen was not empty would go on holding a folder's worth of frames for the evening.
+    /// CONTRACT: a window up denies the flush but keeps what it owes; the tick that empties the
+    /// screen in the same away period flushes. WHY: otherwise a folder's frames stay held all
+    /// evening.
     #[test]
     fn a_window_that_is_up_owes_the_flush_when_it_goes() {
         assert!(!the_away_flush_is_owed(true, true, true, false));
@@ -184,9 +180,8 @@ mod tests {
         );
     }
 
-    /// **The loop's answer is the empty screen, and it reaches the predicate un-inverted.** The
-    /// tick passes what it computed — `nothing_is_on_screen` — and the flush is owed at that
-    /// moment and not while a window of this process is up.
+    /// CONTRACT: `the_flush_is_owed` takes the positive `nothing_is_on_screen` answer; an away run
+    /// is owed when empty and not owed while a window is up (regression guard for inversion).
     #[test]
     fn the_flush_is_owed_when_nothing_is_on_screen_and_not_while_a_window_is_up() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -222,8 +217,8 @@ mod tests {
         crate::app::afk::reset_activity_for_test();
     }
 
-    /// **One flush per away period**, which is what the latch is: a period already answered owes
-    /// nothing more until the user comes back and leaves again.
+    /// CONTRACT: latch denies a second flush in the same away period; `the_user_is_back` re-arms
+    /// the next one.
     #[test]
     fn one_flush_is_made_per_away_period() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -245,9 +240,8 @@ mod tests {
         the_user_is_back();
     }
 
-    /// **The latch is spent only by a tick that could actually flush**: a window still on screen
-    /// answers nothing and keeps the flush it owes, so the first empty tick of the same away
-    /// period is the one that flushes once, and a user who comes back re-arms the next period.
+    /// INVARIANT: a tick with a window up does not consume the latch; the first empty tick flushes
+    /// once and sets it; coming back re-arms the next period.
     #[test]
     fn the_latch_is_spent_only_when_the_empty_screen_allows_the_flush() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();

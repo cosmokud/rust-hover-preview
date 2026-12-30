@@ -1,42 +1,23 @@
-//! The facts the shell side and the preview-window side exchange, in one module.
+//! Seam between the shell side (tray main thread, Explorer hook loop, key/wheel hook threads) and the
+//! preview side (preview loop thread; in a two-process run a separate viewer process,
+//! `src/main.rs::run_a_viewer`): shared facts, message rings and named cross-side calls.
 //!
-//! The tray, the explorer hook, the wheel watcher and the keyboard watcher are the main thread and the
-//! threads Windows made for the two low-level hooks; the preview loop is a thread of its own drawing
-//! layered windows. What crosses between them is small and deliberate, and it is of three kinds.
-//! Values: a channel a `PreviewMessage` is sent on and an event a wait is woken by; the wheel notches a
-//! hook counts and the loop drains; a pin's two window handles, the boxes a notch belongs to, whether a
-//! pin is up, whether its find bar is, and whether the preview is the surface the pointer stands on.
-//! Notices: the same, the other way — a setting the pin's own chrome asks the tray to turn, a shortcut
-//! pressed at a preview, a line for the hook's trace — on a channel of its own.
+//! What crosses is of three kinds. Facts: one `#[repr(C)]` `SeamFacts` (per-window `ViewerFacts`
+//! blocks plus run-scoped rings, counters, switches and flags), kept in a pagefile-backed section
+//! this run opens (`a_section_of_this_run`) or in `LOCAL_FACTS` for a process with none; accessors
+//! sit beside their static, and `Fact`/`RunFact` handles hide which block a read lands in. Messages:
+//! `PreviewMessage` (drained by the preview loop) and `TrayMessage` (drained by the Explorer hook
+//! loop) over `preview_ring`/`tray_ring` or a process-local channel, with named manual-reset events
+//! (`preview_channel_event`, `tray_channel_event`, `config_changed_event`, per-viewer
+//! `-wake-<pid>`). Calls: the re-exports at the end of the module (`pub(crate) use`) name every call
+//! one side makes of the other; callers stay on `crate::app::seam::*`, so a body can become a
+//! message or fact without touching call sites.
 //!
-//! And the third kind, which is the reason this module is a doorway as much as a shelf: **every call one
-//! side makes of the other is named from here**, even the ones that are calls today. A value can be
-//! published where a caller cannot be, so the first two kinds are the whole of what a second process is
-//! told; a call is not, and a call named from here is one whose body can become a message, a published
-//! fact or a round trip without a call site to follow it. That is what the list of names at the end of
-//! this module is for, and it is the one thing here that is not a fact either side owns: the folder walk
-//! a pin steps through, the sort the listing is showing, the sizes a page can be drawn at.
-//!
-//! They used to live wherever the code that first needed one happened to be — the channel and its
-//! event in `tick`, the wheel counts in `wheel_input`, the pin's published half in `key_input` — so
-//! each side reached into the other side's module for a fact neither owned: `ui::preview_window` into
-//! `shell` for a notch it did not count, `shell` into `ui` for the message it posts. That a module
-//! line is not a thread line is exactly what read wrong there, and it is why a hook callback could be
-//! found holding a type the drawing thread had defined.
-//!
-//! Nothing here is new. It is the same atomics, the same orderings and the same timing, and no reader
-//! and no writer moves off the thread it was on: the hook still counts a notch, the loop still swaps
-//! it, the loop still publishes a handle, the hook still reads it. **No fact here is read through a
-//! lock**: the three `Mutex`es are the two channels' own — a sender and two ends — taken to send a
-//! notice and to drain one on the thread that already owns the drain, and never inside a low-level
-//! callback, which is the one place a lock is forbidden. Each accessor stays beside its static for the
-//! reason the static is here at all: what is read and written together is one fact, and a count kept in
-//! one file with its reader in another is a fact with two homes.
-//!
-//! The facts are one `#[repr(C)]` struct rather than a scatter of statics, and *where* that struct is
-//! kept is settled once, at start-up: in a shared section this run opens, or in this process's own
-//! copy. What is in here is the whole of what a second process is told, which is what makes the split
-//! a change of one module.
+//! INVARIANT: no shared fact is read or written under a lock; low-level hook callbacks may take none.
+//! The `Mutex`es guard only the local channels (`PREVIEW_SENDER`, `TRAY_CHANNEL`'s sender/receiver) and
+//! the process-local `PIN_REPIN_ASKED` slot; `THE_INPUT_FACTS`/`THE_ONE_SECTION` are `#[cfg(test)]`.
+//! GOTCHA: what is in here is the whole of what a second process is told; anything not in `SeamFacts`
+//! or a ring stays process-local.
 
 pub(crate) use crate::ui::preview_window::PreviewCursorHover;
 use crate::ui::preview_window::{AvoidRegion, PinPlanned, ScreenRegion};
@@ -68,34 +49,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PM_NOREMOVE, QS_ALLINPUT,
 };
 
-/// What one viewer of this run knows about its own window: the block it stands in.
-///
-/// **A run's facts are not one record but a run's and a window's.** Two viewers stand at once once a
-/// pin has been detached — the one serving the hovers and the one standing as a window of its own — and
-/// everything either published used to land in the same field: a notch turned over the detached pin was
-/// claimed by the hover's viewer, and the window under the pointer, the boxes a notch belongs to, the
-/// engine's window and the pin's own handles were whichever viewer wrote last. So what one viewer
-/// publishes about its own window is a block of its own (see `SeamFacts`), and a process reaches its
-/// own block with `the_facts` and another's with `facts_of`, by pid.
-///
-/// **One type, one home per block.** A reader below names a field through a `Fact` rather than naming a
-/// static, so nothing outside this module knows which block it is inside, and the code that counts a
-/// notch inside a low-level hook is the same code whichever block it lands in.
-///
-/// The layout has to be the same bytes in both processes, which is why this is `#[repr(C)]` with an
-/// atomic and nothing else in every field: no padding the compiler invented between one process's copy
-/// and the other's, and nothing in it that is not a number. `AtomicU64` and `AtomicIsize` are
-/// word-sized and word-aligned and `AtomicBool` is one byte, so two processes agree about where a field
-/// starts.
-///
-/// What each field is and why it exists is said beside its `Fact` in the rest of this module.
-/// Transitional `owner` sentinel held while a slot is being reset before publishing the new PID.
+/// `owner` sentinel (`u32::MAX`, never a real pid) held while a claimed slot is reset before the new
+/// pid is published.
 const CLAIMING_OWNER: u32 = u32::MAX;
 
+/// Facts of one window/viewer: one block of `SeamFacts::viewers`, `#[repr(C)]` atomics only.
+///
+/// INVARIANT: every field is an atomic (`AtomicU64`/`AtomicIsize` word-sized and aligned, `AtomicBool`
+/// one byte; no pointers or process-local references), so the two processes mapping `SeamFacts` agree
+/// on where every field starts in the same block address.
+/// CONTRACT: a block is claimed once at start-up by the process standing in it (`claim_a_block`;
+/// `owner` = pid, 0 = free, `CLAIMING_OWNER` mid-reset). `the_facts()` returns this process's block;
+/// `Fact` handles resolve through `the_serving_facts()` unless given an explicit `in_block(block)`.
+/// Run-wide facts live on `SeamFacts` and use `RunFact`.
 #[repr(C)]
 pub(crate) struct ViewerFacts {
-    /// The pid of the process standing in this block, or 0 while it is free: claimed once, at start-up,
-    /// by the viewer that draws in it (see `claim_a_block`).
+    /// Owner pid of this block: 0 = free, `CLAIMING_OWNER` = mid-claim reset, else pid of the tray or
+    /// viewer that claimed it once at start-up (see `claim_a_block`).
     owner: AtomicU32,
     text_scroll_delta: AtomicI32,
     pin_zoom_delta: AtomicI32,
@@ -111,19 +81,19 @@ pub(crate) struct ViewerFacts {
     /// Whether the supported listing in front has an item of its file view focused (see
     /// `PIN_LISTING_ITEM_FOCUSED`).
     pin_listing_item_focused: AtomicBool,
-    /// Pin-key commands seen since this was last called, one per press, in the order pressed.
-    ///
-    /// Drained by the preview loop on the same tick that drains the pin key's own counter, so a
-    /// command travels the same path a press of the pin's own caption button does: it is queued, and
-    /// the loop acts on it (see `ask_pin`). One count per command of `PIN_KEY_COMMANDS`, in the order
-    /// that table lists them.
+    /// Per-command counters of pin-key commands counted by the hook in this block: one `AtomicU32` per
+    /// command index `0..PIN_COMMAND_COUNT` (rows of `PIN_KEY_COMMANDS` plus index 13
+    /// `PIN_COMMAND_PIN_KEY`); drained by `take_pin_key_presses` on the tick that drains
+    /// `PIN_WIN_CHORDS`, and acted on through `src/ui/preview_window/pin_window.rs::ask_pin`.
+    /// GOTCHA: counters keep multiplicity only, not inter-command arrival order (drain emits indices
+    /// ascending).
     pin_key_presses: [AtomicU32; PIN_COMMAND_COUNT],
-    /// Win chords the hook took for this block's pin, one count per chord, in the order
-    /// `PIN_WIN_CHORDS` lists them (see `take_pin_win_chords`).
-    ///
-    /// Apart from the table above because a Win chord is not a key of the pin's: it is the Shell's own
-    /// arrangement of a window, answered by this app only because the box is the pin's (see
-    /// `key_input::pin_win_chord`).
+    /// Per-chord counters of Win chords the hook took for this block's pin, one per chord index
+    /// (`PIN_WIN_CHORD_COUNT`: 0 minimize, 1/2 move left/right); drained ascending by
+    /// `take_pin_win_chords`.
+    /// GOTCHA: a Win chord is the Shell's arrangement of the pin window, not a key of the pin's
+    /// (`src/shell/key_input.rs::PinWinChord::counted`; decoded by
+    /// `src/ui/preview_window/window_proc.rs::hook_pin_win_chord`).
     pin_win_chords: [AtomicU32; PIN_WIN_CHORD_COUNT],
     pin_find_bar_up: AtomicBool,
     /// Whether the caret is in the playlist band's search field (see `PIN_PLAYLIST_SEARCH_UP`).
@@ -140,19 +110,20 @@ pub(crate) struct ViewerFacts {
     /// The window a pin is to be put behind, or zero where nothing is asked (see
     /// `ask_the_pin_to_go_behind`).
     pin_behind_ask: AtomicIsize,
-    /// The path of the file a pin is showing, one UTF-16 unit to a word, and how many of them are the path
-    /// (see `publish_the_pinned_path`).
+    /// Pin path as a seqlock: `pin_path` holds one UTF-16 code unit per word, `pin_path_len` the unit
+    /// count (`0` = no path), `pin_path_writing` the write counter (odd mid-write) so a reader can tell
+    /// a whole name from a torn one (see `publish_the_pinned_path`, `a_pinned_path_and_writing_of`).
     pin_path: [AtomicU32; SEAM_PIN_PATH_UNITS],
     pin_path_len: AtomicU32,
-    /// A count of the writes to `pin_path`, odd in the middle of one, so that a reader can tell a name it
-    /// read whole from one it read being written.
     pin_path_writing: AtomicU32,
-    /// The file under the pointer, published by the hook so that a pin key pressed with nothing on screen
-    /// to pin has a file to name, in the same shape as `pin_path` (see `publish_the_pointer_file`).
+    /// File under the pointer as a seqlock in the same shape as `pin_path` (`SEAM_POINTER_PATH_UNITS`
+    /// units, `len`, write counter): published by the hook so a cold pin key press has a file to name;
+    /// read by `take_the_pointer_file` (see `publish_the_pointer_file`).
     pointer_path: [AtomicU32; SEAM_POINTER_PATH_UNITS],
     pointer_path_len: AtomicU32,
     pointer_path_writing: AtomicU32,
-    /// The five boxes, each packed the way `PublishedRegion` packs one (see there).
+    /// Wheel-region boxes, each packed the way `PublishedRegion` packs one (see there); `NO_REGION` =
+    /// no box, and any other value sets this block's `SeamFacts::wheel_region_blocks` bit.
     pin_volume_region: AtomicU64,
     pin_fps_region: AtomicU64,
     text_scroll_region: AtomicU64,
@@ -165,55 +136,60 @@ pub(crate) struct ViewerFacts {
     models_notches: AtomicI32,
     models_notch_point: AtomicU64,
     pin_presses: AtomicU32,
-    /// Which of this app's own surfaces the pointer stands on, one bit a surface (see
-    /// `cursor_preview_hover`): the preview's picture, the player's window, the engine's, or none.
+    /// Packed `PreviewCursorHover` bits: `image`=1, `video`=2, `engine`=4, `custom`=8,
+    /// `custom_active`=16, `custom_settling`=32 — which of this app's own surfaces the pointer stands on
+    /// (see `cursor_preview_hover`).
     preview_hover: AtomicU32,
-    /// The box the preview surface on screen stands in (see `preview_screen_rect`).
+    /// Box of the preview surface on screen, `PublishedRegion`-packed (see `preview_screen_rect`).
     preview_rect: AtomicU64,
-    /// Whether the page the engine is drawing is one that runs, and whether a drag that began on it is
-    /// still down — the two halves of the page rule that are the viewer's to know (see
-    /// `ENGINE_PAGE_RUNS`).
+    /// `engine_page_runs`: the engine is drawing an HTML page that runs (published per tick by the
+    /// viewer loop). `engine_page_drag`: a drag that began on such a page is still down (written by the
+    /// Explorer hook, read by `src/ui/preview_window/pointer.rs::preview_pointer_hold`). See
+    /// `ENGINE_PAGE_RUNS`, `ENGINE_PAGE_DRAG`.
     engine_page_runs: AtomicBool,
     engine_page_drag: AtomicBool,
-    /// The window the engine draws in while it has one, and whether it is showing a document: the two
-    /// answers the tray's own key and press hooks ask about a preview whose window is the viewer's (see
-    /// `ENGINE_HWND` and `ENGINE_SHOWING`).
+    /// `engine_hwnd`: the engine's document window while one exists, else `0` (asked by the tray's
+    /// key/press hooks; see `ENGINE_HWND`). `engine_showing`: the webview engine is showing a document
+    /// (read by the stalled-preview sweep and `src/app/updates.rs::the_app_is_idle_with`; see
+    /// `ENGINE_SHOWING`).
     engine_hwnd: AtomicIsize,
     engine_showing: AtomicBool,
-    /// Whether a text preview in full mode is on screen, and whether a spinner is standing in for a
-    /// page that is on its way. Both hold the pointer; what they hold it *through* differs (see
-    /// `TEXT_PREVIEW_HOLDING` and the two boxes below).
+    /// `text_preview_holding`: a text preview in full mode is on screen (`TEXT_PREVIEW_HOLDING`), held
+    /// through the hold boxes below. `waiting_preview_holding`: the loading spinner is on screen
+    /// (`MediaType::Loading`, `WAITING_PREVIEW_HOLDING`), held through `pointer_item_box`.
     text_preview_holding: AtomicBool,
     waiting_preview_holding: AtomicBool,
-    /// The two boxes a text preview or a pin holds the pointer through, packed the way
-    /// `PublishedRegion` packs one (see `HOLD_REGION_JOURNEY`).
+    /// Pointer-hold boxes (`PublishedRegion`-packed): `HoldRegions::publish` writes journey then preview
+    /// (extra slots withdrawn); a pinned window publishes its single box into `hold_region_journey`
+    /// (see `HOLD_REGION_JOURNEY`, `HOLD_REGION_PREVIEW`).
     hold_region_journey: AtomicU64,
     hold_region_preview: AtomicU64,
-    /// The box the view drew the item under the pointer in (see `POINTER_ITEM_BOX`).
+    /// Box the view drew the item under the pointer in, `PublishedRegion`-packed (see `POINTER_ITEM_BOX`).
     pointer_item_box: AtomicU64,
-    /// The left button's state and how many presses it has taken, published by the one place in this
-    /// app that reads the buttons (see `PIN_MEDIA_LEFT_DOWN`).
+    /// Left-button state and monotonic press count, published by the hook's one reader of the buttons
+    /// (`src/shell/explorer_hook/input.rs::pinned_mouse_buttons` ->
+    /// `src/ui/preview_window/pin_drag.rs::publish_pin_media_press`; see `PIN_MEDIA_LEFT_DOWN`).
     pin_media_left_down: AtomicBool,
     pin_media_left_presses: AtomicU64,
-    /// The monotonic tick count of the preview loop's last tick, in milliseconds since the machine
-    /// started: a clock both processes can read and no wall-clock adjustment moves (see
-    /// `preview_stall_ms`).
+    /// `GetTickCount64` ms since machine start of the preview loop's last tick, `0` = never ticked: a
+    /// monotonic clock both processes read; no wall-clock step moves it (see `preview_stall_ms`).
     preview_alive_tick_ms: AtomicU64,
     /// Whether a cold pin press is owed a promotion through the synthetic hover it raised (see
-    /// `event_loop`'s `cold_promote_owed`). Published so the hook drops its held-back one-shot hide
-    /// before it runs rather than tearing the hover down before it can promote.
+    /// `COLD_PIN_PROMOTION_OWED`): published by the preview loop's `cold_promote_owed`, read by the
+    /// Explorer hook's held-back one-shot hide so it does not tear the hover down first.
     cold_pin_promotion_owed: AtomicBool,
-    /// The boxes a standing pin's own buttons answer a press in, each packed whole, and `NO_REGION`
-    /// for the ones this pin has no button in (see `pin_button_covers`).
+    /// Hit boxes of a standing pin's own buttons (`publish_pin_buttons`), each `PublishedRegion`-packed
+    /// (`NO_REGION` where this pin has no such button); `pin_button_covers` consults `the_pin_block()`
+    /// only.
     pin_buttons: [AtomicU64; PIN_BUTTONS],
 }
 
-// Safety: every field is an atomic, and nothing here is a reference into this process, which is what
-// makes the same type usable as a section two processes map.
+// SAFETY: every field is an atomic (`Sync`), and nothing here is a reference into this process, which is
+// what makes the same type usable as a section two processes map.
 unsafe impl Sync for ViewerFacts {}
 
 impl ViewerFacts {
-    /// Every fact of a window at rest: no box published, no pin up, nothing counted.
+    /// At-rest block: every counter 0/false, every box `NO_REGION`, `owner` 0.
     const fn new() -> Self {
         Self {
             owner: AtomicU32::new(0),
@@ -279,7 +255,10 @@ impl ViewerFacts {
         }
     }
 
-    /// Zero/reset all mutable fields back to at-rest defaults before exposing a reclaimed slot's PID.
+    /// Reset every mutable field to its `new()` at-rest value (`owner` untouched) and clear this block's
+    /// `wheel_region_blocks` bit (`sync_wheel_region_bit_for`).
+    /// ORDER: runs while `owner` is `CLAIMING_OWNER` (`claim_a_block_with`) or this pid
+    /// (`release_this_block`), before the new owner is stored.
     fn reset(&self) {
         self.text_scroll_delta.store(0, Ordering::Relaxed);
         self.pin_zoom_delta.store(0, Ordering::Relaxed);
@@ -355,7 +334,8 @@ impl ViewerFacts {
         sync_wheel_region_bit_for(self);
     }
 
-    /// Whether any of the wheel regions this block publishes holds a box.
+    /// Whether any wheel region of this block holds a box (`!= NO_REGION`); feeds
+    /// `sync_wheel_region_bit_for` -> `SeamFacts::wheel_region_blocks`.
     fn a_wheel_region_is_published(&self) -> bool {
         [
             &self.pin_volume_region,
@@ -371,137 +351,126 @@ impl ViewerFacts {
     }
 }
 
-/// How many viewers one run may have standing at once, which is how many blocks its section holds:
-/// the tray's own, the viewer serving the hovers, and one per pin detached into a window of its own.
-///
-/// **Sized against the windows a run may leave standing beside the hovers**: `DETACHED_VIEWERS` of them,
-/// each a viewer that keeps the block it claimed for as long as its window stands, plus the tray's block,
-/// plus the serving viewer's, plus two replacements that may be beginning before the notice retiring the
-/// viewer before them is read. A block whose viewer has gone is claimed again by the next one (see
-/// `claim_a_block`), so what this has to hold is the windows a run is standing, not every viewer it ever
-/// began.
+/// Blocks in one run's `SeamFacts::viewers`: `DETACHED_VIEWERS` (cap on detached-window pids,
+/// `DETACHED_VIEWER_PIDS`; each detached window keeps its block while it stands) + tray block + serving
+/// viewer + two viewers possibly beginning before the notice retiring the previous one is read
+/// (`DETACHED_VIEWERS + 4`).
+/// CONTRACT: a block whose viewer has gone is reclaimed by the next `claim_a_block`; the bound is on
+/// standing windows, not on viewers a run ever began.
 const SEAM_VIEWERS: usize = DETACHED_VIEWERS + 4;
 
-/// The facts of a run: the blocks its viewers stand in, and the two things that are the run's own.
+/// One run's shared facts: `viewers` blocks plus the run-scoped rings, counters, switches and flags.
 ///
-/// **Where a window's facts end and the run's begin** is the whole of what this split is. A block holds
-/// what one viewer published about the window it draws and the counts turned at it; what is here holds
-/// the two rings the messages cross on, and the two counts a hook of the tray's keeps for the run rather
-/// than for a window — the pin key's held chords, which are one hand, and the preview shortcut's
-/// presses, which turn one setting.
-///
-/// **The run keeps one block of its own and no window in it.** A block is a place, and the tray stands in
-/// the first of them for the reason every process of a run does: `the_facts` answers with it, and a
-/// process with no block of its own would be answered with a viewer's. What it publishes is never
-/// written there — the tray draws no window, so every fact it owns goes into the block the hovers are
-/// served from (see `the_serving_facts`) or into every block standing (see `note_a_pin_press`).
-///
-/// The section a run opens is one of these, which is what makes a viewer's block the same address in
-/// both processes (see `a_section_of_this_run`).
+/// INVARIANT: `#[repr(C)]` with atomics and `SeamRing`'s claimed cells only, no process-local
+/// references; the section mapped by `a_section_of_this_run` is one `SeamFacts` at the same address in
+/// every process.
+/// CONTRACT: `viewers` holds one block per standing viewer (`SEAM_VIEWERS`). The tray claims block 0
+/// too (a process needs a block for `the_facts()`), but publishes nothing into it: tray-side `Fact`
+/// writes go to the serving viewer's block (`the_serving_facts`) or to every asked block (as
+/// `note_a_pin_press_at` does). Run-scoped fields are reached through `RunFact`/`the_run_facts()`.
 #[repr(C)]
 pub(crate) struct SeamFacts {
     viewers: [ViewerFacts; SEAM_VIEWERS],
-    /// Messages the tray side sends the preview side, and the other way, each with an event of its own
-    /// to wake the reader (see `SeamRing`).
+    /// Message rings (see `SeamRing`): `preview_ring` carries `PreviewMessage` to the preview loop,
+    /// `tray_ring` carries `TrayMessage` to the Explorer hook loop; wakes are `preview_channel_event`
+    /// and `tray_channel_event`.
     preview_ring: SeamRing,
     tray_ring: SeamRing,
-    /// The pin key's main keys that are held, as a bit per chord slot.
+    /// Run-wide bitset of held pin-key chords (one bit per chord slot; bound mouse buttons included).
     ///
-    /// The run's rather than a window's because a hand is one hand: the hook that counts an edge reads
-    /// it twice a message to tell a press from a repeat, and every viewer's band-hold reads the same
-    /// answer (see `PIN_MAIN_DOWN`).
+    /// CONTRACT: set/cleared by `note_key_edge` (`src/shell/key_input.rs`); a press counts only on a
+    /// 0->1 edge (`pin_first_press`), `resync_pin_main_down` clears a release no hook saw; the preview
+    /// side reads `the_pin_key_is_down` (band hold, `A_PRESS_BAND_IS_HELD_FOR`). WHY run-wide: one hand
+    /// across processes (see `PIN_MAIN_DOWN`).
     pin_main_down: AtomicU32,
-    /// Preview-shortcut presses seen over Explorer since the last drain: the setting they turn is the
-    /// run's, so a press is one flip whichever preview loop reads it first (see `TOGGLE_PRESSES`).
+    /// Run-wide count of preview-shortcut (`toggle_key`) presses not yet claimed: counted wherever the
+    /// shortcut is pressed (`src/shell/key_input.rs::{note_toggle_edge, note_toggle_mouse_button}`), so
+    /// one press flips the one setting once whichever preview loop claims it (`TOGGLE_PRESSES`).
     toggle_presses: AtomicU32,
-    /// Wheel notches the run's one wheel hook has seen (see `WHEEL_TICKS`).
+    /// Run-wide count of unclaimed wheel notches counted by the wheel hook (`count_a_wheel_notch`, read
+    /// by `wheel_ticks_seen`); the hook lives in a viewer process or the tray fallback (`WHEEL_TICKS`).
     wheel_ticks: AtomicU64,
-    /// Whether the Explorer hook loop is in its idle backoff wait (see
-    /// `HOOK_IDLE_BACKED_OFF`): the mouse and keyboard hooks clear it and wake the loop
-    /// when an edge arrives while it is set.
+    /// Run-wide flag: the Explorer hook loop is in its idle backoff wait (`HOOK_IDLE_BACKED_OFF`); the
+    /// mouse/keyboard hooks clear it and wake the loop on an edge (`wake_the_hook_if_idle_backed_off`),
+    /// so only the first edge signals.
     hook_idle_backed_off: AtomicBool,
-    /// One bit per block that has a wheel region published (see
-    /// `a_wheel_region_is_published`): a block is cleared on every publish that empties
-    /// its wheel regions and when the block is reset on release or reclaim.
+    /// Bit per `viewers` index whose block publishes any wheel region (`PublishedRegion::publish` ->
+    /// `sync_wheel_region_bit_for`; cleared on `ViewerFacts::reset`); one-load gate in
+    /// `src/shell/wheel_input.rs::wheel_hook_proc` (`a_wheel_region_is_published`).
     wheel_region_blocks: AtomicU32,
-    /// The ticket the next keyboard or mouse action is numbered with (see
-    /// `note_a_keyboard_navigation_action` and `note_a_mouse_action`).
+    /// Monotonic ticket counter for input actions (`fetch_add(1) + 1`, so tickets start at 1):
+    /// `note_a_keyboard_navigation_action`, `note_a_mouse_action`.
     input_action_ticket: AtomicU64,
-    /// The ticket of the last keyboard navigation action over a listing (see
-    /// `note_a_keyboard_navigation_action`).
+    /// Ticket of the last keyboard navigation action over a listing (`note_a_keyboard_navigation_action`).
     last_keyboard_action: AtomicU64,
-    /// The ticket of the last mouse action (see `note_a_mouse_action`).
+    /// Ticket of the last mouse action (`note_a_mouse_action`).
     last_mouse_action: AtomicU64,
-    /// The ticket of the last selection or focus change a listing reported after applying input
-    /// (see `note_a_listing_selection_event`).
+    /// Ticket of the last selection/focus change a listing reported after applying input
+    /// (`note_a_listing_selection_event`); `0` = none yet.
     selection_event_ticket: AtomicU64,
-    /// The monotonic number of the last pin-key press a hook counted (see `PIN_PRESS_SEQ`).
+    /// Monotonic number of the last pin-key press a hook counted, bumped after its snapshot is stored
+    /// (`PIN_PRESS_SEQ`).
     pin_press_seq: AtomicU64,
-    /// The press-time snapshot of the last counted pin-key press (see `note_a_pin_press_at`):
-    /// whether the keyboard moved last, whether a supported listing was in front, the point the
-    /// press was made at, the wheel count when it was counted, and whether any snapshot has been
-    /// written yet.
+    /// Snapshot of the last counted pin-key press, stored (`Release`) before `pin_press_seq` is bumped
+    /// (`note_a_pin_press_at`, read by `pin_press_snapshot`): `keyboard_last` = keyboard moved last,
+    /// `explorer_fg` = a supported listing was in front, `point` = `pack_point`, `wheel_tick` =
+    /// `wheel_ticks_seen()` at the press, `has_snapshot` = whether any press has been counted yet.
     pin_press_keyboard_last: AtomicBool,
     pin_press_explorer_fg: AtomicBool,
     pin_press_point: AtomicU64,
     pin_press_wheel_tick: AtomicU64,
     pin_press_has_snapshot: AtomicBool,
-    /// The ticket of the last pick click the mouse hook counted, the point it landed at, and
-    /// whether it landed outside this app's own windows (see `note_a_click`).
+    /// Fields of the last pick click the mouse hook counted, written before `click_ticket` is bumped
+    /// (`note_a_click`, `src/shell/wheel_input.rs::wheel_hook_proc`): monotonic ticket, `pack_point`
+    /// point, and whether it landed outside this app's own windows.
     click_ticket: AtomicU64,
     click_point: AtomicU64,
     click_outside_ours: AtomicBool,
-    /// The last `PIN_PRESS_SEQ` the Explorer hook answered with the file under the pointer (see
-    /// `PIN_PRESS_ANSWERED_SEQ`).
+    /// Last `PIN_PRESS_SEQ` the Explorer hook answered (`note_pin_press_answered`); a press whose seq is
+    /// above this is requeued by the loop rather than spent on an empty pointer file
+    /// (`requeue_presses`, `PIN_PRESS_ANSWERED_SEQ`).
     pin_press_answered_seq: AtomicU64,
-    /// Whether a browse dialog is a listing the app previews a file in (see
-    /// `BROWSE_DIALOG_PREVIEWS`): the run's rather than a block's, a setting being one setting for
-    /// every window of the run.
+    /// Run-wide preview switch for browse dialogs (default on; `BROWSE_DIALOG_PREVIEWS`); run-scoped
+    /// because a setting covers every window of the run.
     browse_dialog_previews: AtomicBool,
-    /// Whether voidtools Everything's result window is a listing the app previews a file in (see
-    /// `EVERYTHING_PREVIEWS`), for the same reason.
+    /// Run-wide preview switch for voidtools Everything result windows (`EVERYTHING_PREVIEWS`).
     everything_previews: AtomicBool,
-    /// Whether a Q-Dir pane is a listing the app previews a file in (see `Q_DIR_PREVIEWS`), for the same
-    /// reason.
+    /// Run-wide preview switch for Q-Dir panes (`Q_DIR_PREVIEWS`).
     q_dir_previews: AtomicBool,
-    /// Whether a rustyfiles window is a listing the app previews a file in (see
-    /// `RUSTYFILES_PREVIEWS`), for the same reason.
+    /// Run-wide preview switch for rustyfiles windows (`RUSTYFILES_PREVIEWS`).
     rustyfiles_previews: AtomicBool,
-    /// Whether an Arke window is a listing the app previews a file in (see `ARKE_PREVIEWS`), for the
-    /// same reason.
+    /// Run-wide preview switch for Arke windows (`ARKE_PREVIEWS`).
     arke_previews: AtomicBool,
-    /// Whether any other GPUI window is a listing the app previews a file in (see
-    /// `GPUI_APP_PREVIEWS`), for the same reason.
+    /// Run-wide preview switch for other GPUI app windows (default off; `GPUI_APP_PREVIEWS`).
     gpui_app_previews: AtomicBool,
-    /// When the run last saw a hover, preview or pin event, in milliseconds on the machine's
-    /// monotonic tick count: the clock `Engine → Away Timer` counts from (see `app::afk`).
-    ///
-    /// **It is the run's own rather than a window's because the two things it bounds live in
-    /// different processes.** The event that stamps it may be seen in either process, and what
-    /// the clock decides — an engine let go, a cache flushed — is read in either. An `Instant` is
-    /// a process's own and means nothing across that boundary, and the wall clock can be stepped
-    /// by NTP or by hand, so what crosses is `GetTickCount64`'s milliseconds since the machine
-    /// started; `0` means no activity has been recorded yet.
+    /// When the run last saw a hover, preview or pin event: `GetTickCount64` ms since machine start,
+    /// `0` = none recorded yet (answered as present, not away).
+    /// UNIT: milliseconds, machine monotonic tick count (crosses processes; `Instant` is process-local
+    /// and wall clock can step). Setting `Engine → Away Timer`.
+    /// XREF: `src/app/afk.rs::{note_activity, the_run_is_away}`.
     last_activity_tick_ms: AtomicU64,
-    /// Whether a document's own viewer window is on the screen in any viewer of the run (see
-    /// `A_DOCUMENT_VIEWER_IS_UP`).
+    /// Run-wide: a document viewer window is up in some viewer of the run (see `A_DOCUMENT_VIEWER_IS_UP`).
     document_viewer_up: AtomicBool,
-    /// Whether any viewer of the run may have a player process standing (see
-    /// `A_PLAYER_MAY_BE_RUNNING`).
+    /// Run-wide: some viewer of the run may have a player process standing (`A_PLAYER_MAY_BE_RUNNING`).
     player_may_be_running: AtomicBool,
-    /// Monotonic config revision counter bumped on live config publication.
+    /// Monotonic (wrapping) live-config revision counter: starts 0, bumped under the `CONFIG` lock by
+    /// `bump_config_generation` (`src/config/mod.rs::commit_config`, manual-edit watcher); readers
+    /// detect cross-process publishes (`config_generation`).
     config_generation: AtomicU64,
-    /// Set by tray on graceful exit so serving and detached viewers tear down cleanly before job close.
+    /// Set by the tray's `request_shutdown` on graceful exit; preview loops poll `shutdown_requested()`
+    /// and viewer main threads wait on `preview_shutdown_event` (`wait_for_the_viewer_exit`) before the
+    /// job object kills them at tray exit.
     shutdown_requested: AtomicBool,
 }
 
-// Safety: every field is an atomic or a block of them, and the two rings are written through their own
-// claims (see `SeamRing::push`). Nothing here is a reference into this process, which is what makes the
-// same type usable as a section.
+// SAFETY: every field is an atomic or a block of them (`SeamRing` cells are written only through their
+// own claims, `SeamRing::push`); nothing here is a reference into this process, so the same type maps
+// into a shared section.
 unsafe impl Sync for SeamFacts {}
 
 impl SeamFacts {
-    /// Every fact of the run at rest: no block stood in, no pin up, nothing counted.
+    /// At-rest run facts: blocks free, counters 0/false, every box `NO_REGION`; preview switches default
+    /// on except `gpui_app_previews`.
     const fn new() -> Self {
         Self {
             viewers: [const { ViewerFacts::new() }; SEAM_VIEWERS],
@@ -540,7 +509,8 @@ impl SeamFacts {
         }
     }
 
-    /// The block the viewer `pid` stands in, or `None` where no viewer of that pid is standing.
+    /// First block whose `owner` is `pid`; `None` for `pid` 0/`CLAIMING_OWNER` or no match (no liveness
+    /// check here).
     fn facts_of_at(&'static self, pid: u32) -> Option<(usize, &'static ViewerFacts)> {
         if pid == 0 || pid == CLAIMING_OWNER {
             return None;
@@ -552,16 +522,15 @@ impl SeamFacts {
             .find(|(_, block)| block.owner.load(Ordering::Acquire) == pid)
     }
 
-    /// The block the viewer `pid` stands in, or `None` where no viewer of that pid is standing.
+    /// Test-only wrapper over `facts_of_at` returning the block alone.
     #[cfg(test)]
     fn facts_of(&'static self, pid: u32) -> Option<&'static ViewerFacts> {
         self.facts_of_at(pid).map(|(_, block)| block)
     }
 
-    /// The blocks a question about the run's pin is asked of, and the ones a number the run keeps for its
-    /// windows is written into: every block a viewer stands in, or the one block a process publishes into
-    /// where it is a viewer itself, or where nothing is claimed at all and it is a run drawing its own
-    /// previews (see `asked_blocks`).
+    /// Blocks a run-wide question is asked of (see `asked_blocks`): `[Some(own)]` when this process is a
+    /// viewer (`a_viewer`), else every block whose owner is alive, or `[Some(own)]` when no slot has an
+    /// owner at all (single-process run, tests).
     fn blocks(
         &'static self,
         own: &'static ViewerFacts,
@@ -581,18 +550,16 @@ impl SeamFacts {
                 continue;
             }
             any_claimed = true;
-            // **A block whose owner has gone is a viewer that crashed.** Its last published facts stay
-            // in the section — `pin_up` included — because no code in that process ran to withdraw
-            // them. Reading them would keep the pin gate up for the rest of the run (no hovers, no
-            // replacement pin window) and let a dead window's last box answer presses; the next viewer
-            // claims a block and starts at rest (see `claim_a_block`).
+            // GOTCHA: a block whose owner crashed keeps its last facts (`pin_up` included) because
+            // nothing in that process withdrew them; skip it (owner_is_alive) or the stale pin gate,
+            // box and buttons answer for the rest of the run. The next claim resets the block.
             if owner_is_alive(at, owner) {
                 *slot = Some(block);
             }
         }
 
-        // Nothing is claimed at all: this is a run of one process drawing its own previews, and the
-        // block it publishes into is the one every question about the run is asked of (see `the_facts`).
+        // CONTRACT: no slot has an owner -> this process is the run (no section or lone run); ask its
+        // own block (`the_facts`).
         if !any_claimed {
             blocks[0] = Some(own);
         }
@@ -600,12 +567,15 @@ impl SeamFacts {
         blocks
     }
 
-    /// Claim a free or dead-owner block of this run for `pid`, resetting all mutable fields before
-    /// publishing `pid` so concurrent readers never observe stale dead-viewer state.
+    /// Claim a block for `pid`: a free slot first, then a slot whose owner is dead (`is_running`), else
+    /// `None`.
+    /// ORDER: CAS `owner` to `CLAIMING_OWNER` -> `reset()` -> store `pid` (`Release`), so readers never
+    /// see a new pid over stale dead-viewer facts (see `claim_a_block_with`).
     fn claim_a_block(&self, pid: u32) -> Option<usize> {
         self.claim_a_block_with(pid, crate::app::engine_processes::is_running)
     }
 
+    /// `claim_a_block` with injected liveness probe (tests call `claim_a_block_with(pid, |_| false)`).
     fn claim_a_block_with(&self, pid: u32, is_alive: impl Fn(u32) -> bool) -> Option<usize> {
         if pid == 0 || pid == CLAIMING_OWNER {
             return None;
@@ -643,12 +613,11 @@ impl SeamFacts {
         None
     }
 
-    /// Whether a viewer begun now could stand in the run's facts: a block free, or one whose viewer has
-    /// gone (see `claim_a_block`).
-    ///
-    /// Asked before a pin is detached into a window of its own, which is the one road on this side that
-    /// needs a block the run does not already have: the window keeps the block it stands in, and the tray
-    /// begins a viewer for the hovers that one leaves (see `pin_detach::detach_the_pinned_window`).
+    /// Whether a viewer begun now could claim a block: one is free, or one's owner is not alive (see
+    /// `claim_a_block`; `CLAIMING_OWNER` slots are not counted).
+    /// XREF: called by `src/ui/preview_window/pin_detach.rs::detach_the_pinned_window` before a pin
+    /// becomes a window of its own (that window keeps its block; the tray begins another viewer for the
+    /// hovers).
     fn a_block_can_be_had(&self) -> bool {
         self.viewers.iter().any(|block| {
             let owner = block.owner.load(Ordering::Acquire);
@@ -657,7 +626,9 @@ impl SeamFacts {
         })
     }
 
-    /// Whether any claimed block belongs to a live process other than `exclude_pids`.
+    /// Whether any claimed block has an owner outside `exclude_pids` that `is_alive` answers live.
+    /// Callers: `any_live_viewer_other_than` (shutdown wait, `src/main.rs`),
+    /// `has_active_detached_viewer_with` (`src/app/updates.rs::the_app_is_idle_with`).
     fn has_live_viewer_excluding(
         &self,
         exclude_pids: &[u32],
@@ -673,55 +644,53 @@ impl SeamFacts {
     }
 }
 
-/// How many UTF-16 units of a pin's path the facts carry, which is how long a name a pin can be showing
-/// there (see `publish_the_pinned_path`).
+/// UTF-16 code units carried for a pin's path (`pin_path`, `SEAM_TEXT_UNITS`); a longer path publishes as
+/// none (`len == 0`; see `publish_the_pinned_path`).
 const SEAM_PIN_PATH_UNITS: usize = SEAM_TEXT_UNITS;
 
-/// How many UTF-16 units of the file under the pointer the facts carry, which is how long a name a cold
-/// pin can be asked for (see `publish_the_pointer_file`): the same bound a pin's own name is carried under.
+/// UTF-16 code units carried for the file under the pointer (`pointer_path`, `SEAM_TEXT_UNITS`); a longer
+/// path publishes as none (see `publish_the_pointer_file`).
 const SEAM_POINTER_PATH_UNITS: usize = SEAM_TEXT_UNITS;
 
-/// How many messages one direction's ring holds, which is how far a sender may be behind before a
-/// message is dropped rather than kept.
+/// Slots per `SeamRing` (64): how far a sender may be behind before a message is dropped rather than kept.
 const SEAM_RING_SLOTS: usize = 64;
 
-/// How many UTF-16 units of text a slot carries, which is how long a path it can name (see
-/// `SeamMessage`, and `send_preview` for the road a longer one takes: it stays in the process that made
-/// it, where that process reads a channel of its own, and is a message the viewer never hears where it
-/// does not — the tray, which is why the bound is named on the trace rather than left to be guessed).
+/// UTF-16 code units of text (path) one `SeamMessage` slot carries.
+/// CONTRACT: `SeamMessage::with_text` returns `None` past this bound, so the message skips the ring and
+/// falls through `send_preview_here` (delivered only if the sending process has a local preview loop; a
+/// tray-sent long path is lost, traced by `note_a_name_a_slot_could_not_carry`).
 const SEAM_TEXT_UNITS: usize = 512;
 
-/// How many numbers a slot carries, which is as many as the widest variant writes.
+/// `i64` payload slots in a `SeamMessage` (10): the widest variant, `ShowKeyboard`, writes all 10;
+/// `SeamMessage::of` truncates beyond this (round-trip tests guard).
 const SEAM_NUMBERS: usize = 10;
 
-/// How many boxes a standing pin's own buttons can answer a press in: the nine controls a sound's card
-/// carries, and the room a caption's buttons take as one (see `pin_button_covers`).
+/// Pin button hit-box slots per block: `src/text/audio_preview/card.rs::CARD_CONTROL_BOXES` (9) controls
+/// of a sound's card, plus the caption button strip at index `PIN_BUTTONS - 1`
+/// (`src/ui/preview_window.rs::publish_pin_button_boxes`; see `pin_button_covers`).
 pub(crate) const PIN_BUTTONS: usize = 10;
 
-/// One direction's ring of fixed slots: messages claimed in one order and read in that same order.
+/// One direction's fixed-slot message ring, shared across processes
+/// (`SeamFacts::{preview_ring,tray_ring}`).
 ///
-/// It is a ring rather than a queue because it lives in a section two processes share, where nothing may
-/// be allocated and no pointer may be handed across: the slots are the storage, and the two counters say
-/// how far each end has got. **A full ring is a message lost, never a wait.** A sender is a low-level
-/// hook callback as often as it is a tick, and a hook held until the other side read would stop every
-/// wheel message on the desktop with it; so a claim that finds no room drops the message and traces the
-/// loss (see `note_a_lost_message`). A ring this size over a pointer-paced hover is a loss that does not
-/// happen.
-///
-/// The senders of a direction are not always one thread — a hover is sent from a hook as well as from
-/// the pointer's own drag — so a slot is claimed with a compare and swap, and the payload is written
-/// after the claim and before the slot is said to be filled. The reader is one thread per direction: the
-/// preview loop for one, the hook loop for the other.
+/// INVARIANT: `#[repr(C)]`, no pointers or allocation (slots are the storage); `claimed`/`read` are
+/// wrapping monotonic counters (`claimed - read` = slots in use), `filled[slot]` = claim + 1 while
+/// holding a message, 0 while empty.
+/// CONTRACT: a full ring drops the message (returns `false`, traces via `note_a_lost_message`) and never
+/// waits — senders may be low-level hook callbacks, and a hook blocked until the far side read would
+/// stall every mouse message on the desktop. Senders may be several threads, so a slot is CAS-claimed
+/// and the payload is written before `filled` publishes it (Release). One reader per ring in production:
+/// the preview loop for `preview_ring`, the Explorer hook loop for `tray_ring` (`take_tray_messages`).
 #[repr(C)]
 struct SeamRing {
-    /// Slots claimed so far, monotonic: the slot a claim takes is `claimed % SEAM_RING_SLOTS`.
+    /// Slots claimed so far (monotonic, wrapping): a claim takes slot `claimed % SEAM_RING_SLOTS`.
     claimed: AtomicU32,
-    /// Slots read so far, monotonic. `claimed - read` is how full the ring is.
+    /// Slots read so far (monotonic, wrapping): `claimed - read` is the slots in use.
     read: AtomicU32,
-    /// Per slot, one more than the claim that wrote it, or zero while it holds nothing: a reader that
-    /// finds the number it is waiting for knows the payload under it is whole.
+    /// Per slot: one more than the claim that wrote it (`0` = empty). A reader waiting for
+    /// `read.wrapping_add(1)` knows the payload is whole (Acquire).
     filled: [AtomicU32; SEAM_RING_SLOTS],
-    /// The messages themselves, written through a claim rather than through a `&self`.
+    /// The messages themselves, written only through a claimed slot's `UnsafeCell` (never via `&self`).
     slots: [UnsafeCell<SeamMessage>; SEAM_RING_SLOTS],
 }
 
@@ -735,7 +704,8 @@ impl SeamRing {
         }
     }
 
-    /// Put `message` in the next free slot, or answer `false` where the ring was full (see the type).
+    /// Put `message` in the next free slot; `false` where the ring was full (traced via
+    /// `note_a_lost_message`; see `SeamRing`).
     fn push(&self, message: SeamMessage, direction: &str) -> bool {
         let mut claimed = self.claimed.load(Ordering::Relaxed);
         loop {
@@ -757,19 +727,19 @@ impl SeamRing {
         }
 
         let slot = claimed as usize % SEAM_RING_SLOTS;
-        // Safety: the claim above is this sender's own, so no other sender writes this slot until the
-        // ring has been read a whole turn past it, and the reader reads it only once `filled` names it.
+        // SAFETY: the CAS claim above is this sender's alone; no other sender writes this slot until
+        // `read` passes this turn, and the reader reads it only once `filled` names it (Release below).
         unsafe {
             self.slots[slot].get().write(message);
         }
-        // The write is what makes the slot whole: nothing reads it before this names it.
-        // shortcut: after 2^32 messages the claim that fills a slot wraps onto the value a reader reads as
-        // empty; upgrade if one direction of a session ever carries that many.
+        // CONTRACT: the Release store is what makes the payload whole; nothing reads the slot before it.
+        // GOTCHA: after 2^32 claims `claimed.wrapping_add(1)` wraps to 0, the value a reader reads as
+        // empty; upgrade to a wider counter if one direction of a session ever carries that many.
         self.filled[slot].store(claimed.wrapping_add(1), Ordering::Release);
         true
     }
 
-    /// Take the next message, or `None` where there is nothing to read yet.
+    /// Take the next message in claim order, or `None` where the next slot holds nothing yet.
     fn pop(&self) -> Option<SeamMessage> {
         let read = self.read.load(Ordering::Relaxed);
         let slot = read as usize % SEAM_RING_SLOTS;
@@ -777,68 +747,64 @@ impl SeamRing {
             return None;
         }
 
-        // Safety: `filled` names this claim, so the payload under it is whole, and no sender touches the
-        // slot again until the ring has been read a whole turn past it.
+        // SAFETY: `filled` named this claim (Acquire), so the payload is whole and no sender touches the
+        // slot again until the `read` Release store below passes this turn.
         let message = unsafe { self.slots[slot].get().read() };
         self.read.store(read.wrapping_add(1), Ordering::Release);
         Some(message)
     }
 }
 
-/// The facts of a run that has no section: this process's own copy, which is where every test and every
-/// start-up that could not open one publishes.
+/// Process-local run facts, used when no section exists or was opened (`MAPPED_FACTS` null): every test
+/// without a section and any start-up that could not open one.
 static LOCAL_FACTS: SeamFacts = SeamFacts::new();
 
-/// Where a run's facts are once it has opened a section, or null where it has not.
+/// Mapped `SeamFacts` view once this process opened/joined the run's section, else null (see
+/// `the_run_facts`).
 static MAPPED_FACTS: AtomicPtr<SeamFacts> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Which block of this run's facts this process stands in, as its place in `SeamFacts::viewers`, or
-/// `NO_BLOCK` while it has claimed none.
+/// Index in `SeamFacts::viewers` of the block this process claimed, or `NO_BLOCK`; written once by
+/// `claim_a_block`, left set by `release_this_block`.
 static THE_OWN_BLOCK: AtomicUsize = AtomicUsize::new(NO_BLOCK);
 
-/// The one block a run's facts hold on their own is the first: where a block is asked for and none was
-/// claimed, which is every test and every run that draws its own previews (see `THE_OWN_BLOCK`).
+/// `THE_OWN_BLOCK` sentinel: no block claimed; `the_facts` then falls back to `viewers[0]` (tests, a run
+/// without a section, or a claim that failed).
 const NO_BLOCK: usize = usize::MAX;
 
-/// The handle to this run's section, kept open for the life of the process.
+/// Handle of the run's pagefile-backed section (`a_section_of_this_run` / `join_the_seam_section`), kept
+/// open for process lifetime.
 ///
-/// **A view does not keep the name; the handle does.** The section is backed by the pagefile — no file
-/// behind it — and an object of that kind is deleted the moment its last handle is closed, whatever views of
-/// it are still mapped. A run that closed the handle would go on reading and writing the very same pages, so
-/// nothing would look wrong from inside it, while the name every other process is told to open had gone: a
-/// viewer cannot join, draws nothing at all, and a tray that had already made the rings the road publishes a
-/// whole session of hovers into a section no one can reach (see `app::viewer` and `main`).
-///
-/// So it is never closed, and it needs no more than that: the last handle going is the run ending.
+/// INVARIANT: never closed. A view does not keep the section name; the last handle does, even while views
+/// stay mapped. Closing it would leave this process reading the same pages while other processes'
+/// `OpenFileMappingW(the_seam_name)` fails: a viewer cannot join and exits drawing nothing
+/// (`src/main.rs::run_a_viewer`), and the tray's rings become a section no one can reach
+/// (`src/app/viewer.rs::make_sure_a_viewer_is_standing`). The last handle going is the run ending.
 static THE_SECTION_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
-/// The facts this process publishes to and reads from: the block it stands in, of the section where
-/// there is one and of this process's own copy otherwise.
+/// This process's own block: `THE_OWN_BLOCK` of the run facts (`MAPPED_FACTS` section or `LOCAL_FACTS`).
 ///
-/// Written once, at start-up, before the threads that publish are begun; read on every hook callback
-/// and every tick, which is why it is one pointer load and one index and not a lock.
+/// CONTRACT: `MAPPED_FACTS`/`THE_OWN_BLOCK` are written once at start-up before publishing threads start;
+/// each call is one pointer load, one atomic load and one array index, no lock (hook callbacks call it).
 pub(crate) fn the_facts() -> &'static ViewerFacts {
     let run = the_run_facts();
     let own = THE_OWN_BLOCK.load(Ordering::Acquire);
 
     match run.viewers.get(own) {
         Some(block) => block,
-        // Nothing claimed a block and no block is this process's: the run is one process drawing its
-        // own previews, and the first block is the one it stands in.
+        // CONTRACT: `THE_OWN_BLOCK` is `NO_BLOCK` (no section: `LOCAL_FACTS`, tests) or out of range ->
+        // fall back to `viewers[0]`.
         None => &run.viewers[0],
     }
 }
 
-/// The block the hovers of this run are served from: the serving viewer's, and this process's own where
-/// it is the one drawing the previews (see `the_viewer_process`).
+/// Block that `Fact` handles resolve to: the block of `the_viewer_process()` while its owner is alive,
+/// else `the_facts()`.
 ///
-/// **It is the answer to every question about a preview under the pointer**, and the facts a `Fact`
-/// names below are read and written in it: an asker inside a viewer is answered with its own block,
-/// because `the_viewer_process` is that process's own pid where no viewer was noted — so a viewer that
-/// has become a window of its own still draws, wheels and keys its own preview and only stops being
-/// asked what the pointer is on. A serving viewer whose process has died answers nothing here: the run
-/// falls back to its own live block at rest rather than reading the dead viewer's last hover and key
-/// facts (see `owner_is_alive`).
+/// CONTRACT: in a viewer `the_viewer_process()` is its own pid (`THE_VIEWER == 0`), so a viewer (detached
+/// window included) reads and writes its own block; in the tray it is the serving viewer's pid, so
+/// tray-side `Fact` accesses land in the serving viewer's block. A dead serving viewer or none noted
+/// falls back to `the_facts()` (tray's own at-rest block), never a crashed viewer's last facts
+/// (`owner_is_alive`).
 fn the_serving_facts() -> &'static ViewerFacts {
     let run = the_run_facts();
     if let Some((at, block)) = run.facts_of_at(the_viewer_process()) {
@@ -849,25 +815,21 @@ fn the_serving_facts() -> &'static ViewerFacts {
     the_facts()
 }
 
-/// How long a block's owner liveness answer is reused before the process is asked again.
+/// Reuse window in ms for a block owner's cached liveness answer (see `owner_is_alive`).
 const OWNER_ALIVE_FOR_MS: u64 = 500;
 
-/// One cached liveness answer per viewer block, packed: owner pid in the low 32 bits, the answer in
-/// bit 32, and the low 31 bits of the tick it was checked at above that.
+/// One cached liveness answer per viewer block, packed: owner pid bits 0..31, answer bit 32, checked
+/// `tick_millis() & 0x7fff_ffff` bits 33..63 (see `owner_is_alive`).
 static OWNER_ALIVE_CACHE: [AtomicU64; SEAM_VIEWERS] = [const { AtomicU64::new(0) }; SEAM_VIEWERS];
 
-/// Whether the process `owner` that claimed `at` is still running.
+/// Whether the process `owner` that claimed block `at` is still running.
 ///
-/// A viewer that ends normally releases its block at rest; a viewer that crashes leaves its block
-/// claimed with every last fact it published (see `SeamFacts::blocks`). The check is one `OpenProcess`
-/// and `GetExitCodeProcess` into the caller's own stack, no lock and no allocation, so a hook callback
-/// may ask it; this process's own pid is answered without a syscall. A refused open is conservatively
-/// read as alive (see `engine_processes::is_running`).
-///
-/// **The answer is cached per block for `OWNER_ALIVE_FOR_MS`**, because `the_pin_is_up`,
-/// `the_serving_facts` and the rest of the hook's tick ask it several times a second even while the
-/// machine is idle: the cache keeps that to one process query per live block per half second and no
-/// query at all for the rest.
+/// CONTRACT: `0`/`CLAIMING_OWNER` -> false; own pid -> true (no syscall); else cached per block for
+/// `OWNER_ALIVE_FOR_MS` in `OWNER_ALIVE_CACHE`, then `crate::app::engine_processes::is_running` (one
+/// `OpenProcess` + `GetExitCodeProcess`, no lock or allocation; a refused open counts as alive).
+/// WHY cached: `the_pin_is_up`, `the_serving_facts`, `blocks` and the hook tick ask repeatedly; the cache
+/// bounds that to one query per live block per 500 ms. GOTCHA: a crashed viewer's block stays claimed with
+/// its last facts; callers skip it through this check (see `SeamFacts::blocks`).
 fn owner_is_alive(at: usize, owner: u32) -> bool {
     if owner == 0 || owner == CLAIMING_OWNER {
         return false;
@@ -896,53 +858,50 @@ fn owner_is_alive(at: usize, owner: u32) -> bool {
     alive
 }
 
-/// The blocks of this run a question about the pin, or about a key of the pin's, is asked of: every one
-/// standing, or the one block of a process that is itself a viewer.
+/// Blocks a run-wide pin/key question is asked of (`SeamFacts::blocks`): every standing block in the
+/// tray, only this process's own block in a viewer (`this_process_is_a_viewer`).
 ///
-/// **A pin is one window of this run wherever it stands**, so the tray asks every block before it
-/// answers that no pin is up, that no button is under the press or that the foreground is no pin's. A
-/// viewer asks about its own window and no other, which is why it is answered with its own block alone.
-/// A block whose owner has gone is not standing and is skipped (see `owner_is_alive`).
+/// CONTRACT: a pin is one window of this run wherever it stands, so the tray scans every live block
+/// before answering no pin is up / no button is under the press / the foreground is no pin's; a viewer
+/// asks about its own window only. Dead owners are skipped (`owner_is_alive`).
 fn asked_blocks() -> [Option<&'static ViewerFacts>; SEAM_VIEWERS] {
     the_run_facts().blocks(the_facts(), this_process_is_a_viewer())
 }
 
-/// Whether this process is one of the run's viewers rather than the run itself: it joined a section a
-/// tray had opened, rather than opening one (see `join_the_seam_section`).
+/// Whether this process is a viewer rather than the tray: `THE_RUN != 0`, set by `join_the_seam_section`
+/// when joining the tray's section; `asked_blocks` then returns its own block only.
 fn this_process_is_a_viewer() -> bool {
     THE_RUN.load(Ordering::Acquire) != 0
 }
 
-/// The run's facts: the section where this process has opened or joined one, this process's own copy
-/// otherwise.
-///
-/// Written once, at start-up, before the threads that publish are begun; read on every hook callback
-/// and every tick, which is why it is one pointer load and not a lock.
+/// Run facts: the mapped section (`MAPPED_FACTS`) where this process opened or joined one, else
+/// `LOCAL_FACTS`.
+/// CONTRACT: set once at start-up before publishing threads start; one pointer load, no lock (hook
+/// callbacks call it).
 fn the_run_facts() -> &'static SeamFacts {
     let mapped = MAPPED_FACTS.load(Ordering::Acquire);
     if mapped.is_null() {
         return &LOCAL_FACTS;
     }
 
-    // Safety: the pointer is set once, from a view this process mapped and never unmapped, and the
-    // section is a whole `SeamFacts` written through `SeamFacts` and nothing else.
+    // SAFETY: `mapped` was set once from a `SeamFacts` view this process mapped and never unmapped
+    // (`MAPPED_FACTS`), and the section is written only as `SeamFacts`.
     unsafe { &*mapped }
 }
 
-/// Claim a block of this run's facts for this process, and answer it (see `SeamFacts::claim_a_block`).
+/// Claim a block of the run's facts for this process, store its index in `THE_OWN_BLOCK` (Release) and
+/// answer it (see `SeamFacts::claim_a_block`).
 fn claim_a_block() -> Option<&'static ViewerFacts> {
     let at = the_run_facts().claim_a_block(std::process::id())?;
     THE_OWN_BLOCK.store(at, Ordering::Release);
     Some(&the_run_facts().viewers[at])
 }
 
-/// Give this process's block of the run's facts back at rest: a viewer that is ending resets what it
-/// published and clears its owner, so the next viewer claims this block again and no dead block keeps
-/// a stale pin box, key owner or handle standing in `asked_blocks()`.
-///
-/// **The block index is left in `THE_OWN_BLOCK`**: a thread that still touched the facts while the
-/// process ends writes into this at-rest block and not into the run's first block, which is the
-/// fallback for a process with no block of its own.
+/// Give this process's block back at rest: `reset()` (all boxes `NO_REGION`, flags/counts clear, own
+/// `wheel_region_blocks` bit cleared) then `owner = 0`, so the next viewer reclaims it with no stale pin
+/// box, handle or key owner. No-op when `THE_OWN_BLOCK` is unset/out of range or owned by another pid.
+/// CONTRACT: `THE_OWN_BLOCK` keeps the index, so a straggler thread's `the_facts()` still writes this
+/// at-rest block, not `viewers[0]`. Caller: `src/main.rs::run_a_viewer` shutdown.
 pub(crate) fn release_this_block() {
     let at = THE_OWN_BLOCK.load(Ordering::Acquire);
     let Some(block) = the_run_facts().viewers.get(at) else {
@@ -952,17 +911,20 @@ pub(crate) fn release_this_block() {
         return;
     }
 
-    // Reset before releasing, so no viewer claims the slot while its old facts are still in it.
+    // ORDER: reset while this pid still owns the block, then publish owner 0: no viewer can claim the
+    // slot while its old facts are still in it.
     block.reset();
     block.owner.store(0, Ordering::Release);
 }
 
-/// Whether a viewer begun now could stand in the run's facts (see `SeamFacts::a_block_can_be_had`).
+/// Whether a viewer begun now could claim a block (see `SeamFacts::a_block_can_be_had`); caller
+/// `src/ui/preview_window/pin_detach.rs::detach_the_pinned_window`.
 pub(crate) fn a_block_can_be_had() -> bool {
     the_run_facts().a_block_can_be_had()
 }
 
-/// What one of a test's two temporary blocks held before it was stood up.
+/// Snapshot of the `viewers[at]` fields `with_a_stale_block_and_a_live_pin` overwrites, restored by
+/// `TwoBlocksPutBack`.
 #[cfg(test)]
 #[derive(Clone, Copy)]
 struct BlockSnapshot {
@@ -978,7 +940,7 @@ struct BlockSnapshot {
     preview_hover: u32,
 }
 
-/// What a test's two temporary blocks held before it stood them up, put back when the guard goes.
+/// Restores both `BlockSnapshot`s on drop (guard returned by `with_a_stale_block_and_a_live_pin`).
 #[cfg(test)]
 struct TwoBlocksPutBack {
     saved: [BlockSnapshot; 2],
@@ -1030,10 +992,11 @@ impl Drop for TwoBlocksPutBack {
     }
 }
 
-/// Stand two blocks for a test: block 0 is a dead viewer's block with a stale pin box, stale button
-/// and stale bubble/menu handles and no `PIN_UP`; block 1 is the live pin's block with `PIN_UP` set,
-/// its box in `live_box` and nothing else pretending to be a standing window. Both are put back as
-/// they were when the guard goes.
+/// Stand two blocks for a test and restore them when it returns. Block 0: dead viewer's block (owner
+/// `0x00DE_AD01`), `PIN_UP` false, stale `pin_window_box` and `pin_buttons[0]` in `stale_box`, bubble/menu
+/// `0x1B0B`/`0x1A0A`. Block 1: live pin's block (owner = current pid), `PIN_UP` true, `pin_window_box` in
+/// `live_box`, `pin_buttons[0]` = `NO_REGION`, bubble/menu `0x2B0B`/`0x2A0A`.
+/// ORDER: takes `src/ui/preview_window/tests::the_room_to_itself()` then `THE_ONE_SECTION`.
 #[cfg(test)]
 pub(crate) fn with_a_stale_block_and_a_live_pin<R>(
     stale_box: (i32, i32, i32, i32),
@@ -1079,18 +1042,12 @@ pub(crate) fn with_a_stale_block_and_a_live_pin<R>(
     body()
 }
 
-/// Count one press of the pin key, in every block the run has standing: what a press means is each
-/// window's own, so the tray counts it for all of them and only the blocks a viewer stands in (see
-/// `PIN_PRESSES`).
-///
-/// **The press is numbered before it is counted, and the hook's wait is woken.** A cold press with
-/// nothing hovered is answered with the file under the pointer by the hook loop, and the preview loop
-/// waits for that answer before taking the name (see `PIN_PRESS_SEQ` and `PIN_PRESS_ANSWERED_SEQ`):
-/// the number going up first is what makes a drained press one the answer can be compared with, and
-/// the wake is what lets a held-back hook sleep between presses rather than poll for one.
-///
-/// A caller that has the press's own point and foreground answer in hand counts it with
-/// `note_a_pin_press_at`; this one reads the pointer and the foreground here.
+/// Count one pin-key press, reading the cursor (`GetCursorPos`) and the foreground listing here; test
+/// helper (`#[allow(dead_code)]` outside tests) — hooks call `note_a_pin_press_at`.
+/// CONTRACT: delegates to `note_a_pin_press_at(point, foreground)` with
+/// `src/shell/explorer_hook/window_state.rs::is_foreground_explorer()`; a failed cursor read uses
+/// `(0, 0)`.
+/// XREF: `note_a_pin_press_at`, `PIN_PRESSES`, `PIN_PRESS_SEQ`, `PIN_PRESS_ANSWERED_SEQ`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn note_a_pin_press() {
     let mut point = windows::Win32::Foundation::POINT::default();
@@ -1103,15 +1060,16 @@ pub(crate) fn note_a_pin_press() {
     note_a_pin_press_at(point, crate::shell::explorer_hook::is_foreground_explorer());
 }
 
-/// Count one press of the pin key with the snapshot of the moment it was pressed (see
-/// `PIN_PRESS_SEQ` and `PinPressSnapshot`): the keyboard/mouse choice, whether a supported listing
-/// was in front, the point it was pressed at, and the wheel count when it was counted.
+/// Count one pin-key press with the press-time snapshot (`PinPressSnapshot`: keyboard/mouse choice,
+/// supported listing in front, point, wheel count; see `PIN_PRESS_SEQ`).
 ///
-/// **The snapshot is written before the press is numbered, and the number goes up last.** A cold
-/// press is answered a tick later, and a fast scroll or mouse move between the press and that tick
-/// must not flip the choice or swap the row the press named: the reader that sees the new number
-/// sees the snapshot of the press that number belongs to (see `pin_press_snapshot`). The press is
-/// then counted in every standing block and the hook's wait is woken, as `note_a_pin_press` does.
+/// ORDER: store the five snapshot fields (`Release`), bump `PIN_PRESS_SEQ` (`Release`), then
+/// `count_a_pin_press_in(asked_blocks())` (counts `PIN_PRESSES` in every asked block and calls
+/// `wake_the_viewer_of(block)`), then `wake_tray`.
+/// WHY: a cold press is answered a tick later; a fast scroll or mouse move between press and answer
+/// must not flip the snapshot the press named (`pin_press_snapshot` sees it through `PIN_PRESS_SEQ`).
+/// `wake_tray` lets a held-back hook loop, asleep on `wait_for_the_tray`, answer the press on the next
+/// tick rather than after its sleep.
 pub(crate) fn note_a_pin_press_at(point: (i32, i32), explorer_fg: bool) {
     PIN_PRESS_KEYBOARD_LAST.store(keyboard_was_the_last_action(), Ordering::Release);
     PIN_PRESS_EXPLORER_FG.store(explorer_fg, Ordering::Release);
@@ -1123,7 +1081,8 @@ pub(crate) fn note_a_pin_press_at(point: (i32, i32), explorer_fg: bool) {
     wake_tray();
 }
 
-/// The press-time facts one counted pin-key press carries (see `note_a_pin_press_at`).
+/// Press-time facts of one counted pin-key press (`note_a_pin_press_at`, `pin_press_snapshot`);
+/// `has_snapshot` is false before the first press.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct PinPressSnapshot {
     pub(crate) keyboard_last: bool,
@@ -1133,11 +1092,9 @@ pub(crate) struct PinPressSnapshot {
     pub(crate) has_snapshot: bool,
 }
 
-/// The snapshot of the last counted pin-key press (see `note_a_pin_press_at`).
-///
-/// The reader has already loaded `PIN_PRESS_SEQ` with `Acquire` (see `pin_press_seq`), so the
-/// snapshot fields, written before the number went up with `Release`, are the press that number
-/// names.
+/// Snapshot of the last counted pin-key press (see `note_a_pin_press_at`).
+/// ORDER: caller has loaded `PIN_PRESS_SEQ` with `Acquire` (`pin_press_seq`), so the snapshot fields,
+/// stored `Release` before that bump, belong to the press the number names.
 pub(crate) fn pin_press_snapshot() -> PinPressSnapshot {
     PinPressSnapshot {
         keyboard_last: PIN_PRESS_KEYBOARD_LAST.load(Ordering::Acquire),
@@ -1148,44 +1105,45 @@ pub(crate) fn pin_press_snapshot() -> PinPressSnapshot {
     }
 }
 
-/// Note a pick click the mouse hook saw: the point it landed at and whether it landed outside this
-/// app's own windows (see `wheel_input::wheel_hook_proc`).
-///
-/// The point and the side are written before the ticket is bumped, so a reader that sees the new
-/// ticket sees the click they belong to (see `click_ticket`, `click_point` and
-/// `click_outside_ours`).
+/// Note a pick click the mouse hook saw (`src/shell/wheel_input.rs::wheel_hook_proc`): left/right press, or
+/// middle press not bound as the pin key — the point it landed at and whether it landed outside this app's
+/// own windows (detached windows note none).
+/// ORDER: `CLICK_POINT` and `CLICK_OUTSIDE_OURS` stored `Release`, then `CLICK_TICKET` bumped (`Release`);
+/// a reader seeing the new ticket (`click_ticket`) sees that click's `click_point`/`click_outside_ours`.
 pub(crate) fn note_a_click(point: (i32, i32), outside_ours: bool) {
     CLICK_POINT.store(pack_point(point), Ordering::Release);
     CLICK_OUTSIDE_OURS.store(outside_ours, Ordering::Release);
     CLICK_TICKET.fetch_add(1, Ordering::Release);
 }
 
-/// The ticket of the last pick click the mouse hook counted (see `note_a_click`).
+/// Ticket of the last pick click the mouse hook counted (`note_a_click`); monotonic from 0.
 pub(crate) fn click_ticket() -> u64 {
     CLICK_TICKET.load(Ordering::Acquire)
 }
 
-/// The point the last pick click landed at (see `note_a_click`).
+/// Screen point the last pick click landed at, unpacked from `pack_point` (`note_a_click`).
 pub(crate) fn click_point() -> (i32, i32) {
     unpack_point(CLICK_POINT.load(Ordering::Acquire))
 }
 
-/// Whether the last pick click landed outside this app's own windows (see `note_a_click`).
+/// Whether the last pick click landed outside this app's own windows (`note_a_click`).
 pub(crate) fn click_outside_ours() -> bool {
     CLICK_OUTSIDE_OURS.load(Ordering::Acquire)
 }
 
-/// Pack a screen point into one word: the x coordinate in the low half, the y in the high half.
+/// Pack a screen point into one word: `x as u32` in bits 0..31, `y as u32` in bits 32..63 (sign round-trips
+/// through `i32`).
 fn pack_point(point: (i32, i32)) -> u64 {
     (point.0 as u32 as u64) | ((point.1 as u32 as u64) << 32)
 }
 
-/// The point `packed` holds (see `pack_point`).
+/// Unpack a `pack_point` word into signed screen coordinates.
 fn unpack_point(packed: u64) -> (i32, i32) {
     ((packed as u32) as i32, ((packed >> 32) as u32) as i32)
 }
 
-/// Count one press of the pin key in `blocks` (see `note_a_pin_press`).
+/// Count one press of the pin key in every block of `blocks`: `PIN_PRESSES.fetch_add(1, AcqRel)` and
+/// `wake_the_viewer_of(block)` (see `note_a_pin_press_at`).
 fn count_a_pin_press_in(blocks: [Option<&'static ViewerFacts>; SEAM_VIEWERS]) {
     for block in blocks.iter().flatten() {
         PIN_PRESSES.in_block(block).fetch_add(1, Ordering::AcqRel);
@@ -1193,13 +1151,14 @@ fn count_a_pin_press_in(blocks: [Option<&'static ViewerFacts>; SEAM_VIEWERS]) {
     }
 }
 
-/// Ask the pin to come down, in every block the run has standing: the pin is one window of the run's
-/// wherever it stands, and only the viewer holding it acts on this (see `PIN_END_REQUESTED`).
+/// Ask the pin to come down in every asked block (`PIN_END_REQUESTED.store(true)`); the preview loop
+/// swaps the flag and ends the pin via `end_pin_state(Reason::Asked)` unless detached (see
+/// `PIN_END_REQUESTED`). Caller: `src/ui/preview_window/requests.rs::request_pin_end`.
 pub(crate) fn ask_the_pin_to_come_down() {
     ask_the_pin_to_come_down_in(asked_blocks());
 }
 
-/// Ask the pin to come down in `blocks` (see `ask_the_pin_to_come_down`).
+/// Write `PIN_END_REQUESTED` into each block of `blocks` (see `ask_the_pin_to_come_down`).
 fn ask_the_pin_to_come_down_in(blocks: [Option<&'static ViewerFacts>; SEAM_VIEWERS]) {
     for block in blocks.iter().flatten() {
         PIN_END_REQUESTED
@@ -1208,8 +1167,8 @@ fn ask_the_pin_to_come_down_in(blocks: [Option<&'static ViewerFacts>; SEAM_VIEWE
     }
 }
 
-/// Ask the pin's menu to come down, in every block the run has standing (see
-/// `PIN_MENU_DISMISS_REQUESTED`).
+/// Ask the pin's menu to come down in every asked block (`PIN_MENU_DISMISS_REQUESTED.store(true)`; see
+/// there). Caller: `src/ui/preview_window/requests.rs::request_pin_menu_dismiss`.
 pub(crate) fn ask_the_pin_menu_to_come_down() {
     for block in asked_blocks().iter().flatten() {
         PIN_MENU_DISMISS_REQUESTED
@@ -1218,29 +1177,27 @@ pub(crate) fn ask_the_pin_menu_to_come_down() {
     }
 }
 
-/// A standing pin was asked to be taken up again on `path` through a hover of it, starting
-/// in the document mode `full` says — a document pin switching between Chromium's viewer and
-/// the single page this app draws itself, from its own menu, for that pin alone and with the
-/// setting it started from left standing (see `pin_bubble::switch_document_mode`).
+/// Process-local ask for a standing document pin to be re-taken-up through a hover of its file in the
+/// other document mode (`bool` = `full`): `Some((path, full))`.
 ///
-/// **This process's own slot rather than a block in the shared facts**: the ask is made by the
-/// pin's own window, which stands in the process that draws it, and the loop that answers it is
-/// that same process's — a path is also more than a fact's fixed room carries, and no other
-/// process has a use for the file. The loop takes it on its next tick and ends the pin through
-/// the same road its own close button takes, then promotes the hover it raises for the file
-/// back into a pin (see `take_the_repin_ask` in the preview loop).
+/// CONTRACT: written by `ask_for_a_repin` from `src/ui/preview_window/pin_bubble.rs::switch_document_mode`
+/// (document mode menu row / caption `FullMode`), overwriting any earlier ask; taken once by the preview
+/// loop's next tick (`take_the_repin_ask`, `src/ui/preview_window/event_loop.rs`), which acts only while
+/// that pin is up on `path`: ends it (`end_pin_state(Reason::Asked)`), raises a synthetic hover of the
+/// file and promotes it back to a pin in mode `full`.
+/// WHY process-local slot, not a block fact: asker (pin window, detached window included) and answering
+/// loop are the same process; a path exceeds `SEAM_TEXT_UNITS` and no other process uses it.
 static PIN_REPIN_ASKED: Lazy<Mutex<Option<(PathBuf, bool)>>> = Lazy::new(|| Mutex::new(None));
 
-/// Ask for the standing pin on `path` to be taken up again through its hover, starting in the
-/// document mode `full` (see `PIN_REPIN_ASKED`).
+/// Store a repin ask for `path` in document mode `full` (overwrites any earlier; ignored if the mutex is
+/// poisoned; see `PIN_REPIN_ASKED`).
 pub(crate) fn ask_for_a_repin(path: PathBuf, full: bool) {
     if let Ok(mut asked) = PIN_REPIN_ASKED.lock() {
         *asked = Some((path, full));
     }
 }
 
-/// The file a standing pin was asked to be taken up again on, and the document mode its
-/// take-up starts in, cleared on read (see `PIN_REPIN_ASKED`).
+/// Take the pending repin ask (cleared on read; `None` if none or poisoned; see `PIN_REPIN_ASKED`).
 pub(crate) fn take_the_repin_ask() -> Option<(PathBuf, bool)> {
     PIN_REPIN_ASKED
         .lock()
@@ -1248,23 +1205,18 @@ pub(crate) fn take_the_repin_ask() -> Option<(PathBuf, bool)> {
         .and_then(|mut asked| asked.take())
 }
 
-/// Open the shared section this run's facts live in, and publish into that from here on.
+/// Create and map the shared section this run's facts live in (`a_section_of_this_run`), publish into it
+/// from here on and claim the tray's block; `false` leaves `MAPPED_FACTS` null (`LOCAL_FACTS`).
 ///
-/// **The section is named for this run, pid and all** (see `the_seam_name`), so a second run opens one of
-/// its own rather than reading this one's hovers, and nothing is torn down when it ends: the section goes
-/// with the last view of it.
-///
-/// Called once, at start-up, before the threads that publish are begun. It answers whether a section was
-/// had: a run without one has nothing a second process could read, and is therefore a run that draws its
-/// own previews (`main` is where that is decided). Nothing else here is a condition for a run to work — a
-/// section that could not be made leaves `the_facts` on this process's own copy, which is what every test
-/// and every run before the split used.
+/// CONTRACT: the section name carries this run's pid (`the_seam_name`), so a second run creates its own;
+/// the object lives until its last handle closes (`THE_SECTION_HANDLE`). Called once at start-up before
+/// publishing threads start; `src/main.rs` turns `false` into a single-process run that draws its own
+/// previews (`the_seam_is_open` -> `src/app/viewer.rs::begin_the_viewer`).
 pub(crate) fn open_the_seam_section() -> bool {
-    // The two events the messages are announced on exist before the viewer does, so neither side ever
-    // makes one the other has already waited on: a named event is one object whichever process asked for
-    // it first, and all that matters is that it exists before the first send signals it. The readiness
-    // event is not one of them: it is named for the viewer that sets it, and is made by whichever side
-    // asks for it first (see `preview_ready_event`).
+    // ORDER: the three named events (preview channel, tray channel, config) exist before any viewer can
+    // signal or wait on them: a named event is one object whichever process creates it first, so only
+    // its existence before the first signal matters. The readiness event is per-viewer (`-up-<viewer>`)
+    // and created by whichever side asks first (see `preview_ready_event`).
     let _ = preview_channel_event();
     let _ = tray_channel_event();
     let _ = config_changed_event();
@@ -1273,26 +1225,23 @@ pub(crate) fn open_the_seam_section() -> bool {
         return false;
     };
     MAPPED_FACTS.store(facts, Ordering::Release);
-    // A run with a section stands in a block of it, and this is the first block claimed there: the one
-    // the tray stands in until a viewer of its own claims the next (see `claim_a_block`).
+    // The tray claims block 0 of its own section; the serving viewer claims the next (`claim_a_block`).
     let _ = claim_a_block();
     true
 }
 
-/// Join the section the tray app opened, and publish into that from here on.
+/// Join the section the tray opened (named for the tray pid passed as `--viewer <tray_pid>`,
+/// `src/app/detach.rs::parse`) and publish into it from here on.
 ///
-/// **A viewer never makes one.** The name carries the tray's pid, which is the one thing a viewer is told
-/// on its command line (see `the_seam_name`), and a section made here instead of mapped would be a second
-/// copy of the facts with nothing publishing into it: two sides reading boxes that were never written.
-/// Answers whether the tray's section was found; a viewer that cannot find one has nothing to read and
-/// nothing to be told, and stops rather than standing as a process that draws nothing.
-///
-/// Called once, at the start of a viewer, before any thread of it that publishes is begun.
+/// CONTRACT: a viewer never creates a section; `OpenFileMappingW` failure (and a failed `MapViewOfFile`
+/// or block claim) answers `false`, and `src/main.rs::run_a_viewer` returns without drawing anything.
+/// Called once at viewer start, before any publishing thread is begun. Records `tray` in `THE_RUN` first,
+/// so `the_seam_name` names the tray's objects and `this_process_is_a_viewer()` is true.
 pub(crate) fn join_the_seam_section(tray: u32) -> bool {
     THE_RUN.store(tray, Ordering::Release);
-    // The events beside the section: asked for here so that a send which finds nobody waiting yet is still
-    // a signal on the object the other side will read. The readiness event is this process's own and is
-    // made where it is set (see `preview_ready_event` and `note_the_preview_loop_is_up`).
+    // ORDER: open the three named events before any send can signal them (same objects as the tray's,
+    // whichever process creates first). The readiness event is this process's own, created where set
+    // (`preview_ready_event`, `note_the_preview_loop_is_up`).
     let _ = preview_channel_event();
     let _ = tray_channel_event();
     let _ = config_changed_event();
@@ -1300,48 +1249,51 @@ pub(crate) fn join_the_seam_section(tray: u32) -> bool {
     let name = the_seam_name("");
     let size = size_of::<SeamFacts>();
 
-    // Safety: opening by name a section this run's own tray made, for read and write. Nothing is created
-    // here, and a name nothing holds is answered as an error rather than as an empty section.
+    // SAFETY: opens by name the section this run's own tray created, read/write; `name` is a live
+    // NUL-terminated UTF-16 buffer (`the_seam_name`). Creates nothing: a name nothing holds fails.
     let Ok(mapped) =
         (unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(name.as_ptr())) })
     else {
         return false;
     };
 
-    // Safety: a whole view of the section the handle names.
+    // SAFETY: whole view of the run section handle `mapped` names; nothing is dereferenced here.
     let view = unsafe { MapViewOfFile(mapped, FILE_MAP_ALL_ACCESS, 0, 0, size) };
-    // The handle is kept rather than closed, for the reason the creator keeps its own (see
-    // `THE_SECTION_HANDLE`).
+    // INVARIANT: handle kept open for process lifetime, not closed after mapping: the view does
+    // not keep the section name alive, the handle does (see `THE_SECTION_HANDLE`).
     THE_SECTION_HANDLE.store(mapped.0 as isize, Ordering::Release);
     if view.Value.is_null() {
         return false;
     }
 
     MAPPED_FACTS.store(view.Value.cast::<SeamFacts>(), Ordering::Release);
-    // The block this viewer draws in, claimed before any thread of it that publishes is begun: a block
-    // another viewer of the run already stands in is not one this one may write (see `claim_a_block`).
+    // INVARIANT: block claimed before any publishing thread of this viewer starts; a block with
+    // another live viewer as owner must never be written (see `claim_a_block`,
+    // `SeamFacts::claim_a_block`).
     if claim_a_block().is_some() {
         return true;
     }
 
-    // Said out loud rather than only answered: a viewer that stops here draws nothing at all, and a run
-    // whose blocks are all stood in has no room for the previews it keeps asking for.
+    // WHY trace: a viewer that stops here draws nothing; a run whose blocks are all owned cannot
+    // hold another viewer's previews.
     eprintln!("seam: every block of the run's facts is stood in; this viewer stops");
     false
 }
 
-/// This run's section, mapped and written with the at-rest facts, or `None` where there is none to be had.
+/// Map this run's pagefile-backed section (`the_seam_name("")`) and initialize it with
+/// `SeamFacts::new()`, or `None` if creation/mapping fails.
 ///
-/// What it holds is one `SeamFacts`, atoms and two rings, so a viewer built with this run agrees about
-/// where a field starts and reads a fact in one load. The creator writes the at-rest facts into it before
-/// anything is told where it is, which is what makes a box that was never published read as no box rather
-/// than as one at the origin.
+/// CONTRACT: returns the mapped whole `SeamFacts` (atoms, two rings, viewer blocks with owner 0).
+/// `#[repr(C)]` layout is shared by every process of the run; atomics and ring claims let readers
+/// see whole values without locks. `SeamFacts::new()` writes `NO_REGION` for every box, so a box
+/// that was never published reads as no box rather than as one at the origin.
 fn a_section_of_this_run() -> Option<*mut SeamFacts> {
     let name = the_seam_name("");
     let size = size_of::<SeamFacts>();
 
-    // Safety: a section backed by the pagefile, named for this run and sized to one `SeamFacts`; no
-    // security descriptor, which is this user's own access, and no handle of an existing file.
+    // SAFETY: pagefile-backed section (`INVALID_HANDLE_VALUE`), named by this run's NUL-terminated
+    // UTF-16 `name` (`the_seam_name`), sized to one `SeamFacts`, default security descriptor, no
+    // existing file handle; write access is this user's own.
     let Ok(mapping) = (unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -1355,22 +1307,23 @@ fn a_section_of_this_run() -> Option<*mut SeamFacts> {
         return None;
     };
 
-    // Safety: a whole view of the section just made, mapped read and write for this process.
+    // SAFETY: whole view of the section handle just created, mapped read/write for this process.
     let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size) };
-    // **The handle is kept rather than closed, and the name goes with it** (see `THE_SECTION_HANDLE`).
+    // INVARIANT: section handle kept open for process lifetime; the name disappears when the last
+    // handle closes even while views remain mapped (see `THE_SECTION_HANDLE`).
     THE_SECTION_HANDLE.store(mapping.0 as isize, Ordering::Release);
     if view.Value.is_null() {
         return None;
     }
 
     let facts = view.Value.cast::<SeamFacts>();
-    // Safety: the view is the whole of a `SeamFacts`, freshly mapped, and nothing else has been told
-    // where it is yet, so writing the at-rest facts into it cannot race a reader.
-    //
-    // shortcut: the section exists the moment it is made and the facts are written a call later, so a
-    // reader that found the name in that window would read zeroes; nothing does, because this runs before
-    // any thread of this process is begun. Upgrade to a section nothing may name until it is written if a
-    // second process ever opens one while the first is still starting.
+    // SAFETY: fresh view of one whole `SeamFacts`; initialization runs before any viewer is
+    // spawned (tests serialize on `THE_ONE_SECTION`), so writing the at-rest value cannot race a
+    // reader.
+    // shortcut: the section is nameable from `CreateFileMappingW`, one call before `facts.write`;
+    // an opener in that window would read zeroes. Safe today: `open_the_seam_section` runs before
+    // any viewer is spawned, and tests serialize on `THE_ONE_SECTION`. Upgrade to a name-less-until-
+    // written section if a second process may open while the creator is still starting.
     unsafe {
         facts.write(SeamFacts::new());
     }
@@ -1378,20 +1331,17 @@ fn a_section_of_this_run() -> Option<*mut SeamFacts> {
     Some(facts)
 }
 
-/// One published fact, named rather than kept: which field of a block it is, asked of the block the
-/// hovers are served from (see `ViewerFacts` and `the_serving_facts`).
+/// A published `ViewerFacts` field, named by a projection fn instead of duplicated per block.
 ///
-/// It is a function from a block to a field, so a handle cannot name a field that is not there and
-/// cannot name one of another type — the compiler checks both, and there is no index to be got wrong at
-/// run time. What the indirection costs is one cached load and one predicted call, which is what a hook
-/// callback can afford: the atomics themselves are the atomics they were, and a handle is used exactly
-/// as the static it replaced was, by dereferencing to it.
-///
-/// **Which block a handle answers with is the whole of what a fact is about.** A handle reads and writes
-/// the block the hovers are served from, which is the asker's own block inside a viewer (see
-/// `the_serving_facts`); the facts a caller needs of *any* window of the run — a pin, wherever it
-/// stands — are asked of `asked_blocks` instead, and the ones a hook asks of one particular window are
-/// read through `in_block`.
+/// CONTRACT: `Deref` resolves `the_serving_facts()` (this process's block in a viewer; the serving
+/// viewer's block in the tray, falling back to `the_facts()` when none is alive) then calls the
+/// projection. `in_block` reads an explicit block. Cost is that resolution (pointer/index plus
+/// cached owner liveness) and one indirect call; safe from hook callbacks.
+/// GOTCHA: which block a handle answers with is its meaning: `Fact` is the serving block, while
+/// facts about any window of the run (a pin wherever it stands) are asked of `asked_blocks`, or of
+/// a block found by `PublishedRegion::the_block_over` / `the_pin_of_the_window`. Target type is
+/// checked by the compiler (no runtime index to get wrong); a handle is used as the static it
+/// replaced was, by dereferencing to it.
 pub(crate) struct Fact<T: 'static> {
     home: fn(&'static ViewerFacts) -> &'static T,
 }
@@ -1401,9 +1351,10 @@ impl<T: 'static> Fact<T> {
         Self { home }
     }
 
-    /// This field of the block `block` is, for a caller that has settled which window's fact it means —
-    /// a notch's, turned in a box one viewer published, or a key's, whose caret one viewer holds (see
-    /// `PublishedRegion::the_block_over` and `the_pin_of_the_window`).
+    /// Project this field from an explicit `block` (not the serving block) when the caller has
+    /// settled which window's fact it means; e.g. a notch over a box from
+    /// `PublishedRegion::the_block_over`, or a pin key command for the block from
+    /// `the_pin_of_the_window`.
     pub(crate) fn in_block(&self, block: &'static ViewerFacts) -> &'static T {
         (self.home)(block)
     }
@@ -1417,12 +1368,11 @@ impl<T: 'static> Deref for Fact<T> {
     }
 }
 
-/// One fact of the run's own rather than of a window's, named rather than kept: which field of `SeamFacts`
-/// it is (see `ViewerFacts` for why a field is named at all).
+/// A run-level `SeamFacts` field (not per-window), named by a projection fn.
 ///
-/// It is a type of its own rather than a `Fact` because what it names is not in a block: a count here is
-/// kept once for the run, and a handle that could name a field of either would be a handle whose reader
-/// cannot tell which window's answer it is about to be given.
+/// WHY distinct from `Fact`: `Deref` always reads `the_run_facts()` (mapped section if any, else
+/// `LOCAL_FACTS`); one handle type over both structs could not tell a reader whose window's fact
+/// it addresses.
 pub(crate) struct RunFact<T: 'static> {
     home: fn(&'static SeamFacts) -> &'static T,
 }
@@ -1443,233 +1393,341 @@ impl<T: 'static> Deref for RunFact<T> {
 
 #[derive(Clone)]
 pub(crate) enum PreviewMessage {
-    /// A preview of the file the pointer hovers, opened from the cursor it was
-    /// hovered at.
+    /// Hover of the file under the pointer; opened from cursor point `(x, y)`.
     ///
-    /// The region that comes with it is what the `Avoid` setting measured off the
-    /// hovered item — its name, and the columns beside it at `Avoid Details` — which
-    /// the placement is kept off at either way of avoiding, and whether that region is
-    /// a column of the item's view, which decides *how* a placement is kept off it: a
-    /// column is stepped off to one of its sides, an item's own text in whichever
-    /// direction asks the least. See `AvoidRegion` and `avoiding_text`. It is `None`
-    /// when the setting is off, when the view reported no text for the item, or when
-    /// the walk found no item at the cursor.
+    /// CONTRACT: `Option<AvoidRegion>` is measured by the hook off the hovered item
+    /// (`src/shell/explorer_hook/views.rs::HoveredItem::avoid_box` via
+    /// `src/shell/explorer_hook/shell_views.rs::avoid_box_under_cursor`): `AvoidMode::Off` ->
+    /// `None`; `Filename` -> drawn-name box (cut to drawn width); `FilenameColumn` -> name column
+    /// box; `Details` -> all text pieces the item draws (`ItemText::all`); falls back to item
+    /// bounds when the view reports no text. Also `None` when no item is resolved at the cursor,
+    /// or a loop-synthesized hover (cold-pin promotion / repin) passes `None`.
+    /// GOTCHA: `column` is true only for a column mode in a view drawing columns; a column is
+    /// cleared only by its two side steps (over/under only if no side room), item text by the
+    /// nearest of four ways (mouse hovers prefer a way keeping the pointer off it), resizing into
+    /// the roomiest way if all fail (see `src/ui/preview_window/pointer.rs::AvoidRegion`,
+    /// `src/ui/preview_window/layout.rs::avoiding_text`).
     Show(PathBuf, i32, i32, Option<AvoidRegion>),
-    /// A preview of the focused item, whose box comes with it, and the region the
-    /// `Avoid` setting keeps it off — the item's own text, or the name alone, or the
-    /// column the name sits in, depending on the way the setting is on. That region is
-    /// where its preview is placed from as well as what it is kept off, the way a
-    /// hovered item's is, for an item that draws its text as a row of its view: the
-    /// last field says whether it does, read off the item's own text by the hook (see
-    /// `explorer_hook::ItemText`). See `compute_keyboard_layout`.
+    /// Keyboard hover of the focused item: item box `(left, top, right, bottom)` on screen, avoid
+    /// region, and `columns` (`src/shell/explorer_hook/views.rs::HoveredItem::draws_columns` from
+    /// `ItemText::columns`: the view writes columns beside the name, e.g. a `Details`/`Content` row).
+    ///
+    /// CONTRACT: `avoid` is always `Some` from the hook
+    /// (`src/shell/explorer_hook/views.rs::HoveredItem::keyboard_avoid_box`): `AvoidMode::Off` is
+    /// read as `Filename`; falls back to item bounds when the view reports no text.
+    /// `columns && width >= 4 * height` makes
+    /// `src/ui/preview_window/layout.rs::compute_keyboard_layout` treat the item as a row and anchor
+    /// the preview past `avoid.right` (else on the item box/middle). Avoidance runs `avoiding_text`
+    /// with the region as item text, never as a view column.
     ShowKeyboard(PathBuf, i32, i32, i32, i32, Option<ScreenRegion>, bool),
     Hide,
     Refresh,
-    /// A preview type was switched on or off. Only a preview whose own kind is
-    /// now off is rebuilt, and it is rebuilt from the hover it came from, so it
-    /// goes away on the spot rather than at the next pointer move.
+    /// Preview type gates changed (`PreviewType` switched or reset); handled on the preview loop.
+    ///
+    /// CONTRACT: hover — with no newer message in hand, if its current kind is disabled (or the
+    /// engine kind of the shown path is disabled), the current `Show` is replayed so layout drops
+    /// it; other kinds untouched. Pin —
+    /// if its kind or engine kind is disabled, ends the pin (`Reason::SwitchedOff`) because there
+    /// is no hover to replay from. Sent by `src/ui/preview_window/requests.rs::refresh_preview_types`.
     RefreshTypes,
-    /// A switch that ends the engines behind a kind of preview has been turned off, in the
-    /// tray's `Preview Types` submenu or by the engine choice moving to LibreOffice.
+    /// Office preview kind or engine choice switched away: ask the preview process to end its
+    /// Office engines.
     ///
-    /// The processes are the viewer's: it started them, they are its children, and only it can
-    /// end them. The tray asks rather than reaching into a process that has no engine in it (see
-    /// `office_render::stop_engines`).
+    /// CONTRACT: handled by `src/engines/office_render/worker.rs::stop_engines` on the preview
+    /// loop (refuses in-flight/queued whole requests, ends owned Office app processes, wakes
+    /// worker). Only the viewer can end them (its children). GOTCHA: Office engines only; the
+    /// browser engine reads its gate directly and is not messaged here. Sent by
+    /// `src/shell/tray/commands/toggles.rs::toggle_preview_type` (`Document` off),
+    /// `src/shell/tray/commands/setters.rs::{reset_settings_from_tray, set_office_engine,`
+    /// `set_office_engine_path, set_artcraft_engine_path}` when Office choice leaves Microsoft
+    /// Office or moves path.
     StopEngines,
-    /// The page the browser engine is drawing has been switched off — the `Render HTML` row, or
-    /// the `Text` kind that page rides — and comes down with the switch it was asked for by.
+    /// `Render HTML` row or `Text` kind switched off: take down the hover's browser-engine page.
     ///
-    /// Only the viewer can take it down: the page is a window of its engine, and whether it is a
-    /// hover's page or a pin's is a question about what is on its screen (see `hide_html_page`).
+    /// CONTRACT: handled by `src/ui/preview_window/requests.rs::hide_html_page` ->
+    /// `src/engines/webview_preview/pages.rs::hide_html_preview`; no-op while a pin is up (pin
+    /// previews are left standing; only the `Text` kind gate ends one via `RefreshTypes`). Sent by
+    /// `src/shell/tray/commands/toggles.rs::{toggle_render_html, toggle_preview_type}` through
+    /// `src/ui/preview_window/requests.rs::refresh_render_html`.
     HideHtmlPage,
-    /// A disk or memory budget for what previews leave behind has been made smaller, and what is
-    /// over the new one goes now rather than at the next render that happens to pass through a
-    /// cache.
+    /// A cache budget was lowered: trim caches now in the preview process rather than on next use.
     ///
-    /// The folders are the machine's, but what may not be given up is not: a page a hover is
-    /// waiting for is held by the viewer, and a trim that ran in the tray would see no page held
-    /// at all and give up the very one on its way (see `document_cache::trim_now`).
+    /// CONTRACT: handled by `src/ui/preview_window/requests.rs::trim_caches` on the preview loop:
+    /// trims document/image/others caches, releases idle surfaces, and trims working set when
+    /// idle caches clear (each cache reads its own budget). WHY on the loop: caches and the page a
+    /// hover is waiting for belong to the viewer; a trim in the tray would not see the held page.
+    /// Sent by image/document/image-disk/others cache setters in
+    /// `src/shell/tray/commands/setters.rs`.
     TrimCaches,
-    /// Nothing is hovered and no pin is up: a player that outlived the hover it was started for
-    /// is ended, which is a question only the process that spawned it can answer — the pid is
-    /// that process's own record (see `ffplay_window::kill_stray_video_process`).
-    KillStrayPlayer,
-    /// The pin key was pressed while a preview was on screen: what is up becomes a
-    /// window of its own — captioned, movable, always on top — and the hover machinery
-    /// stays quiet behind it until it is closed. The rect is the box the preview is
-    /// already in, so nothing about the picture moves when it is pinned.
+    /// Nothing hovered and no pin up: kill a player process that outlived its hover.
     ///
-    /// The same message installs the file a pin that is up is shown next, and `arriving` says
-    /// which of the two it is: the take-up out of a hover is the pin *arriving*, and it comes
-    /// with no pin standing because that is what arriving is, while a file stepping onto a pin
-    /// that is up is one the pin can have ended before the install landed — the watchdog ends a
-    /// pin from a thread of its own (see `pin_lifecycle::the_pin_takes_the_file_up`).
+    /// CONTRACT: only the spawning process knows `VIDEO_PID`, so the hook asks
+    /// (`src/shell/explorer_hook/main_loop.rs`) and the loop kills only when no preview, load,
+    /// player start, pin, or pin take-up is in flight (`a_stray_player_may_be_killed`); calls
+    /// `src/ui/preview_window/ffplay_window.rs::kill_stray_video_process` (verifies image name
+    /// before ending mpv/ffplay). GOTCHA: the hook sweep is gated on `!the_pin_is_up()`; the
+    /// loop's guards spare a pin's player.
+    KillStrayPlayer,
+    /// Pin key take-up from a hover (`arriving: true`) or a new file swapping onto a standing
+    /// pin (`arriving: false`).
+    ///
+    /// CONTRACT: converts the current preview into a pin window (caption, movable; topmost per
+    /// `pin_always_on_top`) or updates it. `rect` is the hover's box when arriving (picture does
+    /// not move) and the pin's existing box fitted to the new file on a swap. While pinned, hover
+    /// `Show`/`ShowKeyboard` are dropped (`src/ui/preview_window/media_types.rs::hover_is_shown`).
+    /// GOTCHA: `arriving: true` is the pin key's own request
+    /// (`src/ui/preview_window/pin_lifecycle.rs::pin_what_is_on_screen`) and comes with no pin
+    /// standing; `arriving: false` comes from `src/ui/preview_window/pin_install.rs::install_pinned_media`
+    /// swap and is refused if the pin ended before install
+    /// (`src/ui/preview_window/pin_lifecycle.rs::the_pin_takes_the_file_up(arriving) == arriving || pinned()`;
+    /// watchdog ends a hung pin from its own thread).
     Pin {
         path: PathBuf,
         rect: ScreenRegion,
         arriving: bool,
     },
-    /// The pin key was pressed with no preview on screen to take up: the Explorer hook named the file under
-    /// the pointer, and the pin comes up cold on it.
+    /// Pin key pressed with no preview on screen to take up: cold-pin fallback builds a pin from
+    /// the pointer file alone.
     ///
-    /// **It is not a hover, and it is not a pick of the listing's.** `preview_enabled` off is a run with no
-    /// hovers at all, and the pin key in one is the user naming a file: the pin is measured and built here
-    /// from nothing, where every other take-up is built from a preview that is already on screen (see
-    /// `PreviewMessage::Pin` and `take_up_a_cold_pin`). The box is measured beside the hand as the loop reads
-    /// it, which is the reading every placement is made at.
+    /// CONTRACT: path originates from the Explorer hook's published pointer file
+    /// (`take_the_pointer_file` via
+    /// `src/ui/preview_window/pin_install.rs::take_the_cold_pins_file`); box is measured at the
+    /// cursor as the loop reads it; `src/ui/preview_window/pin_install.rs::take_up_a_cold_pin`
+    /// builds/installs the window with no hover. Not a hover and not a listing pick: a run with
+    /// `preview_enabled` off still answers the pin key for the file under the hand.
+    /// WHY: fallback when no synthetic hover settles (kind unavailable, custom preset claims the
+    /// file); see `PreviewMessage::Pin` and `take_up_a_cold_pin`.
     PinCold {
         path: PathBuf,
     },
-    /// The pinned window was given another box — maximized, restored, or resized by an
-    /// edge — and the media in it is laid out again for that box. It is the same
-    /// question a hover asks, with the box already answered.
+    /// Pinned window's box changed (edge resize, maximize/restore, size reset, display change):
+    /// lay the media out again for `content`.
+    ///
+    /// CONTRACT: same layout question as a hover with the box already answered; the preview loop's
+    /// `PinBox` arm drops open volume/fps popups, relayouts pinned media
+    /// (`PinRelayoutRoad::BoxChange`) and repaints. Producers push the box through
+    /// `src/ui/preview_window/pin_bubble.rs::PIN_BOX_REQUEST`; `src/ui/preview_window/event_loop.rs`
+    /// polls it into this message.
     PinBox(ScreenRegion),
-    /// The file the user picked while a preview was pinned, which the pin is asked to show
-    /// instead of the one it has: the window keeps its place and its size, and the media in it
-    /// becomes the new file's, fitted to the box the pin already has (see `Pin Mode → Update
-    /// Preview`). The Explorer hook sends it — for a click, for a key, and — where the setting
-    /// asks for it — for the pointer settling on another file (see `update_pinned_preview`).
+    /// Explorer hook picked another file for a pin that is up (`Pin Mode → Update Preview`): show
+    /// `path` in the existing pin window.
+    ///
+    /// CONTRACT: sent by `src/ui/preview_window/requests.rs::update_pinned_preview` (or the pin's
+    /// own playlist via `show_pinned_file`) only when a pin is up anywhere, the path is not already
+    /// showing and not in flight; `update_pinned_preview` also requires `pin_update_enabled()`.
+    /// Loop keeps the newest pick, raises the pin if `Move To Top` is on, and swaps media into the
+    /// pin's existing box with the new file fitted, keeping place/size; stale pick answers are
+    /// matched against `pin_awaiting_box`.
     PinUpdate(PathBuf),
-    /// A press landed on the listing behind the pin, before the file it picked is known: the
-    /// click activates the listing, which puts it over the pin for as long as the shell takes to
-    /// answer for the file, so the pin comes forward here rather than after that answer. `window`
-    /// is the frame of the listing the press was made in, and it travels because the activation
-    /// that lands after this loop reads the press is *that* window being put over the pin: the
-    /// answer to it is asked of the window, not of whatever is in front by then (see
-    /// `PinFrontOwed`). The answer is a [`PinUpdate`](Self::PinUpdate); a press that names no file
-    /// is put back behind the listing by [`PinNoPick`](Self::PinNoPick) (see
-    /// `press_pinned_preview`).
+    /// A press landed on the listing behind a pin, before the shell resolves the picked file.
+    ///
+    /// CONTRACT: `window` is the listing frame the press was made in, not the foreground (the
+    /// click's activation has not landed yet). Loop arms/raises the pin with the band held and
+    /// starts `src/ui/preview_window/pin_lifecycle.rs::PinFrontOwed` on this frame so the listing
+    /// activation cannot put the pin back behind; the pick lands as `PinUpdate`, a press naming no
+    /// file is answered by `PinNoPick`. `Out of Focus → Close` is not handled here (the mouse
+    /// hook's press count closes on tick). Sent by
+    /// `src/ui/preview_window/requests.rs::press_pinned_preview` from
+    /// `src/shell/explorer_hook/pin_watch.rs`.
     PinPress {
         window: isize,
     },
-    /// A press that was read as a pick named no file — a folder, a file no kind previews, the gap
-    /// between the rows, the toolbar above them — and the pin goes back behind the window the press
-    /// was made in, which is the frame `window` names: the foreground is still the window the user
-    /// came from where the click has not been dispatched yet. What the press above raised is undone
-    /// here; a pick that lands after it still raises the pin again (see
-    /// `pin_press_was_not_a_pick`).
+    /// A press read as a pick named no file (folder, unpreviewable file, row gap, toolbar): put
+    /// the pin back behind the window the press was made in.
+    ///
+    /// CONTRACT: `window` is the listing frame (foreground may still be the old window until the
+    /// click dispatches); loop ends the press's front debt/band hold and lowers the pin behind
+    /// `window`. GOTCHA: a press on the desktop (`window` invalid or desktop) has no place to go
+    /// behind; the pin keeps its place (never lowered under wallpaper). `Out of Focus → Close` is
+    /// not handled here. Sent by `src/ui/preview_window/requests.rs::pin_press_was_not_a_pick` from
+    /// `src/shell/explorer_hook/pin_watch.rs`.
     PinNoPick {
         window: isize,
     },
-    /// Whether the pin key is watched was changed in the tray, or previews themselves
-    /// were turned off. A pin on screen is ended here rather than left as a window
-    /// nothing would ever take down again.
+    /// Pin gate/mode or `Always on Top` setting changed: a standing pin must be re-evaluated.
+    ///
+    /// CONTRACT: if pinned, the loop clears `PIN_FRONT_OWED` when topmost is on or `Move To Top` is
+    /// off; ends the pin (`Reason::SwitchedOff`) when `!pin_invocation_allowed()` and not
+    /// detached; otherwise re-applies the `Always on Top` setting (`apply_pin_topmost_change`).
+    /// A detached window spends the message without ending. Sent via
+    /// `src/ui/preview_window/requests.rs::refresh_pin` (from `set_preview_mode`,
+    /// `toggle_by_the_toggle_key`, and a detached pin's own
+    /// `src/ui/preview_window/pin_lifecycle.rs::toggle_pin_always_on_top_from_the_pin`) and directly
+    /// by `toggle_pin_always_on_top`.
     PinChanged,
-    /// One of the tray's two `Volume` rows was moved, and the one it is: the film's half or
-    /// the sound's. A pin already playing at a level of its own is told the new one here,
-    /// on the thread its player belongs to, rather than being left at what it was taken up
-    /// at (see `publish_tray_volume`).
+    /// One of the tray's two `Volume` rows changed (`audio: false` = video/film, `true` =
+    /// audio/sound).
+    ///
+    /// CONTRACT: handled on the preview loop by
+    /// `src/ui/preview_window/pin_chrome_layout.rs::tray_volume_moved`: detached window ignored
+    /// (own volume); a knob being dragged left alone; a pin playing that kind gets the new level
+    /// moved/settled; a matching hover's ffplay mixer is updated; the other kind untouched. Sent
+    /// by `publish_config_change` follow-ups in
+    /// `src/shell/tray/commands/setters.rs::{set_video_volume, set_audio_volume}`, by
+    /// `src/shell/tray/menus.rs` (hand-edited file level) and `src/main.rs::watch_the_configuration`.
     TrayVolume {
         audio: bool,
     },
-    /// The tray's `Text → Font Size` row was picked, and the size it names. A pin already showing a
-    /// page is put to that size on the thread the page is drawn on — the reader's own size on it
-    /// given up, the way closing the pin gives it up — while a hover of a page is rebuilt from its
-    /// own load at the new size and is owed nothing here (see `set_text_font_scale` and
-    /// `redraw_pinned_page`).
+    /// Tray `Text → Font Size` row picked; `percent` is sanitized (`sanitize_text_font_scale_percent`).
+    ///
+    /// CONTRACT: handled on the preview loop by
+    /// `src/ui/preview_window/pointer.rs::redraw_pinned_page(hwnd, Some(percent))`: only a pinned
+    /// text preview (`MediaData::text_state`) is re-rendered at the new size; the reader's own size
+    /// on it is replaced, as at pin close. No-op when no pinned text page. A hover is rebuilt at the
+    /// new configured size by the `Refresh` follow-up (`src/shell/tray/commands/setters.rs::set_text_font_scale`
+    /// sends `TrayTextSize` then `Refresh`).
     TrayTextSize {
         percent: u32,
     },
-    /// A setting the tray wrote, which a preview reads when it begins, has landed in `config.ini`:
-    /// this process's own copy of the file is brought up to date now rather than at its watch's next
-    /// look.
+    /// Tray wrote `config.ini` (or a hand edit was published): reload this process's copy now.
     ///
-    /// Every setting a hover reads is read from this process's `CONFIG`, and in a run with a viewer
-    /// that is the viewer's copy of a file the tray has just written — kept current by the tray's
-    /// config watcher and published as a generation bump (see `watch_the_configuration`). A hover
-    /// arriving before the viewer loop's next turn is laid out by the value the row replaced: the
-    /// first preview after a `Scaling` row was clicked was drawn at the old share and the second at
-    /// the new one, which is what this message is for. Nothing on screen is rebuilt — a preview
-    /// already up keeps the placement it was opened with, as the rows' own docs say.
+    /// CONTRACT: the preview loop reloads `CONFIG` from disk (`reload_config_for_event_loop`),
+    /// refreshes key input (`src/shell/key_input.rs::refresh`), then calls
+    /// `src/ui/preview_window/event_loop.rs::apply_config_reload_diff`: applies live diffs —
+    /// volumes, text font scale (pinned page redraw), pin topmost, hover
+    /// scale/metadata/presentation/language replay, pin info panel refresh. Settings read when a
+    /// preview begins affect only the next preview; a render already up is not rebuilt except by
+    /// these live diffs.
+    /// ORDER: sent by `src/config/mod.rs::commit_config` before its follow-ups (via
+    /// `publish_config_change`) and by `src/main.rs::watch_the_configuration` on a hand edit.
+    /// `commit_config`/`watch_the_configuration` also wake viewer loops via `wake_config_watcher`,
+    /// and each viewer loop checks `config_generation()` every tick; that is how a detached viewer
+    /// (which no longer reads the tray's ring) hears of a change.
+    /// WHY: without immediate reload, a hover arriving before the watcher's next look is laid out
+    /// with the old value (e.g. the previous `Scaling` share).
     ConfigChanged,
-    /// Every probed geometry is given up: the engine choice moved, and a geometry read by FFprobe is
-    /// not the geometry a media-engine preview wants, so the next hover probes again. Given up on the
-    /// loop because the cache is that side's, and a row moved in the tray is not one that reaches a
-    /// preview already up — the box it is being placed by has to stand until the next one begins (see
-    /// `forget_video_geometry`).
+    /// Clear the video probe geometry cache now, on the preview loop.
+    ///
+    /// CONTRACT: handled by `src/ui/preview_window/video_probe.rs::forget_video_geometry` (clears
+    /// geometry cache and `VIDEO_STREAM_FACTS`). Sent by
+    /// `src/shell/tray/commands/toggles.rs::toggle_video_subtitles`, because geometry probed while
+    /// subtitles were wanted carries subtitle streams/sidecar facts a probe under the new answer
+    /// would not; the next hover probes again. GOTCHA: engine-choice moves do NOT send this; they
+    /// clear the cache at the next preview build via
+    /// `src/ui/preview_window/video_hw.rs::latch_engines_for_the_preview` (`latch_engines` returns
+    /// true).
     ForgetVideoGeometry,
-    /// Only the extraction of `path` is kept running, every other one being dropped; `None` drops all
-    /// of them. Sent by the tray's `Subtitles` switch, to drop an extraction running for a film no
-    /// subtitle will be drawn from (see `keep_extraction_for`).
+    /// Keep only the subtitle extraction of `path`; `None` drops whichever extraction is running.
+    ///
+    /// CONTRACT: handled by `src/ui/preview_window/subtitle_files.rs::keep_extraction_for` ->
+    /// `Slot::keep`: sets the `dropped` flag on the running extraction when its path differs (or
+    /// `keep` is `None`); the extraction thread kills its child within its poll. `Some(path)` for
+    /// the matching path keeps it. Sent by the tray's `Subtitles` switch
+    /// (`src/shell/tray/commands/toggles.rs::toggle_video_subtitles`) with `None` to drop an
+    /// extraction for a film no subtitle will be drawn from; hover show/hide also call the same
+    /// function directly (`src/ui/preview_window/requests.rs`).
     KeepExtraction {
         path: Option<PathBuf>,
     },
-    /// The render tier is done with a document: a page is waiting in the cache,
-    /// or there is no page. The generation is the hover that asked for it, so a
-    /// render landing after the pointer has moved on is ignored — the page is
-    /// still cached for the next hover either way.
+    /// Render tier finished with a document page for a hover or pin wait: `ok = true` page in
+    /// cache, `ok = false` no page / refused.
+    ///
+    /// CONTRACT: loop takes a pin-awaiting or cold wait by path first (`take_pin_engine_answer`,
+    /// `answer_a_cold_wait`); otherwise `note_a_page_ready` holds it for the hover when no newer
+    /// message is in hand. A hover is replayed only when `generation == current_generation` and the
+    /// shown path matches (or the folded wait belongs to it); `ok = false` on a hovered wait ends
+    /// the spinner/wait. A stale answer is ignored; the page stays in the engine cache subject to
+    /// cache budget (`office_render::hover_ended`). Sent by
+    /// `src/ui/preview_window/requests.rs::notify_office_render`.
     OfficeRenderReady {
         path: PathBuf,
         generation: u64,
         ok: bool,
     },
-    /// A video's probe is done: the geometry is waiting in the cache, or the answer is
-    /// that there is none. The generation is the hover that was waiting on it, so a probe
-    /// landing after the pointer has moved on is ignored — the answer is held for the next
-    /// hover either way (see `video_probe`).
+    /// Video geometry probe finished for a hover, pin wait, or cold wait.
+    ///
+    /// CONTRACT: loop takes a pin-awaiting box or cold wait by path first; otherwise holds
+    /// `(path, generation)` only for the matching `video_probe` wait, and replays the hover when
+    /// `generation == current_generation` and no newer message. An answer for a gone hover is
+    /// dropped, but `src/ui/preview_window/video_probe.rs::probe_video_geometry` cached the
+    /// geometry (or `Unmeasurable`) per path and file version, so the next hover is a lookup. Sent
+    /// by `src/ui/preview_window/requests.rs::{spawn_video_probe, notify_video_probed}`.
     VideoProbed {
         path: PathBuf,
         generation: u64,
     },
-    /// A measure that reads a file is done: the box it answers with is held, or the answer is
-    /// that the reader has none for the file — which is not a wait that can be answered, so it
-    /// is the one answer a wait comes down on (see `measured_off_the_tick`).
+    /// Off-thread measure of a file's box finished: `size = Some(box)` or `None` (reader has none).
     ///
-    /// What was waiting on it is the hover that is on screen, and that is the whole of what
-    /// this answer has to be matched to: a box is measured per version of the file, and a hover
-    /// of a file whose version has changed is measured again rather than answered with the box
-    /// of the version before it.
+    /// CONTRACT: the box is cached before this message by
+    /// `src/ui/preview_window/hover_facts.rs::spawn_measure_probe` under path + file version +
+    /// scope (`hold_box`). Loop takes a pin-awaiting or cold wait by path first; otherwise it
+    /// matches the hover by `session.shown_path() == path` (no generation field): with no newer
+    /// message in hand, `Some` replays the hover (`mark_measure_replay`) and `None` ends a pending
+    /// hover wait as failed (`take_the_wait_as_failed`). An answer for a file no longer shown is ignored;
+    /// the held box
+    /// serves the next hover of that version, and a changed file version measures again. See
+    /// `measured_off_the_tick`.
     MeasureProbed {
         path: PathBuf,
         size: Option<(u32, u32)>,
     },
-    /// The planner is done with a question the pin asked — a walk along the folder, or the
-    /// name of the program a file would open with. Neither question can be asked on the
-    /// thread that draws the pin, so both are asked elsewhere and answered here (see
-    /// `PinPlanner`).
+    /// Pin planner answered a job (`src/ui/preview_window/pin_walk.rs::PinPlanned`): a walk
+    /// (`Walk(PinStep)`) or the hand-off button's app name (`OpenWith`).
     ///
-    /// A walk is answered whatever it found: a folder that could not be read and a folder
-    /// with nothing in it to step onto are both answers, not the absence of one, so the pin's
-    /// arc comes down when they land rather than waiting out a bound (see `answer_pin_job`).
+    /// CONTRACT: planner is `src/ui/preview_window/pin_walk.rs::spawn_pin_planner` (one job at a
+    /// time, newest wins). A walk is answered whatever it found (unreadable folder and empty folder
+    /// both yield a spent walk), so the arc comes down on landing rather than waiting out
+    /// `pin_walk::PIN_JOB_GIVEUP` (see `answer_pin_job`). This is the only variant
+    /// `SeamMessage::of_preview` rejects unconditionally, so it never crosses the ring; `send_preview`
+    /// falls through to the local preview channel of the viewer that asked. Loop acts only while
+    /// pinned and still on the walk's `from()` / the named path.
     PinAnswered(PinPlanned),
-    /// The band under a pinned sound turned over, so the walk behind it is asked again: how wide
-    /// that walk is depends on the band, and nothing else re-reads the mode now that it has changed
-    /// (see `pin_playlist::toggle` and `pin_walk::ask_the_walk_again`).
+    /// Playlist band toggled or its shuffle changed: re-ask the pin's folder walk with step 0 so
+    /// the new order/mode applies without moving the current file.
+    ///
+    /// CONTRACT: handled by `src/ui/preview_window/pin_walk.rs::ask_the_walk_again` (asks the
+    /// planner anchored at the pinned path, step 0; walk stays on the current file; the answer
+    /// updates the walk's playlist). Sent by `src/ui/preview_window/pin_playlist.rs::toggle` (band
+    /// open/close narrows a sound walk to folder sounds or restores setting order) and
+    /// `src/ui/preview_window/pin_menu.rs::toggle_pin_audio_shuffle` (when band open). WHY as a
+    /// message: the sender holds the pin's own lock.
     PinWalkAgain,
-    /// The tray's `Restore Pin Mode` row was clicked: the pin that is up is to be brought back over
-    /// everything, whatever state it is in — put away as its bubble, minimized into the taskbar, or
-    /// left standing behind the program the user moved on to (see `restore_the_pin_from_the_tray`).
+    /// Tray `Restore Pin Mode` row clicked: bring the pin back over everything and give it the
+    /// keyboard, whatever state it is in.
     ///
-    /// It is a message rather than a call because the pin is the preview thread's: the window it
-    /// stands in, the rank it is owed and the caret it is given are all that thread's to ask, and a
-    /// tray answering a menu row is not on it.
+    /// CONTRACT: handled by
+    /// `src/ui/preview_window/pin_lifecycle.rs::restore_the_pin_from_the_tray`: collapsed bubble or
+    /// taskbar stand-in -> `restore_pin(PinRestore::Pressed)`; up-but-behind or down -> show window,
+    /// bring film back, place siblings, focus, raise if not topmost. Does not end the pin or change
+    /// what it shows. WHY a message: the window, rank and caret belong to the preview thread; the
+    /// tray menu row (`src/shell/tray/commands/restore.rs`) is not on it.
     PinRestore,
-    /// The small subtitle files a film's own tracks were copied into are ready, sent the
-    /// moment the extraction's one pass finishes (see `subtitle_files`).
+    /// Copied subtitle files for a film are ready in the cache (sent only when the one extraction
+    /// pass produced a derived copy; a failed pass notifies nothing).
     ///
-    /// Only a pinned window acts on it: a pin has its film on screen already, so what the
-    /// copy landing changes is what its *next* relaunch is drawn with — the copy is preloaded
-    /// for that rather than the picture being changed hands for a subtitle (see
-    /// `reload_pinned_subtitles`). A hover is deliberately not begun again under the pointer,
-    /// and this message is not for one (see the note on the first hover in
-    /// `video_launch::subtitle_filter`).
+    /// CONTRACT: sent by `src/ui/preview_window/subtitle_files.rs` through
+    /// `notify_video_subtitles_ready`; handled by
+    /// `src/ui/preview_window/pin_playback.rs::reload_pinned_subtitles`. Only a pinned video on
+    /// this path with a player up acts: an mpv player is handed the copy over its pipe (no
+    /// relaunch); a player that cannot be told preloads the copy for its next relaunch. A hover is
+    /// never restarted under the pointer; the next hover reads the copy (see
+    /// `src/ui/preview_window/video_launch.rs::subtitle_filter`).
     VideoSubtitlesReady(PathBuf),
-    /// The ImageMagick engine is done with a file: the picture it developed is in hand, or
-    /// there is none — a file it cannot read is remembered as one it will not draw. The
-    /// generation is the hover that was waiting on it, so a conversion landing after the
-    /// pointer has moved on is ignored; the picture itself is held for the hover that asked
-    /// either way (see `magick_render_is_due`).
+    /// ImageMagick engine finished with `path`: a picture is developed (`ok == true`) or refused
+    /// (`ok == false`, remembered as refused for this file version).
+    ///
+    /// CONTRACT: loop first clears any measured box for `path` (`forget_box`), then takes a
+    /// pin-awaiting box or cold wait by path (`take_pin_engine_answer`, `answer_a_cold_wait`);
+    /// otherwise `note_a_page_ready` holds it for the hover when no newer message is in hand. Hover
+    /// replay requires `generation == current_generation` and the shown path; a stale answer is
+    /// ignored and the developed picture stays in the engine cache for a later hover. Sent from the
+    /// engine thread by `src/ui/preview_window/requests.rs::notify_magick_ready`; query is
+    /// `src/ui/preview_window/engine_render.rs::magick_render_is_due`.
     MagickReady {
         path: PathBuf,
         generation: u64,
         ok: bool,
     },
-    /// The PeaZip engine is done with a file: the archive's table of contents is in hand, read
-    /// into the listing cache, or there is none — a file it cannot open is remembered as one it
-    /// will not list. The generation is the hover that was waiting on it, so a listing landing
-    /// after the pointer has moved on is ignored; the listing itself is held under the file's own
-    /// key either way, so the next hover of it is a read rather than a launch (see
-    /// `peazip_render_is_due`).
+    /// PeaZip engine finished with `path`: the archive listing is ready (`ok == true`) or refused
+    /// (`ok == false`, remembered as refused for this file version).
+    ///
+    /// CONTRACT: loop takes a pin-awaiting box or cold wait by path first; otherwise
+    /// `note_a_page_ready` holds it for the hover when no newer message is in hand. Hover replay
+    /// requires `generation == current_generation` and the shown path; a stale answer is ignored
+    /// and the listing stays in the engine-owned cache keyed by the file, so the next hover is a
+    /// read rather than a launch. Sent from the engine thread by
+    /// `src/ui/preview_window/requests.rs::notify_peazip_ready`; query is
+    /// `src/ui/preview_window/engine_render.rs::peazip_render_is_due`.
     PeazipReady {
         path: PathBuf,
         generation: u64,
@@ -1677,35 +1735,33 @@ pub(crate) enum PreviewMessage {
     },
 }
 
-/// The pid this run's seam is named for: this process's own for the tray app, the tray's for a viewer it
-/// began. Zero until a run says otherwise, which is what every test and every single-process start is.
+/// Run pid naming this run's seam objects: the tray's pid inside a viewer (set by
+/// `join_the_seam_section`); `0` in the tray app and tests, where `the_run_pid()` falls back to
+/// `GetCurrentProcessId`. Also read as "is a viewer" by `this_process_is_a_viewer`.
 static THE_RUN: AtomicU32 = AtomicU32::new(0);
 
-/// The pid this run's seam is named for (see `THE_RUN`).
+/// Pid this run's seam objects are named for: `THE_RUN` if set, else this process's own pid
+/// (`GetCurrentProcessId`; tray app and tests).
 fn the_run_pid() -> u32 {
     let run = THE_RUN.load(Ordering::Acquire);
     if run != 0 {
         return run;
     }
 
-    // Safety: asks the kernel for this process's own id; nothing is dereferenced.
+    // SAFETY: GetCurrentProcessId has no preconditions and dereferences nothing.
     unsafe { GetCurrentProcessId() }
 }
 
-/// The name a piece of this run's seam is known by, as the UTF-16 the Win32 calls take.
+/// NUL-terminated UTF-16 name of a run-scoped seam kernel object:
+/// `Local\rust-hover-preview-seam-<pid><suffix>`.
 ///
-/// **The run's own pid is in it, and that is the whole of why two runs never meet.** A kernel object's
-/// name belongs to the session rather than to the process, so a fixed one would be one section and one
-/// pair of events for every run at once: a second run would open the first one's facts and publish its
-/// own hovers into them, and a run a developer left behind would take the place of the user's. A pid is
-/// the one thing a run has and no other run has, and the `Local\` prefix keeps even that within the
-/// session the run was begun in.
-///
-/// A viewer is the exception that proves it: it is a process of its own whose facts are the tray's, so it
-/// is named for the tray's pid and joins what the tray opened rather than opening anything.
-///
-/// Nothing outlives the run that made it: a section and an event live exactly as long as the last
-/// handle to them, so a run that ends takes its names with it.
+/// CONTRACT: callers pass `as_ptr()` as `PCWSTR`. `Local\` scopes the name to the logon session;
+/// including `the_run_pid()` keeps two runs from opening each other's section/events (kernel
+/// object names are session-wide otherwise). A viewer uses the tray's pid (`THE_RUN` set in
+/// `join_the_seam_section`) so it joins the tray's objects instead of creating its own.
+/// GOTCHA: kernel objects live while any handle is open; `THE_SECTION_HANDLE` and the event
+/// `Lazy` statics hold handles for the process lifetime, so a name vanishes only when all
+/// processes of the run close theirs.
 fn the_seam_name(suffix: &str) -> Vec<u16> {
     let pid = the_run_pid();
     format!("Local\\rust-hover-preview-seam-{pid}{suffix}")
@@ -1714,22 +1770,25 @@ fn the_seam_name(suffix: &str) -> Vec<u16> {
         .collect()
 }
 
-/// The event the preview channel's sends are announced on, so that a thread waiting for one
-/// sleeps on the channel as well as on the message queue.
+/// Run-named manual-reset event `<run>-preview` signalled when a preview message is queued for
+/// the loop.
 ///
-/// The wait the loop does was a wait on the queue alone, polled in eight-millisecond slices
-/// because nothing would otherwise wake it: a thread with nothing on screen spent the whole of
-/// `IDLE_WAIT_MS` waking to ask an empty channel whether it had anything, several times a
-/// second, for the whole life of the process. Signalling this on the send is what lets the
-/// wait block on the channel too — so a hover is answered when it is sent rather than at the
-/// end of a slice, and an idle loop costs one kernel wait per tick instead of one per slice.
+/// CONTRACT: created with `CreateEventW(None, true, false, name)` (NUL-terminated UTF-16 name
+/// from `the_seam_name`), initial unsignalled; returns null `HANDLE` if creation fails. Signalled
+/// by `send_preview` after a ring push (carried or full) and by `send_preview_here` via
+/// `wake_preview_loop`; `wait_preview_channel` waits on it with the message queue and resets it
+/// after the wait. WHY: replaces 8 ms slice polling of the queue (idle `IDLE_WAIT_MS` wakeups),
+/// answers a hover as it is sent, and keeps the arm-then-send race safe (manual-reset holds a
+/// signal set before the wait). GOTCHA: a detached viewer must not wait on/reset this event (it
+/// would eat the serving viewer's wake); it uses `this_viewers_wake_event` instead.
 pub(crate) fn preview_channel_event() -> HANDLE {
-    // Kept as the number a handle is rather than as the handle, for the reason
-    // `NOACTIVATE_WAKE` is: a handle is a raw pointer, and this is shared across threads.
+    // Kept as isize rather than HANDLE (raw pointer, not `Sync`), same reason as
+    // `src/ui/preview_window/ffplay_window.rs::NOACTIVATE_WAKE`; `Lazy` is shared across threads.
     static EVENT: Lazy<isize> = Lazy::new(|| {
         let name = the_seam_name("-preview");
-        // Safety: an event with a name of this run's own and no security descriptor, manual-reset,
-        // which is what a wait that may be woken several times before it is read wants.
+        // SAFETY: `name` is a live NUL-terminated UTF-16 buffer (`the_seam_name` appends 0);
+        // manual-reset named event, no security descriptor, initial state false; nothing
+        // dereferenced.
         unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
             .map(|handle| handle.0 as isize)
             .unwrap_or_default()
@@ -1738,23 +1797,28 @@ pub(crate) fn preview_channel_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
-/// The event one viewer process's own preview loop waits on, named for that viewer's pid: the
-/// wake a window of its own is given (see `this_viewers_wake_event` and `wake_preview_loop`).
+/// Per-viewer wake event name: `the_seam_name(&format!("-wake-{pid}"))` for viewer `pid`.
 ///
-/// The run's own preview event is the serving viewer's, and a detached window waiting on that one
-/// would reset a wake meant for the hovers (see `wait_preview_channel`). Its own is this process's
-/// and nobody else's, which is also what lets the tray wake it by name when a key it swallowed is
-/// counted into that window's block (see `wake_the_viewer_of`).
+/// CONTRACT: created by that viewer (`this_viewers_wake_event` via `note_the_viewers_wake_event`)
+/// and opened by name for signalling from another process (`wake_the_viewer_of`). WHY separate
+/// from the run preview event: the run event belongs to the serving viewer; a detached window
+/// waiting on it would reset a wake meant for the hovers (`wait_preview_channel`). Also lets the
+/// tray wake a detached window's loop by owner pid when a pin key/command or config change is
+/// counted into its block.
 fn viewer_wake_event_name(pid: u32) -> Vec<u16> {
     the_seam_name(&format!("-wake-{pid}"))
 }
 
-/// This viewer process's own wake event, made once and kept.
+/// This viewer process's own wake event (`-wake-<own pid>`), created once and kept alive.
+///
+/// CONTRACT: handle stored in the process-lifetime `Lazy<isize>`; `wake_preview_loop` signals it
+/// when `detach::is_detached()`, and `wait_preview_channel` waits/resets it in that state; null
+/// `HANDLE` if `CreateEventW` fails.
 fn this_viewers_wake_event() -> HANDLE {
     static EVENT: Lazy<isize> = Lazy::new(|| {
         let name = viewer_wake_event_name(std::process::id());
-        // Safety: an event of this process's own name and no security descriptor, manual-reset,
-        // which is what a wait that may be woken several times before it is read wants.
+        // SAFETY: `name` is a live NUL-terminated UTF-16 buffer; manual-reset named event, no
+        // security descriptor, initial state false; nothing dereferenced.
         unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
             .map(|handle| handle.0 as isize)
             .unwrap_or_default()
@@ -1763,19 +1827,24 @@ fn this_viewers_wake_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
-/// Make this viewer's own wake event before anything can be asked to wake it: a viewer that has
-/// not made it yet would be a name the tray opens and finds nothing under (see `wake_the_viewer_of`).
+/// Create this viewer's own wake event before anything can ask to wake it.
+///
+/// WHY: `wake_the_viewer_of` opens the name from the tray/hook side; a viewer that has not made
+/// the event yet would be a name that opens nothing (see `wake_the_viewer_of`). Called in
+/// `src/main.rs::run_a_viewer` before any thread that can be woken.
 pub(crate) fn note_the_viewers_wake_event() {
     let _ = this_viewers_wake_event();
 }
 
-/// Wake the preview loop of the viewer that owns `block`, where it is not this process's own.
+/// Wake the preview loop of the viewer that owns `block`, without a message; this process's own
+/// block routes through `wake_preview_loop`.
 ///
-/// A command counted into a window of its own is read off the seam by that window's loop, and the
-/// run's preview event belongs to the serving viewer: so what is signalled is the event named for
-/// the owner's pid (see `viewer_wake_event_name`). A tray-side hook calls this from its low-level
-/// callback, so it opens the name only for a block whose owner is not this process and closes it
-/// again at once; a key press is a hand's pace and not a loop's.
+/// CONTRACT: owner `0` or `CLAIMING_OWNER` -> no-op. owner == current pid -> `wake_preview_loop`
+/// (run preview event, or own wake event when detached). Other pid -> `OpenEventW(EVENT_MODIFY_STATE)`
+/// on `viewer_wake_event_name(owner)`, `SetEvent`, `CloseHandle` immediately; missing event is
+/// ignored. Callers: `count_a_pin_press_in`, `note_a_pin_key_command`, `wake_config_watcher`.
+/// WHY open/close each time: called from the tray-side low-level callback; only a foreign owner
+/// opens a name, and a key press is hand-paced rather than loop-paced.
 fn wake_the_viewer_of(block: &'static ViewerFacts) {
     let owner = block.owner.load(Ordering::Acquire);
     if owner == 0 || owner == CLAIMING_OWNER {
@@ -1787,8 +1856,8 @@ fn wake_the_viewer_of(block: &'static ViewerFacts) {
     }
 
     let name = viewer_wake_event_name(owner);
-    // Safety: a name of this run's own, opened to be signalled and closed again; nothing here is
-    // dereferenced.
+    // SAFETY: `name` is a live NUL-terminated UTF-16 buffer; opens an event of this run's own,
+    // signals it, and closes the handle; nothing dereferenced.
     unsafe {
         if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) {
             let _ = SetEvent(event);
@@ -1797,50 +1866,48 @@ fn wake_the_viewer_of(block: &'static ViewerFacts) {
     }
 }
 
-/// Wake the preview loop where it stands, without a message: what a wheel notch over a pinned
-/// picture, or a pin button press, asks for.
+/// Wake this process's preview loop without a message.
 ///
-/// A notch or a press is counted on a hook's own thread — an atomic written there and nothing else —
-/// and read by the loop on its next tick, so a loop waiting for a pin is a loop that will not see it
-/// until its own wait runs out: `STATIC_PIN_WAIT_MS` rounded up to the system timer's own 15.6 ms
-/// tick, which measured 62.2 ms over forty waits, worst 63.7 — four frames of a 144 Hz display, and
-/// the whole of what makes a zoom start unevenly. The same wait signalled where the notch is counted
-/// came back in 5.4 ms with the signal sent five in. A middle click shorter than that wait would
-/// otherwise be lost outright.
-///
-/// It is the channel's own event rather than one of its own, so nothing new is waited on: the loop is
-/// already armed on it, and a signal to an event nobody is waiting on is read by the next wait — it is
-/// manual-reset, and reset after the wait rather than at the send (see `wait_preview_channel`).
-///
-/// **A window of its own is woken on an event of its own.** It has left the room the run's preview
-/// event belongs to (see `the_preview_ring_was_left`), so what it waits on is the event named for its
-/// own pid (see `this_viewers_wake_event`).
+/// CONTRACT: `detach::is_detached()` -> `SetEvent(this_viewers_wake_event())`; otherwise
+/// `SetEvent(preview_channel_event())`. Called by `send_preview_here` after enqueueing, by
+/// `wake_the_viewer_of` for this process's own block, by hooks/timers counting wheel notches or
+/// pin keys on a hook thread, and by run shutdown/config wakes (`src/main.rs`). A notch/press is
+/// an atomic written on the hook thread and read
+/// on the loop's next tick, so without this a loop waiting for a pin would not see it until
+/// `STATIC_PIN_WAIT_MS` (50 ms, rounded up to the 15.6 ms system timer tick) ran out — uneven zoom
+/// starts, and a middle click shorter than that wait lost. The event is manual-reset and
+/// `wait_preview_channel` resets it after the wait rather than at the send.
+/// GOTCHA: a detached viewer's event is its own (`this_viewers_wake_event`); the run preview
+/// event belongs to the serving viewer (`the_preview_ring_was_left`).
 pub(crate) fn wake_preview_loop() {
     if crate::app::detach::is_detached() {
-        // Safety: an event created once for this process, signalled: nothing here is dereferenced.
+        // SAFETY: process-owned wake event handle (null on creation failure fails harmlessly);
+        // SetEvent only signals it; nothing dereferenced.
         unsafe {
             let _ = SetEvent(this_viewers_wake_event());
         }
         return;
     }
-    // Safety: an event created once for the process, signalled: nothing here is dereferenced.
+    // SAFETY: run-owned preview event handle (null on creation failure fails harmlessly);
+    // SetEvent only signals it; nothing dereferenced.
     unsafe {
         let _ = SetEvent(preview_channel_event());
     }
 }
 
-/// The event a viewer's main thread waits on for the tray app's graceful shutdown (see
-/// `request_shutdown` and `run_a_viewer`).
+/// Run-named manual-reset event `<run>-shutdown` set by the tray for graceful viewer shutdown.
 ///
-/// Named for the run like the channel events, so the tray process's signal reaches the viewer
-/// across the process boundary without a polling loop.
+/// CONTRACT: `request_shutdown` sets it; `src/main.rs::run_a_viewer`'s main loop waits on it
+/// alongside the process-local exit event via `wait_for_the_viewer_exit`. Named for the run so
+/// the tray's signal crosses process boundaries to every viewer without polling. Null `HANDLE`
+/// if creation fails (`wait_for_the_viewer_exit` then falls back to a 25 ms poll).
 fn preview_shutdown_event() -> HANDLE {
-    // Kept as the number a handle is rather than as the handle, for the reason `NOACTIVATE_WAKE`
-    // is: a handle is a raw pointer, and this is shared across threads.
+    // Kept as isize rather than HANDLE (raw pointer, not `Sync`), shared across threads, same
+    // reason as `src/ui/preview_window/ffplay_window.rs::NOACTIVATE_WAKE`.
     static EVENT: Lazy<isize> = Lazy::new(|| {
         let name = the_seam_name("-shutdown");
-        // Safety: an event with a name of this run's own and no security descriptor, manual-reset,
-        // which is what a signal set before the wait is armed wants.
+        // SAFETY: `name` is a live NUL-terminated UTF-16 buffer; manual-reset named event, no
+        // security descriptor, initial state false; nothing dereferenced.
         unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
             .map(|handle| handle.0 as isize)
             .unwrap_or_default()
@@ -1849,13 +1916,15 @@ fn preview_shutdown_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
-/// The event a viewer's own process sets when it alone is ending (see `wake_the_viewer_exit`).
+/// Process-local unnamed manual-reset event signalled when this process alone must end.
 ///
-/// Process-local rather than named for the run: a detached window ending itself must not signal
-/// the tray's shutdown event, which the fresh viewer begun for the hovers after it waits on too.
+/// WHY process-local: `wake_the_viewer_exit` is called by a detached window ending itself
+/// (`src/app/detach.rs::the_process_may_go`); signalling the run-named `preview_shutdown_event`
+/// instead would also end the fresh serving viewer waiting on it.
 fn viewer_exit_event() -> HANDLE {
     static EVENT: Lazy<isize> = Lazy::new(|| {
-        // Safety: an unnamed event of this process's own, manual-reset.
+        // SAFETY: unnamed manual-reset event owned by this process; no security descriptor;
+        // nothing dereferenced.
         unsafe { CreateEventW(None, true, false, None) }
             .map(|handle| handle.0 as isize)
             .unwrap_or_default()
@@ -1865,89 +1934,92 @@ fn viewer_exit_event() -> HANDLE {
 }
 
 /// Wake this process's viewer main thread because the process is ending (see
-/// `app::detach::the_process_may_go`).
+/// `src/app/detach.rs::the_process_may_go`, called by detached-window close and tray-exit watch).
 pub(crate) fn wake_the_viewer_exit() {
-    // Safety: an event created once for the process, signalled: nothing here is dereferenced.
+    // SAFETY: process-owned event handle (null on failure fails harmlessly); SetEvent only signals
+    // it; nothing dereferenced.
     unsafe {
         let _ = SetEvent(viewer_exit_event());
     }
 }
 
-/// Block a viewer's main thread until the tray asks the run to shut down or this process ends
-/// itself, answering when either event is signalled.
+/// Block the viewer main thread until the tray requests run shutdown or this process ends itself
+/// (either event signalled).
+///
+/// CONTRACT: `WaitForMultipleObjects(&handles, false, u32::MAX)` (`bWaitAll = false`, infinite).
+/// If either handle is null (creation failed), sleeps 25 ms and returns so the caller's loop can
+/// recheck: a failed wait with a null handle returns immediately and would spin.
 pub(crate) fn wait_for_the_viewer_exit() {
     let handles = [viewer_exit_event(), preview_shutdown_event()];
     if handles.iter().any(|handle| handle.0.is_null()) {
-        // An event that could not be created is not one to wait on: a failed wait returns at
-        // once, and the loop rechecking its condition would spin. Fall back to the bounded poll
-        // this replaces rather than turning the thread.
+        // WHY: an event that could not be created is not one to wait on; a failed wait returns at
+        // once, so the loop rechecking its condition would spin. Sleep a bounded slice instead.
         std::thread::sleep(std::time::Duration::from_millis(25));
         return;
     }
 
-    // Safety: two events of this run's own, waited on for the stop alone; nothing is dereferenced.
+    // SAFETY: two owned event handles (process-local exit + run-named shutdown), waited on for
+    // stop only; nothing dereferenced.
     unsafe {
         let _ = WaitForMultipleObjects(&handles, false, u32::MAX);
     }
 }
 
-/// The event the viewer `viewer` sets once its preview loop is running, and the one the tray app waits
-/// on before it makes the rings the road (see `app::viewer`).
+/// Readiness event `<run>-up-<viewer>` that viewer process `viewer` signals once its preview loop
+/// is running; the tray waits on it before making the rings the road.
 ///
-/// **It is named for the viewer and not for the run**, because a run may have more than one of them
-/// standing: a viewer whose pin has become a window of its own turns its own loop for the rest of the
-/// session, so one manual-reset event of the run's own could not say which of the two answered (see
-/// `app::detach`). Whoever asks for the name first makes the object — a name that exists already answers
-/// with the object it names, signal and all — and the caller owns the handle: it is closed by the side
-/// that asked only to wait on it, and kept for the life of the process by the viewer that sets it, an
-/// event whose last handle closes being a name nothing holds (see `note_the_preview_loop_is_up`).
-///
-/// **It is what keeps a viewer that dies at its start-up from costing the user every preview.** The tray
-/// commits to the rings on the strength of a process it has just begun, and a process is begun whether or
-/// not it ever stands: without an answer here, a run whose viewer could not join the section would publish
-/// every hover of the session into a ring nobody reads, which is a run with no previews at all. So a viewer
-/// sets this once its section is joined and its loop is turning, and a tray that does not hear it in time
-/// draws the run's previews itself (see `viewer::begin_the_viewer`).
+/// CONTRACT: `CreateEventW(None, true, false, name)` (manual-reset, named per viewer pid via
+/// `the_seam_name`); returns a null `HANDLE` on failure. Caller owns the handle: the tray's
+/// `src/app/viewer.rs::wait_for_a_viewer` waits and closes it; the viewer's
+/// `note_the_preview_loop_is_up` keeps its handle in a `Lazy` for process lifetime (closing it
+/// would delete the name while the tray may still ask). First opener (while a handle stays open)
+/// creates the object; later openers get the same object and its existing signal state.
+/// WHY per-viewer: a run may have two viewers standing (detached pin window + fresh serving
+/// viewer), so one run-wide manual-reset event could not say which answered. WHY readiness: a
+/// spawned viewer that fails to join the section/start its loop must not make the tray publish
+/// every hover into a dead ring; the tray falls back to drawing previews itself
+/// (`src/app/viewer.rs::begin_the_viewer`).
 pub(crate) fn preview_ready_event(viewer: u32) -> HANDLE {
     let name = the_seam_name(&format!("-up-{viewer}"));
-    // Safety: an event with a name of this run's own and no security descriptor, manual-reset, which is
-    // what a signal set before the tray's wait is armed wants.
+    // SAFETY: `name` is a live NUL-terminated UTF-16 buffer; manual-reset named event, no security
+    // descriptor, initial state false; nothing dereferenced.
     unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }.unwrap_or_default()
 }
 
-/// Say that this process's preview loop is running: the section is joined, the loop is turning, and every
-/// message the tray publishes from here on is one this process reads (see `preview_ready_event`).
+/// Signal that this process's preview loop is up: section joined, loop about to turn, and every
+/// message the tray publishes from here on is read by this viewer (see `preview_ready_event`).
 pub(crate) fn note_the_preview_loop_is_up() {
-    // The handle is kept for the life of this process rather than closed after the signal: a viewer that
-    // sets its event and drops it leaves a name nothing holds, and a tray that asked for the name
-    // afterwards would make a fresh one and read its own silence as a viewer that never came up (see
+    // INVARIANT: handle kept for process lifetime in `READY`, never closed after signalling: a
+    // dropped last handle deletes the name, and a tray asking later would create a fresh
+    // unsignalled event and read its own silence as a viewer that never came up (see
     // `preview_ready_event`).
     static READY: Lazy<isize> = Lazy::new(|| preview_ready_event(std::process::id()).0 as isize);
 
-    // Safety: an event of this run's own, signalled: nothing here is dereferenced.
+    // SAFETY: process-owned event handle (null on creation failure fails harmlessly), SetEvent
+    // only signals it; nothing dereferenced.
     unsafe {
         let _ = SetEvent(HANDLE(*READY as *mut core::ffi::c_void));
     }
 
-    // And one line from the side the tray is waiting on, on the trace a run asks for: a run whose previews
-    // are missing is told here whether the process that was to draw them ever stood. Only a viewer's rings
-    // carry messages in a run that draws in another process, so this is said by a viewer and by nothing
-    // else (see `main`).
+    // TRACE: under `RHP_SEAM_TRACE` log readiness once. In a two-process run only the viewer's
+    // loop reaches here with `the_rings_carry_messages()` true (the fallback tray preview thread
+    // has rings false), so the line reports whether the process that was to draw previews stood.
     if the_rings_carry_messages() && std::env::var_os("RHP_SEAM_TRACE").is_some() {
         eprintln!("seam: the viewer is up, its preview loop running");
     }
 }
 
-/// Whether this process's messages cross the rings rather than the channels its own threads share.
+/// Whether messages cross the seam rings instead of per-process channels (both directions).
 ///
-/// Set once, at start-up, by whichever side is one of two — the tray app once its viewer is standing, the
-/// viewer as it begins — and never moved again: there is no road back, and a run that has no viewer takes
-/// the channels from the first moment and keeps them (see `main`). It is where the split is decided, and
-/// it is one atomic load for every send and every wait.
+/// CONTRACT: set once at startup via `carry_messages_in_the_rings` and never cleared: the tray
+/// sets it after `src/app/viewer.rs::begin_the_viewer` answered (two-process run), and a viewer
+/// sets it in `src/main.rs::run_a_viewer` after joining the section. A run that draws its own
+/// previews (single-process fallback) leaves it false for life. Read with `Acquire` on every
+/// send/wait.
 static THE_RINGS_CARRY_MESSAGES: AtomicBool = AtomicBool::new(false);
 
-/// Make the rings the road the messages take, in both directions, from here on (see
-/// `THE_RINGS_CARRY_MESSAGES`).
+/// Make the seam rings the message road in both directions from here on (see
+/// `THE_RINGS_CARRY_MESSAGES`); called once per process at startup.
 pub(crate) fn carry_messages_in_the_rings() {
     THE_RINGS_CARRY_MESSAGES.store(true, Ordering::Release);
 }
@@ -1956,32 +2028,35 @@ fn the_rings_carry_messages() -> bool {
     THE_RINGS_CARRY_MESSAGES.load(Ordering::Acquire)
 }
 
-/// Whether this run's messages cross the rings at all, which is the road it took at start-up (see
-/// `THE_RINGS_CARRY_MESSAGES`). A run that draws its own previews never sends one anywhere, so there is no
-/// viewer for it to owe one to.
+/// Whether this run's messages cross the rings at all (the road taken at startup; see
+/// `THE_RINGS_CARRY_MESSAGES`). `src/app/viewer.rs::another_viewer_is_owed` uses it to refuse
+/// starting a viewer in a single-process run (no ring to read, no viewer owed).
 pub(crate) fn the_rings_are_the_road() -> bool {
     the_rings_carry_messages()
 }
 
-/// Whether the preview ring is this process's to read and to write, right now: the rings are the road,
-/// and this process is still in the room the ring belongs to.
+/// Whether this process reads and writes the run's preview ring right now: rings are the road and
+/// this process has not detached.
 ///
-/// It is the second half that moves. A viewer whose pin has become a window of its own leaves the room —
-/// every hover the ring carries from then on belongs to the viewer that took its place — and the messages
-/// of its own that used to cross go back to being the channel its own threads share (see `app::detach`).
+/// CONTRACT: `the_rings_carry_messages() && !detach::is_detached()`. A detached viewer leaves the
+/// ring (every hover the ring carries then belongs to the replacement serving viewer); its own
+/// messages go through its local channel (`send_preview_here`) and it neither pops nor pushes the
+/// ring (see `src/app/detach.rs`).
 fn the_preview_ring_is_ours() -> bool {
     the_rings_carry_messages() && !crate::app::detach::is_detached()
 }
 
-/// Whether this process has left the room the rings belong to: a viewer that has become a window of its
-/// own, whose own channel is its road from then on (see `the_preview_ring_is_ours` and
-/// `wait_preview_channel`).
+/// Whether this process is a detached viewer that left the run's rings: rings are the road and
+/// `detach::is_detached()` (see `the_preview_ring_is_ours`; used by `wait_preview_channel` to wait
+/// on `this_viewers_wake_event` instead of the serving viewer's preview event).
 fn the_preview_ring_was_left() -> bool {
     the_rings_carry_messages() && crate::app::detach::is_detached()
 }
 
-/// Whether this message is one only a viewer drawing something can answer: a hover, the keyboard's hover,
-/// or a pin taken up from either.
+/// Whether `message` is a preview only a drawing viewer can answer: `Show`, `ShowKeyboard`, or
+/// `Pin { .. }`. Used by `send_preview` (ring path) to call
+/// `src/app/viewer.rs::make_sure_a_viewer_is_standing` before pushing, so a show is not queued
+/// into a ring with no viewer there to draw it.
 fn a_show(message: &PreviewMessage) -> bool {
     matches!(
         message,
@@ -1989,70 +2064,86 @@ fn a_show(message: &PreviewMessage) -> bool {
     )
 }
 
-/// Send a message to the preview loop and wake it, so that a wait in progress ends at once.
+/// Send a preview message to the preview loop and wake it (never blocks).
+///
+/// ORDER/CONTRACT: when `the_preview_ring_is_ours()`: if `a_show` calls
+/// `src/app/viewer.rs::make_sure_a_viewer_is_standing`; then `SeamMessage::of_preview` encodes
+/// and `preview_ring.push` tries the ring. Ring full (`push` false, traced by `SeamRing::push`)
+/// retries `send_preview_here` (local loop keeps the message after ring-held ones; tray has no
+/// local loop so it is lost after the trace). Either way it then signals
+/// `preview_channel_event` and returns. `of_preview` returning `None` (always for `PinAnswered`;
+/// also a text longer than `SEAM_TEXT_UNITS` via `with_text`) skips the ring and falls through to
+/// `send_preview_here`; if that fails, `note_a_name_a_slot_could_not_carry` traces the loss.
+/// When the ring is not ours (single-process fallback or detached viewer), goes straight to
+/// `send_preview_here`.
 pub(crate) fn send_preview(message: PreviewMessage) {
     if the_preview_ring_is_ours() {
-        // A viewer that has gone is begun again before the show that would have been drawn by nobody is
-        // put in the ring (see `app::viewer`).
+        // WHY: respawn a missing/detached serving viewer before queueing a show, so the message is
+        // not pushed into a ring nobody reads (`src/app/viewer.rs::make_sure_a_viewer_is_standing`).
         if a_show(&message) {
             crate::app::viewer::make_sure_a_viewer_is_standing();
         }
 
-        // A message the ring has no room for is one not carried (see `SeamRing`), and one a slot cannot
-        // carry at all was never offered to it. Neither is waited on, and neither is dropped on the floor:
-        // both fall to this process's own channel below, where a loop here reads one.
+        // CONTRACT: `push` false = ring full (`push` already traced); retry on this process's own
+        // channel via `send_preview_here` (viewer/fallback keeps it after ring messages; tray has
+        // no local loop so it is lost after the trace). `of_preview` None skips the ring and falls
+        // through to the same local-channel attempt at the function's end.
         if let Some(slot) = SeamMessage::of_preview(&message) {
             let carried = the_run_facts().preview_ring.push(slot, "preview");
 
-            // One line per hover and notice put in the ring, on the trace a run asks for: a run whose
-            // previews are missing is told here whether the tray ever sent one (see
-            // `next_preview_message`). Hovers are a pointer's pace and not a tick's, which is what a line
-            // here costs.
+            // TRACE: under `RHP_SEAM_TRACE`, one line per message pushed into the preview ring;
+            // read against `next_preview_message`'s "loop took" line. Text says "from the tray",
+            // but viewer-side answers (`MeasureProbed`, etc.) also push through here. Hover pace,
+            // not tick pace.
             if carried && std::env::var_os("RHP_SEAM_TRACE").is_some() {
                 eprintln!("seam: the ring took a message from the tray");
             }
 
-            // **A full ring is not a message to wait on**, because this is called from the Explorer
-            // hook's callback and a wait there is Explorer not answering (see `SeamRing`). What a sender
-            // can do instead is say it to a loop of its own, where it has one: a viewer's own answer
-            // keeps its place in the drain after what the ring already holds, and a tray's, which has no
-            // loop, is lost with the trace `push` has already written.
+            // GOTCHA: never wait on a full ring: this is called from Explorer hook callbacks
+            // (`SeamRing`). A sender with a local loop (viewer/fallback) retries on its own channel
+            // via `send_preview_here`, ordered after messages the ring already holds; the tray has
+            // no local loop, so its message is lost after `push`'s drop trace.
             if !carried {
                 send_preview_here(message);
             }
 
-            // Safety: an event of this run's own, signalled: nothing here is dereferenced. Signalled
-            // either way: a reader woken by a ring with no room in it drains what it has, which is what
-            // makes room for the next.
+            // SAFETY: run-owned preview event handle (null on creation failure fails harmlessly),
+            // SetEvent only signals it; nothing dereferenced.
+            // Signalled whether or not `push` succeeded: a woken reader drains what the ring has,
+            // freeing slots for the next sender.
             unsafe {
                 let _ = SetEvent(preview_channel_event());
             }
             return;
         }
 
-        // **A message no slot can carry is one only a process can act on, and it is this one.** The one
-        // such message is the pin planner's answer (`PreviewMessage::PinAnswered`): it names a playlist
-        // and the spawner behind it, which a fixed slot has no room for. The planner is a thread of the
-        // process whose pin it is, and the loop that acts on the answer is that same process's, so its own
-        // channel is the road — read beside the ring by `next_preview_message`. Dropped instead, every
-        // step the pin's own **Next**/**Previous** took would answer nothing: the arc would turn out
-        // `PIN_JOB_GIVEUP` and the pin would never be shown the file it stepped onto.
+        // CONTRACT: no-slot path (reached when `of_preview` returns `None`). Only variant
+        // `of_preview` rejects unconditionally is `PreviewMessage::PinAnswered` (playlist + spawner
+        // does not fit a slot); long paths also return `None` via `with_text`. The planner is a
+        // thread in the process that owns the pin and the loop acting on the answer is that same
+        // process's, so the local channel is the road (`next_preview_message` polls ring then
+        // channel). Dropping it would leave every pin `Next`/`Previous` unanswered until
+        // `src/ui/preview_window/pin_walk.rs::PIN_JOB_GIVEUP` and the pin would never show the file
+        // it stepped onto.
     }
 
-    // A message this process reads is a message kept; one nothing here reads is a loss, and the one road
-    // that can lead here is a name longer than a slot carries sent by a process with no loop of its own —
-    // the tray's, where the hover or the pick it names is a preview the viewer never hears (see
-    // `with_text` and `SeamMessage::of_preview`).
+    // CONTRACT: local-channel fallback for a message the ring did not carry (ring not ours, or
+    // `of_preview` returned None). Failure (`send_preview_here` false: no local loop or send failed)
+    // is a lost message; in production the typical case is a path longer than `SEAM_TEXT_UNITS`
+    // from the tray, which has no loop (`with_text`, `SeamMessage::of_preview`); traced by
+    // `note_a_name_a_slot_could_not_carry`.
     if !send_preview_here(message) {
         note_a_name_a_slot_could_not_carry();
     }
 }
 
-/// Send a message to this process's own preview loop, on the channel its threads share, and wake it.
+/// Send `message` on this process's local preview channel (`PREVIEW_SENDER`) and wake the local
+/// preview loop; answers whether a local loop will read it.
 ///
-/// It is the whole of what a run that draws its own previews ever does with a message, and the one road
-/// a message no ring slot can carry has (see `send_preview` and `next_preview_message`). The answer is
-/// whether a loop of this process will read it, which is whether this process has one.
+/// CONTRACT: returns false when `PREVIEW_SENDER` is poisoned or `None` (two-process tray has no
+/// local loop), or when `tx.send` fails (receiver dropped). On success calls `wake_preview_loop()`
+/// and returns true. Used by single-process fallback, a detached viewer, ring-full retry, and
+/// no-slot fallback (see `send_preview`, `next_preview_message`).
 fn send_preview_here(message: PreviewMessage) -> bool {
     let Ok(sender) = PREVIEW_SENDER.lock() else {
         return false;
@@ -2065,23 +2156,27 @@ fn send_preview_here(message: PreviewMessage) -> bool {
         return false;
     }
 
-    // Signalled after the send rather than before, so an armed wait can only be woken by a message
-    // that is already in the channel to be read.
+    // ORDER: send before `wake_preview_loop`, so a waiter woken by the event is guaranteed to find
+    // the message already in the channel.
     wake_preview_loop();
     true
 }
 
+/// This process's local preview-loop sender, `Some(tx)` once
+/// `src/ui/preview_window/event_loop.rs::run_preview_window` has created its channel; `None` in
+/// a tray with no local preview thread. `send_preview_here` reads it; tests swap it under the
+/// mutex.
 pub(crate) static PREVIEW_SENDER: Lazy<Mutex<Option<Sender<PreviewMessage>>>> =
     Lazy::new(|| Mutex::new(None));
 
-/// The next preview message waiting, or `None`: off the ring where the two sides are two processes, off
-/// this process's channel otherwise — and off that same channel where the ring holds nothing, which is
-/// where a message no slot can carry is sent (see `send_preview`).
+/// Next preview message, if any: prefers the run ring when `the_preview_ring_is_ours`, then this
+/// process's local channel (`rx.try_recv`), which is also the only road for a detached viewer or
+/// single-process fallback, and where no-slot/ring-full messages are delivered.
 ///
-/// It is asked of the same `Receiver` on both roads, so a caller never learns which one answered it: the
-/// channel's own reader is the loop, and the three places that read it — the loop's drain, its wait, and
-/// the carry a drag is made of — are the whole of what a message is read out of (see
-/// `pin_drag::Carry::drain`).
+/// CONTRACT: non-blocking; ring messages are returned before local-channel messages. The only
+/// three readers are the loop's drain (`src/ui/preview_window/event_loop.rs`), the drag carry
+/// (`src/ui/preview_window/pin_drag.rs::Carry::drain`) and `wait_preview_channel`; all ask the
+/// same `Receiver`, so callers cannot tell which road answered (see `send_preview`).
 pub(crate) fn next_preview_message(rx: &Receiver<PreviewMessage>) -> Option<PreviewMessage> {
     if the_preview_ring_is_ours() {
         let message = the_run_facts()
@@ -2089,10 +2184,9 @@ pub(crate) fn next_preview_message(rx: &Receiver<PreviewMessage>) -> Option<Prev
             .pop()
             .and_then(|slot| slot.as_preview());
 
-        // One line per message the ring hands over, on the trace a run asks for: a hover that was sent and
-        // never taken is the difference this line is read against `send_preview`'s. It is a message's pace
-        // and not a tick's — the wait calls this on every turn of an idle loop, and a message that is not
-        // there costs one `is_some`.
+        // TRACE: under `RHP_SEAM_TRACE`, one line per message popped from the preview ring;
+        // compare against `send_preview`'s "ring took" line to find a sent-but-never-taken hover.
+        // Only runs when a message exists (an idle wait pays only `is_some` checks, no env lookup).
         if message.is_some() && std::env::var_os("RHP_SEAM_TRACE").is_some() {
             eprintln!("seam: the loop took a message off the preview ring");
         }
@@ -2101,40 +2195,34 @@ pub(crate) fn next_preview_message(rx: &Receiver<PreviewMessage>) -> Option<Prev
             return message;
         }
 
-        // And this process's own channel, which is where a message no slot can carry is sent (see
-        // `send_preview`): the pin's planner answers a press in this process and the loop that acts on
-        // that answer is this process's, so it is the one road the answer has. The ring is asked first,
-        // and a slot a reader could not make a message of is not one: what both roads carry is acted on
-        // in the order the loop drains them.
+        // Ring empty (or a slot `as_preview` could not decode): try this process's own channel,
+        // which carries no-slot answers (`PinAnswered`) and ring-full retries (`send_preview`).
+        // Ring first, then channel fixes drain order for what both roads carry.
         return rx.try_recv().ok();
     }
 
     rx.try_recv().ok()
 }
 
-/// Wait for a preview message or for window input, whichever comes first.
+/// Wait up to `wait_ms` for a preview message or window input; returns `Some(message)` if one is
+/// waiting, else `None` (timeout, wake with no message, or input queued).
 ///
-/// This is what makes a pinned window follow the hand at the pointer's own
-/// pace rather than at the pace of the repaint: waiting on the message queue instead of on the
-/// channel wakes the moment the pointer moves, and costs nothing extra when idle.
-///
-/// The wait is on two things at once: the message queue, and the channel's own event. The event
-/// is what the slicing this used to do was standing in for. A wait that could not see the channel
-/// had to wake on a timer to ask it, so `wait_ms` was cut into eight-millisecond slices and each
-/// one was a kernel wait followed by a poll of an empty channel — which for a loop with nothing
-/// on screen, waiting `IDLE_WAIT_MS`, was a hundred kernel transitions a second for the whole
-/// life of the process, doing nothing. A send now signals the event, so the wait ends where the
-/// message lands, and an idle loop costs one wait per tick.
-///
-/// The event is manual-reset and is reset after the wait rather than at the send, which is what
-/// makes the arm-then-send race safe: a message that arrived between the poll above and the wait
-/// below has already signalled it, so the wait returns at once instead of sleeping through a
-/// message that is in the queue.
+/// CONTRACT: polls `next_preview_message(rx)` first, then waits via `MsgWaitForMultipleObjectsEx`
+/// on one event plus this thread's message queue (`QS_ALLINPUT`, `MWMO_INPUTAVAILABLE`), resets
+/// the event after the wait, polls `next_preview_message(rx)` again, then
+/// `PeekMessageW(PM_NOREMOVE)`: queued input returns `None` at once so the loop pumps it on the
+/// next turn (e.g. a resize `WM_MOUSEMOVE` left by the loop's capped pump).
+/// WHY manual-reset reset-after-wait: `send_preview` signals after enqueueing; a message sent
+/// between the pre-wait poll and the wait leaves the event set, so the wait returns at once
+/// rather than sleeping through a queued message. Resetting at send instead would lose a wake.
+/// GOTCHA: a detached viewer (`the_preview_ring_was_left`) waits on/resets its own
+/// `this_viewers_wake_event` instead of the run preview event, which belongs to the serving
+/// viewer.
 pub(crate) fn wait_preview_channel(
     rx: &Receiver<PreviewMessage>,
     wait_ms: u64,
 ) -> Option<PreviewMessage> {
-    // A message sent just before the wait is answered without waiting at all.
+    // Poll before arming the wait: a message already queued returns without waiting.
     if let Some(message) = next_preview_message(rx) {
         return Some(message);
     }
@@ -2142,15 +2230,13 @@ pub(crate) fn wait_preview_channel(
     let event = preview_channel_event();
     let handles = [event];
     if the_preview_ring_was_left() {
-        // **A viewer that has become a window of its own is not in the room any more.** The event is the
-        // one the viewer that took its place is waiting on, and this wait resets it after the wait — a
-        // wake eaten out from under the viewer the hover was meant for. So this process waits on its own
-        // wake event and its own message queue alone, and its own channel is still polled below, on
-        // whatever the wait hands back (see `this_viewers_wake_event`).
+        // ORDER: detached viewer waits on its own wake event (`this_viewers_wake_event`) and
+        // resets it after the wait; waiting on/resetting the run preview event would steal a wake
+        // meant for the serving viewer that replaced it. Its local channel is still polled below.
         let wake = this_viewers_wake_event();
         let handles = [wake];
-        // Safety: a wait on an event of this process's own and this thread's message queue for a
-        // bound; nothing here is dereferenced.
+        // SAFETY: process-owned wake event plus this thread's message queue, bounded wait; nothing
+        // dereferenced.
         unsafe {
             let _ = MsgWaitForMultipleObjectsEx(
                 Some(&handles),
@@ -2161,8 +2247,8 @@ pub(crate) fn wait_preview_channel(
             let _ = ResetEvent(wake);
         }
     } else {
-        // Safety: an event of this run's own, waited on for a bound and reset after the wait, which is what
-        // makes the arm-then-send race safe; nothing here is dereferenced.
+        // SAFETY: run-owned preview event plus this thread's message queue, bounded wait, reset
+        // after the wait; nothing dereferenced.
         unsafe {
             let _ = MsgWaitForMultipleObjectsEx(
                 Some(&handles),
@@ -2174,15 +2260,17 @@ pub(crate) fn wait_preview_channel(
         }
     }
 
-    // Woken by input, by a message, or by the timeout. Either way the channel is only ever
-    // polled, never blocked on, so the queue is never left unpumped while a drag is going.
+    // Woken by input, message, or timeout: the channel is always polled non-blocking, never
+    // blocked on. Input queued is left for the loop's pump; a queued move returns `None` below so
+    // the loop goes round and dispatches it.
     if let Some(message) = next_preview_message(rx) {
         return Some(message);
     }
 
-    // Input alone is a reason to go round the loop now rather than to sit out the rest of
-    // the tick: the queue holds the move the wait woke for.
+    // GOTCHA: a queued window message returns `None` without consuming it, so the caller loops
+    // immediately and its pump dispatches the move; never sleep out the tick with input waiting.
     let mut msg = MSG::default();
+    // SAFETY: `PM_NOREMOVE` only peeks this thread's queue into the local `MSG`; no pointer escapes.
     unsafe {
         if PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE).as_bool() {
             return None;
@@ -2192,157 +2280,202 @@ pub(crate) fn wait_preview_channel(
     None
 }
 
-/// Wheel notches handed to a text preview. Signed: up is positive. Swapped to
-/// zero by the preview thread, so a notch is counted once.
+/// Signed wheel delta handed to a scrollable text preview.
+///
+/// UNIT: raw `WM_MOUSEWHEEL` delta (`mouseData >> 16`; 120 = one notch, precision wheels send
+/// sub-notch values); positive = wheel up (toward the document start).
+/// CONTRACT: added by `src/shell/wheel_input.rs::wheel_hook_proc` only over `TEXT_SCROLL_REGION`
+/// while `Ctrl` is up (`Ctrl` down feeds `PIN_TEXT_SIZE_DELTA`) and `preview_takes_the_wheel(block)`
+/// holds; drained once by `take_text_scroll_delta` (`swap(0)`).
 pub(crate) static TEXT_SCROLL_DELTA: Fact<AtomicI32> = Fact::of(|facts| &facts.text_scroll_delta);
 
-/// Wheel notches handed to a pinned picture, in the same units and on the same terms as
-/// the text preview's own count above: signed, swapped to zero by the reader, and added
-/// to only where the pointer is inside the box the pin published.
+/// Signed wheel delta handed to a pinned zoomable picture
+/// (`src/ui/preview_window/media_types.rs::MediaType::is_zoomable_picture`).
+///
+/// UNIT: raw wheel delta, 120 = one notch, positive = up = zoom in; sub-notch values kept as a
+/// fraction by the reader.
+/// CONTRACT: added by `src/shell/wheel_input.rs::wheel_hook_proc` only over `PIN_ZOOM_REGION` and
+/// when `preview_takes_the_wheel(block)` holds; drained once by `take_pin_zoom_delta`.
 pub(crate) static PIN_ZOOM_DELTA: Fact<AtomicI32> = Fact::of(|facts| &facts.pin_zoom_delta);
 
-/// Wheel notches handed to a pin's volume control, on the same terms as the counts
-/// above: signed (up is louder), swapped to zero by the reader, and added to only
-/// where the pointer is over the volume popup or the button that opens it.
+/// Signed wheel delta handed to a pin's volume control.
+///
+/// UNIT: raw wheel delta, 120 = one notch, positive = up = louder; sub-notch values kept. One notch
+/// is `VOLUME_WHEEL_STEP` (5) percent (`WHEEL_LEVEL_UNITS_PER_PERCENT` = 24 units per percent).
+/// CONTRACT: added by `src/shell/wheel_input.rs::wheel_hook_proc` only over `PIN_VOLUME_REGION` (open
+/// popup panel plus its button, or the button alone) when `preview_takes_the_wheel(block)` holds;
+/// drained once by `take_pin_volume_delta`.
 pub(crate) static PIN_VOLUME_DELTA: Fact<AtomicI32> = Fact::of(|facts| &facts.pin_volume_delta);
 
-/// Wheel notches handed to a pin's pace control, on the same terms as the volume count
-/// above: signed (up is faster), swapped to zero by the reader, and added to only where
-/// the pointer is over the pace's panel or the button that opens it.
+/// Signed wheel delta handed to a pin's pace (FPS) control.
+///
+/// UNIT: raw wheel delta, 120 = one notch = one frame/s (`WHEEL_FPS_UNITS_PER_FRAME`); positive = up
+/// = faster.
+/// CONTRACT: added by `src/shell/wheel_input.rs::wheel_hook_proc` only over `PIN_FPS_REGION` (open
+/// popup panel unioned with its button, or the button alone) when `preview_takes_the_wheel(block)`
+/// holds; drained once by `take_pin_fps_delta`.
 pub(crate) static PIN_FPS_DELTA: Fact<AtomicI32> = Fact::of(|facts| &facts.pin_fps_delta);
 
-/// Wheel notches handed to a pinned page's own text size, on the same terms again: a notch turned
-/// over a page with `Ctrl` held is how large that page is drawn rather than where it is (see
-/// `text_size_after_notches`).
+/// Signed wheel delta handed to a pinned page's own text size.
+///
+/// CONTRACT: added by `src/shell/wheel_input.rs::wheel_hook_proc` only over `TEXT_SCROLL_REGION`
+/// with `Ctrl` held, or over `TEXT_SIZE_REGION` (a pinned page with no scroll) with `Ctrl` held,
+/// and when `preview_takes_the_wheel(block)` holds; positive = up = larger. Drained once by
+/// `take_text_size_delta`; only `signum()` is used (see
+/// `src/ui/preview_window/pointer.rs::text_size_after_notches`).
 pub(crate) static PIN_TEXT_SIZE_DELTA: Fact<AtomicI32> =
     Fact::of(|facts| &facts.pin_text_size_delta);
 
-/// Wheel notches handed to the playlist band under a pinned sound's card, on the same terms: signed
-/// (up is toward the first row), swapped to zero by the reader.
+/// Signed wheel delta handed to the playlist band under a pinned sound's card.
+///
+/// UNIT: raw wheel delta, 120 = one notch, positive = up = toward the band's first row.
+/// CONTRACT: added by `src/shell/wheel_input.rs::wheel_hook_proc` only over `PIN_PLAYLIST_BAND` when
+/// `preview_takes_the_wheel(block)` holds; drained once by `take_pin_playlist_delta` ->
+/// `src/ui/preview_window/pin_playlist.rs::step_the_notches`.
 pub(crate) static PIN_PLAYLIST_DELTA: Fact<AtomicI32> = Fact::of(|facts| &facts.pin_playlist_delta);
 
-/// Whether the preview on screen is the surface the pointer is standing on, published by the
-/// preview thread once a tick.
+/// Per-block: whether the preview surface on screen is the one the pointer stands on, published by
+/// the preview loop once a tick (`src/ui/preview_window/event_loop.rs::publish_current_preview_hover`).
 ///
-/// It is what makes a pin *scrollable the moment it is raised*: a notch over a preview used to be
-/// this app's only while the pin was the window the keyboard was in — Always On Top, or the window
-/// the user had clicked into — so a pin raised over the listing they were working in took no notch
-/// and had to be clicked once before it would scroll. The pointer is over the pin the whole time;
-/// the keyboard is in the listing behind it, which is the point of the raise (see
-/// `Pin Mode → Update Preview → Move to Top`).
-///
-/// It is published rather than asked here because a `WH_MOUSE_LL` callback may not walk the
-/// desktop to find out what is in front — the same reason the pin's key owners are published by
-/// the same tick (see `key_input::publish_pin_key_owner`). One tick of staleness is all it can be
-/// wrong by, and a notch is turned by a hand that is not moving.
+/// WHY: makes a raised pin scrollable without a click. `src/shell/key_input.rs::pin_owns_foreground`
+/// is false while the keyboard stays in the listing behind a non-topmost pin; a
+/// `Pin Mode → Update Preview → Move to Top` raise keeps focus in the listing, and
+/// `src/shell/wheel_input.rs::preview_takes_the_wheel` also accepts `the_pointer_is_on(block)`.
+/// GOTCHA: published rather than asked from the hook because a `WH_MOUSE_LL` callback may not walk
+/// the desktop (same road as `publish_pin_key_owner`); staleness is at most one tick, and the wheel
+/// is turned by a hand that has stopped moving.
 pub(crate) static PREVIEW_UNDER_POINTER: Fact<AtomicU32> =
     Fact::of(|facts| &facts.preview_under_pointer);
 
-/// Publish what the pointer is on, from the tick that is allowed to ask the desktop (see
-/// `PREVIEW_UNDER_POINTER`).
+/// Publish the serving block's `PREVIEW_UNDER_POINTER` (Release); caller is the preview loop's
+/// tick (`src/ui/preview_window/event_loop.rs::publish_current_preview_hover`).
 pub(crate) fn publish_preview_under_the_pointer(under: bool) {
     PREVIEW_UNDER_POINTER.store(u32::from(under), Ordering::Release);
 }
 
-/// Wheel notches a text preview has been given since this was last called, in
-/// wheel units (120 to a notch).
+/// Drain `TEXT_SCROLL_DELTA` (`swap(0)`) and return the raw wheel delta since the previous call.
+///
+/// CONTRACT: signed, 120 = one notch, up positive; the caller negates the notches to scroll toward
+/// the document start and carries sub-notch residue (`src/ui/preview_window/event_loop.rs`).
 pub(crate) fn take_text_scroll_delta() -> i32 {
     TEXT_SCROLL_DELTA.swap(0, Ordering::AcqRel)
 }
 
-/// Wheel notches a pinned page has been given for its own text size since this was last called, in
-/// wheel units (120 to a notch). Signed, up being larger.
+/// Drain `PIN_TEXT_SIZE_DELTA` (`swap(0)`) and return the raw wheel delta since the previous call.
+///
+/// CONTRACT: signed, 120 = one notch, positive = up = larger; the caller uses `signum()` only
+/// (`src/ui/preview_window/event_loop.rs` -> `step_pinned_text_size`).
 pub(crate) fn take_text_size_delta() -> i32 {
     PIN_TEXT_SIZE_DELTA.swap(0, Ordering::AcqRel)
 }
 
-/// Wheel notches a pinned picture has been given since this was last called, in wheel
-/// units (120 to a notch). Signed, up being positive — which is a zoom in.
+/// Drain `PIN_ZOOM_DELTA` (`swap(0)`) and return the raw wheel delta since the previous call.
+///
+/// CONTRACT: signed, 120 = one notch, positive = zoom in; caller divides by `WHEEL_DELTA` as `f32`
+/// (`src/ui/preview_window/event_loop.rs` -> `aim_pin_zoom`), keeping sub-notch values.
 pub(crate) fn take_pin_zoom_delta() -> i32 {
     PIN_ZOOM_DELTA.swap(0, Ordering::AcqRel)
 }
 
-/// Wheel notches a pin's playlist band has been given since this was last called, in wheel units
-/// (120 to a notch). Signed, up being toward the band's first row.
+/// Drain `PIN_PLAYLIST_DELTA` (`swap(0)`) and return the raw wheel delta since the previous call.
+///
+/// CONTRACT: signed, 120 = one notch, positive = up = toward the band's first row.
 pub(crate) fn take_pin_playlist_delta() -> i32 {
     PIN_PLAYLIST_DELTA.swap(0, Ordering::AcqRel)
 }
 
-/// How many presses the desktop has handed to a window that is not ours since the run began.
+/// Process-local monotonic count of desktop presses (left/right button) that landed on something
+/// other than this app's windows; incremented from the low-level mouse hook (`note_a_press_elsewhere`).
 ///
-/// **A pin takes no activation, so a click on another window is not something a pin is sent.** The low
-/// level mouse hook is the one place this app sees one, and it counts it here: what a pin's search field
-/// asks is whether the count has moved since it last looked, because a hand that has pressed something
-/// else has named something else and the caret it was holding is ended by that (see
-/// `pin_playlist::the_tick_is_owed_a_repaint`, and `note_a_press_elsewhere` below).
+/// WHY: a pin takes no activation, so a click elsewhere never arrives as a window message. Readers
+/// compare this count with their own last-seen value: out-of-focus close
+/// (`src/ui/preview_window/event_loop.rs`, and
+/// `src/ui/preview_window/pin_lifecycle.rs::a_press_elsewhere_closes_the_pin`), blurring the playlist
+/// search field (`src/ui/preview_window/pin_playlist.rs::the_tick_is_owed_a_repaint`), and the pin
+/// take-up snapshot (`src/ui/preview_window/pin_window.rs::pin_presses_at_take_up`).
+/// GOTCHA: plain `AtomicU64`, not a `Fact`/`RunFact` — the wheel hook that writes it runs in the
+/// viewer process (tray in fallback mode), the same process as the preview loop that reads it.
 static PRESSES_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 
-/// Note a press the desktop handed to a window that is not ours (see `PRESSES_ELSEWHERE`).
+/// Increment `PRESSES_ELSEWHERE`; called by `src/shell/wheel_input.rs::note_a_press_on` for a press
+/// not on this app's window, or over the pin's box while another window covers it.
 ///
-/// The hook is on every press on the desktop, so this is one atomic and nothing else.
+/// GOTCHA: runs inside the `WH_MOUSE_LL` callback (`WM_LBUTTONDOWN`/`WM_RBUTTONDOWN`) — one atomic,
+/// no lock, allocation or wait.
 pub(crate) fn note_a_press_elsewhere() {
     PRESSES_ELSEWHERE.fetch_add(1, Ordering::AcqRel);
 }
 
-/// How many presses elsewhere have been counted so far (see `PRESSES_ELSEWHERE`).
+/// Current `PRESSES_ELSEWHERE` count (Acquire; monotonic until `u64` wrap).
 pub(crate) fn presses_elsewhere() -> u64 {
     PRESSES_ELSEWHERE.load(Ordering::Acquire)
 }
 
-/// Wheel notches a pin's volume control has been given since this was last called, in
-/// wheel units (120 to a notch). Signed, up being louder.
+/// Drain `PIN_VOLUME_DELTA` (`swap(0)`) and return the raw wheel delta since the previous call.
+///
+/// CONTRACT: signed, 120 = one notch, positive = up = louder; sub-notch values kept (one wheel unit
+/// is 1/24 percent, see `WHEEL_LEVEL_UNITS_PER_PERCENT`).
 pub(crate) fn take_pin_volume_delta() -> i32 {
     PIN_VOLUME_DELTA.swap(0, Ordering::AcqRel)
 }
 
-/// Wheel notches a pin's pace control has been given since this was last called, in wheel units
-/// (120 to a notch). Signed, up being faster.
+/// Drain `PIN_FPS_DELTA` (`swap(0)`) and return the raw wheel delta since the previous call.
+///
+/// CONTRACT: signed, 120 = one notch = one frame/s (`WHEEL_FPS_UNITS_PER_FRAME`), positive = faster.
 pub(crate) fn take_pin_fps_delta() -> i32 {
     PIN_FPS_DELTA.swap(0, Ordering::AcqRel)
 }
 
-/// Whether a pace notch is waiting to be read, so the preview loop can keep its frame cadence for
-/// the glide it began (see `pin_volume_delta_pending`).
+/// Whether `PIN_FPS_DELTA` is non-zero (a pace notch not yet drained); read by
+/// `src/ui/preview_window/pin_chrome_layout.rs::pin_fps_is_moving` so the preview loop keeps its
+/// frame cadence while a wheel turns the pace.
 pub(crate) fn pin_fps_delta_pending() -> bool {
     PIN_FPS_DELTA.load(Ordering::Acquire) != 0
 }
 
-/// Whether a volume notch is waiting to be read, so the preview loop can keep its frame cadence
-/// for it rather than let the level land on its own slow wait (see `wait_before_the_next_tick`).
+/// Whether `PIN_VOLUME_DELTA` is non-zero (a volume notch not yet drained); read by
+/// `src/ui/preview_window/pin_chrome_layout.rs::pin_volume_is_moving` so the preview loop keeps its
+/// frame cadence while a wheel turns the volume.
 pub(crate) fn pin_volume_delta_pending() -> bool {
     PIN_VOLUME_DELTA.load(Ordering::Acquire) != 0
 }
 
-/// The two window handles a standing pin answers keys for, as raw pointers, or zero.
+/// Per-block HWND values (`u64`, `0` = none) a standing pin answers keys for: `PIN_KEYS_OWNER` is
+/// the pin's own window (the activated window); `PIN_KEYS_VIDEO` is the player's own window when a
+/// film pin is drawn by it.
 ///
-/// Published by the preview loop on every tick rather than asked for from inside the hook, which
-/// may not take a lock and may not walk the desktop: two atomics and a compare are all a
-/// `WH_KEYBOARD_LL` callback may afford, because every keystroke on the machine waits for it to
-/// return and Windows removes a hook that is slow.
+/// CONTRACT: published together each tick by `publish_pin_key_owner`
+/// (`src/ui/preview_window/event_loop.rs`); read lock-free by `the_windows_of_the_pin` and
+/// `the_pin_of_the_window` from `WH_KEYBOARD_LL` callbacks (`src/shell/key_input.rs`).
+/// GOTCHA: the callback runs on every keystroke and Windows drops slow hooks
+/// (`LowLevelHooksTimeout`); it may not take a lock or walk the desktop, hence two atomics.
 pub(crate) static PIN_KEYS_OWNER: Fact<AtomicU64> = Fact::of(|facts| &facts.pin_keys_owner);
 pub(crate) static PIN_KEYS_VIDEO: Fact<AtomicU64> = Fact::of(|facts| &facts.pin_keys_video);
 
-/// Whether the standing pin is `Pin Mode → Always on Top`, published beside the two handles for
-/// the same reason: a window that is above everything is the window the pointer is over, so the
-/// notch a hand turns on it is the pin's whether or not the keyboard happens to be in it (see
-/// `pin_owns_foreground`).
+/// Per-block: whether the standing pin is `Pin Mode → Always on Top` (`false` when no pin is up).
+///
+/// CONTRACT: published each tick by `publish_pin_always_on_top` beside `PIN_KEYS_OWNER`; read by
+/// `src/shell/key_input.rs::pin_owns_foreground` (called from
+/// `src/shell/wheel_input.rs::preview_takes_the_wheel`) so a topmost pin takes the wheel regardless
+/// of foreground.
 pub(crate) static PIN_KEYS_TOPMOST: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_keys_topmost);
 
-/// Tell the hook which windows a standing pin is answering for, or that there is no such pin.
+/// Publish the serving block's `PIN_KEYS_OWNER`/`PIN_KEYS_VIDEO`; `(0, 0)` = no pin up.
 ///
-/// Called by the preview loop on the tick it settles the pin's chrome, which is the same tick that
-/// already knows whether a pin is up and which player it is showing. Passing zero for the video
-/// handle is the normal case — a pin showing an image has no player to lose keys to.
+/// CONTRACT: called each tick by `src/ui/preview_window/event_loop.rs`: `owner` is `pinned_window()`
+/// when pinned else `0`; `video` is the film's own window
+/// (`src/ui/preview_window/pin_film_host.rs::the_films_own_window`) or `VIDEO_HWND` when
+/// `owner != 0`, else `0`. Release stores; readers use Acquire.
 pub(crate) fn publish_pin_key_owner(owner: u64, video: u64) {
     PIN_KEYS_OWNER.store(owner, Ordering::Release);
     PIN_KEYS_VIDEO.store(video, Ordering::Release);
 }
 
-/// The two windows the pin of `block` answers keys for, as it last published them, or two zeros where
-/// that viewer has no pin up (see `PIN_KEYS_OWNER`).
+/// The `(owner, video)` HWND values `block` last published; `(0, 0)` where that block has no pin up.
 ///
-/// **A key of the pin's belongs to whichever window of the run holds it**, so the hook that takes one
-/// asks every block before it decides the caret is nobody's (see `asked_blocks`).
+/// CONTRACT: Acquire loads of `PIN_KEYS_OWNER`/`PIN_KEYS_VIDEO` in `block`. Used by
+/// `src/shell/key_input.rs::pin_owns_foreground`, and by `the_pin_of_the_window`, which scans every
+/// live block (`asked_blocks()`) because a pin window belongs to whichever block published its HWND.
 pub(crate) fn the_windows_of_the_pin(block: &'static ViewerFacts) -> (u64, u64) {
     (
         PIN_KEYS_OWNER.in_block(block).load(Ordering::Acquire),
@@ -2350,16 +2483,17 @@ pub(crate) fn the_windows_of_the_pin(block: &'static ViewerFacts) -> (u64, u64) 
     )
 }
 
-/// Whether that pin stands above every other window (see `PIN_KEYS_TOPMOST`).
+/// Whether `block`'s pin stands above every other window (Acquire load of `PIN_KEYS_TOPMOST`).
 pub(crate) fn the_pin_stands_over_everything(block: &'static ViewerFacts) -> bool {
     PIN_KEYS_TOPMOST.in_block(block).load(Ordering::Acquire)
 }
 
-/// The block whose pin answers for the window `foreground`, or `None` where no pin of this run's does.
+/// The first live block whose published `PIN_KEYS_OWNER` or `PIN_KEYS_VIDEO` equals `foreground`, or
+/// `None` for `0`/no match.
 ///
-/// **A key of the pin's belongs to whichever window of the run holds it**, and there is exactly one such
-/// answer: the block is asked of every one the run has standing, and the key is counted in the one it
-/// answers with (see `key_input::pin_owns_caret` for what a window of a pin's is).
+/// INVARIANT: a pin HWND belongs to exactly one viewer block, so at most one block matches; the scan
+/// (`asked_blocks()`) returns the first in block order. Match rule: `owner != 0 && (foreground == owner
+/// || (video != 0 && foreground == video))` — same as `src/shell/key_input.rs::pin_owns_caret`.
 pub(crate) fn the_pin_of_the_window(foreground: u64) -> Option<&'static ViewerFacts> {
     if foreground == 0 {
         return None;
@@ -2371,16 +2505,17 @@ pub(crate) fn the_pin_of_the_window(foreground: u64) -> Option<&'static ViewerFa
     })
 }
 
-/// Whether a find bar is up over that pin's page (see `PIN_FIND_BAR_UP`).
+/// Whether `block`'s pin has a find bar up (Acquire load of `PIN_FIND_BAR_UP.in_block(block)`).
 pub(crate) fn the_find_bar_is_up(block: &'static ViewerFacts) -> bool {
     PIN_FIND_BAR_UP.in_block(block).load(Ordering::Acquire)
 }
 
-/// Whether the pointer stands on the surface that `block`'s viewer drew (see `PREVIEW_UNDER_POINTER`).
+/// Whether the pointer stands on the surface `block`'s viewer drew
+/// (`PREVIEW_UNDER_POINTER.in_block(block) != 0`).
 ///
-/// **It is one block's answer and not the run's**, which is the whole of what a detached window owes:
-/// the window the pointer is standing on is the window whose published answer says so, and the viewer
-/// that took the ring over is a viewer the pointer may be nowhere near.
+/// INVARIANT: one block's answer, not the run's — a detached window keeps its own answer, and the
+/// viewer that took the ring over is not where the pointer is. Caller:
+/// `src/shell/wheel_input.rs::preview_takes_the_wheel`.
 pub(crate) fn the_pointer_is_on(block: &'static ViewerFacts) -> bool {
     PREVIEW_UNDER_POINTER
         .in_block(block)
@@ -2388,84 +2523,85 @@ pub(crate) fn the_pointer_is_on(block: &'static ViewerFacts) -> bool {
         != 0
 }
 
-/// Tell the hooks whether the standing pin is above every other window.
+/// Publish the serving block's `PIN_KEYS_TOPMOST` (`false` when no pin is up).
 ///
-/// It is published rather than asked for where it is read for the reason the two handles above
-/// are: a low-level callback may not take the configuration's lock, and every notch on the
-/// machine waits for the answer. No pin up is the same answer as a pin that is not on top —
-/// a hover preview stands in front of everything and needs no exemption (see
-/// `pin_owns_foreground`).
+/// CONTRACT: called each tick by `src/ui/preview_window/event_loop.rs` as
+/// `pin_keys_owner != 0 && pin_always_on_top()`; read lock-free by
+/// `src/shell/key_input.rs::pin_owns_foreground` inside the wheel hook (`WH_MOUSE_LL`).
+/// GOTCHA: `false` for `no pin` must not be read as `behind` — `pin_owns_foreground` answers `true`
+/// for `owner == 0` (a hover preview stands in front of everything) before consulting this fact.
 pub(crate) fn publish_pin_always_on_top(always_on_top: bool) {
     PIN_KEYS_TOPMOST.store(always_on_top, Ordering::Release);
 }
 
-/// Whether the standing pin is shown the file the listing picks (`Pin Mode → Update Preview`),
-/// published beside the two handles above for the same reason: the press road asks it from inside a
-/// `WH_MOUSE_LL` callback, which may take no lock, and every press on the machine waits for the answer.
+/// Per-block: whether the standing pin is shown the file the listing picks (`Pin Mode → Update Preview`).
 ///
-/// **It is what tells a press the pin owes its place from one the pick road is going to answer.** A
-/// press in the listing behind a pin that follows that listing names the file the pin is about to be
-/// shown, and the answer to it is the raise the pick makes — so the press must not put the pin behind
-/// the listing first, which is the Explorer window flashing over the pin for the tick or ten the pick
-/// takes to resolve and the pin takes to come back (see `a_press_puts_us_behind`). A pin that follows
-/// nothing is a pin a press in the listing *is* the answer for, and it goes behind as it always has
-/// (see `note_a_press`).
-///
-/// No pin up is the same answer as a pin that follows nothing: a hover is no window to be kept over a
-/// listing it does not follow.
+/// CONTRACT: published each tick by `publish_the_pin_follows_the_listing` from
+/// `src/ui/preview_window/pin_lifecycle.rs::a_pin_follows_the_listings_picks` (`pin_up && updates &&
+/// !detached`; `Move to Top` is not consulted). Read lock-free by the press road
+/// (`src/shell/explorer_hook/window_state.rs::the_pick_road_answers`, `a_press_puts_us_behind`),
+/// the selection hook (`src/shell/explorer_hook/selection_events.rs`), and detach
+/// (`src/ui/preview_window/pin_detach.rs`).
+/// WHY: a press in the listing behind a following pin is a pick whose `PreviewMessage::PinUpdate` raise
+/// is the answer; lowering the pin first flashes Explorer over it until the pick resolves. A pin that
+/// follows nothing goes behind on that press as before (`src/shell/wheel_input.rs::note_a_press`).
+/// GOTCHA: `false` when no pin is up (same as a pin that follows nothing).
 pub(crate) static PIN_FOLLOWS_THE_LISTING: Fact<AtomicBool> =
     Fact::of(|facts| &facts.pin_follows_the_listing);
 
-/// Tell the press road whether the standing pin is shown the file the listing picks (see
-/// `PIN_FOLLOWS_THE_LISTING`).
+/// Publish the serving block's `PIN_FOLLOWS_THE_LISTING` (Release); caller is
+/// `src/ui/preview_window/event_loop.rs` each tick, from `pin_lifecycle::a_pin_follows_the_listings_picks`.
 pub(crate) fn publish_the_pin_follows_the_listing(follows: bool) {
     PIN_FOLLOWS_THE_LISTING.store(follows, Ordering::Release);
 }
 
-/// Whether the standing pin is shown the file the listing picks, as the preview loop last published
-/// it (see `PIN_FOLLOWS_THE_LISTING`).
+/// Acquire load of the serving block's `PIN_FOLLOWS_THE_LISTING`; lock-free (called from hook callbacks).
 pub(crate) fn the_pin_follows_the_listing() -> bool {
     PIN_FOLLOWS_THE_LISTING.load(Ordering::Acquire)
 }
 
-/// Whether the supported listing in front has an item of its file view focused — a row the mouse
-/// selected or the keyboard walked — rather than its navigation pane, address bar, search box,
-/// toolbar, title bar, a press on another program, or a view holding no item at all.
+/// Per-block: whether a supported listing in front has an item of its file view focused (not its
+/// navigation pane, address bar, search box, toolbar, title bar, empty view, or another program's press).
 ///
-/// Published by the explorer hook each pinned tick for `Pin Mode → Shortcuts → In-Focus Only`: a
-/// pin following the focused item of a supported listing in front counts as in focus there, and no
-/// press or focus in the listing's chrome does (see `shortcut_reaches_the_pin`).
+/// CONTRACT: published every tick by `publish_pin_listing_item_focused` from
+/// `src/shell/explorer_hook/pin_watch.rs::PinUpdateWatch::listing_item_focused` (`focused_listing_item
+/// && !press_on_no_item`); false when no pin is up, previews are held back, or `Update Preview` is off.
+/// Read by `src/ui/preview_window/event_loop.rs` into
+/// `src/ui/preview_window/pin_lifecycle.rs::shortcut_reaches_the_pin` for
+/// `Pin Mode → Shortcuts → In-Focus Only`.
 pub(crate) static PIN_LISTING_ITEM_FOCUSED: Fact<AtomicBool> =
     Fact::of(|facts| &facts.pin_listing_item_focused);
 
-/// Tell the pin's shortcut reach whether the listing in front has an item of its file view focused
-/// (see `PIN_LISTING_ITEM_FOCUSED`).
+/// Publish the serving block's `PIN_LISTING_ITEM_FOCUSED` (Release); called from
+/// `src/shell/explorer_hook/main_loop.rs` each tick.
 pub(crate) fn publish_pin_listing_item_focused(focused: bool) {
     PIN_LISTING_ITEM_FOCUSED.store(focused, Ordering::Release);
 }
 
-/// Whether the listing in front has an item of its file view focused, as the hook last published
-/// it (see `PIN_LISTING_ITEM_FOCUSED`).
+/// Acquire load of the serving block's `PIN_LISTING_ITEM_FOCUSED`.
 pub(crate) fn the_pin_listing_item_focused() -> bool {
     PIN_LISTING_ITEM_FOCUSED.load(Ordering::Acquire)
 }
 
-/// The pin's own key commands, one count per command of `PIN_COMMAND_COUNT`, in the order that table
-/// lists them (see `take_pin_key_presses`).
+/// Per-block counters, one `AtomicU32` per command index `0..PIN_COMMAND_COUNT` (rows of
+/// `PIN_KEY_COMMANDS`, plus index 13 = `PIN_COMMAND_PIN_KEY`); drained by `take_pin_key_presses`.
 static PIN_KEY_PRESSES: Fact<[AtomicU32; PIN_COMMAND_COUNT]> =
     Fact::of(|facts| &facts.pin_key_presses);
 
-/// The Win chords a standing pin answers, in the order the numbers the hook counts them under name them:
-/// the pin's own minimize, and its window carried to the display on that side (see
-/// `key_input::pin_win_chord` and `preview_window::hook_pin_win_chord`).
+/// Per-block counters for the Win chords the hook swallows: `0` minimize, `1`/`2` move the window to
+/// the display on the left/right (`PIN_WIN_CHORD_COUNT` = 3). Counted by
+/// `src/shell/key_input.rs::PinWinChord::counted`, decoded by
+/// `src/ui/preview_window/window_proc.rs::hook_pin_win_chord`.
 static PIN_WIN_CHORDS: Fact<[AtomicU32; PIN_WIN_CHORD_COUNT]> =
     Fact::of(|facts| &facts.pin_win_chords);
 
-/// Take this pin's Win chords, one number per chord and per press since the last call, in order.
+/// Drain the serving block's `PIN_WIN_CHORDS` (swap each counter to 0) into one chord index per
+/// press, ascending index; mirror of `take_pin_key_presses` for the Win/Shell chords.
 ///
-/// The mirror of `take_pin_key_presses` for the chords that are the Shell's rather than the pin's, drained
-/// on the same tick: a chord travels the path a press of the pin's own caption button does, and the loop
-/// acts on it (see `ask_pin`).
+/// CONTRACT: drained on the same tick as `take_pin_key_presses` (`src/ui/preview_window/event_loop.rs`);
+/// each index is decoded by `src/ui/preview_window/window_proc.rs::hook_pin_win_chord` and queued
+/// through `ask_pin` like a caption-button press. Per-chord counters preserve multiplicity, not
+/// inter-chord arrival order.
 pub(crate) fn take_pin_win_chords() -> Vec<u8> {
     PIN_WIN_CHORDS
         .iter()
@@ -2476,11 +2612,11 @@ pub(crate) fn take_pin_win_chords() -> Vec<u8> {
         .collect()
 }
 
-/// Count one Win chord the hook took for `block`'s pin, which the loop drains (see `take_pin_win_chords`).
+/// Increment `block`'s `PIN_WIN_CHORDS[chord]` and wake that viewer loop (`wake_the_viewer_of`);
+/// out-of-range `chord` is ignored.
 ///
-/// Counted in the block whose window held the caret and in no other, for the reason a key command is (see
-/// `note_a_pin_key_command`): the chord is about the pin of that window, and a viewer whose pin never held
-/// the caret has nothing to carry.
+/// CONTRACT: `block` must be the pin block from `the_pin_of_the_window` for the caret's window
+/// (`src/shell/key_input.rs`), so the chord reaches the viewer that owns that pin window.
 pub(crate) fn note_a_pin_win_chord(block: &'static ViewerFacts, chord: u8) {
     if let Some(count) = PIN_WIN_CHORDS.in_block(block).get(chord as usize) {
         count.fetch_add(1, Ordering::AcqRel);
@@ -2488,7 +2624,8 @@ pub(crate) fn note_a_pin_win_chord(block: &'static ViewerFacts, chord: u8) {
     }
 }
 
-/// Take the pin's own key commands, one count per command and per press since the last call.
+/// Drain the serving block's `PIN_KEY_PRESSES` (swap each counter to 0) into one command index per
+/// press, ascending command index (`PIN_KEY_COMMANDS` order; inter-command arrival order is lost).
 pub(crate) fn take_pin_key_presses() -> Vec<u8> {
     PIN_KEY_PRESSES
         .iter()
@@ -2499,14 +2636,13 @@ pub(crate) fn take_pin_key_presses() -> Vec<u8> {
         .collect()
 }
 
-/// Count one press of a command of the pin's key, which the loop drains (see `take_pin_key_presses`).
+/// Increment `block`'s `PIN_KEY_PRESSES[command]` and wake that viewer loop (`wake_the_viewer_of`);
+/// out-of-range `command` is ignored.
 ///
-/// The count is an atomic added to on a low-level hook's own thread, where nothing may be allocated and
-/// nothing may wait, and it is per command because the order the presses came in is what the loop acts
-/// on while the presses themselves are not messages.
-///
-/// It is counted in the block of the window whose caret took the key, and in no other: a command is
-/// swallowed for one window, and a viewer whose pin never held the caret has nothing to act on.
+/// CONTRACT: runs on the `WH_KEYBOARD_LL` callback thread — one `fetch_add`, no lock/allocation/wait;
+/// per-command counters keep multiplicity but not inter-command order. `block` must be the pin block
+/// from `the_pin_of_the_window` for the caret's window (`src/shell/key_input.rs`), because the key
+/// was swallowed for that window only.
 pub(crate) fn note_a_pin_key_command(block: &'static ViewerFacts, command: u8) {
     if let Some(count) = PIN_KEY_PRESSES.in_block(block).get(command as usize) {
         count.fetch_add(1, Ordering::AcqRel);
@@ -2514,71 +2650,81 @@ pub(crate) fn note_a_pin_key_command(block: &'static ViewerFacts, command: u8) {
     }
 }
 
-/// How many commands this hook has counted since the process started, which is the one thing a
-/// reader of the two roads a pin's key can travel can tell apart: a key this hook counted never
-/// became a message, and a key the pin's own window answered never came here (see `pin_owns_caret`).
+/// Test-only: count of pin-key commands the keyboard hook counted on this thread
+/// (`src/shell/key_input.rs::key_hook_proc`).
 ///
-/// It is a `static` of this module's rather than a field of `SeamFacts` because a test is the only
-/// thing that reads it, and a section's layout is no place for a field only a test build has.
+/// WHY: tells the two key roads apart — a key counted here never became a `WM_KEYDOWN` message, while
+/// one answered by the pin's own window never passes here (see `src/shell/key_input.rs::pin_owns_caret`).
+/// Test-only `static` rather than a `SeamFacts` field so the shared section layout has no test-only slot.
 #[cfg(test)]
 pub(crate) static PIN_KEY_COUNTED: AtomicU64 = AtomicU64::new(0);
 
-/// The number of commands this hook has counted (see `PIN_KEY_COUNTED`).
+/// Test-only read of `PIN_KEY_COUNTED` (`Relaxed`).
 #[cfg(test)]
 pub(crate) fn pin_key_counted() -> u64 {
     PIN_KEY_COUNTED.load(Ordering::Relaxed)
 }
 
-/// Whether the playlist band's search field holds the pin's caret, published beside `PIN_FIND_BAR_UP`
-/// and for the same reason: the field is the playlist's, the playlist has a lock, and a
-/// `WH_KEYBOARD_LL` callback may take none. It changes what the hook may do for the same reason too —
-/// a key it swallowed never becomes the `WM_CHAR` a query is typed from.
+/// Per-block: whether the playlist band's search field holds the pin caret, published each tick by
+/// `src/ui/preview_window/event_loop.rs` (`publish_playlist_search_up`, from
+/// `src/ui/preview_window/pin_playlist.rs::search_has_focus`).
+///
+/// WHY atomic: read in `WH_KEYBOARD_LL` (`the_playlist_search_is_up`), which may not take the playlist
+/// lock (`THE_PLAYLIST`). GOTCHA: while true (like `PIN_FIND_BAR_UP`),
+/// `src/shell/key_input.rs::the_pin_answers_key` passes every key on so `TranslateMessage` can make
+/// the field's `WM_CHAR`.
 pub(crate) static PIN_PLAYLIST_SEARCH_UP: Fact<AtomicBool> =
     Fact::of(|facts| &facts.pin_playlist_search_up);
 
-/// Whether the playlist band's search field is the one the keys are going to (see
-/// `PIN_PLAYLIST_SEARCH_UP`).
+/// Acquire load of `PIN_PLAYLIST_SEARCH_UP.in_block(block)`; called by `src/shell/key_input.rs` for
+/// the caret block.
 pub(crate) fn the_playlist_search_is_up(block: &'static ViewerFacts) -> bool {
     PIN_PLAYLIST_SEARCH_UP
         .in_block(block)
         .load(Ordering::Acquire)
 }
 
-/// Tell the hook whether the band's search field holds the caret.
+/// Store the serving block's `PIN_PLAYLIST_SEARCH_UP` (Release); called each tick from
+/// `src/ui/preview_window/event_loop.rs` as `pinned() && pin_playlist::search_has_focus()`.
 pub(crate) fn publish_playlist_search_up(focused: bool) {
     PIN_PLAYLIST_SEARCH_UP.store(focused, Ordering::Release);
 }
 
-/// Whether a find bar is up over the standing pin's page, published beside the two handles and for
-/// the same reason: `text_find::is_open` takes the media lock, and a `WH_KEYBOARD_LL` callback may
-/// take none. It is also the one question that changes what this hook may do at all — a bar that is
-/// up takes every key the pin would have answered, by passing it on.
+/// Per-block: whether a find bar is open over the standing pin's page, published each tick by
+/// `publish_find_bar_up` from `src/ui/preview_window/text_find.rs::is_open`.
+///
+/// WHY atomic: read in `WH_KEYBOARD_LL` (`the_find_bar_is_up`), while `is_open()` takes the
+/// `CURRENT_MEDIA` lock. GOTCHA: true makes `src/shell/key_input.rs::the_pin_answers_key` pass every
+/// key on (same as `PIN_PLAYLIST_SEARCH_UP`) so a swallowed key cannot suppress the field's `WM_CHAR`.
 pub(crate) static PIN_FIND_BAR_UP: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_find_bar_up);
 
-/// Tell the hook whether a find bar is up over the pin's page.
+/// Publish the serving block's `PIN_FIND_BAR_UP` (Release); called each tick from
+/// `src/ui/preview_window/event_loop.rs` as `pinned() && text_find::is_open()`.
 ///
-/// **A swallowed key never becomes a character.** `TranslateMessage` runs after every low-level hook
-/// has returned, so the `WM_CHAR` a text field types from exists only for a key-down the hook let
-/// through. That is why a bar is not another reader of this hook's commands: while it is up the
-/// pin's keys are the field's, and the field's road is a message (see `text_find::key_edit_with`).
+/// GOTCHA: a swallowed key never becomes a character — `TranslateMessage` runs after every low-level
+/// hook returns, so `WM_CHAR` exists only for a key-down the hook passed on. Hence a find bar reads
+/// keys from its window procedure (`src/ui/preview_window/text_find.rs::key_edit_with`), not from
+/// the hook's command counters.
 pub(crate) fn publish_find_bar_up(open: bool) {
     PIN_FIND_BAR_UP.store(open, Ordering::Release);
 }
 
-/// Which of this app's own surfaces the pointer is on, published by the preview loop once a tick.
+/// Per-block packed bitfield (`image`=1, `video`=2, `engine`=4, `custom`=8, `custom_active`=16,
+/// `custom_settling`=32): which of this app's surfaces the pointer is on, published each tick.
 ///
-/// **It is published rather than asked because the surface is not the hook's to find.** One of the
-/// three is a layered window drawn by the process on the other side of the seam, and the others are a
-/// player's window and the engine's, which that process owns as well: `WindowFromPoint` in the tray
-/// would name a handle the tray can hold but not draw a preview in, and the four questions the hook
-/// asks of it — is the pointer on a preview at all, is it on a picture, on a page, on a film — are all
-/// questions about what is *shown* rather than about what the desktop holds. One tick of staleness is
-/// what a surface that appears under a hand can be wrong by, and the hand that put it there is not
-/// also moving the wheel (see `PIN_KEYS_OWNER` for the same road and the same reason).
+/// CONTRACT: written by `publish_preview_cursor_hover`; decoded by `cursor_preview_hover` into
+/// `PreviewCursorHover`. `custom_active`/`custom_settling` are not in `any()` and do not feed
+/// `PREVIEW_UNDER_POINTER` (`publish_current_preview_hover` passes `preview_hover.any()`).
+/// WHY published: the hook cannot find these surfaces itself — the preview/pin layered window, the
+/// player window, the engine window and a spawned custom program's window belong to the viewer/custom
+/// process; `WindowFromPoint` in the tray would name handles it cannot interpret, and the hook asks
+/// what is shown rather than what the desktop holds.
+/// GOTCHA: up to one tick stale; the hand that just put a surface under the pointer is not also
+/// turning the wheel. Same publish-don't-ask road as `PIN_KEYS_OWNER`.
 static PREVIEW_HOVER: Fact<AtomicU32> = Fact::of(|facts| &facts.preview_hover);
 
-/// Whether the surface the pointer stands on is a picture, a film, or a page the engine draws — the
-/// three of them, as the preview loop last saw the pointer (see `PREVIEW_HOVER`).
+/// Decode `PREVIEW_HOVER` (Acquire) into `PreviewCursorHover` (`image`/`video`/`engine`/`custom`
+/// plus `custom_active`/`custom_settling`).
 pub(crate) fn cursor_preview_hover() -> PreviewCursorHover {
     let published = PREVIEW_HOVER.load(Ordering::Acquire);
 
@@ -2592,8 +2738,8 @@ pub(crate) fn cursor_preview_hover() -> PreviewCursorHover {
     }
 }
 
-/// Publish which surface the pointer is on, from the tick that is allowed to ask the desktop (see
-/// `PREVIEW_HOVER`).
+/// Pack `PreviewCursorHover` into the serving block's `PREVIEW_HOVER` (Release); caller is
+/// `src/ui/preview_window/event_loop.rs::publish_current_preview_hover`.
 pub(crate) fn publish_preview_cursor_hover(hover: PreviewCursorHover) {
     let published = u32::from(hover.image)
         | (u32::from(hover.video) << 1)
@@ -2605,135 +2751,155 @@ pub(crate) fn publish_preview_cursor_hover(hover: PreviewCursorHover) {
     PREVIEW_HOVER.store(published, Ordering::Release);
 }
 
-/// The box the preview surface on screen stands in, published by the preview loop once a tick: what the
-/// hook asks instead of walking the desktop for a window it does not own (see `preview_screen_rect`).
+/// Per-block screen box of the preview surface on screen (`PublishedRegion`, signed `i16` edges;
+/// `None` when nothing is up). Published each tick by `src/ui/preview_window/event_loop.rs` from
+/// `src/ui/preview_window/requests.rs::preview_screen_rect`: `webview_preview::screen_rect()` when an
+/// engine document is shown, else the pin/preview/player window rect.
 pub(crate) static PREVIEW_SCREEN_RECT: PublishedRegion =
     PublishedRegion::of(|facts| &facts.preview_rect);
 
-/// The box the preview surface on screen stands in, or nothing where none is (see
-/// `PREVIEW_SCREEN_RECT`).
+/// The serving block's `PREVIEW_SCREEN_RECT`, or `None` when no preview surface is up.
 ///
-/// It is the engine's own box where a document is what is shown, because that is where a document is
-/// drawn: a page that runs is held through the rectangle the engine put its window in, and the hook
-/// cannot ask the engine for it (see `preview_pointer_hold`).
+/// CONTRACT: for an engine-drawn document this is the engine window's box (`webview_preview::screen_rect`),
+/// because a page that runs is held through the rectangle the engine put its window in and the hook
+/// cannot ask the engine itself (see `src/ui/preview_window/pointer.rs::preview_pointer_hold`).
 pub(crate) fn preview_screen_rect() -> Option<(i32, i32, i32, i32)> {
     PREVIEW_SCREEN_RECT.get()
 }
 
-/// Whether the page the engine is drawing is one that **runs** — a document with script of its own in
-/// it rather than a picture of one — published beside the box above.
+/// Per-block: whether the engine is drawing an HTML page that runs (script executes), as opposed
+/// to a static SVG/font specimen.
 ///
-/// It is published rather than derived because the two things it is made of are the preview side's: the
-/// path the engine is showing, and whether that path is a page at all (see `html_is_engine_drawn`).
-/// The rule the hook reads it by is the one the preview side reads for itself: a page that runs is held
-/// through its own rectangle, and a document that cannot be touched is dismissed by the pointer as a
-/// picture is (see `preview_pointer_hold`).
+/// CONTRACT: set each tick by `src/ui/preview_window/event_loop.rs` as
+/// `webview_preview::showing_path().is_some_and(|path| html_is_engine_drawn(&path))`
+/// (`src/ui/preview_window/engine_render.rs::html_is_engine_drawn`); read by `the_engine_page_runs`,
+/// `src/shell/explorer_hook/main_loop.rs` (drag arming) and
+/// `src/ui/preview_window/pointer.rs::preview_pointer_hold`.
+/// WHY published: both inputs (the engine's shown path and the `render_html` switch) live in the
+/// viewer process. A running page is held through its own rectangle; an untouchable document is
+/// dismissed by the pointer like a picture.
 pub(crate) static ENGINE_PAGE_RUNS: Fact<AtomicBool> = Fact::of(|facts| &facts.engine_page_runs);
 
-/// Whether a drag that began on the page the engine drew is still down.
+/// Per-block: whether a drag that began on the engine-drawn page is still down.
 ///
-/// The hook keeps it — a press inside the engine's rectangle arms it, and a tick with no button down at
-/// all stands it down, which is the only reading that says the drag is over — and the preview side
-/// reads it, which is why it crosses. A drag cannot be seen from where the pointer has got to: the page
-/// is under the hand only where the drag began, and everything after that is the page being orbited or
-/// panned (see `preview_pointer_hold`).
+/// CONTRACT: written by the Explorer hook each tick via
+/// `src/ui/preview_window/pointer.rs::note_engine_page_drag` (`src/shell/explorer_hook/main_loop.rs`):
+/// armed on a press inside `preview_screen_rect()` while `the_engine_page_runs()`; cleared on a tick
+/// with no mouse button down (the only reading that says the drag ended). Read by
+/// `src/ui/preview_window/pointer.rs::preview_pointer_hold`; also cleared by `clear_pointer_hold`
+/// when the preview comes down.
+/// WHY the hook keeps it: a drag cannot be read off where the pointer is now — the page is under the
+/// hand only where the drag began; later motion is orbiting/panning.
 pub(crate) static ENGINE_PAGE_DRAG: Fact<AtomicBool> = Fact::of(|facts| &facts.engine_page_drag);
 
-/// Whether the page the engine is drawing is one that runs (see `ENGINE_PAGE_RUNS`), as the viewer
-/// serving the hovers published it: a detached window's page is a pin the user is working in and not a
-/// preview the hook's press rule is about.
+/// Acquire load of the serving block's `ENGINE_PAGE_RUNS`; a detached window publishes in its own
+/// block, so its page does not drive the hook's press/hold rule.
 pub(crate) fn the_engine_page_runs() -> bool {
     ENGINE_PAGE_RUNS.load(Ordering::Acquire)
 }
 
-/// The window the engine draws a document in, while it has one: written where the engine's own handle
-/// moves, and back to `0` where the window is destroyed.
+/// Per-block HWND of the engine's document window while one exists, else `0`; written by
+/// `src/engines/webview_preview/host.rs` when the window is created/destroyed (`Host` create/close/drop).
 ///
-/// **It crosses because the keyboard is the tray's to answer for.** A click into a page that runs makes
-/// the engine's window the foreground, and the app's key hook stands down for it — but the window is the
-/// viewer process's, so a handle kept beside the engine answers `0` on the side that asks (see
-/// `window_state::engine_owns_the_keyboard`). The handle rather than the hook's own verdict is what is
-/// published because that verdict is made of the foreground and of the window's children, which only
-/// the side that can ask Win32 for them can make (see `window_state::is_our_own_window`).
-///
-/// No staleness is accepted here, and none is needed: the writer is the one place the handle changes,
-/// where the window is made and where it is destroyed.
+/// CONTRACT: raw HWND value (not a verdict), Release store where the handle changes, Acquire load on
+/// ask (`webview_preview::showing_hwnd` in `src/engines/webview_preview/api.rs`). The tray's key hook
+/// compares it with `GetForegroundWindow`/`IsChild` in
+/// `src/shell/explorer_hook/window_state.rs::engine_owns_the_keyboard` and judges presses with
+/// `window_state::is_our_own_window`.
+/// WHY it crosses: the window belongs to the viewer/browser process, so a copy kept beside the engine
+/// would read `0` in the tray. No staleness is needed: the writer is the one place the handle changes.
 pub(crate) static ENGINE_HWND: Fact<AtomicIsize> = Fact::of(|facts| &facts.engine_hwnd);
 
-/// Whether the engine is showing a document at all, published where the engine's own answer moves.
+/// Per-block: whether the webview engine is showing any document; published by
+/// `src/engines/webview_preview/api.rs` wherever its shown state moves (`SHOWING` alias).
 ///
-/// It is the tray's question and the viewer's fact: the stalled-preview sweep ends the engines a loop
-/// that stopped ticking left behind, and a browser drawing a document is the preview itself while it is
-/// up rather than an engine being kept (see `probe_trace::end_engines_of_a_stalled_preview`). One bool
-/// rather than the shown page's path, because the sweep asks only whether a page is on screen — a name
-/// would be a buffer and a torn read for an identity nothing on this side asks for.
+/// CONTRACT: read by the Explorer hook's stalled-preview sweep
+/// (`src/shell/explorer_hook/probe_trace.rs::end_engines_of_a_stalled_preview` via
+/// `webview_preview::is_showing`) and `src/app/updates.rs::the_app_is_idle_with` (silent install).
+/// WHY a bool: a browser drawing a document is the preview itself while up, not an engine being kept;
+/// callers ask only whether a page is on screen, so no path buffer/torn read crosses the seam.
 pub(crate) static ENGINE_SHOWING: Fact<AtomicBool> = Fact::of(|facts| &facts.engine_showing);
 
-/// Whether a text preview in full mode is on screen, which is the one thing a pointer can rest on to
-/// select from and scroll.
+/// Per-block: whether a text preview in full mode is on screen (`media.text_state.is_some()`), which
+/// lets the pointer rest on it to select/copy and scroll.
 ///
-/// The hold the hook leaves the pointer in is answered from the two boxes below, and both are the
-/// preview side's to publish: the window they are measured from is not the hook's, and a pointer the
-/// hook dismissed is a preview the hook's own `hide_preview` takes down before its tick asks again.
+/// CONTRACT: written by `src/ui/preview_window/pointer.rs::publish_pointer_hold` (cleared by
+/// `src/ui/preview_window/pointer.rs::clear_pointer_hold`); read by
+/// `src/ui/preview_window/pointer.rs::preview_pointer_hold`, `src/ui/preview_window/text_caret.rs`,
+/// `src/ui/preview_window/window_proc.rs`, `src/ui/preview_window/pin_menu.rs`, and
+/// `src/ui/preview_window/pointer.rs::publish_text_wheel_boxes` (`TEXT_SIZE_REGION` needs it and `pinned`).
+/// GOTCHA: the hold regions are the two boxes below (`HOLD_REGION_JOURNEY`/`HOLD_REGION_PREVIEW`),
+/// published by the preview side because the measured window is not the hook's; a pointer the hook
+/// dismissed is taken down by `hide_preview` (`src/ui/preview_window/requests.rs`) before the next tick.
 pub(crate) static TEXT_PREVIEW_HOLDING: Fact<AtomicBool> =
     Fact::of(|facts| &facts.text_preview_holding);
 
-/// Whether what is on screen is the spinner a page is being rendered behind.
+/// Per-block: whether the preview on screen is the loading spinner (`MediaType::Loading`) of a
+/// preview not yet ready.
 ///
-/// It holds the pointer through the item the wait is for rather than through a box of its own: the
-/// spinner is placed at the hand and follows it, so a box of its own would be one the pointer could
-/// never leave (see `preview_pointer_hold` and `POINTER_ITEM_BOX`).
+/// CONTRACT: written by `src/ui/preview_window/pointer.rs::publish_pointer_hold` (cleared by
+/// `src/ui/preview_window/pointer.rs::clear_pointer_hold`). Holds the pointer through the target item
+/// box (`POINTER_ITEM_BOX`) rather than a box of its own: the spinner sits at the hand and follows it,
+/// so its own box would be one the pointer could never leave
+/// (`src/ui/preview_window/pointer.rs::preview_pointer_hold`).
 pub(crate) static WAITING_PREVIEW_HOLDING: Fact<AtomicBool> =
     Fact::of(|facts| &facts.waiting_preview_holding);
 
-/// The two boxes a preview holds the pointer through, published whole: the journey from the point a
-/// hover was opened from to the preview, and the preview itself.
+/// Per-block pointer-hold boxes (`PublishedRegion` packed atomic word): `HOLD_REGION_JOURNEY` is the
+/// journey from the point a hover was opened from to the preview; `HOLD_REGION_PREVIEW` is the
+/// preview itself.
 ///
-/// **They are packed words and not a list**, because the reader is the hook's own tick and the writer
-/// is a preview loop on the other side of the seam: a list is a length, a pointer and a heap the other
-/// process does not share. Two boxes is all any caller publishes — a text preview's journey and its
-/// box, or a pinned window's own box alone — so a slot per box is the whole of it, and a rectangle is
-/// packed into each slot whole, which is what makes a torn box impossible to read.
+/// CONTRACT: published by `src/ui/preview_window/pointer.rs::HoldRegions::publish` in order (extra
+/// slots withdrawn): a text preview publishes `[journey, preview]`; a pinned window publishes its
+/// single box into `HOLD_REGION_JOURNEY` with `HOLD_REGION_PREVIEW` empty.
+/// WHY two packed words, not a list: the reader is the Explorer hook tick and the writer is the viewer
+/// process — a `Vec` would be a length/heap the other process does not share; each box fits one
+/// 64-bit word (`left | top << 16 | right << 32 | bottom << 48`, signed `i16` edges), so a torn box
+/// cannot be read. Readers: `src/ui/preview_window/pointer.rs::HoldRegions::holds`,
+/// `src/app/updates.rs::the_app_is_idle_with`.
 pub(crate) static HOLD_REGION_JOURNEY: PublishedRegion =
     PublishedRegion::of(|facts| &facts.hold_region_journey);
 pub(crate) static HOLD_REGION_PREVIEW: PublishedRegion =
     PublishedRegion::of(|facts| &facts.hold_region_preview);
 
-/// The box the view drew the item under the pointer in: the hook's own answer about where the pointer
-/// is, published with every look at that item and withdrawn with the window.
+/// Per-block box (packed `PublishedRegion` word) the view drew the item under the pointer in: written
+/// with every look (`src/shell/explorer_hook/shell_views.rs` ->
+/// `src/ui/preview_window/pointer.rs::publish_pointer_item_box`) and cleared on the preview side when
+/// a keyboard preview starts or the window is hidden (`src/ui/preview_window/requests.rs` ->
+/// `src/ui/preview_window/pointer.rs::clear_pointer_item_box`).
 ///
-/// It is what holds a reveal to the item a hover was resolved from, what tells the hook a pointer that
-/// has crossed to another row has moved at all, and what a spinner holds the pointer through. Both
-/// sides read it and both sides write it — the item is found on the hook's thread and a window going
-/// down withdraws it on the preview side — which is why it is one packed word here rather than the
-/// locked `Option` it was while both sides were one process: a hook callback may take no lock, and a
-/// box read half from one publish and half from the next names a place no item is drawn in.
+/// CONTRACT: both sides read it — holds a reveal to the item a hover was resolved from
+/// (`src/ui/preview_window/pointer.rs::pointer_item_holds`), detects a pointer that crossed to
+/// another row (`src/shell/explorer_hook/probe_trace.rs::pointer_moved_off_the_hovered_item`), and
+/// anchors the spinner's pointer hold. One atomic word, not a locked `Option`: hook callbacks take no
+/// lock, and a torn read would name a box no item is drawn in.
 pub(crate) static POINTER_ITEM_BOX: PublishedRegion =
     PublishedRegion::of(|facts| &facts.pointer_item_box);
 
-/// The left mouse button's state and how many presses it has taken, as the one place in this app that
-/// reads the buttons published it (see `pin_drag::left_button_down`).
+/// Per-block left-button state (`PIN_MEDIA_LEFT_DOWN`) and monotonic press count
+/// (`PIN_MEDIA_LEFT_PRESSES`), published by the one reader of the buttons
+/// (`src/shell/explorer_hook/input.rs::pinned_mouse_buttons` ->
+/// `src/ui/preview_window/pin_drag.rs::publish_pin_media_press`).
 ///
-/// `GetAsyncKeyState`'s low-order bit says a key has been pressed since the previous call and is spent
-/// by any call for that key, whichever thread makes it: the hook and the pin's own press handling poll
-/// at different rates, so a click was answered by whichever of them read it first. The count is a
-/// count rather than a bit for the opposite reason — the preview side polls slower, and a bit
-/// published and published again reads as no press at all.
+/// WHY: `GetAsyncKeyState`'s press bit (bit 0) is consumed by the first reader on any thread; the
+/// preview side must not re-read it. The count is a counter, not a bit, because the preview thread
+/// polls slower than the hook writes — a re-set bit reads as no press at all
+/// (`src/ui/preview_window/pin_drag.rs::left_button_down`,
+/// `src/ui/preview_window/pin_drag.rs::pin_media_press_count`).
 pub(crate) static PIN_MEDIA_LEFT_DOWN: Fact<AtomicBool> =
     Fact::of(|facts| &facts.pin_media_left_down);
 pub(crate) static PIN_MEDIA_LEFT_PRESSES: Fact<AtomicU64> =
     Fact::of(|facts| &facts.pin_media_left_presses);
 
-/// The boxes a standing pin's own buttons answer a press in, in screen coordinates, published whole.
+/// Publish the standing pin's own button boxes (`[Option<ScreenRegion>; PIN_BUTTONS]`, screen
+/// coordinates, each packed into the serving block's `pin_buttons` cells by `pack_a_box`).
 ///
-/// The hook reads a press on this app's own window as a press on the listing the window stands over, so
-/// a press on a caption's Minimize or on a sound card's own controls would arrive with the file drawn
-/// under it (see `pin_button_covers`). **The boxes rather than a mask of which buttons the pin has**:
-/// the question asked is about a point, and the only other road is to publish the pin's whole chrome
-/// geometry — its content box, band rows, display scale and display options — so that the tray can lay
-/// the buttons out again, which is more facts to cross *and* an answer that can disagree with the one
-/// the window procedure gives the same press. The geometry is published instead of the verdict, so the
-/// intersection is a comparison the hook can afford inside its own callback.
+/// CONTRACT: called each tick by `src/ui/preview_window.rs::publish_pin_button_boxes`; cleared with
+/// `[None; PIN_BUTTONS]` by `src/ui/preview_window/pin_window.rs::end_pin`.
+/// WHY boxes rather than a button mask or chrome verdict: the hook asks about a point; the alternative
+/// (publish the pin's whole chrome geometry — content box, band rows, display scale/options — and
+/// re-lay out buttons in the tray) crosses more facts and can disagree with the window procedure's
+/// own hit test. Boxes let the hook intersect inside its callback (`pin_button_covers`).
 pub(crate) fn publish_pin_buttons(boxes: [Option<(i32, i32, i32, i32)>; PIN_BUTTONS]) {
     let published = the_serving_facts().pin_buttons.as_slice();
     for (cell, region) in published.iter().zip(boxes) {
@@ -2741,15 +2907,13 @@ pub(crate) fn publish_pin_buttons(boxes: [Option<(i32, i32, i32, i32)>; PIN_BUTT
     }
 }
 
-/// Whether a screen point is on one of a standing pin's own buttons (see `publish_pin_buttons`).
+/// Whether a screen point is inside one of the standing pin's published button boxes.
 ///
-/// Half-open on every edge, which is how a window hit-test reads a rectangle and how the button's own
-/// press is read: a point on a box's right or bottom edge is outside it.
-///
-/// **The block whose pin is up is asked and no other**: buttons published by a block with no pin up
-/// — a viewer that left the ring with its detached window, or one that has already ended its pin —
-/// are no standing pin's buttons. A window of its own publishes no pin of the tray's at all, and a
-/// press on it is read off its box (`preview_window_rect`).
+/// CONTRACT: boxes are half-open (`x >= left && x < right && y >= top && y < bottom`), matching the
+/// window hit test and the button's own press.
+/// INVARIANT: only the block returned by `the_pin_block()` (`PIN_UP` set) is consulted, so stale
+/// `pin_buttons` in a block with no pin up are ignored; a detached window has no pin block and its
+/// press is read from `preview_window_rect` instead.
 pub(crate) fn pin_button_covers(point: (i32, i32)) -> bool {
     let (x, y) = point;
     let Some(block) = the_pin_block() else {
@@ -2763,22 +2927,20 @@ pub(crate) fn pin_button_covers(point: (i32, i32)) -> bool {
     })
 }
 
-/// The monotonic tick count of the preview loop's last tick, in milliseconds since the machine
-/// started: a clock both processes can read and no wall-clock step moves (see `preview_stall_ms`).
+/// Per-block `GetTickCount64` value (ms since machine start) of the preview loop's last tick; `0` =
+/// never ticked. Read by `preview_stall_ms`; monotonic and readable from every process.
 static PREVIEW_ALIVE_TICK_MS: Fact<AtomicU64> = Fact::of(|facts| &facts.preview_alive_tick_ms);
 
-/// How long the preview loop has been quiet, in milliseconds: the age of its last tick, growing for as
-/// long as the loop is inside work that has not come back.
+/// Age in milliseconds of the serving block's last preview-loop tick; `0` when
+/// `PREVIEW_ALIVE_TICK_MS` is `0` (never ticked) or the clock has not advanced past it.
 ///
-/// **A monotonic clock, because the two ends are two processes and the wall clock can move.** An
-/// `Instant` is this process's own and cannot be read in another, so what crosses is
-/// `GetTickCount64`'s milliseconds since the machine started, and the age is the difference between
-/// that number and the one the reader's own call gives. A loop that has never ticked answers with no
-/// quiet at all: a preview that has not been begun is not a preview that has stopped. Nothing here
-/// waits on the loop or looks for it — it is only ever a number read.
-///
-/// It is the block of the viewer the hovers are served from, and no other's: a detached window whose
-/// loop has stopped is a pin of the user's standing still, not a preview the sweep owes an answer for.
+/// UNIT: milliseconds, `tick_millis()` minus the stored tick (`saturating_sub`).
+/// CONTRACT: reads the serving viewer block's `PREVIEW_ALIVE_TICK_MS` (Relaxed) and this process's
+/// `tick_millis()`; grows while the loop is stuck in work that has not returned. Never waits on or
+/// probes the loop — one number read. Caller: `src/shell/explorer_hook/main_loop.rs` stall sweep
+/// (`src/shell/explorer_hook/view_sort.rs::PREVIEW_STALL_MS`).
+/// WHY monotonic ms, not `Instant`: the two ends are different processes and wall clock can step. A
+/// detached window publishes in its own block, so its stall is not the serving viewer's.
 pub(crate) fn preview_stall_ms() -> u64 {
     let alive = PREVIEW_ALIVE_TICK_MS.load(Ordering::Relaxed);
     if alive == 0 {
@@ -2789,20 +2951,26 @@ pub(crate) fn preview_stall_ms() -> u64 {
     now.saturating_sub(alive)
 }
 
-/// Note that the preview loop has run a tick, whether the tick did anything or not: a loop waiting on
-/// the channel for a hover is a loop that is working (see `preview_stall_ms`).
+/// Store `tick_millis()` into the serving block's `PREVIEW_ALIVE_TICK_MS` (Relaxed); called every
+/// tick by `src/ui/preview_window/tick.rs::note_preview_alive`, whether the tick did work or not.
 pub(crate) fn note_the_preview_ticked() {
     PREVIEW_ALIVE_TICK_MS.store(tick_millis(), Ordering::Relaxed);
 }
 
-/// Milliseconds since the machine started, from the one clock two processes can both read without a
-/// wall-clock step moving it under them (see `app::afk` and `preview_stall_ms`).
+/// Milliseconds since machine start (`GetTickCount64`), monotonic and readable from every process.
+///
+/// Callers: `note_the_preview_ticked`/`preview_stall_ms`, `src/app/afk.rs` (`LAST_ACTIVITY_TICK_MS`),
+/// `src/app/away_flush.rs`, office/libreoffice TTL tests.
 pub(crate) fn tick_millis() -> u64 {
     // Safety: asks the kernel for a counter; nothing is dereferenced.
     unsafe { GetTickCount64() }
 }
 
-/// Milliseconds since the epoch, for genuine wall-clock callers.
+/// Milliseconds since Unix epoch (`SystemTime`), `0` if the clock is before the epoch; currently
+/// unused (`#[allow(dead_code)]`).
+///
+/// GOTCHA: wall clock can step — do not use for durations, ordering or cross-process clocks;
+/// `tick_millis()` is the monotonic clock.
 #[allow(dead_code)]
 pub(crate) fn unix_millis() -> u64 {
     SystemTime::now()
@@ -2811,62 +2979,71 @@ pub(crate) fn unix_millis() -> u64 {
         .unwrap_or_default()
 }
 
-/// What the preview side tells the tray side, on a channel of its own.
+/// Notices from the preview side to the tray side: over the shared `tray_ring` in two-process mode, or
+/// the process-local `TRAY_CHANNEL` in a single-process run.
 ///
-/// Three things, and all three are notices rather than questions: a setting the pin's own chrome can
-/// be asked to turn, a shortcut pressed at a preview, and a line for the hook's click trace. None of
-/// them is answered, which is why they travel one way and why the sender never waits for one to be
-/// read — a preview thread that blocked on the tray would be a picture that stopped while a menu was
-/// open.
+/// CONTRACT: one-way, never answered, one variant per thing the tray alone owns (the config file
+/// behind a setting, the tray's toggle switch, the hook trace file, the viewer-spawn record). The
+/// sender never blocks (`send_tray`): a preview thread blocked on the tray would be a picture frozen
+/// while a menu is open. Receiver:
+/// `src/shell/explorer_hook/main_loop.rs::answer_what_the_preview_side_asked`.
 pub(crate) enum TrayMessage {
-    /// The pin's **Always On Top** was turned over from the pin itself — its caption button, or the
-    /// key bound to the same command. The setting is a row of the tray's with a file behind it, so the
-    /// flip is asked for here and made there; the pin is told again by the message the flip sends
-    /// (see `PreviewMessage::PinChanged`), which is the whole of what makes the answer arrive once the
-    /// file says what it says rather than once the ask was made.
+    /// The pin's `Always on Top` was toggled from the pin itself (caption button or bound command).
+    ///
+    /// CONTRACT: tray receiver calls `src/shell/tray/commands/toggles.rs::toggle_pin_always_on_top`,
+    /// which flips config and sends `PreviewMessage::PinChanged` back, so the pin updates only after
+    /// the file is written. Sender:
+    /// `src/ui/preview_window/pin_lifecycle.rs::toggle_pin_always_on_top_from_the_pin`.
+    /// GOTCHA: a detached window with `Shared Across Windows` off flips its own local value and sends
+    /// no message.
     TogglePinAlwaysOnTop,
-    /// The preview shortcut was pressed over Explorer, and previews are switched off or on. It is
-    /// counted by the low-level keyboard hook and was acted on by the preview loop only because that
-    /// loop is where it happened to be drained; the switch is the tray's own, and the loop's business
-    /// is not to hold a setting.
+    /// The preview shortcut (`toggle_key`) was pressed: switch previews off/on.
+    ///
+    /// CONTRACT: presses are counted globally by the keyboard/mouse hooks
+    /// (`src/shell/key_input.rs::note_toggle_edge` -> `TOGGLE_PRESSES`), claimed one at a time and
+    /// sent by `src/ui/preview_window/event_loop.rs` (re-queued when `send_tray` returns false); tray
+    /// receiver calls `src/shell/tray/commands/toggles.rs::toggle_by_the_toggle_key`. The loop drains
+    /// it only because the tray owns the switch.
     TogglePreviewEnabled,
-    /// One line for the hook's click trace, already built and not yet written (see
-    /// `note_a_pin_click`). It is a `String` because the side that writes it also decides the file, the
-    /// gate and the words around it, and because a line built on the asking side is a line built
-    /// whether or not the run asked for any.
+    /// One already-formatted line for the hook's click trace (`seam::note_a_pin_click`).
+    ///
+    /// CONTRACT: tray receiver `src/shell/explorer_hook/probe_trace.rs::note_a_pin_click_line` writes
+    /// it only when `RHP_PIN_TRACE` is set; the sender gates on `RHP_HOOK_TRACE || RHP_PIN_TRACE`.
+    /// It is a `String` because formatting happens in the viewer (the `format!` runs before the gate)
+    /// and the receiving process owns the trace file.
     PinClick(String),
-    /// A viewer's pin has become a window of its own, and there is nobody drawing the hovers until this
-    /// run has a viewer again (see `app::detach`). It carries the pid of the window that left, which is
-    /// the one this run keeps beside the viewer that serves the hovers from then on: that process is
-    /// still standing on the screen, and it is standing there as nobody's pin.
+    /// A viewer's pin detached into a window of its own; carries the detached process's pid.
+    ///
+    /// CONTRACT: sent first by `src/ui/preview_window/pin_detach.rs::detach_the_pinned_window` before
+    /// the flip; tray receiver `src/app/viewer.rs::another_viewer_is_owed(pid)` records the pid as a
+    /// detached viewer window (`note_a_detached_viewer`) and spawns a replacement serving viewer. That
+    /// process stays on screen drawing its own window, no longer a tray pin and no longer reading the
+    /// preview ring.
     ViewerDetached(u32),
 }
 
-/// One message as the bytes a ring carries: which message it is, the text it names, and the numbers its
-/// variant carries.
+/// One message encoded as the fixed-size bytes a seam ring slot carries: tag, text buffer, numbers.
 ///
-/// It has a fixed shape because a slot in a shared section does: nothing in it is a pointer, so a message
-/// the tray writes reads the same in the viewer, and nothing in it is allocated, so a message is written
-/// on a hook's own thread without a lock and without a heap. A variant whose payload is not a fixed
-/// number of bytes is not carried at all (see `of_preview`).
-///
-/// **The text is the path a message names, or the line a notice carries**, and it is one field for the
-/// reason a slot is one shape: a line of a click trace is not a path and is short, and a second buffer
-/// would be a second length to keep in step with the first.
+/// CONTRACT: `#[repr(C)]`, `Copy`, no pointers and no heap, so it reads identically across processes
+/// and can be written from a hook thread without a lock. A variant whose payload is not a fixed number
+/// of bytes is not carried at all (`of_preview` returns `None`, e.g. `PreviewMessage::PinAnswered`).
+/// UNIT: `text` is `[u16; SEAM_TEXT_UNITS]` (512 UTF-16 units) with `text_len` valid units; `numbers`
+/// is `[i64; SEAM_NUMBERS]` (10), variant-defined order. Text holds either a path or a click-trace
+/// line (short); one shared buffer avoids a second length to keep in sync.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SeamMessage {
-    /// Which variant this is, as one of the `TAG_*` constants below.
+    /// Variant tag: one of the `SeamMessage::SHOW`..`CONFIG_CHANGED` associated constants (`0` = empty).
     tag: u8,
-    /// `text_len` units of UTF-16: the path a variant names, or the line a notice carries.
+    /// UTF-16 buffer: the path a variant names or the line a notice carries; first `text_len` units valid.
     text: [u16; SEAM_TEXT_UNITS],
     text_len: u32,
-    /// What the variant carries besides its text, in the order the variant writes its fields.
+    /// Variant payload numbers in the order `of_preview`/`of_tray` wrote them; `SEAM_NUMBERS` (10) slots.
     numbers: [i64; SEAM_NUMBERS],
 }
 
 impl SeamMessage {
-    /// No message: what a slot holds before anything is written in it.
+    /// Empty slot: tag 0, zeroed text and numbers; initial value of `SeamRing` slots and `of`'s base.
     const EMPTY: Self = Self {
         tag: 0,
         text: [0; SEAM_TEXT_UNITS],
@@ -2874,9 +3051,8 @@ impl SeamMessage {
         numbers: [0; SEAM_NUMBERS],
     };
 
-    // What each variant is tagged with. A tag is a number rather than a `repr` enum's discriminant because a
-    // tag read out of a section is a byte this build may not know, and a byte that is not a variant of a
-    // fieldless enum is not a value to hand the compiler.
+    // Wire tags. Plain u8 constants, not a repr enum: a tag read from a shared section may be a value
+    // this build does not know, and unknown tags must decode to None (as_preview/as_tray), not be UB.
     const SHOW: u8 = 1;
     const SHOW_KEYBOARD: u8 = 2;
     const HIDE: u8 = 3;
@@ -2911,11 +3087,12 @@ impl SeamMessage {
     const PIN_COLD: u8 = 32;
     const CONFIG_CHANGED: u8 = 33;
 
-    /// A message tagged `tag` carrying `numbers` in that order, and no text yet.
+    /// Build a slot with `tag` and up to `SEAM_NUMBERS` numbers in order, no text; numbers beyond
+    /// `SEAM_NUMBERS` are silently dropped (`every_carried_preview_message_survives_a_slot` guards
+    /// the bound).
     fn of(tag: u8, numbers: &[i64]) -> Self {
         let mut carried = [0; SEAM_NUMBERS];
-        // A variant wider than a slot would lose its last numbers here, which is what the round trip of
-        // every variant is a test of.
+        // GOTCHA: zip truncates to SEAM_NUMBERS; round-trip tests fail if any variant outgrows the slot.
         for (into, from) in carried.iter_mut().zip(numbers) {
             *into = *from;
         }
@@ -2927,10 +3104,11 @@ impl SeamMessage {
         }
     }
 
-    /// Fill in the text the message carries, or answer `None` where it does not fit a slot.
+    /// Append UTF-16 `text` units to the slot; `None` if it would exceed `SEAM_TEXT_UNITS`.
     ///
-    /// shortcut: a path longer than `SEAM_TEXT_UNITS` units is a message lost rather than a path
-    /// truncated into another file's; upgrade if a user ever meets a path that long.
+    /// WHY drop rather than truncate: a truncated path would name another file. Bound is 512 UTF-16
+    /// units; a longer path is a lost message (traced by `note_a_name_a_slot_could_not_carry` in a
+    /// process with no local preview channel).
     fn with_text(mut self, text: impl Iterator<Item = u16>) -> Option<Self> {
         for unit in text {
             let at = self.text_len as usize;
@@ -2945,7 +3123,7 @@ impl SeamMessage {
         Some(self)
     }
 
-    /// The text as the path it names, or `None` where it names none.
+    /// Decode `text[..text_len]` as UTF-16 to a `PathBuf`; `None` when `text_len == 0`.
     fn path(&self) -> Option<PathBuf> {
         if self.text_len == 0 {
             return None;
@@ -2956,16 +3134,18 @@ impl SeamMessage {
         )))
     }
 
-    /// The text as the line a notice carries.
+    /// Decode `text[..text_len]` as lossy UTF-16 to a click-trace line.
     fn line(&self) -> String {
         String::from_utf16_lossy(&self.text[..self.text_len as usize])
     }
 
-    /// A preview message as the slot it travels in, or `None` for one that is not carried at all.
+    /// Encode a `PreviewMessage` into a slot, or `None` when it cannot cross a ring slot.
     ///
-    /// **A planner's answer is the one that is not carried.** What it holds is a whole playlist and the
-    /// name of a program, and neither is a fixed number of bytes; nothing of it crosses either, because
-    /// the question is asked of the planner by the preview side and answered on it (see `PinPlanned`).
+    /// CONTRACT: one arm per ring-carried variant; `PreviewMessage::PinAnswered` is the only `None`.
+    /// WHY it is not carried: `PinPlanned` (`src/ui/preview_window/pin_walk.rs`) holds a whole walk
+    /// (`PinStep`, `Vec<PathBuf>`) or an `OpenWith` name — not a fixed number of bytes. It never needs
+    /// to cross: the planner runs in the process that asked and answers on its own channel
+    /// (`send_preview_here`).
     fn of_preview(message: &PreviewMessage) -> Option<Self> {
         match message {
             PreviewMessage::Show(path, x, y, region) => {
@@ -3097,7 +3277,7 @@ impl SeamMessage {
         }
     }
 
-    /// A tray message as the slot it travels in.
+    /// Encode a `TrayMessage` into a slot; `Some` for every current variant.
     fn of_tray(message: &TrayMessage) -> Option<Self> {
         match message {
             TrayMessage::TogglePinAlwaysOnTop => {
@@ -3113,11 +3293,11 @@ impl SeamMessage {
         }
     }
 
-    /// The preview message this slot carries, or `None` where it carries none of them.
+    /// Decode this slot as a `PreviewMessage`, or `None` for a tray tag or an unknown tag.
     ///
-    /// The `_` arm is the tag of a message the other way, or a byte this build does not know. Losing that
-    /// message is better than reading another one out of it: the tag is the only thing a slot says about
-    /// itself, and a slot is not a thing to trust a variant out of.
+    /// GOTCHA: an unknown or wrong-direction tag returns `None` and the message is dropped — never
+    /// interpret the payload of a slot whose tag this build does not know. `self.path()?` also makes a
+    /// text-bearing tag with `text_len == 0` return `None`.
     fn as_preview(self) -> Option<PreviewMessage> {
         let numbers = &self.numbers;
         Some(match self.tag {
@@ -3208,7 +3388,7 @@ impl SeamMessage {
         })
     }
 
-    /// The tray message this slot carries, or `None` where it carries none of them (see `as_preview`).
+    /// Decode this slot as a `TrayMessage`; `None` for a preview tag or unknown tag (see `as_preview`).
     fn as_tray(self) -> Option<TrayMessage> {
         Some(match self.tag {
             Self::TOGGLE_PIN_ALWAYS_ON_TOP => TrayMessage::TogglePinAlwaysOnTop,
@@ -3220,7 +3400,7 @@ impl SeamMessage {
     }
 }
 
-/// One for a yes and zero for a no, which is how a slot carries a flag.
+/// Encode a slot flag: `1` for true, `0` for false (decoded with `!= 0`).
 const fn a_flag(flag: bool) -> i64 {
     if flag {
         1
@@ -3229,7 +3409,7 @@ const fn a_flag(flag: bool) -> i64 {
     }
 }
 
-/// A box as the four numbers a slot carries, or four zeros where there is none.
+/// Encode a box as `(left, top, right, bottom)` `i64`s, or four zeros for `None`.
 fn a_box(region: Option<ScreenRegion>) -> (i64, i64, i64, i64) {
     region.map_or((0, 0, 0, 0), |(left, top, right, bottom)| {
         (
@@ -3241,18 +3421,18 @@ fn a_box(region: Option<ScreenRegion>) -> (i64, i64, i64, i64) {
     })
 }
 
-/// The box four of a slot's numbers are, read from `at`.
+/// Decode `(left, top, right, bottom)` from `numbers[at..at + 4]` as `i32` (caller checks the flag).
 fn box_of(numbers: &[i64], at: usize) -> ScreenRegion {
     let edge = |at: usize| numbers[at] as i32;
     (edge(at), edge(at + 1), edge(at + 2), edge(at + 3))
 }
 
-/// Say that a message did not fit the ring it was sent on, on the trace a run asks for when what is under
-/// the seam is being measured.
+/// Trace that a ring message was dropped because its ring was full; prints to stderr only when
+/// `RHP_SEAM_TRACE` is set.
 ///
-/// The line is built only where a run asked for it, and it is written on whatever thread the sender was:
-/// a loss is the exceptional case already, and a lost message reported is a session whose rings are too
-/// small rather than one where a sender should have waited.
+/// Called from `SeamRing::push` on the sender's thread (`direction` = `"preview"`/`"tray"`). WHY no
+/// wait: a full ring drops rather than blocks a low-level hook callback; the trace exists to diagnose
+/// undersized rings (`SEAM_RING_SLOTS`).
 fn note_a_lost_message(direction: &str) {
     if std::env::var_os("RHP_SEAM_TRACE").is_none() {
         return;
@@ -3261,13 +3441,12 @@ fn note_a_lost_message(direction: &str) {
     eprintln!("seam: the {direction} ring is full, message dropped");
 }
 
-/// Say that a name longer than a slot carries had no channel of this process to fall back to, on the trace
-/// a run asks for when what is under the seam is being measured.
+/// Trace that a `PreviewMessage` had no slot (`of_preview` -> `None`: a name over `SEAM_TEXT_UNITS` or
+/// `PinAnswered`) and `send_preview_here` had no local channel; stderr only under `RHP_SEAM_TRACE`.
 ///
-/// A slot carries `SEAM_TEXT_UNITS` units and a longer name is a message `SeamMessage::of_preview` refuses
-/// (see `with_text`), which is the one way a message reaches the fall-through in `send_preview` without a
-/// slot: a hover of a path past that bound is a preview the viewer never hears, and the process that can
-/// only lose it this way is the tray, which has no loop of its own to hand it to.
+/// Called from the `send_preview` fall-through. In practice only the tray hits it: a path longer than
+/// `SEAM_TEXT_UNITS` (512 UTF-16 units) is a hover the viewer never hears; a viewer has its own
+/// channel for planner answers (`send_preview_here`).
 fn note_a_name_a_slot_could_not_carry() {
     if std::env::var_os("RHP_SEAM_TRACE").is_none() {
         return;
@@ -3276,13 +3455,13 @@ fn note_a_name_a_slot_could_not_carry() {
     eprintln!("seam: a name longer than a slot carries, and this process reads no channel: message dropped");
 }
 
-/// The channel the two, and the one event its sends are announced on.
+/// Process-local fallback channel for `TrayMessage`s, used only while `the_rings_carry_messages()` is
+/// false (single-process run / no viewer): `send_tray` sends, `take_tray_messages` receives.
 ///
-/// Both ends are made here rather than handed in by whoever starts first: the tray side's reader is a
-/// loop that begins with the hook and the preview thread's writer begins with the window, and neither
-/// is a place to be told about the other's start-up. It is a queue rather than an atomic because a
-/// trace line does not fit one and because the order the asks are made in is the order they must be
-/// answered in; nothing here is on a hook's own callback, which is the only place a lock is forbidden.
+/// WHY lazy and self-contained: the preview thread (writer) and the hook loop (reader) start in either
+/// order and neither is told about the other's start-up. Queue rather than atomic: a click-trace line
+/// is a `String` and asks must be answered in send order. Locks are safe here — not called from a
+/// low-level hook callback.
 struct TrayChannel {
     sender: Mutex<Sender<TrayMessage>>,
     receiver: Mutex<Receiver<TrayMessage>>,
@@ -3296,17 +3475,19 @@ static TRAY_CHANNEL: Lazy<TrayChannel> = Lazy::new(|| {
     }
 });
 
-/// The event a tray message's send is announced on, so a thread waiting for one sleeps on the channel
-/// as well as on its own clock.
+/// Named manual-reset event (`<run-name>-tray`) that `send_tray` and `wake_tray` signal and
+/// `wait_for_the_tray` waits on then resets.
 ///
-/// It is an event of its own rather than the preview channel's: the two waits are on different threads
-/// — the preview loop waits for a hover, the hook for a pin — and an event one of them resets after
-/// its wait would be an event the other could be woken by and find nothing on the channel it read.
+/// WHY its own event, not `preview_channel_event`: the preview loop waits on the preview event for
+/// hovers and the hook loop waits here for tray messages/presses; a shared manual-reset event reset
+/// by one waiter would wake the other with nothing to read.
+/// GOTCHA: created once via `Lazy`; a `CreateEventW` failure yields handle `0` (waits time out, signals
+/// fail harmlessly).
 pub(crate) fn tray_channel_event() -> HANDLE {
     static EVENT: Lazy<isize> = Lazy::new(|| {
         let name = the_seam_name("-tray");
-        // Safety: an event with a name of this run's own and no security descriptor, manual-reset,
-        // which is what a wait that may be woken several times before it is read wants.
+        // Safety: `name` is a live NUL-terminated UTF-16 buffer (`the_seam_name` appends 0); no
+        // security descriptor (`None`); manual-reset (`true`) so every waiter wakes.
         unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
             .map(|handle| handle.0 as isize)
             .unwrap_or_default()
@@ -3315,13 +3496,14 @@ pub(crate) fn tray_channel_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
-/// Wake the hook where it stands, without a message: what a pin-key press counted on a hook's own
-/// thread asks for (see `note_a_pin_press`), and what a config change the hook has not looked at
-/// yet asks for too.
+/// Signal `tray_channel_event()` to wake the Explorer hook loop (`wait_for_the_tray`) without a tray
+/// message.
 ///
-/// The wait this ends is the hook loop's own (see `wait_for_the_tray`): a press is answered on the
-/// loop's next turn, and a loop sitting out its held-back sleep would otherwise answer it up to a
-/// second late.
+/// CONTRACT: callers are edges the hook loop must see at once rather than after its held-back sleep
+/// (up to ~1 s): pin-key press (`note_a_pin_press_at`), config commit (`src/config/mod.rs::commit_config`),
+/// trigger edge (`src/shell/key_input.rs::note_trigger_edge`), listing selection event
+/// (`src/shell/explorer_hook/selection_events.rs`), pin-up transition
+/// (`src/ui/preview_window/pin_window.rs::publish_pin_up`), shutdown.
 pub(crate) fn wake_tray() {
     // Safety: an event created once for the process, signalled: nothing here is dereferenced.
     unsafe {
@@ -3329,16 +3511,17 @@ pub(crate) fn wake_tray() {
     }
 }
 
-/// The event every configuration watcher waits on: signalled when a setting has been published
-/// or the run is ending, so the watcher sleeps rather than polling.
+/// Named run-wide manual-reset event (`<run-name>-config`) every `watch_the_configuration` thread
+/// waits on (`src/main.rs`); signalled on config publish/commit and on shutdown (`wake_config_watcher`).
 ///
-/// Named for the run like the other seam events, so the tray's publication reaches every viewer's
-/// watcher across the process boundary; manual-reset so a wake cannot be lost between two waiters.
+/// WHY manual-reset: one `SetEvent` releases all waiting watchers (tray and every viewer process).
+/// GOTCHA: each waiter resets after its wait, so a watcher not yet waiting can miss a signal —
+/// `wake_config_watcher` also wakes every viewer loop to reload. Handle `0` if creation failed.
 pub(crate) fn config_changed_event() -> HANDLE {
     static EVENT: Lazy<isize> = Lazy::new(|| {
         let name = the_seam_name("-config");
-        // Safety: an event with a name of this run's own and no security descriptor, manual-reset,
-        // which is what a wait that may be woken by more than one process wants.
+        // Safety: `name` is a live NUL-terminated UTF-16 buffer (`the_seam_name` appends 0); no
+        // security descriptor (`None`); manual-reset (`true`) so every waiting process wakes.
         unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
             .map(|handle| handle.0 as isize)
             .unwrap_or_default()
@@ -3347,35 +3530,33 @@ pub(crate) fn config_changed_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
-/// Wake every configuration watcher: a setting was published, or the run is ending.
+/// Wake every configuration watcher: signal `config_changed_event()`, then wake each asked block's
+/// viewer loop (`wake_the_viewer_of`) so detached windows reload without waiting out their idle wait.
 pub(crate) fn wake_config_watcher() {
     // Safety: an event created once for the process, signalled: nothing here is dereferenced.
     unsafe {
         let _ = SetEvent(config_changed_event());
     }
-    // **And every window of the run's own preview loop is woken for the change too.** The config
-    // event is one manual-reset event for the whole run and each watcher resets it after its wait,
-    // so a watcher that was not first to wake can miss it; the loop itself asks the generation on
-    // every tick, so waking the loop is what makes a setting reach a detached window at once
-    // rather than at the end of its idle wait.
+    // GOTCHA: the config event is one manual-reset event for the whole run and each watcher resets it
+    // after its wait, so a watcher not yet waiting can miss it. Waking every viewer loop too lets a
+    // detached window notice the generation bump on its next tick instead of after its idle wait.
     for block in asked_blocks().iter().flatten() {
         wake_the_viewer_of(block);
     }
 }
 
-/// Tell the tray side something, and wake it where it stands, answering whether the message was
-/// carried — as `send_preview_here` answers for the other direction.
+/// Send a `TrayMessage` to the tray side (seam `tray_ring` when `the_rings_carry_messages()`, else
+/// process-local `TRAY_CHANNEL`), signal `tray_channel_event()`, and return whether it was carried.
 ///
-/// The send is signalled after the message is in the channel rather than before, so a wait that is
-/// already armed can only be woken by something there is to read. A ring with no room still
-/// signals either way — a reader woken by it drains what it has, which makes room for the next —
-/// but the answer is `false` there (and where the channel's own send fails), so a caller holding
-/// state behind the message, as the toggle drain holds a counted press, can keep that state until
-/// a send is carried rather than lose it to a full ring.
+/// ORDER: the message is pushed/sent before the event is signalled, so an armed wait can only be woken
+/// by something readable. GOTCHA: on the ring path a full ring still signals (a woken reader drains and
+/// frees slots) but returns `false`; on the fallback path a failed send returns `false` and does not
+/// signal. Callers holding state behind the message (e.g. the toggle drain's
+/// `requeue_one_preview_toggle_press`) keep it until a send returns `true`.
 pub(crate) fn send_tray(message: TrayMessage) -> bool {
     if the_rings_carry_messages() {
-        // A notice the ring has no room for is dropped rather than waited on: a preview thread that
-        // blocked on the tray would be a picture that stopped while a menu was open.
+        // GOTCHA: a full tray ring drops the notice rather than blocking — a preview thread waiting on
+        // the tray would freeze the picture while a menu is open.
         let carried = SeamMessage::of_tray(&message)
             .is_some_and(|slot| the_run_facts().tray_ring.push(slot, "tray"));
         // Safety: an event of this run's own, signalled: nothing here is dereferenced.
@@ -3398,7 +3579,10 @@ pub(crate) fn send_tray(message: TrayMessage) -> bool {
     carried
 }
 
-/// Everything the preview side has told the tray side since this was last called, in order.
+/// Drain all tray messages received since the last call, in FIFO order.
+///
+/// CONTRACT: pops the run's `tray_ring` when `the_rings_carry_messages()` (slots whose tag is not a
+/// tray tag are skipped), else drains process-local `TRAY_CHANNEL` via `try_recv`.
 pub(crate) fn take_tray_messages() -> Vec<TrayMessage> {
     if the_rings_carry_messages() {
         let ring = &the_run_facts().tray_ring;
@@ -3414,14 +3598,15 @@ pub(crate) fn take_tray_messages() -> Vec<TrayMessage> {
     std::iter::from_fn(|| receiver.try_recv().ok()).collect()
 }
 
-/// Wait for a tray message, or for the same time out, whichever comes first.
+/// Wait for a tray message or `wait_ms` to pass, whichever comes first.
 ///
-/// This is the hook loop's sleep, and it is a wait on the channel's event rather than a plain sleep for
-/// the reason the preview loop's own wait is: a message is answered where it lands rather than at the
-/// end of whatever a loop had decided to sit out, and the interval is still exactly the interval when
-/// nothing arrives. There is no message queue to wake for as well — the hook's thread pumps no window
-/// messages, its hook callbacks arriving on the two threads that pump one — so this is one kernel wait
-/// and nothing else.
+/// CONTRACT: the Explorer hook loop's sleep; waits on the manual-reset `tray_channel_event()`
+/// (signalled by `send_tray` and `wake_tray`), then resets it, so a message is answered when it
+/// lands and an idle wait is still exactly `wait_ms`.
+/// UNIT: `wait_ms` milliseconds, truncated to `u32` for `WaitForSingleObject`.
+/// GOTCHA: the hook loop thread pumps no window messages — its low-level hook callbacks arrive on
+/// the `src/shell/hook_thread.rs` threads (`src/shell/key_input.rs`, `src/shell/wheel_input.rs`) —
+/// so this is one kernel wait with no message queue to serve.
 pub(crate) fn wait_for_the_tray(wait_ms: u64) {
     let event = tray_channel_event();
     unsafe {
@@ -3430,96 +3615,117 @@ pub(crate) fn wait_for_the_tray(wait_ms: u64) {
     }
 }
 
-/// Write one line about what a click in the listing did to a pinned window, from the preview side.
+/// Send one pin-trace line from the preview side to the Explorer hook's trace file
+/// (`TrayMessage::PinClick`; consumed by `src/shell/explorer_hook/main_loop.rs` ->
+/// `src/shell/explorer_hook/probe_trace.rs::note_a_pin_click_line`).
 ///
-/// The line belongs to the hook's own trace file and is written by the loop that owns it, so what
-/// travels is the line and not a call: the gate is read here, on the side that pays for building it,
-/// and a run that asked for no trace sends nothing at all.
+/// WHY the gate is read here: this side pays for formatting the line, so a run with neither
+/// `RHP_HOOK_TRACE` nor `RHP_PIN_TRACE` sends nothing. GOTCHA: the receiver writes only under
+/// `RHP_PIN_TRACE` (`probe_trace::pin_trace_asked`), and env vars are per process.
 pub(crate) fn note_a_pin_click(line: String) {
     if std::env::var_os("RHP_HOOK_TRACE").is_some() || std::env::var_os("RHP_PIN_TRACE").is_some() {
         send_tray(TrayMessage::PinClick(line));
     }
 }
 
-/// A pin was asked to come down, by the tray side (previews were switched off, or the trigger key is
-/// holding them back) or by the resumption of the machine from sleep. What a pin *is* belongs to the
-/// preview side, so this is a request rather than a take-down: the loop ends it on its next tick, through
-/// the same path its own close button takes (see `pin_lifecycle`).
+/// Per-block flag: a standing pin was asked to come down; consumed on read by the preview loop.
+///
+/// CONTRACT: written `true` into every asked block by `ask_the_pin_to_come_down`
+/// (`src/ui/preview_window/requests.rs::request_pin_end` from the Explorer hook when
+/// `!pin_may_stand`, the pin's own close/OpenWith roads, and the `WM_POWERBROADCAST` resume in
+/// `src/ui/preview_window/window_proc.rs`). The preview loop swaps it to `false` and ends the pin
+/// with `end_pin_state(Reason::Asked)` — the caption close button's own road
+/// (`src/ui/preview_window/event_loop.rs`, `src/ui/preview_window/pin_lifecycle.rs`).
+/// GOTCHA: a detached window consumes the flag and ignores it; its own close arrives as
+/// `ask_pin(PinCommand::Close)` (`src/ui/preview_window/window_proc.rs::close_asked_of_the_window`).
 pub(crate) static PIN_END_REQUESTED: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_end_requested);
 
-/// The pin's menu was asked to come down, by the hook, because a press landed on a window that is not the
-/// pin's own. The pin window is `WS_NOACTIVATE` and holds no capture, so a press on another window never
-/// reaches its procedure and the hook's poll is the only side that sees it. Only the menu goes: the pin is
-/// left standing (see `pin_menu::PIN_MENU_DISMISS_REQUESTED`).
+/// Per-block flag: put the pin's menu (card menu or bubble menu) away without ending the pin.
+///
+/// CONTRACT: written `true` into every asked block by `ask_the_pin_menu_to_come_down`
+/// (`src/ui/preview_window/requests.rs::request_pin_menu_dismiss`), raised by the Explorer hook
+/// when a press lands outside the pin's own window (`src/shell/explorer_hook/main_loop.rs`);
+/// swapped to `false` on the preview loop's tick by `take_pin_menu_dismiss`
+/// (`src/ui/preview_window/pin_menu.rs`). Only the menu goes; the pin is left standing.
+/// GOTCHA: the pin window is `WS_EX_NOACTIVATE` and holds no capture, so a press on another window
+/// never reaches its window procedure — the hook's poll is the only side that sees it.
 pub(crate) static PIN_MENU_DISMISS_REQUESTED: Fact<AtomicBool> =
     Fact::of(|facts| &facts.pin_menu_dismiss_requested);
 
-/// Whether a press was made on the pin's own menu, asked of by the hook once a tick and cleared on read:
-/// the menu's window is the preview side's, and what a press on it means is decided there (see
-/// `pin_menu::take_pin_menu_pressed`).
+/// Per-block flag: a press landed inside the pin's own menu (card popup/flyout or bubble menu).
+///
+/// CONTRACT: set by the preview side (`src/ui/preview_window/pin_menu.rs::note_pin_menu_pressed`,
+/// also `src/ui/preview_window/pin_bubble.rs`), cleared once on read by the Explorer hook
+/// (`src/shell/explorer_hook/pin_watch.rs` via `take_pin_menu_pressed` -> `take_a_pin_flag`), so
+/// the press counts as the pin's own (`src/shell/explorer_hook/window_state.rs::press_is_on_the_pins_menu`).
 pub(crate) static PIN_MENU_PRESSED: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_menu_pressed);
 
-/// Whether a pin has been closed since this was last asked, cleared on read. The hook reads it once per
-/// tick to know that what is under the pointer is a hover it has not answered yet: the file it was on
-/// when the pin went up is not a file the pointer has left and come back to, and treating it as one would
-/// hold the next preview back for the re-hover delay (see `pin_window::PIN_RESUMED`).
+/// Per-block flag: a pin has ended since the last read; cleared on read.
+///
+/// CONTRACT: set by `src/ui/preview_window/pin_window.rs::end_pin`; taken once by the Explorer hook
+/// (`take_a_pin_flag` in `src/shell/explorer_hook/main_loop.rs::run_explorer_hook`) so the file the
+/// pin was on is read as a new hover, due at once rather than after the re-hover delay
+/// (`reset_for_pin_resume`; read beside `PIN_HANDED_OFF`).
 pub(crate) static PIN_RESUMED: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_resumed);
 
-/// Whether the pin that came down did so because its file was handed off to another program rather than
-/// closed by the user. The hook reads it beside `PIN_RESUMED`, and what it answers is the opposite: a pin
-/// that was closed is a pointer on something new, while a pin that was handed off is a hand that has left
-/// for another program, and a preview raised over it is a card the click did not mean (see
-/// `pin_window::PIN_HANDED_OFF`).
+/// Per-block flag: the pin that ended was handed off to another program rather than closed by the
+/// user; cleared on read.
+///
+/// CONTRACT: set by `src/ui/preview_window/pin_window.rs::note_pin_handed_off`, taken once by the
+/// Explorer hook beside `PIN_RESUMED` (`src/shell/explorer_hook/main_loop.rs::run_explorer_hook`).
+/// Closed = pointer on something new; handed off = the hand left for another program, so the hook
+/// suspends previews until the user's next input (`reset_for_pin_resume`).
 pub(crate) static PIN_HANDED_OFF: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_handed_off);
 
-/// Whether a preview is pinned: a window of its own with a caption, which stays until it is closed,
-/// collapsed into its bubble included.
+/// Per-block flag: a pin is up for the tray's view of the run (a window of its own with a caption,
+/// standing or collapsed into its bubble).
 ///
-/// It is the fact the hook's whole tick is arranged around — while it is true the hover machinery is
-/// quiet, the stray-player sweep is held, and the trigger key means nothing — and it used to be asked
-/// of the preview thread through a lock, which is a hook that stops answering Explorer behind a preview
-/// thread that has stopped turning. This is the published copy written beside the state it copies (see
-/// `pin_window::PIN_UP`, where it is written).
+/// CONTRACT: lock-free copy written by `publish_pin_up` in `src/ui/preview_window/pin_window.rs`
+/// beside that module's own `PIN_UP_HERE`. Detach clears this copy so the tray drops the pin and
+/// hovers resume (`src/ui/preview_window/pin_detach.rs::detach_the_pinned_window`). The Explorer
+/// hook's tick is arranged around it: hovers stay quiet, the stray-player sweep is held, and the
+/// trigger key is muted unless `Affect Pin Mode` asks for it (`src/shell/explorer_hook/main_loop.rs`).
+/// WHY published: a hook callback that took the preview thread's lock would stall Explorer behind a
+/// preview thread that stopped turning.
 pub(crate) static PIN_UP: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_up);
 
-/// Whether a preview is pinned, answered without a lock and without waiting for one (see `PIN_UP`).
+/// Whether any asked block has `PIN_UP` set, without taking a lock (see `the_pin_block`).
 ///
-/// **Every live block is asked**, because a pin is one window of the run's wherever it stands: a pin
-/// detached into a window of its own still holds the hovers back, and a viewer that took its place in
-/// the ring is a viewer with no pin on screen. A block whose viewer process has gone is no block at
-/// all (see `SeamFacts::blocks`), so a viewer that crashed with its pin up cannot hold every preview
-/// back for the rest of the run.
+/// CONTRACT: the tray asks every live block (`asked_blocks`); a viewer asks only its own block.
+/// A block whose owner process died is skipped (`SeamFacts::blocks` -> `owner_is_alive`), so a
+/// crashed viewer's stale `PIN_UP` cannot hold every preview back for the rest of the run.
+/// GOTCHA: a pin detached into a window of its own clears `PIN_UP` (hovers resume); only the
+/// detached window's own `PIN_UP_HERE` stays set (`src/ui/preview_window/pin_window.rs`).
 pub(crate) fn the_pin_is_up() -> bool {
     the_pin_block().is_some()
 }
 
-/// Whether a cold pin press is owed a promotion through its synthetic hover (see
-/// `event_loop::cold_promote_owed`). The hook asks this before its held-back one-shot hide runs, so
-/// the hide cannot take the hover down — and move `HIDDEN_EPOCH` under its load — before that press
-/// settles into the pin it is owed.
+/// Per-block flag: a cold pin press is owed a promotion through its synthetic hover.
+///
+/// CONTRACT: published by the preview loop (`src/ui/preview_window/event_loop.rs::note_cold_promote_owed`
+/// -> `publish_cold_pin_promotion_owed`) from its `cold_promote_owed`; read by the Explorer hook
+/// before its held-back one-shot hide (`src/shell/explorer_hook/main_loop.rs::a_hold_back_hide_is_taken`)
+/// so the hide cannot take the hover down — and bump `HIDDEN_EPOCH` in
+/// `src/ui/preview_window/requests.rs::hide_preview` — before the press settles into the pin it is owed.
 pub(crate) static COLD_PIN_PROMOTION_OWED: Fact<AtomicBool> =
     Fact::of(|facts| &facts.cold_pin_promotion_owed);
 
-/// Publish whether a cold pin press is owed a promotion through its synthetic hover.
+/// Publish whether a cold pin press is owed a promotion (see `COLD_PIN_PROMOTION_OWED`).
 pub(crate) fn publish_cold_pin_promotion_owed(owed: bool) {
     COLD_PIN_PROMOTION_OWED.store(owed, Ordering::Release);
 }
 
-/// Whether a cold pin press is owed a promotion through its synthetic hover (see
-/// `COLD_PIN_PROMOTION_OWED`).
+/// Whether a cold pin press is owed a promotion (see `COLD_PIN_PROMOTION_OWED`).
 pub(crate) fn a_cold_pin_promotion_is_owed() -> bool {
     COLD_PIN_PROMOTION_OWED.load(Ordering::Acquire)
 }
 
-/// The block a pin is up in, or nothing where no pin is up: the block whose `pin_up` is set (see
-/// `PIN_UP`).
+/// The asked block whose `PIN_UP` is set, or `None` where no pin is up (see `PIN_UP`).
 ///
-/// **A fact about a pin is asked of this block and of no other.** A viewer that is not the pin's — one
-/// that left the ring with the window it detached, one begun for the hovers after it — publishes facts
-/// of its own that a pin is nothing to do with, and reading the first of those that answers is a fact
-/// about one window answered by another (see `pin_is_on_its_way_to` and `pinned_path`). A window of its
-/// own publishes no pin of the tray's at all (see `app::detach`), which is what leaves this answering
-/// nothing for it.
+/// CONTRACT: `pin_is_on_its_way_to` and `pinned_path` ask this block and no other; `a_window_of_the_pin`
+/// and `preview_window_rect` ask it first, so a stale block with no pin up cannot answer for the
+/// standing pin's facts. GOTCHA: a detached window of its own has no `PIN_UP` and so no pin block
+/// (`src/ui/preview_window/pin_detach.rs::detach_the_pinned_window`).
 fn the_pin_block() -> Option<&'static ViewerFacts> {
     asked_blocks()
         .iter()
@@ -3528,8 +3734,9 @@ fn the_pin_block() -> Option<&'static ViewerFacts> {
         .find(|block| PIN_UP.in_block(block).load(Ordering::Acquire))
 }
 
-/// Take a flag one viewer set about its own pin, from whichever block of the run set it: a pin is one
-/// window of the run's wherever it stands, and a flag is said once (see `PIN_RESUMED`).
+/// Take a one-shot pin flag (`PIN_RESUMED`, `PIN_HANDED_OFF`, `PIN_MENU_PRESSED`) from the first
+/// asked block that has it set, clearing it (`swap(false)`): a pin is one window of the run's
+/// wherever it stands, and a flag is said once.
 pub(crate) fn take_a_pin_flag(flag: &Fact<AtomicBool>) -> bool {
     asked_blocks()
         .iter()
@@ -3537,13 +3744,13 @@ pub(crate) fn take_a_pin_flag(flag: &Fact<AtomicBool>) -> bool {
         .any(|block| flag.in_block(block).swap(false, Ordering::AcqRel))
 }
 
-/// The window of `window` that a block published, where one did (see `PIN_BUBBLE_HWND`).
+/// The non-zero window handle a block published in `window`, or `0` where none did
+/// (see `PIN_BUBBLE_HWND`, `PIN_MENU_HWND`).
 ///
-/// **The block whose pin is up is asked first**: a stale handle left by a block with no pin up
-/// must not stand in for the standing pin's own window. Where that pin has no such window — a
-/// bubble or a menu is only up when one is — the other blocks are asked too, because a detached
-/// window of the run is a window of the pin's own that publishes its bubble and menu while no
-/// `PIN_UP` of the tray's is up.
+/// ORDER: `the_pin_block()` is asked first, so a stale handle in a block with no pin up cannot
+/// stand in for the standing pin's own window. Only where that pin has no such window (`0`, or no
+/// `PIN_UP` block at all) are the other asked blocks scanned: a detached window publishes its
+/// bubble and menu while no tray `PIN_UP` is up.
 fn a_window_of_the_pin(window: &Fact<AtomicIsize>) -> isize {
     if let Some(block) = the_pin_block() {
         let handle = window.in_block(block).load(Ordering::Acquire);
@@ -3560,55 +3767,52 @@ fn a_window_of_the_pin(window: &Fact<AtomicIsize>) -> isize {
         .unwrap_or(0)
 }
 
-/// The window a collapsed pin leaves on screen: the circle the whole of a pin is hidden behind, which
-/// carries the pin's own menu in the same window.
+/// Per-block handle: the round bubble window a collapsed pin leaves on screen (the pin's media
+/// thumbnail or kind mark), which also grows to carry the bubble's own menu panel.
 ///
-/// Published by the preview thread and read by the hook, for the same reason `PIN_UP` is: a press the
-/// hook reads on the tick after a row of that menu was pressed landed on the panel, and the window under
-/// the pointer is how that press is told from one on the file the panel covers (see
-/// `window_state::bubble_window_is_at`).
+/// CONTRACT: published by the preview thread (`src/ui/preview_window/pin_bubble.rs`), cleared on
+/// pin end (`src/ui/preview_window/pin_window.rs::end_pin`); read through `the_bubble_window()` by
+/// the Explorer hook and the tray, lock-free like `PIN_UP`, so a press read on the tick after a
+/// menu row was pressed is told from one on the file the panel covered
+/// (`src/shell/explorer_hook/window_state.rs::bubble_window_is_at`).
 pub(crate) static PIN_BUBBLE_HWND: Fact<AtomicIsize> = Fact::of(|facts| &facts.pin_bubble_hwnd);
 
-/// The window a standing pin's own menu is drawn in, published beside the bubble and read by the same
-/// press (see `PIN_BUBBLE_HWND`).
+/// Per-block handle: the floating layered window a standing pin's card menu is drawn in
+/// (`src/ui/preview_window/pin_menu_window.rs`; read through `the_menu_window()`; see `PIN_BUBBLE_HWND`).
 pub(crate) static PIN_MENU_HWND: Fact<AtomicIsize> = Fact::of(|facts| &facts.pin_menu_hwnd);
 
-/// The window a collapsed pin of this run is hidden behind, or zero where no pin is collapsed (see
-/// `PIN_BUBBLE_HWND`).
+/// The collapsed pin's bubble window of this run, or `0` where none (`PIN_BUBBLE_HWND`;
+/// `the_pin_block` first, then the other asked blocks).
 pub(crate) fn the_bubble_window() -> isize {
     a_window_of_the_pin(&PIN_BUBBLE_HWND)
 }
 
-/// The window a standing pin's own menu of this run is drawn in, or zero where none is (see
-/// `PIN_MENU_HWND`).
+/// The standing pin's menu window of this run, or `0` where none (`PIN_MENU_HWND`; `the_pin_block`
+/// first, then the other asked blocks).
 pub(crate) fn the_menu_window() -> isize {
     a_window_of_the_pin(&PIN_MENU_HWND)
 }
 
-/// The file a pin has been asked for and is not showing yet, as a fingerprint, or `0` for none.
+/// Per-block fingerprint of the file a pin has been asked for and is not showing yet, or `0` for none.
 ///
-/// **The file itself cannot be published here.** A `PathBuf` behind a lock is an allocation and a wait
-/// on a path the hook asks every time it offers a pick, and the hook may have neither; so what crosses
-/// is the number a hash of the path comes to, and the hook hashes the path it is holding and compares
-/// it. What the answer is for is one press: a press on the file the pin is already on its way to is not
-/// another file, and read as one it restarts the swap the pin is waiting on (see
-/// `update_pinned_preview`).
-///
-/// shortcut: two spellings of one file — a case difference, a short name — hash apart, and the cost is a
-/// press answered as a new pick, which is what it was before this was published at all. Upgrade to a
-/// published path if a user ever meets it.
+/// WHY a hash: the Explorer hook asks this on every pick it offers and may neither allocate nor wait
+/// on a lock, so a `PathBuf` cannot cross; both sides hash with `fingerprint_of` and compare. Its use
+/// is one press: a press on the file the pin is already on its way to is not another pick — read as
+/// one it restarts the swap the pin is waiting on (`src/ui/preview_window/requests.rs::update_pinned_preview`,
+/// `src/ui/preview_window/pin_install.rs::note_the_pin_file_in_flight`).
+/// GOTCHA: two spellings of one file (case difference, short name) hash apart and cost one press read
+/// as a new pick; upgrade to a published path only if a user meets it.
 pub(crate) static PIN_FILE_IN_FLIGHT: Fact<AtomicU64> = Fact::of(|facts| &facts.pin_file_in_flight);
 
-/// Note the file a pin is now on its way to, or `None` where nothing is in flight any more.
+/// Set the in-flight file fingerprint in the serving block (`None` -> `0`; see `PIN_FILE_IN_FLIGHT`).
 pub(crate) fn publish_the_pin_file_in_flight(path: Option<&Path>) {
     PIN_FILE_IN_FLIGHT.store(path.map_or(0, fingerprint_of), Ordering::Release);
 }
 
-/// Whether `path` is the file the pin is already on its way to (see `PIN_FILE_IN_FLIGHT`).
+/// Whether `path` is the file the standing pin is already on its way to (see `PIN_FILE_IN_FLIGHT`).
 ///
-/// **Asked of the pin's own block and of no other** (see `the_pin_block`): the flag is the pin's, and a
-/// block that holds one with no pin up — a window that left the ring mid-load — would otherwise answer
-/// for a pin that has nothing in flight at all, which is every pick of that file refused in silence.
+/// CONTRACT: asked of `the_pin_block()` only — the fingerprint belongs to the pin's own window; a
+/// block with no pin up that kept one would otherwise refuse every pick of that file in silence.
 pub(crate) fn pin_is_on_its_way_to(path: &Path) -> bool {
     let wanted = fingerprint_of(path);
 
@@ -3616,26 +3820,28 @@ pub(crate) fn pin_is_on_its_way_to(path: &Path) -> bool {
         .is_some_and(|block| PIN_FILE_IN_FLIGHT.in_block(block).load(Ordering::Acquire) == wanted)
 }
 
-/// The window a pin is to be put behind, published by the hook and taken by the viewer that holds the
-/// pin: zero for nothing asked (see `ask_the_pin_to_go_behind`).
+/// Per-block window handle: the window the pin is to be put behind, published by the press road and
+/// consumed by the viewer holding the pin; `0` = nothing asked (see `ask_the_pin_to_go_behind`).
 ///
-/// It crosses because the two halves of the decision are on different sides: the hook is what watches the
-/// foreground every tick and knows the user has come back to the listing, and the window is the pin's, so
-/// the bringing-forward-or-behind is the viewer's own (see `pin_lifecycle::lower_pinned_preview`).
+/// WHY it crosses: the mouse hook watches presses and knows the window the user pressed in, but only
+/// the viewer that owns the pin window can lower it
+/// (`src/ui/preview_window/pin_lifecycle.rs::lower_pinned_preview`).
 pub(crate) static PIN_BEHIND_ASK: Fact<AtomicIsize> = Fact::of(|facts| &facts.pin_behind_ask);
 
-/// Ask the pin to put itself behind `window`, from any thread: the hook's answer to the user coming
-/// back to the listing the pin is standing over, which is a question only the window that holds the pin
-/// can answer (see `pin_lifecycle::lower_pinned_preview`).
+/// Ask the pin to put itself behind `window` (the top-level frame the press landed in), from any
+/// thread or hook (see `PIN_BEHIND_ASK`).
 ///
-/// **Every block is asked**, the way a press and an end are: a pin is one window of the run's wherever
-/// it stands, a window of its own included, and the viewer that holds it is the one that acts on this (see
-/// `note_a_pin_press`). A viewer with no pin spends it and puts nothing anywhere (see the preview loop).
+/// CONTRACT: `window` comes from `src/shell/wheel_input.rs::note_a_press_on`
+/// (`src/shell/window_classes.rs::the_frame_of`), and is written into every asked block because a
+/// pin is one window of the run's wherever it stands. The preview loop takes it every tick
+/// (`take_the_pin_behind_ask`) and acts only where `pinned()`
+/// (`src/ui/preview_window/event_loop.rs` -> `lower_pinned_preview`); a viewer with no pin spends it
+/// and puts nothing anywhere.
 pub(crate) fn ask_the_pin_to_go_behind(window: isize) {
     ask_the_pin_to_go_behind_in(asked_blocks(), window);
 }
 
-/// Ask the pin to go behind `window` in `blocks` (see `ask_the_pin_to_go_behind`).
+/// Write the behind-ask into every block in `blocks` (see `ask_the_pin_to_go_behind`).
 fn ask_the_pin_to_go_behind_in(
     blocks: [Option<&'static ViewerFacts>; SEAM_VIEWERS],
     window: isize,
@@ -3647,42 +3853,39 @@ fn ask_the_pin_to_go_behind_in(
     }
 }
 
-/// The window the pin was last asked to go behind, taken, or nothing where nothing was asked (see
-/// `ask_the_pin_to_go_behind`).
+/// Take the window the pin was last asked to go behind, or `None` where none was asked (`0` is the
+/// none sentinel; see `ask_the_pin_to_go_behind`).
 ///
-/// Draining is the pin's own block's, which is this process's where this process holds the pin: two
-/// windows of a run standing would otherwise take each other's asks, and the pin that was asked would
-/// never hear it.
+/// CONTRACT: swaps this process's serving block's `PIN_BEHIND_ASK` to `0`. Called every tick by the
+/// preview loop (`src/ui/preview_window/event_loop.rs`); only the viewer holding the pin acts on it,
+/// so two windows of a run standing cannot take each other's asks.
 pub(crate) fn take_the_pin_behind_ask() -> Option<isize> {
     let window = PIN_BEHIND_ASK.swap(0, Ordering::AcqRel);
 
     (window != 0).then_some(window)
 }
 
-/// Publish the file a pin is showing, or `None` where no pin is up: the one fact here that is a name
-/// rather than a number.
+/// Publish the file the standing pin is showing, or `None` where no pin is up.
 ///
-/// **A path is what the side that asks what is pinned cannot do without.** The update road a pin stands
-/// for — a click on the listing swaps the file in the window — is a comparison of the picked file against
-/// the pinned one, and a file stepped onto a standing pin never passes through an install. So the name is
-/// written where it changes, in one fixed buffer of UTF-16 units, with a count that says how much of the
-/// buffer it is and a count of the writes so that a reader can tell a name it read whole from one it read
-/// while it was being written.
-///
-/// shortcut: a path longer than the buffer is published as no path, which leaves the asking side with
-/// nothing rather than with another file's name — the update road is then off for that pin; upgrade if a
-/// user ever meets a path that long.
+/// WHY a raw name: the Explorer hook compares the picked file against the pinned one to tell an
+/// update from a fresh install (`src/ui/preview_window/requests.rs::update_pinned_preview`), so it needs
+/// the path itself, not a hash.
+/// Written to the serving block as a seqlock: `SEAM_PIN_PATH_UNITS` UTF-16 code units in `pin_path`,
+/// the unit count in `pin_path_len`, and `pin_path_writing` bumped odd before the write and even
+/// after so `a_pinned_path_and_writing_of` can tell a whole read from a torn one.
+/// UNIT: UTF-16 code units (`OsStr::encode_wide`); `len == 0` = no path.
+/// GOTCHA: a path longer than `SEAM_PIN_PATH_UNITS` is published as no path (the update road is off
+/// for that pin); a detached window publishes nothing (`src/app/detach.rs::is_detached`).
 pub(crate) fn publish_the_pinned_path(path: Option<&Path>) {
-    // A window of its own publishes none of the tray's: the file was unpublished when the pin was
-    // detached, and one swapped into the window afterwards does not publish it again (see
-    // `app::detach::is_detached`).
+    // A detached window publishes none of the tray's: `pin_detach` already published `None`, and a
+    // file swapped into the window afterwards must not republish it (see `src/app/detach.rs::is_detached`).
     if crate::app::detach::is_detached() {
         return;
     }
 
     let facts = the_serving_facts();
-    // Odd for the length of the write: a reader that sees the count move reads the name again on its next
-    // tick rather than acting on the two halves of two names.
+    // ORDER: first bump makes the count odd for the whole write, closing bump makes it even and
+    // releases slots/len; readers retry while odd or changed (see `a_pinned_path_and_writing_of`).
     facts.pin_path_writing.fetch_add(1, Ordering::AcqRel);
 
     let mut len = 0;
@@ -3699,23 +3902,22 @@ pub(crate) fn publish_the_pinned_path(path: Option<&Path>) {
     facts.pin_path_writing.fetch_add(1, Ordering::Release);
 }
 
-/// The file a pin is showing, as the side that owns the pin published it, or `None` where no pin is up or
-/// the name was being written when it was asked for (see `publish_the_pinned_path`).
+/// The file the standing pin is showing as published by `publish_the_pinned_path`, or `None` where
+/// no pin is up or the name was mid-write on every retry.
 ///
-/// **The pin's own block is asked and no other** (see `the_pin_block`): a name is a fact of the window
-/// that holds the pin, and a block that is not that window's holds a name of some other window's — the
-/// window that took the pin at its detach published no name of its own to be read here (see
-/// `app::detach`).
+/// CONTRACT: asked of `the_pin_block()` only — a name belongs to the window holding the pin, and a
+/// detached window publishes no name of the tray's (`src/app/detach.rs::is_detached`).
 pub(crate) fn pinned_path() -> Option<PathBuf> {
     the_pin_block()
         .and_then(a_pinned_path_and_writing_of)
         .and_then(|(_, path)| path)
 }
 
-/// A reader of the file a pin is showing for a caller that asks every tick: the name is only
-/// decoded when the pin's block or its seqlock write count has moved since the last read, so an
-/// unchanged path costs two atomic loads rather than a `PathBuf` allocation (see `pinned_path`
-/// and `publish_the_pinned_path`).
+/// Caches the file the pin is showing for callers that ask every tick: `refresh` decodes a new
+/// `PathBuf` only when the pin's block or its seqlock write count changed, so an unchanged path
+/// costs a write-count load and a comparison, not an allocation (see `pinned_path`,
+/// `publish_the_pinned_path`).
+/// XREF: `src/shell/explorer_hook/main_loop.rs` (`pinned_path_reader`).
 #[derive(Default)]
 pub(crate) struct PinnedPathReader {
     seen: Option<(usize, u32)>,
@@ -3723,8 +3925,8 @@ pub(crate) struct PinnedPathReader {
 }
 
 impl PinnedPathReader {
-    /// Re-read the published pin path if the pin's block or its write count has changed, and
-    /// otherwise keep the name decoded on the last read.
+    /// Refresh from `the_pin_block()`, keeping the decoded name while the block and write count are
+    /// unchanged (see `PinnedPathReader`).
     pub(crate) fn refresh(&mut self) {
         self.refresh_from(the_pin_block());
     }
@@ -3748,28 +3950,28 @@ impl PinnedPathReader {
                 self.path = path;
             }
             None => {
-                // A writer held the seqlock odd for every retry: answer nothing this tick and
-                // read the seam again on the next one.
+                // GOTCHA: a writer held the seqlock odd for every retry: report nothing this tick
+                // and re-read on the next.
                 self.seen = None;
                 self.path = None;
             }
         }
     }
 
-    /// The file the pin is showing as of the last `refresh`, or `None` where no pin is up or
-    /// the name was being written when it was asked for.
+    /// The file from the last `refresh`, or `None` where no pin is up or the name was mid-write.
     pub(crate) fn current(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// Drop the cached name so the next refresh reads the seam afresh.
+    /// Drop the cached name (block and write count) so the next `refresh` re-reads the seam.
     pub(crate) fn invalidate(&mut self) {
         self.seen = None;
         self.path = None;
     }
 }
 
-/// Bounded retry limit for seqlock readers under concurrent writes.
+/// Retry bound for seqlock readers under concurrent writes (`a_pinned_path_and_writing_of`,
+/// `take_pointer_file_from`); on exhaustion they answer nothing.
 const SEQLOCK_MAX_ATTEMPTS: usize = 64;
 
 fn seqlock_backoff(attempt: usize) {
@@ -3780,9 +3982,9 @@ fn seqlock_backoff(attempt: usize) {
     }
 }
 
-/// The name the block `facts` holds, together with the write count the whole read was made
-/// at, retrying on concurrent writes up to `SEQLOCK_MAX_ATTEMPTS`; `None` where every attempt
-/// saw a writer mid-update (see `a_pinned_path_of`).
+/// Read the seqlock path of `facts`: the name and the even write count the whole read was made at
+/// (`(count, None)` for an empty or overlong name), retrying up to `SEQLOCK_MAX_ATTEMPTS`; `None`
+/// only where every attempt saw a writer mid-update (see `a_pinned_path_of`).
 fn a_pinned_path_and_writing_of(facts: &ViewerFacts) -> Option<(u32, Option<PathBuf>)> {
     let mut units = [0u16; SEAM_PIN_PATH_UNITS];
     for attempt in 0..SEQLOCK_MAX_ATTEMPTS {
@@ -3819,31 +4021,26 @@ fn a_pinned_path_and_writing_of(facts: &ViewerFacts) -> Option<(u32, Option<Path
     None
 }
 
-/// The name the block `facts` holds, retrying on concurrent writes up to `SEQLOCK_MAX_ATTEMPTS`.
+/// Test-only wrapper: the name alone from `a_pinned_path_and_writing_of` (see `SEQLOCK_MAX_ATTEMPTS`).
 #[cfg(test)]
 fn a_pinned_path_of(facts: &ViewerFacts) -> Option<PathBuf> {
     a_pinned_path_and_writing_of(facts).and_then(|(_, path)| path)
 }
 
-/// Publish the file under the pointer, or `None` where the pointer is on no file: what a pin press names
-/// when there is no preview on screen to take up (see `take_the_pointer_file`).
+/// Publish the file under the pointer for a cold pin press, or `None` where the pointer is on no
+/// file (see `take_the_pointer_file`).
 ///
-/// **The hook resolves it and the viewer pins it, and only one of them may.** A press is counted by a hook
-/// callback that has no window and no media, and what a pin is built from is the viewer's — so the name
-/// crosses, in the shape `publish_the_pinned_path` writes its own in. It is *taken* rather than read on
-/// the far side: a name left standing is a press with nothing under it pinning the file the last press was
-/// over.
-///
-/// **It is the block the hovers are served from and no other** (see `the_serving_facts`): the file under the
-/// pointer is the serving viewer's question wherever a pin stands, which is why this is a `Fact` rather than
-/// a `RunFact`.
-///
-/// shortcut: a path longer than the buffer is published as no path, which is a press that does nothing
-/// rather than one that pins another file's name; upgrade if a user ever meets a path that long.
+/// CONTRACT: written to the serving block as a seqlock like `publish_the_pinned_path`, with its own
+/// buffers (`pointer_path`, `pointer_path_len`, `pointer_path_writing`; `SEAM_POINTER_PATH_UNITS`
+/// UTF-16 code units). WHY it crosses: the hook counts the press and has no window or media; the
+/// viewer resolves the pin from this name, and it is taken rather than read on the far side so a
+/// stale name can never be pinned twice.
+/// GOTCHA: a path longer than `SEAM_POINTER_PATH_UNITS` is published as no path — a press that does
+/// nothing rather than one that pins another file's name.
 pub(crate) fn publish_the_pointer_file(path: Option<&Path>) {
     let facts = the_serving_facts();
-    // Odd for the length of the write, as `publish_the_pinned_path` is: a reader that sees the count move
-    // takes nothing rather than half of one name and half of another.
+    // ORDER: bump odd before the write, even after, as `publish_the_pinned_path`; readers take
+    // nothing while the count is odd or moved.
     facts.pointer_path_writing.fetch_add(1, Ordering::AcqRel);
 
     let mut len = 0;
@@ -3860,12 +4057,14 @@ pub(crate) fn publish_the_pointer_file(path: Option<&Path>) {
     facts.pointer_path_writing.fetch_add(1, Ordering::Release);
 }
 
-/// The file under the pointer, taken: `None` where there is none, or where the name was being written when
-/// it was asked for (see `publish_the_pointer_file`).
+/// Take the file under the pointer from the serving block: `None` where there is none or the name
+/// was mid-write (see `publish_the_pointer_file`).
 ///
-/// **Taken, so a stale name can never be pinned twice.** The hook publishes one on the tick a press was
-/// counted and the loop reads it on a tick of its own, so the two are never the same instant; an ask that
-/// had already been answered is not one to answer again.
+/// INVARIANT: destructive take — `pointer_path_len` is cleared (via `compare_exchange`, only if it
+/// still equals our read, so a concurrent newer publish is not erased) so a stale name can never be
+/// pinned twice. The hook publishes on the tick a press was counted and the preview loop reads on
+/// its own tick (`src/ui/preview_window/pin_install.rs::take_the_cold_pins_file`); an ask already
+/// answered is not answered again.
 pub(crate) fn take_the_pointer_file() -> Option<PathBuf> {
     take_pointer_file_from(the_serving_facts())
 }
@@ -3897,7 +4096,7 @@ fn take_pointer_file_from(facts: &ViewerFacts) -> Option<PathBuf> {
             continue;
         }
 
-        // Only clear len if still matching our read, so a concurrent newer publish is not erased.
+        // INVARIANT: clear len only if it still equals our read, so a concurrent newer publish is not erased.
         let _ = facts.pointer_path_len.compare_exchange(
             len as u32,
             0,
@@ -3910,11 +4109,11 @@ fn take_pointer_file_from(facts: &ViewerFacts) -> Option<PathBuf> {
     None
 }
 
-/// The number a path is published as, asked the same way on both sides so that the two answers are the
-/// same answer (see `PIN_FILE_IN_FLIGHT`).
+/// Hash of `path` used on both sides of `PIN_FILE_IN_FLIGHT` so publisher and asker agree.
 ///
-/// A path that hashes to nothing is published as nothing in flight: the press that costs is a pick
-/// offered twice, and the other way round — nothing in flight read as a file — is a pick dropped.
+/// GOTCHA: `DefaultHasher::new()` is fixed-key (not `RandomState`), so both processes get the same
+/// value; `.max(1)` reserves `0` = "nothing in flight" (a 0 hash becomes 1), so an empty in-flight
+/// slot can never match a real path — a false match would drop every pick of that file.
 fn fingerprint_of(path: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
 
@@ -3923,29 +4122,27 @@ fn fingerprint_of(path: &Path) -> u64 {
     hasher.finish().max(1)
 }
 
-/// A box on the screen published whole, and read without a lock: the one fact here that does not fit an
-/// atomic on its own.
+/// A screen box published as one 64-bit atomic (`left | top << 16 | right << 32 | bottom << 48`,
+/// signed `i16` per edge) and read lock-free; `NO_REGION` = no box.
 ///
-/// Four edges are 128 bits and an atomic is 64, so the box is packed — four signed 16-bit fields in one
-/// word — rather than published edge by edge. The reader is why: the wheel hook runs inside a
-/// system-wide callback that every wheel message on the desktop waits for, and a box read half from one
-/// publish and half from the next could claim a notch over a listing no preview covers, or refuse one
-/// over a preview that does. The coordinate space is Windows' own, which is a 16-bit one in each axis —
-/// the virtual screen is at most 32768 pixels across and its origin no further out than that — so a box
-/// that somehow did not fit is published as no box at all, which costs a notch and never claims one.
-/// the notch that was refused, which is never a notch claimed twice.
+/// WHY packed: `src/shell/wheel_input.rs::wheel_hook_proc` runs inside a system-wide hook callback
+/// that every wheel message on the desktop waits on, and a box read half from one publish and half
+/// from the next could claim a notch over no preview or refuse one over a preview. Edges are Windows
+/// screen coordinates, which fit signed 16 bits; a box with an edge outside `i16` is published as no
+/// box, which loses a notch and never claims one twice.
 ///
 /// It is a handle over that word rather than the word itself, for the reason a `Fact` is (see
 /// `ViewerFacts`): the packing below is this type's, and where the packed word lives is a block's.
 pub(crate) struct PublishedRegion {
     home: fn(&'static ViewerFacts) -> &'static AtomicU64,
-    /// Whether the wheel hook scans this region: the seven boxes a notch can be claimed
-    /// in (see `a_wheel_region_is_published`).
+    /// Whether the wheel hook scans this region: one of the wheel-claimable boxes
+    /// (`of_wheel_region`, `ViewerFacts::a_wheel_region_is_published`).
     wheel: bool,
 }
 
-/// What a `PublishedRegion` holds where it names no box. It decodes to `(-1, -1, -1, -1)`, an empty box
-/// no point is inside, so even a box of its own that happened to pack to this answers the same way.
+/// `PublishedRegion` sentinel for "no box": `u64::MAX`, which `unpack_a_box` maps to `None` (its
+/// edges would decode to `(-1, -1, -1, -1)`, an empty box no point is inside), so a real box that
+/// happened to pack to this answers the same way.
 const NO_REGION: u64 = u64::MAX;
 
 impl PublishedRegion {
@@ -3957,12 +4154,14 @@ impl PublishedRegion {
         Self { home, wheel: true }
     }
 
-    /// This box's word, in the block the hovers are served from (see `the_serving_facts`).
+    /// This box's word in the block the hovers are served from (see `the_serving_facts`).
     fn cell(&self) -> &'static AtomicU64 {
         (self.home)(the_serving_facts())
     }
 
-    /// Publish `region` whole, or withdraw the box where there is none.
+    /// Publish `region` whole, or withdraw the box where there is none. For a wheel region whose
+    /// packed word changed, also updates the serving block's bit in `SeamFacts::wheel_region_blocks`
+    /// (`sync_wheel_region_bit_for`).
     pub(crate) fn publish(&self, region: Option<(i32, i32, i32, i32)>) {
         let packed = pack_a_box(region);
         let previous = self.cell().swap(packed, Ordering::AcqRel);
@@ -3971,7 +4170,7 @@ impl PublishedRegion {
         }
     }
 
-    /// The box as it was last published, or `None` where there is none.
+    /// The box as last published, or `None` where there is none.
     pub(crate) fn get(&self) -> Option<(i32, i32, i32, i32)> {
         unpack_a_box(self.cell().load(Ordering::Acquire))
     }
@@ -3981,12 +4180,12 @@ impl PublishedRegion {
         (self.home)(block)
     }
 
-    /// The viewer of this run whose copy of this box stands over `point`, if one does: the window a notch
-    /// turned at `point` was turned over, and the block it is counted into (see `wheel_input`).
+    /// The asked block whose copy of this box contains `point`, if any: the window a notch turned
+    /// at `point` was over, and the block the notch is counted into (`src/shell/wheel_input.rs`).
     ///
-    /// **The window and the count are one answer**, which is why the block is answered rather than the
-    /// box: a notch over a detached pin is that window's, and a fresh viewer standing beside it publishes
-    /// no box over the point at all.
+    /// CONTRACT: the block is answered rather than the box because the window and the count are one
+    /// answer: a notch over a detached pin belongs to that window's block, and a fresh viewer beside
+    /// it publishes no box over the point.
     pub(crate) fn the_block_over(&self, point: (i32, i32)) -> Option<&'static ViewerFacts> {
         let (x, y) = point;
 
@@ -3998,8 +4197,10 @@ impl PublishedRegion {
     }
 }
 
-/// Update the run's wheel-region bit for `block` after one of its wheel boxes was
-/// published, withdrawn, or reset with the block.
+/// Recompute the run's `wheel_region_blocks` bit for `block` (its index in `SeamFacts::viewers`,
+/// matched by pointer) from `ViewerFacts::a_wheel_region_is_published`. Called after a wheel region
+/// changes (`PublishedRegion::publish`) and on block reset (`ViewerFacts::reset`); a block not in
+/// this run's viewers is ignored.
 fn sync_wheel_region_bit_for(block: &ViewerFacts) {
     let run = the_run_facts();
     let Some(index) = run
@@ -4017,14 +4218,14 @@ fn sync_wheel_region_bit_for(block: &ViewerFacts) {
     }
 }
 
-/// Whether any viewer block has a wheel region published: the wheel hook's one-load
-/// gate before it scans blocks × regions for a notch (see `wheel_input`).
+/// Whether any block's `SeamFacts::wheel_region_blocks` bit is set: the wheel hook's one-load gate
+/// before it scans blocks × wheel regions for a notch (see `src/shell/wheel_input.rs::wheel_hook_proc`).
 pub(crate) fn a_wheel_region_is_published() -> bool {
     the_run_facts().wheel_region_blocks.load(Ordering::Acquire) != 0
 }
 
-/// `region` as the one word `PublishedRegion` keeps it in, or `NO_REGION` where there is none to pack:
-/// a box with an edge outside the 16-bit screen this is packed in is published as no box at all.
+/// `region` packed into `PublishedRegion`'s word (signed `i16` per edge: left, top, right, bottom;
+/// low to high), or `NO_REGION` where any edge is outside `i16` or there is no region.
 fn pack_a_box(region: Option<(i32, i32, i32, i32)>) -> u64 {
     region
         .and_then(|(left, top, right, bottom)| {
@@ -4034,7 +4235,7 @@ fn pack_a_box(region: Option<(i32, i32, i32, i32)>) -> u64 {
         .unwrap_or(NO_REGION)
 }
 
-/// The box `packed` holds, or `None` where it holds none.
+/// The box `packed` holds, or `None` for `NO_REGION`.
 fn unpack_a_box(packed: u64) -> Option<(i32, i32, i32, i32)> {
     if packed == NO_REGION {
         return None;
@@ -4044,58 +4245,69 @@ fn unpack_a_box(packed: u64) -> Option<(i32, i32, i32, i32)> {
     Some((edge(0), edge(16), edge(32), edge(48)))
 }
 
-/// The box a wheel notch over a pin's volume control belongs to: the open popup's panel and the button
-/// it hangs from, or just the button while it is closed.
+/// Wheel region of a pin's volume control: the open popup's panel plus the button it hangs from, or
+/// just the button while closed (`src/ui/preview_window/pin_input.rs::publish_pin_volume_region`,
+/// cleared with the pin). Asked first in the wheel hook.
 pub(crate) static PIN_VOLUME_REGION: PublishedRegion =
     PublishedRegion::of_wheel_region(|facts| &facts.pin_volume_region);
 
-/// The box a wheel notch over a pin's pace control belongs to: the open popup's panel and the button
-/// it hangs from, or just the button while it is closed (see `PIN_VOLUME_REGION`).
+/// Wheel region of a pin's pace (FPS) control: the open popup's panel unioned with its button, or
+/// just the button while closed (`src/ui/preview_window/pin_input.rs::publish_pin_fps_region`).
 ///
-/// It is asked of before `PIN_ZOOM_REGION`, and that order is the whole of the picture's own lockout:
-/// the box published there is the whole pin, so a notch over a panel floating on the picture is the
-/// pace's and never the zoom's (see `wheel_input::pin_takes_the_wheel`).
+/// ORDER: asked before `PIN_ZOOM_REGION` in `src/shell/wheel_input.rs::wheel_hook_proc` — that order
+/// is the whole lockout, because `PIN_ZOOM_REGION` covers the whole pin box (panel included), so a
+/// notch over a panel floating on the picture is the pace's and never the zoom's.
 pub(crate) static PIN_FPS_REGION: PublishedRegion =
     PublishedRegion::of_wheel_region(|facts| &facts.pin_fps_region);
 
-/// The box a wheel notch over a scrollable text preview belongs to: the journey from where the hover was
-/// opened to the preview itself, or the pinned window's box where what is pinned is a page.
+/// Wheel region of a scrollable text preview: the preview's own box (not the hover's hold journey),
+/// or the pinned window's box when the pinned preview is a page; published only while scrollable
+/// (`src/ui/preview_window/pointer.rs::publish_text_wheel_boxes`).
 pub(crate) static TEXT_SCROLL_REGION: PublishedRegion =
     PublishedRegion::of_wheel_region(|facts| &facts.text_scroll_region);
 
-/// The same box for a page that fits the one it is drawn in: there is no scroll there for Explorer to
-/// lose, so a `Ctrl` and a wheel over one is the page's own size rather than its place (see
-/// `text_size_after_notches`).
+/// Wheel region of a pinned text page that fits its box: the pinned window's box, published only
+/// while a pinned text preview is holding (`src/ui/preview_window/pointer.rs::publish_text_wheel_boxes`).
+/// WHY: no scroll exists there for Explorer to lose, so `Ctrl`+wheel is the page's own size rather
+/// than its place (`src/ui/preview_window/pointer.rs::text_size_after_notches`).
 pub(crate) static TEXT_SIZE_REGION: PublishedRegion =
     PublishedRegion::of_wheel_region(|facts| &facts.text_size_region);
 
-/// The box of a pinned picture, which a notch zooms.
+/// Wheel region of a pin the wheel zooms (a picture or a page; not a model, sound card, engine
+/// window or bubble): the pin's whole window box, published only where `pin_zoom_view` answers
+/// (`src/ui/preview_window/pin_model.rs::pin_zoom_keep_alive_try`, cleared on pin end).
 pub(crate) static PIN_ZOOM_REGION: PublishedRegion =
     PublishedRegion::of_wheel_region(|facts| &facts.pin_zoom_region);
 
-/// The band a pinned model is drawn in, which a notch is handed to the model's own camera for.
+/// Wheel region of a pinned model: the content band the model is drawn in (`pin.content`, not the
+/// whole window); a notch over it is posted to the f3d engine's own camera zoom
+/// (`src/ui/preview_window/f3d_player.rs::post_a_notch_to_the_model`).
 pub(crate) static MODELS_BAND: PublishedRegion =
     PublishedRegion::of_wheel_region(|facts| &facts.models_band);
 
-/// The band a pinned sound's card grows under it, which a notch steps its rows by.
+/// Wheel region of a pinned sound's open playlist band under its card: a notch over it steps the
+/// playlist rows (`PIN_PLAYLIST_DELTA`), not the card zoom
+/// (`src/ui/preview_window/pin_playlist.rs::pin_playlist_keep_alive_try`).
 pub(crate) static PIN_PLAYLIST_BAND: PublishedRegion =
     PublishedRegion::of_wheel_region(|facts| &facts.pin_playlist_band);
 
-/// The box the pin's window stands in, published once a tick and read by the hook's own press reads: a
-/// press inside it is the pin's own whatever is under the point, and a pin dragged under a hand that did
-/// not move is a box that changed (see `preview_window_rect`).
+/// The box the pin's window stands in (a non-wheel region, `of` not `of_wheel_region`), published
+/// once per preview tick and cleared on pin end (`src/ui/preview_window/event_loop.rs`,
+/// `src/ui/preview_window/pin_window.rs::end_pin`); read by the Explorer hook's press reads and pin
+/// layout: a press inside it is the pin's own whatever is under the point, and a pin dragged by a
+/// hand that did not move is a box that changed (see `preview_window_rect`,
+/// `src/ui/preview_window/pin_chrome_layout.rs`).
 pub(crate) static PIN_WINDOW_BOX: PublishedRegion =
     PublishedRegion::of(|facts| &facts.pin_window_box);
 
-/// The box the pin's window stands in, or nothing where no pin is up: the box a press is measured against
-/// (see `PIN_WINDOW_BOX`).
+/// The box the standing pin's window stands in, or `None` where no pin is up (`PIN_WINDOW_BOX`).
 ///
-/// It is published rather than read off the desktop because the window is not this process's: a handle
-/// belongs to the process that made it, and what the hook needs is where that window is, not its handle.
-/// **The block whose pin is up answers and no other**: a box published by a block with no pin up —
-/// a viewer that has left the ring with its detached window, or one whose pin has ended — must not
-/// shadow the standing pin. Only where no `PIN_UP` block exists (a detached viewer's own hook, or a
-/// single-process hover) is every block asked.
+/// WHY published: the pin window may belong to another process, and a handle belongs to the process
+/// that created it — the hook needs the box, not the handle.
+/// ORDER: `the_pin_block()` answers alone where a `PIN_UP` block exists, so a stale box in a block
+/// with no pin up (a viewer that left the ring with its detached window, or whose pin ended) cannot
+/// shadow the standing pin. Only with no `PIN_UP` block (a detached viewer's own hook, or a
+/// single-process hover) are the other asked blocks scanned.
 pub(crate) fn preview_window_rect() -> Option<(i32, i32, i32, i32)> {
     if let Some(block) = the_pin_block() {
         return unpack_a_box(PIN_WINDOW_BOX.in_block(block).load(Ordering::Acquire));
@@ -4107,30 +4319,30 @@ pub(crate) fn preview_window_rect() -> Option<(i32, i32, i32, i32)> {
         .find_map(|block| unpack_a_box(PIN_WINDOW_BOX.in_block(block).load(Ordering::Acquire)))
 }
 
-/// Notches turned over that band and not yet handed to the model: how many, and the screen point the last
-/// one was turned at, packed as two 16-bit fields.
+/// Per-block wheel notch count and last notch point for a pinned model, handed to the f3d engine.
 ///
-/// **A value rather than a message, and the one place here where that matters**: a notch is counted inside
-/// `wheel_hook_proc`, the system-wide mouse callback every mouse message on the desktop waits for, so what
-/// is written there is an atomic and nothing else — a channel send would be the first lock and the first
-/// allocation on that path. The two are one fact in two atomics, and only the count is exact: the point is
-/// the last one turned and is asked of the engine only to clamp the notch into its own client, so a point
-/// paired with a notch turned a hair earlier answers the same way.
+/// INVARIANT: a value rather than a message — a notch is counted inside
+/// `src/shell/wheel_input.rs::wheel_hook_proc`, the system-wide mouse callback every mouse message
+/// on the desktop waits on, so only atomics may be touched there (a channel send would be a lock and
+/// an allocation on that path).
+/// UNIT: `MODELS_NOTCHES` is a signed notch count; `MODELS_NOTCH_POINT` packs the screen point as
+/// two signed 16-bit fields (`x as u16 | y as u16 << 16`). The count is exact; the point is the last
+/// notch's and is only used to clamp the notch into the engine client, so a point paired with a
+/// slightly earlier notch answers the same way.
 pub(crate) static MODELS_NOTCHES: Fact<AtomicI32> = Fact::of(|facts| &facts.models_notches);
 pub(crate) static MODELS_NOTCH_POINT: Fact<AtomicU64> = Fact::of(|facts| &facts.models_notch_point);
 
-/// Hand a notch turned over a pinned model's band to the model — f3d's wheel is its camera's zoom, so the
-/// notch is the engine's and nothing of this app's (see `MODELS_BAND` and `f3d_player`).
+/// Hand `notches` turned at screen point `(x, y)` over a pinned model's band to the model, in `block`
+/// (the block whose band the notch was over: `src/shell/wheel_input.rs` -> `the_block_over`).
 ///
-/// The count is added and the loop woken; what the engine's window is and where its client is are asked on
-/// the loop's own thread, where the answer may be looked up (see `take_the_models_notch`). It is counted
-/// in the block whose band the notch was turned over, and in no other: the model it is for is that
-/// window's, and a viewer whose tick never publishes a band has no notch to hand anybody.
+/// CONTRACT: stores the point, adds the count, wakes the preview loop (`wake_preview_loop`); the
+/// engine window and its client mapping are asked on the loop's own thread
+/// (`src/ui/preview_window/event_loop.rs::take_the_models_notch`), because f3d's wheel is its
+/// camera's zoom and nothing of this app's.
 pub(crate) fn post_a_notch_to_the_model(block: &'static ViewerFacts, x: i32, y: i32, notches: i32) {
     let (Ok(x), Ok(y)) = (i16::try_from(x), i16::try_from(y)) else {
-        // A point that is not inside a screen this app can name is not a notch over anything of its own:
-        // the box it was turned in was read off the same desktop, so this is a display that moved between
-        // the two readings rather than a notch to post anywhere.
+        // GOTCHA: a point outside `i16` names no screen: the band was read off the same desktop, so
+        // this is a display that moved between the two readings rather than a notch to post.
         return;
     };
 
@@ -4143,8 +4355,8 @@ pub(crate) fn post_a_notch_to_the_model(block: &'static ViewerFacts, x: i32, y: 
     wake_preview_loop();
 }
 
-/// The notches waiting to be handed to the model, and the point the last of them was turned at (see
-/// `MODELS_NOTCHES`).
+/// Take the model notches waiting in the serving block and the point of the last one, or `None`
+/// where none wait (`MODELS_NOTCHES` swapped to `0`, then `MODELS_NOTCH_POINT` loaded).
 pub(crate) fn take_the_models_notch() -> Option<((i32, i32), i32)> {
     let notches = MODELS_NOTCHES.swap(0, Ordering::AcqRel);
     if notches == 0 {
@@ -4156,22 +4368,28 @@ pub(crate) fn take_the_models_notch() -> Option<((i32, i32), i32)> {
     Some(((edge(0), edge(16)), notches))
 }
 
-/// The monotonic number of the last pin-key press counted (see `note_a_pin_press`).
+/// Run-wide monotonic number of the last pin-key press counted (see `note_a_pin_press_at`).
 ///
-/// **`PIN_PRESSES` cannot say whether a press has been answered**, because the preview loop swaps the
-/// count to zero as it drains it: a cold press drained before the Explorer hook has named the file under
-/// the pointer is a press with nothing to pin, and the hook names it a tick later. A number only ever
-/// added to can: the hook counts the press beside it and notes the number it answered with the pointer's
-/// file (see `PIN_PRESS_ANSWERED_SEQ`), so the loop waits for an answer covering the press it has taken
-/// instead of taking an empty pointer file and dropping the press.
+/// WHY a number beside `PIN_PRESSES`: the preview loop swaps `PIN_PRESSES` to `0` as it drains, so
+/// the count cannot say whether a drained press was answered. A press drained before the Explorer
+/// hook has named the file under the pointer has nothing to pin; the hook counts the press beside
+/// this number and records the number it answered (`PIN_PRESS_ANSWERED_SEQ`). The loop waits for an
+/// answer covering the press it took and requeues it (`requeue_presses`) instead of spending it on
+/// an empty pointer file.
 pub(crate) static PIN_PRESS_SEQ: RunFact<AtomicU64> = RunFact::of(|facts| &facts.pin_press_seq);
 
-/// The last `PIN_PRESS_SEQ` the Explorer hook answered with the file under the pointer (see
-/// `note_pin_press_answered`).
+/// Run-wide: the last `PIN_PRESS_SEQ` the Explorer hook answered with the pointer's file
+/// (`note_pin_press_answered`).
 pub(crate) static PIN_PRESS_ANSWERED_SEQ: RunFact<AtomicU64> =
     RunFact::of(|facts| &facts.pin_press_answered_seq);
 
-/// The press-time snapshot fields of the last counted pin-key press (see `note_a_pin_press_at`).
+/// Press-time snapshot of the last counted pin-key press, written before `PIN_PRESS_SEQ` is bumped
+/// and read by `pin_press_snapshot` after an `Acquire` load of that number (`note_a_pin_press_at`).
+/// `PIN_PRESS_KEYBOARD_LAST`: keyboard was the last action (`keyboard_was_the_last_action`);
+/// `PIN_PRESS_EXPLORER_FG`: a supported listing was in front;
+/// `PIN_PRESS_POINT`: `pack_point` (x in the low 32 bits, y in the high 32 bits);
+/// `PIN_PRESS_WHEEL_TICK`: `wheel_ticks_seen()` at the press;
+/// `PIN_PRESS_HAS_SNAPSHOT`: a snapshot is valid (`false` before the first counted press).
 static PIN_PRESS_KEYBOARD_LAST: RunFact<AtomicBool> =
     RunFact::of(|facts| &facts.pin_press_keyboard_last);
 static PIN_PRESS_EXPLORER_FG: RunFact<AtomicBool> =
@@ -4181,66 +4399,70 @@ static PIN_PRESS_WHEEL_TICK: RunFact<AtomicU64> = RunFact::of(|facts| &facts.pin
 static PIN_PRESS_HAS_SNAPSHOT: RunFact<AtomicBool> =
     RunFact::of(|facts| &facts.pin_press_has_snapshot);
 
-/// The click-event fields of the last pick click the mouse hook counted (see `note_a_click`).
+/// Fields of the last pick click the mouse hook counted, written before `CLICK_TICKET` is bumped
+/// (`note_a_click`, `src/shell/wheel_input.rs`): `CLICK_TICKET` monotonic count; `CLICK_POINT`
+/// packed by `pack_point` (x low 32 bits, y high 32 bits); `CLICK_OUTSIDE_OURS` whether the click
+/// landed outside this app's own windows.
 static CLICK_TICKET: RunFact<AtomicU64> = RunFact::of(|facts| &facts.click_ticket);
 static CLICK_POINT: RunFact<AtomicU64> = RunFact::of(|facts| &facts.click_point);
 static CLICK_OUTSIDE_OURS: RunFact<AtomicBool> = RunFact::of(|facts| &facts.click_outside_ours);
 
-/// Pin-key presses seen since this was last drained, one per press of the key or of the mouse button it
-/// is bound to.
+/// Per-block count of pin-key presses seen since this block was last drained.
 ///
-/// Both low-level hooks count it — the keyboard hook for keys, and the mouse hook for `mouse3` through
-/// `mouse5`, which never reach the keyboard — and the preview loop drains it once a tick. It is here
-/// rather than beside the counter it is added to because its reader is the other side.
-///
-/// **It is one of the two facts the tray writes into every block a viewer stands in** (see
-/// `note_a_pin_press`), because the press is the run's and what it means is each window's own: the pin
-/// it raises is the hover's, and the bubble it brings back is the pin's that has one.
+/// CONTRACT: the tray's keyboard hook counts a key press into every live block
+/// (`count_a_pin_press_in` / `note_a_pin_press_at` from `src/shell/key_input.rs::key_hook_proc`),
+/// because the press is the run's and what it means is each window's own: a hover raises a pin, the
+/// bubble brings the pin back. Both low-level hooks count: the keyboard hook for the key, the mouse
+/// hook for `mouse3`..`mouse5` (`src/shell/key_input.rs::note_mouse_button`,
+/// `src/shell/wheel_input.rs`), the latter into its own serving block. The preview loop drains it
+/// once per tick (`take_presses`, `src/ui/preview_window/event_loop.rs`).
 pub(crate) static PIN_PRESSES: Fact<AtomicU32> = Fact::of(|facts| &facts.pin_presses);
 
-/// Preview-shortcut presses seen over Explorer since this was last drained.
+/// Run-wide count of preview-shortcut (`toggle_key`) presses not yet consumed by a preview loop.
 ///
-/// The run's own rather than a block's: the setting a press turns is one setting, and a count in every
-/// block would be a preview loop reading it in each of the windows standing, which is finding the flip
-/// made twice (see `preview_toggle_presses_pending`).
+/// CONTRACT: counted globally by the keyboard and mouse hooks (`src/shell/key_input.rs::note_toggle_edge`,
+/// `note_toggle_mouse_button`) into the run's own facts, not a block: the setting a press turns is one
+/// setting, and a count per block would let each standing preview loop flip it. Drained one claimed
+/// press at a time in `src/ui/preview_window/event_loop.rs` (see `preview_toggle_presses_pending`,
+/// `claim_one_preview_toggle_press`).
 pub(crate) static TOGGLE_PRESSES: RunFact<AtomicU32> = RunFact::of(|facts| &facts.toggle_presses);
 
-/// Wheel notches turned where no preview claimed them, counted by the run's one wheel hook.
+/// Run-wide count of wheel notches no preview claimed, counted by the run's one wheel hook.
 ///
-/// **The hook and the loop that reads this are in two processes.** The wheel watcher is the viewer's, a
-/// hook being a process's own, and the loop that re-resolves the item under a parked pointer after a
-/// scroll is the tray's (see `shell::wheel_input`): a count kept beside the hook is one no other process
-/// can see, which is a scroll that refreshes nothing. So it is the run's own count, written by whichever
-/// process holds the hook.
+/// WHY run-wide: the wheel hook lives in a viewer process (a low-level hook is a process's own),
+/// while the loop that re-resolves the item under a parked pointer after a scroll is the tray's
+/// (`src/shell/wheel_input.rs`, `src/shell/explorer_hook/main_loop.rs`); a count beside the hook
+/// would be invisible to the other process. Written by whichever process holds the hook
+/// (`count_a_wheel_notch`), read by `wheel_ticks_seen`.
 pub(crate) static WHEEL_TICKS: RunFact<AtomicU64> = RunFact::of(|facts| &facts.wheel_ticks);
 
-/// Whether the Explorer hook loop is in its idle backoff wait (see `main_loop`).
+/// Run-wide flag: the Explorer hook loop is in its idle backoff wait (`HOOK_IDLE_BACKOFF_MS`).
 ///
-/// The run's own rather than a block's: the mouse hook lives in the viewer process while
-/// the loop that backs off is the tray's, so the hook reads and clears this fact and wakes
-/// the loop through the tray event. Only an edge that arrives while it is set signals the
-/// event; the swap that clears it is what keeps every mouse pixel from calling `SetEvent`.
+/// WHY run-wide: the mouse hook lives in a viewer process while the backed-off loop is the tray's
+/// (`src/shell/explorer_hook/main_loop.rs::run_explorer_hook`), so the hook clears the flag and
+/// wakes the loop through `wake_tray`. Only the first edge that finds it set signals the event; the
+/// swap that clears it is what keeps every mouse pixel from calling `SetEvent`.
 pub(crate) static HOOK_IDLE_BACKED_OFF: RunFact<AtomicBool> =
     RunFact::of(|facts| &facts.hook_idle_backed_off);
 
-/// Publish that the Explorer hook is entering or leaving its idle backoff wait.
+/// Publish that the Explorer hook is entering or leaving its idle backoff wait (`HOOK_IDLE_BACKED_OFF`).
 pub(crate) fn set_hook_idle_backed_off(backed_off: bool) {
     HOOK_IDLE_BACKED_OFF.store(backed_off, Ordering::Release);
 }
 
-/// Clear the idle-backoff flag and answer whether it had been set (see `main_loop`).
+/// Clear `HOOK_IDLE_BACKED_OFF`, answering whether it had been set (`src/shell/explorer_hook/main_loop.rs`).
 pub(crate) fn clear_hook_idle_backed_off() -> bool {
     HOOK_IDLE_BACKED_OFF.swap(false, Ordering::AcqRel)
 }
 
-/// Whether the Explorer hook is currently backed off (see `HOOK_IDLE_BACKED_OFF`).
+/// Whether `HOOK_IDLE_BACKED_OFF` is currently set.
 pub(crate) fn the_hook_is_idle_backed_off() -> bool {
     HOOK_IDLE_BACKED_OFF.load(Ordering::Acquire)
 }
 
-/// Wake the Explorer hook if it is in its idle backoff wait, clearing the flag so only
-/// the edge that found it set signals the tray event. Called from the mouse and keyboard
-/// hooks, which live in either process, so one load is the whole cost on an active hook.
+/// Wake the backed-off Explorer hook: if `HOOK_IDLE_BACKED_OFF` is set, clear it and `wake_tray`
+/// only when this call cleared it. Called from the mouse and keyboard hooks
+/// (`src/shell/wheel_input.rs`, `src/shell/key_input.rs`), so an active hook pays one load.
 pub(crate) fn wake_the_hook_if_idle_backed_off() {
     if !the_hook_is_idle_backed_off() {
         return;
@@ -4250,141 +4472,146 @@ pub(crate) fn wake_the_hook_if_idle_backed_off() {
     }
 }
 
-/// Count one wheel notch for the run (see `WHEEL_TICKS`).
+/// Count one unclaimed wheel notch in the run's `WHEEL_TICKS`.
 pub(crate) fn count_a_wheel_notch() {
     WHEEL_TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Wheel notches the run's hook has seen so far (see `WHEEL_TICKS`).
+/// Wheel notches the run's hook has seen so far (`WHEEL_TICKS`).
 pub(crate) fn wheel_ticks_seen() -> u64 {
     WHEEL_TICKS.load(Ordering::Relaxed)
 }
 
-/// The ticket the next keyboard or mouse action is numbered with (see
-/// `note_a_keyboard_navigation_action` and `note_a_mouse_action`).
+/// Run-wide monotonic ticket counter for input actions; each action takes `fetch_add(1) + 1`, so
+/// tickets start at 1 (`note_a_keyboard_navigation_action`, `note_a_mouse_action`).
 pub(crate) static INPUT_ACTION_TICKET: RunFact<AtomicU64> =
     RunFact::of(|facts| &facts.input_action_ticket);
 
-/// The ticket of the last keyboard navigation action over a listing (see
-/// `note_a_keyboard_navigation_action`).
+/// The ticket of the last keyboard navigation action over a listing (`note_a_keyboard_navigation_action`).
 pub(crate) static LAST_KEYBOARD_ACTION: RunFact<AtomicU64> =
     RunFact::of(|facts| &facts.last_keyboard_action);
 
-/// The ticket of the last mouse action (see `note_a_mouse_action`).
+/// The ticket of the last mouse action (`note_a_mouse_action`).
 pub(crate) static LAST_MOUSE_ACTION: RunFact<AtomicU64> =
     RunFact::of(|facts| &facts.last_mouse_action);
 
-/// The ticket of the last selection or focus change a listing reported after applying input (see
-/// `explorer_hook::selection_events` and `note_a_listing_selection_event`).
+/// The ticket of the last selection/focus change a listing reported after applying input
+/// (`note_a_listing_selection_event`, `src/shell/explorer_hook/selection_events.rs`); `0` = none yet.
 pub(crate) static SELECTION_EVENT_TICKET: RunFact<AtomicU64> =
     RunFact::of(|facts| &facts.selection_event_ticket);
 
 /// Note a keyboard navigation action over a listing: an arrow, Home/End/PageUp/PageDown or a
-/// type-ahead character typed into a supported listing (see `key_input::key_hook_proc`).
+/// type-ahead character typed while a supported listing is in front (`is_navigation_or_typeahead_key`,
+/// `src/shell/key_input.rs::key_hook_proc`); the pin key's own main key is excluded.
 ///
-/// The run's own rather than a window's: it is one hand, and the cold-pin road asks which hand moved
-/// last whichever process holds the keyboard hook (see `the_last_action_is_the_keyboard`).
+/// WHY run-wide: it is one hand, and the cold-pin road asks which hand moved last whichever process
+/// holds the keyboard hook (see `the_last_action_is_the_keyboard`).
 pub(crate) fn note_a_keyboard_navigation_action() {
     let n = INPUT_ACTION_TICKET.fetch_add(1, Ordering::Relaxed) + 1;
     LAST_KEYBOARD_ACTION.store(n, Ordering::Release);
 }
 
-/// Note a mouse action: an unclaimed wheel notch, a press on a window that is not ours, or a
-/// pointer move past the keyboard tolerance (see `wheel_input::wheel_hook_proc`).
+/// Note a mouse action: an unclaimed wheel notch, a middle/extra-button press not bound as the pin
+/// key (`src/shell/wheel_input.rs::wheel_hook_proc`), or a pointer move past the keyboard tolerance
+/// (`note_a_pointer_move`).
 pub(crate) fn note_a_mouse_action() {
     let n = INPUT_ACTION_TICKET.fetch_add(1, Ordering::Relaxed) + 1;
     LAST_MOUSE_ACTION.store(n, Ordering::Release);
 }
 
-/// The ticket of the last keyboard navigation action (see `note_a_keyboard_navigation_action`).
+/// The ticket of the last keyboard navigation action (`note_a_keyboard_navigation_action`).
 pub(crate) fn last_keyboard_action() -> u64 {
     LAST_KEYBOARD_ACTION.load(Ordering::Acquire)
 }
 
-/// The ticket of the last mouse action (see `note_a_mouse_action`).
+/// The ticket of the last mouse action (`note_a_mouse_action`).
 pub(crate) fn last_mouse_action() -> u64 {
     LAST_MOUSE_ACTION.load(Ordering::Acquire)
 }
 
-/// Note a selection or focus change a listing reported after applying input: Explorer's view
-/// raises this once its selection has moved to the item the key or click named, so a tick that
-/// reads the selection on it sees the landed file (see `explorer_hook::selection_events`).
+/// Note a selection/focus change a listing reported after applying input: Explorer's view raises
+/// this once its selection has moved to the item a key or click named, so a tick that reads the
+/// selection sees the landed file (`src/shell/explorer_hook/selection_events.rs`).
 pub(crate) fn note_a_listing_selection_event() {
     SELECTION_EVENT_TICKET.fetch_add(1, Ordering::Release);
 }
 
-/// The ticket of the last selection or focus change a listing reported (see
-/// `note_a_listing_selection_event`).
+/// The ticket of the last selection/focus change a listing reported (`note_a_listing_selection_event`).
 pub(crate) fn selection_event_ticket() -> u64 {
     SELECTION_EVENT_TICKET.load(Ordering::Acquire)
 }
 
-/// Whether the keyboard moved after the mouse, from the two tickets: `kb > mouse`. Both `0` is a
-/// run that has seen neither action, and it is the mouse's screen by default.
+/// Whether the keyboard moved after the mouse from the two tickets: `kb > mouse`. Both `0` (no action
+/// seen yet) answers `false` — the mouse's screen by default.
 pub(crate) fn the_last_action_is_the_keyboard(kb: u64, mouse: u64) -> bool {
     kb > mouse
 }
 
-/// Whether the last action the run saw was the keyboard's (see `the_last_action_is_the_keyboard`).
+/// Whether the last action the run saw was the keyboard's (`last_keyboard_action()` vs
+/// `last_mouse_action()`).
 pub(crate) fn keyboard_was_the_last_action() -> bool {
     the_last_action_is_the_keyboard(last_keyboard_action(), last_mouse_action())
 }
 
-/// Pin-key presses since this was last called (see `PIN_PRESSES`).
+/// Take all pin-key presses queued in the serving block (`PIN_PRESSES` swapped to `0`).
 pub(crate) fn take_presses() -> u32 {
     PIN_PRESSES.swap(0, Ordering::AcqRel)
 }
 
-/// The number of the last pin-key press counted (see `PIN_PRESS_SEQ`).
+/// The number of the last pin-key press counted (`PIN_PRESS_SEQ`).
 pub(crate) fn pin_press_seq() -> u64 {
     PIN_PRESS_SEQ.load(Ordering::Acquire)
 }
 
-/// The last press the Explorer hook answered with the pointer's file (see `PIN_PRESS_ANSWERED_SEQ`).
+/// The last pin-key press number the Explorer hook answered with the pointer's file
+/// (`PIN_PRESS_ANSWERED_SEQ`).
 pub(crate) fn pin_press_answered_seq() -> u64 {
     PIN_PRESS_ANSWERED_SEQ.load(Ordering::Acquire)
 }
 
-/// Note that the Explorer hook has answered the press numbered `seq` with the pointer's file (see
-/// `PIN_PRESS_ANSWERED_SEQ`).
+/// Record that the Explorer hook answered press `seq` with the pointer's file
+/// (`PIN_PRESS_ANSWERED_SEQ`).
 pub(crate) fn note_pin_press_answered(seq: u64) {
     PIN_PRESS_ANSWERED_SEQ.store(seq, Ordering::Release);
 }
 
-/// Put `count` drained pin-key presses back on the serving block's count (see `take_presses` and
-/// `PIN_PRESSES`): the preview loop took the press before the Explorer hook had answered it with a file,
-/// so it gives the count back and takes it again on the tick the hook's answer wakes (see
-/// `PIN_PRESS_SEQ`).
+/// Put `count` drained pin-key presses back on the serving block's `PIN_PRESSES` count.
+///
+/// CONTRACT: the preview loop took the press before the Explorer hook had answered it with a file
+/// (`pin_press_answered_seq() < press_seq`), so it requeues the press instead of spending it on an
+/// empty pointer file; the hook's answer wakes the loop to take it again (see `PIN_PRESS_SEQ`).
 pub(crate) fn requeue_presses(count: u32) {
     PIN_PRESSES.fetch_add(count, Ordering::AcqRel);
 }
 
-/// Whether a pin-key press has been counted and the viewer has not drained it yet (see
-/// `PIN_PRESSES`).
+/// Whether a pin-key press has been counted in the serving block and not yet drained
+/// (`PIN_PRESSES != 0`).
 ///
-/// The hook reads this beside `a_cold_pin_promotion_is_owed`: a press counted between two
-/// viewer ticks has not raised its synthetic hover or published the owed promotion either, so
-/// it is a press the viewer still has to answer rather than one the hook may hide over.
+/// The Explorer hook reads this beside `a_cold_pin_promotion_is_owed` before its held-back one-shot
+/// hide (`src/shell/explorer_hook/main_loop.rs::a_hold_back_hide_is_taken`): a press counted between
+/// two viewer ticks has not raised its synthetic hover or published the owed promotion yet, so the
+/// viewer still has to answer it and the hook must not hide over it.
 pub(crate) fn a_pin_press_is_undrained() -> bool {
     PIN_PRESSES.load(Ordering::Acquire) != 0
 }
 
-/// Preview-shortcut presses counted and not yet consumed (see `TOGGLE_PRESSES`).
+/// Preview-shortcut presses counted and not yet consumed (`TOGGLE_PRESSES`).
 ///
-/// The drain that sends one tray message per press bounds its pass by this count and claims
-/// each press one at a time (see `claim_one_preview_toggle_press`): taking the whole count
-/// first lost every press whose send found the tray ring full.
+/// The drain in `src/ui/preview_window/event_loop.rs` bounds its pass by this count and claims each
+/// press one at a time (`claim_one_preview_toggle_press`): swapping the whole count first lost every
+/// press whose tray send found the ring full.
 pub(crate) fn preview_toggle_presses_pending() -> u32 {
     TOGGLE_PRESSES.load(Ordering::Acquire)
 }
 
-/// Claim one counted preview-shortcut press, answering whether there was one to claim.
+/// Claim one counted preview-shortcut press: atomic decrement if non-zero, answering whether one was
+/// claimed.
 ///
-/// The claim is the atomic decrement the old whole-count swap made, one press at a time: a
-/// second preview loop standing (a detached window's) cannot claim the same press, so it
-/// cannot send its message twice. The drain sends for a claimed press and puts it back
-/// (`requeue_one_preview_toggle_press`) where the send was not carried, so a press is spent
-/// only once it is on its way to the tray and a failed send leaves it for the next tick.
+/// CONTRACT: one press goes to one claimant only — a second preview loop standing (a detached
+/// window's) cannot claim the same press and send its message twice. The drain sends one
+/// `TrayMessage::TogglePreviewEnabled` per claimed press and puts it back
+/// (`requeue_one_preview_toggle_press`) where the send was not carried, so a press is spent only
+/// once it is on its way to the tray and a failed send leaves it for the next tick.
 pub(crate) fn claim_one_preview_toggle_press() -> bool {
     TOGGLE_PRESSES
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
@@ -4393,73 +4620,68 @@ pub(crate) fn claim_one_preview_toggle_press() -> bool {
         .is_ok()
 }
 
-/// Put one claimed preview-shortcut press back (see `claim_one_preview_toggle_press`).
+/// Put one claimed preview-shortcut press back (`TOGGLE_PRESSES += 1`; see `claim_one_preview_toggle_press`).
 pub(crate) fn requeue_one_preview_toggle_press() {
     TOGGLE_PRESSES.fetch_add(1, Ordering::AcqRel);
 }
 
-/// The pin key's main keys that are held, as a bit per chord slot.
+/// Run-wide bit per pin-key chord slot: that chord's main key (or bound mouse button) is held.
 ///
-/// It is what the preview side reads as "the hand is still on the press that took this pin up": the
-/// activation Explorer dispatches for a middle press lands after this app's raise as often as before it,
-/// so the band a raise gives back is held for the hand rather than for a duration (see
-/// `pin_lifecycle::A_PRESS_BAND_IS_HELD_FOR`). The run's rather than a window's, because a hand is one
-/// hand and the hook that counts an edge reads it back twice a message (see `the_pin_key_is_down`).
+/// CONTRACT: set/cleared by `note_key_edge` in the keyboard and mouse hooks
+/// (`src/shell/key_input.rs`); a press counts only when its slot bit was 0 (`pin_first_press`), so a
+/// repeat is not a press; `resync_pin_main_down` clears a bit whose release no hook saw. The preview
+/// side reads `the_pin_key_is_down` as "the hand is still on the press that took this pin up": the
+/// band a raise gives back is held while the key is down, with the grace beginning at release and
+/// `A_PRESS_BAND_IS_HELD_FOR` bounding a release nothing saw (`src/ui/preview_window/event_loop.rs`,
+/// `src/ui/preview_window/pin_lifecycle.rs`).
+/// WHY run-wide: a hand is one hand across the processes.
 pub(crate) static PIN_MAIN_DOWN: RunFact<AtomicU32> = RunFact::of(|facts| &facts.pin_main_down);
 
-/// Whether a key of the pin's own is down right now — a mouse button it is bound to included (see
-/// `PIN_MAIN_DOWN`).
+/// Whether any pin-key chord main key (a bound mouse button included) is held (`PIN_MAIN_DOWN != 0`).
 pub(crate) fn the_pin_key_is_down() -> bool {
     PIN_MAIN_DOWN.load(Ordering::Acquire) != 0
 }
 
-/// Whether a preview is made where a **browse dialog** is showing (`Preview Settings → General → Enable
-/// in Browse Dialogs`), published for every road that may take no lock.
+/// Run-wide switch: previews in Common Item (browse) dialogs (`Preview Settings → General → Enable in
+/// Browse Dialogs`; default `true`, `DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED`).
 ///
-/// **The class of a window is not this question.** `window_classes::file_dialog_class_matches` answers
-/// whether a frame is a `#32770` file dialog on facts of the desktop alone, because the low-level hooks
-/// call it and a callback may wait on nothing; whether a preview is *made* there is the setting, and
-/// the setting is asked where a preview is decided (see `a_listing_is_previewed`, and through it
-/// `window_state::the_front_is_a_listing`, `focus_items::is_explorer_window` and
-/// `file_dialog::dialog_item_path`).
-///
-/// A dialog is never Explorer's own window (see `explorer_class_matches`), so this silences nothing a
-/// folder view answers for: with it off, a dialog reads as the window it was before a dialog was a
-/// listing at all, which is exactly what the app did before the feature.
+/// INVARIANT: this fact gates previews in a dialog;
+/// `src/shell/window_classes.rs::file_dialog_class_matches` is class-only (`#32770` with the
+/// name-field control id and a `DUIViewWndClassName`) and never reads the setting, because the
+/// low-level hooks call it and a callback may not wait. Read directly by
+/// `src/shell/explorer_hook/file_dialog.rs::dialog_item_path`, and through `a_listing_is_previewed`
+/// by `src/shell/explorer_hook/window_state.rs::the_front_is_a_listing` and
+/// `src/shell/explorer_hook/focus_items.rs::is_explorer_window`.
+/// GOTCHA: a dialog is never `explorer_class_matches`, so off only turns dialogs back into
+/// non-listings; folder windows are unaffected.
 pub(crate) static BROWSE_DIALOG_PREVIEWS: RunFact<AtomicBool> =
     RunFact::of(|facts| &facts.browse_dialog_previews);
 
-/// Tell every road that may take no lock whether a browse dialog is a listing the app answers for (see
-/// `BROWSE_DIALOG_PREVIEWS`).
+/// Publish the browse-dialog preview switch from config load
+/// (`src/shell/explorer_hook/hook_session.rs`) or the tray toggle
+/// (`src/shell/tray/commands/toggles.rs`) (see `BROWSE_DIALOG_PREVIEWS`).
 pub(crate) fn publish_browse_dialog_previews(enabled: bool) {
     BROWSE_DIALOG_PREVIEWS.store(enabled, Ordering::Release);
 }
 
-/// Whether a browse dialog is a listing the app answers for, as it was last published (see
-/// `BROWSE_DIALOG_PREVIEWS`).
+/// Last published browse-dialog preview switch (see `BROWSE_DIALOG_PREVIEWS`).
 pub(crate) fn browse_dialog_previews() -> bool {
     BROWSE_DIALOG_PREVIEWS.load(Ordering::Acquire)
 }
 
-/// Whether a window is one a file is previewed in: Explorer's own folder window, or a browse dialog
-/// while the setting says those are listings too (see `BROWSE_DIALOG_PREVIEWS`) — or voidtools
-/// Everything's result window while that setting says the same of it.
+/// Whether `hwnd` is a frame files are previewed in: Explorer folder (`explorer_class_matches`),
+/// browse dialog (`BROWSE_DIALOG_PREVIEWS`), Everything results (`EVERYTHING_PREVIEWS`), Q-Dir
+/// pane (`Q_DIR_PREVIEWS`), Arke (`ARKE_PREVIEWS`), rustyfiles (`RUSTYFILES_PREVIEWS`), other
+/// GPUI app (`GPUI_APP_PREVIEWS`), or the desktop icon view (`desktop_listing_matches`).
 ///
-/// It is the three class predicates with the settings read beside two of them, and it is a function here
-/// rather than in `window_classes` because that module is the class alone: it is asked from a low-level
-/// callback, and a setting is the one thing there cannot be asked there. Each kind of frame is gated by
-/// its own published fact, so one switch thrown off never silences another kind.
-/// Whether a window is one a file is previewed in: Explorer's own folder window, or a browse dialog
-/// while the setting says those are listings too (see `BROWSE_DIALOG_PREVIEWS`) — or voidtools
-/// Everything's result window while that setting says the same of it — or a Q-Dir pane while its own
-/// switch is on (see `Q_DIR_PREVIEWS`).
-///
-/// It is the class predicates with the settings read beside the switchable ones, and it is a function here
-/// rather than in `window_classes` because that module is the class alone: it is asked from a low-level
-/// callback, and a setting is the one thing there cannot be asked there. Each kind of frame is gated by
-/// its own published fact, so one switch thrown off never silences another kind. The desktop is the one
-/// listing whose class is not a frame class of Explorer's: its icons are drawn in the desktop's own
-/// `SHELLDLL_DefView`/`SysListView32`, and it is recognised by `desktop_listing_matches` (its `SHELLDLL_DefView`/`SysListView32` tree with the icons showing).
+/// INVARIANT: each switchable kind is its own class predicate gated by its own published
+/// `AtomicBool`, so one switch off never silences another kind. WHY here and not in
+/// `src/shell/window_classes.rs`: that module is class-only and runs inside low-level hook
+/// callbacks (no locks); settings are read as lock-free published facts (`publish_*` from
+/// `src/shell/explorer_hook/hook_session.rs`, `src/shell/tray/commands/toggles.rs`).
+/// GOTCHA: Explorer and desktop arms have no setting; the desktop arm is `desktop_listing_matches`
+/// (Progman/WorkerW frame with a visible `SHELLDLL_DefView`/`SysListView32` icon list), never
+/// `explorer_class_matches`.
 pub(crate) fn a_listing_is_previewed(hwnd: HWND) -> bool {
     crate::shell::window_classes::explorer_class_matches(hwnd)
         || a_dialog_is_previewed(hwnd)
@@ -4471,218 +4693,211 @@ pub(crate) fn a_listing_is_previewed(hwnd: HWND) -> bool {
         || crate::shell::window_classes::desktop_listing_matches(hwnd)
 }
 
-/// Whether `hwnd` is a browse dialog the app previews in right now — the dialog half of
-/// `a_listing_is_previewed`, for the places that mean "this window is a dialog" rather than "this
-/// window is a listing" (see `shell_views::item_window_of` and `focus_items::FocusedItemInfo::item_window`).
+/// Dialog arm of `a_listing_is_previewed`: `browse_dialog_previews()` &&
+/// `src/shell/window_classes.rs::file_dialog_class_matches(hwnd)`.
+/// XREF: `src/shell/explorer_hook/shell_views.rs::item_window_of`,
+/// `src/shell/explorer_hook/focus_items.rs::FocusedItemInfo::item_window`.
 pub(crate) fn a_dialog_is_previewed(hwnd: HWND) -> bool {
     browse_dialog_previews() && crate::shell::window_classes::file_dialog_class_matches(hwnd)
 }
 
-/// Whether a preview is made where **voidtools Everything** is showing its results (`Preview Settings →
-/// General → Enable in Everything`), published for every road that may take no lock.
+/// Whether Everything's result window is a previewable listing (`Preview Settings → General →
+/// Enable in Everything`; default `true`, `DEFAULT_EVERYTHING_PREVIEWS`), as a lock-free
+/// `RunFact<AtomicBool>`.
 ///
-/// **The class of a window is not this question**, for the reason `BROWSE_DIALOG_PREVIEWS` gives:
-/// `window_classes::everything_class_matches` answers on facts of the desktop alone, because the
-/// low-level hooks call it and a callback may wait on nothing, and whether a preview is made there is
-/// the setting — asked where a preview is decided (see `a_listing_is_previewed` and
-/// `an_everything_is_previewed`).
-///
-/// Everything's frame is never Explorer's own (see `explorer_class_matches`), so this silences nothing
-/// a folder view answers for: off, Everything reads as the window it was before its list was a listing,
-/// which is exactly what the app did before the feature.
+/// INVARIANT: `src/shell/window_classes.rs::everything_class_matches` is class-only and never
+/// reads the setting; only this fact gates previews (low-level callbacks cannot take the config
+/// lock). Off, Everything behaves as before the feature; its frame is never
+/// `explorer_class_matches`, so no folder window is silenced.
 pub(crate) static EVERYTHING_PREVIEWS: RunFact<AtomicBool> =
     RunFact::of(|facts| &facts.everything_previews);
 
-/// Tell every road that may take no lock whether Everything's result window is a listing the app
-/// answers for (see `EVERYTHING_PREVIEWS`).
+/// Publish the Everything preview switch to every lock-free road (see `EVERYTHING_PREVIEWS`).
 pub(crate) fn publish_everything_previews(enabled: bool) {
     EVERYTHING_PREVIEWS.store(enabled, Ordering::Release);
 }
 
-/// Whether Everything's result window is a listing the app answers for, as it was last published (see
-/// `EVERYTHING_PREVIEWS`).
+/// Last published Everything preview switch (see `EVERYTHING_PREVIEWS`).
 pub(crate) fn everything_previews() -> bool {
     EVERYTHING_PREVIEWS.load(Ordering::Acquire)
 }
 
-/// Whether `hwnd` is Everything's result window, and one the app previews in right now — the Everything
-/// half of `a_listing_is_previewed`, for the places that mean "this is Everything" rather than "this is
-/// a listing" (see `explorer_hook::everything`, which is the only road that may read that window).
+/// Everything arm of `a_listing_is_previewed`: `everything_previews()` &&
+/// `src/shell/window_classes.rs::everything_class_matches(hwnd)`.
+/// XREF: `src/shell/explorer_hook/everything.rs::the_everything_frame_of` (the only module that
+/// reads Everything's rows; UIA hangs Everything).
 pub(crate) fn an_everything_is_previewed(hwnd: HWND) -> bool {
     everything_previews() && crate::shell::window_classes::everything_class_matches(hwnd)
 }
 
-/// When the run last saw a hover, preview or pin event, in milliseconds on the machine's monotonic
-/// tick count — the clock `Engine → Away Timer` counts from, kept in the run's own facts because the
-/// event and the engine kept warm for it may be in two processes (see `app::afk`).
+/// When the run last saw a hover/preview/pin event: `GetTickCount64` ms since machine start,
+/// `0` = none recorded yet (answered as present, not away). `RunFact<AtomicU64>` shared so the
+/// process that sees activity and the process keeping an engine warm read one value; `Instant` is
+/// process-local and the wall clock can step.
+/// XREF: `src/app/afk.rs::{note_activity, the_run_is_away}`; setting `Engine → Away Timer`.
 pub(crate) static LAST_ACTIVITY_TICK_MS: RunFact<AtomicU64> =
     RunFact::of(|facts| &facts.last_activity_tick_ms);
 
-/// Whether a document's own viewer window (`RhpPdfViewer`) is up anywhere in the run.
+/// Whether any viewer of the run has a document viewer window (`RhpPdfViewer`) on screen.
 ///
-/// **The run's rather than a window's, because the two askers live in two processes.** The
-/// window is the viewer's (the engine runs there) and the predicate that reads it —
-/// `pdf_viewer::a_documents_window` — is asked by the tray's key hook and Explorer hook as well
-/// as by the viewer's own wheel hook. A process-local flag would answer no in the tray for a
-/// document the viewer has on screen, and the tray's hooks would then count and swallow keys
-/// inside a document's search box (see `a_documents_window`). It is one atomic word, so the
-/// question stays one load for a hook that may take no lock.
+/// INVARIANT: run-scoped, not process-local: `src/engines/pdf_viewer.rs::a_documents_window` is
+/// asked by the key hook (`src/shell/key_input.rs`), the Explorer hook
+/// (`src/shell/explorer_hook/main_loop.rs`) and the wheel hook (`src/shell/wheel_input.rs`). A
+/// process-local flag would read false in the tray and hooks would count/swallow keys in the
+/// document's search box. One `AtomicBool` = one load on hook paths.
 pub(crate) static A_DOCUMENT_VIEWER_IS_UP: RunFact<AtomicBool> =
     RunFact::of(|facts| &facts.document_viewer_up);
 
-/// Publish whether a document's viewer window is up anywhere in the run (see
+/// Publish whether a document viewer window is up anywhere in the run (see
 /// `A_DOCUMENT_VIEWER_IS_UP`).
 pub(crate) fn publish_a_document_viewer_is_up(up: bool) {
     A_DOCUMENT_VIEWER_IS_UP.store(up, Ordering::Release);
 }
 
-/// Whether a document's viewer window is up anywhere in the run (see `A_DOCUMENT_VIEWER_IS_UP`).
+/// Whether a document viewer window is up anywhere in the run (see `A_DOCUMENT_VIEWER_IS_UP`).
 pub(crate) fn a_document_viewer_is_up() -> bool {
     A_DOCUMENT_VIEWER_IS_UP.load(Ordering::Acquire)
 }
 
-/// Whether any viewer of the run may have a player process standing — one `VIDEO_PID` names or
-/// one a relaunch has parked. The Explorer hook's stray-player sweep is sent only while this is
-/// true, so a desktop that never played anything pays one atomic load a tick rather than a
-/// message to the viewer every second (see `explorer_hook::main_loop`).
+/// Whether any viewer of the run may still have a player process: `VIDEO_PID` is nonzero or a
+/// relaunch has one parked in `VIDEO_RETIREMENT` (see
+/// `src/ui/preview_window/ffplay_window.rs::refresh_a_player_may_be_running`).
+///
+/// CONTRACT: `src/shell/explorer_hook/main_loop.rs` sends `PreviewMessage::KillStrayPlayer` only
+/// while this is true (also needs no hover/pin up and `VIDEO_PROCESS_SWEEP_MS` elapsed), so a
+/// desktop that never played pays one atomic load per tick instead of a message per second.
 pub(crate) static A_PLAYER_MAY_BE_RUNNING: RunFact<AtomicBool> =
     RunFact::of(|facts| &facts.player_may_be_running);
 
-/// Publish whether any viewer may have a player process standing (see `A_PLAYER_MAY_BE_RUNNING`).
+/// Publish whether any viewer may have a player standing (see `A_PLAYER_MAY_BE_RUNNING`).
 pub(crate) fn publish_a_player_may_be_running(may: bool) {
     A_PLAYER_MAY_BE_RUNNING.store(may, Ordering::Release);
 }
 
-/// Whether any viewer may have a player process standing (see `A_PLAYER_MAY_BE_RUNNING`).
+/// Whether any viewer may have a player standing (see `A_PLAYER_MAY_BE_RUNNING`).
 pub(crate) fn a_player_may_be_running() -> bool {
     A_PLAYER_MAY_BE_RUNNING.load(Ordering::Acquire)
 }
 
-/// Whether a preview is made where **Q-Dir** is showing its panes (`Preview Settings → General → Enable
-/// in Q-Dir`), published for every road that may take no lock.
+/// Whether Q-Dir panes are previewable listings (`Preview Settings → General → Enable in Q-Dir`;
+/// default `true`, `DEFAULT_Q_DIR_PREVIEWS`), as a lock-free `RunFact<AtomicBool>`.
 ///
-/// **The class of a window is not this question**, for the reason `BROWSE_DIALOG_PREVIEWS` gives:
-/// `window_classes::q_dir_class_matches` answers on facts of the desktop alone, because the low-level
-/// hooks call it and a callback may wait on nothing, and whether a preview is made there is the setting.
-///
-/// Q-Dir's frame is never Explorer's own (see `explorer_class_matches`), so this silences nothing a folder
-/// view answers for.
+/// INVARIANT: `src/shell/window_classes.rs::q_dir_class_matches` is class-only (ATL: + hex
+/// address); only `a_q_dir_is_previewed` applies the setting. Off, Q-Dir's frame is not
+/// `explorer_class_matches`, so no folder window is silenced.
 pub(crate) static Q_DIR_PREVIEWS: RunFact<AtomicBool> = RunFact::of(|facts| &facts.q_dir_previews);
 
-/// Tell every road that may take no lock whether a Q-Dir pane is a listing the app answers for (see
-/// `Q_DIR_PREVIEWS`).
+/// Publish the Q-Dir preview switch to every lock-free road (see `Q_DIR_PREVIEWS`).
 pub(crate) fn publish_q_dir_previews(enabled: bool) {
     Q_DIR_PREVIEWS.store(enabled, Ordering::Release);
 }
 
-/// Whether a Q-Dir pane is a listing the app answers for, as it was last published (see
-/// `Q_DIR_PREVIEWS`).
+/// Last published Q-Dir preview switch (see `Q_DIR_PREVIEWS`).
 pub(crate) fn q_dir_previews() -> bool {
     Q_DIR_PREVIEWS.load(Ordering::Acquire)
 }
 
-/// Whether `hwnd` is Q-Dir's frame, and one the app previews in right now — the Q-Dir half of
-/// `a_listing_is_previewed` (see `explorer_hook::q_dir`, which is the only road that may read its panes).
+/// Q-Dir arm of `a_listing_is_previewed`: `q_dir_previews()` &&
+/// `src/shell/window_classes.rs::q_dir_class_matches(hwnd)`.
+/// XREF: `src/shell/explorer_hook/q_dir.rs` (the only module that reads Q-Dir's panes).
 pub(crate) fn a_q_dir_is_previewed(hwnd: HWND) -> bool {
     q_dir_previews() && crate::shell::window_classes::q_dir_class_matches(hwnd)
 }
 
-/// Whether a preview is made where **rustyfiles** is showing a folder (`Preview Settings → General →
-/// Enable in rustyfiles`), published for every road that may take no lock.
+/// Whether rustyfiles windows are previewable listings (`Preview Settings → General → Enable in
+/// rustyfiles`; default `true`, `DEFAULT_RUSTYFILES_PREVIEWS`), as a lock-free
+/// `RunFact<AtomicBool>`.
 ///
-/// **The window class is not this question**, because rustyfiles draws in a stock GPUI window class
-/// shared with the Zed editor and every other GPUI program: the class is what tells a GPUI window from
-/// another program's, and the process image (`rustyfiles.exe`) is what tells rustyfiles from the rest of
-/// them. The process lookup is one `OpenProcess` and one `QueryFullProcessImageNameW` into this
-/// function's own stack buffer, no lock and no allocation, so a low-level hook may ask it; off, a
-/// rustyfiles window is the window it was before the feature (see `RUSTYFILES_PREVIEWS`).
+/// GOTCHA: rustyfiles draws in the stock GPUI class shared with Zed and every GPUI app, so the
+/// class is not enough; the process image `rustyfiles.exe`
+/// (`src/shell/window_classes.rs::window_process_image_matches`) distinguishes it. That lookup is `GetWindowThreadProcessId` + `OpenProcess` +
+/// `QueryFullProcessImageNameW` into a fixed stack buffer + `CloseHandle` (no lock, no heap
+/// allocation), so a low-level hook may ask it. Off, a rustyfiles window is treated as before the
+/// feature.
 pub(crate) static RUSTYFILES_PREVIEWS: RunFact<AtomicBool> =
     RunFact::of(|facts| &facts.rustyfiles_previews);
 
-/// Tell every road that may take no lock whether a rustyfiles window is a listing the app answers for
-/// (see `RUSTYFILES_PREVIEWS`).
+/// Publish the rustyfiles preview switch to every lock-free road (see `RUSTYFILES_PREVIEWS`).
 pub(crate) fn publish_rustyfiles_previews(enabled: bool) {
     RUSTYFILES_PREVIEWS.store(enabled, Ordering::Release);
 }
 
-/// Whether a rustyfiles window is a listing the app answers for, as it was last published (see
-/// `RUSTYFILES_PREVIEWS`).
+/// Last published rustyfiles preview switch (see `RUSTYFILES_PREVIEWS`).
 pub(crate) fn rustyfiles_previews() -> bool {
     RUSTYFILES_PREVIEWS.load(Ordering::Acquire)
 }
 
-/// Whether `hwnd` is a rustyfiles window the app previews in right now: the GPUI window class and the
-/// `rustyfiles.exe` process behind it (see `window_classes::gpui_class_matches` and
-/// `window_classes::window_process_image_matches`).
+/// Rustyfiles arm of `a_listing_is_previewed`: `rustyfiles_previews()` &&
+/// `src/shell/window_classes.rs::gpui_class_matches(hwnd)` && process image is `rustyfiles.exe`
+/// (`src/shell/window_classes.rs::window_process_image_matches`).
 pub(crate) fn a_rustyfiles_is_previewed(hwnd: HWND) -> bool {
     rustyfiles_previews()
         && crate::shell::window_classes::gpui_class_matches(hwnd)
         && crate::shell::window_classes::window_process_image_matches(hwnd, b"rustyfiles.exe")
 }
 
-/// Whether a preview is made where **Arke** is showing a folder (`Preview Settings → General → Enable in
-/// Arke`), published for every road that may take no lock.
+/// Whether Arke windows are previewable listings (`Preview Settings → General → Enable in Arke`;
+/// default `true`, `DEFAULT_ARKE_PREVIEWS`), as a lock-free `RunFact<AtomicBool>`.
 ///
-/// Arke's window class (`ArkeWindow`) is its own, so the class is the whole of the test and the setting
-/// is read beside it; off, an Arke window is the window it was before the feature (see
-/// `ARKE_PREVIEWS`).
+/// Arke registers its own `ArkeWindow` class
+/// (`src/shell/window_classes.rs::arke_class_matches` excludes `ArkeWindow.Popup`), so the class
+/// is the whole class test; it is never `explorer_class_matches`.
 pub(crate) static ARKE_PREVIEWS: RunFact<AtomicBool> = RunFact::of(|facts| &facts.arke_previews);
 
-/// Tell every road that may take no lock whether an Arke window is a listing the app answers for (see
-/// `ARKE_PREVIEWS`).
+/// Publish the Arke preview switch to every lock-free road (see `ARKE_PREVIEWS`).
 pub(crate) fn publish_arke_previews(enabled: bool) {
     ARKE_PREVIEWS.store(enabled, Ordering::Release);
 }
 
-/// Whether an Arke window is a listing the app answers for, as it was last published (see
-/// `ARKE_PREVIEWS`).
+/// Last published Arke preview switch (see `ARKE_PREVIEWS`).
 pub(crate) fn arke_previews() -> bool {
     ARKE_PREVIEWS.load(Ordering::Acquire)
 }
 
-/// Whether `hwnd` is an Arke frame the app previews in right now (see `window_classes::arke_class_matches`).
+/// Arke arm of `a_listing_is_previewed`: `arke_previews()` &&
+/// `src/shell/window_classes.rs::arke_class_matches(hwnd)`.
 pub(crate) fn an_arke_is_previewed(hwnd: HWND) -> bool {
     arke_previews() && crate::shell::window_classes::arke_class_matches(hwnd)
 }
 
-/// Whether a preview is made in **any other GPUI application** (`Preview Settings → General → Enable in
-/// GPUI App`), published for every road that may take no lock.
+/// Whether GPUI windows other than rustyfiles are previewable listings (`Preview Settings →
+/// General → Enable in GPUI App`; default `false`, `DEFAULT_GPUI_APP_PREVIEWS`), as a lock-free
+/// `RunFact<AtomicBool>`.
 ///
-/// **The GPUI window class is shared by every GPUI program**, so this switch is the one that says the
-/// generic path reader is tried in a window that is not rustyfiles's: on, a GPUI window whose process is
-/// not `rustyfiles.exe` is a listing the generic reader is pointed at, and a window that names no path
-/// answers nothing. Off where the app starts (see `GPUI_APP_PREVIEWS`).
+/// GOTCHA: the GPUI window class is shared by every GPUI program; this switch enables the
+/// generic path reader only for GPUI windows whose process is not `rustyfiles.exe`. A window that
+/// exposes no path answers nothing.
 pub(crate) static GPUI_APP_PREVIEWS: RunFact<AtomicBool> =
     RunFact::of(|facts| &facts.gpui_app_previews);
 
-/// Tell every road that may take no lock whether any other GPUI window is a listing the app answers for
-/// (see `GPUI_APP_PREVIEWS`).
+/// Publish the GPUI-app preview switch to every lock-free road (see `GPUI_APP_PREVIEWS`).
 pub(crate) fn publish_gpui_app_previews(enabled: bool) {
     GPUI_APP_PREVIEWS.store(enabled, Ordering::Release);
 }
 
-/// Whether any other GPUI window is a listing the app answers for, as it was last published (see
-/// `GPUI_APP_PREVIEWS`).
+/// Last published GPUI-app preview switch (see `GPUI_APP_PREVIEWS`).
 pub(crate) fn gpui_app_previews() -> bool {
     GPUI_APP_PREVIEWS.load(Ordering::Acquire)
 }
 
-/// Whether `hwnd` is a GPUI window the app previews in right now through the generic reader: the GPUI
-/// window class and a process that is not `rustyfiles.exe` (see `window_classes::gpui_class_matches`).
+/// GPUI-app arm of `a_listing_is_previewed`: `gpui_app_previews()` &&
+/// `src/shell/window_classes.rs::gpui_class_matches(hwnd)` && process image is not
+/// `rustyfiles.exe` (`src/shell/window_classes.rs::window_process_image_matches`).
 pub(crate) fn a_gpui_app_is_previewed(hwnd: HWND) -> bool {
     gpui_app_previews()
         && crate::shell::window_classes::gpui_class_matches(hwnd)
         && !crate::shell::window_classes::window_process_image_matches(hwnd, b"rustyfiles.exe")
 }
 
-/// The keys a standing pin answers, as the commands they mean.
+/// Pin-key virtual key -> command index table shared by the keyboard hook and the preview loop.
 ///
-/// The table is here because the two sides have to agree about it and neither owns it: the hook reads it
-/// to know which keys are the pin's before it may swallow one — `TranslateMessage` runs after every
-/// low-level hook has returned, so a swallowed key never becomes a character — and the pin's own window
-/// procedure reads it to answer the keys that reach it (see
-/// `preview_window::pinned_key_message_command`). A key listed on one side and not the other is a key one
-/// of them acts on and the other one throws away.
+/// CONTRACT: indices are `PIN_KEY_PRESSES` counter slots (`PIN_COMMAND_COUNT` = 14); the loop
+/// maps them back via `src/ui/preview_window/window_proc.rs::hook_pin_key_command`.
+/// `src/shell/key_input.rs::key_hook_proc` reads `pin_key_command(vk)` to decide what to swallow
+/// and count before `TranslateMessage` runs. The pin window answers through its own
+/// `pinned_key_command(vk)` mapping; `src/ui/preview_window/tests/pin_input.rs::
+/// the_hook_and_the_pin_window_answer_the_same_keys_the_same_way` guards that both agree.
+/// GOTCHA: index 13 is `PIN_COMMAND_PIN_KEY`, not a row of this table.
 pub(crate) const PIN_KEY_COMMANDS: [(i32, u8); 13] = [
     (0x25, 0),  // VK_LEFT   -> Previous
     (0x27, 1),  // VK_RIGHT  -> Next
@@ -4699,31 +4914,27 @@ pub(crate) const PIN_KEY_COMMANDS: [(i32, u8); 13] = [
     (0x0D, 12), // VK_RETURN -> PlayRow
 ];
 
-/// The command number the pin key's own press is counted under when it is `Space` — the one key the
-/// table above also binds to a pin command of its own.
+/// Command index for a `Space` press that also matched the pin-key chord (13).
 ///
-/// It is not a row of `PIN_KEY_COMMANDS`: that table maps one key to one command, and `Space` is
-/// both the pin key and, for a media pin, the play/pause. The hook decides at the press whether the
-/// key it saw matched a pin-key chord as well (see `key_input::key_hook_proc`), and counts the
-/// press under this number instead so the loop answers it as the pin key's own (see
-/// `PinCommand::PinKey`).
+/// Not a row of `PIN_KEY_COMMANDS`: `Space` is both the pin key and a media pin's play/pause.
+/// GOTCHA: `src/shell/key_input.rs::key_hook_proc` replaces `PIN_COMMAND_TOGGLE_PLAYBACK` (3)
+/// with this index when the key is `Space` and `pin_chord_matches(vk, main_slots)`, so the loop
+/// answers `PinCommand::PinKey` (see
+/// `src/ui/preview_window/window_proc.rs::hook_pin_key_command`).
 pub(crate) const PIN_COMMAND_PIN_KEY: u8 = 13;
 
-/// How many commands `PIN_KEY_COMMANDS` names, which is how many counters are kept for them.
-///
-/// Named rather than written as the `13` of an array length so that a command added to the table above is
-/// a command this count has to be told about, rather than one whose presses are counted into a counter
-/// that was never reserved for it. One more than the table holds, because the pin key's own
-/// `Space` press is counted beside it (see `PIN_COMMAND_PIN_KEY`).
+/// Number of `PIN_KEY_PRESSES` counters per block: one per `PIN_KEY_COMMANDS` row plus the
+/// `PIN_COMMAND_PIN_KEY` slot. INVARIANT: every `PIN_KEY_COMMANDS` index is `< PIN_COMMAND_COUNT`
+/// (asserted by `src/shell/key_input.rs` tests).
 pub(crate) const PIN_COMMAND_COUNT: usize = 14;
 
-/// How many Win chords the pin answers, which is how many counters are kept for them: the pin's own
-/// minimize, and its window carried to the display on either side, in that order (see
-/// `take_pin_win_chords` and `key_input::pin_win_chord`).
+/// Number of Win-chord counters per block (`PIN_WIN_CHORDS`): 0 minimize, 1/2 move to the display
+/// left/right — same order as `src/shell/key_input.rs::PinWinChord::counted` and
+/// `src/ui/preview_window/window_proc.rs::hook_pin_win_chord`.
 pub(crate) const PIN_WIN_CHORD_COUNT: usize = 3;
 
-/// Which command of `PIN_KEY_COMMANDS` a virtual key is listed under, or `None` for a key this app does
-/// not answer.
+/// Command index of `PIN_KEY_COMMANDS` for virtual key `vk`, or `None` if no pin key.
+/// Caller: `src/shell/key_input.rs::key_hook_proc`.
 pub(crate) fn pin_key_command(vk: i32) -> Option<u8> {
     PIN_KEY_COMMANDS
         .iter()
@@ -4731,42 +4942,34 @@ pub(crate) fn pin_key_command(vk: i32) -> Option<u8> {
         .map(|(_, command)| *command)
 }
 
-/// Whether a message about a key a standing pin answers is one the pin's own window would act on.
+/// Whether `message` is one a pinned window acts on: only `WM_KEYDOWN` (never `WM_SYSKEYDOWN`,
+/// `WM_KEYUP` or `WM_SYSKEYUP`).
 ///
-/// The class of the message is part of the question rather than an accident of which arm of a window
-/// procedure it arrived on: a pinned window answers a key pressed plainly and answers no chord at all
-/// (`WM_SYSKEYDOWN` is swallowed there so that `Alt+F4` cannot close it and `Alt+Tab` cannot leave it),
-/// so **the hook must not count a system key either**. It did, and the difference was a chord acted on for
-/// a caret this app is in: `Ctrl`+Left walked the pin's folder and `Ctrl`+Space held its film, each of them
-/// for a chord the pin's own window had just thrown away.
+/// GOTCHA: a pinned window handles `WM_KEYDOWN | WM_SYSKEYDOWN` but answers only a plain
+/// keydown; system chords are swallowed (`Alt+F4` cannot close it, `Alt+Tab` cannot leave it).
+/// The hook must use the same rule or it counts a chord the window threw away for a caret this
+/// app is in. XREF: `src/ui/preview_window/window_proc.rs::pinned_key_message_command`.
 pub(crate) fn pin_key_message_acts(message: u32) -> bool {
     message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
 }
 
-/// Whether a window belongs to a viewer this tray started: the hover's window, the window a pin stands
-/// in, the host a film is drawn in, a bubble or the menu it carries, a taskbar stand-in, a page's source.
+/// Whether `window` is a window of a viewer process this run started (hover, pin, film host,
+/// bubble/menu, taskbar stand-in, engine host — any window that viewer made).
 ///
-/// **It is a question about the process the window was made in**, not a list of the windows we made: a
-/// list would be published by the side that makes windows, and that side makes many of them, so a list is
-/// a leak every time one is made. The process a window belongs to is the one thing about it that does not
-/// change as the preview side changes what it draws, and the registry below is the tray's own record of
-/// which process that is — the viewer it began, or itself where it draws its own previews.
-///
-/// **A run has more than one of them once a pin has been detached.** The window that left is still a
-/// window of this app's standing over the desktop, so it is recorded beside the one the hovers are drawn
-/// in (see `DETACHED_VIEWER_PIDS`), and a press on it is judged the way it was judged before the pin
-/// became its own.
-///
-/// It is asked of a press the hook reads, so that a click on a pinned window is read out of the listing
-/// that window is standing on rather than taken as a click on something that is not a listing at all (see
-/// `click_is_over_a_listing`).
+/// CONTRACT: answer is purely by process: `GetWindowThreadProcessId(window)` matches
+/// `the_viewer_process()` (the tray-started viewer, or current pid when `THE_VIEWER` is `0`) or
+/// an entry of `DETACHED_VIEWER_PIDS` (a viewer whose pin became a window of its own). `window ==
+/// 0` or pid `0` answers false. WHY process, not a window list: the preview side makes windows as
+/// needed, so a published list would leak on every new window.
+/// Called on the Explorer hook's press path so a press on one of our windows counts as a listing
+/// click (`src/shell/explorer_hook/window_state.rs::click_is_over_a_listing`).
 pub(crate) fn window_is_a_viewers(window: isize) -> bool {
     if window == 0 {
         return false;
     }
 
     let mut pid = 0u32;
-    // Safety: asks the window's own thread for the process it was made in; nothing is dereferenced.
+    // SAFETY: GetWindowThreadProcessId only reads the window's process id into the caller's pid.
     unsafe {
         GetWindowThreadProcessId(HWND(window as *mut core::ffi::c_void), Some(&mut pid));
     }
@@ -4774,43 +4977,36 @@ pub(crate) fn window_is_a_viewers(window: isize) -> bool {
     pid != 0 && (pid == the_viewer_process() || is_a_window_of_its_own(pid))
 }
 
-/// The process this run's previews are drawn in, or `0` where none is recorded.
+/// Pid of the viewer process the tray started, or `0` when previews run in this process (fallback
+/// run, tests). `the_viewer_process()` resolves `0` to `GetCurrentProcessId`.
 ///
-/// It is the viewer the tray began. **Nothing recorded is this process's own**, which is what the call this
-/// replaced answered: a run that draws its own previews has no second process to name, and that is every
-/// fallback run and every test.
-///
-/// Written before the threads that ask are begun, and only again when a viewer that died is begun in its
-/// place; read on every press the hook reads, which is why it is one atomic and not a lock.
+/// Written in `src/app/viewer.rs` when a viewer is begun (its pid) or cleared (`0`); read on the
+/// hook press path, so one atomic and no lock.
 static THE_VIEWER: AtomicU32 = AtomicU32::new(0);
 
-/// Note the process this run's previews are drawn in (see `THE_VIEWER`).
+/// Publish the viewer process pid (`0` = this process); see `THE_VIEWER`.
 pub(crate) fn note_the_viewer_process(pid: u32) {
     THE_VIEWER.store(pid, Ordering::Release);
 }
 
-/// How many windows of this run's own may be standing beside the one the hovers are drawn in.
+/// Ring capacity for detached-viewer pids (`DETACHED_VIEWER_PIDS`): `DETACHED_VIEWERS` fixed
+/// slots, lock-free for the hook press path (`THE_VIEWER` is an atomic for the same reason).
 ///
-/// A fixed number of slots rather than a list that grows, because the reader takes no lock: the question
-/// is asked of a press on the hook's own path, and a lock that reader waited on would be a hook that stops
-/// answering Explorer behind a preview thread (`THE_VIEWER` is an atomic for the same reason).
-///
-/// shortcut: a run that detaches more windows than this stops recognising the oldest of them, which reads
-/// a press on that window as a press on a window that is not this app's rather than as a press over the
-/// listing it stands on; upgrade to a set that grows if a user ever meets it.
+/// GOTCHA: a run that detaches more than this overwrites the oldest pid, so a press on that
+/// window is misread as not-ours; grow the ring if a user ever hits it.
 const DETACHED_VIEWERS: usize = 16;
 
-/// The processes of this run that are windows of their own: every viewer whose pin was detached, and
-/// which draws its own window and nothing else from then on (see `window_is_a_viewers` and `app::detach`).
+/// Detached-viewer pids: every viewer whose pin became a window of its own and which draws only
+/// that window from then on (see `src/app/viewer.rs::another_viewer_is_owed`,
+/// `src/app/detach.rs`). Fixed ring of `DETACHED_VIEWERS`; read with `Acquire`.
 static DETACHED_VIEWER_PIDS: [AtomicU32; DETACHED_VIEWERS] =
     [const { AtomicU32::new(0) }; DETACHED_VIEWERS];
 
-/// Which slot the next window of this run's own is written in: the record is a ring, and the oldest of a
-/// run that detaches more windows than there are slots is the one that is lost.
+/// Cursor for `DETACHED_VIEWER_PIDS`: slot = `fetch_add(1, Relaxed) % DETACHED_VIEWERS`, reused
+/// when the ring wraps; each slot is published with `Release`.
 static NEXT_DETACHED_VIEWER: AtomicUsize = AtomicUsize::new(0);
 
-/// Note a window of this run's own, standing beside the one the hovers are drawn in (see
-/// `DETACHED_VIEWER_PIDS`).
+/// Record `pid` in the next `DETACHED_VIEWER_PIDS` slot; `pid == 0` is ignored.
 pub(crate) fn note_a_detached_viewer(pid: u32) {
     if pid == 0 {
         return;
@@ -4827,27 +5023,30 @@ pub(crate) fn clear_detached_viewer_for_test(pid: u32) {
     }
 }
 
-/// Whether the process this run's previews are drawn in has become a window of its own: the viewer the
-/// hovers are served by has left, and one is owed (see `app::detach` and `app::viewer`).
+/// Whether the recorded serving viewer (`THE_VIEWER`) is in `DETACHED_VIEWER_PIDS`, i.e. its pin
+/// became a window of its own and a replacement viewer is owed (`THE_VIEWER == 0` -> false).
+/// XREF: `src/app/viewer.rs::make_sure_a_viewer_is_standing`, `another_viewer_is_owed`.
 pub(crate) fn the_viewer_has_left() -> bool {
     let noted = THE_VIEWER.load(Ordering::Acquire);
     noted != 0 && is_a_window_of_its_own(noted)
 }
 
-/// Whether `pid` is a process of this run that has a window of its own standing (see
-/// `DETACHED_VIEWER_PIDS`).
+/// Whether `pid` is in the detached-viewer ring (`DETACHED_VIEWER_PIDS`).
 fn is_a_window_of_its_own(pid: u32) -> bool {
     DETACHED_VIEWER_PIDS
         .iter()
         .any(|slot| slot.load(Ordering::Acquire) == pid)
 }
 
-/// Current live-config publication generation.
+/// Current live-config publication generation in the run facts: starts `0`, wraps; bumped by
+/// `bump_config_generation` so readers (`src/shell/explorer_hook/hook_session.rs::CachedHookConfig`)
+/// detect publishes across processes.
 pub(crate) fn config_generation() -> u64 {
     the_run_facts().config_generation.load(Ordering::Acquire)
 }
 
-/// Bump live-config publication generation and return the new value.
+/// Increment `config_generation` (`AcqRel`) and return the new value; called under the `CONFIG`
+/// lock by `src/config/mod.rs::commit_config` and by the tray config watcher on manual edits.
 pub(crate) fn bump_config_generation() -> u64 {
     the_run_facts()
         .config_generation
@@ -4855,32 +5054,40 @@ pub(crate) fn bump_config_generation() -> u64 {
         .wrapping_add(1)
 }
 
-/// Signal all viewers (serving + detached) to tear down gracefully and wake their preview loops.
+/// Ask every viewer (serving + detached) to shut down gracefully and wake their loops.
+///
+/// ORDER: set `shutdown_requested` in the run facts; signal the run `preview_channel_event`
+/// (`wake_preview_loop`), `config_changed_event` plus each standing block's viewer wake
+/// (`wake_config_watcher`), then the run-named `preview_shutdown_event` that viewer main threads
+/// wait on in `wait_for_the_viewer_exit`. Preview loops poll `shutdown_requested()`.
 pub(crate) fn request_shutdown() {
     the_run_facts()
         .shutdown_requested
         .store(true, Ordering::Release);
     wake_preview_loop();
     wake_config_watcher();
-    // Safety: an event of this run's own, signalled: nothing here is dereferenced.
+    // SAFETY: run-owned event handle (null if creation failed; SetEvent then fails harmlessly),
+    // no pointer is dereferenced.
     unsafe {
         let _ = SetEvent(preview_shutdown_event());
     }
 }
 
-/// Whether the tray has requested graceful shutdown.
+/// Whether the tray has requested graceful shutdown (shared flag set by `request_shutdown`).
 pub(crate) fn shutdown_requested() -> bool {
     the_run_facts().shutdown_requested.load(Ordering::Acquire)
 }
 
-/// Whether any viewer slot belongs to a live process other than `exclude_pid`.
+/// Whether any run block is owned by a live process other than `exclude_pid`
+/// (`src/app/engine_processes.rs::is_running`); bounds the shutdown wait in `main`.
 pub(crate) fn any_live_viewer_other_than(exclude_pid: u32) -> bool {
     the_run_facts()
         .has_live_viewer_excluding(&[exclude_pid], crate::app::engine_processes::is_running)
 }
 
-/// Whether any detached viewer process of this run is still alive (checks both the detached PID ring
-/// and claimed seam blocks outside the tray and current serving viewer).
+/// Whether any detached viewer is alive: a live pid in `DETACHED_VIEWER_PIDS`, or a live block
+/// owner outside this tray pid and `THE_VIEWER` (`has_live_viewer_excluding`; `is_alive` is
+/// injected for tests). Caller: `src/app/updates.rs::the_app_is_idle_with`.
 pub(crate) fn has_active_detached_viewer_with(is_alive: impl Fn(u32) -> bool) -> bool {
     let any_recorded = DETACHED_VIEWER_PIDS.iter().any(|slot| {
         let pid = slot.load(Ordering::Acquire);
@@ -4895,21 +5102,22 @@ pub(crate) fn has_active_detached_viewer_with(is_alive: impl Fn(u32) -> bool) ->
     the_run_facts().has_live_viewer_excluding(&[tray_pid, serving_pid], is_alive)
 }
 
+/// Pid used as the serving viewer for block lookups and window checks: `THE_VIEWER` if nonzero,
+/// else `GetCurrentProcessId` (`0` means this process).
 fn the_viewer_process() -> u32 {
     let noted = THE_VIEWER.load(Ordering::Acquire);
     if noted != 0 {
         return noted;
     }
 
-    // Safety: asks the kernel for this process's own id; nothing is dereferenced.
+    // SAFETY: GetCurrentProcessId has no preconditions and dereferences nothing.
     unsafe { GetCurrentProcessId() }
 }
 
-// What the two sides ask each other for by name, in one doorway rather than across the modules that
-// happen to define them. A symbol here is a crossing: the tray side calls the preview side through this
-// list, and the preview side calls the tray side through the rest of this module. What makes the step
-// after this one a change of one module is that every one of these is named from here, so a body that
-// becomes a message, a published fact or a round trip has no call site to follow it.
+// Seam re-exports: tray-side items the preview side consumes (`view_sort_of`, `SortKey`,
+// `ViewSort`, `FONT_SIZE_CHOICES`) and preview-side entry points the tray side calls. Callers
+// stay on `crate::app::seam::*`, so a body can later become a message or fact without touching
+// call sites.
 pub(crate) use crate::shell::explorer_hook::{view_sort_of, SortKey, ViewSort};
 pub(crate) use crate::shell::tray::FONT_SIZE_CHOICES;
 pub(crate) use crate::ui::preview_window::{
@@ -4921,13 +5129,14 @@ pub(crate) use crate::ui::preview_window::{
     take_pin_resumed, trim_subtitle_cache, update_pinned_preview,
 };
 
-/// The press, click and run-input facts of a test binary are one process-wide copy, so the tests
-/// that write them take turns rather than reading each other's writes (see `the_input_facts`).
+/// Serializes tests that mutate process-wide run-input facts (`PIN_PRESS_SEQ`,
+/// `PIN_PRESS_ANSWERED_SEQ`, click/run-input counters in `LOCAL_FACTS`; see `the_input_facts`).
 #[cfg(test)]
 pub(crate) static THE_INPUT_FACTS: Mutex<()> = Mutex::new(());
 
-/// **The one section a test binary can make is named for this process** (see `a_section_of_this_run`),
-/// so the two tests that make one take turns rather than resetting the other's facts under it.
+/// Serializes seam tests that create/open the process-named section (`a_section_of_this_run`),
+/// touch `PREVIEW_SENDER` or reset shared run facts. `the_seam_name` includes this pid, so there
+/// is one section per test binary.
 #[cfg(test)]
 pub(crate) static THE_ONE_SECTION: Mutex<()> = Mutex::new(());
 
@@ -4944,39 +5153,41 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The press and click facts of the run are one process-wide copy in a test binary, so the
-    /// tests that write them take turns rather than reading each other's writes.
+    /// Lock guard for `THE_INPUT_FACTS`, poison recovered: tests that mutate input facts take turns.
     fn the_input_facts() -> std::sync::MutexGuard<'static, ()> {
         THE_INPUT_FACTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The variable that makes a run of the transport test the second process rather than the first, and
-    /// the pid of the run it draws for in it.
+    /// Env var marking a child test process: its value is the tray/test pid the child joins. Used
+    /// by the multi-process seam tests (see `a_run_keeps_beginning_viewers_past_the_blocks_it_has`,
+    /// `a_viewer_of_another_process_draws_from_the_section_the_tray_opened`,
+    /// `two_viewers_stand_in_blocks_of_their_own`).
     const THE_SECOND_PROCESS: &str = "RHP_SEAM_SECOND_PROCESS";
 
-    /// Which of a tray's two viewers a run of the block test is: the two stand at once, and each publishes
-    /// numbers of its own (see `two_viewers_stand_in_blocks_of_their_own`).
+    /// Env var picking which of the two viewers a child of `two_viewers_stand_in_blocks_of_their_own`
+    /// is (`1` or `2`): each publishes values only its own block should hold.
     const WHICH_VIEWER: &str = "RHP_SEAM_BLOCK";
 
-    /// How long the first process waits on anything the second one owes it.
+    /// Upper bound for a wait on the other process; also the bound on `tray_channel_event`.
     const AN_ANSWER: Duration = Duration::from_secs(5);
 
-    /// How long the second process's own waits are given: the bound a wake that never came sits out, and
-    /// the whole of what a broken seam can cost this test.
+    /// Bound for the child process's own waits (ms): a wake that never comes sits this out — the
+    /// worst a broken seam can cost this test.
     const A_WAKE: u32 = 2000;
 
-    /// How long the first process paces before it signals, so that the wait it is signalling is one that is
-    /// already armed: a wake answered before that wait exists proves the ring, not the wake. The second
-    /// process arms it within microseconds of publishing the fact above, and the whole test is kept short —
-    /// the window tests beside it are the suite's own flake and a long block here is what tips them over.
+    /// Delay before the first process signals so the child's wait is already armed; a wake answered
+    /// before the wait exists would prove the ring, not the wake. Kept short: long blocks here tip
+    /// the suite's flaky window tests over.
     const AN_ARMED_WAIT: Duration = Duration::from_millis(30);
 
-    /// How often the first process looks at a fact the second one publishes.
+    /// Poll interval (ms) for fact/ring waits, used by both processes.
     const A_LOOK: Duration = Duration::from_millis(1);
 
-    /// Every preview message a slot carries, with something in every field of each.
+    /// Sample carried `PreviewMessage`s exercising each field shape.
+    /// GOTCHA: omits `PreviewMessage::PinWalkAgain` (`PIN_WALK_AGAIN`, carried by
+    /// `SeamMessage::of_preview`), so the round-trip test does not cover it.
     fn carried_preview_messages() -> Vec<PreviewMessage> {
         let path = PathBuf::from("listing/film.mkv");
 
@@ -5049,8 +5260,8 @@ mod tests {
         ]
     }
 
-    /// What a second process of this binary said, both streams: what it held is a panic, and the harness
-    /// prints that to its own output rather than to the one a panic would have gone to.
+    /// Both captured streams of a child test process (stdout + stderr, lossy UTF-8) for assertion
+    /// output; panic output may be on either.
     fn what_it_said(ended: &std::process::Output) -> String {
         format!(
             "{}{}",
@@ -5059,8 +5270,8 @@ mod tests {
         )
     }
 
-    /// A message through a slot and back is the message it went in as, compared as a slot again: what a
-    /// conversion drops shows up here as a difference rather than as a preview drawn from less.
+    /// Round-trip a message through a slot: `of_preview` -> `as_preview` -> `of_preview` must return
+    /// the identical slot; any field a conversion drops fails here.
     fn a_preview_round_trip(message: PreviewMessage) {
         let carried = SeamMessage::of_preview(&message).expect("a message that fits a slot");
         let back = carried.as_preview().expect("a message back");
@@ -5117,10 +5328,11 @@ mod tests {
         assert!(SeamMessage::of_preview(&PreviewMessage::PinUpdate(long)).is_none());
     }
 
-    /// **A block with no pin up never shadows the standing pin's box or buttons.** Only the block
-    /// whose `PIN_UP` is set answers the pin's geometry (see `the_pin_block`): a dead viewer's block
-    /// still holding its last box and button boxes — the stale rectangle that refused every click
-    /// inside it after a detached window closed — is asked for nothing while a live pin stands.
+    /// **A block with no `PIN_UP` never shadows the standing pin's box, buttons or windows.**
+    /// CONTRACT: `the_pin_block` (`PIN_UP` set) is preferred by `preview_window_rect`,
+    /// `pin_button_covers`, `the_bubble_window` and `the_menu_window`; a dead viewer's stale box and
+    /// button boxes are ignored while a live pin stands (they once refused clicks after a detached
+    /// window closed).
     #[test]
     fn a_stale_block_never_shadows_the_live_pins_box_or_buttons() {
         let stale = (100, 100, 300, 200);
@@ -5153,13 +5365,13 @@ mod tests {
         });
     }
 
-    /// **A crashed viewer's pin block no longer keeps the pin gate up or answers presses.** A viewer
-    /// that dies with a pin standing leaves its block claimed with `pin_up` set and the last box,
-    /// buttons, windows, key owner and hover facts it published — no code ran in the dead process to
-    /// withdraw them. Read as facts of the run, that pin held every hover back and refused every pin
-    /// press for the rest of the session; only the blocks of live processes answer, so the next hover
-    /// is previewed again and a new pin can be taken up, and the crashed viewer's block is reclaimable
-    /// by a replacement viewer.
+    /// **A crashed viewer's pin block no longer holds the pin gate or answers presses.**
+    /// A viewer that dies with a pin standing leaves its block claimed with `pin_up`, last box,
+    /// buttons, windows, key owner and hover facts set (nothing ran to withdraw them). Read as live,
+    /// that pin would block every hover and pin press for the rest of the session.
+    /// CONTRACT: `owner_is_alive` fails for the dead pid; `asked_blocks`/`the_pin_block` skip it;
+    /// `the_serving_facts` falls back to this live block at rest; `a_block_can_be_had` reports the
+    /// dead block reclaimable by a replacement viewer.
     #[test]
     fn a_crashed_viewers_pin_block_no_longer_holds_the_pin_gate_or_answers_presses() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -5245,7 +5457,7 @@ mod tests {
         );
     }
 
-    /// Put the process-local viewer pid back when a test that names one is done.
+    /// Restores `THE_VIEWER` via `note_the_viewer_process` on drop, for tests that set it.
     struct ViewerPutBack(u32);
 
     impl Drop for ViewerPutBack {
@@ -5254,9 +5466,10 @@ mod tests {
         }
     }
 
-    /// **Releasing a viewer's block leaves nothing of the viewer's pin behind.** The block goes
-    /// back to the pool with `owner = 0` and every published fact at rest, so a viewer begun after
-    /// it claims the block again and nothing reads the stale box, key owner or windows.
+    /// **Releasing a viewer's block leaves nothing of its pin behind.**
+    /// `release_this_block` runs `ViewerFacts::reset` then stores owner `0`: boxes return to
+    /// `NO_REGION`, handles/key flags to `0`/false, so the next viewer to claim the block reads no
+    /// stale pin.
     #[test]
     fn releasing_a_viewers_block_clears_its_owner_and_pin_facts() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -5317,10 +5530,10 @@ mod tests {
         THE_OWN_BLOCK.store(previous_own, Ordering::Release);
     }
 
-    /// **The wheel hook's gate tracks published wheel regions, and a released block clears
-    /// its bit.** Publishing any wheel region sets the run's one-bit-per-block mask, withdrawing
-    /// it clears the bit, and a viewer that exits through `release_this_block` cannot leave
-    /// the gate stuck on.
+    /// **The wheel gate tracks published wheel regions and a released block clears its bit.**
+    /// `PublishedRegion::publish` on a wheel region sets/clears the block's bit in
+    /// `wheel_region_blocks`; `release_this_block`/`reset` clears it, so a viewer exiting cannot
+    /// leave the one-load gate stuck on.
     #[test]
     fn the_wheel_gate_follows_published_regions_and_clears_on_release() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -5334,8 +5547,7 @@ mod tests {
         block.reset();
         block.owner.store(std::process::id(), Ordering::Release);
 
-        // Other frames may still be published from a prior test, so clear the wheel
-        // regions first and establish the off state explicitly.
+        // Other tests can leave wheel regions published; clear all wheel regions first to assert the off state.
         for region in [
             &PIN_VOLUME_REGION,
             &PIN_FPS_REGION,
@@ -5378,14 +5590,12 @@ mod tests {
         THE_OWN_BLOCK.store(previous_own, Ordering::Release);
     }
 
-    /// **The facts of a pin are its own block's, and a name is published whole or not at all.**
-    ///
-    /// A name published by a block with no pin up is no pin's file, and a file in flight there is no
-    /// pin's file in flight: a window that left the ring mid-load holds both, and reading either as the
-    /// pin's is every pick of that file refused in silence (see `the_pin_block` and
-    /// `pin_is_on_its_way_to`). The facts are this process's own copy in a test (see `LOCAL_FACTS`), so
-    /// what is written here is read back here — and put at rest at the end, since the copy is one for the
-    /// whole binary.
+    /// **Pin facts come only from the block whose `PIN_UP` is set, and a name is published whole or
+    /// not at all.**
+    /// INVARIANT: `pinned_path` and `pin_is_on_its_way_to` ask only `the_pin_block`; a block with no
+    /// pin up (a viewer that left the ring mid-load) cannot publish the pin's path or in-flight file.
+    /// A path longer than `SEAM_PIN_PATH_UNITS` is published as no path.
+    /// Tests use `LOCAL_FACTS` (shared for the binary), so fields are restored at the end.
     #[test]
     fn the_facts_of_a_pin_are_its_own_blocks_and_a_name_is_whole_or_nothing() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -5422,13 +5632,13 @@ mod tests {
             "and the pin's own block is the one that names the pin's file"
         );
 
-        // A name longer than the facts can hold is no name rather than half of one.
+        // A name longer than the facts can hold is published as no name, not half of one.
         let long = PathBuf::from("a".repeat(SEAM_PIN_PATH_UNITS + 1));
         publish_the_pinned_path(Some(long.as_path()));
         assert_eq!(pinned_path(), None);
 
-        // **A window that left the ring mid-load**: a block standing of its own with a file in flight and
-        // no pin up. The file it names is no pin's, and a pick of it is not dropped on its account.
+        // **A window that left the ring mid-load**: a block standing on its own with a file in flight
+        // and no pin up. `pin_is_on_its_way_to` must answer false so picks of that file are not dropped.
         facts.viewers[1]
             .pin_file_in_flight
             .store(fingerprint_of(other), Ordering::Release);
@@ -5459,10 +5669,11 @@ mod tests {
         facts.viewers[1].owner.store(0, Ordering::Release);
     }
 
-    /// **A reader of the pinned path reuses the name it decoded until the seam republishes it.**
-    /// The hook asks every pinned tick; without the write-count check every ask rebuilt the
-    /// `PathBuf` and decoded the UTF-16 buffer again. Changing the buffer without advancing the
-    /// write count must stay invisible, and a real publish (including an empty one) must be read.
+    /// **A `PinnedPathReader` reuses its decoded name until the block or `pin_path_writing` moves.**
+    /// The Explorer hook refreshes it on pinned ticks while `Update Preview` is on; without the
+    /// `(block, writing)` check every ask rebuilt the `PathBuf` and re-decoded the UTF-16 buffer.
+    /// CONTRACT: a buffer change without a write-count bump stays cached; a real publish (including
+    /// an empty path) is read; `None` block clears the cache.
     #[test]
     fn the_pinned_path_reader_reuses_a_name_until_the_seam_republishes_it() {
         let facts = ViewerFacts::new();
@@ -5502,9 +5713,9 @@ mod tests {
         assert_eq!(reader.current(), None, "no pin block means no pinned path");
     }
 
-    /// **The file under the pointer is taken, not read** (see `take_the_pointer_file`): a press that has
-    /// already been answered is not one to answer again, and a second tick holding the same name is the same
-    /// press pinning the same file twice.
+    /// **`take_the_pointer_file` consumes the file under the pointer.**
+    /// CONTRACT: `publish_the_pointer_file(Some(path))` then first take yields `Some(path)`; a second
+    /// take yields `None`, so an answered press cannot be answered again.
     #[test]
     fn the_file_under_the_pointer_is_taken_once() {
         let path = Path::new("listing/a file under the hand.png");
@@ -5529,6 +5740,9 @@ mod tests {
         );
     }
 
+    /// `ask_the_pin_to_go_behind_in` writes the window handle into `PIN_BEHIND_ASK` of every
+    /// standing block; `take_the_pin_behind_ask` swaps the serving block's value to 0 and returns
+    /// it once.
     #[test]
     fn the_ask_to_go_behind_reaches_every_viewer_and_is_taken_once() {
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
@@ -5564,8 +5778,7 @@ mod tests {
         assert_eq!(the_viewer_process(), 4242);
         assert!(!window_is_a_viewers(0), "no window belongs to anybody");
 
-        // And back to nothing recorded, which is this process's own previews and what every other test
-        // in this binary reads.
+        // Restore `THE_VIEWER = 0`: this process's own previews, the state every other test reads.
         note_the_viewer_process(0);
         assert_eq!(the_viewer_process(), std::process::id());
     }
@@ -5594,12 +5807,13 @@ mod tests {
     fn a_section_carries_the_facts_and_a_ring_of_the_messages() {
         let _the_section_is_mine = the_one_section();
 
-        // Mapped and not published: every other test in this binary reads and writes the facts as it finds
-        // them, and moving them under it is not this test's to do.
+        // Map the section in-process without publishing it (`MAPPED_FACTS` stays null), so other
+        // tests' `LOCAL_FACTS` are untouched; `_the_section_is_mine` guards the named section.
         let Some(facts) = a_section_of_this_run() else {
             panic!("a section every run can open");
         };
-        // Safety: a view of this run's own section, written with the at-rest facts and told to nobody.
+        // SAFETY: view of this run's own section just written with `SeamFacts::new()` and told to
+        // nobody; `_the_section_is_mine` excludes other seam tests.
         let facts = unsafe { &*facts };
 
         assert!(
@@ -5612,8 +5826,8 @@ mod tests {
             "a box that was never published is no box, not the one at the origin"
         );
 
-        // The ring is the one part of the section nothing else here touches, and a message through it is
-        // the mapped bytes being written and read again.
+        // The ring is the one part of the section nothing else in this test touches; push/pop runs
+        // on the mapped bytes.
         assert!(facts
             .preview_ring
             .push(SeamMessage::of(SeamMessage::HIDE, &[7]), "test"));
@@ -5623,16 +5837,18 @@ mod tests {
         );
     }
 
-    /// The pin's own walk is answered on the channel of the process that asked, and it can be answered on
-    /// nothing else: a step names a playlist and the spawner behind it, and a fixed slot holds neither. Put
-    /// through the rings instead, every **Next**/**Previous** press would answer nothing — the arc would
-    /// turn out `PIN_JOB_GIVEUP` and the pin would never be shown the file it stepped onto (see
-    /// `send_preview` and `next_preview_message`).
+    /// **`PreviewMessage::PinAnswered` has a road a fixed slot does not.**
+    /// `PinPlanned` carries a `PinStep` (`order: Vec<PathBuf>`) or an `OpenWith` name, so
+    /// `SeamMessage::of_preview` returns `None`; `send_preview` falls back to this process's own
+    /// channel (`send_preview_here`), read beside the ring by `next_preview_message`. Offered only to
+    /// the ring, every Next/Previous press would time out `PIN_JOB_GIVEUP`
+    /// (`src/ui/preview_window/pin_walk.rs::PIN_JOB_GIVEUP`) and the pin would never show the file
+    /// it stepped onto.
     #[test]
     fn the_pin_planners_answer_has_a_road_a_slot_does_not() {
-        // It sends through the process's own channel and wakes this run's preview event, which are the two
-        // things every other test in this binary that sends a preview also touches: taking the section's
-        // turn is what keeps it from sharing a sender with one of them (see `the_one_section`).
+        // `send_preview_here` sends via process-local `PREVIEW_SENDER` and calls `wake_preview_loop`;
+        // `_the_section_is_mine` serializes the seam tests that also install a sender or use the
+        // section (see `the_one_section`).
         let _the_section_is_mine = the_one_section();
 
         let answer = PreviewMessage::PinAnswered(PinPlanned::OpenWith {
@@ -5640,13 +5856,13 @@ mod tests {
             name: "Notepad".to_string(),
         });
 
-        // A slot cannot carry it, which is the whole of why it must not be offered to the ring.
+        // A slot cannot carry it: `SeamMessage::of_preview` returns `None`.
         assert!(
             SeamMessage::of_preview(&answer).is_none(),
             "the pin's answer is not a slot's to carry"
         );
 
-        // And the channel is, on the road a loop reads it by.
+        // The process channel carries it: `send_preview_here` -> `PREVIEW_SENDER` -> `rx`.
         let (tx, rx) = std::sync::mpsc::channel();
         let previous = PREVIEW_SENDER
             .lock()
@@ -5666,17 +5882,18 @@ mod tests {
         assert_eq!(name, "Notepad", "and the answer it carried");
     }
 
-    /// **A press the tray's hook answers is a press the process holding the pin hears**, which `pinned()`
-    /// cannot answer from the tray: the copy it reads is written by the process that installed the pin, and
-    /// in a run of two processes that is never this one. Asked of that copy alone, every press answered in
-    /// a listing was answered with nothing — no band held across the listing's own activation, and no pin
-    /// put back behind the window the press was made in (see `press_pinned_preview` and
-    /// `pin_press_was_not_a_pick`).
+    /// **A press the tray's hook answers is heard by the process holding the pin.**
+    /// `pinned()` (`src/ui/preview_window/requests.rs::pinned` ->
+    /// `src/ui/preview_window/pin_window.rs::pin_is_up_here`) is process-local and false in the tray
+    /// when the viewer holds the pin. Asked of that alone, `press_pinned_preview` and
+    /// `pin_press_was_not_a_pick` returned early and the viewer heard nothing (no press to re-raise,
+    /// no put-back behind the listing). They check
+    /// `src/ui/preview_window/requests.rs::a_pin_is_up_anywhere` =
+    /// `pinned() || seam::the_pin_is_up`.
     #[test]
     fn a_press_in_the_listing_reaches_a_pin_the_other_process_is_holding() {
-        // It replaces the process's own preview sender and publishes a pin-up fact that the whole binary
-        // reads: the section's turn is what keeps it from doing both under another test (see
-        // `the_one_section`).
+        // Installs a test channel in `PREVIEW_SENDER` and sets the seam `PIN_UP` fact;
+        // `_the_section_is_mine` serializes the seam tests that do the same.
         let _the_section_is_mine = the_one_section();
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5685,8 +5902,8 @@ mod tests {
             .ok()
             .and_then(|mut held| held.replace(tx));
 
-        // The published fact and nothing else: a pin is up for the run, and the copy this process draws
-        // by is untouched, which is the state the tray is in.
+        // Only the published seam fact is set (`PIN_UP`), not the local `PIN_UP_HERE` behind
+        // `pinned()`: the tray's state when the viewer holds the pin.
         let was_up = PIN_UP.load(Ordering::Acquire);
         PIN_UP.store(true, Ordering::Release);
         assert!(the_pin_is_up(), "a pin the run publishes is a pin up");
@@ -5710,19 +5927,22 @@ mod tests {
         assert_eq!(window, 9, "naming the listing the pin is put behind");
     }
 
+    /// CONTRACT: `claim_a_block` hands out free slots in index order (`facts_of(pid)` maps pid to
+    /// block); when every owner is live it returns `None` and `a_block_can_be_had` is false.
     #[test]
     fn every_block_a_run_has_is_claimed_once_and_the_last_one_is_none() {
         let _the_section_is_mine = the_one_section();
         let Some(facts) = a_section_of_this_run() else {
             panic!("a section every run can open");
         };
-        // Safety: a view of this run's own section, and the blocks it holds are this test's to claim.
+        // SAFETY: view of this run's own section (`a_section_of_this_run`); its blocks are this
+        // test's to claim/reset while `_the_section_is_mine` is held.
         let facts = unsafe { &*facts };
         for block in facts.viewers.iter() {
             block.owner.store(0, Ordering::Release);
         }
 
-        // One block a viewer, taken in the order they are free, and the pid is what one is asked by.
+        // One block per viewer in free-slot order; `facts_of(pid)` finds a block by owner pid.
         let claimed: Vec<usize> = (1..=SEAM_VIEWERS as u32)
             .map(|pid| facts.claim_a_block(pid).expect("a free block of the run's"))
             .collect();
@@ -5740,9 +5960,9 @@ mod tests {
             );
         }
 
-        // **A pool whose every block a running process holds answers none**, which is what a detach asks
-        // before it flips anything (see `a_block_can_be_had`). The pids claimed above are not this process's
-        // own, so whether any of them is still a process is the machine's answer rather than this test's.
+        // Claimed pids 1..=SEAM_VIEWERS may be real processes on the machine, so make every owner
+        // this test's own live pid: a full pool whose owners are alive answers `None` to
+        // `claim_a_block` and false to `a_block_can_be_had` (what a detach checks first).
         for block in facts.viewers.iter() {
             block.owner.store(std::process::id(), Ordering::Release);
         }
@@ -5757,15 +5977,17 @@ mod tests {
         }
     }
 
-    /// **A block a viewer walked out of is one the next viewer walks into.** Nothing gives a block back when
-    /// its viewer ends, so without the second pass of `claim_a_block` a run that lost viewers — a window
-    /// detached and closed, a viewer that died — would spend its blocks and then draw nothing at all for the
-    /// rest of its life, every viewer begun after that stopping at its own start-up.
+    /// **A dead viewer's block is reclaimed by the next viewer.**
+    /// A clean exit releases its block (`release_this_block` clears owner), but a crash (or any
+    /// exit that skips release) leaves the block claimed by a gone pid. Without the dead-owner pass
+    /// in `claim_a_block` (`is_alive(gone)` false -> reset and reuse) a run would spend its blocks
+    /// and later viewers would stop at start-up ("every block of the run's facts is stood in; this
+    /// viewer stops", see `join_the_seam_section`).
     ///
-    /// The child here is a viewer's own start and nothing else: it joins, takes a block and stops, which is
-    /// the block a viewer that exits leaves behind. Every block of the run is then marked with that gone pid,
-    /// as a run whose windows have all closed would leave them, and the viewers begun after are ones no free
-    /// block is left for.
+    /// The child runs only this test: it joins via `join_the_seam_section`, claims a block and exits
+    /// without releasing, leaving a block owned by a gone pid. Every other block is then stamped
+    /// with that pid, as if all its viewers had died, and new viewers are begun to prove the
+    /// dead-owner pass keeps reusing blocks.
     #[test]
     fn a_run_keeps_beginning_viewers_past_the_blocks_it_has() {
         if let Some(tray) = std::env::var(THE_SECOND_PROCESS)
@@ -5780,7 +6002,8 @@ mod tests {
         let Some(facts) = a_section_of_this_run() else {
             panic!("a section a viewer can open");
         };
-        // Safety: a view of this run's own section, and the blocks it holds are this test's to mark.
+        // SAFETY: view of this run's own section (`a_section_of_this_run`); its blocks are this
+        // test's to mark while `_the_section_is_mine` is held.
         let facts = unsafe { &*facts };
         for block in facts.viewers.iter() {
             block.owner.store(0, Ordering::Release);
@@ -5808,7 +6031,7 @@ mod tests {
             "and its pid is still what the block says: no block is ever given back"
         );
 
-        // Every block the run has left marked by that gone pid, a run whose windows all closed.
+        // Stamp every other block with the gone viewer's pid: a run whose windows all closed.
         for block in facts.viewers.iter().skip(1) {
             block.owner.store(gone, Ordering::Release);
         }
@@ -5822,8 +6045,8 @@ mod tests {
             "and the block is the one it claimed rather one it was refused"
         );
 
-        // And the one after it: a run keeps beginning viewers against the blocks it has, not against the
-        // number of viewers it has begun.
+        // And a third: a run keeps beginning viewers against its block count, not against how many
+        // viewers it has begun.
         let (third, third_pid) = a_viewer_stops_after_its_block();
         assert_ne!(third, 0, "a run keeps beginning viewers past them");
         assert_eq!(
@@ -5837,9 +6060,10 @@ mod tests {
         }
     }
 
-    /// Begin a viewer of this run and answer the block it stood in and its pid: the process stops as soon as
-    /// it has claimed one, so the block it took is the one a viewer that has gone leaves behind (see
-    /// `a_run_keeps_beginning_viewers_past_the_blocks_it_has`).
+    /// Spawn this test binary as a child viewer of the run (runs
+    /// `a_run_keeps_beginning_viewers_past_the_blocks_it_has` with `THE_SECOND_PROCESS` set): it
+    /// joins, claims a block, prints `block <index>` and exits without releasing. Returns
+    /// `(block_index, child_pid)`.
     fn a_viewer_stops_after_its_block() -> (usize, u32) {
         let child = crate::app::engine_processes::hidden_command(
             std::env::current_exe().expect("this test's own binary"),
@@ -5847,8 +6071,8 @@ mod tests {
         .arg(stringify!(
             a_run_keeps_beginning_viewers_past_the_blocks_it_has
         ))
-        // The block index said on the child's own stdout rather than through a fact of the section: the
-        // process is gone by the time this side reads it, and what a harness captures is given up by it.
+        // The block index is printed on the child's stdout (piped; `--nocapture` stops libtest
+        // buffering it) and parsed after the child exits.
         .arg("--nocapture")
         .env(THE_SECOND_PROCESS, std::process::id().to_string())
         .stdout(Stdio::piped())
@@ -5872,8 +6096,8 @@ mod tests {
         (at, pid)
     }
 
-    /// The second process: a viewer's own start and then nothing — a viewer that stops the moment it has a
-    /// block, which is what leaves a block a pid that has gone still holds (see `claim_a_block`).
+    /// Child half: `join_the_seam_section(tray)`, print `joined 1 block <index>`, return immediately
+    /// so the block keeps a gone owner (see `claim_a_block`).
     fn a_viewer_that_stops_once_it_has_a_block(tray: u32) {
         let joined = join_the_seam_section(tray);
         assert!(joined, "the section the tray opened is joined");
@@ -5881,8 +6105,8 @@ mod tests {
         println!("joined 1 block {at}");
     }
 
-    /// The place in the section's `viewers` of the block this process stands in, or nothing where it stands
-    /// in none (see `THE_OWN_BLOCK`).
+    /// Index in `the_run_facts().viewers` of the block `the_facts()` resolves to (`THE_OWN_BLOCK`
+    /// when claimed, else index 0 from the `the_facts` fallback).
     fn the_block_it_stands_in() -> Option<usize> {
         let own = the_facts() as *const ViewerFacts;
         the_run_facts()
@@ -5902,20 +6126,16 @@ mod tests {
         }
     }
 
-    /// **The seam over a real process boundary, which is the one road no other test here takes.**
+    /// **Seam over a real process boundary — the only multi-process test here.**
+    /// Other tests read `LOCAL_FACTS` or an in-process section; the shared section, the named events
+    /// (`preview_channel_event`, `tray_channel_event`, `config_changed_event`) and the message rings
+    /// are otherwise never exercised across processes. The child is this same test binary running
+    /// this test with `THE_SECOND_PROCESS` set, joining through `join_the_seam_section`.
     ///
-    /// Every other test reads the facts from this process's own copy (see `LOCAL_FACTS`), and that is
-    /// exactly why a run of two processes could lose every preview with the suite green: the section, the
-    /// three events named for the tray's pid and the ring the hovers cross on are all of them a second
-    /// process's business, and nothing here had ever been a second process. So this test is two. The first
-    /// opens the section and the events and waits; the second — this same test binary, begun again with
-    /// `THE_SECOND_PROCESS` set — joins them through the very calls a viewer makes at its own start (see
-    /// `join_the_seam_section`), and answers.
-    ///
-    /// What it proves, each in the direction the app uses it: a fact the tray publishes is read by the
-    /// viewer; a hover the tray pushes is popped by the viewer with its path and its numbers whole; the wake
-    /// the tray signals ends a wait in the viewer that was already armed; and the same two in reverse — a
-    /// fact and a notice the viewer publishes are read by the tray.
+    /// Proves both directions: a tray-published fact is read by the viewer; a tray-pushed
+    /// `PreviewMessage::Show` is popped by the viewer with path/point/region whole; the
+    /// tray-signalled preview event wakes an already-armed wait in the viewer; a viewer-published
+    /// fact and `TrayMessage::PinClick` on `tray_ring` are read by the tray and signal its event.
     #[test]
     fn a_viewer_of_another_process_draws_from_the_section_the_tray_opened() {
         if let Some(tray) = std::env::var(THE_SECOND_PROCESS)
@@ -5931,23 +6151,22 @@ mod tests {
             panic!("a section a viewer can open");
         };
 
-        // **The run's three names are opened before the second process exists**, events included: a named
-        // event lives while a handle to it does, so a viewer that signalled one and exited before this side
-        // had ever asked for it would leave the tray creating a fresh object nothing was ever signalled on,
-        // and the wake this test is about would be waited out to the bound instead (see
-        // `preview_channel_event` and `tray_channel_event`).
+        // ORDER: create the section and both message events before spawning the child. A named event
+        // lives only while some handle exists; a child that created or signalled one and exited first
+        // would leave this side creating a fresh unsignalled object and waiting out the bound (see
+        // `preview_channel_event`, `tray_channel_event`).
         let _ = preview_channel_event();
         let _ = tray_channel_event();
 
-        // Safety: a view of this run's own section, freshly written with the at-rest facts and told to the
-        // second process by its name alone; nothing else in this process writes it.
+        // SAFETY: `a_section_of_this_run` mapped a whole `SeamFacts` (written at rest) and keeps the
+        // handle for process life; `_the_section_is_mine` excludes other seam tests.
         let facts = unsafe { &*facts };
 
         let child = crate::app::engine_processes::hidden_command(
             std::env::current_exe().expect("this test's own binary"),
         )
-        // The name of this test rather than a harness flag of its own: the second process runs this same
-        // test, and `THE_SECOND_PROCESS` is what makes it the second process (see above).
+        // Run this same test by name with `THE_SECOND_PROCESS` set: the test detects it and becomes
+        // the child viewer (see above).
         .arg(stringify!(
             a_viewer_of_another_process_draws_from_the_section_the_tray_opened
         ))
@@ -5957,9 +6176,9 @@ mod tests {
         .spawn()
         .expect("a second process of this test binary");
 
-        // The second process says it is up by publishing a fact rather than by making an event of its own:
-        // it is the first thing it does once it has joined, and the fact this wait is looking at. The
-        // block it publishes in is the one its pid is asked by (see `facts_of`).
+        // The child signals readiness by publishing `preview_under_pointer` (first fact after
+        // joining), not by making an event; the parent polls `facts_of(child_pid)` for its block,
+        // then the fact.
         let deadline = Instant::now() + AN_ANSWER;
         let mut standing = None;
         while standing.is_none() && Instant::now() < deadline {
@@ -5978,7 +6197,8 @@ mod tests {
         }
         let it_said_it_was_up = block.preview_under_pointer.load(Ordering::Acquire) != 0;
 
-        // A fact the tray publishes, and the hover it pushes at the same point the hook's road does.
+        // Tray -> viewer: write a fact into the child's block, push a `Show` onto the preview ring,
+        // wait so the child's wait is armed, then signal the run preview event (as `send_preview` does).
         block.pin_zoom_delta.store(7, Ordering::Release);
         let hover = PreviewMessage::Show(
             PathBuf::from("listing/a note.txt"),
@@ -5994,13 +6214,13 @@ mod tests {
             "the preview ring has room for one hover"
         );
         std::thread::sleep(AN_ARMED_WAIT);
-        // Safety: an event of this run's own, signalled: nothing here is dereferenced. The wake the tray's
-        // own `send_preview` sends, on the same event.
+        // SAFETY: run-owned event; SetEvent only signals it (same wake `send_preview` sends), no
+        // pointer is dereferenced.
         unsafe {
             let _ = SetEvent(preview_channel_event());
         }
 
-        // Safety: an event of this run's own, waited on for a bound: nothing here is dereferenced.
+        // SAFETY: run-owned event waited on with a bound; no pointer is dereferenced.
         let woken =
             unsafe { WaitForSingleObject(tray_channel_event(), AN_ANSWER.as_millis() as u32) };
         let notice = facts.tray_ring.pop().and_then(|slot| slot.as_tray());
@@ -6022,10 +6242,10 @@ mod tests {
         assert_eq!(the_fact, -3, "a fact it published is read here: {said}");
     }
 
-    /// **A window of its own is woken on an event of its own.** The run's preview event is the
-    /// serving viewer's, and a detached window that waited on it would reset a wake meant for the
-    /// hovers (see `wait_preview_channel`); what it waits on instead is the event named for its own
-    /// pid, which is also what lets the tray wake it by name (see `wake_the_viewer_of`).
+    /// **A detached window is woken on its own pid-named event, not the run's preview event.**
+    /// The run preview event belongs to the serving viewer; a detached window waiting on it would
+    /// reset a wake meant for the hovers (see `wait_preview_channel`). Its own event
+    /// (`this_viewers_wake_event`) is also what `wake_the_viewer_of` opens by owner pid.
     #[test]
     fn a_detached_window_is_woken_on_an_event_of_its_own() {
         struct DetachedNoLonger;
@@ -6041,8 +6261,7 @@ mod tests {
             !wake.0.is_null(),
             "this process has a wake event of its own to be waited on"
         );
-        // Safety: an event of this process's own, reset and waited on for nothing; nothing here is
-        // dereferenced.
+        // SAFETY: this process's own event, reset; no pointer is dereferenced.
         unsafe {
             let _ = ResetEvent(wake);
         }
@@ -6051,8 +6270,7 @@ mod tests {
         crate::app::detach::this_window_is_its_own();
         wake_preview_loop();
 
-        // Safety: an event of this process's own, asked whether the wake reached it; nothing here is
-        // dereferenced.
+        // SAFETY: this process's own event, polled with zero timeout; no pointer is dereferenced.
         assert_eq!(
             unsafe { WaitForSingleObject(wake, 0) },
             WAIT_OBJECT_0,
@@ -6060,7 +6278,9 @@ mod tests {
         );
     }
 
-    /// The second process: a viewer's own start, and then the answers a viewer owes the tray.
+    /// Child half: join, assert this pid's own block, publish readiness, wait on the tray's preview
+    /// event, verify the hover taken from the ring and the published fact, then publish a fact and a
+    /// `PinClick` notice back to the tray and signal its event.
     fn a_viewer_answers(tray: u32) {
         assert!(
             join_the_seam_section(tray),
@@ -6072,23 +6292,21 @@ mod tests {
             std::process::id(),
             "and it stands in a block of its own, asked of by its pid"
         );
-        // It is up: a fact, because a fact is the one thing both processes read without an event of their
-        // own (see the wait above). Nothing here waits for the tray's signal until this is written.
+        // Ready fact: the one thing both processes read without an event (see the wait above);
+        // nothing here waits on the tray's signal before this is stored.
         facts.preview_under_pointer.store(1, Ordering::Release);
 
-        // Safety: an event of this run's own, named for the tray's pid, waited on for a bound: nothing
-        // here is dereferenced.
+        // SAFETY: run event (named for the tray pid) waited on with `A_WAKE` bound; no pointer is
+        // dereferenced.
         assert_eq!(
             unsafe { WaitForSingleObject(preview_channel_event(), A_WAKE) },
             WAIT_OBJECT_0,
             "the wait the tray's wake had to reach ends on that signal rather than on the bound"
         );
 
-        // **A wake is not the tray's until the ring says so.** The event is the run's, and this is a
-        // process of a test binary in which every other test that sends a preview signals the same one:
-        // a wake this process did not earn is one a viewer waits out rather than reads as an empty ring
-        // (see `wait_preview_channel`), and the wait above is what proves the signal reached — not what
-        // proves which signal it was.
+        // GOTCHA: the preview event is named for the tray pid and shared with every other test in the
+        // parent binary that sends a preview, so the wait proves a signal reached, not that it was the
+        // tray's. Poll `preview_ring` until the expected hover appears (bounded by `AN_ANSWER`).
         let run = the_run_facts();
         let deadline = Instant::now() + AN_ANSWER;
         let mut popped = run.preview_ring.pop();
@@ -6112,7 +6330,8 @@ mod tests {
             "a fact the tray published is read here"
         );
 
-        // And the other way: a fact the tray reads and a notice on the ring it drains.
+        // Viewer -> tray: publish a fact the tray reads, push a `PinClick` notice on `tray_ring`, and
+        // signal `tray_channel_event`.
         facts.text_scroll_delta.store(-3, Ordering::Release);
         assert!(
             run.tray_ring.push(
@@ -6122,21 +6341,18 @@ mod tests {
             ),
             "the tray ring has room for one notice"
         );
-        // Safety: an event of this run's own, signalled: nothing here is dereferenced.
+        // SAFETY: run-owned event; SetEvent only signals it, no pointer dereference.
         unsafe {
             let _ = SetEvent(tray_channel_event());
         }
     }
 
-    /// **Two viewers stand at once, and neither one's facts are the other's.**
-    ///
-    /// A run has two of them the moment a pin is detached: the viewer serving the hovers and the window
-    /// that left the ring. Both used to publish into one record, so a notch turned over the detached pin
-    /// was claimed by the hover's viewer, and the boxes a notch belongs to, the window under the pointer
-    /// and the pin's own handles were whichever of the two wrote last. So this test is the tray with both
-    /// of them standing: two processes of this same binary, each claiming a block of its own and
-    /// publishing a number only its own block can hold, and the tray reading them by pid and writing what
-    /// it owns for the run into every block a viewer stands in.
+    /// **Two viewers stand at once and neither one's facts are the other's.**
+    /// A run has two viewers after a pin detaches: the serving viewer and the window that left the
+    /// ring and kept its block. Before per-viewer blocks both wrote one record (notch boxes, pointer,
+    /// pin handles = last writer). This test spawns two viewers of this binary; each claims a block
+    /// and publishes only its own values; the tray reads each by pid (`facts_of`) and writes run-wide
+    /// requests into every standing block (`blocks`).
     #[test]
     fn two_viewers_stand_in_blocks_of_their_own() {
         if let Some(tray) = std::env::var(THE_SECOND_PROCESS)
@@ -6155,11 +6371,13 @@ mod tests {
         let Some(facts) = a_section_of_this_run() else {
             panic!("a section two viewers can open");
         };
-        // Safety: a view of this run's own section, and the blocks it holds are this test's to claim.
+        // SAFETY: view of this run's own section (`a_section_of_this_run`); its blocks are this
+        // test's to claim while `_the_section_is_mine` is held.
         let facts = unsafe { &*facts };
 
-        // One section is made for the whole binary, so it is put back at rest rather than read as the test
-        // beside it left it: no block stood in and nothing of that test's published.
+        // The process-named section persists across tests: reset only fields this test reads
+        // (`owner`, `pin_zoom_delta`, `pin_bubble_hwnd`, `preview_under_pointer`, `pin_presses`,
+        // `pin_end_requested`); others keep whatever the prior test left.
         for block in facts.viewers.iter() {
             block.owner.store(0, Ordering::Release);
             block.pin_zoom_delta.store(0, Ordering::Release);
@@ -6169,9 +6387,8 @@ mod tests {
             block.pin_end_requested.store(false, Ordering::Release);
         }
 
-        // The run stands in a block of its own before it begins one viewer, which is what gives the two
-        // that follow two blocks of their own rather than one the tray is also in (see
-        // `open_the_seam_section`).
+        // Tray claims its own block first (as `open_the_seam_section` does), so the two children get
+        // blocks 1 and 2 rather than sharing the tray's block 0.
         assert!(
             facts.claim_a_block(std::process::id()).is_some(),
             "a block for the run itself"
@@ -6180,8 +6397,8 @@ mod tests {
         let first = a_viewer_of_block(1);
         let second = a_viewer_of_block(2);
 
-        // Each says it is up by publishing a number rather than by an event of its own: what this wait is
-        // looking at is the fact only a viewer standing in its own block could have written.
+        // Ready signal: each child writes non-default values into its own block; the tray waits for
+        // `facts_of(child_pid)` to show `pin_zoom_delta != 0`, written only by that block's owner.
         let deadline = Instant::now() + AN_ANSWER;
         let (one, two) = loop {
             let published = |child: &std::process::Child| {
@@ -6199,8 +6416,7 @@ mod tests {
             std::thread::sleep(A_LOOK);
         };
 
-        // **No crosstalk**: each block holds the number the viewer standing in it published, whole, and
-        // nothing of the other's.
+        // INVARIANT: no crosstalk — each block holds only the values its own viewer published.
         assert_eq!(
             one.pin_zoom_delta.load(Ordering::Acquire),
             -7,
@@ -6222,8 +6438,9 @@ mod tests {
             "and the second's"
         );
 
-        // **Hover admission is the serving viewer's answer and nobody else's** — the question the wheel
-        // asks of the block whose box the notch was turned in (see `the_pointer_is_on`).
+        // Per-block hover admission: `the_pointer_is_on(block)` reads `PREVIEW_UNDER_POINTER` of that
+        // block; the wheel asks it of the block whose box the notch was turned in
+        // (`src/shell/wheel_input.rs::preview_takes_the_wheel`).
         assert!(
             the_pointer_is_on(one),
             "the pointer stands on the serving viewer's preview"
@@ -6233,8 +6450,8 @@ mod tests {
             "and on nothing the window that left the ring drew"
         );
 
-        // **What the run writes for its windows reaches every one of them**: a press of the pin key is
-        // each window's to act on, and a pin asked to come down is the pin of whichever one holds it.
+        // Run-wide writes fan out to every standing block (`count_a_pin_press_in`,
+        // `ask_the_pin_to_come_down_in`): each viewer's block must see the press count and end ask.
         let stood_in = facts.blocks(&facts.viewers[0], false);
         count_a_pin_press_in(stood_in);
         ask_the_pin_to_come_down_in(stood_in);
@@ -6257,7 +6474,8 @@ mod tests {
         }
     }
 
-    /// One of the two viewers of the block test, as the same binary begun again.
+    /// Spawn this test binary as viewer `which` (`1` or `2`) of the current tray pid: sets
+    /// `THE_SECOND_PROCESS` and `WHICH_VIEWER`, pipes stdout/stderr.
     fn a_viewer_of_block(which: u8) -> std::process::Child {
         crate::app::engine_processes::hidden_command(
             std::env::current_exe().expect("this test's own binary"),
@@ -6271,8 +6489,9 @@ mod tests {
         .expect("a viewer of this same test binary")
     }
 
-    /// A viewer of the block test: its own block claimed, its own numbers published, and then the facts
-    /// the tray wrote for every window standing read out of that same block.
+    /// Child half: join, assert this pid owns its block, publish `pin_zoom_delta = -7*which`,
+    /// `pin_bubble_hwnd = 0x1000*which`, `preview_under_pointer = (which == 1)`, then wait for the
+    /// tray's `pin_end_requested` and assert `pin_presses == 1`.
     fn two_viewers_answer(tray: u32, which: u8) {
         assert!(
             join_the_seam_section(tray),
@@ -6291,8 +6510,8 @@ mod tests {
         facts
             .pin_bubble_hwnd
             .store(0x1000 * isize::from(which), Ordering::Release);
-        // The first of the two is the window the hovers are served from, which is what the tray's answer
-        // about the thing under the pointer is made of; the second is the window that left the ring.
+        // Viewer 1 models the serving viewer (`preview_under_pointer = 1` so `the_pointer_is_on` is
+        // true); viewer 2 the window that left the ring (`0`).
         facts
             .preview_under_pointer
             .store(u32::from(which == 1), Ordering::Release);
@@ -6312,10 +6531,13 @@ mod tests {
         );
     }
 
+    /// CONTRACT: `claim_a_block_with` with an all-dead liveness probe reclaims the first dead slot
+    /// (index 0 here), runs `ViewerFacts::reset` (boxes/counters/flags at rest) and only then
+    /// publishes the new owner pid.
     #[test]
     fn reclaiming_dead_viewer_slot_zeroes_all_stale_fields() {
         let seam = SeamFacts::new();
-        // Fill every slot with dead PIDs and dirty mutable fields.
+        // Fill every slot with a non-zero owner pid (probe below reports all dead) and dirty fields.
         for (i, block) in seam.viewers.iter().enumerate() {
             let dead_pid = 10_000 + i as u32;
             block.owner.store(dead_pid, Ordering::Release);
@@ -6330,7 +6552,7 @@ mod tests {
             block.pin_end_requested.store(true, Ordering::Relaxed);
         }
 
-        // Reclaim slot 0 for a new viewer PID (all previous PIDs report dead).
+        // Reclaim slot 0 for new pid 99_999 (probe says every previous pid is dead).
         let slot = seam
             .claim_a_block_with(99_999, |_| false)
             .expect("dead slot must be reclaimed");
@@ -6347,6 +6569,8 @@ mod tests {
         assert!(!block.pin_end_requested.load(Ordering::Acquire));
     }
 
+    /// CONTRACT: with a writer alternating two pin paths under concurrent readers, every `Some` read
+    /// is one of the two (no torn path) and the success rate clears the test's threshold.
     #[test]
     fn seqlock_readers_retry_under_concurrent_writes() {
         use std::sync::Arc;
@@ -6357,7 +6581,7 @@ mod tests {
         let path_b = PathBuf::from(r"C:\folder\beta_longer_file_name.mkv");
         write_pin_path_into(&facts, &path_a);
 
-        // Concurrent write stress: no torn reads and high success rate under active updates.
+        // Concurrent write stress: writer alternates two paths; readers must never see a torn value.
         let w_facts = Arc::clone(&facts);
         let w_done = Arc::clone(&done);
         let w_a = path_a.clone();
@@ -6390,6 +6614,8 @@ mod tests {
         );
     }
 
+    /// Test writer for the pin-path seqlock: bump `pin_path_writing` odd, store UTF-16 units and
+    /// `pin_path_len`, bump even (`Release`) — the protocol of `publish_the_pinned_path`.
     fn write_pin_path_into(facts: &ViewerFacts, path: &Path) {
         facts.pin_path_writing.fetch_add(1, Ordering::AcqRel);
         let mut len = 0;
@@ -6401,6 +6627,9 @@ mod tests {
         facts.pin_path_writing.fetch_add(1, Ordering::Release);
     }
 
+    /// CONTRACT: `SeamFacts::new` starts `shutdown_requested == false` and `config_generation == 0`;
+    /// `has_live_viewer_excluding` is true only for an owner other than `0`/`CLAIMING_OWNER`,
+    /// outside the excluded set, that `is_alive` accepts.
     #[test]
     fn seam_tracks_shutdown_flag_config_generation_and_live_detached_viewers() {
         let seam = SeamFacts::new();
@@ -6416,12 +6645,16 @@ mod tests {
         seam.viewers[1].owner.store(20, Ordering::Release);
         seam.viewers[2].owner.store(30, Ordering::Release);
 
-        // Detached viewer 30 is alive -> blocks idle.
+        // Detached viewer 30 is alive -> has_live_viewer_excluding true (blocks idle).
         assert!(seam.has_live_viewer_excluding(&[10, 20], |pid| pid == 30));
-        // Once detached viewer 30 exits -> idle allowed.
+        // All owners excluded or gone -> false (idle allowed).
         assert!(!seam.has_live_viewer_excluding(&[10, 20], |_| false));
     }
 
+    /// CONTRACT: `publish_preview_cursor_hover` packs flags into bits 0..=5 (`image`, `video`,
+    /// `engine`, `custom`, `custom_active`, `custom_settling`); `cursor_preview_hover` unpacks;
+    /// `PreviewCursorHover::any()` covers image|video|engine|custom only, so `custom_active` /
+    /// `custom_settling` alone do not count as over a preview.
     #[test]
     fn preview_cursor_hover_packs_and_unpacks_custom_and_custom_active_bits() {
         let _the_section_is_mine = the_one_section();
@@ -6491,13 +6724,13 @@ mod tests {
         publish_preview_cursor_hover(previous);
     }
 
-    /// **A press is numbered before it is counted, and its answer is a number of its own.** A cold press
-    /// drained before the Explorer hook has answered is one the preview loop puts back rather than one it
-    /// pins nothing with: the count it gives back lands on the serving block, and the answer is noted
-    /// against the press's number (see `PIN_PRESS_SEQ`, `note_pin_press_answered` and `requeue_presses`).
-    ///
-    /// The facts are this process's own copy in a test (see `LOCAL_FACTS`), so every number here is read
-    /// against what it was before the call: another test in this binary may count a press beside it.
+    /// **A press is numbered before it is counted, and its answer has its own number.**
+    /// `note_a_pin_press_at` bumps `PIN_PRESS_SEQ` then counts into every standing block; a cold
+    /// press drained before the Explorer hook has answered (`pin_press_answered_seq() < seq`) is
+    /// requeued via `requeue_presses` instead of being spent on an empty pointer file, and the hook
+    /// notes the seq its answer covered (`note_pin_press_answered`).
+    /// Tests share `LOCAL_FACTS`, so values are compared against prior snapshots (another test may
+    /// count a press beside it).
     #[test]
     fn a_pin_press_is_numbered_and_its_answer_covers_the_press_it_answers() {
         let _facts = the_input_facts();
@@ -6521,7 +6754,7 @@ mod tests {
             "the hook's answer covers the press it answered"
         );
 
-        // The serving block is where the count lives, and putting a drained press back lands there.
+        // `PIN_PRESSES` lives in the serving block; `requeue_presses(2)` adds back to that block.
         let block = the_serving_facts();
         let held = PIN_PRESSES.in_block(block).load(Ordering::Acquire);
         requeue_presses(2);
@@ -6532,10 +6765,11 @@ mod tests {
         let _ = take_presses();
     }
 
-    /// **A counted press carries the moment it was pressed before its number goes up.** The snapshot
-    /// fields are written and marked present before `PIN_PRESS_SEQ` is bumped, so a reader that sees
-    /// the new number reads the press that number names; an unwritten snapshot is the zero value and
-    /// is marked absent (see `note_a_pin_press_at` and `pin_press_snapshot`).
+    /// **A counted press carries its press-time snapshot before its number goes up.**
+    /// `note_a_pin_press_at` writes `keyboard_last`, `explorer_fg`, `point`, `wheel_tick` and sets
+    /// `has_snapshot` before bumping `PIN_PRESS_SEQ`, so a reader that sees the new seq reads that
+    /// press's snapshot. Fresh facts: `has_snapshot == false`, zero fields (see
+    /// `pin_press_snapshot`).
     #[test]
     fn a_pin_press_snapshot_round_trips_through_the_run_facts() {
         let _facts = the_input_facts();
@@ -6567,9 +6801,9 @@ mod tests {
         assert!(pin_press_seq() > seq_before);
     }
 
-    /// **A click's point and side are published before its ticket is bumped.** A reader that sees the
-    /// new ticket sees the click they belong to, and a run that has counted no click holds zeros (see
-    /// `note_a_click`).
+    /// **A click's point and side are published before `click_ticket` is bumped.**
+    /// A reader that sees the new ticket sees the click it belongs to; fresh facts hold zeros / false
+    /// (see `note_a_click`).
     #[test]
     fn a_click_is_numbered_after_its_point_and_side_are_published() {
         let _facts = the_input_facts();
