@@ -1,8 +1,9 @@
-# cargo-nextest's own settings, read only by `cargo nextest run`: nextest is not a dependency
-# of this repository and nothing here installs it, so the suite still runs with plain cargo.
+# cargo-nextest settings — read only by `cargo nextest run` from `.config/nextest.toml`;
+# nextest is neither a dependency nor installed by this repo, so plain `cargo test` runs the
+# suite and ignores this file.
 #
-# The suite makes real windows, so a window test that waits on a desktop which never answers
-# would otherwise wait for ever. Half a minute is many times the slowest test's own time, and
-# two periods is the point at which the run is ended rather than reported on again.
+# CONTRACT: `slow-timeout` marks a test slow at 30s and, with `terminate-after = 2`, kills it
+# at 60s as timed out. Tests create real windows; one that blocks on an unresponsive desktop
+# would otherwise hang until the runner's own timeout.
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 2 }

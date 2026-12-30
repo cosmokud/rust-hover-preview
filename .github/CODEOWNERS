@@ -1,3 +1,5 @@
-# Every pull request requests a review from the owner below.
+# GOTCHA: CODEOWNERS lines are `<gitignore-like pattern> <owner...>`; the line below has
+# pattern `-` (matches only a path literally named `-`), not `*`, so no review is requested
+# for ordinary pull requests. `* <owner>` is the default-owner form.
 
 - @cosmokud

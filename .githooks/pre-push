@@ -1,24 +1,25 @@
 #!/bin/sh
-# The tree this pushes, and every message behind it. prepare-commit-msg covers a
-# message written with -m or -F and cannot be bypassed; this covers the two things it
-# cannot see, which are a message typed in an editor and a file in the working tree.
-#
-# It reads HEAD. Pushing a branch other than the one checked out is therefore checked
-# against the wrong tree, and the tag workflows are what catch that.
+# Pre-push path-leak guard: runs `cargo test --test no_path_leaks` over the working tree and
+# `git log HEAD` messages/identities.
+# CONTRACT: `.githooks/prepare-commit-msg` sees `-m`/`-F` messages and is not skipped by
+# `--no-verify`; this covers what that hook cannot see: a message typed in an editor (already
+# committed by push time) and a file in the working tree.
+# XREF: `tests/no_path_leaks.rs::no_file_names_an_account_directory` scans published files;
+# `tests/no_path_leaks.rs::no_commit_message_names_an_account_directory` scans HEAD history.
+# GOTCHA: it reads HEAD, so pushing a branch other than the one checked out checks the wrong
+# tree/history; the tag/deploy workflows (`.github/workflows/deploy.yml`,
+# `.github/workflows/manual-deploy.yml`) catch the pushed ref.
 
 set -eu
 
-# A Windows-hosted build over a share cannot run this test where the tree lives. The
-# share gives no file locking, so cargo cannot create the session directory lock file
-# that incremental compilation asks for, and the compile dies before the test it was
-# started for has read a source file. The sources themselves read fine — it is the
-# writing that fails — so the build is moved onto a drive and the incremental state the
-# share cannot hold is dropped. Those artifacts are disposable, a clean build costs less
-# than a push that cannot run, and every artifact it does write lands on the drive.
-#
-# Every other shell is left exactly as it was. The machine that builds natively and CI
-# both take neither branch here, so they run the cargo line below the way they always
-# have.
+# GOTCHA: a Windows-hosted share (MINGW/MSYS/CYGWIN `uname` with a normalized root starting
+# `//`) gives cargo no file locking: it cannot create the session-directory lock file
+# incremental compilation needs and the compile dies before reading a source file. The sources
+# read fine, so the build moves onto a drive and incremental state (which the share cannot
+# hold) is dropped via `CARGO_INCREMENTAL=0`. The artifacts are disposable; a clean build costs
+# less than a push that cannot run.
+# INVARIANT: non-Windows shells and native drive checkouts leave the environment untouched and
+# run the cargo line below unchanged (native machines and CI take neither branch).
 case "$(uname -s 2>/dev/null)" in
   MINGW*|MSYS*|CYGWIN*) windows=1 ;;
   *) windows=0 ;;
@@ -26,8 +27,8 @@ esac
 
 share=0
 if [ "$windows" = 1 ]; then
-  # A top level that starts at a doubled separator is a share rather than a directory
-  # on a drive. Both spellings are folded into one first, so the shape is read once.
+  # GOTCHA: a normalized top level starting with `//` is a UNC share, not a drive directory;
+  # both separator spellings are folded to `/` first so this check reads one shape.
   root=$(git rev-parse --show-toplevel 2>/dev/null) || root=''
   root=$(printf '%s' "${root:-}" | tr '\\' '/')
   case "$root" in
@@ -43,15 +44,14 @@ if [ "$share" = 1 ]; then
     base=${TMPDIR:-${TMP:-/tmp}}
   fi
 
-  # A base that already carries a drive is what a native cargo wants. One that starts
-  # at a separator is a path this shell understands and cargo does not, so it is
-  # converted before cargo is handed it.
+  # GOTCHA: after `/` normalization, a drive-rooted base is accepted as-is; any other base (an
+  # MSYS-style path this shell understands and cargo does not) is converted with `cygpath -w`.
   case "$(printf '%s' "$base" | tr '\\' '/')" in
     [A-Za-z]:/*) target=$base/rhp-push-check ;;
     *)
       target=$(cygpath -w "$base/rhp-push-check" 2>/dev/null) || target=''
-      # Never empty: cargo reads no target dir as the checkout's own target/, which
-      # is on the share this guard is here to keep the build off.
+      # GOTCHA: an empty `CARGO_TARGET_DIR` makes cargo use the checkout's own `target/`, on the
+      # share this block keeps the build off; fall back to the raw base path so it is never empty.
       if [ -z "$target" ]; then
         target=$base/rhp-push-check
       fi

@@ -1,5 +1,6 @@
-# CodeGraph data files — local to each machine, not for committing.
-# Ignore everything in .codegraph/ except this file itself, so transient
-# files (the database, daemon.pid, sockets, logs) never show up in git.
+# CodeGraph local state (database, pid file, sockets, daemon log) — machine-local, never
+# commit. The daemon log records the checkout's absolute path (see tests/no_path_leaks.rs),
+# so it must stay out of git.
+# CONTRACT: ignore everything in .codegraph/ except this file (`*`, then `!.gitignore`).
 *
 !.gitignore

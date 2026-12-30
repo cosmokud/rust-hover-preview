@@ -1,22 +1,20 @@
 name: Test Deploy
 
-# Everything the deploy workflows do, up to and not including the release. What it tests is the
-# latest commit of the default branch — what it does when the input is left empty, and the
-# check to make *before* a tag is pushed — or a tag, branch or commit named in the input. For a
-# reference that is not a tag it asks the version `Cargo.toml` holds there, the changelog
-# section for it, whether that version is newer than the newest tag, and whether the tag is
-# still free to push: so a mistake costs a run rather than a tag, and with immutable releases a
-# tag is not something that can be taken back.
-#
-# The guards are also run against tags that must pass and tags that must not, the changelog
-# extraction is asserted, and — where a build is asked for — the installers are built and
-# uploaded as artifacts and checked against the names the app asks for. Nothing here can
-# publish a release, because nothing here is given the permission to.
-#
-# It is a second copy of what `deploy.yml` and `manual-deploy.yml` do rather than a call into
-# them, so that a test failing is never the shared code failing to call itself. What is not
-# shared is asserted instead: the first step reads both workflows and refuses the shape a tag
-# must not be written into a shell in.
+# CONTRACT: dry run of `.github/workflows/deploy.yml` and `.github/workflows/manual-deploy.yml`
+# up to (not including) the release, plus guards they rely on. Ref: empty input -> latest commit
+# of default branch (pre-tag check); else an existing tag, or a branch/full commit tested as the
+# next release. At REF, `Cargo.toml` version must equal VERSION and CHANGELOG must have a
+# `## [VERSION]` section; non-tag REFs also require VERSION newer than the newest `v*` tag and
+# the computed `v<version>` tag free to push. Guards also exercise tag-shape accept/refuse, the
+# changelog extractor, the tag-injection canary, and path-leak greps over tree and commit
+# messages at REF. `build=true` builds installers and uploads them checked against names
+# `src/app/updates.rs` asks for.
+# SECURITY: top-level `permissions: contents: read` only; this workflow cannot publish a release.
+# WHY: a copy of the deploy workflows rather than a call into them, so a test failure cannot be
+# their shared code failing to call itself. Unshared pieces are asserted: the step
+# `No deploy workflow writes an expression into a script` greps both deploy workflows for an
+# expression assigned in shell code, and the path-leak step mirrors `tests/no_path_leaks.rs` on
+# the toolchain-less ubuntu runner.
 
 on:
   workflow_dispatch:
@@ -45,14 +43,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # What to test, and the version a release of it would carry. A workflow input cannot
-      # default to something computed — its `default` is a literal string — so an empty box is
-      # what asks for the latest commit of the default branch, which is the check to make before
-      # a tag is pushed. Anything else is taken as a tag that exists, or as a branch or commit;
-      # a reference that is not a tag is tested as the *next* release, whose version is the one
-      # `Cargo.toml` holds there, since no tag names it yet. What is found here goes into this
-      # job's environment, where every step after this one reads it, and into the job's outputs,
-      # for the build job to check out and name its artifacts by.
+      # CONTRACT: resolves REF and the version a release of it would carry. A
+      # `workflow_dispatch` input `default` must be a literal, so empty means the latest commit
+      # of the default branch; non-empty must name an existing tag, an origin branch, or a
+      # 40-hex commit. Non-tag REFs are the *next* release: VERSION comes from `Cargo.toml` at
+      # REF and TAG is `v${VERSION}`. Exports REF/VERSION/TAG/MODE via `$GITHUB_ENV` for later
+      # steps, and `ref`/`version` as job outputs for the `installers` job checkout and names.
       - name: The reference to test, and the version it would release
         id: ref
         shell: bash
@@ -103,8 +99,9 @@ jobs:
             echo "version=${VERSION}"
           } >> "$GITHUB_OUTPUT"
 
-      # SECURITY: the shape the injection took — an expression assigned inside a script,
-      # where the shell runs what it holds. `env:` is where an input belongs.
+      # SECURITY: regression guard for the injection shape where a workflow expression is
+      # assigned inside a `run:` script (GitHub substitutes it before the shell parses). Inputs
+      # belong in `env:` and are read as data. Greps deploy.yml and manual-deploy.yml for `= ${{`.
       - name: No deploy workflow writes an expression into a script
         shell: bash
         run: |
@@ -175,12 +172,12 @@ jobs:
           fi
           echo "a tag that does not exist is answered with ${missing}"
 
-      # The same three things `deploy.yml` refuses a release over, read at the reference rather
-      # than from this branch: what a release carries comes from the commit being released, so
-      # the manifest and the notes there are the ones that have to agree with it. Where the
-      # reference is a commit rather than a tag, the two questions a pre-flight has to answer
-      # are added: that the version is one the app can read, and that it is newer than the
-      # newest tag — a version that was not bumped is a tag that cannot be pushed.
+      # INVARIANT: `Cargo.toml` and `CHANGELOG.md` are fetched at REF (not the workflow
+      # branch), so the release carries the released commit's manifest and notes. Manifest
+      # version must equal VERSION and CHANGELOG must contain `## [VERSION]`; deploy.yml
+      # refuses a release on the same checks (its version-shape check is a separate step here).
+      # Non-tag REF only: VERSION must sort newer than the newest `v*` tag (`sort -V`), since an
+      # unbumped version computes a tag that already exists and cannot be pushed.
       - name: The reference, the manifest and the changelog agree
         env:
           REPO: ${{ github.repository }}
@@ -254,8 +251,9 @@ jobs:
           echo "the section for ${VERSION} is $(wc -l < release_notes.md) lines:"
           head -n 3 release_notes.md
 
-      # The regression this is here for: a tag carrying shell syntax reached the script as
-      # command substitution. It reaches it as data now, which is what the canary checks.
+      # WHY: regression canary for a tag carrying shell syntax reaching the script as command
+      # substitution. `TAG` arrives via `env:` and is read only as data: the substitution must
+      # not execute (no `/tmp/rust-hover-preview-injection`) and must extract no notes.
       - name: A tag carrying shell syntax is read as a name and nothing else
         env:
           TAG: 'v1.0.0$(touch /tmp/rust-hover-preview-injection)'
@@ -303,13 +301,12 @@ jobs:
           fi
           echo "the app reads '${asset}', which is what the workflows publish"
 
-      # A path typed into a fixture is in every clone of the thing under test from the
-      # moment a release exists, and an immutable release is one that cannot be taken back.
-      # This is why the check is here, before a tag is pushed, rather than only in the
-      # deploy path after one has been: it is the last point at which a leak is still a
-      # failed run. It is a grep rather than `cargo test --test no_path_leaks` because this
-      # job runs on a runner with no toolchain and asks for nothing heavier than an answer.
-      # The four shapes are the same four the Rust test holds, and the two must stay the same.
+      # WHY: a path typed into a fixture is in every clone as soon as a release exists, and an
+      # immutable release cannot be taken back; this runs before a tag is pushed, the last point
+      # a leak is still a failed run. A grep, not `cargo test --test no_path_leaks`: the guards
+      # job (ubuntu-latest) has no Rust toolchain. The four profile-root regexes mirror
+      # `tests/no_path_leaks.rs::shapes` but are coarser (no backslash collapse; no
+      # following-child check) - keep both in sync.
       - name: No path in the reference names an account's own directory
         shell: bash
         run: |
@@ -400,10 +397,12 @@ jobs:
         run: |
           Set-Content -Path target/packager/version.txt -NoNewline -Value $env:VERSION
 
-      # What the app does with the release, done the other way round: it is offered the version
-      # in the file, and asks for the installer by the name the packager gives it in the release
-      # that version names. A name it would not ask for is an update nobody is offered, so it is
-      # checked here rather than found out after a release is published.
+      # CONTRACT: inverse of the app's update path (`src/app/updates.rs`): `version.txt` must
+      # equal the guarded VERSION, `Cargo.toml` version must match (the installed app reports
+      # it), the packager must have built `rust-hover-preview_<version>_x64-setup.exe` (what
+      # `installer_path` requests), `Cargo.toml` packaging manifest must list
+      # `custom_preview_hook.dll`, and the portable zip must hold exe + DLL + `.portable`.
+      # Checked here so a mismatch fails the dry run, not a published release.
       - name: What the release would carry, and whether the app could use it
         shell: pwsh
         env:

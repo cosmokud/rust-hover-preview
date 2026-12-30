@@ -15,7 +15,10 @@ jobs:
       contents: write
 
     steps:
-      # SECURITY: Validate input to prevent someone from typing "main" or injecting shell commands
+      # CONTRACT: coarse gate on the dispatch input: `v` + three dot-separated numbers +
+      # anything (`^v[0-9]+\.[0-9]+\.[0-9]+.*$`). Rejects branch/commit names like `main`; the
+      # strict version regex runs later in "The tag, the manifest and the changelog agree".
+      # Injection is blocked by `env:` passing, not by this regex (`.*` accepts `$()`).
       - name: Validate tag format
         env:
           INPUT_TAG: ${{ inputs.tag_to_build }}
@@ -26,9 +29,9 @@ jobs:
             exit 1
           fi
 
-      # SECURITY: The input names a tag, so it has to be one. `ref:` below takes a branch
-      # or a commit just as happily, and a branch named like a version would build code
-      # that was never released.
+      # INVARIANT: the input must name an existing tag (`GET /git/ref/tags/<tag>` returns 200);
+      # `ref:` in the checkout below also accepts branches and commits, so a branch named like a
+      # version would otherwise build and release untagged code.
       - name: Fail if the tag does not exist
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -47,8 +50,9 @@ jobs:
             exit 1
           fi
 
-      # IDEMPOTENCY: Check if release already exists.
-      # Prevents you from accidentally overwriting a good release via a typo in the manual input.
+      # CONTRACT: refuse to continue if the tag already has a release (API 200; 404 proceeds;
+      # any other status fails): protects an existing release from a mistyped manual input.
+      # Unlike `.github/workflows/deploy.yml`, there is no `run_attempt` bypass on a re-run.
       - name: Fail if release already exists
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -73,22 +77,24 @@ jobs:
             exit 1
           fi
 
-      # SECURITY: Every action is pinned to the commit the tag it is written against
-      # pointed at, not to the tag itself: a tag is its publisher's to move, and these run
-      # with a token that can publish a release. The comment beside each pin names the
-      # release it is, for the bump that moves it.
+      # INVARIANT: every `uses:` is a full commit SHA, never a tag: tags are publisher-movable
+      # and this job holds `contents: write`. Each pin's trailing comment names the release/ref
+      # it is, for the bump that moves it.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.tag_to_build }}
-          # The guard reads the history of the branch it is building, not only its tree: a path
-          # in a commit message reaches every clone the way a path in a fixture does, and the
-          # default checkout is one commit deep, which leaves it nothing to read.
+          # WHY: `tests/no_path_leaks.rs::no_commit_message_names_an_account_directory` scans
+          # `git log HEAD`; the default depth-1 checkout leaves only the tip commit. A path in a
+          # commit message reaches every clone like a path in a fixture.
           fetch-depth: 0
 
-      # The three things a release must not get wrong, checked before anything is built. A
-      # release that fails any of them is one the app is never offered, or one with no notes,
-      # and neither is visible from the release page afterwards.
+      # CONTRACT: three pre-build gates: tag version `X.Y.Z` or `X.Y.Z-suffix` (suffix chars
+      # `[0-9A-Za-z.]`; `src/app/updates.rs::parse_version` rejects suffixes, so such a version
+      # is never offered to the app), Cargo.toml version == tag version (installer is named for
+      # the manifest version while `src/app/updates.rs::installer_path` asks by tag version),
+      # CHANGELOG.md has `## [<version>]` (else Extract Changelog yields an empty
+      # `release_notes.md`). Step output `prerelease` is true when the version has a suffix.
       - name: The tag, the manifest and the changelog agree
         id: version
         shell: bash
@@ -129,9 +135,9 @@ jobs:
           fi
 
       - name: Install Rust (MSVC)
-        # Pinned to a commit in master's history, with the toolchain named in the input:
-        # this action reads its ref as the toolchain otherwise, and a pin outside master
-        # is one that gets garbage-collected.
+        # GOTCHA: `dtolnay/rust-toolchain` reads its `@ref` as the toolchain name unless
+        # `toolchain:` is given; hence `@master` + input, and the pinned SHA must be in master's
+        # history (a commit outside it is eventually garbage-collected).
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable-x86_64-pc-windows-msvc
@@ -139,10 +145,10 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 (2.9.2)
 
-      # The same gate deploy.yml runs, for the same reason: this workflow publishes a release
-      # from a tag by hand, and an immutable release is one that cannot be taken back. It is
-      # asked for in the profile the installer is built in, so the dependency graph it pulls
-      # in is the one the packaging step reuses, not a second one of its own.
+      # XREF: same gate and rationale as `.github/workflows/deploy.yml` ("Path leaks");
+      # `--profile github` builds the dependency graph in the shipping profile so
+      # `build-installers.ps1` / `cargo packager --profile github` reuses `target/github`
+      # instead of compiling a second graph.
       - name: Path leaks
         run: cargo test --profile github --test no_path_leaks
 
@@ -154,12 +160,16 @@ jobs:
         shell: pwsh
         run: .\build-installers.ps1
 
-      # The version a running app reads; see the deploy workflow for what the address is for.
-      # The installer is not copied out beside it: what a release carries is the one the
-      # packager built, under the name it gave that file, and the app asks for it in the
-      # release its own version names. A manual build is published with `make_latest: false`
-      # below, so it does not become the release the running app is pointed at — the assets
-      # are here for the release to be complete, not to offer an update from.
+      # CONTRACT: writes `target/packager/version.txt` = tag minus its leading `v`; the app
+      # reads it at `releases/latest/download/version.txt` (see `.github/workflows/deploy.yml`
+      # "Prepare update assets" and `src/app/updates.rs::newer_release`). The release carries
+      # only the packager's `rust-hover-preview_<version>_x64-setup.exe`;
+      # `src/app/updates.rs::installer_path` asks for that name in release `v<version>` -- the
+      # version read here, not the running app's version.
+      #
+      # `make_latest: false` below keeps this manual build off GitHub's `releases/latest`, so it
+      # never becomes the release a running app is pointed at; the assets are for the release to
+      # be complete, not to offer an update from.
       - name: Prepare update assets
         shell: pwsh
         env:
@@ -181,8 +191,10 @@ jobs:
       - name: Extract Changelog
         shell: bash
         env:
-          # SECURITY: the tag goes through the environment and is never written into the
-          # script: an input may hold `$(…)`, which a shell would run.
+          # INVARIANT: the input reaches the script only via `env:` (`TAG`), never as a workflow
+          # expression inside `run:`; an input can hold `$(...)`, which a shell would run.
+          # Guard: `.github/workflows/test-deploy.yml` step "No deploy workflow writes an
+          # expression into a script" greps both deploy workflows for expression assignment.
           TAG: ${{ inputs.tag_to_build }}
         run: |
           VERSION="${TAG#v}"
@@ -196,7 +208,8 @@ jobs:
           tag_name: ${{ inputs.tag_to_build }}
           name: ${{ inputs.tag_to_build }}
           body_path: release_notes.md
-          # Set by the check above: a version carrying a suffix goes out as a pre-release.
+          # CONTRACT: set by the version step above; a suffix publishes the release as a GitHub
+          # pre-release. `make_latest: false` below keeps it off `releases/latest` either way.
           prerelease: ${{ steps.version.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true

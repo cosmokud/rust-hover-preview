@@ -10,12 +10,14 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
-    # SECURITY: Ensure this job strictly runs on tags
+    # CONTRACT: job runs only for `refs/tags/*` (`if:` duplicates the on.push.tags filter as
+    # a guard if the trigger widens; job holds `contents: write`).
     if: startsWith(github.ref, 'refs/tags/')
 
     steps:
-      # IDEMPOTENCY: Only run this strict check on the very first attempt.
-      # If you click "Re-run failed jobs", this skips so you can finish the release.
+      # CONTRACT: release-exists check runs only on the first attempt (`github.run_attempt ==
+      # '1'`); a "Re-run failed jobs" increments it and skips the check so a release created
+      # by the earlier attempt can be completed rather than refused.
       - name: Fail if release already exists for tag
         if: github.run_attempt == '1'
         env:
@@ -41,21 +43,23 @@ jobs:
             exit 1
           fi
 
-      # SECURITY: Every action is pinned to the commit the tag it is written against
-      # pointed at, not to the tag itself: a tag is its publisher's to move, and these run
-      # with a token that can publish a release. The comment beside each pin names the
-      # release it is, for the bump that moves it.
+      # INVARIANT: every `uses:` is a full commit SHA, never a tag: tags are publisher-movable
+      # and this job holds `contents: write`. Each pin's trailing comment names the release/ref
+      # it is, for the bump that moves it.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The guard reads the history of this branch, not only its tree: a path in a commit
-          # message reaches every clone the way a path in a fixture does, and the default
-          # checkout is one commit deep, which leaves it nothing to read.
+          # WHY: `tests/no_path_leaks.rs::no_commit_message_names_an_account_directory` scans
+          # `git log HEAD`; the default depth-1 checkout leaves only the tip commit. A path in a
+          # commit message reaches every clone like a path in a fixture.
           fetch-depth: 0
 
-      # The three things a release must not get wrong, checked before anything is built. A
-      # release that fails any of them is one the app is never offered, or one with no notes,
-      # and neither is visible from the release page afterwards.
+      # CONTRACT: three pre-build gates: tag version `X.Y.Z` or `X.Y.Z-suffix` (suffix chars
+      # `[0-9A-Za-z.]`; `src/app/updates.rs::parse_version` rejects suffixes, so such a version
+      # is never offered to the app), Cargo.toml version == tag version (installer is named for
+      # the manifest version while `src/app/updates.rs::installer_path` asks by tag version),
+      # CHANGELOG.md has `## [<version>]` (else Extract Changelog yields an empty
+      # `release_notes.md`). Step output `prerelease` is true when the version has a suffix.
       - name: The tag, the manifest and the changelog agree
         id: version
         shell: bash
@@ -96,9 +100,9 @@ jobs:
           fi
 
       - name: Install Rust (MSVC)
-        # Pinned to a commit in master's history, with the toolchain named in the input:
-        # this action reads its ref as the toolchain otherwise, and a pin outside master
-        # is one that gets garbage-collected.
+        # GOTCHA: `dtolnay/rust-toolchain` reads its `@ref` as the toolchain name unless
+        # `toolchain:` is given; hence `@master` + input, and the pinned SHA must be in master's
+        # history (a commit outside it is eventually garbage-collected).
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable-x86_64-pc-windows-msvc
@@ -106,14 +110,13 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 (2.9.2)
 
-      # A path written into a fixture is in every clone of this tag from the moment the
-      # release exists, and an immutable release is one that cannot be taken back - so this
-      # runs before anything is built and before the release is created, which is the last
-      # point at which a leak is still a failed run rather than a permanent one.
+      # ORDER: runs before any build and before the release is created; a leaked path in the
+      # tagged commit is in every clone and an immutable release cannot be taken back, so this
+      # is the last point where a leak is a failed run rather than a permanent one.
       #
-      # Asked for in the profile that ships, not in the debug one: this test target pulls in
-      # the whole dependency graph either way, and in `github` that graph is the one the
-      # packaging step goes on to use, so a release compiles it once instead of twice.
+      # WHY `--profile github`: the test target still builds the whole dependency graph, and in
+      # the shipping profile (`target/github`) `build-installers.ps1` -> `cargo packager
+      # --profile github` reuses that graph instead of compiling it a second time.
       - name: Path leaks
         run: cargo test --profile github --test no_path_leaks
 
@@ -125,15 +128,16 @@ jobs:
         shell: pwsh
         run: .\build-installers.ps1
 
-      # The version a running app reads. `releases/latest/download/version.txt` is GitHub's
-      # stable address for an asset of the newest release, so the check inside the app is a
-      # fixed address instead of a query to the releases API: nothing to parse, and no rate
-      # limit to spend.
+      # CONTRACT: writes `target/packager/version.txt` = tag minus its leading `v`.
+      # `src/app/updates.rs::newer_release` reads it at `LATEST_PATH` + `VERSION_ASSET`
+      # (`releases/latest/download/version.txt`, GitHub's stable address for an asset of the
+      # newest non-prerelease release): a fixed fetch instead of a releases API query, so no
+      # response to parse and no rate limit to spend.
       #
-      # The installer is not copied out beside it. What a release carries is the one the
-      # packager built, under the name it gave that file, and the app asks for it in the
-      # release its own version names — one installer rather than two copies of the same
-      # bytes, which is what a copy out under a second name left in the release.
+      # WHY no second installer asset: the release carries the packager's own
+      # `rust-hover-preview_<version>_x64-setup.exe`; `src/app/updates.rs::installer_path` asks
+      # for that name in release `v<version>` -- the version read from `version.txt`, not the
+      # running app's version. A second copy under another name would duplicate the same bytes.
       - name: Prepare update assets
         shell: pwsh
         env:
@@ -155,8 +159,10 @@ jobs:
       - name: Extract Changelog
         shell: bash
         env:
-          # SECURITY: the tag goes through the environment and is never written into the
-          # script: a ref name may hold `$(…)`, which a shell would run.
+          # INVARIANT: the tag reaches the script only via `env:` (`TAG`), never as a workflow
+          # expression inside `run:`; a ref name can hold `$(...)`, which a shell would run.
+          # Guard: `.github/workflows/test-deploy.yml` step "No deploy workflow writes an
+          # expression into a script" greps both deploy workflows for expression assignment.
           TAG: ${{ github.ref_name }}
         run: |
           VERSION="${TAG#v}"
@@ -170,8 +176,9 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           body_path: release_notes.md
-          # Set by the check above: a version carrying a suffix goes out as a pre-release, so
-          # `releases/latest` — the address the app reads — stays where it is.
+          # CONTRACT: set by the version step above; a suffix publishes the release as a
+          # GitHub pre-release, keeping `releases/latest` (the app's address) on the last stable
+          # release. `src/app/updates.rs::parse_version` also rejects the suffix.
           prerelease: ${{ steps.version.outputs.prerelease }}
           generate_release_notes: true
           fail_on_unmatched_files: true

@@ -1,15 +1,14 @@
 #!/bin/sh
-# The two gates that are about the change itself, run before a commit exists: the tree is
-# what rustfmt writes, and it is lint-free. Both are cheap against a build that is already
-# there -- a formatting check is 1.5 s and a warm clippy 0.3 s -- so a commit never waits on
-# a compile that costs minutes.
-#
-# It runs no test, on purpose. The path guard is pre-push's, and the suite belongs to
-# scripts/verify.ps1 and to the workflows: a guard that reads two files and compiles nothing
-# cannot hang, and a hook that can hang is a hook that gets bypassed.
-#
-# RHP_SKIP_PRECOMMIT=1 skips both, for a commit made on a machine that has already answered
-# them. Neither pre-push nor prepare-commit-msg is skipped by it.
+# Pre-commit gates for the change itself: `cargo fmt --all -- --check`, then
+# `cargo clippy --all-targets -- -D warnings`.
+# CONTRACT: lints skip when this checkout is on a Windows-hosted share or the resolved target dir
+# has no entries yet (a first commit in a fresh clone must not pay a cold dependency compile);
+# formatting still runs.
+# WHY no tests: the path guard is `.githooks/pre-push`'s (`cargo test --test no_path_leaks`) and
+# the suite belongs to `scripts/verify.ps1` and `.github/workflows/`; a hook that can hang is a
+# hook that gets bypassed.
+# CONTRACT: `RHP_SKIP_PRECOMMIT=1` skips formatting and lints for that commit; neither
+# `.githooks/pre-push` nor `.githooks/prepare-commit-msg` honors it.
 
 set -eu
 
@@ -22,24 +21,22 @@ fi
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-# The shared target dir is machine-local, so it cannot live in a committed file: it arrives
-# from `git config rhp.targetDir` through .githooks/post-checkout, which writes it into a
-# git-ignored .cargo/target-dir.local.toml that .cargo/config.toml includes. Cargo reads it
-# by itself; what is read here is the same value for a different question -- is there a build
-# to lint against at all -- because a first commit in a fresh clone should not pay a full
-# compile of 194 dependencies before it is allowed to exist. The environment wins, the way it
-# does for cargo.
+# Resolve the cargo target dir only to ask whether a build exists to lint against.
+# XREF: `.githooks/post-checkout` writes `git config rhp.targetDir` into git-ignored
+# `.cargo/target-dir.local.toml`, which `.cargo/config.toml` includes; cargo reads it directly.
+# GOTCHA: `CARGO_TARGET_DIR` wins over that file, as it does for cargo; fallback is the
+# checkout's own `target/`.
 target=${CARGO_TARGET_DIR:-}
 if [ -z "$target" ] && [ -f .cargo/target-dir.local.toml ]; then
   target=$(sed -n 's/^[[:space:]]*target-dir[[:space:]]*=[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' .cargo/target-dir.local.toml | head -n 1)
 fi
 [ -n "$target" ] || target=target
 
-# A checkout on a Windows-hosted share is one cargo cannot build in: the share gives its
-# session directory no file locking and the compile dies before it reads a source file (see
-# pre-push, which moves the build onto a drive for exactly this reason). Linting is skipped
-# there rather than moved, since a hook that starts a cold build in a temp folder is the cost
-# this hook exists to avoid. Formatting still runs: it writes nothing when it passes.
+# GOTCHA: a Windows-hosted share (MINGW/MSYS/CYGWIN `uname` with a normalized root starting
+# `//`) gives cargo's session directory no file locking, and the compile dies before reading a
+# source file. `.githooks/pre-push` moves its build onto a drive for this; linting skips here
+# instead because a cold temp-dir build is the cost this hook exists to avoid. Formatting still
+# runs: `--check` writes nothing when it passes.
 on_share=0
 case "$(uname -s 2>/dev/null)" in
   MINGW*|MSYS*|CYGWIN*)

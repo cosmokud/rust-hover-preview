@@ -3,10 +3,9 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $repoRoot
 
-# Ends a running copy so the link can replace its exe -- Windows will not overwrite a
-# running binary, so the link would fail with "Access is denied" at the very end of the
-# build. Lives here rather than in `build.rs` because a build script cannot tell a final
-# binary build from `cargo test --release`, and tests must not kill the app.
+# WHY: Windows cannot replace a running exe, so the link would fail with "Access is denied"
+# at the very end of the build. Runs here, not in `build.rs`: a build script cannot tell a
+# final binary build from `cargo test --release`, and tests must not kill the app.
 function Stop-RunningApp {
     $null = & taskkill /F /IM rust-hover-preview.exe 2>$null
     if ($LASTEXITCODE -eq 0) {
@@ -45,16 +44,15 @@ $($_.Exception.Message)
 Write-Host "Using cargo-packager tool cache:"
 Write-Host $packagerToolsRoot
 
-# The `github` profile is what ships: fat LTO across the whole dependency graph rather
-# than the thin LTO the local `cargo build --release` uses, and it puts its binary in
-# `target/github` — which is where the packaging metadata looks for it.
+# `--profile github` (Cargo.toml `[profile.github]`): fat LTO; the binary lands in
+# `target/github`, where `package.metadata.packager.binaries-dir` looks. Local
+# `cargo build --release` uses thin LTO and `target/release`.
 Write-Host "Building NSIS installer..."
 
-# The packaging pipeline stays with this checkout: `binaries-dir` and `out-dir` in Cargo.toml
-# are relative to it, and the CI workflow uploads from those same places. cargo-packager
-# 0.11.8 reads them from Cargo.toml and ignores --binaries-dir/--out-dir, so a machine-local
-# shared target dir is opted out of here rather than followed. CI is unaffected: there the
-# default target dir is this same directory.
+# INVARIANT: keep the packaging pipeline in this checkout's `target/`. `binaries-dir`/`out-dir`
+# in Cargo.toml are relative to the workspace root and CI uploads from `target/packager`.
+# cargo-packager 0.11.8 ignores --binaries-dir/--out-dir, so overriding CARGO_TARGET_DIR is
+# what opts out of a machine-local shared target dir (`.cargo/config.toml` optional include).
 $env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
 Stop-RunningApp
 cargo packager --profile github --formats nsis
@@ -65,9 +63,10 @@ if ($LASTEXITCODE -ne 0) {
 $outputDir = Join-Path $repoRoot "target\packager"
 $resolvedOutputDir = [System.IO.Path]::GetFullPath($outputDir)
 
-# The portable build: the exe and the hook's DLL together, because the DLL has to sit beside the
-# executable to be loaded (`ui::preview_window::custom_preview`). One file of it, or the binary
-# alone, is a preview that silently falls back to Invisible Layered.
+# CONTRACT: portable zip = `rust-hover-preview.exe` + `custom_preview_hook.dll`. The hook
+# loader (`src/ui/preview_window/custom_preview.rs::find_hook_dll` -> `src/paths.rs::hook_dll`)
+# checks beside the exe first; without the DLL an `InProcessHook` capture falls back to
+# `InvisibleLayered` in `src/ui/preview_window/custom_preview.rs::launch_with_hook`.
 $version = (& cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages |
     Where-Object { $_.name -eq "rust-hover-preview" } |
     Select-Object -ExpandProperty version
@@ -90,10 +89,11 @@ foreach ($file in $portableFiles) {
     }
 }
 Compress-Archive -LiteralPath $portableFiles -DestinationPath $portable -CompressionLevel Optimal
-# The marker is what makes the unzipped copy keep `config.ini`, `theme`, `engines`, `webview` and
-# `libreoffice` beside itself rather than scattering them through the user's profile (see
-# `paths::data_root`). An empty file says all of it, and it has to be in the archive from the
-# start: a user who unzips last build's zip gets no marker and therefore no portable copy.
+# CONTRACT: `.portable` beside the exe makes `src/paths.rs::data_root` return
+# `<exe_dir>/rust-hover-preview` for config.ini, theme, lang, engines, webview, libreoffice,
+# cli-office, .env.local and the hook DLL folder instead of %APPDATA%/%LOCALAPPDATA%. Only its
+# existence is checked, contents ignored; it must be in every portable zip, or the unzipped
+# copy is an installed-layout app, not a portable one.
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::Open($portable, 'Update')
@@ -117,7 +117,6 @@ if (-not (Test-Path -LiteralPath $resolvedOutputDir)) {
     exit 0
 }
 
-# Look specifically for the NSIS executable
 $installers = Get-ChildItem -LiteralPath $resolvedOutputDir -File |
     Where-Object { $_.Extension -eq ".exe" }
 

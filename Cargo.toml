@@ -14,85 +14,80 @@ rust-version = "1.98.1"
 build = "build.rs"
 
 [dependencies]
-# Windows API bindings
+# Win32 bindings for the APIs the app calls directly; per-feature notes below name symbol and caller.
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
-    # `SORTCOLUMN` and `IFolderView2::GetSortColumns`, which is how a folder view is asked
-    # what it is sorted by so the pin's own previous/next buttons walk the files in the
-    # order the listing shows them (see `explorer_hook::read_view_sort`).
+    # `SORTCOLUMN` + `IFolderView2::GetSortColumns`: `src/shell/explorer_hook/view_sort.rs::read_view_sort`
+    # reads the folder view's sort; cached per folder (`remember_view_sort`/`view_sort_of`) so
+    # pin navigation (`src/ui/preview_window/pin_navigation.rs`) walks files in listing order.
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_Security",
-    # `ConvertSidToStringSidW`, which spells the SID of an account the way the Shell does: the
-    # elevated half of this app asks which account the desktop belongs to before it writes the startup
-    # entry, and a SID is the only spelling of that answer two hives can be compared by (see
-    # `app::elevation`).
+    # `ConvertSidToStringSidW`: `src/app/elevation.rs::desktop_user_sid` spells the Shell
+    # account's SID; `src/app/startup.rs` keys the per-account startup hive
+    # (`HKEY_USERS\<SID>`) by it when this process writes from another account.
     "Win32_Security_Authorization",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
-    # `GetTickCount64`, the cross-process monotonic clock the away timer and the preview
-    # stall check read so a wall-clock step cannot move them (see `app::seam::tick_millis`).
+    # `GetTickCount64`: boot-relative monotonic ms via `src/app/seam.rs::tick_millis`;
+    # read by the AFK/away timer and `preview_stall_ms` so wall-clock steps cannot move them.
     "Win32_System_SystemInformation",
-    # `CreatePipe`, which is the one way a child of this app's is handed a stream: a model's viewer
-    # is begun by hand so that its window is hidden from its first instruction, and `Command` has no
-    # `STARTUPINFO` to carry that (see `ui::preview_window::never_shown`).
+    # `CreatePipe`: `src/ui/preview_window/never_shown.rs::spawn` gives the hand-launched f3d
+    # viewer its loading-report pipe; `Command` cannot carry `STARTUPINFO`/`SW_HIDE`.
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_JobObjects",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
-    # The Task Scheduler, which is the one mechanism Windows has for starting a program at a logon
-    # **elevated**: a `Run` value is never elevated and no UAC prompt is raised for one. The task
-    # this app registers is a logon trigger with the highest run level (see `app::task`), and the
-    # service is reached through its COM object rather than through `schtasks`.
+    # Task Scheduler COM (`ITaskService`): the only Windows mechanism that starts a program
+    # elevated at logon (a `Run` value never elevates and raises no UAC prompt).
+    # `src/app/task.rs` registers a logon trigger with `HighestAvailable`, not via `schtasks`.
     "Win32_System_TaskScheduler",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_UI_Controls",
-    # `GetOpenFileNameW`, the one browse dialog the custom preview window opens: naming a
-    # program is a path, and a path is chosen rather than typed (see
-    # `ui::custom_preview_settings`).
+    # `GetOpenFileNameW`: browse dialog for a program path in
+    # `src/ui/custom_preview_settings.rs` and `src/shell/tray/commands/setters.rs`
+    # (paths are chosen rather than typed).
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
-    # `GetShortPathNameW`, which is the volume's own 8.3 spelling of a file: the `Short Path` path
-    # method hands a program that splits on spaces the name Windows keeps beside the long one (see
-    # `paths::short_path`).
+    # `GetShortPathNameW`: 8.3 spelling via `src/paths.rs::short_path`, used by
+    # `CustomPathMethod::ShortPath` (`src/config/config/custom_presets.rs`) for programs
+    # that split on spaces.
     "Win32_Storage_FileSystem",
-    # `ReadProcessMemory`/`WriteProcessMemory`, which are what reads a voidtools Everything result row:
-    # the list answers a message carrying a struct against a pointer in *its own* address space, so the
-    # struct has to be written there and the answer read back out of it (see
-    # `shell::explorer_hook::everything`). Both live in this module of the bindings, not in the memory
-    # one, which is why it is named here beside it.
+    # `ReadProcessMemory`/`WriteProcessMemory`: the shared SysListView32 reader in
+    # `src/shell/explorer_hook/list_view.rs` (used by `src/shell/explorer_hook/everything.rs` for the voidtools
+    # Everything result list and by Shell folder views) writes its message struct into
+    # the list's own address space and reads the answer back. Both live in
+    # `Win32_System_Diagnostics_Debug`, not `Win32_System_Memory`.
     "Win32_System_Diagnostics_Debug",
-    # `GetUserDefaultUILanguage` and `LCIDToLocaleName`, which are how a fresh installation
-    # finds the language the user's Windows itself speaks so that `language = system` can
-    # pick the same one where a translation of it ships (see `lang::os_ui_locale`).
+    # `GetUserDefaultUILanguage` + `LCIDToLocaleName`: `src/lang/mod.rs::os_ui_locale`
+    # resolves `language = system` to the Windows UI locale where a translation ships.
     "Win32_Globalization",
     "Win32_UI_Accessibility",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_Media_MediaFoundation",
-    # The level the sound on screen is being heard at, which is what the bubble a collapsed
-    # sound becomes draws its bars from: the mixer's own meter on this machine's output
-    # endpoint, asked as a call rather than transformed (`audio_meter`).
+    # `Win32_Media_Audio` + `Win32_Media_Audio_Endpoints`: `src/ui/preview_window/audio_meter.rs`
+    # reads this app's own sound via WASAPI process-loopback capture; fallback is
+    # `IAudioMeterInformation` peak on the default output endpoint. Drives sound-bubble bars.
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
-    # The update check, which is the one thing in this app that asks the network
-    # anything: WinHTTP rather than an HTTP crate of its own, so the connection
-    # is the machine's — its certificate store, and the proxy the user
-    # configured — and nothing is bundled for either. See `updates`.
+    # `WinHTTP`: `src/app/updates.rs` (the app's only network user) reads `version.txt` and
+    # downloads the installer through the machine's WinHTTP stack, so its certificate store
+    # and configured proxy apply and no HTTP crate is bundled.
     "Win32_Networking_WinHttp",
-    # `DwmFlush`, which is what paces the frames of a wheel zoom's travel to the display rather
-    # than to a timer: it is the one call that answers "when is the next frame", and there is no
-    # other way to ask — the compositor is the only thing that knows (see
-    # `wait_for_the_compositor`).
+    # `DwmFlush`: paces the wheel-zoom/pan tick to the compositor instead of a timer
+    # (`src/ui/preview_window/tick.rs::wait_for_the_compositor`, used by
+    # `src/ui/preview_window/event_loop.rs`); also flushes the reveal hand-off in
+    # `src/ui/preview_window/custom_preview.rs`.
     "Win32_Graphics_Dwm",
     "Foundation",
     "Data_Pdf",
@@ -102,33 +97,21 @@ windows = { version = "0.58", features = [
     "implement",
 ]}
 
-# The `implement` feature above is what lets this app be handed an interface the system
-# will call back into — the media engine's event sink is the one of those (see
-# `video_player`) — and the macro it expands to names `windows_core` by its own path, so
-# that crate has to be a dependency of this one rather than reached through `windows`.
-# Nothing is added to the graph by saying so: `windows` already depends on exactly this
-# version of it, and it is compiled either way.
+# `implement` feature: enables `#[implement]` for COM callbacks
+# (`src/readers/video_player/playback.rs::IMFMediaEngineNotify`, `src/ui/preview_window/audio_meter.rs`).
+# The macro names `windows_core` by path, so `windows-core` must be a direct dependency;
+# pinned to the exact version `windows` 0.58 already depends on, so nothing extra is
+# compiled either way.
 windows-core = "0.58"
 
-# Image handling. The decoders are named rather than defaulted, so what this app reads
-# is the list itself: the defaults carry `avif`, which is ravif and with it rav1e — an
-# AV1 *encoder*, in an app that only ever decodes one. It was never in the binary (the
-# linker had no call site to pull it in from); what it was in is the build graph, and
-# it is a crate the size of a small project to compile for every clean build. The
-# formats this crate has no reader for at all are asked of Windows instead, which is
-# what `Win32_Graphics_Imaging` above and `wic_image` are for.
-#
-# `webp` is one of those now: a still WebP is the picture the codec Windows has for it
-# draws, at the box the layout planned, and the one that moves is libwebp's (see
-# `webp-animation`), so `image-webp` — which was here for the stills alone — is out of
-# the graph and out of the binary. The WebP codec is the one of those that is a Store
-# package rather than something Windows ships, so the machine without it is answered by
-# that same libwebp instead; see `webp_image`.
-#
-# `rayon` is out for the other reason: it is what this crate's parallel `ImageBuffer`
-# iterators are behind, and nothing here iterates an image that way. What dropping it
-# also drops is the EXR decoder's own threading (`exr/rayon`), which is the whole cost
-# of it — a `.exr` preview decodes on one thread.
+# Image handling. Decoders are named explicitly (`default-features = false`): defaults pull
+# `avif` (`ravif` -> `rav1e`, a large AV1 encoder in a decode-only app, compiled for every
+# clean build), `webp` (`image-webp`, removed: stills use the Windows codec or
+# `src/readers/webp_image.rs`, animation uses libwebp) and `rayon` (parallel `ImageBuffer`
+# iteration unused here; off also drops EXR's `exr/rayon`, so `.exr` decodes on one thread).
+# Formats image cannot read go to Windows Imaging (`Win32_Graphics_Imaging`,
+# `src/readers/wic_image.rs`). The Windows WebP codec is a Store package, not shipped, so
+# a machine without it uses libwebp (`src/readers/webp_image.rs`).
 image = { version = "0.25", default-features = false, features = [
     "bmp",
     "dds",
@@ -145,109 +128,88 @@ image = { version = "0.25", default-features = false, features = [
     "tiff",
 ] }
 
-# SVG previews. Nothing here rasterizes a document: every one of them — still, gzipped
-# or animated — is drawn by the browser engine that is already on the machine, in a
-# window of its own (see `webview_preview`). What this side answers is the name gate and
-# the size the document asks to be drawn at, which is what `roxmltree` is here for: the
-# root element's own `width`, `height` and `viewBox`.
+# SVG previews. Nothing here rasterizes an SVG: still, gzipped and animated ones are drawn
+# by the WebView2 engine in a window of its own (`src/engines/webview_preview.rs`).
+# `roxmltree` is the XML parser: here for the SVG root `width`/`height`/`viewBox`
+# (`src/readers/svg_preview.rs`), also used by `src/app/task.rs`,
+# `src/engines/office_condense/` and `src/formats/metadata.rs`.
 roxmltree = "0.21"
 
-# The browser engine that is already on the machine, which draws every SVG document
-# this app previews, still or moving: nothing is rasterized on this side, so a document
-# is drawn at the size the preview is shown at by the one renderer on the machine that
-# implements the whole of SVG rather than a subset of it. Pinned to the release that
-# binds `windows` 0.58 — the version this app is on — because the two must agree on HWND
-# and the COM types around it. The loader is linked in statically
-# (`WebView2LoaderStatic.lib` is this crate's default), so the portable exe stays one
-# file.
+# WebView2 engine (`webview2-com` 0.34): draws every SVG document and WebView-hosted page
+# (`src/engines/webview_preview.rs`); nothing is rasterized on this side. Pinned to the
+# release that binds `windows` 0.58 (the app's version) so HWND/COM types agree. On MSVC
+# webview2-com-sys links `WebView2LoaderStatic.lib` statically, so the portable exe stays
+# one file.
 webview2-com = "0.34"
 
-# WebP support via Google's libwebp: what plays the picture that moves, and — where
-# Windows has no WebP codec to ask, which is what a Windows 10 machine usually is —
-# what decodes the one that does not either; see `preview_window` and `webp_image`.
+# `webp-animation` (Google libwebp): plays animated WebP in `src/ui/preview_window/animated.rs`.
 webp-animation = "0.10"
 
-# The same libwebp, bound directly, for the still decode `webp_image` does — one C
-# library in the graph rather than two, since this is the crate `webp-animation`
-# reaches its own calls through.
+# `libwebp-sys2` 0.2: libwebp bound directly for the still-WebP decode in
+# `src/readers/webp_image.rs`; same crate `webp-animation` calls through, so the graph
+# carries one libwebp C library.
 libwebp-sys2 = "0.2"
 
-# Animated GIF support. The version `image` reads its own GIFs with, so the decoder is
-# one crate in the graph rather than two: everything this app asks of `gif` — the
-# decode options, the color output, the frame records — is the same in both.
+# `gif` 0.14: animated GIF decoding, pinned to the version `image` 0.25 depends on so the
+# graph carries one `gif` crate. Decode options, color output and frame records are the
+# same API in `src/ui/preview_window/animated.rs` and `image`.
 gif = "0.14"
 
-# Animated JPEG XL. Where Windows has no JPEG XL codec — which is the usual Windows 10
-# machine — this is the one that plays a `.jxl` that moves, and it is also what the head
-# probe asks whether a `.jxl` is one picture or a sequence: the anim flag is in the
-# codestream's own image header, behind the container box, so the only reading of it is
-# through a real decoder (see `jxl_image` and `head::facts`).
-#
-# `rayon` is off deliberately. It is the crate's default and it would be the only
-# parallel dependency in this graph, for a decoder that runs on a thread of its own
-# already; nothing here decodes frames side by side (see `jxl_image::render`).
+# `jxl-oxide` 0.12.6: animated JPEG XL (`src/ui/preview_window/animated.rs::load_animated_jxl`);
+# the Windows codec is not asked for it (stills go through `src/readers/wic_image.rs`). The head
+# probe asks `src/readers/jxl_image.rs::is_animated` because the animation flag lives in the
+# codestream image header behind container boxes, readable only by a real decoder; frames
+# render through `src/readers/jxl_image.rs::compose`. `default-features = false` keeps
+# `rayon` off deliberately: it is the crate default and would be the graph's only parallel
+# dependency; nothing here decodes frames side by side.
 jxl-oxide = { version = "0.12.6", default-features = false }
 
-# For async operations
+# `once_cell::sync::Lazy` for lazy global tables/caches across the crate (not async).
 once_cell = "1.19"
 
-# Reading the language files. They are JSON that a user may edit by hand, and a hand-edited
-# file deserves an answer that names the line and column it went wrong on rather than the
-# app's own guess at what the braces meant — `serde_json` is already in the graph through
-# syntect, so naming it here adds nothing to the build that was not compiled already (see
-# `lang`). The build script reads the same crate to list every key `lang/en-US.json`
-# carries, which is what makes `tr!("…")` answer for a key that is not there at compile
-# time rather than at the first hover that reads it.
+# Reading `lang/*.json`: `serde_json` reports malformed hand-edited JSON with line/column,
+# and is already in the graph through syntect. `build.rs::bake_languages` reads
+# `lang/en-US.json` with it to generate `KEYS`, so `tr!`/`trf!` reject unknown keys at
+# compile time (`src/lang/mod.rs`).
 serde_json = "1"
 
-# For configuration storage
+# `configparser` reads/writes INI (`config.ini`, list files, custom presets);
+# `directories` resolves Windows known folders (`BaseDirs`).
 configparser = "1.0"
 directories = "6.0"
 
-# WOFF2 support for font previews: a webfont's tables are one Brotli stream, and this is
-# what opens it to read the two tables a specimen is described by — the character map a
-# sample line is checked against and the name the preview is titled with (see
-# `font_preview`). Decompression only: the C++ woff2 library would be in the graph for
-# compression, and for the glyf/loca reconstruction a font needs to be *drawn*, which is
-# the browser's business here — this app rasterizes no font either.
+# `brotli-decompressor`: a WOFF2 font's tables are one Brotli stream;
+# `src/readers/font_preview/font_tables.rs` opens it to read only `cmap` (character map a
+# sample line is checked against) and `name` (preview title). Decompression only: no C++
+# woff2 library and no font rasterizer here (the browser draws the specimen).
 brotli-decompressor = "5"
 
-# Syntax highlighting for text and code previews (TextMate grammars and themes)
+# Syntax highlighting for text/code previews (TextMate grammars and themes) in `src/text/text_preview/document.rs`.
 syntect = "5.3.0"
 
-# Syntax definitions syntect does not bundle, curated by the bat project
+# Extra TextMate syntax definitions syntect does not bundle (`two_face::syntax::extra_no_newlines`, bat project); `syntect-onig` matches syntect's Oniguruma parser.
 two-face = { version = "0.4.3", default-features = false, features = ["syntect-onig"] }
 
-# CommonMark parsing for the rendered Markdown preview mode
+# CommonMark parsing for rendered Markdown previews (`src/text/text_preview/markdown.rs`; event stream only, `default-features = false`).
 pulldown-cmark = { version = "0.10.0", default-features = false }
 
-# What a file's own bytes say it is, asked before a file is handed to one of the engines
-# this app drives: a `.docx` whose content is an MP4 is played by FFmpeg rather than
-# offered to Word or LibreOffice, and a `.cdr` that is really a picture is previewed as
-# one (see `content_type`). The common formats are this crate's — a small table of the
-# signatures every tool agrees on — and the formats it does not carry but FFmpeg and
-# LibreOffice do (a transport stream, an MXF, a raw H.264 stream, the PostScript a drawing
-# is) are this app's own, in the shape the rest of it already asks signatures in.
-#
-# The default features are off, which is what keeps `cfb`, `uuid` and `fnv` out of the
-# graph: they are there for reading an OLE compound file to tell a `.doc` from an `.xls`,
-# and a box of that kind is not a kind this module answers with — what every `.doc`,
-# `.xls` and `.ppt` is, is decided by its name, and by the container probe the Office tier
-# already asks before it starts anything. Nothing else changes: measured against the same
-# files, the answers are the same with the feature on and off.
+# Content type by bytes (`src/formats/content_type.rs`): `infer::get` supplies common
+# signatures first; `src/formats/content_type/signatures.rs` (SIGNATURES) adds formats
+# infer lacks (transport stream, MXF, raw H.264, PostScript, ...). A `.docx` holding MP4
+# plays as video; a `.cdr` holding PNG previews as a picture.
+# `default-features = false, features = ["alloc"]` drops infer's `std`/`cfb` feature: the
+# OLE compound-file reader is unused because `.doc`/`.xls`/`.ppt` are decided by name plus
+# the Office container probe (`src/engines/office_condense/`).
 infer = { version = "0.22", default-features = false, features = ["alloc"] }
 
-# Archive listings and project containers. A listing decompresses nothing, which is
-# what a listing needs, and the 7z codecs stay off for it; a project container is
-# read for the one picture it holds of the whole document, so the zip crate is given
-# deflate — and `deflate-flate2` rather than `deflate`, which is the feature that
-# names both of the deflate implementations behind it, one a compressor this app
-# never calls and the other a second deflate in the graph. What is left is `flate2`,
-# already a dependency of this app for the tarball side of a listing, so nothing is
-# added to the graph by reading a container. RAR has no settled pure-Rust reader —
-# the one that exists pulls in GPL-3.0 code and needs a newer rustc — so the official
-# UnRAR sources are compiled in by unrar_sys instead; see the UnRAR licence note in
-# README.
+# Archive listings (`src/readers/archive_listing.rs`) and project containers
+# (`src/readers/project_image.rs`): listings never inflate members, so 7z codecs stay off
+# (`sevenz-rust2` `default-features = false`). Project containers need inflate for the
+# flattened picture they hold, so `zip` enables only `deflate-flate2` (deflate through the
+# existing `flate2`, already used for tar.gz listings); zip's default `deflate` feature
+# would also add `deflate-zopfli` and a zlib-rs backend. RAR: no settled pure-Rust reader
+# (existing one is GPL-3.0 and needs newer rustc), so bundled official UnRAR via
+# `unrar`/`unrar_sys`; licence: `LICENSES/LicenseRef-UnRAR.txt`, `THIRD-PARTY.md`.
 zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
 sevenz-rust2 = { version = "0.20", default-features = false }
 unrar = "0.5"
@@ -259,31 +221,27 @@ winres = "0.1"
 serde_json = "1"
 
 [dev-dependencies]
-# The app only ever reads a 7z, so the encoder is a test-only feature of a crate
-# it already depends on: the archive tests build their own fixtures.
+# Test-only encoder features (`compress`, `util`): archive tests build their own 7z
+# fixtures (`src/text/archive_preview/tests.rs`); the app only reads 7z.
 sevenz-rust2 = { version = "0.20", features = ["compress", "util"] }
 
-# The Brotli *compressor*, for the same reason: the woff2 parser tests build the stream
-# they read back rather than checking a binary fixture into the tree.
+# Test-only Brotli compressor: font preview tests build the WOFF2 stream they read back
+# (`src/readers/font_preview/tests.rs`), no binary fixture in the tree.
 brotli = "8"
 
-# Clippy's default set is denied by the manifest rather than by a flag on one command line,
-# so the gate travels with the package: a bare `cargo clippy`, the pre-commit hook,
-# `scripts/verify.ps1` and the workflows all read this table instead of each remembering
-# `-D warnings`. Rustc's own warnings are left to that flag, which the script and the
-# workflows pass; denying them here as well would make a plain `cargo build` fail on what
-# the CI already reports, without catching anything it does not.
+# `[lints.clippy] all = "deny"` gates every `cargo clippy` (bare run,
+# `.githooks/pre-commit`, `scripts/verify.ps1`, `.github/workflows/manual-ci.yml`) without
+# relying on `-D warnings`. Rustc warnings stay behind the tools' `-D warnings`; denying
+# them here would also fail a plain `cargo build`.
 [lints.clippy]
 all = "deny"
 
-# What this app is built out of is mostly other people's code — the Windows bindings,
-# the syntax highlighter, the archive readers, the browser bindings — and what a change
-# to it costs is mostly those crates and the link at the end. These two settings are what
-# keeps that loop short: a dependency is compiled without debug information, which
-# nothing steps through anyway, and the release link is thin LTO rather than
-# whole-program, which is a few seconds of link instead of most of a minute.
+# WHY: build/link cost is dominated by dependencies. `[profile.dev.package."*"] debug = false`
+# compiles dependencies without debuginfo (nothing steps through them), and
+# `[profile.release] lto = "thin"` links faster than whole-program fat LTO, keeping the
+# edit-build-test loop short.
 [profile.dev]
-# Line tables and nothing more, so a backtrace still names a file and a line.
+# `debug = 1`: line tables only, so backtraces still name file and line.
 debug = 1
 
 [profile.dev.package."*"]
@@ -291,29 +249,23 @@ debug = false
 
 [profile.release]
 opt-level = 3
-# Optimization across codegen units rather than as one program: a couple of percent of
-# run time at the very most, in exchange for most of the minute a fat-LTO link takes.
+# `lto = "thin"`: cross-codegen-unit optimization at a fraction of fat LTO's link time.
 lto = "thin"
 strip = true
 
-# What the release artifacts are built with, and the only thing that uses it: the
-# GitHub workflows and `build-installers.ps1` package with `--profile github`, while
-# `cargo build --release` keeps the profile above, so the edit-build-test loop is still
-# a short one. What ships is optimized as one program: fat LTO merges every dependency's
-# bitcode into one module, runs its passes over the whole of that, and only then splits
-# it back into codegen units for the backend — so sixteen units here cost nothing at run
-# time and buy back the parallel codegen of this crate on the runner, where one unit
-# serializes three hundred files both before the merge and after it. The ISA comes from
-# `.cargo/config.toml`, which asks for the x86-64-v2 level: nothing here narrows it, and
-# nothing here may widen it past a machine the OS itself runs on.
+# `--profile github` is what release artifacts ship with (`build-installers.ps1` runs
+# `cargo packager --profile github`; local `cargo build --release` keeps `[profile.release]`
+# so the inner loop stays short). Fat LTO merges all dependency bitcode into one module,
+# optimizes, then splits into 16 codegen units for parallel backend codegen (1 unit would
+# serialize this crate's codegen). ISA comes from `.cargo/config.toml` (`target-cpu=x86-64-v2`);
+# do not narrow it, and do not widen past a machine Windows 11 itself supports.
 [profile.github]
 inherits = "release"
 lto = "fat"
 codegen-units = 16
 
-# The build scripts and proc macros, which run on the runner and ship nowhere: `winres`
-# and the `cc` builds beside it (libwebp, Oniguruma) finish sooner above the zero a build
-# dependency is otherwise given.
+# Build scripts and proc macros (run on the runner, never shipped): `winres` and the `cc`
+# builds (libwebp, Oniguruma via `onig_sys`) compile faster above the default opt-level 0.
 [profile.github.build-override]
 opt-level = 1
 
@@ -326,16 +278,16 @@ license-file = "LICENSE"
 icons = ["assets/icon.ico"]
 formats = ["nsis"]
 out-dir = "target/packager"
-# Where the `github` profile puts the binary it builds, which is the one an installer
-# carries: see the profile's own note above for why the packaged app is not the one
-# `cargo build --release` leaves in `target/release`.
+# Where `--profile github` puts the binary (`target/github`), which the installer
+# packages; see `[profile.github]` above for why this is not `target/release`.
 binaries-dir = "target/github"
 before-packaging-command = "cargo build --profile github"
-# The in-process hook's DLL, which a launch loads from beside the exe
-# (`ui::preview_window::custom_preview`), and whose absence is what a machine falls back to
-# Invisible Layered for. It cannot travel in `binaries` below — that list is executables, and
-# names what it carries `<stem>.exe` — so it is a resource, under the name the launch looks for.
-# The build command above makes it: the crate is a default member.
+# In-process hook DLL (`custom_preview_hook.dll`): loaded beside the exe by
+# `src/ui/preview_window/custom_preview.rs::find_hook_dll` -> `src/paths.rs::hook_dll`;
+# a missing DLL makes an `InProcessHook` capture fall back to `InvisibleLayered`. Not a
+# `binaries` entry (that list is executables, installed as `<stem>.exe`), so it is a
+# resource under the name the loader looks for; `before-packaging-command` above builds
+# it (`crates/custom-preview-hook` is a default workspace member producing the cdylib).
 resources = ["target/github/custom_preview_hook.dll"]
 
 [[package.metadata.packager.binaries]]

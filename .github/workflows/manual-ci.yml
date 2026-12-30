@@ -1,13 +1,12 @@
 name: Manual CI
 
-# What CONTRIBUTING asks for before a push, run on demand rather than on every commit: the
-# tree is formatted, lint-free and passing its tests, or the run is answered with a failure
-# and the log that says what failed. It only checks — no formatting commit, no push, no
-# release — and it is given no permission beyond reading the repository, so there is nothing
-# else it could do.
+# CONTRACT: manual, read-only mirror of the checks CONTRIBUTING.md and
+# .github/pull_request_template.md ask for. ORDER: `no_path_leaks` (own step) -> `cargo fmt
+# --all -- --check` -> `cargo clippy --all-targets -- -D warnings` -> `cargo test`; the first
+# failing step ends the run with its own log. No formatting commit, push or release:
+# `permissions: contents: read` only.
 #
-# It runs when it is started by hand from the Actions tab, against whichever branch or commit
-# is chosen there, and never on its own.
+# Trigger is `workflow_dispatch` only (Actions tab, ref chosen by hand); never automatic.
 
 on:
   workflow_dispatch:
@@ -21,19 +20,19 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      # SECURITY: pinned to the commit the tag it is written against pointed at, the
-      # way both deploy workflows pin theirs.
+      # INVARIANT: full commit SHA pin (the commit `v7` points at), same policy as the deploy
+      # workflows: tags are publisher-movable.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The guard reads the history of this branch, not only its tree: a path in a commit
-          # message reaches every clone the way a path in a fixture does, and the default
-          # checkout is one commit deep, which leaves it nothing to read.
+          # WHY: `tests/no_path_leaks.rs::no_commit_message_names_an_account_directory` scans
+          # `git log HEAD`; the default depth-1 checkout leaves only the tip commit. A path in a
+          # commit message reaches every clone like a path in a fixture.
           fetch-depth: 0
 
-      # The release `rust-toolchain.toml` names, asked for by name so the version a run
-      # formats and lints with is the one in its log rather than whichever stable the
-      # runner image happens to carry that week.
+      # CONTRACT: `toolchain` must equal `rust-toolchain.toml::toolchain.channel` and
+      # `Cargo.toml::package.rust-version` (bump all three together). Named explicitly rather
+      # than `stable` so fmt/clippy use a fixed version, not the runner image's current stable.
       - name: Install Rust (MSVC)
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
@@ -42,8 +41,8 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 (2.9.2)
 
-      # Named on its own so a path written into a fixture is a line in the log under its own
-      # name, and not one more failure buried in the test list below.
+      # WHY its own step: the path-leak gate gets its own log section before the suite instead
+      # of being buried among the test list's failures.
       - name: Path leaks
         run: cargo test --test no_path_leaks
 

@@ -1,20 +1,22 @@
 #!/bin/sh
-# A path in a commit message reaches every clone the way a path in a fixture does,
-# and the message becomes a commit before any workflow exists to look at it. This is
-# the only check that stands between the two.
-#
-# git does not let --no-verify past this hook. Verified on 2.50.0: a commit-msg hook
-# is suppressed by it and this one is not, which is the whole reason for choosing it.
-#
-# $1 is the file holding the message being written. It runs before the editor opens,
-# so a message typed by hand walks straight past here and is caught by the Rust test
-# instead, which reads committed history rather than the file in front of it.
+# Pre-commit path-leak guard for the commit message file being written.
+# WHY: a profile-root path in a commit message is permanent in every clone, and the message
+# becomes a commit before CI can see it; this hook stops the commit at creation.
+# GOTCHA: `--no-verify` skips `pre-commit`/`commit-msg` hooks but not `prepare-commit-msg`
+# (verified on git 2.50.0), which is why this is not a `commit-msg` hook.
+# CONTRACT: `$1` is the message file. Git runs this before the editor opens, so an editor-typed
+# message bypasses this hook and is caught by
+# `tests/no_path_leaks.rs::no_commit_message_names_an_account_directory` via
+# `.githooks/pre-push` and CI, which read committed history (`git log HEAD`).
 
 set -eu
 
-# Each shape is two quoted halves that the shell joins, so that this file does not
-# match the guard that reads it: a pattern written whole is a literal string, and a
-# literal string written whole is found in the very line that writes it.
+# CONTRACT: `SHAPES` is a grep ERE of the four leak shapes from `tests/no_path_leaks.rs::shapes`
+# (Windows users directory after a drive colon in both separator spellings, Linux and macOS
+# home roots).
+# GOTCHA: each shape is split into two adjacent quoted halves so the shell concatenates the
+# regex while this published file never contains a complete shape literal; the Rust guard
+# `tests/no_path_leaks.rs::check` scans published files for those shapes.
 SHAPES=$(printf '%s\n' \
   '[:\\/]Users''[:\\/]' \
   ':/Us''ers/' \
