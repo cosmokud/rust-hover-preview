@@ -1,31 +1,26 @@
-//! The chrome a pinned preview wears: the caption above its media, and the round bubble it
-//! collapses into.
+//! Hand-drawn chrome shared by pinned previews and hover previews: caption strips, transport bars,
+//! collapse bubble and tooltips, right-click menu, find-bar card, playlist band, info panel, text
+//! caret/read-only pill, Lucide caption icons, and the primitives they all paint from.
 //!
-//! Both are painted into a surface of their own and copied onto the frame's, which is what
-//! keeps the drawing of them out of the file that holds the preview window and its media: a
-//! caption is a bar, a title and a row of glyphs, and a bubble is a circle — none of it knows
-//! what a file is.
+//! UNIT: painted pixels are BGRA. Layered/shadow surfaces write premultiplied alpha
+//! (`primitives::put`), the form `UpdateLayeredWindow` with `AC_SRC_ALPHA` composites
+//! (`src/ui/preview_window/pixels.rs::compose_preview_row`). GOTCHA: GDI writes colour but no
+//! alpha byte; every GDI-painted strip seals alpha to 255 after drawing (caption, info_panel,
+//! find_bar, transport), and `caption::paint_hover_chrome` remultiplies all four channels by
+//! `opacity / 255`.
 //!
-//! The colors are the text preview's own theme rather than a palette of this app's (see
-//! [`ChromePalette`]): a preview is a page of text, a picture, a card or a video, and the
-//! chrome around one belongs to the same app whichever it turned out to be.
+//! Submodules: `transport` (pinned transport strips, volume/FPS popups, card control glyphs),
+//! `caption` (pinned caption, hover chrome bar, single-line info panel, button glyphs/text layout),
+//! `bubble` (tooltip panel, collapse bubble, failure mark), `menu` (right-click popup),
+//! `find_bar` (find card over a pinned page), `info_panel` (columns info panel layout/paint,
+//! single-line text lines, selection wash), `playlist` (band under a pinned sound's card),
+//! `page_marks` (caret and
+//! Read-only pill), `lucide` (Lucide path icons), `primitives` (palette, pixel ops, shapes, text
+//! measuring, DpiScale).
 //!
-//! Everything written here is written *premultiplied* — the color a pixel carries is its own
-//! color times its coverage — which is the form the layered surface is in and the form
-//! `UpdateLayeredWindow` with `AC_SRC_ALPHA` reads (see `compose_preview_row`). The one
-//! exception is GDI, which knows nothing of an alpha channel: what it draws leaves the alpha
-//! byte at zero, so a caption is closed by handing every pixel its coverage back.
-//!
-//! The chrome lives in nine files below: `transport` for the bar a playing file is driven and
-//! drawn from, `caption` for the strip above it, `bubble` for the two panels that float over
-//! the media rather than standing in it, `menu` for the panel a card's right-click opens,
-//! `find_bar` for the card a page's find bar floats in, `playlist` for the band a pinned sound's
-//! card grows under it, `page_marks` for the two marks a page of
-//! text wears — the caret over its text and the **Read only** pill on its caption — `lucide` for
-//! the Lucide icons on the caption's buttons, and `primitives` for the palette and the shapes,
-//! marks and text runs the other eight are drawn from. What is left in this file is the way in:
-//! every name the rest of the tree reaches as `pin_chrome::`, and the imports the tests beside it
-//! read the five through.
+//! The `pub(crate) use` re-exports below are the crate-facing `pin_chrome::` surface; the
+//! `#[cfg(test)]` imports feed `tests.rs` and
+//! `src/text/pin_chrome/tests/{bubble,caption,find_bar,menu,playlist,transport}.rs`.
 
 mod bubble;
 mod caption;

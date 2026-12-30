@@ -3,9 +3,8 @@ use crate::readers::archive_listing::listing_for;
 use std::fs;
 use std::io::Write;
 
-/// A row says which of the entries behind it cannot be read without a password, and a
-/// folder row does not: the container's own headers are encrypted or they are not, which
-/// is the listing's line rather than a row of the tree.
+/// Row `encrypted` marks only file entries with `ArchiveEntry::encrypted`; folder rows stay
+/// false (container-level encryption is `Listing::encrypted_headers`, not a row property).
 #[test]
 fn a_row_says_when_its_entry_needs_a_password() {
     use crate::readers::archive_listing::ArchiveEntry;
@@ -39,10 +38,9 @@ fn a_row_says_when_its_entry_needs_a_password() {
     );
 }
 
-/// Where one test's fixtures and the pictures of them are written. The
-/// scratchpad the session hands out, so a render can be looked at rather
-/// than only asserted; the label keeps tests that build the same shapes from
-/// writing over each other's files.
+/// Per-test scratch dir for fixtures and rendered PNGs: `COMMANDCODE_SCRATCHPAD` if set, else
+/// the temp dir, joined with `archive-preview/<label>`; the label keeps tests building
+/// same-shaped fixtures from overwriting each other's files.
 fn scratch(label: &str) -> std::path::PathBuf {
     let root = std::env::var_os("COMMANDCODE_SCRATCHPAD")
         .map(std::path::PathBuf::from)
@@ -102,9 +100,9 @@ fn append_tar<W: Write>(builder: &mut tar::Builder<W>, entries: &[(&str, usize)]
     }
 }
 
-/// A zip with the shapes the tree has to survive: implicit folders, an
-/// explicit one, a chain of single-child folders, numbers to order, a name
-/// from outside ASCII, and a long name to cut.
+/// Zip fixture covering tree shapes: explicit `docs/`, implicit folders, single-child chain
+/// (`docs/deep/a/b/c`), numeric names (`report2`/`report10`), non-ASCII (`музыка/трек.mp3`), a
+/// long name to cut, and multiple file types for icon selection.
 fn bundle(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("bundle.zip");
     write_zip(
@@ -214,7 +212,7 @@ fn reads_tar_with_and_without_a_gzip_around_it() {
 
         assert_eq!(listing.entries.len(), 3, "{name}");
         assert_eq!(listing.total_size, 128 + 256 + 512, "{name}");
-        // A tar states no packed size per member.
+        // Tar has no per-member packed size -> `Listing::packed_total` is `None`.
         assert_eq!(listing.packed_total, None, "{name}");
 
         render_fixture(&dir, name, &path, TextTheme::Light, 1_920);
@@ -256,10 +254,10 @@ fn refuses_a_file_that_is_not_an_archive() {
     assert!(listing_for(&path, None).is_none());
 }
 
-/// The whole point of the reader: an archive whose members are packed with
-/// something this build cannot unpack still lists, because a listing reads
-/// the table and not the members. The fixture's two method fields are
-/// rewritten to a method no one implements after the zip is written.
+/// Reader reads tables only: a zip whose members use an unsupported compression method (`6` =
+/// implode) still lists. Fixture writes a normal zip, then patches every local-header and
+/// central-directory compression-method field to 6; listing must succeed with both entries
+/// intact.
 #[test]
 fn lists_an_archive_it_could_not_unpack() {
     use std::io::{Read, Seek, SeekFrom};
@@ -279,14 +277,16 @@ fn lists_an_archive_it_could_not_unpack() {
     assert_eq!(bytes.len() as u64, length);
 
     let mut patched = 0usize;
-    // The local header states its method at byte 8 of the record and the
-    // central directory at byte 10; the end-of-directory record is left
-    // alone, because its fields mean something else.
+    // Zip record offsets: local header compression method at +8 (sig 4 + version-needed 2 +
+    // flags 2); central directory method at +10 (sig 4 + version-made-by 2 + version-needed 2 +
+    // flags 2). Only `PK\x03\x04` and `PK\x01\x02` signatures are matched, so the
+    // end-of-directory record (`PK\x05\x06`) is untouched.
     for (signature, offset) in [(b"PK\x03\x04", 8usize), (b"PK\x01\x02", 10usize)] {
         let mut at = 0usize;
         while at + 4 <= bytes.len() {
             if &bytes[at..at + 4] == signature {
-                // implode: a method the zip crate has no reader for
+                // 6 = implode, a method the zip crate cannot decompress; listing reads the
+                // table only, so it still succeeds.
                 bytes[at + offset] = 6;
                 bytes[at + offset + 1] = 0;
                 patched += 1;
@@ -390,18 +390,19 @@ fn cuts_a_name_to_the_room_it_has() {
     );
     assert_eq!(cut_to_width(&style, "report.pdf", 0, 7, 1.0), "");
 
-    // A Chinese name is cut where its own glyphs run out rather than where a count of Latin ones
-    // would have put the cut: the face has none of them, and each is drawn about twice as wide.
+    // CJK glyphs have no Consolas cells: fallback advances are about twice one Latin advance, so
+    // `text_width` must measure them rather than count characters.
     assert!(
         measure("漢字") > 2 * 7,
         "two Chinese glyphs are wider than two cells of the face's own advance"
     );
 }
 
-/// **An archive is full of names a fixed-pitch face has no glyph for.** A Chinese mod's entries are
-/// `漢字資料/Sample01.dds`, and the tree places each row against the size column beside it. A name
-/// counted at one advance a character was a name measured narrower than it is drawn, so its ink ran
-/// under the size column and the end of it was cut away by the box it was clipped to.
+/// Regression: CJK entry names (`漢字Kanji.dds`, `漢字Sample file.dds`, `简体中文测试文本.txt`)
+/// must be laid out with fallback glyph advances, not one advance per char (which measured them
+/// too narrow, ran ink under the size column, and let the clip box eat the tail). Asserts runs do
+/// not overlap, no run ends past `page.width`, and each non-ASCII name run is wider than
+/// `chars().count() * body advance` (at least 3 such rows drawn).
 #[test]
 fn a_name_the_face_has_no_glyph_for_is_laid_out_as_wide_as_it_is_drawn() {
     let dir = scratch("cjk-names");
@@ -435,8 +436,8 @@ fn a_name_the_face_has_no_glyph_for_is_laid_out_as_wide_as_it_is_drawn() {
         let _ = windows::Win32::Graphics::Gdi::DeleteDC(dc);
     }
 
-    // Every row's runs stand one after another and none of them is drawn past the page: what a name
-    // counted too narrow did was run under the size column and lose its own tail to the box.
+    // Runs are contiguous (no overlap into prior ink) and stay within page width; counting chars
+    // instead of measuring fallback advances violated both.
     let mut cjk_rows = 0;
     for line in &rows {
         for pair in line.runs.windows(2) {
@@ -477,8 +478,8 @@ fn a_name_the_face_has_no_glyph_for_is_laid_out_as_wide_as_it_is_drawn() {
     );
 }
 
-/// The pictures this test writes are the design under review: a page per
-/// archive shape, in both themes, and a narrow box to cut names in.
+/// Renders review PNGs under scratch `pages/`: bundle Light/Dark, bundle at 420px cap (name
+/// cutting), empty zip, and a 140-entry archive (note count).
 #[test]
 fn draws_the_pages() {
     let dir = scratch("pages");
@@ -492,7 +493,7 @@ fn draws_the_pages() {
     write_zip(&empty, &[]);
     render_fixture(&dir, "empty-light", &empty, TextTheme::Light, 1_920);
 
-    // More rows than a page draws, so the count of what is left is exercised.
+    // 140 files + 7 folders = 147 rows > `MAX_ROWS` (100) and page capacity, exercising note text.
     let many = dir.join("many.zip");
     let entries: Vec<(String, usize)> = (0..140)
         .map(|index| {
@@ -510,9 +511,8 @@ fn draws_the_pages() {
     render_fixture(&dir, "many-dark", &many, TextTheme::Dark, 1_920);
 }
 
-/// The rows past a hover's hundred are still rows: the card a hover shows is capped at
-/// `MAX_ROWS`, and the text a pinned archive is worked in holds every entry the listing
-/// read (see `listing_text`).
+/// Hover `Tree::rows` caps at `MAX_ROWS` (100); `Tree::every_row` (pin text via `listing_text`)
+/// returns all 150 entries.
 #[test]
 fn every_row_holds_what_a_hover_cuts_off() {
     use crate::readers::archive_listing::ArchiveEntry;
@@ -541,9 +541,11 @@ fn every_row_holds_what_a_hover_cuts_off() {
     );
 }
 
-/// The listing as text is the header and every row the painted page shows — each row's
-/// icon glyph, indent, name and size — so a pinned archive can be selected, copied and
-/// searched exactly as it is read on screen, glyphs kept.
+/// `listing_text` output: header line, blank separator, then every row sorted folders-first
+/// (indent, glyph if `icon_face()` is `Some`, name, file size). A pinned archive registers this
+/// via `src/ui/preview_window/load.rs::load_archive_preview` ->
+/// `src/text/text_preview/document.rs::register_listing_text` as a text document for
+/// selection/copy/find.
 #[test]
 fn the_listing_as_text_is_the_header_and_its_rows() {
     let dir = scratch("listing-text");
@@ -557,8 +559,8 @@ fn the_listing_as_text_is_the_header_and_its_rows() {
         ],
     );
 
-    // A row's glyph stands in front of its name, the header's before the archive's name,
-    // where the machine has an icon face to draw them in — the painted page's condition.
+    // Glyph placement mirrors the painted page: row glyph before name, archive glyph before
+    // header text, only when `icon_face()` is `Some`.
     let glyph = |c: char| {
         if icon_face().is_some() {
             format!("{c}  ")

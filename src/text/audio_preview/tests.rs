@@ -35,11 +35,8 @@ fn card() -> Card {
     }
 }
 
-/// The same card as a pinned window shows it: the four controls it carries, and the state
-/// they are drawn from. Nothing is hovered or held, because what a test is about is where the
-/// buttons are rather than how a lit one looks. The window buttons are up, because a test
-/// painting a card is a card a hand is near — the buttons themselves, where the card's
-/// own top rows begin.
+/// Pinned card fixture: hover card plus `CardChrome` controls (`detached`/`playing` false,
+/// `volume: 40`, `hovered`/`pressed: None`, `window_buttons`/`always_on_top` true).
 fn pinned() -> Card {
     Card {
         controls: Some(CardChrome {
@@ -55,17 +52,15 @@ fn pinned() -> Card {
     }
 }
 
-/// The name of a card too narrow for it is scrolled rather than cut short: the page is
-/// built at the box the layout settled on, so the test's card is the one a card of a
-/// measured box is built from, with the offset a tick would have reached.
+/// Page for `card` at box width `width` with `name_offset = offset` and test `options()`;
+/// name runs are clipped to their box and scrolled via `origin`
+/// (see `src/text/audio_preview/page.rs::build_page`).
 fn scrolled(card: &Card, width: u32, offset: i32) -> Page {
     scrolled_at(card, width, offset, options())
 }
 
-/// The same page at another font size, which is what a card is built with at a share
-/// other than the 10% anchor: the font the share names (see `audio_font_scale_percent`
-/// in the preview window's dimensions), so that the boxes a card carries at that share
-/// are the boxes the question is about.
+/// `scrolled` with explicit `AudioPreviewOptions` (e.g. another share's `font_scale_percent`;
+/// XREF: `src/ui/preview_window/dimensions.rs::audio_font_scale_percent`).
 fn scrolled_at(card: &Card, width: u32, offset: i32, options: AudioPreviewOptions) -> Page {
     let dc = unsafe { CreateCompatibleDC(None) };
     let metrics = TextMetrics::new(dc, 96, options.font_scale_percent).expect("metrics");
@@ -89,10 +84,8 @@ fn options() -> AudioPreviewOptions {
     }
 }
 
-/// The same options at another font size, which is what a card is
-/// built with at a share other than the 10% anchor: the font the
-/// share names (see `audio_font_scale_percent` in the preview window's
-/// dimensions).
+/// `options()` with `font_scale_percent` overridden (share font;
+/// XREF: `src/ui/preview_window/dimensions.rs::audio_font_scale_percent`).
 fn options_at(font_scale_percent: u32) -> AudioPreviewOptions {
     AudioPreviewOptions {
         theme: TextTheme::Dark,
@@ -101,10 +94,8 @@ fn options_at(font_scale_percent: u32) -> AudioPreviewOptions {
     }
 }
 
-/// The narrowest card worth drawing at the options the tests build: the
-/// width floor the card is laid out at, counted the way `build_page`
-/// counts it — the bar's own advances, plus the margin the card stands
-/// inside on both sides.
+/// `build_page` width floor at test options: `BODY_LEVEL` advance * `MIN_CONTENT_ADVANCES`
+/// + `padding` * 2 (see `src/text/audio_preview/page.rs::build_page`).
 fn narrowest_card() -> u32 {
     let dc = unsafe { CreateCompatibleDC(None) };
     let metrics = TextMetrics::new(dc, 96, options().font_scale_percent).expect("metrics");
@@ -116,17 +107,14 @@ fn narrowest_card() -> u32 {
     narrowest
 }
 
-/// The card measured at the room the default share of a 3440x1440 display
-/// gives it at 96 DPI — the room a name-scroll test needs, because the name
-/// the tests below draw is one this room has no room for: the name is the
-/// thing that gives way, not the room that grows to fit it (see
-/// `audio_box_room`).
+/// Measures `card` in the default 10% share room of a 3440x1440 work area at 96 DPI
+/// (374x144; XREF: `src/ui/preview_window/dimensions.rs::audio_box_room`).
 fn measured_at_the_default_share(card: &Card) -> (u32, u32) {
     measure(card, 374, 144, 96, options()).expect("a measured card")
 }
 
-/// The card is a page like any other painted preview's: measured before the window is
-/// placed, drawn into the box the layout settled on, and opaque everywhere.
+/// `measure` bounds the card before placement and `render` fills the same box; every pixel is
+/// opaque (alpha 255).
 #[test]
 fn draws_the_card_a_sound_is_previewed_as() {
     let (width, height) = measure(&card(), 4096, 2160, 96, options()).expect("a measured card");
@@ -148,9 +136,8 @@ fn draws_the_card_a_sound_is_previewed_as() {
     );
 }
 
-/// A card's mark is a dot with the beat's ripples around it: the dot small, still and centred,
-/// the ripples a shape that stands out with the bass and comes back in as it drops, and a card
-/// at rest carrying the dot and no ripple at all (see `Card::beat` and `Mark`).
+/// `Card::beat` drives `page::Mark`: ripple ring radii scale with beat, all ripples collapse
+/// below the dot at beat 0, and the dot stays fixed (`radius = reach * MARK_DOT_SHARE`).
 #[test]
 fn a_beat_draws_ripples_around_the_mark() {
     let (width, height) = measured_at_the_default_share(&card());
@@ -165,7 +152,7 @@ fn a_beat_draws_ripples_around_the_mark() {
     let half = render(&quiet, width, height, 96, options()).expect("a painted card");
     let whisper = render(&quietest, width, height, 96, options()).expect("a painted card");
 
-    // The mark as the beat reads it: the dot, and the ripples at their own widest.
+    // Mark sampled at beat=1.0: dot + widest ripples.
     let page = scrolled(&loud, width, 0);
     let mark = page.mark.expect("a card is drawn with a mark");
     let header_bottom = (page.header_top + page.header_height) as usize;
@@ -183,11 +170,10 @@ fn a_beat_draws_ripples_around_the_mark() {
             painted.0[index + 3],
         ]
     };
-    // The page's own color, read where no mark of any card stands.
+    // Page color sampled at bottom-right corner, outside the mark's room.
     let page_color = ink(&resting, (width as usize - 1, height as usize - 1));
 
-    // The mark's own room on the page: the header line, left of where the name begins — the one
-    // place the mark and its ripples are drawn, and the room they must never leave.
+    // Mark's room: header rows, x < name_left; ripple assertion also caps y < rule_top.
     let name_left = page.header[0].x as usize;
     let marked = |painted: &(Vec<u8>, u32, u32)| -> Vec<(usize, usize)> {
         (page.header_top as usize..header_bottom)
@@ -195,7 +181,7 @@ fn a_beat_draws_ripples_around_the_mark() {
             .filter(|&point| ink(painted, point) != page_color)
             .collect()
     };
-    // Every pixel of the card a beat has changed, which is the whole of what the beat draws.
+    // Pixels changed by a beat (differs from the resting render).
     let changed = |painted: &(Vec<u8>, u32, u32)| -> Vec<(usize, usize)> {
         (0..height as usize)
             .flat_map(|y| (0..width as usize).map(move |x| (x, y)))
@@ -210,7 +196,7 @@ fn a_beat_draws_ripples_around_the_mark() {
             ((ys.iter().min().unwrap() + ys.iter().max().unwrap()) / 2) as i32,
         )
     };
-    // How far from the mark's centre a set of its pixels stands, at its nearest and its furthest.
+    // (min, max) distance from the mark centre over a pixel set.
     let spread = |points: &[(usize, usize)]| -> (f32, f32) {
         points
             .iter()
@@ -220,8 +206,7 @@ fn a_beat_draws_ripples_around_the_mark() {
             })
     };
 
-    // A card at rest is marked with the dot and nothing else: every pixel of the room the
-    // ripples will travel in that is not the page's own color is inside the dot's radius.
+    // At rest the only non-page pixels in the mark room are the dot: all within radius + 1.0.
     let dot = marked(&resting);
     assert!(!dot.is_empty(), "a card at rest is not marked at all");
     assert!(
@@ -231,10 +216,8 @@ fn a_beat_draws_ripples_around_the_mark() {
         spread(&dot).1
     );
 
-    // A beating card draws the ripples where the mark says they stand, and no closer to the dot
-    // than the first of them: what a beat draws is a shape around the mark, drawn in the mark's
-    // own room — never over the name beside it and never past the rule under the line, which is
-    // where the line's own strip ends.
+    // Beat=1.0 draws >8 changed pixels in x < name_left and y < rule_top, with distances in
+    // [ripples[0] - 1.0, ripples[2] + 1.0].
     let ripples = changed(&beating);
     assert!(
         ripples.len() > 8,
@@ -257,7 +240,7 @@ fn a_beat_draws_ripples_around_the_mark() {
         spread(&ripples).1
     );
 
-    // They are a shape rather than a line: there is ink of them on every side of the mark.
+    // Ripples have changed ink on all four sides of the mark centre.
     let (dot_x, dot_y) = (mark.center_x, mark.center_y);
     for (side, found) in [
         (
@@ -280,9 +263,8 @@ fn a_beat_draws_ripples_around_the_mark() {
         assert!(found, "the ripples are not drawn to the {side} of the mark");
     }
 
-    // The dot is the small centre of them — a fifth of what they travel, and no more than a
-    // quarter — and it is the centre they are drawn from: the dot's own ink and the ripples'
-    // ink are centred on the same pixel, which is what keeps the mark inside its own ripples.
+    // Dot radius is MARK_DOT_SHARE (0.2) of reach, so the full-beat front ripple is > 4x dot
+    // radius; dot ink and ripple ink share a centre within 1 px.
     assert!(
         mark.radius * 4.0 <= mark.ripples[2],
         "the dot is {:.1} wide around ripples that travel {:.1}",
@@ -295,8 +277,8 @@ fn a_beat_draws_ripples_around_the_mark() {
         "the dot stands at {dot_center:?} inside ripples centred at {ripple_center:?}"
     );
 
-    // And the beat is the ripples' travel rather than their own size: a beat of half the scale
-    // stands them half the way out, which is the travel coming back in as the bass drops.
+    // Beat 0.5 puts the outer reach halfway between dot radius and beat 1.0 reach
+    // (share = (part - radius) / (whole - radius) in 0.45..=0.55).
     let (whole, part) = (spread(&ripples).1, spread(&changed(&half)).1);
     let share = (part - mark.radius) / (whole - mark.radius);
     assert!(
@@ -304,9 +286,8 @@ fn a_beat_draws_ripples_around_the_mark() {
         "a card at half the beat stood its ripples {share:.2} of the way out"
     );
 
-    // A beat that only whispers stands one ripple just off the dot rather than crowding three of
-    // them into a blur: a quarter of the scale draws a narrow ring and the ripples the beat has
-    // not sent out yet are still under the dot.
+    // Beat 0.25 emits one visible ring just outside the dot: changed spread <= 2.5 px wide,
+    // outer > mark.radius (unreleased ripples stay under the dot).
     let (low, high) = spread(&changed(&whisper));
     assert!(
         high - low <= 2.5,
@@ -318,16 +299,13 @@ fn a_beat_draws_ripples_around_the_mark() {
     );
 }
 
-/// The mark a fall ends on is the mark a card at rest draws: the ripples' lines narrow as they come
-/// home, so there is nothing of them left to take away by the time the beat reaches its rest, and a
-/// fall's last leg is a fall rather than a jump in the mark's size (see `Mark::thickness` and
-/// `paint`).
-///
-/// A fall is last drawn a step of itself above its rest — a hair over a hundredth, `0.01 *
-/// e^(0.033/0.4)`, the step being the cadence a card is painted at, `AUDIO_NAME_REPAINT`, and the
-/// 0.4 the fall's own clock, `BEAT_FADE` — and it is drawn at the widest share the menu offers,
-/// which is where an arriving ripple's fat line is worth the most pixels: the same step is a third
-/// of a pixel at the 10% card and a couple of pixels at the 50% one.
+/// A fall ends on the resting mark: ripple stroke width thins to 0 as a ripple reaches the
+/// dot (`Mark::thickness`, `src/text/audio_preview/page.rs::paint`), so rest is not a size jump.
+/// CONTRACT: the tested step above rest, `BEAT_REST * e^(AUDIO_NAME_REPAINT / BEAT_FADE)`
+/// (`BEAT_REST` 0.01 and `BEAT_FADE` 400 ms in `src/ui/preview_window/audio_meter.rs`;
+/// `AUDIO_NAME_REPAINT` 33 ms in `src/ui/preview_window/audio_engine.rs`), reaches within
+/// 1 px of the resting dot at font 313% (25% scale, max of `AUDIO_SCALE_CHOICES` in
+/// `src/shell/tray/ids.rs`), and reach never increases down the descending beat ladder.
 #[test]
 fn a_fall_ends_on_the_mark_a_card_at_rest_draws() {
     let options = options_at(313);
@@ -336,7 +314,7 @@ fn a_fall_ends_on_the_mark_a_card_at_rest_draws() {
     let mark = page.mark.expect("a card is drawn with a mark");
     let header_bottom = (page.header_top + page.header_height) as usize;
     let name_left = page.header[0].x as usize;
-    // The page's own color, read where no mark of any card stands.
+    // Page color sampled at bottom-right corner.
     let page_color = |painted: &(Vec<u8>, u32, u32)| {
         let index = ((height as usize - 1) * width as usize + (width as usize - 1)) * 4;
         [
@@ -347,8 +325,7 @@ fn a_fall_ends_on_the_mark_a_card_at_rest_draws() {
         ]
     };
 
-    // How far from the mark's centre the ink of a card reaches: the whole of what the mark is drawn
-    // as, ripples and the dot alike.
+    // Furthest non-page pixel from mark centre in the mark room (header rows left of name).
     let reach = |painted: &(Vec<u8>, u32, u32)| -> f32 {
         let color = page_color(painted);
         let mut out = 0.0f32;
@@ -377,8 +354,7 @@ fn a_fall_ends_on_the_mark_a_card_at_rest_draws() {
         render(&card, width, height, 96, options).expect("a painted card")
     };
 
-    // The dot as a card at rest draws it, and the mark as a fall's last frame draws it: the two are
-    // the same mark, a hair of a pixel apart at worst.
+    // One cadence step above BEAT_REST vs beat 0.0: reach differs by <= 1 px.
     let dot = reach(&draw_at(0.0));
     let arriving = reach(&draw_at(0.01 * (0.033f32 / 0.4).exp()));
     assert!(
@@ -386,8 +362,7 @@ fn a_fall_ends_on_the_mark_a_card_at_rest_draws() {
         "a fall's last frame reached {arriving:.1} where a card at rest reaches {dot:.1}"
     );
 
-    // And a fall only ever comes home: no beat on the way down stands ink further out than the beat
-    // above it, so the steps of a fall are the fall itself and no one of them is a jump.
+    // Reach is non-increasing along the descending beat ladder (tolerance 0.01 px).
     let mut previous = f32::MAX;
     for beat in [1.0f32, 0.6, 0.4, 0.2, 0.1, 0.05, 0.02, 0.01] {
         let out = reach(&draw_at(beat));
@@ -399,8 +374,11 @@ fn a_fall_ends_on_the_mark_a_card_at_rest_draws() {
     }
 }
 
-/// The mark stands on the vertical middle of the text line it marks (`ink_top` to `ink_bottom`),
-/// and moves when configured with an offset (see `mark` and `config.ini`).
+/// Mark dot centre is the header line's ink midpoint (`header_top + (ink_top + ink_bottom + 1) / 2`)
+/// and `mark_offset_y` shifts `center_y` additively.
+/// XREF: `src/text/audio_preview/page.rs::mark`; config key `audio_mark_offset_y` (UNIT
+/// logical px, default 0.0, clamped ±100 by
+/// `src/config/config/defaults.rs::sanitize_audio_mark_offset_y`).
 #[test]
 fn the_mark_is_vertically_centred_on_the_text_line() {
     let (width, height) = measured_at_the_default_share(&card());
@@ -417,7 +395,7 @@ fn the_mark_is_vertically_centred_on_the_text_line() {
         painted[at..at + 4] == page_ink
     };
 
-    // The rows of ink a strip of the name line stands in, as painted.
+    // Rows of non-page ink in a (left..right) strip of the header line.
     let ink_rows = |left: i32, right: i32| -> Vec<i32> {
         (page.header_top..page.header_top + page.header_height)
             .filter(|&y| (left..right).any(|x| !stands_on_the_page(x, y)))
@@ -449,7 +427,7 @@ fn the_mark_is_vertically_centred_on_the_text_line() {
         mark.center_y,
     );
 
-    // With a vertical offset configured, the mark shifts accordingly
+    // `mark_offset_y = 3.0` shifts `center_y` by exactly 3.0.
     let mut shifted_opts = options();
     shifted_opts.mark_offset_y = 3.0;
     let page_shifted = scrolled_at(&card(), width, 0, shifted_opts);
@@ -457,8 +435,8 @@ fn the_mark_is_vertically_centred_on_the_text_line() {
     assert_eq!(mark_shifted.center_y, mark.center_y + 3.0);
 }
 
-/// A card with nothing to say about its length still draws, and one with no room at all is
-/// answered with the page every painted preview gives in that place.
+/// `duration: None` still measures/renders; a box shorter than `padding * 2 + header_height`
+/// returns `empty_page`: height 1, width floored at `narrowest_card()`.
 #[test]
 fn draws_a_sound_whose_length_is_not_known() {
     let mut unknown = card();
@@ -468,10 +446,7 @@ fn draws_a_sound_whose_length_is_not_known() {
     let painted = render(&unknown, width, height, 96, options()).expect("a painted card");
     assert_eq!(painted.0.len(), (painted.1 * painted.2 * 4) as usize);
 
-    // A room of a few pixels is not a room with nothing in it: the card's
-    // width is floored at the narrowest card worth drawing, so the answer
-    // is that card's width with the one-pixel height a room too short to
-    // draw a name in answers with.
+    // 8x8 box: width floored at narrowest_card(), height collapse to empty_page's 1 px.
     let (cramped_width, cramped) = measure(&card(), 8, 8, 96, options()).expect("a measured card");
     assert_eq!(
         cramped_width,
@@ -481,18 +456,12 @@ fn draws_a_sound_whose_length_is_not_known() {
     assert_eq!(cramped, 1, "and no page taller than one pixel");
 }
 
-/// A card fills the room it is measured at: the width is the room
-/// itself, floored at the narrowest card worth drawing at the font
-/// the room's share builds its card at — which every room the menu
-/// offers clears, the 5% room included, measured at the 5% font —
-/// and the height is the card's own, the same one-line strip at
-/// every share, because the share decides the room and not the card.
+/// Card fills measured width (374 px / font 125% -> 374; 188 px / font 63% -> 188; width
+/// floor not engaged at 5%); height is content-driven, follows font size but not box height
+/// (identical at 2160 px tall and at the room's own height); 125% card taller than 63%.
 #[test]
 fn a_card_fills_the_room_its_share_gives_it() {
-    // The 10% room of a 3440x1440 work area at the default share, and
-    // the 5% room beside it — each measured at the font its share
-    // builds its card at, which is what makes the 5% room the wider of
-    // the room and the narrowest card worth drawing at that font.
+    // 10% room at 3440x1440, 96 DPI: 374x144 at font 125%; 5% room: 188x72 at font 63%.
     let (wide, height) = measure(&card(), 374, 144, 96, options()).expect("a measured card");
     let (narrow, short_height) =
         measure(&card(), 188, 72, 96, options_at(63)).expect("a measured card");
@@ -503,9 +472,7 @@ fn a_card_fills_the_room_its_share_gives_it() {
         "the 5% room is the wider of the room and the narrowest card at the 5% font"
     );
 
-    // The height is the card's own at both rooms — a one-line strip at
-    // every share: the room's height does not squash it, and a room ten
-    // times the size does not stretch it either.
+    // Height is identical at a 2160-tall box and at the room height, for both fonts.
     let (_, roomy) = measure(&card(), 4096, 2160, 96, options()).expect("a measured card");
     let (_, short_roomy) =
         measure(&card(), 4096, 2160, 96, options_at(63)).expect("a measured card");
@@ -524,13 +491,9 @@ fn a_card_fills_the_room_its_share_gives_it() {
     );
 }
 
-/// The ladder the five shares answer with: a card measured at each
-/// share's room, at the font that share builds its card at, is the
-/// room wide — at every share the room is the wider of the room and
-/// the narrowest card worth drawing at the share's own font, so the
-/// width floor never engages at a share the menu offers — and the
-/// height is what the card's content measures at that font, which is
-/// the anchor's height scaled by the share's fraction of the anchor.
+/// Five of the six `AUDIO_SCALE_CHOICES` shares (5/10/15/20/25%; 7% omitted): each card
+/// fills its room width at its own font (188/374/562/748/936 px at font 63/125/188/250/313%),
+/// and height tracks font size: `anchor_height * font / 125.0` within 10%.
 #[test]
 fn every_share_answers_the_anchor_s_card_scaled() {
     let (_, anchor_height) = measure(&card(), 374, 144, 96, options()).expect("the anchor's card");
@@ -549,12 +512,8 @@ fn every_share_answers_the_anchor_s_card_scaled() {
             "the {font}% card fills the {font}% room: the floor never engages at a share the menu offers"
         );
 
-        // The height follows the font, not the room: the anchor's
-        // height scaled by the share's fraction of the anchor. The
-        // band is wide because the font's own metrics round each line
-        // and margin to a whole pixel, and a card is several of them
-        // stacked — but a card whose height ignored its font would be
-        // off by the share's whole fraction, far outside it.
+        // Height follows font, not room: anchor height scaled by font / 125.0, tolerance 10% for
+        // per-line/margin pixel rounding (ignoring font would miss by ~share fraction).
         let expected = anchor_height as f32 * font as f32 / 125.0;
         assert!(
             (height as f32 - expected).abs() / expected < 0.10,
@@ -563,10 +522,8 @@ fn every_share_answers_the_anchor_s_card_scaled() {
     }
 }
 
-/// A room too short for a name and a line under it answers with
-/// nothing: the one-pixel page, at the width the room gives — the
-/// width floor is what keeps the width at or above the narrowest
-/// card, and a room this wide clears it.
+/// Box height < `padding * 2 + header_height` returns `empty_page`: height 1, width = room
+/// width (374 px here, floor not engaged).
 #[test]
 fn a_room_too_short_for_a_name_answers_with_nothing() {
     let (width, height) = measure(&card(), 374, 10, 96, options()).expect("a measured card");
@@ -580,8 +537,8 @@ fn a_room_too_short_for_a_name_answers_with_nothing() {
     );
 }
 
-/// The facts of a track are the ones it holds: what a file does not say is left out rather
-/// than guessed at, and a file no engine named a codec for is named by its extension.
+/// `facts_of`: Format (codec or uppercased extension), then only Some fields (rate ->
+/// Reading, channels -> Note, bitrate -> Reading), then size -> Note (`0.0 MB` if missing).
 #[test]
 fn writes_the_facts_a_file_has_and_no_others() {
     let track = Track {
@@ -616,16 +573,15 @@ fn writes_the_facts_a_file_has_and_no_others() {
     assert_eq!(facts[1].kind, FactKind::Note);
 }
 
-/// The ink a fact is drawn in is what it says rather than where it stands on the line: the format
-/// is the one fact set in the numbers' ink, the readings of the sound — its rate and its bitrate —
-/// are set in the ordinary ink the name is, and the notes beside them are the card's own muted gray.
-/// It is the rule a band's row draws its facts line by as well (see `pin_chrome::playlist`).
+/// `FactKind` picks ink, not position: Format -> numbers ink (`constant.numeric` readable on
+/// page), Reading -> foreground, Note -> `blend(foreground, page_color, 0.45)`.
+/// XREF: same mapping in `src/text/pin_chrome/playlist.rs` (`MUTED_INK = 0.45`).
 #[test]
 fn the_facts_are_inked_by_what_they_say() {
     let (width, _) = measure(&card(), 4096, 2160, 96, options()).expect("a measured card");
     let page = scrolled(&card(), width, 0);
 
-    // The three inks the page reads, worked out here the way `build_page` works them out.
+    // Inks recomputed as build_page does: page, foreground, numeric-readable, 0.45 blend.
     let theme = text_theme::loaded(options().theme).expect("the bundled theme");
     let page_color = rgb(theme.background());
     let foreground = rgb(theme.foreground());
@@ -665,9 +621,8 @@ fn the_facts_are_inked_by_what_they_say() {
     }
 }
 
-/// The card is headed with the file's own name and not the extension the format fact beside it
-/// already says — and a file whose whole name is an extension is headed with that rather than with
-/// nothing.
+/// `name_of`: file stem without extension; extensionless name kept whole; dotfile like
+/// `.flac` kept whole (`file_stem` non-empty, fallback to `file_name`).
 #[test]
 fn the_card_is_headed_with_the_name_and_not_the_extension() {
     assert_eq!(
@@ -687,10 +642,9 @@ fn the_card_is_headed_with_the_name_and_not_the_extension() {
     );
 }
 
-/// The facts line is laid into the room the readout really leaves it rather than the room the
-/// longest readout there is would need: a card the whole line fits beside its own clock is a card
-/// that draws every fact of it whole, and a card narrower than that draws them up to the clock's own
-/// room and never over it.
+/// Facts are laid in the room the actual clock readout leaves (`facts_right` = content_right -
+/// clock width - `TIME_GAP_ADVANCES` * body advance): a card sized for line + readout + gap +
+/// padding draws all 12 runs whole; on `narrowest_card()` every fact run ends <= clock_x - gap.
 #[test]
 fn the_facts_have_the_room_the_clock_leaves_them() {
     let card = card();
@@ -705,7 +659,7 @@ fn the_facts_have_the_room_the_clock_leaves_them() {
     );
     let readout = text_width(&style, "1:07 / 9:22", advance, scale);
 
-    // The box the whole of the line and the readout beside it want, cut to a card of that width.
+    // Card width = facts line + actual readout "1:07 / 9:22" + gap + padding * 2.
     let width = (line + readout + advance * TIME_GAP_ADVANCES + metrics_padding() * 2) as u32;
     let page = scrolled(&card, width, 0);
     let drawn: Vec<&str> = page.facts.iter().map(|run| run.text.as_str()).collect();
@@ -728,8 +682,7 @@ fn the_facts_have_the_room_the_clock_leaves_them() {
         "every fact is drawn whole beside the clock, and the clock comes after the last of them"
     );
 
-    // A card too narrow for that much draws the facts into the same room its own readout leaves —
-    // the readout's real advances and the gap, not the eighteen the longest readout would have taken.
+    // Narrow card: facts end at actual readout width + `TIME_GAP_ADVANCES` gap, not a fixed reserve.
     let narrow = narrowest_card();
     let page = scrolled(&card, narrow, 0);
     let facts = page.facts.len() - 3;
@@ -748,9 +701,9 @@ fn the_facts_have_the_room_the_clock_leaves_them() {
     }
 }
 
-/// A facts line the room the clock leaves has no place for is scrolled across the card the way the
-/// name is — the offset carries the whole line, parting marks and all, under the box that clips it —
-/// and the far end of that travel is the last fact shown beside the clock.
+/// Facts overflow scrolls like the name: `facts_scroll` travel = facts line width - box width
+/// (`facts_edge - padding`); offset applied via `Card::facts_offset`; at `travel` the last fact
+/// ("12.3 MB") is visible, runs stay inside `padding..room_right`, never over the clock.
 #[test]
 fn the_facts_line_is_scrolled_where_the_room_has_no_place_for_it() {
     let narrow = narrowest_card();
@@ -765,8 +718,7 @@ fn the_facts_line_is_scrolled_where_the_room_has_no_place_for_it() {
         scale,
     );
     let readout = text_width(&style, "1:07 / 9:22", advance, scale);
-    // The box the line is drawn in: the room the clock leaves, drawn back to the last fact it holds
-    // whole — the travel is what the line runs past that.
+    // Box width = `facts_edge` (last whole fact that fits) - padding; travel = line - box.
     let box_width = facts_edge(
         &card().facts,
         padding,
@@ -787,8 +739,7 @@ fn the_facts_line_is_scrolled_where_the_room_has_no_place_for_it() {
         "the travel is what the line runs past the box that is drawn for it"
     );
 
-    // At the far end of the travel the last fact is in sight, and none of the line is drawn over the
-    // clock it is scrolling beside.
+    // At offset == travel: drawn text ends with "12.3 MB" and every run stays in the box.
     let mut scrolled_card = card();
     scrolled_card.facts_offset = scroll.travel;
     let page = scrolled(&scrolled_card, narrow, 0);
@@ -810,8 +761,7 @@ fn the_facts_line_is_scrolled_where_the_room_has_no_place_for_it() {
         );
     }
 
-    // And a card with room for the whole line beside its clock never travels: it is drawn once and
-    // held, the way a name that fits is.
+    // Wide card (line + readout + gap + padding*2): `facts_scroll.moves()` is false.
     let wide = (line + readout + advance * TIME_GAP_ADVANCES + padding * 2) as u32;
     assert!(
         !facts_scroll(&card(), wide, 96, options()).moves(),
@@ -819,8 +769,8 @@ fn the_facts_line_is_scrolled_where_the_room_has_no_place_for_it() {
     );
 }
 
-/// The facts line travels only while a pointer rests on it: let go of, it is a card at rest, which
-/// asks for no repaint of its own and steps nowhere.
+/// Unengaged at offset 0: `moves()` false, `advance` no-op. Re-engaging sets `moves()` true
+/// and advances only after `NAME_HOLD`.
 #[test]
 fn a_facts_line_let_go_of_rests_at_its_start() {
     let step = Duration::from_millis(33);
@@ -837,7 +787,7 @@ fn a_facts_line_let_go_of_rests_at_its_start() {
     }
     assert_eq!(scroll.offset(), 0, "it steps nowhere while it rests");
 
-    // A hand that comes to it takes it out again from the start of the line.
+    // Re-engage: moves() true; after NAME_HOLD a step leaves offset 0.
     scroll.set_engaged(true);
     assert!(scroll.moves(), "a line a pointer is on is one that travels");
     let after_the_hold = Instant::now() + NAME_HOLD + Duration::from_millis(1);
@@ -849,8 +799,8 @@ fn a_facts_line_let_go_of_rests_at_its_start() {
     );
 }
 
-/// Let go of from anywhere on the line, the scroll winds back to its first fact and stays there —
-/// neither left where the hand left it nor travelling on to the far end first.
+/// Released mid-travel (`0 < offset < travel`), the scroll winds straight back to 0 (no turn,
+/// no hold) and stays: `offset == 0`, `moves()` false, further `advance` no-op.
 #[test]
 fn a_facts_line_let_go_of_winds_back_from_wherever_it_stands() {
     let mut scroll = facts_scroll(&card(), narrowest_card(), 96, options());
@@ -878,8 +828,8 @@ fn a_facts_line_let_go_of_winds_back_from_wherever_it_stands() {
     assert_eq!(scroll.offset(), 0, "and stays where it is left");
 }
 
-/// The row a pointer engages the line's scroll from is the row the line is drawn in: the card's own
-/// facts band, from its left margin to the room its clock leaves.
+/// `facts_rect` equals the page's facts band: top = `page.facts_top`, height =
+/// `page.facts_height`, left = `padding`, right = `facts_right(card, width - padding, ...)`.
 #[test]
 fn the_facts_row_is_the_band_the_line_is_drawn_in() {
     let card = card();
@@ -901,7 +851,7 @@ fn the_facts_row_is_the_band_the_line_is_drawn_in() {
         "to the room the clock leaves"
     );
 
-    // And the whole of the line, at rest, is drawn inside it.
+    // Resting facts runs are clipped inside the rect (right <= facts_right).
     let clock_runs = 3;
     let facts = page.facts.len() - clock_runs;
     for run in &page.facts[..facts] {
@@ -913,7 +863,9 @@ fn the_facts_row_is_the_band_the_line_is_drawn_in() {
     }
 }
 
-/// The numbers a card is written with, at the lengths and rates a file can have.
+/// Label formatters: `clock` (`m:ss`, `h:mm:ss` past an hour), `rate_label` (`44.1`/`48`/
+/// `22.05 kHz`), `channel_label` (`mono`/`stereo`/`5.1`), `bitrate_label` (`kbps` if >= 1000,
+/// else `bps`).
 #[test]
 fn writes_a_position_the_way_a_player_does() {
     assert_eq!(clock(0.0), "0:00");
@@ -930,8 +882,8 @@ fn writes_a_position_the_way_a_player_does() {
     assert_eq!(bitrate_label(320), "320 bps");
 }
 
-/// The bar is the played share of the whole, and a block crossing the track where there is
-/// no whole to measure against: what a card with no player shows is an empty bar.
+/// `fill_span`: played share of `duration` clamped to bar width; `duration: None` draws the
+/// chasing block (`bar_width / CHASE_DIVISOR`, phase over `CHASE_SECONDS`); `elapsed: None` -> (0, 0).
 #[test]
 fn fills_the_bar_by_where_the_sound_is() {
     let mut known = card();
@@ -961,8 +913,9 @@ fn fills_the_bar_by_where_the_sound_is() {
     );
 }
 
-/// The readout is the played part and the whole, and it is dropped rather than guessed at
-/// where there is neither.
+/// `clock_runs`: `elapsed / duration` when both (`duration > 0`); `elapsed` alone if duration
+/// missing/non-positive; `duration` alone if `elapsed: None` and `duration > 0`; empty otherwise;
+/// total width <= `right` room.
 #[test]
 fn writes_the_clock_the_card_is_drawn_with() {
     let mut card = card();
@@ -993,9 +946,8 @@ fn writes_the_clock_the_card_is_drawn_with() {
     );
 }
 
-/// A name the card has no room for is not a reason to draw a wider card: the width
-/// comes from the room the card is measured at, and the name is the thing that
-/// gives way.
+/// `measure` at 4096x2160: width comes from box room, not name length (`long` and `short` get
+/// the same box); at 374 px width the long name scrolls and "2.flac" fits.
 #[test]
 fn a_name_that_does_not_fit_does_not_widen_the_card() {
     let mut long = card();
@@ -1010,8 +962,7 @@ fn a_name_that_does_not_fit_does_not_widen_the_card() {
         "the card is the size its facts ask for whatever its name is"
     );
 
-    // And the card really has no room for the name, which is what makes the two above the
-    // same box rather than two names that both fit.
+    // 374 px width: long name `NameScroll::moves()`, "2.flac" does not.
     let (width, _) = long_box;
     assert!(
         NameScroll::of(&long.name, width, 96, options()).moves(),
@@ -1023,8 +974,8 @@ fn a_name_that_does_not_fit_does_not_widen_the_card() {
     );
 }
 
-/// The name is drawn whole and clipped to the box the card leaves it — never cut short —
-/// and the offset a tick has reached is the whole of what moves: the origin of the run.
+/// Name runs carry full `text` (never truncated) and scroll by `origin = x - name_offset`;
+/// clipping box (`x`, `width`) is unchanged by offset.
 #[test]
 fn draws_the_whole_name_where_the_offset_puts_it() {
     let mut long = card();
@@ -1063,9 +1014,8 @@ fn draws_the_whole_name_where_the_offset_puts_it() {
     );
 }
 
-/// The scroll starts at the beginning of the name, holds there, runs to the end of it,
-/// holds again and comes back — ping-ponging for as long as the card is up — and each end
-/// is where the page draws it.
+/// `NameScroll` ping-pong: starts at offset 0, holds `NAME_HOLD`, travels to `travel`, holds
+/// `NAME_HOLD`, returns to 0; rendered page mirrors offset via `origin = x - offset`.
 #[test]
 fn scrolls_the_name_from_one_end_of_itself_to_the_other_and_back() {
     let mut long = card();
@@ -1079,7 +1029,7 @@ fn scrolls_the_name_from_one_end_of_itself_to_the_other_and_back() {
         "it starts at the start"
     );
 
-    // The hold a card is put up with: repaints inside it move nothing at all.
+    // Inside initial NAME_HOLD: advance leaves offset at 0.
     scroll.advance(Instant::now(), step);
     assert_eq!(
         scroll.offset(),
@@ -1090,7 +1040,7 @@ fn scrolls_the_name_from_one_end_of_itself_to_the_other_and_back() {
     let first_end = scroll.travel;
     assert!(first_end > 0, "the name has an end past the box to reach");
 
-    // Left until the end of the name comes into sight, where it stops and holds.
+    // Advance past hold until offset == travel: stops at travel and holds.
     let arrival = Instant::now() + NAME_HOLD + Duration::from_millis(1);
     for _ in 0..first_end + 1 {
         scroll.advance(arrival, step);
@@ -1115,7 +1065,7 @@ fn scrolls_the_name_from_one_end_of_itself_to_the_other_and_back() {
         "the far end of the ping-pong is the whole name shown"
     );
 
-    // And back to the beginning, once the hold at the far end is over.
+    // After far-end hold: advance returns offset to 0.
     let returning = arrival + NAME_HOLD + Duration::from_millis(1);
     for _ in 0..first_end {
         scroll.advance(returning, step);
@@ -1131,13 +1081,9 @@ fn scrolls_the_name_from_one_end_of_itself_to_the_other_and_back() {
     assert_eq!(name.origin, name.x, "and the near end is its resting place");
 }
 
-/// The bar is the card's one control, and a press on it is answered against the row the card
-/// is drawn with rather than one kept beside it: the bar's own three pixels and the gap above
-/// it, from margin to margin, and nowhere else on the card.
-///
-/// The row is asked of the page the card is laid out with, so the two agree by construction —
-/// a bar drawn by one arithmetic and pressed by another would answer a press in the middle of
-/// the facts line.
+/// `bar_share_at(controls=false)` on hover card: band is `bar_band` (bar row + gap above +
+/// `BAR_REACH_PIXELS` below, clamped to card bottom) across margin..margin; share = 0.0 at
+/// `bar.left`, 0.5 at midpoint, >0.99 at last pixel; outside band/margins -> None.
 #[test]
 fn a_press_on_the_bar_is_answered_where_the_bar_is_drawn() {
     let (width, _) = measure(&card(), 4096, 2160, 96, options()).expect("a measured card");
@@ -1146,12 +1092,10 @@ fn a_press_on_the_bar_is_answered_where_the_bar_is_drawn() {
     assert!(bar.width > 0 && bar.height > 0, "there is a bar to press");
 
     let at = |x: i32, y: i32| bar_share_at(x, y, width, 96, options(), false);
-    // The centre of the row, which is where the line itself is drawn: the row is taller than
-    // the bar now (see `BarRow`), so the bar's own top is not where a hand would aim.
+    // Aim at the bar row's vertical centre (`bar.top + bar.height / 2`).
     let centre = bar.top + bar.height / 2;
 
-    // Across the bar: the margin it starts at is the beginning of the file, the middle of it
-    // is half way through, and the far end of it is the end.
+    // Across the bar: left edge 0.0, midpoint 0.5, last pixel > 0.99.
     assert_eq!(
         at(bar.left, centre),
         Some(0.0),
@@ -1168,8 +1112,7 @@ fn a_press_on_the_bar_is_answered_where_the_bar_is_drawn() {
         "and the last pixel of it is the end of the file: {far}"
     );
 
-    // The band a press is answered against is the bar's own row and the gap above it, which
-    // is what makes three pixels of track a thing a hand can be asked to hit at all.
+    // Band includes the `BAR_GAP_PIXELS` gap above the bar; 4x that above lands in the facts line (None).
     assert!(
         at(bar.left + bar.width / 2, bar.top - 1).is_some(),
         "the line just above the bar is still the bar's row"
@@ -1180,7 +1123,7 @@ fn a_press_on_the_bar_is_answered_where_the_bar_is_drawn() {
         "while the facts line above the gap is a line of text and not a control"
     );
 
-    // And across the margins: the bar runs from one to the other and no further.
+    // Margins: one px left of `bar.left` and `bar.left + bar.width` answer None.
     assert_eq!(
         at(bar.left - 1, centre),
         None,
@@ -1193,10 +1136,10 @@ fn a_press_on_the_bar_is_answered_where_the_bar_is_drawn() {
     );
 }
 
-/// The press band reaches below the bar as well as above it, because a hand aiming upwards at
-/// a three-pixel line from the bottom of a card lands beside it about as often as on it — and
-/// it stops at the card's own bottom edge, which is what keeps it from swallowing the margin
-/// further down where a hand is carrying the window rather than aiming at anything.
+/// Press band also extends `BAR_REACH_PIXELS` (scaled) below the bar row (`bar_band` clamps
+/// at card bottom = row bottom + padding): rows up to reach - 1 answer, row at reach and the
+/// card's bottom edge answer None.
+/// WHY: a hand aiming up at a 3 px line misses as often below; clamp keeps the window-carry margin.
 #[test]
 fn the_bar_press_reaches_below_it_and_stops_at_the_card_edge() {
     let (width, height) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
@@ -1208,7 +1151,7 @@ fn the_bar_press_reaches_below_it_and_stops_at_the_card_edge() {
     let reach = scaled(BAR_REACH_PIXELS, scale);
     let middle = bar.left + bar.width / 2;
 
-    // Under the bar, within the reach: still the bar.
+    // Row inside reach below the bar: still the bar.
     assert!(
         at(middle, bar.top + bar.height).is_some(),
         "the row just under the bar is still the bar's row"
@@ -1223,8 +1166,7 @@ fn the_bar_press_reaches_below_it_and_stops_at_the_card_edge() {
         "while a row past it is a hand on the card rather than on the bar"
     );
 
-    // And the card's own bottom edge is where the band stops whatever the reach would have
-    // been: a card drawn into a box shorter than the reach cannot answer below itself.
+    // Row at reach and the card's bottom edge (`height as i32`) both answer None.
     assert_eq!(
         at(middle, height as i32),
         None,
@@ -1232,9 +1174,7 @@ fn the_bar_press_reaches_below_it_and_stops_at_the_card_edge() {
     );
 }
 
-/// The scale the card's own layout is counted in, read of the metrics rather than written
-/// down: a test that asserted an unscaled pixel count against a card drawn at 125% would be
-/// asserting the wrong row.
+/// `TextMetrics::scale` at test options (card drawn at 125%); computed, not hard-coded.
 fn metrics_scale() -> f32 {
     let dc = unsafe { CreateCompatibleDC(None) };
     let metrics = TextMetrics::new(dc, 96, options().font_scale_percent).expect("metrics");
@@ -1245,8 +1185,7 @@ fn metrics_scale() -> f32 {
     metrics.scale
 }
 
-/// The card's own margin, read of the metrics rather than written down, for the same reason
-/// `metrics_scale` is.
+/// `TextMetrics::padding` at test options; computed, not hard-coded.
 fn metrics_padding() -> i32 {
     let dc = unsafe { CreateCompatibleDC(None) };
     let metrics = TextMetrics::new(dc, 96, options().font_scale_percent).expect("metrics");
@@ -1257,8 +1196,7 @@ fn metrics_padding() -> i32 {
     metrics.padding
 }
 
-/// The advance of the font the facts line is set in, read of the metrics rather than written down,
-/// for the same reason `metrics_scale` is.
+/// `TextMetrics::advance[BODY_LEVEL].max(1)` at test options; computed, not hard-coded.
 fn body_advance() -> i32 {
     let dc = unsafe { CreateCompatibleDC(None) };
     let metrics = TextMetrics::new(dc, 96, options().font_scale_percent).expect("metrics");
@@ -1269,9 +1207,9 @@ fn body_advance() -> i32 {
     metrics.advance[BODY_LEVEL as usize].max(1)
 }
 
-/// Every control of a pinned card is answered inside its own box and nowhere else, which is
-/// the whole of what "a button hit-tested by one arithmetic and drawn by another is a button
-/// that answers a press in the middle of the facts line" means.
+/// Pinned card: each row control (`Previous`, `Play`, `Next`, `Seek`, `Volume`) answers its
+/// own centre; the five row-control boxes are pairwise distinct; `CardBoxes::rect(Volume)` and
+/// bar edges match `control_box`/`Page::bar` (single layout source shared by paint and hit test).
 #[test]
 fn a_pinned_card_carries_its_four_controls_where_they_are_drawn() {
     let (width, _) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
@@ -1292,8 +1230,7 @@ fn a_pinned_card_carries_its_four_controls_where_they_are_drawn() {
             "the middle of {control:?} is {control:?}"
         );
 
-        // The corners of every other box are this one: nothing overlaps, so a press is
-        // answered by exactly the thing it landed on.
+        // Every other control's box differs from this one's (assert_ne; no overlap check).
         for other in [
             CardControl::Previous,
             CardControl::Play,
@@ -1312,7 +1249,7 @@ fn a_pinned_card_carries_its_four_controls_where_they_are_drawn() {
         }
     }
 
-    // The same boxes the page draws them in, which is the claim the boxes exist for.
+    // Page-drawn boxes match hit-test boxes: `rect(Volume)` and bar left/right edges.
     let drawn = scrolled(&pinned(), width, 0);
     let page_boxes = drawn.boxes.as_ref().expect("a card that carries controls");
     assert_eq!(
@@ -1323,26 +1260,21 @@ fn a_pinned_card_carries_its_four_controls_where_they_are_drawn() {
     assert_eq!(page_boxes.bar.left, drawn.bar.left);
     assert_eq!(page_boxes.bar.right, drawn.bar.left + drawn.bar.width);
 
-    // And the row is laid out left to right: the walk at the left, the bar in the middle, the
-    // level at the right — which is the order a hand reads them in.
     let _ = boxes;
 }
 
-/// The four window buttons a pinned sound carries are answered in their
-/// own boxes and nowhere else: a hand in one is a hand on that button,
-/// and the cell the card's mark is drawn in answers for nothing at all —
-/// the mark is a dot no hand can press (see `Mark`). There is
-/// no other window button: the card's menu opens from a right-click on
-/// the window rather than from a gear (see `pin_menu::open_pin_menu`).
+/// Pinned card window buttons: all four hit boxes (`always_on_top`, `detach`, `minimize`,
+/// `close`) answer `Some(control)` at their centres via both `window_button_at` and
+/// `control_at(controls=true)`; the mark cell (padding..header[0].x) centre answers None;
+/// inter-button gaps and left margin answer None.
+/// XREF: pin menu opens from right-click: `src/ui/preview_window/pin_menu.rs::open_pin_menu`.
 #[test]
 fn the_two_window_buttons_are_answered_in_their_own_boxes() {
     let (width, _) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
     let page = scrolled(&pinned(), width, 0);
     let boxes = page.boxes.as_ref().expect("a card that carries controls");
 
-    // The cell the card's mark is drawn in: the card's own margin across to the left edge of
-    // the name's box, which is the room the mark keeps and the room after it — and a hand
-    // anywhere in it is a hand on no control.
+    // Mark cell: padding..header[0].x over header rows; its centre answers no control.
     let cell = RECT {
         left: page.padding,
         top: page.header_top,
@@ -1356,9 +1288,8 @@ fn the_two_window_buttons_are_answered_in_their_own_boxes() {
         "the cell the mark is drawn in answers for nothing"
     );
 
-    // The four window buttons keep their own boxes, and the card answers
-    // for each in its own box — wherever it stands, with no flag saying
-    // whether the band it stands in is showing.
+    // Window buttons answer via `window_button_at` and `control_at` irrespective of
+    // `CardChrome::window_buttons` (control_boxes only checks `controls` presence).
     for (control, button) in [
         (CardControl::AlwaysOnTop, &boxes.always_on_top),
         (CardControl::Detach, &boxes.detach),
@@ -1381,9 +1312,7 @@ fn the_two_window_buttons_are_answered_in_their_own_boxes() {
         );
     }
 
-    // The gap between any two of them is the card's own, and the margin
-    // to the left of the leftmost as well: a hand in either is a hand on
-    // no button.
+    // Midpoints of each adjacent pair gap and x=0 on the button row all answer None.
     let middle_row = (boxes.minimize.drawn.top + boxes.minimize.drawn.bottom) / 2;
     for gap in [
         (boxes.always_on_top.drawn.right + boxes.detach.drawn.left) / 2,
@@ -1403,15 +1332,11 @@ fn the_two_window_buttons_are_answered_in_their_own_boxes() {
     );
 }
 
-/// A pinned card is the size the card a hover shows is: its controls stand in the bar's own
-/// row, so they are carved out of the card rather than added to it — and everything they are
-/// drawn on is still inside it.
-///
-/// Which is the whole of what the take-up does not have to do: a window given the hover's box
-/// is the window the card is drawn in, and the buttons reach a few pixels above the bar and
-/// below it into the gap and the margin that are already there. The height is the card's own
-/// arithmetic rather than a number written down here, which is what makes it a claim about
-/// every row rather than this one.
+/// Pinned card has the same measure box as the hover card: controls live in the bar's row,
+/// carved out of the card, not added to it.
+/// CONTRACT: `page.height == bar_row.top + bar_row.height + padding` (card's own arithmetic);
+/// all row controls stay inside the card; `previous` is taller than the bar row and stays <=
+/// that edge; bar band top above the row and bottom <= card height.
 #[test]
 fn a_pinned_card_is_the_size_a_hovers_card_is_and_its_controls_stay_inside_it() {
     let (width, height) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
@@ -1446,8 +1371,7 @@ fn a_pinned_card_is_the_size_a_hovers_card_is_and_its_controls_stay_inside_it() 
         "and the take-up measures the card at the height it is drawn at"
     );
 
-    // Which is only worth anything if the controls are on it: every one of them, and the bar
-    // between the ends of the row, is inside the card rather than through it.
+    // All five row controls (incl. Seek = bar rect) lie inside page bounds.
     for control in [
         CardControl::Previous,
         CardControl::Play,
@@ -1467,9 +1391,7 @@ fn a_pinned_card_is_the_size_a_hovers_card_is_and_its_controls_stay_inside_it() 
         );
     }
 
-    // And the buttons really are carved out of the card rather than laid out inside the row:
-    // they stand taller than the bar's line, reaching into the gap above it and the margin
-    // below — no further, or they would be off the card.
+    // `previous` extends above row top and below row bottom, but bottom <= edge (inside card).
     let previous = boxes.previous;
     assert!(
         previous.top < row_top && previous.bottom > row_bottom,
@@ -1481,9 +1403,7 @@ fn a_pinned_card_is_the_size_a_hovers_card_is_and_its_controls_stay_inside_it() 
         "and no further than the margin under the row holds: {previous:?} against {edge}"
     );
 
-    // And the reach a press on the bar is answered against stops at the card's own edge rather
-    // than running off it — which is the same margin counted from the other end, and is what
-    // keeps the last few rows of the card's margin a place a hand carries the window from.
+    // Bar band top above row, bottom <= edge and <= page height (inside card).
     assert!(
         band.top < row_top && band.bottom <= edge && (band.bottom as u32) <= page.height,
         "the band a press on the bar is answered against is on the card: {}..{} against {edge}",
@@ -1492,8 +1412,9 @@ fn a_pinned_card_is_the_size_a_hovers_card_is_and_its_controls_stay_inside_it() 
     );
 }
 
-/// A card that carries no controls is the card it has always been: no control anywhere on it,
-/// and a bar that runs from margin to margin rather than from one button to the other.
+/// Hover card (`controls: None`): `page.boxes` and `page.chrome` None; `control_at(..., false)`
+/// None on sampled grid including inside the bar; bar spans padding..width-padding, height =
+/// scaled(`BAR_PIXELS`).
 #[test]
 fn the_hover_card_is_the_card_it_has_always_been() {
     let (plain, _) = measure(&card(), 4096, 2160, 96, options()).expect("a measured card");
@@ -1505,8 +1426,7 @@ fn the_hover_card_is_the_card_it_has_always_been() {
     );
     assert!(page.chrome.is_none());
 
-    // Every control is answered as nothing, anywhere on the card — including inside the bar,
-    // which on a pinned card is a control of its own.
+    // Sampled grid (step 3/7): control_at false is None everywhere, including the bar.
     for y in (0..page.height as i32).step_by(3) {
         for x in (0..plain as i32).step_by(7) {
             assert_eq!(
@@ -1517,8 +1437,7 @@ fn the_hover_card_is_the_card_it_has_always_been() {
         }
     }
 
-    // And the bar still spans margin to margin, which is what it did before there were
-    // buttons: the row is the same height it always was, and the bar fills it.
+    // Bar spans margin..margin and height == scaled(BAR_PIXELS, metrics_scale()).
     let dc = unsafe { CreateCompatibleDC(None) };
     let metrics = TextMetrics::new(dc, 96, options().font_scale_percent).expect("metrics");
     let padding = metrics.padding;
@@ -1543,10 +1462,9 @@ fn the_hover_card_is_the_card_it_has_always_been() {
     );
 }
 
-/// A seek is measured across the bar and not across the row: on a pinned card the bar fills
-/// what is left of the content box between four buttons, so a press at the row's left edge is
-/// a press on the button there rather than on the first second of the file — and the share at
-/// the bar's own edge is nothing at all, never a negative and never a share of the whole.
+/// `bar_share_at(controls=true)` on pinned card: seek is measured across `bar.left`..
+/// `bar.left + bar.width` only; left edge -> 0.0, last pixel -> >0.99, one px outside either
+/// edge -> None; volume box sits right of the bar and its centre answers `Volume`, not `Seek`.
 #[test]
 fn a_seek_is_measured_across_the_bar_and_not_across_the_buttons() {
     let (width, _) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
@@ -1556,7 +1474,7 @@ fn a_seek_is_measured_across_the_bar_and_not_across_the_buttons() {
 
     let at = |x: i32, y: i32| bar_share_at(x, y, width, 96, options(), true);
 
-    // The bar's own edges are the beginning and the end, exactly as they are without buttons.
+    // Bar edges: left edge 0.0, last pixel >0.99, outside left/right None.
     assert_eq!(at(bar.left, centre), Some(0.0));
     let far = at(bar.left + bar.width - 1, centre).expect("the far end of the bar");
     assert!(far > 0.99, "and the last pixel of it is the end: {far}");
@@ -1567,8 +1485,7 @@ fn a_seek_is_measured_across_the_bar_and_not_across_the_buttons() {
     );
     assert_eq!(at(bar.left + bar.width, centre), None);
 
-    // Which is also what the row's own boxes say: the volume button is at the right of the
-    // card and is not a seek to the last second of the file however far right it is.
+    // Volume button centre answers `Volume`; `volume.left >= bar.left + bar.width`.
     let volume =
         control_box(CardControl::Volume, width, 96, options(), true).expect("a box to press");
     assert_eq!(
@@ -1590,14 +1507,12 @@ fn a_seek_is_measured_across_the_bar_and_not_across_the_buttons() {
     );
 }
 
-/// A card is as wide with its controls as without them: the four buttons are carved out of
-/// the bar rather than added to the card, so a pin's card is the width a hover's is and what
-/// the buttons cost is the track's length — which is still a track, because a bar a hundred
-/// pixels long is a different control.
+/// Row controls are carved out of the bar, not the card: pinned and hover cards measure the
+/// same box (4096 room, with full or single-fact content); bar width = content width -
+/// 4*scaled(`CONTROL_SIDE_PIXELS`) - 4*scaled(`CONTROL_GAP_PIXELS`) and stays > 0.
 #[test]
 fn the_controls_are_carved_out_of_the_bar_rather_than_out_of_the_card() {
-    // A card whose facts say plenty is as wide as its facts ask for either way — the row of
-    // buttons is paid for out of what the bar would have had, not out of the card.
+    // 4096 room: full-facts card measures identically with and without controls.
     let (plain, plain_height) =
         measure(&card(), 4096, 2160, 96, options()).expect("a measured card");
     let (with, with_height) =
@@ -1608,8 +1523,7 @@ fn the_controls_are_carved_out_of_the_bar_rather_than_out_of_the_card() {
         "a card with buttons is exactly the card it would have been without them"
     );
 
-    // And a card whose facts are narrow is not widened either: the width comes from the
-    // narrowest bar there is either way, and the buttons come out of that bar.
+    // Single-fact card at 4096 room: same width with/without `CardChrome::default()`.
     let narrow = |controls| Card {
         facts: vec![Fact {
             text: "FLAC".to_string(),
@@ -1633,8 +1547,7 @@ fn the_controls_are_carved_out_of_the_bar_rather_than_out_of_the_card() {
         "a narrow card is not widened by four buttons on it: {narrow_with} vs {narrow_plain}"
     );
 
-    // What the buttons cost is what the bar gave up: the four squares, the gaps between them
-    // and the margin at either end of the content box — and a track is left beside them.
+    // Bar edges: left = padding + 3*side + 3*gap, right = width - padding - side - gap.
     let side = scaled(CONTROL_SIDE_PIXELS, metrics_scale());
     let gap = scaled(CONTROL_GAP_PIXELS, metrics_scale());
     let padding = metrics_padding();
@@ -1660,14 +1573,13 @@ fn the_controls_are_carved_out_of_the_bar_rather_than_out_of_the_card() {
     );
 }
 
-/// The boxes of a card that carries its controls, as the page laid it out — the one definition
-/// both the painting and the hit test read, which is what the test above is about.
+/// Returns `Page::boxes` for `card` at `width` — the `CardBoxes` that `build_page` lays out
+/// and paint/hit test read (`control_boxes`).
 fn control_boxes_for(card: &Card, width: u32) -> Option<CardBoxes> {
     scrolled(card, width, 0).boxes
 }
 
-/// The pinned card with one of its two window buttons lit, the way the card is
-/// handed to the paint that draws a pointer resting on one.
+/// `pinned()` with explicit `hovered` and `pressed` controls for paint tests.
 fn lit(hovered: Option<CardControl>, pressed: Option<CardControl>) -> Card {
     Card {
         controls: Some(CardChrome {
@@ -1683,8 +1595,8 @@ fn lit(hovered: Option<CardControl>, pressed: Option<CardControl>) -> Card {
     }
 }
 
-/// The same card on the window a hand-off made of it: a window of its own rather than a pin of this
-/// process, which is the state its own detach button says (see `CardChrome::detached`).
+/// `lit` card with `CardChrome::detached = true` (window of its own;
+/// XREF: `src/text/audio_preview/card.rs::CardChrome`).
 fn detached(hovered: Option<CardControl>, pressed: Option<CardControl>) -> Card {
     let mut card = lit(hovered, pressed);
     if let Some(chrome) = card.controls.as_mut() {
@@ -1693,12 +1605,10 @@ fn detached(hovered: Option<CardControl>, pressed: Option<CardControl>) -> Card 
     card
 }
 
-/// The four window buttons stand in the card's top corner, over the name line: the
-/// drawn boxes begin at the gap below the window's own top edge and reach into the
-/// name line's own rows — room the margin does not have, a button being twice the
-/// side the margin alone would hold — and the name keeps the box and the scroll it
-/// has always had, running underneath the buttons while they are up (see
-/// `the_name_runs_underneath_the_window_buttons_while_they_are_up`).
+/// Window buttons sit in the top right corner over the name line: drawn boxes start `gap =
+/// scaled(WINDOW_BUTTON_GAP_PIXELS)` from top/right, side = 2*(padding - 2*gap), reaching into
+/// the name line's rows; order left->right `always_on_top`, `detach`, `minimize`, `close` with
+/// `gap` between each; name box and scroll match the hover card.
 #[test]
 fn the_window_buttons_stand_in_the_top_corner_over_the_name_line() {
     let (width, _) = measured_at_the_default_share(&pinned());
@@ -1712,12 +1622,7 @@ fn the_window_buttons_stand_in_the_top_corner_over_the_name_line() {
         let _ = DeleteDC(dc);
     }
 
-    // The name line is centred between the window's own top border
-    // and the rule under it: the ink of its glyphs — the neon circle
-    // and the name — is as far from the one as from the other. The
-    // buttons stand in the name's own rows, which the card has
-    // already, so they stand over a line that is centred rather than
-    // one that begins at the margin.
+    // Header ink is centred between y=0 and rule: header_top + ink_top == rule_top - (header_top + ink_bottom) - 1.
     let ink_top = metrics.ink_top[HEADER_LEVEL as usize];
     let ink_bottom = metrics.ink_bottom[HEADER_LEVEL as usize];
     assert_eq!(
@@ -1726,11 +1631,8 @@ fn the_window_buttons_stand_in_the_top_corner_over_the_name_line() {
         "the name line's ink is centred between the window's top border and the rule"
     );
 
-    // A button is a square stood back from the window's own top edge by the
-    // gap, with the same gap to the card's right border and between each pair
-    // of them — and a side twice what the margin alone would hold, which is room
-    // the margin does not have: the drawn box reaches into the name line's own
-    // rows, which is where a button that size ends.
+    // Each drawn box: top = gap, side = margin_side * 2 where margin_side = padding - gap * 2;
+    // close right = width - gap; minimize/detach/always_on_top each gap left of the next.
     let margin_side = metrics.padding - gap * 2;
     for button in [
         &boxes.always_on_top,
@@ -1785,9 +1687,7 @@ fn the_window_buttons_stand_in_the_top_corner_over_the_name_line() {
         "with the always_on_top at the far end of it, beside the detach"
     );
 
-    // The name's own box is the card's content box — the same box it is drawn
-    // in on a card with no buttons on it — and a name too long for it still has
-    // the whole width of it to scroll along.
+    // Name box (x, width) equals the hover card's: content box minus mark cell.
     let name = page.header.last().expect("the run the name is drawn in");
     let plain = scrolled(&card(), width, 0);
     let plain_name = plain.header.last().expect("the run the name is drawn in");
@@ -1803,12 +1703,11 @@ fn the_window_buttons_stand_in_the_top_corner_over_the_name_line() {
     );
 }
 
-/// While the two window buttons are up, the name runs underneath them:
-/// the box each stands in is the page's own colour, which is what keeps
-/// a name scrolling under one from running under its mark. The name's
-/// box and its scroll are unchanged, so a name the card has no room for
-/// still travels the whole width of the card — under the buttons and off
-/// the card's own edge.
+/// While `window_buttons` are up, each drawn box is cleared to page color before its mark is
+/// painted, hiding a scrolled name under it: at offset = name text width - name box width
+/// (end of runway), every row of `minimize.drawn` from header_top + ink_top to drawn.bottom is
+/// page_color while up; with `window_buttons: false` no mark is in the box's middle row and
+/// name ink is present in that corner.
 #[test]
 fn the_name_runs_underneath_the_window_buttons_while_they_are_up() {
     let long = "18 - The Longest Track Name On This Album (Remastered, 2026).flac";
@@ -1829,9 +1728,7 @@ fn the_name_runs_underneath_the_window_buttons_while_they_are_up() {
     let boxes = page.boxes.as_ref().expect("a card that carries controls");
     let name_run = page.header.last().expect("the run the name is drawn in");
 
-    // The name scrolled to the end of its runway, where its last
-    // glyphs stand at the right edge of the card — inside the
-    // corner the buttons stand in.
+    // Scroll offset to end of runway: last glyphs flush with the name box's right edge.
     let dc = unsafe { CreateCompatibleDC(None) };
     let metrics = TextMetrics::new(dc, 96, options().font_scale_percent).expect("metrics");
     let header_advance = metrics.advance[HEADER_LEVEL as usize];
@@ -1859,17 +1756,13 @@ fn the_name_runs_underneath_the_window_buttons_while_they_are_up() {
     let up_painted = render(&up, width, height, 96, options()).expect("a painted card");
     let down_painted = render(&down, width, height, 96, options()).expect("a painted card");
 
-    // The colors the paint reads, worked out here the same way: the
-    // page's own color, and the card's foreground — the ink the
-    // name's glyphs and the buttons' marks are painted in at rest,
-    // which is the same ink, so the two are told apart by row
-    // rather than by colour.
+    // Paint colors recomputed: page_color = theme.background, foreground = theme.foreground;
+    // name and resting window marks share foreground, so pixels are told apart by row.
     let theme = text_theme::loaded(options().theme).expect("the bundled theme");
     let page_color = rgb(theme.background());
     let foreground = rgb(theme.foreground());
 
-    // The ink of a pixel is its color read backwards: the buffer is
-    // blue, green, red, alpha, and a color is red, green, blue.
+    // Pixel buffer is BGRA; `ink()` reverses RGB to match.
     let pixel = |painted: &(Vec<u8>, u32, u32), x: i32, y: i32| -> [u8; 4] {
         let index = (y as usize * width as usize + x as usize) * 4;
         [
@@ -1881,24 +1774,14 @@ fn the_name_runs_underneath_the_window_buttons_while_they_are_up() {
     };
     let ink = |color: [u8; 3]| [color[2], color[1], color[0], 255];
 
-    // The minimize's own box, which is the one the name's end lands
-    // inside, and the row its mark is drawn in: the middle of the
-    // box, which is the name line's own top row or the margin's
-    // last row above it — a row the name's ink never stands in,
-    // because a line's ink begins below the leading its box
-    // leaves above it.
+    // `minimize.drawn` box and its middle row (mark row, above name ink).
     let drawn = boxes.minimize.drawn;
     let middle_row = (drawn.top + drawn.bottom) / 2;
-    // The rows of the name's own ink the box reaches: from the
-    // first row its glyphs stand in to the box's bottom, with
-    // the mark's row above them left out.
+    // Rows of the name's ink the minimize box reaches: header_top + ink_top .. drawn.bottom.
     let name_rows = page.header_top + metrics.ink_top[HEADER_LEVEL as usize]..drawn.bottom;
 
-    // While the buttons are up, the mark is drawn in the middle of
-    // the box, and every row of the name's ink the box reaches is
-    // the page's own colour: the name is painted first and
-    // cleared out of the box, so it runs underneath the button
-    // rather than under its mark.
+    // Buttons up: minimize mark ink appears in middle_row; every name ink row in the box is
+    // page_color (name painted first, then `fill_rect(button.drawn, page_color)` clears it).
     assert!(
         (drawn.left..drawn.right).any(|x| pixel(&up_painted, x, middle_row) == ink(foreground)),
         "the minimize's dash is drawn in the box's middle row while it is up"
@@ -1913,10 +1796,8 @@ fn the_name_runs_underneath_the_window_buttons_while_they_are_up() {
         }
     }
 
-    // While the buttons are down, the corner is the name's own: no
-    // mark in the middle row, and the name's ink in the rows the box
-    // stands in — the 'l' of '.flac', an ascender with ink at the
-    // glyph's top rows, at the end of the runway inside this very box.
+    // Buttons down: middle row is all page_color and some non-page ink appears in the box rows
+    // from the name's trailing glyphs.
     assert!(
         (drawn.left..drawn.right).all(|x| pixel(&down_painted, x, middle_row) == ink(page_color)),
         "no mark is drawn in the box's middle row while they are down"
@@ -1933,18 +1814,16 @@ fn the_name_runs_underneath_the_window_buttons_while_they_are_up() {
     );
 }
 
-/// The four window buttons are answered where their glyphs are drawn and a little
-/// beyond them: the middle of a drawn box is the button, the hit box reaches the
-/// window's own top edge above it and a cushion below it, and a row past the
-/// cushion is nothing at all.
+/// Window-button hit boxes: `hit.top == 0` (window top row); drawn-box middle and top row
+/// answer; rows through `hit.bottom - 1` answer; `hit.bottom` answers None; `hit.bottom ==
+/// drawn.bottom + drawn.top + scaled(1)` (gap + 1 px leading cushion at this scale).
 #[test]
 fn a_window_button_is_answered_where_its_glyph_is_and_a_little_beyond_it() {
     let (width, _) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
     let page = scrolled(&pinned(), width, 0);
     let boxes = page.boxes.as_ref().expect("a card that carries controls");
 
-    // The gap between the buttons, which is the card's own margin as far as
-    // a press is concerned: a button is a box, not a band.
+    // Midpoint of `minimize.drawn.right..close.drawn.left` gap: answers None.
     let between = (boxes.minimize.drawn.right + boxes.close.drawn.left) / 2;
 
     for (control, button) in [
@@ -1958,9 +1837,7 @@ fn a_window_button_is_answered_where_its_glyph_is_and_a_little_beyond_it() {
         let middle = (drawn.left + drawn.right) / 2;
         let at = |x: i32, y: i32| control_at(x, y, width, 96, options(), true);
 
-        // The middle of the drawn box, and the window's own top row above it:
-        // the cushion the hit box reaches to is part of the button, which is
-        // what makes a mark this small a thing a hand can hit at all.
+        // Drawn box middle and window top row (y=0): both answer this control.
         assert_eq!(
             at(middle, (drawn.top + drawn.bottom) / 2),
             Some(control),
@@ -1972,8 +1849,7 @@ fn a_window_button_is_answered_where_its_glyph_is_and_a_little_beyond_it() {
             "and so is the window's own top row, where the cushion reaches"
         );
 
-        // The rows under the drawn box, down to the hit box's own last row — the
-        // cushion below — and nothing past it.
+        // Rows drawn.bottom .. hit.bottom - 1 answer; hit.bottom is None.
         assert_eq!(
             at(middle, drawn.bottom),
             Some(control),
@@ -1990,13 +1866,8 @@ fn a_window_button_is_answered_where_its_glyph_is_and_a_little_beyond_it() {
             "while a row past it is nothing at all"
         );
 
-        // The cushion below the drawn box is the gap the button stands in
-        // plus a pixel of the name line's invisible leading — the same share
-        // of the button at every scale — and the hit box it ends reaches into
-        // the name's own rows, which is the room the buttons stand in: they
-        // are twice the margin's own side, and a hit box that stopped at the
-        // name line's top would answer for less than the button it is asked
-        // about.
+        // Cushion check: hit.bottom == drawn.bottom + drawn.top + scaled(1, scale)
+        // (top = gap; gap + 1 px leading == scaled(WINDOW_BUTTON_CUSHION_PIXELS) at 125%).
         let dc = unsafe { CreateCompatibleDC(None) };
         let metrics = TextMetrics::new(dc, 96, options().font_scale_percent).expect("metrics");
         let scale = metrics.scale;
@@ -2009,8 +1880,7 @@ fn a_window_button_is_answered_where_its_glyph_is_and_a_little_beyond_it() {
             "the cushion is the gap above the button plus a pixel of the leading"
         );
 
-        // And the margin beside the buttons answers nothing, nor does the gap
-        // between any two of them.
+        // x=0 margin and gap midpoint at the button row: both None.
         assert_eq!(
             at(0, (drawn.top + drawn.bottom) / 2),
             None,
@@ -2024,19 +1894,16 @@ fn a_window_button_is_answered_where_its_glyph_is_and_a_little_beyond_it() {
     }
 }
 
-/// The window buttons wear nothing but their marks: at rest each is drawn in
-/// the card's own ink, the one the pointer is on or holds is drawn in the accent
-/// the played part of the bar is drawn in, and the corner around them is the
-/// page's own color in every state — no wash, no box, no fill, in any state.
+/// Window buttons draw only their marks: at rest the stateful `AlwaysOnTop` uses numbers ink
+/// and `detach`/`minimize`/`close` use foreground; hovered/pressed non-stateful uses accent;
+/// rows < header_top outside the four drawn boxes are page_color in every state (no wash/fill/box).
 #[test]
 fn the_window_buttons_are_drawn_as_ink_on_the_corner_and_nothing_else() {
     let (width, height) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
     let page = scrolled(&pinned(), width, 0);
     let boxes = page.boxes.as_ref().expect("a card that carries controls");
 
-    // The colors the paint reads, worked out here the same way: the page's own
-    // color, the card's foreground, and the accent the played part of the bar is
-    // drawn in.
+    // Paint inks recomputed: page_color, foreground, accent (`support.function` readable), number.
     let theme = text_theme::loaded(options().theme).expect("the bundled theme");
     let page_color = rgb(theme.background());
     let foreground = rgb(theme.foreground());
@@ -2044,7 +1911,7 @@ fn the_window_buttons_are_drawn_as_ink_on_the_corner_and_nothing_else() {
         rgb(theme.style_for_scopes(&["support.function"]).foreground),
         page_color,
     );
-    // And the ink the facts line reads its numbers in, which is what the pin says it is on in.
+    // Numbers ink (`constant.numeric` readable) = AlwaysOnTop on-state ink.
     let number = readable(
         rgb(theme.style_for_scopes(&["constant.numeric"]).foreground),
         page_color,
@@ -2068,8 +1935,7 @@ fn the_window_buttons_are_drawn_as_ink_on_the_corner_and_nothing_else() {
     )
     .expect("a painted card");
 
-    // The ink of a pixel is its color read backwards: the buffer is blue, green,
-    // red, alpha, and a color is red, green, blue.
+    // Pixel buffer is BGRA; `ink()` reverses RGB.
     let pixel = |painted: &(Vec<u8>, u32, u32), x: i32, y: i32| -> [u8; 4] {
         let index = (y as usize * width as usize + x as usize) * 4;
         [
@@ -2085,8 +1951,7 @@ fn the_window_buttons_are_drawn_as_ink_on_the_corner_and_nothing_else() {
             .any(|y| (box_.left..box_.right).any(|x| pixel(painted, x, y) == want))
     };
 
-    // At rest, every button is drawn in the card's own ink — the ink the
-    // row's glyphs are painted in, verbatim.
+    // At rest: detach/minimize/close use foreground; always_on_top (on) uses number ink.
     for button in [&boxes.detach, &boxes.minimize, &boxes.close] {
         assert!(
             holds(&resting, button.drawn, ink(foreground)),
@@ -2100,8 +1965,7 @@ fn the_window_buttons_are_drawn_as_ink_on_the_corner_and_nothing_else() {
         boxes.always_on_top.drawn
     );
 
-    // The one the pointer is on, and the one it holds, are drawn in the accent —
-    // and the buttons beside the one the pointer is on keep the ink they had.
+    // Hovered Minimize uses accent, hovered Close keeps foreground; held Close uses accent.
     assert!(
         holds(&hovered, boxes.minimize.drawn, ink(accent)),
         "a hovered button is drawn in the accent"
@@ -2115,9 +1979,7 @@ fn the_window_buttons_are_drawn_as_ink_on_the_corner_and_nothing_else() {
         "and a held button is drawn in the accent as well"
     );
 
-    // The corner is the page's own color everywhere but the two drawn boxes, in
-    // every state: nothing of a button is drawn but its mark, so there is no
-    // wash under one and no box around one.
+    // Rows 0..header_top outside all four drawn boxes are page_color for resting/hovered/held.
     for painted in [&resting, &hovered, &held] {
         for y in 0..page.header_top {
             for x in 0..width as i32 {
@@ -2143,8 +2005,7 @@ fn the_window_buttons_are_drawn_as_ink_on_the_corner_and_nothing_else() {
         }
     }
 
-    // The minimize is one dash: a single pixel row of ink inside its box, and
-    // the close two strokes crossing, which are more than one row.
+    // Minimize ink spans 1 row; close and detach span >1 row.
     let rows_of_ink = |painted: &(Vec<u8>, u32, u32), box_: RECT| -> Vec<i32> {
         (box_.top..box_.bottom)
             .filter(|&y| (box_.left..box_.right).any(|x| pixel(painted, x, y) != ink(page_color)))
@@ -2164,8 +2025,7 @@ fn the_window_buttons_are_drawn_as_ink_on_the_corner_and_nothing_else() {
         "and the detach is two windows, more than one row of them"
     );
 
-    // And it is two windows rather than a block: the middle of the mark is the inside of the
-    // window in front, and the column its outline runs down is ink.
+    // Detach marks two windows: box centre is page_color (clear interior), left+inset column is foreground.
     let drawn = boxes.detach.drawn;
     let inset = (drawn.right - drawn.left) / 4;
     let middle = (
@@ -2184,18 +2044,17 @@ fn the_window_buttons_are_drawn_as_ink_on_the_corner_and_nothing_else() {
     );
 }
 
-/// A window of its own says so in its own detach button: the mark wears the ink the pin beside it
-/// wears when the window is kept on top — the numbers' own — and lights a step further toward white
-/// under the hand, which is the same pair of states the always-on-top button is drawn in (see
-/// `CardChrome::detached`). A pin's detach is the card's own ink at rest and the accent under the
-/// hand, so what became of the window is read from the ink alone.
+/// Detach button states: pin detach uses foreground; detached window detach uses numbers ink
+/// (same as AlwaysOnTop on-state) and `blend(number, white, 0.35)` on hover, never accent;
+/// AlwaysOnTop keeps number ink in both cards.
+/// XREF: `src/text/audio_preview/card.rs::CardChrome` (`detached`).
 #[test]
 fn the_detach_of_a_window_of_its_own_wears_the_pin_s_own_ink() {
     let (width, height) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
     let page = scrolled(&pinned(), width, 0);
     let boxes = page.boxes.as_ref().expect("a card that carries controls");
 
-    // The colors the paint reads, worked out here the same way the card's own paint works them out.
+    // Paint inks recomputed as paint does: page_color, foreground, number, accent, lit_number.
     let theme = text_theme::loaded(options().theme).expect("the bundled theme");
     let page_color = rgb(theme.background());
     let foreground = rgb(theme.foreground());
@@ -2207,7 +2066,7 @@ fn the_detach_of_a_window_of_its_own_wears_the_pin_s_own_ink() {
         rgb(theme.style_for_scopes(&["support.function"]).foreground),
         page_color,
     );
-    // The brighter one a mark that carries a state is drawn in while the hand is on it.
+    // Lit stateful ink: `blend(number, white, 0.35)` (paint's lit stateful branch).
     let lit_number = crate::text::text_paint::blend(number, [255, 255, 255], 0.35);
 
     let pin = render(&pinned(), width, height, 96, options()).expect("a painted card");
@@ -2221,7 +2080,7 @@ fn the_detach_of_a_window_of_its_own_wears_the_pin_s_own_ink() {
     )
     .expect("a painted card");
 
-    // The ink of a pixel is its color read backwards: the buffer is blue, green, red, alpha.
+    // Pixel buffer is BGRA.
     let ink = |color: [u8; 3]| [color[2], color[1], color[0], 255];
     let holds = |painted: &(Vec<u8>, u32, u32), box_: RECT, want: [u8; 4]| -> bool {
         (box_.top..box_.bottom).any(|y| {
@@ -2237,8 +2096,7 @@ fn the_detach_of_a_window_of_its_own_wears_the_pin_s_own_ink() {
         })
     };
 
-    // A pin's own detach is the card's ink, and the pin beside it is the numbers' because the window
-    // is kept on top: the two buttons are told apart at rest.
+    // Pin: detach = foreground; always_on_top (on) = number ink (states distinct at rest).
     assert!(
         holds(&pin, boxes.detach.drawn, ink(foreground)),
         "a pin's detach is drawn in the card's own ink: {:?}",
@@ -2249,8 +2107,7 @@ fn the_detach_of_a_window_of_its_own_wears_the_pin_s_own_ink() {
         "and the pin that is kept on top in the numbers' ink"
     );
 
-    // The same button on a window of its own: the ink the pin beside it says its state in, and a step
-    // toward white under the hand — not the accent, which is a button with no state to show.
+    // Detached: detach = number ink; hovered detach = lit_number; accent never used for it.
     assert!(
         holds(&own, boxes.detach.drawn, ink(number)),
         "a window of its own draws its detach in the pin's own ink: {:?}",
@@ -2270,11 +2127,9 @@ fn the_detach_of_a_window_of_its_own_wears_the_pin_s_own_ink() {
     );
 }
 
-/// The detach takes its place in the corner without moving either end of the cluster: the row a
-/// hand asks the buttons for is still the one the band says — a band as tall as a hit box, which
-/// a button fewer or more does not touch — and the span still begins at the always-on-top's own
-/// left and ends past the close's right, the detach standing inside the two rather than beside
-/// them.
+/// `window_button_span` covers `always_on_top.drawn.left - reveal .. close.drawn.right +
+/// reveal` (reveal = scaled(`WINDOW_BUTTON_REVEAL_PIXELS`) on each end), so detach lies inside
+/// both ends; `window_button_band` == `boxes.close.hit.bottom` (hit box height).
 #[test]
 fn the_detach_stays_inside_the_span_the_buttons_are_asked_for_in() {
     let (width, _) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
@@ -2304,9 +2159,8 @@ fn the_detach_stays_inside_the_span_the_buttons_are_asked_for_in() {
     );
 }
 
-/// The pin stands the height of the cross beside it, at every size a card is drawn at: its
-/// ceiling is painted on the cross's own first row and its stem ends on the cross's own last
-/// row, rather than a size larger and centred a row beyond them on either end.
+/// AlwaysOnTop pin mark spans the same ink rows (first..last) as the close cross at
+/// 96/144/192 DPI and 125/200% text (`src/text/audio_preview/page.rs::paint_window_button`).
 #[test]
 fn the_pin_stands_the_height_of_the_cross_beside_it() {
     for (dpi, options) in [
@@ -2334,8 +2188,7 @@ fn the_pin_stands_the_height_of_the_cross_beside_it() {
         let boxes = page.boxes.as_ref().expect("a card that carries controls");
         let painted = render(&pinned(), width, height, dpi, options).expect("a painted card");
 
-        // The page's own color, which every pixel of a drawn box is cleared to before a mark is
-        // painted in it: a mark is whatever rows of the box are left holding something else.
+        // Page color = `theme.background` in BGRA; paint clears each drawn box to it before the mark.
         let clear = {
             let color = rgb(theme.background());
             [color[2], color[1], color[0], 255]
@@ -2367,8 +2220,9 @@ fn the_pin_stands_the_height_of_the_cross_beside_it() {
     }
 }
 
-/// The pin says whether the window is kept on top in the ink the card reads its own numbers in,
-/// and wears the accent under the hand exactly as the two buttons beside it do.
+/// AlwaysOnTop ink states across Dark/Light themes: on = numbers ink; off = foreground (same
+/// as resting close); hovered off = accent (same as hovered close); hovered on =
+/// `blend(numbers, white, 0.35)` and brighter than resting on; on/off differ in both states.
 #[test]
 fn the_pin_says_it_is_on_top_in_the_ink_the_numbers_are_read_in() {
     let (width, height) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
@@ -2399,9 +2253,7 @@ fn the_pin_says_it_is_on_top_in_the_ink_the_numbers_are_read_in() {
                 .sum::<i32>()
         };
 
-        // A mark's ink, taken from the pixel of its box furthest from the page: a stroked mark is
-        // softened at every edge, and what stands for its ink is the middle of a stroke rather
-        // than one of those.
+        // Mark ink = pixel in the drawn box farthest (L1) from page color: stroke centres, not anti-aliased edges.
         let ink_in = |always_on_top: bool, hovered: Option<CardControl>, rect: RECT| -> [u8; 4] {
             let card = Card {
                 controls: Some(CardChrome {
@@ -2481,9 +2333,8 @@ fn the_pin_says_it_is_on_top_in_the_ink_the_numbers_are_read_in() {
     }
 }
 
-/// The facts line travels only as far as the runs it really draws want: a fact with nothing to say
-/// is no fact and no parting mark of its own, so a line whose channels fact is empty is a line of
-/// single marks whose travel is the width of the runs drawn and not one mark more.
+/// Empty fact text (`channel_label(0) -> ""`) is dropped with its separator: drawn line is
+/// the 4 non-empty facts + 3 separators; `facts_scroll.travel == facts_width - box_width`.
 #[test]
 fn a_facts_line_is_no_wider_than_the_runs_it_draws() {
     let mut card = card();
@@ -2513,8 +2364,7 @@ fn a_facts_line_is_no_wider_than_the_runs_it_draws() {
         "the line is wider than the room the clock leaves for it"
     );
 
-    // The room the card the whole line fits in draws it in, whole: what is laid there is what the
-    // travel was measured from.
+    // Wide card (want + 2*padding + 40 advances): facts drawn = 4 facts + 3 marks; sum(width) == want.
     let want = scroll.travel + box_width;
     let wide = (want + metrics_padding() * 2 + body_advance() * 40) as u32;
     let page = scrolled(&card, wide, 0);
@@ -2543,9 +2393,8 @@ fn a_facts_line_is_no_wider_than_the_runs_it_draws() {
     );
 }
 
-/// A facts line scrolled across a card that has no room for it ends on a character at every offset
-/// of its travel: the parting mark before a fact is drawn only where that fact is, so the line never
-/// comes to rest on a dangling ` · `.
+/// At every offset 0..=travel, drawn facts text is non-empty, does not end with a space, and
+/// never ends with the `" · "` separator (separator emitted only when its following fact is laid).
 #[test]
 fn a_scrolled_facts_line_never_ends_on_a_parting_mark() {
     let card = card();
@@ -2576,10 +2425,10 @@ fn a_scrolled_facts_line_never_ends_on_a_parting_mark() {
     }
 }
 
-/// A facts line at rest ends where its last whole fact does: the box it is drawn in is drawn back from
-/// the room the clock leaves to the end of the last fact that fits there, so a card too narrow for its
-/// line says `Opus · 48 kHz · stereo` rather than a fact cut through. The edge is read of the facts the
-/// line has, so two lines end in two different places.
+/// Resting facts box ends at last whole fact (`facts_edge`): drawn text is a shorter prefix of
+/// the full `" · "`-joined line, never trailing a separator; each drawn run keeps full
+/// `text_width`; last run right == `facts_edge` == padding + width(drawn) <= room; Opus vs
+/// Ogg Vorbis first facts produce different edges.
 #[test]
 fn a_resting_facts_line_ends_where_its_last_whole_fact_does() {
     let advance = body_advance();
@@ -2653,8 +2502,8 @@ fn a_resting_facts_line_ends_where_its_last_whole_fact_does() {
     );
 }
 
-/// A line the room holds whole is the room the clock leaves, whole: there is nothing to draw the box
-/// back from, so a card says every fact it has and never travels.
+/// When `room >= facts_width`, `facts_edge` returns `room` itself: all 5 facts + 4 separators
+/// drawn (`facts.len() - 3 == 2*n - 1`) and `facts_scroll.moves()` is false.
 #[test]
 fn a_facts_line_the_room_holds_whole_is_drawn_in_the_whole_room() {
     let advance = body_advance();
@@ -2684,9 +2533,9 @@ fn a_facts_line_the_room_holds_whole_is_drawn_in_the_whole_room() {
     );
 }
 
-/// The facts a resting line has no room for come into view only once the scroll has carried the line:
-/// the travel is what the line runs past the box it is drawn in, which is what leaves the last fact
-/// flush with the box's edge at the far end of it.
+/// Scroll travel = `facts_width - (facts_edge - padding)`; resting page hides "12.3 MB";
+/// at offset = travel drawn text ends with "12.3 MB", omits first fact ("FLAC"), and last
+/// run's right edge == `facts_edge`.
 #[test]
 fn a_scrolled_facts_line_lays_the_facts_at_rest_left_out() {
     let card = card();
@@ -2743,9 +2592,9 @@ fn a_scrolled_facts_line_lays_the_facts_at_rest_left_out() {
     );
 }
 
-/// A room too narrow for even the first fact of the line draws that fact cut rather than leaving the
-/// line empty: a card with no room for its facts is a card that has to scroll them, not one that says
-/// nothing.
+/// When not even the first fact fits whole, `facts_edge` returns the full room (`right`) and
+/// `fact_runs` clips the first fact to `right`: 1 fact run, full text, width < `text_width`,
+/// `x + width == right`.
 #[test]
 fn a_room_too_narrow_for_the_first_fact_still_draws_it() {
     let mut card = card();
@@ -2782,11 +2631,10 @@ fn a_room_too_narrow_for_the_first_fact_still_draws_it() {
     );
 }
 
-/// **A card's name is a file's name, and a file can be called `漢字Sample file`.** Consolas
-/// carries no CJK, so a Chinese glyph in a name is drawn out of the font the system links in at a
-/// width of its own. A name counted at one advance a character was measured shorter than it is
-/// drawn: judged to fit the card, drawn once, and clipped at rest with its end eaten — never
-/// scrolled, because the scroll thought there was nothing to scroll.
+/// Width is measured, not counted per char: CJK glyphs come from a wider fallback font, so a
+/// `"中"` name of `room / advance` chars exceeds the room when measured (`drawn > counted`),
+/// and `NameScroll::of` scrolls it with `travel == drawn - room`; same-count Latin (`"x"`)
+/// has travel 0.
 #[test]
 fn a_name_the_face_has_no_glyph_for_is_scrolled_rather_than_clipped() {
     let advance = {
@@ -2800,7 +2648,7 @@ fn a_name_the_face_has_no_glyph_for_is_scrolled_rather_than_clipped() {
     let scale = metrics_scale();
     let style = super::page::name_style();
 
-    // A name whose counted width just fits the room, and whose drawn width does not.
+    // `characters = room / advance` (>= 6): counted width fits, measured width exceeds room.
     let width = narrowest_card();
     let room = width as i32 - metrics_padding() * 2 - advance * super::card::MARK_CELL_ADVANCES;
     let characters = (room / advance).max(6) as usize;
@@ -2824,8 +2672,7 @@ fn a_name_the_face_has_no_glyph_for_is_scrolled_rather_than_clipped() {
         "and its travel is what it runs past that room, measured rather than counted"
     );
 
-    // A Latin name of the same character count does fit, and is held — the count was never wrong for
-    // the glyphs the face carries.
+    // Same count of "x" fits: `NameScroll::of` travel == 0 (fixed advance exact for face glyphs).
     let latin = "x".repeat(characters);
     assert!(
         NameScroll::of(&latin, width, 96, options()).travel == 0,

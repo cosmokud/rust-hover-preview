@@ -1,18 +1,16 @@
-//! Archive previews: what an archive holds, drawn as a tree.
+//! Archive previews: an archive's listing as a painted page — summary header over a capped tree.
 //!
-//! The page is a summary header over a capped tree of the archive's own contents
-//! — folders first, each row indented by its depth, every file's size
-//! right-aligned and every name cut rather than wrapped. It is painted with the
-//! same GDI layer a text preview uses and colored by the same theme, which is
-//! what keeps the two previews looking like one app; what it never does is ask
-//! the highlighter anything, because there is nothing to highlight: the rows come
-//! from `archive_listing`, which reads the archive's table of contents and no
-//! member of it.
+//! Page: header (`header_runs`), hairline rule, then `Tree::rows` (folders first, indented by
+//! depth; file sizes right-aligned; row names cut by `cut_to_width`, never wrapped). Painted
+//! via `src/text/text_paint.rs` + `src/text/text_theme.rs` like the text and audio cards; no
+//! syntax highlighter is involved. Rows come from
+//! `src/readers/archive_listing.rs::listing_for` — reads the archive's own table of contents,
+//! never member contents.
 //!
-//! Two calls share the work, as they do for text: `measure` answers how big the
-//! page wants to be before the window is placed, and `render` fills the box the
-//! layout settled on. Both build the same page and neither keeps it — the listing
-//! they are built from is what is cached.
+//! `measure` returns the box the page wants (`build_page` clamped to `max_width`/`max_height`);
+//! `render` paints the same `build_page` for the settled box into a `DibSurface` (BGRA pixels).
+//! Neither keeps the `Page`; the cached value is the `Arc<Listing>` from
+//! `src/readers/archive_listing.rs::listing_for` (`LISTINGS`, keyed by path + mtime + len).
 
 use crate::config::config::TextTheme;
 use crate::readers::archive_listing::{self, ArchiveEntry, Listing};
@@ -28,45 +26,46 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, EnumFontFamiliesExW, HDC, LOGFONTW, TEXTMETRICW,
 };
 
-/// Rows the tree draws before it stops. Past this the page says how many are
-/// left, because a preview is something to glance at, not a file manager.
+/// Row cap for a hover card (`Tree::rows`); `Tree::every_row` (pin text) is uncapped.
+/// GOTCHA: `build_page` appends its note only when rows exceed box capacity or the listing is
+/// capped/truncated/encrypted/empty — rows dropped purely by this cap get no note when the box
+/// can show all 100.
 const MAX_ROWS: usize = 100;
 
-/// Spaces one level of depth is indented by. Three reads as a tree without
-/// pushing a deep path off the right edge.
+/// Depth indent per tree level, in body advances (painted) / spaces (`listing_text`); three
+/// reads as a tree without pushing a deep path off the right edge.
 const INDENT_SPACES: i32 = 3;
 
-/// The cell an entry's icon is drawn in, in advances. Fixed, so every name starts
-/// at the same column whatever the glyph's own advance is.
+/// Icon cell width in body advances; fixed so every row name starts at the same column
+/// regardless of the glyph's own advance. Added to `ICON_TEXT_GAP_ADVANCES` for the icon run
+/// width and the name's left offset (`icon_cell` in `build_page`, `cell` in `header_runs`).
 const ICON_CELL_ADVANCES: i32 = 2;
 
-/// Room kept after that cell, so a glyph that fills it is not drawn against the
-/// name beside it.
+/// Gap after the icon cell in body advances, so a glyph filling the cell does not touch the name.
 const ICON_TEXT_GAP_ADVANCES: i32 = 1;
 
-/// Room between the widest name and the size column.
+/// Gap between the widest row name and the size column, in body advances; reserved in both
+/// `widest_row` and `name_room` so name cutting never eats into the size column.
 const SIZE_GAP_ADVANCES: i32 = 3;
 
-/// The size level the summary line is set in. Icons are drawn at the level of
-/// the text they stand beside, so the two share a baseline and line up without
-/// any nudging.
+/// Type level for the header text and its archive icon (same level, so baselines align without
+/// nudging); row icons use `BODY_LEVEL` beside row names.
 const HEADER_LEVEL: u8 = 3;
 
-/// The hairline under the header, and the room kept around it.
+/// Hairline under the header: `RULE_PIXELS` thick, with `RULE_GAP_PIXELS` scaled above and below.
 const RULE_PIXELS: i32 = 1;
 const RULE_GAP_PIXELS: i32 = 5;
 
-/// The narrowest a page is worth drawing, in body advances, so an archive of two
-/// short names still gets a window that looks like one.
+/// Minimum content width in body advances, so an archive of two short names still gets a
+/// card-like window; floors `content_width` in `build_page`.
 const MIN_CONTENT_ADVANCES: i32 = 16;
 
-/// The icon faces Windows ships, newest first: Windows 11 has Segoe Fluent Icons
-/// and Windows 10 the MDL2 set it replaces, and every glyph this preview asks for
-/// exists in both.
+/// Windows icon faces, newest first (`Segoe Fluent Icons` on Windows 11, `Segoe MDL2 Assets` on
+/// Windows 10); `detect_icon_face` picks the first installed. All `ICON_*` code points below
+/// exist in both faces — re-check both fonts before changing a glyph.
 const ICON_FACES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 
-/// The glyphs, by the name the icon list gives them. Neither face is guaranteed
-/// to carry a glyph for a given code point, so each is checked by eye once.
+/// Row/header icon code points (Segoe icon-font PUA); each must exist in both `ICON_FACES`.
 const ICON_ARCHIVE: char = '\u{E7B8}';
 const ICON_FOLDER: char = '\u{E8B7}';
 const ICON_FILE: char = '\u{E8A5}';
@@ -76,17 +75,19 @@ const ICON_AUDIO: char = '\u{E8D6}';
 const ICON_CODE: char = '\u{E943}';
 const ICON_PDF: char = '\u{E9F9}';
 
-/// The options a preview is built with, passed in rather than read from the
-/// configuration here so a caller's intent cannot drift from what is drawn.
+/// Preview inputs, passed in by the caller rather than read from config here so layout and
+/// paint see the same intent; built by
+/// `src/ui/preview_window/media_data.rs::current_archive_options`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArchivePreviewOptions {
     pub(crate) theme: TextTheme,
-    /// The tray's `Text → Font Size` percentage, a share of the display's screen
-    /// height like a text page's (see `TextMetrics::for_screen_height`).
+    /// Tray `Text → Font Size` percentage; UNIT: percent, anchored to screen height like a text
+    /// page (`src/text/text_paint.rs::TextMetrics::for_screen_height`).
     pub(crate) font_scale_percent: u32,
 }
 
-/// The box the page wants, bounded by what the display can give it.
+/// Box the page wants for `path`, clamped to `max_width`/`max_height` by `build_page`.
+/// CONTRACT: returns `(page.width, page.height)`; `None` if listing, theme, or memory DC fails.
 pub(crate) fn measure(
     path: &Path,
     max_width: u32,
@@ -112,7 +113,8 @@ pub(crate) fn measure(
     result
 }
 
-/// The page painted into the box the layout settled on.
+/// Paints `path`'s page into a `width` x `height` `DibSurface`.
+/// CONTRACT: returns `(BGRA opaque pixels, width, height)`; `DibSurface::pixels` forces alpha 255.
 pub(crate) fn render(
     path: &Path,
     width: u32,
@@ -133,17 +135,20 @@ pub(crate) fn render(
     Some((surface.pixels(), surface.width, surface.height))
 }
 
-/// The listing as plain text, one line per row of the tree: the header line, every row
-/// there is (not the hundred a hover's card is capped at), and the note where the listing
-/// itself stopped early.
+/// Archive listing as plain text: header line, blank separator, one line per `Tree::every_row`
+/// (uncapped, unlike the hover card's `MAX_ROWS`), then `note_text` when the listing is capped,
+/// truncated, encrypted, or empty.
 ///
-/// This is the text a pinned archive is worked in as (see the loader's pinned arm in
-/// `load_archive_preview`): the same words the painted page shows — the header's own
-/// pieces, each row's indent, name, its `(encrypted)` mark where there is one and its
-/// size — with the row's icon glyph in front of it, the same glyph the painted page
-/// draws, on the machines that have an icon face to draw it in. Nothing here is cut to
-/// a box: a name too long for the window wraps in the page the way a long line of a text
-/// file does, and a copy takes the whole line either way.
+/// Source for a pinned archive's text page: the pinned arm of
+/// `src/ui/preview_window/load.rs::load_archive_preview` registers this via
+/// `src/text/text_preview/document.rs::register_listing_text`, so the pin gets the text page's
+/// scrollbar, selection, caret, and find bar.
+///
+/// CONTRACT: same words as `build_page` — `header_parts` text, row indent (`INDENT_SPACES`),
+/// row glyph + two spaces when `icon_face()` is `Some`, row name, `ENCRYPTED_MARK`, and two
+/// spaces + `format_size` for files only; header gets `ICON_ARCHIVE` + two spaces under the same
+/// condition (no icon face -> no glyph in either page or text). Nothing is cut to a box: the
+/// text page wraps long lines and copy takes the whole line.
 pub(crate) fn listing_text(path: &Path) -> Option<String> {
     let listing = archive_listing::listing_for(path, None)?;
     let name = file_name(path);
@@ -151,9 +156,9 @@ pub(crate) fn listing_text(path: &Path) -> Option<String> {
     let tree = Tree::build(&listing.entries);
     let (files, folders) = tree.counts();
 
-    // The glyphs are the painted page's, kept: a row's icon stands where the painted row
-    // stands it, before its name, and the header's archive glyph before its name — on a
-    // machine with no icon face neither page draws one, and neither text carries one.
+    // Glyphs mirror the painted page: `ICON_ARCHIVE` + two spaces before the header, then
+    // `icon_glyph` + two spaces before each row name — only when `icon_face()` is `Some`, the
+    // same condition `build_page` / `header_runs` use.
     let glyphs = icon_face().is_some();
     let mut header: String = header_parts(&listing, &name, files, folders)
         .iter()
@@ -162,8 +167,7 @@ pub(crate) fn listing_text(path: &Path) -> Option<String> {
     if glyphs {
         header = format!("{ICON_ARCHIVE}  {header}");
     }
-    // The blank line under the header is the rule the painted page draws under it: the
-    // title stands on its own line, clear of the rows, in the text as on the card.
+    // Blank line stands in for the painted hairline rule under the header (`PageLine { rule }`).
     let mut lines: Vec<String> = vec![header, String::new()];
 
     for row in tree.every_row() {
@@ -183,9 +187,9 @@ pub(crate) fn listing_text(path: &Path) -> Option<String> {
         lines.push(line);
     }
 
-    // The note a hover's card ends on where the listing itself holds less than the
-    // archive: stopped early, encrypted, or empty. Rows past the card's hundred are not
-    // a note here — they are lines of the page, below.
+    // Listing-level note only; rows past `MAX_ROWS` were already emitted above by `every_row`.
+    // `hidden = 0` selects the floor wording for capped/truncated listings; `note_text` priority
+    // is encrypted_headers -> empty -> scan_capped/read_truncated -> hidden count.
     if listing.scan_capped
         || listing.read_truncated
         || listing.encrypted_headers
@@ -205,7 +209,7 @@ fn file_name(path: &Path) -> String {
 
 // ----------------------------------------------------------------------- tree
 
-/// One entry, or one directory the archive only implies.
+/// One tree entry, or a directory implied by a nested entry path.
 struct Node {
     name: String,
     is_dir: bool,
@@ -214,19 +218,18 @@ struct Node {
     children: Vec<usize>,
 }
 
-/// The entries arranged as a tree, in the arena the walk descends through.
+/// Tree arena: `nodes[0]` is the synthetic root; children hold indices into `nodes`.
 struct Tree {
     nodes: Vec<Node>,
 }
 
 impl Tree {
-    /// Build the tree from the entries' own paths.
+    /// Build the tree from entry paths; missing parent directories are synthesized so
+    /// `docs/report.pdf` works without a `docs/` entry, and header folder counts reflect the tree
+    /// (a file manager's view), not raw archive entries.
     ///
-    /// An entry is a path, not a placement: `docs/report.pdf` states a file and
-    /// its folder, and a zip written without `docs/` as an entry of its own still
-    /// holds one. A directory is therefore made where it is missing, which is
-    /// also why the header counts folders the way a file manager would rather
-    /// than the way the archive happens to be stored.
+    /// CONTRACT: segments split on '/', empty segments skipped; an empty path is skipped. File
+    /// leaves record `size`/`encrypted`; folder rows always report 0/false.
     fn build(entries: &[ArchiveEntry]) -> Self {
         use std::collections::HashMap;
 
@@ -272,9 +275,9 @@ impl Tree {
                 };
 
                 if last && !entry.is_dir {
-                    // A name that is a file here and a folder elsewhere is the
-                    // archive listing the same place twice, and the folder is
-                    // what holds the rest of it.
+                    // Same path seen as file and folder: if this node already has children,
+                    // keep it a folder (folder wins); otherwise the file entry overwrites the
+                    // leaf fields.
                     if tree.nodes[node].is_dir && !tree.nodes[node].children.is_empty() {
                         break;
                     }
@@ -283,8 +286,8 @@ impl Tree {
                     node.size = entry.size;
                     node.encrypted = entry.encrypted;
                 } else if !last {
-                    // A segment with something under it is a folder, whatever a
-                    // member of the same name said first.
+                    // Non-final segment: force folder even if a file entry for the same name
+                    // came first.
                     tree.nodes[node].is_dir = true;
                 }
 
@@ -296,8 +299,8 @@ impl Tree {
         tree
     }
 
-    /// Folders first, then files, each by name — case-insensitively, and with
-    /// digit runs compared as numbers, so `report2` sits before `report10`.
+    /// Sort children recursively: folders before files, then `natural_order` (case-insensitive,
+    /// digit runs numeric: `report2` before `report10`).
     fn sort_children(&mut self, index: usize) {
         let children = self.nodes[index].children.clone();
         for child in &children {
@@ -317,7 +320,7 @@ impl Tree {
         self.nodes[index].children = children;
     }
 
-    /// How many files and folders the tree holds, the root not counted.
+    /// Count `(files, folders)` over `nodes[1..]`; synthetic root at index 0 excluded.
     fn counts(&self) -> (usize, usize) {
         let mut files = 0usize;
         let mut folders = 0usize;
@@ -332,16 +335,14 @@ impl Tree {
         (files, folders)
     }
 
-    /// The rows to draw, in the order they are drawn: the walk descends into a
-    /// folder before moving on, so a folder is followed by what it holds.
+    /// Hover-card rows: depth-first walk from the root, capped at `MAX_ROWS`; single-child folder
+    /// chains collapse via `push_chain`.
     fn rows(&self) -> Vec<TreeRow> {
         self.rows_up_to(MAX_ROWS)
     }
 
-    /// Every row there is, for a reader who is going to work in the listing
-    /// rather than glance at it: a pinned archive is a page of text, and a page
-    /// a search can be made of holds the entries past the first hundred as well
-    /// as the ones a hover's card shows (see `listing_text`).
+    /// All rows (`rows_up_to(usize::MAX)`) for `listing_text`: a pinned archive's text page
+    /// keeps entries past the hover card's `MAX_ROWS` cap.
     fn every_row(&self) -> Vec<TreeRow> {
         self.rows_up_to(usize::MAX)
     }
@@ -376,10 +377,9 @@ impl Tree {
         }
     }
 
-    /// Draw one folder, and the folders under it that hold nothing but the next
-    /// one, as a single row: `a/b/c/` saves the two rows that would have held a
-    /// single name each. Returns the deepest folder the row stands for, whose
-    /// children are walked next.
+    /// Emit one row for a folder and its single-child folder chain (`a/b/c/` collapsed into one
+    /// row; `covers` = collapsed node count). Returns the deepest folder index so `walk` descends
+    /// its children at `depth + 1`. Chain stops when the sole child is a file, or on 0/2+ children.
     fn push_chain(&self, start: usize, depth: usize, rows: &mut Vec<TreeRow>) -> usize {
         let mut index = start;
         let mut name = self.nodes[index].name.clone();
@@ -419,21 +419,21 @@ struct TreeRow {
     name: String,
     is_dir: bool,
     size: u64,
-    /// Whether the entry behind this row has to be unlocked before it can be read. A
-    /// folder row is never one: a container's own headers are encrypted or they are not,
-    /// which is the listing's answer rather than a row's.
+    /// Whether the file entry behind this row needs a password to be read; always false for
+    /// folder rows (container-level encryption is `Listing::encrypted_headers`, not a row).
     encrypted: bool,
-    /// Tree nodes this row stands for, which is more than one where a chain of
-    /// single-child folders was collapsed.
+    /// Tree nodes this row represents: >1 where `push_chain` collapsed a single-child folder
+    /// chain.
     covers: usize,
 }
 
-/// What a row says about an entry that needs a password to be read. It is written beside the
-/// name rather than in a column of its own: it is rare, and the name is what it applies to.
+/// Mark appended beside a row name for an encrypted file entry; kept inline rather than in a
+/// column because encryption is rare and applies to the name.
 const ENCRYPTED_MARK: &str = " (encrypted)";
 
-/// Compare two names the way a person reads a list: without case, and with the
-/// numbers in them counting as numbers.
+/// Human list order: case-insensitive, ASCII digit runs compared numerically (`report2` before
+/// `report10`). Numeric ties break on raw digit-run length (leading zeros sort after), then on
+/// remaining length.
 fn natural_order(left: &str, right: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
@@ -483,12 +483,11 @@ fn natural_order(left: &str, right: &str) -> std::cmp::Ordering {
 
 // ----------------------------------------------------------------------- page
 
-/// One run of the page: a piece of text drawn at `x`, in one style.
+/// One run of the painted page: text at `x`, in one `TextStyle`.
 ///
-/// `width` is measured rather than counted (see `text_width`), so an entry named in Chinese is as
-/// wide as its own glyphs are drawn. Nothing of a run is ever cut out of it — a name too long for
-/// its column is cut to a string before it becomes a run — so the painting is GDI's own layout,
-/// which is the one the measurement was taken from.
+/// CONTRACT: `width` is measured via `text_width` -> `text_paint::run_width` (non-ASCII fallback
+/// advances, not char count), and `paint` clips each run to exactly `x..x + width`, so GDI's
+/// layout matches the measurement. Row names are cut by `cut_to_width` before becoming a run.
 struct PageRun {
     text: String,
     x: i32,
@@ -496,7 +495,7 @@ struct PageRun {
     style: TextStyle,
 }
 
-/// One line of the page, or the hairline under the header.
+/// One page line, or the hairline rule under the header (`rule == true`).
 struct PageLine {
     runs: Vec<PageRun>,
     top: i32,
@@ -504,7 +503,9 @@ struct PageLine {
     rule: bool,
 }
 
-/// A painted page: what to draw and how big it came out.
+/// Built page: lines plus measured `width`/`height` and `padding`.
+/// INVARIANT: `width` is clamped to `box_width.max(1)`; `height` is content height
+/// (`top + padding`) capped at box height, or 1 for the too-short empty page.
 struct Page {
     lines: Vec<PageLine>,
     width: u32,
@@ -529,9 +530,9 @@ fn build_page(
     let indent = body_advance * INDENT_SPACES;
     let scale = metrics.scale;
 
-    // The style a name is set in, which is the one its width has to be measured at: an entry's name
-    // can hold a Chinese glyph, and a glyph the face has none of is drawn out of the font the
-    // system links in, at a width of its own.
+    // Name style doubles as the measurement style: a CJK glyph the face lacks is drawn from the
+    // system fallback font at its own advance (`text_width`), so layout must measure with this
+    // style, not char count.
     let name_style = |bold: bool| {
         let mut style = plain_style(BODY_LEVEL);
         style.foreground = rgb(theme.foreground());
@@ -552,8 +553,8 @@ fn build_page(
     let rows = tree.rows();
     let (files, folders) = tree.counts();
 
-    // The size column is reserved from the widest size in the listing, so what
-    // gets cut when the box runs out of room is a name and never a size.
+    // Size column: widest `format_size` among the capped `rows`, floored at the "size" label
+    // width, so name cutting gives way first and the size run is never cut.
     let size_column = rows
         .iter()
         .filter(|row| !row.is_dir)
@@ -562,8 +563,8 @@ fn build_page(
         .unwrap_or(body_advance * 3)
         .max(text_width(&size_style, "size", body_advance, scale));
 
-    // The width the page would like: the widest row, or the header, whichever
-    // asks for more. It is clamped to the box the way every preview's size is.
+    // Desired width: max of header width and widest row, plus padding, floored at
+    // `MIN_CONTENT_ADVANCES` body advances and clamped to `box_width.max(1)`.
     let header = header_runs(listing, name, files, folders, metrics, foreground, muted);
     let header_width: i32 = header
         .iter()
@@ -588,12 +589,14 @@ fn build_page(
         .max(body_advance * MIN_CONTENT_ADVANCES);
     let width = (content_width + padding * 2).clamp(1, box_width.max(1) as i32) as u32;
 
-    // How many rows fit under the header and the hairline, with a line kept back
-    // for the count of what is not shown when something is not shown.
+    // Row capacity under header + rule: reserve one body line for the note when rows exceed
+    // `fits`, or the listing is capped/truncated/encrypted, or entries are empty.
     let rule_height =
         scaled(RULE_PIXELS, metrics.scale) + scaled(RULE_GAP_PIXELS, metrics.scale) * 2;
     let body_top = padding + header_height + rule_height;
     let room = box_height as i32 - body_top - padding;
+    // GOTCHA: box too short for header + rule + one body line -> empty `Page` (no lines at all)
+    // at the computed width and height 1; callers must tolerate a blank frame.
     if room < body_height {
         return Page {
             lines: Vec::new(),
@@ -612,6 +615,8 @@ fn build_page(
         fits
     };
 
+    // GOTCHA: `hidden` = uncovered row `covers` + unshown row count, so unshown rows are counted
+    // twice; rows dropped by `MAX_ROWS` are absent from `rows` and never counted.
     let shown = rows.len().min(capacity);
     let total: usize = rows.iter().map(|row| row.covers).sum();
     let covered: usize = rows.iter().take(shown).map(|row| row.covers).sum();
@@ -659,9 +664,8 @@ fn build_page(
         let name_left = left + if face.is_some() { icon_cell } else { 0 };
         let name_style = name_style(row.is_dir);
 
-        // An entry that cannot be read without a password says so beside its name, and the
-        // name gives way to the mark rather than the mark being cut off with it: what the
-        // mark says is not in the name, so a long name must not be what hides it.
+        // Encrypted mark: reserve its measured width from the name room first, so a long name is
+        // cut before the mark and never hides it (the mark's fact is not in the name).
         let mark = if row.encrypted { ENCRYPTED_MARK } else { "" };
         let room = name_room - name_left - text_width(&name_style, mark, body_advance, scale);
         let name = cut_to_width(&name_style, &row.name, room, body_advance, scale);
@@ -725,8 +729,8 @@ fn build_page(
     }
 }
 
-/// The summary line: what the file is called, what is in it, how much that takes,
-/// and anything about the archive the reader could tell.
+/// Painted header line: archive icon cell (text empty unless `icon_face()` is `Some`) followed
+/// by one `PageRun` per `HeaderPart`, measured at `HEADER_LEVEL`.
 fn header_runs(
     listing: &Listing,
     name: &str,
@@ -765,8 +769,8 @@ fn header_runs(
         let mut style = plain_style(HEADER_LEVEL);
         style.bold = part.bold;
         style.foreground = if part.muted { muted } else { foreground };
-        // The header is a line of prose about the archive, and the archive's own name can hold a
-        // Chinese glyph: measured, so a run after it is not placed inside its ink.
+        // Measure each part (fallback glyph advances included), so a part after a CJK archive
+        // name starts after its real ink instead of inside it.
         let width = text_width(&style, &part.text, advance, scale);
         runs.push(PageRun {
             text: part.text,
@@ -780,19 +784,20 @@ fn header_runs(
     runs
 }
 
-/// One piece of the header line: what it says, and whether it is set bold or in the muted ink.
+/// One header piece: text plus bold/muted ink flags.
 ///
-/// The pieces are the header as text, which is what `listing_text` copies and what the painted
-/// header is measured out of — one list, so the words a reader can select are the words the
-/// page shows.
+/// Shared model: `header_parts` feeds both `header_runs` (painted) and `listing_text` (plain
+/// text), so selectable text is word-for-word what the painted header shows.
 struct HeaderPart {
     text: String,
     bold: bool,
     muted: bool,
 }
 
-/// The summary line as its pieces: what the file is called, what is in it, how much that takes,
-/// and anything about the archive the reader could tell.
+/// Header pieces shared by `header_runs` and `listing_text`: name, file count, folder count,
+/// `format_size(total_size)`, then optional muted status pieces separated by `" · "`:
+/// packed saving (`packed_total < total_size`), else `on disk` (only when `packed_total` is
+/// `None`, e.g. tar, and `file_size < total_size`), encryption state, multi-volume, capped.
 fn header_parts(listing: &Listing, name: &str, files: usize, folders: usize) -> Vec<HeaderPart> {
     let part = |text: String, bold: bool, muted: bool| HeaderPart { text, bold, muted };
     let separator = || part(" · ".to_string(), false, true);
@@ -819,8 +824,8 @@ fn header_parts(listing: &Listing, name: &str, files: usize, folders: usize) -> 
             ));
         }
     } else if listing.file_size > 0 && listing.file_size < listing.total_size {
-        // A format that cannot say what one member takes can still say what the
-        // whole archive takes, which is the part of the comparison it knows.
+        // `packed_total: None` (format has no per-member packed size): fall back to archive
+        // `file_size` vs unpacked `total_size`, shown only when the file is smaller.
         parts.push(separator());
         parts.push(part(
             format!("{} on disk", format_size(listing.file_size)),
@@ -850,8 +855,7 @@ fn header_parts(listing: &Listing, name: &str, files: usize, folders: usize) -> 
     parts
 }
 
-/// A count with the right word after it, because a header reads `1 folder` and
-/// `2 folders` and a preview is a page of prose as much as a list.
+/// Count plus singular/plural noun (`1 folder` / `2 folders`).
 fn count_label(count: usize, singular: &str, plural: &str) -> String {
     if count == 1 {
         format!("1 {singular}")
@@ -860,7 +864,9 @@ fn count_label(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-/// The note under a tree that does not show everything.
+/// Note line for an incomplete or empty archive.
+/// ORDER: encrypted_headers -> empty -> scan_capped/read_truncated -> hidden count (0 yields "").
+/// Capped/truncated counts are a floor (unread entries unknown), so they say "at least".
 fn note_text(listing: &Listing, hidden: usize) -> String {
     if listing.encrypted_headers {
         return "… the contents are encrypted (a password is needed to list them)".to_string();
@@ -869,8 +875,7 @@ fn note_text(listing: &Listing, hidden: usize) -> String {
         return "… this archive is empty".to_string();
     }
     if listing.scan_capped || listing.read_truncated {
-        // What was read holds what is left; what was never read holds more, so
-        // the count is a floor and says so.
+        // Capped/truncated: unread entries could add more, so report `hidden` as a floor.
         return match hidden {
             0 => "… and more items (the listing stopped early)".to_string(),
             1 => "… and at least 1 more item (the listing stopped early)".to_string(),
@@ -938,25 +943,23 @@ fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scale: f32) {
 
 // ----------------------------------------------------------------------- text
 
-/// The width of a run of text at a style, measured where a count of characters is not the whole of
-/// it: the face is fixed pitch for the characters it carries, and an entry's name can hold a
-/// Chinese glyph, which is drawn out of the font the system links in at a width of its own (see
-/// `text_paint::character_advances`).
+/// Run width at `style`, delegating to `text_paint::run_width`: ASCII uses `chars * advance`,
+/// non-ASCII measures fallback-font glyph advances via `text_paint::character_advances` (CJK is
+/// wider than one Consolas advance).
 fn text_width(style: &TextStyle, text: &str, advance: i32, scale: f32) -> i32 {
     crate::text::text_paint::run_width(style, text, advance, scale)
 }
 
-/// A name cut to the room it has, with an ellipsis where it was cut, measured rather than counted:
-/// a Chinese name is cut where its own glyphs run out, which is not where a count of Latin ones
-/// would have put the cut. A name that does not fit at all is dropped rather than drawn over the
-/// size column beside it.
+/// Cut `text` to `room` px with an ellipsis via `text_paint::fit_to_width` (measured fallback
+/// advances, not char count). Returns empty when `room <= 0` or no prefix + ellipsis fits, so an
+/// overflowing name is dropped rather than drawn over the size column.
 fn cut_to_width(style: &TextStyle, text: &str, room: i32, advance: i32, scale: f32) -> String {
     crate::text::text_paint::fit_to_width(style, text, room, advance, scale)
 }
 
-/// A byte count as a person reads it: whole bytes below a kilobyte, one decimal
-/// where the fraction says something and none where it does not, so a folder
-/// view reads `4 KB` and `1.1 MB` rather than `4.0 KB`.
+/// Byte count for display: `< 1024` as whole bytes (`512 B`); otherwise binary units (KB/MB/GB/TB),
+/// one decimal only when the scaled value is < 10 and not whole (`1.1 MB`), else whole unit
+/// (`4 KB`, `47 KB`, `12 MB`).
 fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
 
@@ -979,7 +982,8 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-/// The glyph an entry is drawn with, by what it is and what it is called.
+/// Row icon glyph: folders always `ICON_FOLDER`; files by lowercased extension table
+/// (image/video/audio/pdf/archive/code), default `ICON_FILE`.
 fn icon_glyph(is_dir: bool, name: &str) -> char {
     if is_dir {
         return ICON_FOLDER;
@@ -1009,16 +1013,17 @@ fn icon_glyph(is_dir: bool, name: &str) -> char {
     }
 }
 
-/// The icon face this machine has, decided once. A preview without an icon is
-/// still a preview; a preview drawn in a face that does not exist would be a row
-/// of boxes. The pinned listing's page asks it too, to set its glyphs in the same
-/// face the hover draws them in (see the text preview's listing producer).
+/// Installed icon face (`ICON_FACES` order), memoized in `ICON_FACE` for the process.
+/// Returns `None` when no icon face is installed: callers still render, just without glyphs (a
+/// missing face would paint tofu boxes). Also asked by the pinned listing's text page
+/// (`src/text/text_preview/document.rs::window_listing`) to style glyph spans in the same face.
 pub(crate) fn icon_face() -> Option<&'static str> {
     *ICON_FACE
 }
 
 static ICON_FACE: Lazy<Option<&'static str>> = Lazy::new(detect_icon_face);
 
+/// First installed face in `ICON_FACES` order (newest first), via one throwaway memory DC.
 fn detect_icon_face() -> Option<&'static str> {
     let dc = unsafe { CreateCompatibleDC(None) };
     if dc.0.is_null() {
@@ -1039,6 +1044,9 @@ struct FaceSearch<'a> {
     found: bool,
 }
 
+// SAFETY: `lparam` is the `&mut FaceSearch` cast in `face_installed`; `EnumFontFamiliesExW`
+// calls this synchronously before returning, so the pointer is valid for every call.
+// GOTCHA: FONTENUMPROC returns 0 to stop enumeration and non-zero (1) to continue.
 unsafe extern "system" fn face_visitor(
     logfont: *const LOGFONTW,
     _metric: *const TEXTMETRICW,
@@ -1058,6 +1066,8 @@ unsafe extern "system" fn face_visitor(
     1
 }
 
+/// Whether `face` is installed: `EnumFontFamiliesExW` with `DEFAULT_CHARSET` on `dc`;
+/// `face_visitor` matches `lfFaceName` case-insensitively and stops enumeration when found.
 fn face_installed(dc: HDC, face: &str) -> bool {
     let mut search = FaceSearch {
         target: face,

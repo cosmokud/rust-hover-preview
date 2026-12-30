@@ -23,9 +23,9 @@ fn image_buffer(width: u32, height: u32) -> Vec<u8> {
     vec![0u8; width as usize * height as usize * 4]
 }
 
-/// One painted button's own width pasted into a strip of several, so that a row of glyphs is
-/// laid out side by side the way the bar lays them out. The source is a button wide and the
-/// destination is the whole strip, so the two are not the same stride.
+/// Copy `source` (stride `source_width`) into row-major BGRA `out` (stride `width`) at column `x`,
+/// clipping against both slice lengths; the two strides differ (button-wide source,
+/// strip-wide out).
 fn blit_cell(out: &mut [u8], width: u32, height: u32, source: &[u8], source_width: u32, x: u32) {
     for row in 0..height as usize {
         for column in 0..source_width as usize {
@@ -38,10 +38,10 @@ fn blit_cell(out: &mut [u8], width: u32, height: u32, source: &[u8], source_widt
     }
 }
 
-/// One painted strip drawn again at `factor` times the size, each pixel of it repeated that many
-/// times, so that an edge half a pixel wide is a thing the eye can find: the marks this chrome
-/// draws are ten pixels across, which is a size a picture of them has to be blown up to be read
-/// at (see `draws_the_caption_glyphs`, `draws_the_marks_of_a_bar`).
+/// Nearest-neighbour `factor`x upscale for review PNGs (each pixel repeated `factor` times; dims
+/// `width*factor` x `height*factor`). Used at 4x by `src/text/pin_chrome/tests/bubble.rs` (44px
+/// bubble) and `src/text/pin_chrome/tests/transport.rs::draws_the_marks_of_a_bar` (10px glyphs,
+/// `src/text/pin_chrome/primitives.rs::GLYPH_PIXELS`).
 fn zoom(buffer: &[u8], width: u32, height: u32, factor: u32) -> (Vec<u8>, u32, u32) {
     let (wide, tall) = (width * factor, height * factor);
     let mut out = vec![0u8; (wide * tall * 4) as usize];
@@ -78,7 +78,8 @@ fn dpi_scale_sanitizes_zero_and_non_finite_factors() {
         assert_eq!(sanitized.factor(), 1.0);
     }
 
-    // Zero DPI in caption/menu/transport/playlist never collapses to zero-size controls.
+    // Zero DPI sanitizes to 96 / factor 1.0; caption button_boxes and playlist_row_height
+    // stay non-empty.
     let buttons = button_boxes(400, 30, 0, true, false);
     assert!(!buttons.is_empty());
     assert!(playlist_row_height(0.0) > 0);
@@ -96,14 +97,15 @@ fn read_only_pill_and_chrome_layout_scale_with_fake_text_measurer() {
     let w200 = page_marks::read_only_pill_width_with(&fake, dpi_200);
     assert!(w100 > 0 && w150 > w100 && w200 > w150);
 
-    // Wider font (12px/char vs 8px/char) must reduce title room beside the Read-Only pill.
+    // Wider font (12px/char vs 8px/char) shrinks title room beside the Read-Only pill at dpi_150.
     let wide_fake = primitives::FixedWidthMeasurer::new(12.0);
     let room_narrow = super::caption::title_room_beside_pill_with(600, dpi_150, true, false, &fake);
     let room_wide =
         super::caption::title_room_beside_pill_with(600, dpi_150, true, false, &wide_fake);
     assert!(room_wide < room_narrow);
 
-    // Menu panel width and playlist name_travel both use TextMeasurer deterministically.
+    // Menu panel width scales with DPI; name_travel_with returns Some only when text
+    // overruns the room.
     let rows = vec![
         MenuRow {
             label: "Short".into(),

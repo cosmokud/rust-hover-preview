@@ -1,10 +1,14 @@
-//! The page a card is laid out and painted from: the runs of text on it, the bar's row and the
-//! band a press on it is answered against, the boxes of the controls a pinned card carries, and
-//! the paint that fills them.
+//! Card page model and paint: the text runs on a sound's card, the bar's row and hit band, the
+//! boxes of the controls a pinned card carries, and the GDI paint that fills them.
 //!
-//! None of it is kept: `measure` and `render` build the same page from the same card and hold
-//! neither, so the row, the boxes and the paint are one set of arithmetic read three ways — which
-//! is the whole of why a bar a person aims at and a bar drawn under a name are the same line.
+//! Nothing on the page is kept: `src/text/audio_preview/card.rs::measure` and
+//! `src/text/audio_preview/card.rs::render` both call `build_page` and drop the `Page`, so layout,
+//! hit-testing (`src/text/audio_preview/card.rs::bar_share_at`,
+//! `src/text/audio_preview/card.rs::control_at`, `src/text/audio_preview/card.rs::facts_rect`) and
+//! `paint` all read one set of arithmetic — a bar drawn under the name is the line a press is
+//! answered against. Only the `Track` facts behind the card are cached
+//! (`src/readers/audio_track.rs`); `render` returns a BGRA frame like every other painted preview
+//! (`src/text/text_paint.rs`).
 
 use super::card::{
     clock, AudioPreviewOptions, Card, CardChrome, CardControl, Fact, FactKind, BAR_GAP_PIXELS,
@@ -26,23 +30,23 @@ use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
 
 // ----------------------------------------------------------------------- page
 
-/// One run of the card: a piece of text drawn from `origin` into the box `x`–`x + width`, in
-/// one style.
+/// One run of the card: text drawn from `origin` into the clip box `x..x + width`, in `style`.
 pub(super) struct PageRun {
     pub(super) text: String,
-    /// The box the run is laid out in and drawn in: how the runs beside it are placed, and
-    /// what the run is clipped to.
+    /// Left edge of the clip box the run is drawn in (`x..x + width`); callers that place runs
+    /// side by side (e.g. `clock_runs`) advance this by each run's width.
     pub(super) x: i32,
     pub(super) width: i32,
-    /// Where the text itself starts. It is the box's own left edge for every run of the card
-    /// but one — a name the card has no room for, which is drawn whole and scrolled under the
-    /// box, so what moves is the origin and what stays is the box that clips it (see
-    /// `Card::name_offset`).
+    /// X the text itself starts at. Equal to `x` for clock runs and unclipped facts runs; differs
+    /// for the scrolled header name (`Card::name_offset`) and for a facts run scrolled past the
+    /// clip box's left edge (`Card::facts_offset`, both in `src/text/audio_preview/card.rs`). The
+    /// clip box (`x..x + width`) stays fixed while `origin` moves.
     pub(super) origin: i32,
     pub(super) style: TextStyle,
 }
 
-/// The bar and what is drawn over it.
+/// The bar's geometry in card coordinates plus the played-part span (`fill_start`/`fill_width`,
+/// relative to the bar's own left edge; see `fill_span`).
 #[derive(Debug)]
 pub(super) struct Bar {
     pub(super) left: i32,
@@ -50,81 +54,82 @@ pub(super) struct Bar {
     pub(super) top: i32,
     pub(super) height: i32,
     pub(super) track_height: i32,
-    /// Where the played part starts and how wide it is. A bar with no length to measure
-    /// against — a file that does not say how long it is — is a block crossing the track
-    /// instead, which is the difference between a sound and a stream.
+    /// Played-part start/width in bar-local pixels. With `Card::duration` unset or <= 0 the bar
+    /// shows a moving chase block instead (`fill_span`); `Card::elapsed == None` gives (0, 0).
     pub(super) fill_start: i32,
     pub(super) fill_width: i32,
 }
 
-/// The ripples a beat travels as: three, which is what the room a header line leaves a mark of
-/// this size can hold apart — and three is what the loader the ripples come from draws.
+/// Ripple count in a beat's train (see `mark`, `paint`).
 const RIPPLE_COUNT: usize = 3;
-/// The parting marks of the facts line: the one between two facts, and the one between the played
-/// clock and the whole it is measured against — so a line of parts reads as one sentence.
+/// Facts-line separators: between two facts, and between the played clock and its total.
+/// GOTCHA: `src/text/pin_chrome/playlist.rs` duplicates the ` · ` separator and the 0.45 muted
+/// blend for its own facts line; keep them in step.
 const FACT_SEPARATOR: &str = " · ";
 const CLOCK_SEPARATOR: &str = " / ";
 
-/// How much softer the ripple at the end of its travel is drawn than one still standing just off
-/// the dot, which is how that loader's own rings fade as they go: the beat as it arrives is the
-/// full accent and the widest ripple a card can hold is two fifths of it (see `mark`).
+/// Ripple fade at full travel: ring coverage is `1.0 - RIPPLE_FADE * share`, where `share =
+/// (radius - dot_radius) / (reach - dot_radius)` (see `paint`). At `reach` a ripple is drawn at
+/// 0.4 coverage (two fifths of the full accent); near the dot it is full.
 const RIPPLE_FADE: f32 = 0.6;
 
-/// The dot's radius as a share of what its ripples travel: a fifth, which is the share that
-/// loader draws its own dot at — so the mark a card is left with is the small centre of a wide
-/// ripple rather than a shape the widest of them only just clears (see `mark`).
+/// Dot radius as a share of `Mark::reach` (a fifth); the dot is the fixed centre the ripples
+/// travel out from (see `mark`).
 const MARK_DOT_SHARE: f32 = 0.2;
 
-/// The mark beside the name: the dot the card is drawn with, the ripples a beat travels as around
-/// it, and where the two stand.
+/// The mark beside the name: dot centre/radius plus the beat's ripple train, in card pixels
+/// (`f32`; `fill_disc`/`fill_ring` sample pixel centres at `+0.5`).
 ///
-/// The dot is drawn rather than set as the bullet it replaces, and drawn smaller than that glyph
-/// was: it is the centre the ripples are measured from, so it is the one part of the mark whose
-/// size a beat does not change and whose centre never moves (see `mark`).
+/// The dot is drawn, not a bullet glyph, and its size and centre never change with `Card::beat`
+/// (see `mark`).
 #[derive(Clone, Copy)]
 pub(super) struct Mark {
+    /// Dot centre x in card pixels (from the card's left edge).
     pub(super) center_x: f32,
+    /// Dot centre y in card pixels (from the card's top edge).
     pub(super) center_y: f32,
-    /// The dot's own radius, which a beat does not touch: the ripples travel and the dot stands.
+    /// Dot radius in card pixels; unaffected by `Card::beat` (ripples move, the dot stands).
     pub(super) radius: f32,
-    /// How far out the front ripple stands with the beat at the top of its scale — the room the
-    /// mark has, and the length a ripple's own travel is a share of (see `paint`).
+    /// Front ripple's radius at `beat = 1` in card pixels (the mark's maximum ripple radius):
+    /// `min(center_x, center_y, name_left - center_x) - thickness / 2 - 1`, floored at 0. `mark`
+    /// derives the dot radius and ripple travel from it; `paint` uses `reach - radius` as the
+    /// fade span.
     pub(super) reach: f32,
-    /// The ripples' own radii, the smallest first, and all of them nothing for a card at rest.
-    /// A ripple whose radius has fallen inside the dot is a ripple the beat has taken back in.
+    /// Ripple radii in card pixels, smallest first (`[0]` trails, `[2]` is the front), and all
+    /// `0.0` for a card at rest (`Card::beat == 0`). `paint` skips any radius <= `radius` (the
+    /// beat has drawn that ripple back inside the dot).
     pub(super) ripples: [f32; RIPPLE_COUNT],
-    /// How thick each ripple's own line is drawn where the ripple stands a dot's radius off the
-    /// mark: within that it is drawn thinner the nearer it is home, so a ripple that has arrived
-    /// is a line of nothing (see `paint`).
+    /// Ripple stroke width in card pixels at full weight (`scaled(1, scale)`); `paint` draws it as
+    /// `thickness * home`, `home = ((radius - dot_radius) / dot_radius).clamp(0, 1)`, so the stroke
+    /// narrows to 0 as a ripple arrives at the dot.
     pub(super) thickness: f32,
 }
 
-/// The row the bar is drawn in: where it begins beneath the facts, how tall it is, and how thick
-/// the track under the played part is.
+/// The bar's row in card coordinates: top, height (`BAR_PIXELS` scaled, independent of controls)
+/// and track height (`TRACK_PIXELS` scaled).
 ///
-/// These are the numbers the bar is drawn from *and* the numbers a press on it is answered
-/// against, which is the whole of why they are one set rather than two: a bar laid out by one
-/// arithmetic and hit-tested by another is a bar whose middle few pixels answer for a line
-/// somewhere else on the card (see `bar_share_at`).
+/// SHARED: drawing (`build_page`/`paint`) and hit-testing
+/// (`src/text/audio_preview/card.rs::bar_share_at`, `src/text/audio_preview/card.rs::control_at`,
+/// `control_boxes`) all derive from this one row; never compute it twice.
 pub(super) struct BarRow {
     pub(super) top: i32,
     pub(super) height: i32,
     pub(super) track_height: i32,
 }
 
-/// The row the facts line is drawn in: where it begins under the rule, and how tall it is.
+/// The facts line's row in card coordinates: top (under the rule) and height (`metrics.line_height`
+/// of `BODY_LEVEL`).
 ///
-/// These are the numbers the line is drawn from *and* the band a pointer engages its scroll on, for
-/// the reason [`BarRow`] is one set rather than two: a row laid out by one arithmetic and hit-tested
-/// by another answers a hand somewhere else on the card (see `audio_preview::facts_rect`).
+/// SHARED: drawn from here (`build_page`) and hit-tested as the scroll-engage band in
+/// `src/text/audio_preview/card.rs::facts_rect`; same one-arithmetic rule as `BarRow`.
 #[derive(Clone, Copy)]
 pub(super) struct FactsRow {
     pub(super) top: i32,
     pub(super) height: i32,
 }
 
-/// The facts line's row: the same walk down the page `build_page` makes, from the rule under the name
-/// to the line itself, whose height is the body line's.
+/// Facts row: walks the page column from `header_line` down through the rule and its gap; height
+/// is the body line's.
 pub(super) fn facts_row(metrics: &TextMetrics) -> FactsRow {
     let (_, rule_top) = header_line(metrics);
 
@@ -134,14 +139,16 @@ pub(super) fn facts_row(metrics: &TextMetrics) -> FactsRow {
     }
 }
 
-/// The bar's row: the bar's own height, whether or not buttons are standing in it. A button is
-/// taller than that line, and stands centred on it rather than growing the row — which is what
-/// makes a card a pin shows the same size as the card a hover shows, with the four buttons carved
-/// out of the bar's line instead of the card growing to hold them (see `control_boxes`).
+/// Bar row: walks the same page column `build_page` does (top margin, header line, rule gap, rule,
+/// rule gap, body line, bar gap); height is `BAR_PIXELS` scaled and track `TRACK_PIXELS` scaled.
+///
+/// INVARIANT: row height excludes the control buttons: `CONTROL_SIDE_PIXELS` is taller and the
+/// buttons are centred on the row, overflowing into the gaps, so a pinned card is the same height
+/// as a hover card (see `control_boxes`).
 pub(super) fn bar_row(metrics: &TextMetrics) -> BarRow {
     BarRow {
-        // The same walk down the page `build_page` makes, from the top margin to the bar: the
-        // name, the rule under it, the facts, and the gap the bar is set out after.
+        // Page-column walk: padding + header line + rule gap + rule + rule gap + body line + bar
+        // gap (matches `header_line`/`facts_row`; keep the three in step).
         top: metrics.padding
             + metrics.line_height[HEADER_LEVEL as usize]
             + scaled(RULE_GAP_PIXELS, metrics.scale)
@@ -154,13 +161,13 @@ pub(super) fn bar_row(metrics: &TextMetrics) -> BarRow {
     }
 }
 
-/// The band around the bar a press is answered against, in the card's own coordinates: the
-/// bar's row, the gap above it and `BAR_REACH_PIXELS` below it — the last clamped at the card's
-/// own bottom edge, so the band cannot reach into the margin that carries the window.
+/// Band around the bar that a press is answered against, in card coordinates: the bar row plus
+/// `BAR_GAP_PIXELS` above and `BAR_REACH_PIXELS` below, clamped to the card's bottom edge
+/// (`row.top + row.height + padding`) so it never reaches the margin that carries the window.
 ///
-/// This is one band for every question that asks where the bar is (see `bar_share_at` and
-/// `control_at`), because a band that is generous for one question and not for the other is a
-/// bar whose own middle answers for a press and whose ends do not.
+/// SHARED: one band for both `src/text/audio_preview/card.rs::bar_share_at` and
+/// `src/text/audio_preview/card.rs::control_at` (Seek), so the bar's ends and middle answer the
+/// same question. `contains` is half-open on right/bottom.
 pub(super) struct BarBand {
     pub(super) left: i32,
     pub(super) right: i32,
@@ -175,9 +182,8 @@ impl BarBand {
 }
 
 pub(super) fn bar_band(row: BarRow, left: i32, right: i32, metrics: &TextMetrics) -> BarBand {
-    // The card's own bottom edge is the row's bottom plus the page's own margin, which is where
-    // the card stops rather than a number of its own: the clamp is what keeps the reach below the
-    // bar inside the card.
+    // Card bottom edge = row bottom + page bottom padding; the clamp keeps the reach inside the
+    // card.
     let card_bottom = row.top + row.height + metrics.padding;
 
     BarBand {
@@ -188,14 +194,16 @@ pub(super) fn bar_band(row: BarRow, left: i32, right: i32, metrics: &TextMetrics
     }
 }
 
-/// The boxes of the controls a pinned card carries, laid out across the card's own content box:
-/// the three buttons at its left, the bar filling what is left of the row, the volume button
-/// against its right edge, and the four window buttons standing in the top corner.
+/// Control boxes of a pinned card, in card coordinates: the three transport buttons at the content
+/// box's left, the bar filling what is left of the row, the volume button at its right edge, and
+/// the four window buttons in the top-right corner.
 ///
-/// They are one walk rather than five numbers each because the card is drawn from these boxes and
-/// pressed against them: a button laid out here and hit-tested elsewhere answers a press in the
-/// middle of the facts line (see [`BarRow`]). Copied rather than borrowed so that one walk can
-/// answer for both the bar's own edges and the whole row (see `bar_share_at`).
+/// SINGLE SOURCE: `build_page`/`paint` draw from these and
+/// `src/text/audio_preview/card.rs::control_at`, `src/text/audio_preview/card.rs::control_box`,
+/// `src/text/audio_preview/card.rs::control_hit_boxes` and `src/text/audio_preview/card.rs::bar_share_at`
+/// hit-test against them — a box laid out by one arithmetic and hit-tested by another would answer
+/// a press in the wrong place. `Copy` so one `control_boxes` call serves both the bar's edges and
+/// the whole row.
 #[derive(Clone, Copy)]
 pub(super) struct CardBoxes {
     pub(super) previous: RECT,
@@ -209,28 +217,27 @@ pub(super) struct CardBoxes {
     pub(super) close: WindowButtonBox,
 }
 
-/// One of the four window buttons a pinned card carries in its top corner, with the
-/// two boxes it has: the one its glyph is drawn in, and the one a press on it is
-/// answered against.
+/// One of the four top-right window buttons with its two boxes in card coordinates: `drawn` is
+/// the glyph box, `hit` is the press box.
 ///
-/// The two are not the same box, and that is the whole of the shape: the button is
-/// small — twice the side the top margin alone would hold — so a hand is given the
-/// window's own top edge above the drawn box and a sliver of the name line's
-/// invisible leading below it (see [`window_button_boxes`]).
+/// The two differ because the button (`window_button_side`) is twice what the top margin alone
+/// holds: the drawn box stands in the name line's rows, and `hit` widens it up to the window's top
+/// edge (`y = 0`) and down to `window_button_reach` (drawn bottom + cushion; see
+/// [`window_button_boxes`]).
 #[derive(Clone, Copy)]
 pub(super) struct WindowButtonBox {
-    /// The box the button's glyph is drawn in.
+    /// Glyph box in card coordinates; `paint` also clears it to the page colour before drawing.
     pub(super) drawn: RECT,
-    /// The box a press is answered against: the drawn box, widened to the window's
-    /// own top edge above and by the cushion below.
+    /// Press box: x = `drawn.left..drawn.right`, y = `0..window_button_reach(metrics)`.
     pub(super) hit: RECT,
 }
 
 impl CardBoxes {
-    /// The box one of the row's controls is drawn in, which is the box a press on it is answered
-    /// against — except the bar's, whose is its own box inside the row and whose band is wider,
-    /// and the four window buttons', whose is the box their glyphs are drawn in plus the cushion
-    /// above them (see [`WindowButtonBox`]).
+    /// Box `control` uses for hit-testing (`src/text/audio_preview/card.rs::control_at`,
+    /// `src/text/audio_preview/card.rs::control_box`): row controls return their drawn box (drawn
+    /// == hit); `Seek` returns the bar's row box (`self.bar`), NOT the wider `bar_band` hit band;
+    /// the four window buttons return `hit` (the glyph itself is drawn in `drawn`, see
+    /// [`WindowButtonBox`]).
     pub(super) fn rect(&self, control: CardControl) -> Option<RECT> {
         Some(match control {
             CardControl::Previous => self.previous,
@@ -245,11 +252,8 @@ impl CardBoxes {
         })
     }
 
-    /// Which of the window buttons in the top margin a point is on, if any.
-    ///
-    /// Asked of the cushion each is answered against rather than of the drawn boxes,
-    /// because a hand aiming at a button this small is given the room above it
-    /// (see [`window_button_boxes`]).
+    /// Which top-right window button contains `(x, y)` in card coordinates, if any: tests the four
+    /// `hit` boxes (not `drawn`), in the order AlwaysOnTop, Detach, Minimize, Close.
     pub(super) fn window_button_at(&self, x: i32, y: i32) -> Option<CardControl> {
         if holds(self.always_on_top.hit, x, y) {
             return Some(CardControl::AlwaysOnTop);
@@ -267,9 +271,12 @@ impl CardBoxes {
     }
 }
 
-/// The row's boxes, laid out for a card of `width` pixels at a display's scale — or nothing at all
-/// where the card carries no controls, which is the card a hover shows and the card every caller
-/// that is only asking *where* something is uses.
+/// Lay out the control boxes for a card `width` px wide at `metrics`' scale; `None` when
+/// `controls` is false (the hover card; callers asking about a pinned card's boxes pass true).
+///
+/// CONTRACT: row buttons are `CONTROL_SIDE_PIXELS` squares, gap `CONTROL_GAP_PIXELS`, centred on
+/// `bar_row`; the bar is the content width left between `next` and `volume` (may be zero width);
+/// the four window buttons come from `window_button_boxes`.
 pub(super) fn control_boxes(
     metrics: &TextMetrics,
     width: u32,
@@ -283,10 +290,8 @@ pub(super) fn control_boxes(
     let gap = scaled(CONTROL_GAP_PIXELS, metrics.scale);
     let row = bar_row(metrics);
 
-    // The buttons stand centred on the bar's own line, so they reach above it into the gap and
-    // below it into the margin: which is what keeps the card the size a hover's card is rather
-    // than a taller one. A button is asked for at this centre and nothing else, so a press is
-    // answered by the box it is drawn in (see `control_at`).
+    // Buttons are centred on the bar row: they overhang it into the gap above and the bottom
+    // margin, so the card keeps hover-card height. Drawn box == hit box for these controls.
     let centre = row.top + row.height / 2;
     let top = centre - side / 2;
     let button = |left: i32| RECT {
@@ -311,11 +316,10 @@ pub(super) fn control_boxes(
         play,
         next,
         volume,
-        // The bar is what is left of the content box between the two ends of the row, and it is
-        // the bar's own line rather than the buttons' height: a seek is answered against the
-        // track a person can see, which is where it is drawn (see `bar_band`). A card too narrow
-        // to hold both is a card whose bar has no width, and `bar_share_at` answers nothing for
-        // it rather than a share of a line it does not have.
+        // Bar box: the bar's own row height (`BAR_PIXELS` scaled), not the buttons'
+        // `CONTROL_SIDE_PIXELS` square, spanning `next.right + gap .. volume.left - gap`, clamped
+        // to zero width when the card is too narrow. Seek's hit band is `bar_band`, wider than
+        // this box; `src/text/audio_preview/card.rs::bar_share_at` returns None when across <= 0.
         bar: RECT {
             left: bar_left,
             top: row.top,
@@ -329,17 +333,13 @@ pub(super) fn control_boxes(
     })
 }
 
-/// Where the name line's own box and the rule under it stand: the line is
-/// centred between the window's own top border and the rule, so the ink of
-/// its glyphs — the neon circle and the name — is as far from the one as
-/// from the other. The rule keeps the place it has always had: the line's
-/// own box moves within the room above it, and the card keeps the height it
-/// has always had.
+/// `(header_top, rule_top)` in card coordinates. `rule_top = padding + header line height +
+/// RULE_GAP_PIXELS`; `header_top` centres the header's ink band (inclusive rows `ink_top..=
+/// ink_bottom` of `TextMetrics`) in `0..rule_top`, so header ink is equidistant from the card's
+/// top border and the rule without changing card height.
 ///
-/// Worked out here for the caller that has no page in hand — the hit test,
-/// which is asked of the card's own layout rather than of a page that was
-/// built — as well as for `build_page`, which lays
-/// the page out around the same two lines.
+/// Called by `build_page` and by `facts_row` (which the hit-test helpers in
+/// `src/text/audio_preview/card.rs` use without building a page).
 fn header_line(metrics: &TextMetrics) -> (i32, i32) {
     let header_height = metrics.line_height[HEADER_LEVEL as usize];
     let rule_gap = scaled(RULE_GAP_PIXELS, metrics.scale);
@@ -354,40 +354,41 @@ fn header_line(metrics: &TextMetrics) -> (i32, i32) {
     (header_top, rule_top)
 }
 
-/// The side one of the four window buttons is drawn at: twice what the card's own top
-/// margin would hold on its own — the margin's height less the gap above the button
-/// and the gap below it — which is room the margin does not have, so a button stands
-/// in the name line's own rows as well (see [`window_button_boxes`]).
+/// Side in card pixels of a window button: `2 * max(padding - 2 * gap, 0)`, where `padding` is
+/// the card's top margin (`TextMetrics::padding`) and `gap = scaled(WINDOW_BUTTON_GAP_PIXELS)`.
+/// Twice what fits inside the top margin, so buttons overhang into the name line's rows (see
+/// [`window_button_boxes`]).
 fn window_button_side(metrics: &TextMetrics) -> i32 {
     let gap = scaled(WINDOW_BUTTON_GAP_PIXELS, metrics.scale);
     (metrics.padding - gap * 2).max(0) * 2
 }
 
-/// The bottom of the box a press on a window button is answered against: the drawn
-/// box's own bottom plus the cushion below it, which is the bottom of the band the
-/// buttons stand in (see [`window_button_boxes`]).
+/// Bottom y (card coordinates) of a window button's press box: `side + gap +
+/// scaled(WINDOW_BUTTON_CUSHION_PIXELS)` — drawn box bottom (`gap + side`, since the drawn box
+/// starts at y = `gap`) + cushion. Also the height of `window_button_band` (see
+/// [`window_button_boxes`]).
 fn window_button_reach(metrics: &TextMetrics) -> i32 {
     let gap = scaled(WINDOW_BUTTON_GAP_PIXELS, metrics.scale);
     window_button_side(metrics) + gap + scaled(WINDOW_BUTTON_CUSHION_PIXELS, metrics.scale)
 }
 
-/// The band a pointer is near the window's own top border in, at the display's scale
-/// and font size: the bottom of the box a press on any window button is answered
-/// against. A hand anywhere in it is a hand in the band the buttons stand in, which is
-/// one of the two axes a hand asks for them on — the other being [`window_button_span`]
-/// — the one thing on a sound's card that comes and goes, because a button twice the
-/// margin's own side stands in the name's own rows (see [`window_button_reach`]).
+/// Vertical half of the "hand is near the window buttons" test, in window/card y coordinates:
+/// returns the press-box bottom `window_button_reach(metrics)` at `dpi`/`options` font scale,
+/// or 0 when `window_button_layout` fails (DC/metrics unavailable).
+///
+/// CONTRACT: caller must require `y < band` AND `window_button_span(..).0 <= x < .1`; either
+/// axis alone accepts too much of the card (see
+/// `src/ui/preview_window/pin_lifecycle.rs::pin_audio_window_buttons_at`). Returned 0 makes every
+/// non-negative y fail `y < band`, i.e. disables the window buttons on that machine/path.
 pub(crate) fn window_button_band(dpi: u32, options: AudioPreviewOptions) -> i32 {
     window_button_layout(dpi, options, window_button_reach).unwrap_or(0)
 }
 
-/// The columns the four window buttons and a hand's margin around them reach across, on a
-/// card of `width` pixels: from the leftmost button's own left to the rightmost one's own
-/// right, widened by `WINDOW_BUTTON_REVEAL_PIXELS` on each side at the display's scale.
-///
-/// The horizontal half of what asks for the buttons — the band is the vertical one (see
-/// [`window_button_band`]) — so a hand in the top band but across the card from them is a
-/// hand near neither.
+/// Horizontal half of the window-button test on a card of `width` px: `(always_on_top.drawn.left
+/// - margin, close.drawn.right + margin)` in card x, `margin = scaled(WINDOW_BUTTON_REVEAL_PIXELS)`.
+/// The buttons sit against the right border, so the leftmost/rightmost drawn boxes are the span
+/// ends. Returns `(0, 0)` when `window_button_layout` fails. Must be ANDed with
+/// `window_button_band` (see there).
 pub(crate) fn window_button_span(dpi: u32, options: AudioPreviewOptions, width: i32) -> (i32, i32) {
     window_button_layout(dpi, options, |metrics| {
         let (always_on_top, _, _, close) = window_button_boxes(metrics, width);
@@ -400,9 +401,9 @@ pub(crate) fn window_button_span(dpi: u32, options: AudioPreviewOptions, width: 
     .unwrap_or((0, 0))
 }
 
-/// Window-button arithmetic asked of a throwaway display context made for this one pass and
-/// released here: the buttons are laid out from the metrics of the font the card is built at,
-/// which no caller keeps (see [`window_button_band`] and [`window_button_span`]).
+/// Run `f` on fresh `TextMetrics` from a throwaway memory DC (`CreateCompatibleDC(None)` +
+/// `DeleteDC`), for window-button helpers that have no card page/metrics in hand
+/// (`window_button_band`/`window_button_span`). Returns `None` if the DC or metrics fail.
 fn window_button_layout<R>(
     dpi: u32,
     options: AudioPreviewOptions,
@@ -422,24 +423,24 @@ fn window_button_layout<R>(
     answer
 }
 
-/// The four window buttons a pinned card carries in its top corner: the always-on-top that keeps
-/// the window over other windows, the detach that hands it to a process of its own, the minimize
-/// that shrinks the pin into the bubble it leaves, and the close that ends the pin, the player and
-/// the window together.
+/// The four top-right window buttons of a pinned card, in card coordinates, returned in the order
+/// AlwaysOnTop, Detach, Minimize, Close. `AlwaysOnTop` toggles keep-on-top; `Detach` hands the
+/// window to its own process (`src/ui/preview_window/pin_detach.rs`); `Minimize` shrinks the pin
+/// into its bubble; `Close` ends pin, player and window together (all acted on in
+/// `src/ui/preview_window/pin_input.rs::pinned_audio_control_release`).
 ///
-/// Each button is a square stood against the card's right border with the same gap on every
-/// side that has room — above it to the window's own top edge, between each pair of
-/// them, and to the border — and a side twice what the margin alone would hold, which is room the
-/// margin does not have: the buttons stand in the name line's own rows, and the name runs
-/// underneath them while they are up, its box and its scroll unchanged (see `paint`).
+/// Layout: squares of `window_button_side(metrics)` against the right border, with `gap =
+/// scaled(WINDOW_BUTTON_GAP_PIXELS)` from the card's right edge, from the top edge, and between
+/// each pair; from right to left: close, minimize, detach, always_on_top. Every left/right is
+/// `.max(0)`-clamped so a narrow card collapses the boxes at x = 0.
 ///
-/// A button's *hit* box is its drawn box widened upward to the window's own top edge and by the
-/// cushion below it: the buttons are small, so a hand is given the room above them and
-/// a pixel of the name line's invisible leading, and the name's own rows below that as well —
-/// the room the buttons stand in, which a hit box that stopped at the name line's top would
-/// cut off, leaving a box smaller than the button it answers for. The cushion is a logical
-/// pixel like the gap it is counted from, so it is the same share of the button at every
-/// scale (see `WINDOW_BUTTON_CUSHION_PIXELS`).
+/// Each `hit` box = the `drawn` box widened upward to `y = 0` (window top edge) and downward to
+/// `window_button_reach` (drawn bottom + cushion). Buttons are twice the top margin's fit, so they
+/// stand in the name line's rows: the name scrolls underneath with its box and scroll unchanged
+/// (`paint` clears `drawn` to page colour before drawing the mark), and a hit box stopping at the
+/// name line's top would be smaller than the button it answers for. `WINDOW_BUTTON_CUSHION_PIXELS`
+/// is a logical-pixel measure scaled by `metrics.scale` (3 logical px = the 2px gap + 1px of the
+/// name line's leading, see its doc in `src/text/audio_preview/card.rs`).
 pub(super) fn window_button_boxes(
     metrics: &TextMetrics,
     width: i32,
@@ -452,8 +453,7 @@ pub(super) fn window_button_boxes(
     let gap = scaled(WINDOW_BUTTON_GAP_PIXELS, metrics.scale);
     let side = window_button_side(metrics);
 
-    // The close against the right border, the minimize beside it, the detach to the left of
-    // the minimize and always-on-top to the left of the detach, each with the same gap and side.
+    // Right to left: close, minimize, detach, always_on_top; same gap and side, clamped at x = 0.
     let close = RECT {
         left: (width - gap - side).max(0),
         top: gap,
@@ -479,13 +479,10 @@ pub(super) fn window_button_boxes(
         bottom: gap + side,
     };
 
-    // The cushion below the drawn box: the gap the button stands in, plus a pixel
-    // of the name line's invisible leading — a logical pixel like the gap it is
-    // counted from, so the cushion is the same share of the button at every scale
-    // (see `WINDOW_BUTTON_CUSHION_PIXELS`). The hit box it ends reaches into the
-    // name's own rows, which is the room the buttons stand in: they are twice the
-    // margin's own side, and a hit box that stopped at the name line's top would
-    // answer for less than the button it is asked about.
+    // Press-box bottom = window_button_reach: side + gap (drawn bottom) + cushion
+    // (`WINDOW_BUTTON_CUSHION_PIXELS` scaled, 3 logical px = the 2px gap + 1px of the name line's
+    // leading). It reaches into the name's rows, where the buttons stand; a hit box stopping at
+    // the name line's top would answer for less than the button.
     let bottom = window_button_reach(metrics);
 
     (
@@ -528,13 +525,14 @@ pub(super) fn window_button_boxes(
     )
 }
 
-/// Whether a point is inside a box, in the card's own coordinates. Half-open at the right and the
-/// bottom, so that two boxes which touch are two boxes and not one row of pixels answered twice.
+/// Whether `(x, y)` is inside `rect` in card coordinates; half-open on right/bottom, so two
+/// touching boxes never both claim the same pixel row/column.
 pub(super) fn holds(rect: RECT, x: i32, y: i32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
-/// A painted card: what to draw and how big it came out.
+/// One laid-out card: what to draw (runs, mark, control boxes) and how big it came out (pixels,
+/// padding).
 pub(super) struct Page {
     pub(super) header: Vec<PageRun>,
     pub(super) header_top: i32,
@@ -545,39 +543,34 @@ pub(super) struct Page {
     pub(super) facts_top: i32,
     pub(super) facts_height: i32,
     pub(super) bar: Bar,
-    /// The mark the card is drawn with: the dot it is marked by and the ripples a beat stands
-    /// around it, which are none at all for a card at rest — a card with no player running
-    /// behind it, hovered or pinned (see `Card::beat` and `Mark`).
+    /// Beat mark: dot plus ripple radii for `Card::beat`. `None` only for `empty_page`; at rest
+    /// (`beat == 0`) the ripples are all 0.0 and `paint` draws the dot alone.
     pub(super) mark: Option<Mark>,
-    /// The boxes the row's controls are drawn in and answered against, and nothing at all for a
-    /// card that carries none.
+    /// Control boxes for a pinned card (`card.controls.is_some()`); `None` for a hover card.
     pub(super) boxes: Option<CardBoxes>,
-    /// What those controls are saying, which is the wash under the pointer and the glyph on each
-    /// of them: kept beside `boxes` rather than inside it because the hit test rebuilds the boxes
-    /// and has no business with any of this (see `control_at`).
+    /// Control state (wash + glyphs), mirrors `card.controls`; kept out of `CardBoxes` because
+    /// hit-testing rebuilds the boxes without any of this
+    /// (`src/text/audio_preview/card.rs::control_at`).
     pub(super) chrome: Option<CardChrome>,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) padding: i32,
 }
 
-/// The mark a card is drawn with: the dot, and the ripples a beat has stood around it.
+/// Build the mark for `beat` (clamped to `0.0..=1.0`) in card pixels.
 ///
-/// The dot is centred on the mark's own cell — half a header advance in from the card's margin,
-/// which is where the ink of the glyph it replaces stood — and, on the line, on the vertical
-/// middle of the text line it marks (`ink_top` to `ink_bottom`), shifted by any configured
-/// `offset_y`. The ripples are drawn from that same centre, so what
-/// a beat does is travel around the mark and never off it. The room they
-/// have is the nearest of the three things they could reach: the two edges of the card the mark
-/// stands between and the box the name begins in, each less half a ripple's own line and a pixel
-/// of air — so the widest ripple is the widest a mark of this size can be drawn without lapping
-/// the letter beside it, and the dot is a fifth of it.
+/// Dot centre: x = `padding + header_advance / 2` (half a header advance from the card's left
+/// margin); y = `header_top + (ink_top + ink_bottom + 1) / 2 + offset_y` (vertical middle of the
+/// header ink band plus the configured offset). `reach = min(center_x, center_y, name_left -
+/// center_x) - thickness / 2 - 1`, floored at 0: the farthest the front ripple can stand without
+/// touching the card's left/top edge or the name box (half a stroke + 1 px air). `radius = reach *
+/// MARK_DOT_SHARE`.
 ///
-/// The ripples travel as a train rather than each on its own: the front one leads and the ones
-/// behind it keep their spacing, so a beat of half the scale stands the front halfway out and a
-/// bass that drops pulls it back in, taking the ripples behind it under the dot one at a time —
-/// the same travel the single ring made, drawn as the ripple it was always meant to be (see
-/// `Card::beat`).
+/// Ripple train (only while `beat > 0`; otherwise all radii stay 0.0): `travel = max(reach -
+/// radius, 0)`, `front = travel * beat`, `gap = travel / RIPPLE_COUNT`; ripple `i` (ascending) =
+/// `radius + front - gap * (RIPPLE_COUNT - 1 - i)`. The front ripple's radius is `radius +
+/// travel * beat`; the others follow at fixed spacing and drop inside the dot (then skipped by
+/// `paint`) as the beat falls (see `Card::beat`).
 fn mark(beat: f32, metrics: &TextMetrics, header_top: i32, name_left: i32, offset_y: f32) -> Mark {
     let beat = beat.clamp(0.0, 1.0);
 
@@ -591,10 +584,8 @@ fn mark(beat: f32, metrics: &TextMetrics, header_top: i32, name_left: i32, offse
         (center_x.min(center_y).min(name_left as f32 - center_x) - thickness / 2.0 - 1.0).max(0.0);
     let radius = reach * MARK_DOT_SHARE;
 
-    // The train a beat sends out: the front ripple travels the whole room and the ones behind it
-    // follow at the same spacing, so a beat that only whispers stands a ripple just off the dot
-    // rather than crowding three of them into a blur, and the ripples a falling bass has taken
-    // back inside the dot are the ones the card no longer draws (see `paint`).
+    // Ripple train: the front leads across `travel`; others follow at `travel / RIPPLE_COUNT`
+    // spacing. At low beat the trailing ripples sit inside the dot and `paint` skips them.
     let mut ripples = [0.0; RIPPLE_COUNT];
     if beat > 0.0 {
         let travel = (reach - radius).max(0.0);
@@ -615,6 +606,14 @@ fn mark(beat: f32, metrics: &TextMetrics, header_top: i32, name_left: i32, offse
     }
 }
 
+/// Build the card's `Page` for a `box_width` x `box_height` box at `metrics` scale.
+///
+/// CONTRACT: `width = max(box_width, 2 * padding + body_advance * MIN_CONTENT_ADVANCES)`; facts
+/// width and name width never widen the card (facts are clipped/scrolled per `facts_edge` and
+/// `fact_runs`, the name is drawn whole and scrolled per `Card::name_offset`).
+/// `height = bar_row.top + bar_row.height + padding` (content-driven; `box_height` is used only
+/// by the guard below). If `box_height < padding * 2 + header_height`, returns `empty_page` (same
+/// width, height 1, no content).
 pub(super) fn build_page(
     card: &Card,
     theme: &LoadedTheme,
@@ -644,25 +643,15 @@ pub(super) fn build_page(
         page_color,
     );
 
-    // The width the card takes: the room it is given, floored at the narrowest
-    // card worth drawing — the card fills the room and its seek bar stretches with
-    // it, so every share of the display is visibly a different size and every
-    // file's card is the same width at a given share. The facts line is no longer
-    // in that count: the room decides how many facts fit, the last giving way
-    // first (see `fact_runs`). The name is not in the count either, and that is
-    // the one rule this line is: a name too long for the card is not a reason to
-    // ask the display for a card a hundred advances wide, so what gives way is the
-    // name, which is drawn whole and scrolled across the card (see
-    // `Card::name_offset`).
+    // Width: fill `box_width`, floored at `padding * 2 + body_advance * MIN_CONTENT_ADVANCES`.
+    // Neither facts width nor name width feeds this: facts give way/scroll (`facts_edge`,
+    // `fact_runs`), and a long name is drawn whole and scrolled under its box (`Card::name_offset`).
     let mark_cell = header_advance * MARK_CELL_ADVANCES;
     let content = ((box_width as i32) - padding * 2).max(body_advance * MIN_CONTENT_ADVANCES);
     let width = (content + padding * 2).max(1) as u32;
 
-    // A room with no room for a name and a line under it is a room that cannot be
-    // drawn in, which is the answer an archive page gives in the same place. The
-    // width is never the reason: the floor above keeps the card at the narrowest
-    // card worth drawing, so a room of a few pixels answers with that card's width
-    // and a one-pixel height rather than with nothing at all.
+    // Guard: a box shorter than top padding + header line + bottom padding cannot hold a card;
+    // `empty_page` keeps the floored width and returns height 1 with no runs/boxes/mark.
     if (box_height as i32) < padding * 2 + header_height {
         return empty_page(width, padding);
     }
@@ -670,11 +659,12 @@ pub(super) fn build_page(
     let content_left = padding;
     let content_right = width as i32 - padding;
 
-    // The name is drawn whole and clipped to the box the mark leaves it, and one the box has no
-    // room for is scrolled under that box rather than cut short: what moves is where the run
-    // starts, and the box that clips it never does. A run's own origin is its box's left edge
-    // for every other run of the card, so this is the one place the two are told apart (see
-    // `PageRun::origin` and `Card::name_offset`).
+    // Header name run: clip box `name_left..content_right`, text origin shifted left by
+    // `card.name_offset.max(0)` so a name too long is drawn whole and scrolled under a fixed
+    // clip box (same origin != x pattern as clipped facts runs in `push_fact_run`).
+    // INVARIANT: this run's style (HEADER_LEVEL, bold) must match `name_style()`:
+    // `src/text/audio_preview/card.rs::NameScroll::of` measures the name with `name_style()`, and
+    // this run is what gets clipped.
     let name_left = content_left + mark_cell;
     let header = vec![PageRun {
         text: card.name.clone(),
@@ -693,10 +683,11 @@ pub(super) fn build_page(
     let facts_top = facts_row.top;
 
     let bar_width = content_right - content_left;
-    // The facts line ends where the clock's readout begins, less the gap kept off it: the room it is
-    // drawn in is the room the readout really takes rather than one reserved for the longest readout
-    // there is (see `facts_right`), and a line that runs past it ends on the last fact it holds whole
-    // (see `facts_edge`), so nothing of it is cut at rest.
+    // Facts box right edge = `facts_right` (content_right - measured clock width - `advance *
+    // TIME_GAP_ADVANCES`, or content_right with no clock), drawn back to the last whole fact that
+    // fits (`facts_edge`). At rest (`facts_offset == 0`) only whole facts inside the box draw; a
+    // line wider than the box scrolls when `card.facts_offset > 0`
+    // (`src/text/audio_preview/card.rs::facts_scroll`).
     let mut facts = fact_runs(
         &card.facts,
         content_left,
@@ -756,16 +747,15 @@ pub(super) fn build_page(
             mark_offset_y,
         )),
         width,
-        // The height is the card's own: the name line, the rule, the facts line
-        // and the bar, with the card's own margin under it — content-driven at
-        // every share, so the card stays a one-line strip whatever room it is
-        // given (the room's own height is only the guard above, see
-        // `audio_box_room`).
+        // Content-driven height: bar row bottom + bottom padding; `box_height` is only the guard
+        // above, not a height source (see `audio_box_room` in `src/ui/preview_window/dimensions.rs`).
         height: ((bar_row.top + bar_row.height + padding) as u32).max(1),
         padding,
     }
 }
 
+/// Empty `Page` for a box shorter than `padding * 2 + header_height`: keeps `width`, height 1,
+/// no runs/boxes/chrome/mark.
 fn empty_page(width: u32, padding: i32) -> Page {
     Page {
         header: Vec::new(),
@@ -794,8 +784,11 @@ fn empty_page(width: u32, padding: i32) -> Page {
     }
 }
 
-/// Where the played part of the bar starts and how wide it is: the played share of the whole
-/// where the file says how long it is, and a block crossing the track where it does not.
+/// Played-part span `(start, width)` in bar-local pixels. `Card::elapsed == None` -> `(0, 0)`.
+/// With known positive `duration`: `(0, round(bar_width * elapsed / duration).clamp(0,
+/// bar_width))`. With `duration` unset or <= 0 (a stream): a chase block `block = (bar_width /
+/// CHASE_DIVISOR).max(scaled(6, scale)).min(bar_width)` whose lead moves 0..=`bar_width - block`
+/// with `phase = (elapsed % CHASE_SECONDS) / CHASE_SECONDS`, width `block.min(bar_width - lead)`.
 pub(super) fn fill_span(card: &Card, bar_width: i32, scale: f32) -> (i32, i32) {
     let Some(elapsed) = card.elapsed else {
         return (0, 0);
@@ -807,11 +800,9 @@ pub(super) fn fill_span(card: &Card, bar_width: i32, scale: f32) -> (i32, i32) {
                 ((bar_width as f64 * elapsed / duration).round() as i32).clamp(0, bar_width);
             (0, filled)
         }
-        // A sound still playing and no length to measure it against: what is shown instead is
-        // that it is playing at all — a block that crosses the track and starts over, so a
-        // hover on a stream is never a bar that has stood still. It travels from one edge to
-        // the other rather than from past one edge to past the other, so that there is no
-        // instant of the cycle at which the bar is empty and the sound looks stopped.
+        // Unknown/zero duration with elapsed known: a chase block crosses the track left to right
+        // and restarts each cycle. Lead stays within `bar_width - block`, so the block never
+        // shrinks to 0 and the bar never reads as stopped.
         _ => {
             let block = (bar_width / CHASE_DIVISOR)
                 .max(scaled(6, scale))
@@ -824,10 +815,10 @@ pub(super) fn fill_span(card: &Card, bar_width: i32, scale: f32) -> (i32, i32) {
     }
 }
 
-/// What the readout at the right edge of the facts line says and what has been played in the
-/// accent, and the whole it is measured against in the page's own muted gray. A card with no player
-/// behind it has only the whole to show, and one whose file does not say how long it is has only the
-/// number that moves.
+/// Clock readout runs at the facts line's right edge, right-aligned from `clock_parts(card)`
+/// (played, separator, total). Only index 0 (the played number) is drawn in `accent`, and only
+/// when `card.elapsed` is `Some`; the separator, the total, and a duration-only readout (no
+/// player) are `muted`. Every run has `origin == x`.
 #[allow(clippy::too_many_arguments)] // The card, the edge it ends at, the font and the two inks.
 pub(super) fn clock_runs(
     card: &Card,
@@ -844,8 +835,7 @@ pub(super) fn clock_runs(
         .map(|text| text_width(&style, text, advance, scale))
         .sum();
     let mut x = right - total;
-    // The played number is the one part of the readout that moves, and it is drawn in the accent the
-    // bar's played part is drawn in; the whole beside it is the page's muted gray.
+    // Accent marks the played number only: index 0 when `card.elapsed.is_some()` (see `clock_parts`).
     let played = card.elapsed.is_some();
 
     parts
@@ -870,9 +860,10 @@ pub(super) fn clock_runs(
         .collect()
 }
 
-/// The readout at the right edge of the facts line, part by part: what has been played, the whole it
-/// is measured against, and nothing at all where there is neither. Measured as well as drawn from
-/// these, so the room the facts give up for it is the room it takes (see `facts_right`).
+/// Clock readout parts, joined by `CLOCK_SEPARATOR`: `[elapsed, " / ", duration]` when both are
+/// known and `duration > 0`; `[elapsed]` when only elapsed; `[duration]` when only `duration >
+/// 0`; empty otherwise. Used for drawing (`clock_runs`) and measuring (`clock_width` ->
+/// `facts_right`).
 fn clock_parts(card: &Card) -> Vec<String> {
     match (card.elapsed, card.duration) {
         (Some(elapsed), Some(duration)) if duration > 0.0 => {
@@ -884,7 +875,7 @@ fn clock_parts(card: &Card) -> Vec<String> {
     }
 }
 
-/// How wide the readout is, which is the room the facts line gives up for it.
+/// Width in pixels of `clock_parts(card)` at body style; the room `facts_right` subtracts.
 fn clock_width(card: &Card, advance: i32, scale: f32) -> i32 {
     let style = body_style();
     clock_parts(card)
@@ -893,13 +884,10 @@ fn clock_width(card: &Card, advance: i32, scale: f32) -> i32 {
         .sum()
 }
 
-/// Where the facts line ends: one `TIME_GAP_ADVANCES` gap left of the readout the clock is drawn in,
-/// measured as it will be drawn rather than reserved for the longest readout there is — the room
-/// `1:02:03 / 1:02:03` needs is a file an hour long's, and every card under one was giving eighteen
-/// advances of its facts line away for a clock that never took them.
-///
-/// A card with no clock behind it ends the line at the content box's own edge: there is nothing to
-/// keep the room off.
+/// Right edge x available to the facts line: `content_right` when the readout has no parts
+/// (`clock_width == 0`), else `content_right - clock_width(card, advance, scale) - advance *
+/// TIME_GAP_ADVANCES`. Measured from the actual readout (`clock_width`), not reserved for the
+/// longest possible clock, so short cards keep their facts-line width.
 pub(super) fn facts_right(card: &Card, content_right: i32, advance: i32, scale: f32) -> i32 {
     let clock = clock_width(card, advance, scale);
 
@@ -910,16 +898,17 @@ pub(super) fn facts_right(card: &Card, content_right: i32, advance: i32, scale: 
     }
 }
 
-/// The facts a line draws, in the order it draws them: a fact with nothing to say is left out whole
-/// rather than given a parting mark of its own — `channels` is empty for a sound that states none,
-/// and a mark with nothing behind it is a mark between nothing and nothing.
+/// Facts with non-empty `text`, in order, for measuring (`facts_width`/`facts_edge`) and laying
+/// (`fact_runs`). An empty fact (`channel_label(0)` -> "" for 0 channels, see
+/// `src/text/audio_preview/card.rs::channel_label`) is skipped whole so no separator stands between
+/// nothing and nothing.
 fn laid_facts(facts: &[Fact]) -> impl Iterator<Item = &Fact> {
     facts.iter().filter(|fact| !fact.text.is_empty())
 }
 
-/// How wide the whole facts line wants to be, its parting marks included — the marks it really draws,
-/// one between two facts rather than one before every fact but the first: the length a card the room
-/// has no place for scrolls across itself (see `Card::facts_offset`).
+/// Full laid width of the facts line in pixels including separators between laid facts (none
+/// before the first); the `want` from which a scroll's travel is computed in
+/// `src/text/audio_preview/card.rs::facts_scroll` (see `Card::facts_offset`).
 pub(super) fn facts_width(facts: &[Fact], advance: i32, scale: f32) -> i32 {
     let style = body_style();
     let mut width = 0;
@@ -934,15 +923,10 @@ pub(super) fn facts_width(facts: &[Fact], advance: i32, scale: f32) -> i32 {
     width
 }
 
-/// The right edge of the box the facts line is drawn in: the room the clock leaves, drawn back to the
-/// end of the last whole fact that fits in it — so a box that cannot hold the line ends it on a fact
-/// rather than cutting the one that runs past it (see `fact_runs`).
-///
-/// A line the room holds whole keeps the room's own edge: there is nothing to draw back from. So does
-/// a room too narrow for even the first fact, which is that fact cut (see `fact_runs`).
-///
-/// Read of the line at rest, so the edge is one number per card: what the box clips as the line
-/// travels under it is the scroll's business, not the edge's.
+/// Right edge x of the facts box at rest (offset 0): returns `right` when the whole line fits or
+/// when no fact fits (the first is cut at `right`), else the end x of the last whole fact that
+/// fits together with its preceding separator. One number per card: scrolling clips inside this
+/// fixed box (`fact_runs`/`push_fact_run`), it does not move the edge.
 pub(super) fn facts_edge(facts: &[Fact], left: i32, right: i32, advance: i32, scale: f32) -> i32 {
     let style = body_style();
     let mut edge = left;
@@ -967,19 +951,17 @@ pub(super) fn facts_edge(facts: &[Fact], left: i32, right: i32, advance: i32, sc
     }
 }
 
-/// The facts as runs, each in its own ink, laid from `left` into the room that ends at `right` — the
-/// room the clock leaves, drawn back to the last fact it holds whole (see [`facts_edge`]) — with a
-/// parting mark before every fact after the first.
+/// Lay the facts as runs inside `left..right` (see `facts_edge`), with a separator run before
+/// every laid fact after the first. `offset` shifts the whole line left (`x = left -
+/// offset.max(0)`); each piece is clipped to `left..right` by `push_fact_run` and skipped if it
+/// does not overlap the box. `right` is the facts box's edge at rest, so a line too wide for the
+/// room is clipped/scrolls rather than cutting a whole fact that fits.
 ///
-/// A fact is drawn whole where the whole of it fits: the room is the room the readout really leaves,
-/// so a fact that fits is never the one dropped. A line the room has no space for is the card's second
-/// scroll rather than a cut line: `offset` is how far the whole line has been carried back under the
-/// box, and what the box cannot hold is out of sight for now (see `Card::facts_offset`).
-///
-/// A parting mark is laid only where the fact after it is: the line ends on a character at every
-/// offset of its travel, never on the mark of a fact that has not come into the room yet.
-// Eight: the line, the room it is drawn in, and the three inks a fact can be set in — the page
-// reads all of them in one place and hands them to the one walk that lays them out.
+/// Ink by `FactKind`: `Format` -> `number`, `Reading` -> `foreground`, `Note` -> `muted`;
+/// separators use `muted`. A separator is emitted only together with the fact after it, so the
+/// visible line never ends on an orphan separator.
+// Nine: the line, its box, the scroll offset, font metrics and the three fact inks — the page
+// reads them all in one place and passes them to this one layout walk.
 #[allow(clippy::too_many_arguments)]
 fn fact_runs(
     facts: &[Fact],
@@ -1038,13 +1020,13 @@ fn fact_runs(
     runs
 }
 
-/// One piece of the facts line laid at `x`, drawn into the part of it inside the box `left`–`right`
-/// and nowhere else — so nothing of the line is ever drawn over the clock — and the `x` the piece
-/// after it begins at.
+/// Push the visible part of one facts piece `text` starting at unclipped x `x` (pixel width
+/// `text_width`), clipped to `left..right` so nothing is ever drawn over the clock. The run's `x`
+/// is the clipped box left, `width` the clipped width, `origin` the unclipped text x. Returns the
+/// unclipped x where the next piece starts; skips the run when no pixel of it lies in the box.
 ///
-/// The piece is clipped to that box rather than cut to it: a line the room cannot hold is a line
-/// scrolled across the card, and what is past the edge of the room is out of sight for now (see
-/// `Card::facts_offset`).
+/// It clips rather than cuts, so a line the room cannot hold scrolls across the card while the
+/// part past the edge stays out of sight (see `Card::facts_offset`).
 #[allow(clippy::too_many_arguments)] // The piece, its place, the box, the font and its ink.
 fn push_fact_run(
     runs: &mut Vec<PageRun>,
@@ -1080,6 +1062,18 @@ fn push_fact_run(
 
 // -------------------------------------------------------------------- drawing
 
+/// Paint `page` into `surface` (BGRA premultiplied, `surface.width * surface.height * 4` bytes).
+///
+/// ORDER: fill whole surface with theme background; draw header and facts runs via
+/// `RunPainter::draw` (each run's rect is filled with page colour and text clipped to it by
+/// `ETO_OPAQUE | ETO_CLIPPED`, see `src/text/text_paint.rs::paint_run`); draw the beat mark disc
+/// and ripples over the runs (they share the mark's centre, so a beat travels around the dot);
+/// draw the rule; draw the bar track then its played part; finally, when both `page.boxes` and
+/// `page.chrome` are `Some`, draw row-button washes, row glyphs (`pin_chrome::paint_card_control`)
+/// and window buttons (clear each `drawn` box to page colour, then `paint_window_button`).
+///
+/// `boxes` and `chrome` are both `Some` only for a pinned card (`build_page` sets both from
+/// `card.controls`); `chrome == None` skips the rest of `paint` (the controls block is last).
 pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scale: f32) {
     let page_color = rgb(theme.background());
     let foreground = rgb(theme.foreground());
@@ -1127,9 +1121,10 @@ pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scal
     }
 
     if let Some(mark) = page.mark {
-        // The mark and its ripples are drawn over the runs rather than under them, because each
-        // run's own box is filled with the page as it is painted (see `paint_run`) — and they are
-        // drawn from one centre, so a beat travels around the dot rather than off it.
+        // SAFETY: `surface_pixels` returns the surface's own bits, valid for
+        // `width * height * 4` bytes; no GDI call runs while this CPU-fill slice is live, and the
+        // slice ends with this block (contract of
+        // `src/text/pin_chrome/primitives.rs::surface_pixels`).
         let buffer = unsafe {
             std::slice::from_raw_parts_mut(
                 surface_pixels(surface),
@@ -1146,15 +1141,15 @@ pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scal
             1.0,
         );
         for radius in mark.ripples {
-            // A ripple the beat has taken back inside the dot is one the card has put away, and
-            // so is every ripple of a card at rest: what is left of a beat is its front.
+            // Skip ripples drawn back inside the dot (and every ripple radius at rest, which is
+            // 0.0): what is left of a weak beat is its front ripple.
             if radius <= mark.radius {
                 continue;
             }
-            // The line it is drawn with narrows as the ripple comes home — its whole width once it
-            // stands a dot's radius out, a share of that within, and a line of nothing at the dot
-            // — which is what keeps the end of a fall from being a change in the mark's size: the
-            // ripples have gone by the time the beat reaches its rest (see `Mark::thickness`).
+            // Stroke width narrows linearly from full weight at `out >= dot_radius` to 0 at the dot
+            // edge (`home = out / dot_radius`). Ring coverage fades with `share = out / (reach -
+            // dot_radius)` to `1 - RIPPLE_FADE` at max reach, so the mark shrinks without a size
+            // jump when a fall ends (see `Mark::thickness`, `RIPPLE_FADE`).
             let out = radius - mark.radius;
             let home = (out / mark.radius).clamp(0.0, 1.0);
             let share = (out / (mark.reach - mark.radius)).clamp(0.0, 1.0);
@@ -1185,9 +1180,8 @@ pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scal
     }
 
     if page.bar.width > 0 && page.bar.height > 0 {
-        // The track is centred in the row rather than laid out from its top, so that a row a
-        // button stands across puts the line where the button is rather than a third of the way
-        // down it (see `BarRow`).
+        // Track (`track_height`) is vertically centred in the bar row, so it sits on the buttons'
+        // centre line rather than at the row top (see `BarRow`).
         let centre = page.bar.top + page.bar.height / 2;
         let track_top = centre - page.bar.track_height / 2;
         fill_rect(
@@ -1202,9 +1196,8 @@ pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scal
         );
 
         if page.bar.fill_width > 0 {
-            // The played part is `BAR_PIXELS` thick about the same centre, which is what makes it
-            // read as the same line at a heavier weight: it is the bar's own height
-            // whichever controls stand in the row (see `BarRow`).
+            // Played part is `scaled(BAR_PIXELS)` thick about the same centre: same line as the
+            // track at a heavier weight, independent of controls standing in the row (see `BarRow`).
             let played = scaled(BAR_PIXELS, scale);
             let played_top = centre - played / 2;
             fill_rect(
@@ -1225,10 +1218,11 @@ pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scal
             return;
         };
 
-        // The wash first, for the whole of the row, and then the glyphs on top of it: a button
-        // lit under a pointer is the only place a pointer is visible on a card, and the card
-        // itself is what shows it — the pin's own chrome is drawn over the media band, and the
-        // card *is* the media band (see `PinnedPreview::audio_hovered`).
+        // Row-button washes first (pressed 0.18 / hovered 0.10 blend of foreground into page
+        // colour over each drawn box), then glyphs on top. A hover card carries no controls, so
+        // only a pin shows a pointer here: the card is the pin's media band, hence the card itself
+        // is where the pointer is visible (`PinnedPreview::audio_hovered` in
+        // `src/ui/preview_window/pin_model.rs`).
         for control in [
             CardControl::Previous,
             CardControl::Play,
@@ -1269,30 +1263,17 @@ pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scal
             }
         }
 
-        // The window buttons in the top corner, painted last of all and painted as
-        // nothing but their marks: no wash under them and no box around them in any
-        // state, the ink being the only thing that changes. At rest it is the card's
-        // own foreground, which is the ink the row's glyphs are painted in, and while
-        // the pointer is on one or holding it it is the accent, which is the color the
-        // played part of the bar is drawn in.
-        //
-        // The pin beside them says something of its own — whether the window is kept on top — so
-        // it says it in the ink the numbers on the facts line are read in, and under the hand a
-        // brighter one: the accent is what a button with no state of its own wears there, and a pin
-        // kept on top that took it would say nothing but that the hand is near.
-        //
-        // The detach beside it is the second of the two, and says the same way what became of the
-        // window it stands on: a pin is a window this process is showing the file in, and a detached
-        // window is one of its own — so the button that made it one wears the ink of a state it is in
-        // rather than the ink of a choice it still offers (see `CardChrome::detached`).
-        //
-        // They are the one thing on the card that comes and goes: a button twice the
-        // margin's own side stands in the name's own rows, so a hand near the buttons
-        // themselves — in their own band and across their own columns — is what asks for
-        // them (see `window_button_band` and `window_button_span`), and while they are up
-        // the name runs underneath them —
-        // the box each stands in is the page's own colour, which is what keeps a name
-        // scrolling under one from running under its mark.
+        // Window buttons are painted last as marks only: no wash and no box outline in any state;
+        // the ink is the only thing that changes. At rest a stateless button wears `foreground`
+        // and `accent` when hovered/pressed (the played-bar accent). State-carrying buttons
+        // (`AlwaysOnTop` -> `chrome.always_on_top`, `Detach` -> `chrome.detached`) wear `number`
+        // (the facts-line numbers ink) at rest and `blend(number, white, 0.35)` when lit, so a
+        // kept-on-top pin is not mistaken for a hovered stateless button (see
+        // `CardChrome::detached`). Before each mark `button.drawn` is filled with page colour:
+        // buttons stand in the name's rows and the name scrolls underneath; the clear keeps the
+        // name from showing through the mark. Visibility (`chrome.window_buttons`) is decided by
+        // the caller from `window_button_band` + `window_button_span` (see
+        // `src/ui/preview_window/pin_lifecycle.rs::pin_audio_window_buttons_at`).
         if chrome.window_buttons {
             for (control, button) in [
                 (CardControl::AlwaysOnTop, &boxes.always_on_top),
@@ -1303,10 +1284,7 @@ pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scal
                 fill_rect(surface, button.drawn, page_color);
 
                 let lit = chrome.hovered == Some(control) || chrome.pressed == Some(control);
-                // The two window buttons that carry a state of the window's own — that it is kept on
-                // top, that it is a window of its own — are drawn in the numbers' ink, and light a
-                // step further toward white under the hand. The other two are the card's own ink, lit
-                // to the accent, which is what a button with no state to show wears.
+                // Only AlwaysOnTop and Detach carry window state; Minimize/Close are stateless.
                 let wearing_state = match control {
                     CardControl::AlwaysOnTop => chrome.always_on_top,
                     CardControl::Detach => chrome.detached,
@@ -1316,8 +1294,8 @@ pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scal
                     (false, false) => foreground,
                     (false, true) => accent,
                     (true, false) => number,
-                    // Lit a step further toward white: the mark keeps the ink its state is read in
-                    // and is the brightest thing in that corner while the hand is on it.
+                    // State ink lit toward white under the hand: brightest mark in the corner
+                    // while the pointer is on it.
                     (true, true) => blend(number, [255, 255, 255], 0.35),
                 };
                 paint_window_button(surface, button.drawn, control, color, scale);
@@ -1326,9 +1304,16 @@ pub(super) fn paint(surface: &DibSurface, page: &Page, theme: &LoadedTheme, scal
     }
 }
 
-/// The card's own pixels, in the form the marks are written in. It is taken per mark rather
-/// than once for the whole paint so that a mark drawn as boxes of ink goes through `fill_rect`
-/// with no other borrow of the surface live beside it (see `paint_window_button`).
+/// Raw BGRA pixel slice of `surface` (`surface.width * surface.height * 4` bytes), reborrowed per
+/// mark as the buffer `stroke_segment` writes into.
+///
+/// WHY per mark rather than one slice for the whole paint: a mark that mixes `fill_rect` (whole-
+/// pixel boxes) with `stroke_segment` has no `&mut` slice live across `fill_rect` (see
+/// `paint_window_button`).
+///
+/// SAFETY: same contract as `pin_chrome::surface_pixels`: `surface` must not be drawn into by GDI
+/// while the slice lives, and no other slice/borrow of its pixels may be live at the same time.
+/// The length is `surface.width * surface.height * 4` and the surface is a top-down 32-bit DIB.
 #[allow(clippy::mut_from_ref)] // The pixels are the surface's own, behind the pointer `surface_pixels` hands back.
 fn card_pixels(surface: &DibSurface) -> &mut [u8] {
     unsafe {
@@ -1339,16 +1324,20 @@ fn card_pixels(surface: &DibSurface) -> &mut [u8] {
     }
 }
 
-/// One of the window buttons, drawn as the one mark that says what it
-/// is: a pin for the always-on-top, two windows for the detach, a dash for the minimize
-/// and two crossing strokes for the close.
+/// Draw one top-right window button mark into `rect` (card coordinates) in `ink`: AlwaysOnTop =
+/// ceiling + stem + up arrow (pin), Detach = two overlapping window outlines, Minimize = dash,
+/// Close = two crossing strokes. Any other `control` is a no-op: row buttons are drawn by
+/// `pin_chrome::paint_card_control` (`src/text/pin_chrome/transport.rs`), the bar by `paint`.
 ///
-/// The marks are drawn by hand rather than with the caption's glyph machinery, because that
-/// machinery's smallest mark has a floor of six pixels and a button this small is barely
-/// wider than that — a caption's mark would overflow the box it stands in (see
-/// `pin_chrome::paint_glyph`). Each mark is a stroke one logical pixel thick, centred in
-/// the box and clear of its edges, and nothing of the button is drawn but the stroke: the
-/// ink is the only thing that changes, in any state.
+/// WHY hand-drawn instead of the caption's glyph machinery: caption glyph spans (`GLYPH_PIXELS` =
+/// 10 logical px, floored at 6 in `src/text/pin_chrome/caption.rs::paint_glyph`;
+/// `src/text/pin_chrome/transport.rs::size_in` clamps to >= 6) exceed this button's quarter-side
+/// inset box (`window_button_side` = 16 logical px at 100%, inset box = side / 2 = 8), so a
+/// caption mark would overflow `rect`.
+///
+/// Each mark is `scaled(1, scale)` px thick (1 logical px), inset by a quarter of `rect`'s side and
+/// centred on pixel centres (`+0.5`). `paint` clears `rect` to page colour before calling this;
+/// this function draws only the mark's ink, and `ink` is the only state-dependent input.
 fn paint_window_button(
     surface: &DibSurface,
     rect: RECT,
@@ -1358,26 +1347,27 @@ fn paint_window_button(
 ) {
     let width = surface.width as i32;
 
-    // The centre of the box, on the middle of a pixel rather than on the edge of one,
-    // which is where a one-pixel stroke is a whole pixel rather than a half of two.
+    // Pixel-centre coordinates (`+0.5`): a stroke centred on a pixel centre covers whole pixels
+    // rather than splitting them in half.
     let center_x = ((rect.left + rect.right) / 2) as f32 + 0.5;
     let center_y = ((rect.top + rect.bottom) / 2) as f32 + 0.5;
     let stroke = scaled(1, scale) as f32;
 
-    // The mark spans the middle of the box and is clear of its edges: a quarter of the
-    // side in from each end, which is half the box for the dash to run and the span of
-    // the cross's own diagonal.
+    // Marks live in the middle half of the box, a quarter of the side in from each edge: the dash
+    // runs across that span and the close X's centreline endpoints sit on its corners.
     let side = (rect.right - rect.left) as f32;
     let inset = side / 4.0;
 
     match control {
         CardControl::AlwaysOnTop => {
-            // The box the cross's own strokes are painted in, which is the box the pin is drawn
-            // in as well: its ends sit on pixel centres a quarter of the side in from each edge,
-            // and a stroke is painted in every pixel a half-stroke's reach away from them,
-            // snapped out to whole pixels. It is this box rather than a square of the pin's own
-            // that makes it stand exactly the height of the cross beside it (see `draw_pin_top`,
-            // which takes the square the caption's own marks are drawn in and is a size larger).
+            // Bounding box of every pixel the close X's `stroke_segment` strokes can touch:
+            // centerline ends sit on pixel centres a quarter side in from each edge, and a stroke
+            // paints every pixel whose centre is within `half_stroke + 0.5` of the line
+            // (`stroke_segment`'s edge ramp), so the box snaps outward to whole pixels. The pin
+            // reuses this box (rather than its own square) so it stands exactly as tall as the X
+            // beside it. NOTE: `src/text/pin_chrome/primitives.rs::draw_pin_top` draws the
+            // caption's version on the larger glyph square (`span` = 10 logical px vs this 8
+            // logical px box at 100%).
             let reach = (stroke / 2.0).max(0.5) + 0.5;
             let mark = RECT {
                 left: (rect.left as f32 + inset - reach).floor() as i32 + 1,
@@ -1389,12 +1379,12 @@ fn paint_window_button(
             let thick = stroke.round().max(1.0) as i32;
             let middle_x = (mark.left + mark.right) / 2;
             let middle_y = (mark.top + mark.bottom) / 2;
-            // Where the arrow's head begins, which is a row below the ceiling and never past the
-            // mark's last row: a mark too small for a stem is one the head is drawn at the bottom
-            // of rather than one whose head is drawn outside the mark (see `mark`).
+            // First row of the arrow head: one row below the ceiling, clamped inside the mark's
+            // last row so a tiny mark draws the head at its bottom rather than outside (this `mark`
+            // local, not the `fn mark` above).
             let head_top = (mark.top + thick + 1).min(mark.bottom - 1);
 
-            // The ceiling: the mark's own first rows, as wide as the mark.
+            // Ceiling: the mark's top `thick` rows, full mark width.
             fill_rect(
                 surface,
                 RECT {
@@ -1406,7 +1396,7 @@ fn paint_window_button(
                 ink,
             );
 
-            // The stem down to the mark's last row, as wide as the ceiling is thick.
+            // Stem: from `head_top` to the mark's bottom row, `thick` wide, centred on `middle_x`.
             let stem_left = middle_x - thick / 2;
             fill_rect(
                 surface,
@@ -1419,7 +1409,8 @@ fn paint_window_button(
                 ink,
             );
 
-            // The head: two arms from the top of the stem out to the mark's middle row.
+            // Head: two `thick`-wide arms from the stem's top (`head_top`) out to the mark's
+            // middle row.
             let tip = (middle_x as f32 + 0.5, head_top as f32 + 0.5);
             let arm = (((mark.right - mark.left) / 2) - thick - 1).max(1) as f32;
             for direction in [-1.0, 1.0] {
@@ -1438,23 +1429,24 @@ fn paint_window_button(
             }
         }
         CardControl::Detach => {
-            // Two windows, one stepped out behind the other, as the caption's own detach button is
-            // drawn (see `draw_detached_window`): the front window's whole outline and the back
-            // one's top and right edges. Runs of whole rows and columns rather than strokes for the
-            // reason the dash and the cross are — a box this small has no room for an edge that is
-            // a ramp on either side of itself — and the mark stands inside the box's own inset,
-            // where the marks beside it stand.
+            // Two overlapping windows, as
+            // `src/text/pin_chrome/primitives.rs::draw_detached_window`: front window's full
+            // outline plus back window's top and right edges. Edges are whole-pixel `fill_rect`
+            // runs (sharp at every scale; a stroked edge is a ramp either side of itself), unlike
+            // Minimize/Close which use `stroke_segment`. Marks stand inside the quarter-side inset,
+            // aligned with the marks beside them.
             let thick = stroke.round().max(1.0) as i32;
             let quarter = inset as i32;
             let left = rect.left + quarter;
             let top = rect.top + quarter;
             let right = rect.right - quarter;
             let bottom = rect.bottom - quarter;
-            // How far the window behind is stepped out from the one in front: a quarter of the
-            // mark, and never so far that the window in front has no room left to be one.
+            // Back-window offset: `min(max(width / 4, 1), width / 2)` so the front window keeps
+            // positive size.
             let step = ((right - left) / 4).max(1).min((right - left) / 2);
 
-            // The window in front: the whole outline, stepped down and left of the one behind it.
+            // Front window: full outline, shifted down and left of the back window
+            // (`front_left..front_right`, `front_top..front_bottom`).
             let (front_left, front_top) = (left, top + step);
             let (front_right, front_bottom) = (right - step, bottom);
             for edge in [
@@ -1486,9 +1478,9 @@ fn paint_window_button(
                 fill_rect(surface, edge, ink);
             }
 
-            // The window behind: its top edge across the whole mark, and its right edge down to
-            // where the window in front takes the corner — the two edges the front one does not
-            // cover, a whole second outline being one thicker square rather than two windows.
+            // Back window: top edge across the whole mark and right edge down to `bottom - step`
+            // (the two edges the front window does not cover; a whole second outline would read as
+            // one thicker square).
             fill_rect(
                 surface,
                 RECT {
@@ -1522,9 +1514,8 @@ fn paint_window_button(
             );
         }
         CardControl::Close => {
-            // From the pixel the box's own first row and column hold clear of the
-            // corner, to the last one that is clear of the far corner: the ends of a
-            // stroke sit on the middle of a pixel, like the centre above.
+            // Centreline endpoints on pixel centres a quarter side in from each corner: from the
+            // first pixel clear of one corner to the last pixel clear of the opposite corner.
             let from_x = rect.left as f32 + inset + 0.5;
             let from_y = rect.top as f32 + inset + 0.5;
             let to_x = rect.right as f32 - inset - 1.0 + 0.5;
@@ -1548,38 +1539,38 @@ fn paint_window_button(
                 1.0,
             );
         }
-        // The row's controls are drawn by the caption's own glyph machinery, at a
-        // size a button this small cannot hold (see `paint_card_control`).
+        // Row/non-window controls (and the bar's Seek) are not drawn here: row buttons go through
+        // `pin_chrome::paint_card_control` (`src/text/pin_chrome/transport.rs`), the bar through
+        // `paint`.
         _ => {}
     }
 }
 
 // ----------------------------------------------------------------------- text
 
-/// The style a card's facts line and its clock are set in: the body level, in whatever ink the piece
-/// is drawn.
-///
-/// It is named because a run's width has to be measured at the face it is drawn in: the ink a piece
-/// is set in does not change its width, but the level and the weight do.
+/// Plain `BODY_LEVEL` style used to measure facts/clock runs; drawn runs build
+/// `plain_style(BODY_LEVEL)` inline with only `foreground` set, so widths match (width depends on
+/// face, level and bold, not ink — `src/text/text_paint.rs::run_width`).
 pub(super) fn body_style() -> TextStyle {
     plain_style(BODY_LEVEL)
 }
 
-/// The style a card's name is set in: the header level, bold.
+/// `HEADER_LEVEL` bold style for the card's name. INVARIANT: `build_page`'s header run duplicates
+/// this level + bold, and `src/text/audio_preview/card.rs::NameScroll::of` measures the name with
+/// this style — keep both in sync or the measured and drawn widths drift.
 pub(super) fn name_style() -> TextStyle {
     let mut style = plain_style(HEADER_LEVEL);
     style.bold = true;
     style
 }
 
-/// The width of a run of text at `style`, measured where a count of characters is not the whole of
-/// it.
+/// Width in pixels of `text` at `style`, via `src/text/text_paint.rs::run_width`.
 ///
-/// **A card's name is a file's name, and a file can be called `漢字Sample file`.** Consolas
-/// is fixed pitch for the characters it carries and carries no CJK at all, so a Chinese glyph in a
-/// name is drawn out of the font the system links in at a width of its own: a name counted at one
-/// advance a character was a name measured narrower than it is drawn, which is a name judged to fit
-/// the card and then clipped at rest instead of scrolled (see `NameScroll::of`).
+/// WHY not `chars().count() * advance`: Consolas is fixed pitch only for the glyphs it carries and
+/// has no CJK glyphs, so GDI substitutes a linked face with its own advances. `run_width` measures
+/// any non-ASCII run through GDI and counts characters only for pure ASCII; a name counted by
+/// characters would be judged to fit and then clipped at rest instead of scrolled (see
+/// `src/text/audio_preview/card.rs::NameScroll::of`).
 pub(super) fn text_width(style: &TextStyle, text: &str, advance: i32, scale: f32) -> i32 {
     crate::text::text_paint::run_width(style, text, advance, scale)
 }

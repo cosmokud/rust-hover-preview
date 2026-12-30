@@ -1,24 +1,21 @@
-//! The info panel a hover preview wears beside or around its media
-//! (`Information -> Info Panel`).
+//! Info panel for hover previews and persisted pins (`Information → Info Panel`): columns-mode
+//! layout/paint (heading + verbosity-dependent captioned facts `Label: value`) and text-line frames
+//! for selection/hit-testing in both columns and single-line modes. Single-line painting lives in
+//! `src/text/pin_chrome/caption.rs::paint_hover_info_panel`.
 //!
-//! The panel is drawn from the same `ChromePalette` as the pin caption and the hover chrome bar,
-//! so it follows the configured text theme — One Dark Pro on the dark side and Atom One Light on
-//! the light one: the bar's own background, a hairline against the preview, the file's name in
-//! the foreground ink, each fact's caption name in the theme's label blue and its value in the
-//! numbers' ink, both pulled to a readable contrast against the panel's page. It carries the
-//! file's name as a heading and the hover's verbosity-dependent facts under it, each fact
-//! captioned with what it is.
+//! Palette: face `palette.background`, 1px top/bottom hairlines `palette.hover(0.18)`, heading
+//! `palette.foreground`; fact captions `ChromePalette::info_caption_ink()` (`palette.caption`) and
+//! values `ChromePalette::info_value_ink()` (`palette.value`), both contrast-clamped to
+//! `INFO_PANEL_CAPTION_CONTRAST` / `INFO_PANEL_VALUE_CONTRAST` (3.0:1) by
+//! `src/text/pin_chrome/primitives.rs`.
 //!
-//! The columns modes flow the facts into one to five vertical columns. A column is as wide as
-//! its widest line — the columns never share the window's width equally — and when the next
-//! column does not fit the room left in the requested width, it wraps to a new row underneath the
-//! columns already placed, growing the panel; the panel may run past the screen's edge when the
-//! wrapped columns ask for more rows than the display has. A line wider than the window is still
-//! laid out whole, so the area may widen past the preview rather than clipping the file's facts.
-//! A requested width of zero lays the columns out at their natural width, which is what the
-//! vertical (left/right) side asks for: the panel is as wide as its widest column and nothing
-//! wraps. Nothing here reads the file or the setting: the facts are captured with the hover (see
-//! `hover_chrome::prepare`) and this module only lays out and paints what it is handed.
+//! Columns modes: each column is its widest line (never equal-share of width); columns flow
+//! left-to-right and a non-first column wraps to a new row when `x + column_width > width -
+//! padding`, so oversized columns/lines widen the panel past `width` instead of clipping. `width
+//! <= 0` lays out at natural width (no wrap; width = widest heading/column + 2*padding, min 1).
+//! This module reads no file/config: callers supply facts
+//! (`src/ui/preview_window/hover_chrome.rs::prepare` for hover,
+//! `src/ui/preview_window/pin_info_panel.rs::sync` for the persisted pin panel).
 
 use super::primitives::{
     caption_style, surface_pixels, ChromePalette, DpiScale, GdiTextMeasurer, TextMeasurer,
@@ -26,31 +23,31 @@ use super::primitives::{
 use crate::text::text_paint::{self, DibSurface};
 use windows::Win32::Foundation::RECT;
 
-/// Room kept between the panel's edge and its text, in logical pixels: the same left inset the
-/// hover chrome bar keeps, so the footer's first character lines up under the bar's.
+/// Horizontal text inset from the panel edge. UNIT: logical pixels scaled by DPI; 12, same as
+/// `src/text/pin_chrome/caption.rs::TITLE_PADDING_PIXELS` so panel and hover chrome bar align.
 const PANEL_PADDING_PIXELS: f32 = 12.0;
-/// Room above the first line and below the last.
+/// Vertical padding above the first line and below the last. UNIT: logical pixels scaled by DPI.
 const PANEL_VERTICAL_PADDING_PIXELS: f32 = 8.0;
-/// Space between two lines of one column, below the cell the glyphs are drawn in.
+/// Gap below each line's glyph cell inside a column (line step = cell + gap).
+/// UNIT: logical pixels scaled by DPI.
 const PANEL_LINE_GAP_PIXELS: f32 = 5.0;
-/// Space between two columns placed side by side.
+/// Horizontal gap between adjacent columns. UNIT: logical pixels scaled by DPI.
 const PANEL_COLUMN_GAP_PIXELS: f32 = 24.0;
 
-/// One line of the info panel, placed in the strip's own pixels.
+/// One laid-out line in panel pixels (physical px at requested DPI).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InfoPanelLine {
     pub(crate) text: String,
     pub(crate) x: i32,
     pub(crate) y: i32,
-    /// The measured width of the line's text, which is what makes a column as wide as its
-    /// widest line.
+    /// Measured text width in physical px; a column's width is the max over its lines.
     pub(crate) width: i32,
-    /// Whether this is the file's name rather than one of its facts.
+    /// True only for the file-name heading line.
     pub(crate) heading: bool,
 }
 
-/// A laid-out hover preview info panel: the surface it needs, every line in it, and the width of
-/// each column the facts were flowed into in the order they were placed.
+/// Result of `info_panel_layout`: panel size in physical px, lines in placement order, and each
+/// column's width in placement order (wrapped columns included; empty when there are no facts).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct InfoPanelLayout {
     pub(crate) width: i32,
@@ -59,25 +56,26 @@ pub(crate) struct InfoPanelLayout {
     pub(crate) column_widths: Vec<i32>,
 }
 
-/// One run of the info panel's text as a pointer selection sees it: its characters, the origin
-/// its glyphs were drawn from, the cell they occupy and the column each character boundary falls
-/// at, relative to `x`. It is built from the same layout the panel paints from so a press, a
-/// drag and the highlight laid over the glyphs all agree about where the text is.
+/// One text run as selection/hit-testing sees it, built from the same layout the panel paints
+/// from so highlight, hit-test and copy agree (`x` is the painter's `line.x + 1` origin).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InfoPanelTextLine {
     pub(crate) text: String,
-    /// The left edge its glyphs were drawn from (the layout's left inset plus the one-pixel origin
-    /// offset the painter gives every run).
+    /// Left edge glyphs are drawn from: layout line `x + 1` (painter's 1px origin offset),
+    /// panel px.
     pub(crate) x: i32,
     pub(crate) y: i32,
     pub(crate) width: i32,
     pub(crate) height: i32,
-    /// One entry per character boundary, from 0 to the run's measured width.
+    /// One entry per `char` boundary relative to `x`: `[0, ..measured width]` (UTF-16 units are
+    /// folded into their char's offset by `measure_run`).
     pub(crate) offsets: Vec<i32>,
 }
 
-/// The text lines of a columns-mode info panel layout, in the order they were placed, with the
-/// character-boundary columns a selection and a hit-test measure against.
+/// Column-panel text lines for selection: skips empty lines, measures with `GdiTextMeasurer`
+/// (`src/text/pin_chrome/primitives.rs::caption_style([0, 0, 0])` only picks face/level;
+/// BODY_LEVEL cell height), width = `max(line.width, measured, 1)`. Caller:
+/// `src/ui/preview_window/pin_info_panel.rs` selection state.
 pub(crate) fn info_panel_text_lines(layout: &InfoPanelLayout, dpi: u32) -> Vec<InfoPanelTextLine> {
     let dpi_scale = DpiScale::from_dpi(dpi);
     let scale = dpi_scale.factor();
@@ -106,10 +104,11 @@ pub(crate) fn info_panel_text_lines(layout: &InfoPanelLayout, dpi: u32) -> Vec<I
         .collect()
 }
 
-/// The single-line info panel's drawn runs as one text line, in the order the bar writes them
-/// (name, separator, facts), with the boundary columns taken from each run's own origin so the
-/// glyphs, the highlight and a copy share one coordinate frame. A panel narrowed past every run
-/// has no text and no line at all.
+/// Single-line Info Panel runs (title, separator, detail from
+/// `src/text/pin_chrome/caption.rs::hover_bar_text_layout`) merged into one `InfoPanelTextLine`:
+/// boundary offsets are `run.left + 1 - origin + offset`, so
+/// glyphs/highlight/copy share the bar's coordinates. Returns empty when no run is non-empty (panel
+/// narrowed past every run or empty title/detail).
 pub(crate) fn single_line_info_panel_text_lines(
     width: i32,
     height: i32,
@@ -163,9 +162,9 @@ pub(crate) fn single_line_info_panel_text_lines(
     }]
 }
 
-/// Lay the selection's wash over the panel surface: the pixels inside each rectangle are blended
-/// toward the theme's accent, so the glyphs under it stay readable and the selected part of the
-/// panel stands out on both the dark and the light theme.
+/// Blend the selection wash over pixels inside each rect: RGB = 32% existing + 68% wash where
+/// wash = `blend(palette.background, palette.accent, 0.42)`; alpha untouched. Rects are clamped to
+/// the surface; empty/clipped-out rects skipped. Caller: `pin_info_panel` selection painter.
 pub(crate) fn paint_info_panel_selection(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -200,12 +199,9 @@ pub(crate) fn paint_info_panel_selection(
     }
 }
 
-/// Lay out an info panel at `width` and `dpi`: the file's name as a heading line, then `items`
-/// flowed into `columns` vertical columns, each as wide as its widest line. A positive `width`
-/// is the room the panel is asked to fit across (the preview's own width for a top/bottom
-/// panel), and a column that does not fit wraps down to a new row. A `width` of zero or less
-/// asks for the panel's natural width: the columns sit side by side and the panel is as wide as
-/// they come out.
+/// Lay out the info panel with the real GDI measurer; see `info_panel_layout_with`.
+/// CONTRACT: `width > 0` is a floor, not a cap (returned width >= requested); `width <= 0` gives
+/// natural width (no wrapping).
 pub(crate) fn info_panel_layout(
     width: i32,
     dpi: u32,
@@ -216,8 +212,18 @@ pub(crate) fn info_panel_layout(
     info_panel_layout_with(&GdiTextMeasurer, width, dpi, title, items, columns)
 }
 
-/// The layout with the measurer handed in, so the flow and column widths are testable without a
-/// screen or GDI.
+/// Layout core with injected `TextMeasurer` (tests use `FixedWidthMeasurer`).
+/// Heading: optional title line at `(padding, vpadding)` spanning the full width; facts start below
+/// at `heading_bottom`.
+/// Columns: `column_count = columns.max(1).min(items.len().max(1))`; split by item count (earlier
+/// columns take the remainder) to balance height, never by width; empty chunk produces no column.
+/// Column width = max measured line width (>= 1); lines step by `cell + PANEL_LINE_GAP_PIXELS`.
+/// CONTRACT: `wrapping = width.max(0) > 0` (i.e. `requested_width > 0`); a non-first column
+/// wraps to `x = padding` on a new row when `x + column_width > requested_width - padding`;
+/// rows stack by tallest `row_height`. Width = max(requested_width, title/columns right +
+/// padding), never shrinks below `requested_width` when wrapping; oversized columns/lines
+/// widen past it. Height = `max(last line bottom, vpadding) + vpadding`, floored at
+/// `cell + 2*vpadding`.
 fn info_panel_layout_with(
     measurer: &impl TextMeasurer,
     width: i32,
@@ -244,8 +250,7 @@ fn info_panel_layout_with(
     let mut lines = Vec::new();
     let mut max_right = requested_width;
 
-    // The file's name is the first line, full stop, across the whole panel rather than inside
-    // one of the columns: the facts below it are the file's, and the name is what they are about.
+    // Heading is not part of any column: full-width line at the top; facts start below it.
     let heading_bottom = if title.is_empty() {
         vpadding
     } else {
@@ -261,10 +266,8 @@ fn info_panel_layout_with(
         vpadding + line_step
     };
 
-    // Split the facts into at most `columns` columns, balancing the lines: the earlier columns
-    // take one more item where the count does not divide evenly, and a column with no item is no
-    // column at all. The split is by line count rather than by width so every column is about as
-    // tall as the next.
+    // Balance by line count, not width: earlier columns take the remainder; empty chunk =
+    // no column.
     let column_count = columns.max(1).min(items.len().max(1));
     let base = if items.is_empty() {
         0
@@ -287,10 +290,8 @@ fn info_panel_layout_with(
         start += count;
     }
 
-    // Flow the columns left to right, wrapping the next column to a new row below the ones in
-    // front of it when it does not fit the room left in the preview's width. A single column wider
-    // than the whole preview still gets its own row and widens the panel rather than being cut;
-    // a single line wider than the window does the same.
+    // Flow left-to-right; wrap a non-first column when `x + column_width > requested - padding`.
+    // A too-wide first column/line never wraps or clips; it widens `max_right` past `requested`.
     let mut x = padding;
     let mut y = heading_bottom;
     let mut row_height = 0i32;
@@ -338,8 +339,8 @@ fn info_panel_layout_with(
     }
 }
 
-/// Split a captioned fact into its caption name and its value: `Kind: Image` is `Kind: ` and
-/// `Image`. A line with no caption separator is all value.
+/// Split `Label: value` at the first `": "`: returns `("Label: ", "value")`.
+/// CONTRACT: no separator -> `("", text)` (painted whole in value ink).
 fn caption_split(text: &str) -> (&str, &str) {
     match text.find(": ") {
         Some(index) => text.split_at(index + 2),
@@ -347,9 +348,10 @@ fn caption_split(text: &str) -> (&str, &str) {
     }
 }
 
-/// Paint one captioned fact at `left` inside `rect`: the caption name (with its colon) in the
-/// panel's caption ink and the value in the values' ink, returning the column the next run would
-/// start at. A fact with no caption separator is painted whole in the value ink.
+/// Paint one `Label: value` fact at `left` in `rect` through `RunPainter` (each run drawn at
+/// `x + 1`): caption in `palette.info_caption_ink()`, value in `palette.info_value_ink()`,
+/// background `palette.background`. Returns x after both runs. Empty pieces skipped; no separator
+/// -> whole text in value ink.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_captioned_fact(
     painter: &mut text_paint::RunPainter,
@@ -388,12 +390,11 @@ pub(super) fn paint_captioned_fact(
     x
 }
 
-/// Paint a laid-out info panel into a surface of exactly `layout.width` by `layout.height`
-/// in the chrome theme's palette. The background covers the whole surface (the whole preview
-/// width and then some only where a column is wider than the window), the heading is drawn in
-/// the foreground ink, each fact's caption name in the caption ink and its value in the values'
-/// ink, and the pixels are sealed opaque after GDI has drawn so the layered strip carries the bar
-/// whole.
+/// Paint `layout` into `surface` (caller creates it `layout.width` x `layout.height`): fill
+/// `palette.background`, 1px top/bottom hairlines `palette.hover(0.18)`, heading in
+/// `palette.foreground` at `line.x + 1`, facts via `paint_captioned_fact`. Skips empty lines or
+/// lines starting outside the surface. After GDI, seals every pixel alpha = 255 (layered window
+/// needs an opaque panel; see module docs).
 pub(crate) fn paint_info_panel(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -452,9 +453,8 @@ pub(crate) fn paint_info_panel(
         if line.text.is_empty() || line.x >= width || line.y >= height {
             continue;
         }
-        // The line's clipping box reaches the surface's right edge, as the chrome bar's does:
-        // the drawing is suspended and filled with the bar's own background, so glyph overhang
-        // past the measured width is not cut off and the same background harms nothing.
+        // Clip rect right = surface width (not measured line width) so glyph overhang is drawn;
+        // ETO_OPAQUE refills the clip with `palette.background` (harmless, already background).
         let right = width;
         let bottom = (line.y + cell).min(height);
         if right <= line.x || bottom <= line.y {
@@ -508,15 +508,15 @@ mod tests {
             .collect()
     }
 
-    /// A column is as wide as its own longest line, which is what makes the columns uneven, and
-    /// each column sits a gap after the one before it.
+    /// Column width comes from the widest line in that column (columns are not equal-shared);
+    /// adjacent columns are `PANEL_COLUMN_GAP_PIXELS` apart.
     #[test]
     fn a_column_takes_the_width_of_its_widest_line_and_columns_do_not_share_width_equally() {
         let fake = FixedWidthMeasurer::new(8.0);
         let layout = info_panel_layout_with(&fake, 400, 96, "file.mkv", &items(), 2);
 
-        // Items split 2/2: [A, BBBB] and [CC, DDDDDD], so the columns are 32 and 48 wide at 8 px
-        // a character rather than each being half of some shared width.
+        // 4 items / 2 columns -> [A, BBBB] (32px) and [CC, DDDDDD] (48px) at 8px/char;
+        // column 2 starts at 12 + 32 + 24.
         assert_eq!(layout.column_widths, vec![32, 48]);
         let facts: Vec<&InfoPanelLine> = layout.lines.iter().filter(|line| !line.heading).collect();
         assert_eq!(facts.len(), 4);
@@ -536,7 +536,7 @@ mod tests {
         );
     }
 
-    /// `One Column` stacks every fact in a single column at the panel's left inset.
+    /// `OneColumn` stacks every fact in one column at `x = padding` (12px at 96 DPI).
     #[test]
     fn one_column_stacks_every_fact_in_a_single_column() {
         let fake = FixedWidthMeasurer::new(8.0);
@@ -555,8 +555,8 @@ mod tests {
         }
     }
 
-    /// A requested width of zero asks for the panel's natural width: the columns sit side by
-    /// side without wrapping and the panel is as wide as their widest lines need.
+    /// `width = 0` -> natural width: no wrap, columns side by side, panel width =
+    /// `2*padding + widths + gaps` (112 here).
     #[test]
     fn a_zero_width_lays_the_columns_out_at_their_natural_width_without_wrapping() {
         let fake = FixedWidthMeasurer::new(8.0);
@@ -580,8 +580,8 @@ mod tests {
         );
     }
 
-    /// A column that does not fit the room left by the preview's width wraps to a new row below
-    /// the columns already placed, growing the panel down rather than sharing the width.
+    /// A non-first column that would exceed `width - padding` wraps to a new row at `x = padding`,
+    /// growing height instead of sharing width.
     #[test]
     fn a_column_too_wide_for_the_room_left_wraps_to_the_bottom() {
         let fake = FixedWidthMeasurer::new(8.0);
@@ -589,8 +589,8 @@ mod tests {
             .into_iter()
             .map(String::from)
             .collect();
-        // Each column is 32 wide; with padding 12 each side the available width is 60, so only
-        // one column fits in a row (12 + 32 = 44, plus gap 24 + 32 = 100 > 88).
+        // Each column is 32px wide at 8px/char; requested 88 -> right limit 88 - 12 = 76.
+        // Second column starts at x = 12 + 32 + 24 = 68; 68 + 32 = 100 > 76, so it wraps to x = 12.
         let layout = info_panel_layout_with(&fake, 88, 96, "name", &items, 2);
 
         assert_eq!(layout.column_widths, vec![32, 32]);
@@ -609,8 +609,7 @@ mod tests {
         assert!(layout.height > facts[0].y + 13);
     }
 
-    /// A line wider than the window is not cut: the panel surface grows past the preview width
-    /// instead, which is the "it's all right if it goes past our screen" side of the rule.
+    /// Oversized line is not clipped: layout width grows past requested 80.
     #[test]
     fn a_line_wider_than_the_window_widens_the_panel_rather_than_being_clipped() {
         let fake = FixedWidthMeasurer::new(8.0);
@@ -619,8 +618,8 @@ mod tests {
         assert!(layout.width > 80, "layout was {} wide", layout.width);
     }
 
-    /// The real GDI measurer lays out the same structure the fake one pins: the heading and one
-    /// line per fact, finite widths, and at least the preview's own width.
+    /// Real GDI measurer: heading + one line per fact (5 lines), `width >= 400`, `height > 0`, two
+    /// positive column widths.
     #[test]
     fn the_real_font_lays_the_heading_and_facts_out_in_columns() {
         let items: Vec<String> = ["Video", "1.4 GB", "1:42:07", "1920 × 1080"]
@@ -637,10 +636,8 @@ mod tests {
         assert!(layout.column_widths.iter().all(|width| *width > 0));
     }
 
-    /// The panel is painted from `ChromePalette`'s own colours: the surface's background is the
-    /// theme's background, and a dark theme and a light theme paint the same panel visibly
-    /// differently. Both bundled themes come through the same palette the pin caption uses, so a
-    /// panel follows One Dark Pro and Atom One Light the way the rest of the chrome does.
+    /// Painted face = `palette.background` (BGRA, alpha 255); top row = hairline != face; glyph
+    /// pixels differ from face; dark and light palette outputs differ.
     #[test]
     fn the_info_panel_is_painted_in_the_chrome_palettes_own_theme_colours() {
         let fake = FixedWidthMeasurer::new(8.0);
@@ -707,10 +704,10 @@ mod tests {
         assert_ne!(dark_pixels, light_pixels);
     }
 
-    /// The two inks the info panel writes captioned facts in are different colors and both read
-    /// against the panel's page on both bundled themes: One Dark Pro keeps its own numbers' ink
-    /// and label blue, Atom One Light uses its cyan-blue for captions and its red-orange for
-    /// values, and any ink under the contrast floor is pulled just far enough to clear it.
+    /// Both bundled palettes: dark value == `number` and caption == `blue`; light caption ==
+    /// `[1, 132, 188]` (accent) and value == `[228, 86, 73]` (`value`, not `blue`); caption !=
+    /// value;
+    /// both inks clear `INFO_PANEL_*_CONTRAST - 1e-2`.
     #[test]
     fn the_info_panel_inks_are_distinct_and_readable_on_both_bundled_themes() {
         use crate::text::pin_chrome::primitives::{
@@ -785,9 +782,8 @@ mod tests {
         }
     }
 
-    /// A fact line is painted as two runs: changing the palette's caption ink moves only the
-    /// caption name's pixels (`Kind: `) and changing its value ink moves only the value's
-    /// (`Image`), so caption and value are visibly separate colors on the panel.
+    /// Caption/value inks are separate runs: changing caption ink moves only columns in `Kind: `;
+    /// changing value ink moves only columns in `Image`; max caption column < min value column.
     #[test]
     fn the_info_panel_paints_caption_names_and_values_in_separate_inks() {
         let fake = FixedWidthMeasurer::new(8.0);
@@ -842,9 +838,8 @@ mod tests {
         );
     }
 
-    /// The single-line Info Panel inks its captioned facts the way the columns panel does: the
-    /// caption ink moves only the captions and the value ink only the values, while a bare
-    /// Chrome Bar's facts stay a single numbers'-ink run.
+    /// Single-line Info Panel uses caption/value inks like the columns panel; a bare
+    /// `paint_hover_chrome` ignores both and draws all facts in the `number` ink.
     #[test]
     fn the_single_line_info_panel_separates_caption_names_from_their_values() {
         use crate::text::pin_chrome::{paint_hover_chrome, paint_hover_info_panel};
@@ -903,9 +898,8 @@ mod tests {
         );
     }
 
-    /// The selection wash touches only the pixels inside the rectangles it is handed: the panel's
-    /// face outside them is unchanged, and the selected pixels are visibly different from both
-    /// the page's background and the glyph ink.
+    /// Selection wash is clamped to its rects: inside a rect the pixel changes, outside it is
+    /// unchanged, and alpha remains 255.
     #[test]
     fn the_selection_wash_changes_only_the_selected_pixels() {
         let fake = FixedWidthMeasurer::new(8.0);

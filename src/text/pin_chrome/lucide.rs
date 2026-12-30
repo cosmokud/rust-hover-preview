@@ -1,28 +1,34 @@
-//! The Lucide icons the caption's own buttons are drawn with.
+//! Lucide icons drawn on the caption's own buttons (see
+//! `src/text/pin_chrome/caption.rs::paint_glyph`): `ExternalLink` for `CaptionButton::OpenWith`,
+//! `FileText` for `CaptionButton::FullMode`.
 //!
-//! Lucide's SVG paths are a 24-unit viewbox struck with one two-unit round-capped stroke.
-//! Nothing here rasterizes an SVG: the path data for the two icons this app uses is parsed by
-//! the small parser below — the commands those paths need are `M`, `L`, `H`, `V`, `A` and `Z` —
-//! and each subpath is stamped with `stroke_polyline`, which takes the union of its capsules so
-//! round caps and round joins come out as the one anti-aliased stroke Lucide draws and as the
-//! same coverage every other mark in this chrome is painted with. No new dependency and no
-//! browser window is involved.
+//! `EXTERNAL_LINK_PATHS`/`FILE_TEXT_PATHS` are Lucide's stock SVG path data (24-unit viewbox, one
+//! 2-unit round-capped stroke). No SVG rasterizer and no new dependency: `tokenize` + `parse_path`
+//! support only the commands those paths use (`M L H V A Z`, upper and lower case; `arc_points`
+//! samples `A` arcs at <= 11.25 degrees), `draw` maps viewbox points into the caption's glyph
+//! square, and `src/text/pin_chrome/primitives.rs::stroke_polyline` stamps the union of each
+//! subpath's capsules (round caps/joins, one anti-aliased coverage ramp per pixel, the same
+//! coverage other chrome marks use).
 //!
-//! **Each icon's ink fills the caption's glyph square in Lucide's own proportions.** Its
-//! centerline bounds are scaled by one factor — the tighter of the square's two axes — and
-//! centered in the square the window's own maximize and close marks are drawn in, with half the
-//! stroke on either side, so the topmost and bottommost inked rows are exactly the rows those
-//! marks occupy and the stroke's outer edge touches the square's continuous border. The document
-//! keeps the page's taller-than-wide ratio instead of being stretched across to the square's
-//! width; the external link's ink is square, so it meets the square on all four borders. The
-//! stroke is the whole-pixel weight the rest of the caption's marks are drawn at (see
-//! `stroke_box`), which puts the marks' straight edges on the same rows and columns as the
-//! window's own and makes the top and bottom rows solid rather than a sub-pixel fringe. A
-//! per-icon normalization is used rather than one viewbox scale because Lucide's paths carry
-//! different insets — the external link reaches its stroke to 2..22 while the document reaches
-//! 1..23 vertically and 3..21 across — and only a per-icon fit puts both marks' top and bottom on
-//! the maximize box's own rows at every display scale. `stroke_polyline` is clipped to the square
-//! so no anti-aliased fringe leaks past those rows.
+//! CONTRACT: each icon's ink fills the caption glyph square `paint_glyph` draws `Maximize` in —
+//! `side = 2 * (span / 2).max(1) + 1` pixels, centred on `(center_x, center_y)`. `draw` fits the
+//! icon's centerline with ONE scale for both axes (the tighter one) inside the square less half
+//! the stroke, then centers it, so:
+//! - the stroke's outer edge touches the square border on the constraining axis;
+//! - the topmost and bottommost inked rows equal the maximize box's rows;
+//! - `ExternalLink` (square centerline bounds) meets all four borders;
+//! - `FileText` (16x20 centerline bounds, taller than wide) keeps Lucide's page proportions and is
+//!   centered horizontally.
+//!
+//! A single viewbox scale would not work because the paths have different insets (`ExternalLink`
+//! ink 2..22 on both axes; `FileText` ink 3..21 across, 1..23 vertically); only a per-icon fit
+//! puts both marks' top/bottom rows on the maximize box's rows at every display scale.
+//!
+//! INVARIANT: stroke weight is `thickness.round().max(1.0)` (the whole-pixel weight of
+//! `src/text/pin_chrome/primitives.rs::stroke_box`), and `stroke_polyline` is clipped to the glyph
+//! square, so straight edges land on the square's rows/columns and no anti-aliased fringe leaks
+//! past them (tested by
+//! `src/text/pin_chrome/tests/caption.rs::lucide_marks_stand_on_the_maximize_rows_at_every_display_scale`).
 
 use super::primitives::stroke_polyline;
 use std::sync::OnceLock;
@@ -31,16 +37,16 @@ use windows::Win32::Foundation::RECT;
 /// Which Lucide mark is being drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum LucideIcon {
-    /// Lucide `external-link`: the file handed to its default application.
+    /// Lucide `external-link`; caption `CaptionButton::OpenWith` (file handed to its default app).
     ExternalLink,
-    /// Lucide `file-text`: the toggle between a document's full and normal modes.
+    /// Lucide `file-text`; caption `CaptionButton::FullMode` (toggle full/normal document mode).
     FileText,
 }
 
 impl LucideIcon {
-    /// The path centerline's own bounds in viewbox units, stroke excluded: `(min_x, min_y,
-    /// max_x, max_y)`. Half the stroke is given to either side when the centerline is fitted
-    /// into the glyph square.
+    /// Centerline bounds of the icon's path in viewbox units, stroke excluded: `(min_x, min_y,
+    /// max_x, max_y)`. Must match the stock path data: `ExternalLink` -> (3, 3, 21, 21),
+    /// `FileText` -> (4, 2, 20, 22). `draw` adds half the stroke to each side when fitting.
     fn centerline_bounds(self) -> (f32, f32, f32, f32) {
         match self {
             LucideIcon::ExternalLink => (3.0, 3.0, 21.0, 21.0),
@@ -49,14 +55,14 @@ impl LucideIcon {
     }
 }
 
-/// Lucide's stock `external-link` path data, as its own SVG carries it.
+/// Lucide's stock `external-link` path data verbatim; `centerline_bounds` mirrors its extents.
 const EXTERNAL_LINK_PATHS: &[&str] = &[
     "M15 3h6v6",
     "M10 14 21 3",
     "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
 ];
 
-/// Lucide's stock `file-text` path data, as its own SVG carries it.
+/// Lucide's stock `file-text` path data verbatim; `centerline_bounds` mirrors its extents.
 const FILE_TEXT_PATHS: &[&str] = &[
     "M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z",
     "M14 2v5a1 1 0 0 0 1 1h5",
@@ -65,9 +71,14 @@ const FILE_TEXT_PATHS: &[&str] = &[
     "M16 17H8",
 ];
 
-/// Draw `icon` into a caption buffer, centered on `(center_x, center_y)` and sized to the glyph
-/// square the other marks are drawn in: `span` is the glyph span, `thickness` the stroke weight
-/// the caption's other marks are drawn at.
+/// Draw `icon` into caption pixel `buffer` (`width` pixels wide, BGRA premultiplied) centred on
+/// `(center_x, center_y)`, fitted to the glyph square the caption's other marks are drawn in:
+/// `span` is the glyph span in pixels (square side = `2 * (span / 2).max(1) + 1`), `thickness`
+/// the stroke weight in pixels, `color` the ink.
+///
+/// CONTRACT: `buffer` must be the surface's full pixel slice (`width * height * 4` bytes for the
+/// surface of width `width`); `put` bounds-checks every pixel and `stroke_polyline` clips to the
+/// glyph square.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     buffer: &mut [u8],
@@ -92,9 +103,8 @@ pub(super) fn draw(
         bottom,
     };
 
-    // The caption's marks are drawn in whole pixels (see `stroke_box`), so the Lucide stroke is
-    // the same weight: its straight edges then land on the square's own rows and columns, full
-    // coverage on its border pixels, as the window's own marks do.
+    // Whole-pixel stroke weight, matching the caption's other marks (`stroke_box` rounds its
+    // thickness too): straight edges land on the square's rows/columns with full border coverage.
     let thickness = thickness.round().max(1.0);
     let half_stroke = thickness / 2.0;
 
@@ -104,9 +114,9 @@ pub(super) fn draw(
     let inner_right = right as f32 - half_stroke;
     let inner_bottom = bottom as f32 - half_stroke;
 
-    // One scale for both axes, the tighter of the two: the outer edge of the stroke lands on
-    // the square's border on the constraining axis and the mark keeps Lucide's proportions on
-    // the other, centered between the borders it does not reach.
+    // One scale for both axes, the tighter one: the stroke's outer edge touches the square border
+    // on the constraining axis; the other axis keeps Lucide's proportions and is centred between
+    // the borders it does not reach.
     let scale = ((inner_right - inner_left) / (max_x - min_x))
         .min((inner_bottom - inner_top) / (max_y - min_y));
     let offset_x = (inner_left + inner_right) / 2.0 - (min_x + max_x) / 2.0 * scale;
@@ -121,7 +131,8 @@ pub(super) fn draw(
     }
 }
 
-/// The viewbox-space subpaths of `icon`, parsed once per process.
+/// Viewbox-space subpaths of `icon`, parsed once per process (`OnceLock`); subpaths with fewer
+/// than 2 points are dropped.
 fn geometry(icon: LucideIcon) -> &'static [Vec<(f32, f32)>] {
     static EXTERNAL_LINK: OnceLock<Vec<Vec<(f32, f32)>>> = OnceLock::new();
     static FILE_TEXT: OnceLock<Vec<Vec<(f32, f32)>>> = OnceLock::new();
@@ -146,8 +157,9 @@ enum Token {
     Number(f32),
 }
 
-/// Split Lucide path data into command letters and numbers, with the signs and decimal points
-/// numbers are allowed to run together with (`.706`, `-2-2`).
+/// Split Lucide path data into command bytes and numbers. Numbers may run together with signs and
+/// decimal points (`.706`, `-2-2`) and accept `e`/`E` exponents; commas and ASCII whitespace are
+/// separators.
 fn tokenize(path: &str) -> Vec<Token> {
     let bytes = path.as_bytes();
     let mut tokens = Vec::new();
@@ -208,7 +220,10 @@ fn take_number(tokens: &[Token], at: &mut usize) -> Option<f32> {
     }
 }
 
-/// Parse one SVG path element's data into viewbox-space subpaths.
+/// Parse one SVG path element's data into viewbox-space subpaths. Supports only `M L H V A Z`
+/// (upper and lower case); an unknown command or a number with no active command ends the parse.
+/// Coordinate pairs following `M`/`m` continue implicitly as `L`/`l`; `Z`/`z` closes the current
+/// subpath back to its start point.
 fn parse_path(path: &str) -> Vec<Vec<(f32, f32)>> {
     let tokens = tokenize(path);
     let mut subpaths = Vec::new();
@@ -330,7 +345,11 @@ fn parse_path(path: &str) -> Vec<Vec<(f32, f32)>> {
     subpaths
 }
 
-/// Sample an elliptical SVG arc from `from` to `to`, excluding `from` and including `to`.
+/// Sample an elliptical SVG arc (`A`/`a` endpoint parameterization) from `from` to `to`, excluding
+/// `from` and including `to`, in viewbox units. `rotation_degrees` is in degrees; `large_arc` and
+/// `sweep` are the SVG flags. Returns empty for coincident endpoints and `[to]` for a zero radius;
+/// applies the SVG radius-scaling and centre conversion. Step count is
+/// `ceil(|delta| / (PI / 16)).max(2)`.
 #[allow(clippy::too_many_arguments)]
 fn arc_points(
     from: (f32, f32),
