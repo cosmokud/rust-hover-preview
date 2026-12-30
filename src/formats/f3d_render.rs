@@ -1,28 +1,24 @@
-//! Three-dimensional models produced by an installed f3d.
+//! 3D model previews via an installed f3d (`f3d.exe`).
 //!
-//! A model file — a mesh, a CAD exchange document, a point cloud, a scientific dataset — is a
-//! scene rather than a picture: nothing about it can be decoded into a frame without a renderer,
-//! and this app carries none. f3d is the renderer that opens all of them, and what it hands back
-//! is a picture of the model, which is the one thing this app already knows how to draw.
+//! A model (mesh, CAD exchange, point cloud, dataset) is a scene, not a frame a decoder can
+//! produce; this app ships no renderer. f3d renders it into a window this app shows.
 //!
-//! What is asked of it is the program the installer writes, `f3d.exe`, run the way a user runs it.
-//! Every name it is asked about is one its own reader list declares — see `lists::F3D` and
-//! `DEFAULT_F3D_EXTENSIONS`, which is that list minus the names another kind of this app has
-//! already claimed, `dxf` aside — and every file of one of those names is one whose own front says
-//! it is the format the name promises (see `model_formats`), so a picture or a document never pays
-//! for a launch that could not answer. A DXF is the name that is both kinds' and the one whose
-//! answer is its body rather than its front: the viewer reads only the 3D half of the format, and
-//! the render engine beside it imports the 2D sheet (see `model_formats::dxf`).
+//! Claim path: `lists::F3D` (default `DEFAULT_F3D_EXTENSIONS`, defined in
+//! `src/formats/lists/built_ins.rs`: f3d 4.0.1 reader names minus names other app lists claim,
+//! `dxf` kept shared, single-char `e`/`g`/`x` dropped, lowercased/deduped/sorted) and
+//! `model_formats::claims_content` (front/body check). `claims_content` returns true for
+//! user-added/unknown names, the four names with no inspectable front (`sbet`, `qi`, `splat`,
+//! `xbf`), and unreadable non-DXF heads; a DXF body is always scanned.
+//! `dxf` is shared with `[libre]`: `src/formats/model_formats/dxf.rs::is_3d` scans the body;
+//! 3D goes to f3d only when an install and the Models gate are present
+//! (`src/formats/routing.rs::claim_libre`), otherwise the 2D render engine claims it.
 //!
-//! **What that head check answers is not recorded here**, and the refusal below is unchanged by
-//! it: a file whose front is not a model is never claimed, so the engine is never asked, and the
-//! engine's own refusal is still never written down.
+//! `refused` is always `false`: `model_formats` has already filtered, so f3d refusals are never
+//! recorded here.
 //!
-//! **The command line is this module's, and the window is not.** `launch_args` is the whole of
-//! what f3d is told, and it is a pure function so that the one thing a wrong flag costs — an f3d
-//! that exits with no window and a preview that silently shows nothing — is testable without a
-//! desktop. What begins it, waits for its window and dresses it is `f3d_player`, beside the two
-//! players this app already hosts.
+//! `launch_args` owns the entire f3d command line and is pure so flag regressions are testable
+//! without a desktop. Process launch, window wait, frame strip and styling belong to
+//! `src/ui/preview_window/f3d_player.rs`, beside this app's mpv and ffplay players.
 
 use crate::config::config::{AppConfig, TransparentBackground};
 use crate::formats::codecs;
@@ -31,30 +27,30 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// The program inside an installation that draws a model. Also the image name a model's process
-/// is recorded and verified under, beside `ffplay.exe` and `mpv.exe`.
+/// Executable name `f3d.exe`; also the player image name recorded and verified by
+/// `src/ui/preview_window/ffplay_window.rs` beside `ffplay.exe` and `mpv.exe`.
 pub const F3D_NAME: &str = "f3d.exe";
 
-/// The box a model's hover is laid out at, in the shape a picture's preview takes: a scene has no
-/// size of its own to be measured by — it is drawn at whatever box it is given, the way a page the
-/// browser draws is — so what a hover asks for is this box scaled by the share `model_scale`
-/// names (see `scale_of_kind`).
+/// Nominal model preview box `1280x800` (pixels): a scene has no intrinsic size, so f3d is asked
+/// for this box scaled by the `model_scale` share (see
+/// `src/ui/preview_window/preview_scale.rs::scale_of_kind`).
 pub const MODEL_WIDTH: u32 = 1280;
 pub const MODEL_HEIGHT: u32 = 800;
 
-/// The box a model's preview is laid out at (see `MODEL_WIDTH`).
+/// Nominal model preview box `(MODEL_WIDTH, MODEL_HEIGHT)`. `src/ui/preview_window/dimensions.rs`
+/// returns it for `PreviewType::Models` only where f3d is available.
 pub fn model_box() -> (u32, u32) {
     (MODEL_WIDTH, MODEL_HEIGHT)
 }
 
-/// The backdrop a model is drawn over, as f3d names one: the app's own picture backdrop, which is
-/// what stands behind every other kind of preview (see `routing::backdrop_of`).
+/// f3d `background-color` value for a model: the app's picture backdrop (`Backdrop::Image`,
+/// which `src/formats/routing.rs::backdrop_of` assigns to `PreviewType::Models`).
 ///
-/// **A checkerboard is answered with its darker square**, and a backdrop that shows the desktop
-/// through with the same grey: f3d paints one colour and has no squares to paint, so the choice is
-/// which of the app's own greys a scene reads best against, and that is the darker one.
+/// GOTCHA: f3d paints one flat colour. `Checkerboard` uses its darker square; `Transparent`
+/// uses the same grey because f3d has no squares and no desktop see-through.
 pub fn background_argument(backdrop: TransparentBackground) -> String {
-    // `0.565` is 144/255, the dark square of `checkerboard_color`.
+    // 0.565 = 144/255 rounded to 3 decimals; dark square of
+    // src/ui/preview_window/pixels.rs::checkerboard_color.
     let value = match backdrop {
         TransparentBackground::White => "1.000,1.000,1.000",
         TransparentBackground::Black => "0.000,0.000,0.000",
@@ -66,44 +62,35 @@ pub fn background_argument(backdrop: TransparentBackground) -> String {
     value.to_string()
 }
 
-/// What a launch tells f3d, as the command line it is begun with.
+/// Full f3d command line for a launch.
 ///
-/// **The configuration is kept and the overlays are turned off one at a time.** `--no-config`
-/// exists in f3d 4.0.1 and is not used: it drops the per-format configs as well as the stock one,
-/// and those are what stand an `.stl` the right way up (`10_native.json` sets its `up` axis and
-/// camera direction). Measured against the installed 4.0.1 — the same file rendered with
-/// `--no-config` and with these switches is the same picture as the stock configuration's, with
-/// the axis, the grid and the filename gone.
+/// GOTCHA: stock config is kept; overlays are disabled one switch at a time. `--no-config`
+/// (f3d 4.0.1) is not used: it also drops per-format configs such as `10_native.json` (STL
+/// up-axis/camera). Measured on 4.0.1: these switches match the stock render with axis, grid
+/// and filename hidden.
 ///
-/// Every switch below was checked against `f3d --help` and by rendering with it: `-D` takes
-/// `option=value` as one argument, an option f3d does not know is warned about and ignored, and
-/// the names are the flat ones the config files themselves use (`filename`, not `ui.filename`).
-/// The three `ui.` entries are the window's own furniture and take that prefix.
+/// `-D option=value` is one argv entry; unknown options are warned and ignored; names are the
+/// config-file flat names (`filename`, not `ui.filename`). Three window-furniture options use
+/// the `ui.` prefix (`ui.console`, `ui.cheatsheet`, `ui.drop_zone.enable`).
 ///
-/// `--position` is the **decorated** window's origin and `--resolution` its client size, both
-/// verified: the frame is stripped after the launch (see `f3d_player`), and where the window is
-/// finally placed is this app's to say rather than the player's — which is why the origin is a
-/// caller's argument and is **not the box**: the viewer shows its window itself, so it is begun off
-/// every display and moved to the box once this app holds it (see `f3d_player::the_parking_origin`).
-/// The size is the box's, always: the crop a host's thumbnail is cut from is that client (see
-/// `f3d_player::note_the_box`).
+/// `--position` is the decorated window origin and `--resolution` its client size (verified on
+/// 4.0.1). The frame is stripped after launch (`src/ui/preview_window/f3d_player.rs`); the
+/// window starts parked off every display and moves to the box once this app holds it
+/// (`f3d_player::the_parking_origin`, `f3d_player::note_the_box`). CONTRACT: only `box_.2` and
+/// `box_.3` are read, as `(width, height)` clamped to >= 1 (`box_.0`/`box_.1` ignored);
+/// `position` supplies `--position`; path is the last argv. GOTCHA: `f3d_player.rs::launch`
+/// forwards its `ScreenRegion` `(left, top, right, bottom)` here, so production currently
+/// passes right/bottom as width/height; tests pass `(l, t, w, h)`.
 ///
-/// **One effect is turned on, and it is the one the stock configuration leaves off.** A model that
-/// carries no texture of its own — every `.stl`, most CAD exchanges — is one flat grey material
-/// under a single stock light, which measured as a silhouette whose luminance varied by about
-/// seven levels out of 255 across the whole body — a cut-out, not a solid (see
-/// `the_launch_asks_for_depth_as_well_as_the_box`). `ambient-occlusion` is
-/// the only switch that puts that back without touching a colour the file itself carries: it is
-/// screen-space contact shading, so creases, cavities and the seams between parts darken, and a
-/// plain grey mesh reads as a solid again. Tone mapping and anti-aliasing are deliberately *not*
-/// repeated here — the stock configuration already sets both, and a flag that agrees with it is
-/// noise that would have to be kept in step.
+/// `ambient-occlusion=true` is the only effect added (stock leaves it off): untextured grey
+/// meshes (every `.stl`, most CAD) rendered as near-flat silhouettes (measured luminance
+/// variation ~7/255); screen-space contact shading restores depth without changing file
+/// colours. Tone mapping and anti-aliasing are deliberately inherited from stock config (see
+/// `tests::the_launch_asks_for_depth_as_well_as_the_box`).
 ///
-/// **And the one report the launch asks for is f3d's own loading line**, which the stock
-/// configuration already prints and this app used to turn off: `loading-progress=true` puts the
-/// `100%` marker on the viewer's standard output, which is the only honest word that the file is
-/// loaded at all — the alternative being a read of its pixels, which are the backdrop until the
-/// scene is in them (see `f3d_load` and `pin_film_thumbnail::the_source_drew`).
+/// `loading-progress=true` requests f3d's stdout loading line (`100%` marker), which the host's
+/// show gate waits on; reading pixels instead sees the backdrop until the scene is drawn (see
+/// `src/ui/preview_window/f3d_load.rs` and `pin_film_thumbnail::the_source_drew`).
 pub fn launch_args(
     path: &Path,
     box_: (i32, i32, i32, i32),
@@ -130,12 +117,11 @@ pub fn launch_args(
         "filename=false",
         "hdri-filename=false",
         "notifications=false",
-        // Dark and not off, because it is the only honest word there is on when a scene is in the
-        // picture: measured on 4.0.1, the `100%` line is written and flushed to stdout at about
-        // 150-200 ms, and the gate a host's show waits on is that line (see `f3d_load`).
+        // 100% line is written/flushed to stdout ~150-200 ms on 4.0.1 and gates the host's
+        // show (see src/ui/preview_window/f3d_load.rs).
         "loading-progress=true",
         "animation-progress=none",
-        // The one effect this app asks for rather than inherits (see `launch_args`).
+        // The one effect added rather than inherited from stock config (see `launch_args`).
         "ambient-occlusion=true",
     ] {
         args.push("-D".into());
@@ -148,45 +134,42 @@ pub fn launch_args(
     args
 }
 
-/// The folder the Windows installer writes, beside the other installations a machine may have.
-///
-/// Joined onto whatever `%ProgramFiles%` holds rather than written as a literal drive, the way
-/// every other install folder of this app's is.
+/// Installer's subfolder under `%ProgramFiles%` (`f3d\bin`).
 const INSTALL_FOLDER: &str = r"f3d\bin";
 
-/// Whether an installation is here to draw models with.
+/// Whether an f3d install resolves (`program().is_some()`): chosen file, PATH hit, or installer
+/// folder.
+/// GOTCHA: `program()` locks `crate::CONFIG`; do not call while holding it (use
+/// `available_in(config)`).
 pub fn available() -> bool {
     program().is_some()
 }
 
-/// The same question, of a configuration the caller already holds.
+/// `available()` for a caller already holding `&AppConfig`.
 ///
-/// It exists because the machine's half of the answer is cached without the configuration's lock,
-/// and the routing's claims are asked with that lock in hand: `program` takes it, so a claim that
-/// asked `available` would be a lock taken inside one — a deadlock the first time. The path the
-/// setting names is the caller's, and the two installations are this machine's.
+/// WHY: routing claims run with the `CONFIG` lock held (`src/ui/preview_window/hover_facts.rs`
+/// -> `routing::resolve` -> `claim_models`/`claim_libre`/`readers_for`); `program()` locks
+/// `CONFIG`, so `available()` there would deadlock on the non-reentrant `std::sync::Mutex`.
+/// The chosen path comes from the caller's config; `INSTALLATIONS` supplies the machine half.
 pub fn available_in(config: &AppConfig) -> bool {
     let (on_path, installed) = installations();
 
     resolve(Some(Path::new(&config.f3d_path)), on_path, installed).is_some()
 }
 
-/// Whether f3d has already turned `path` down.
+/// Whether f3d has already refused `path`; always `false`.
 ///
-/// It never has, and the answer is a constant for a reason worth stating: f3d 4.0.1 was measured
-/// against every extension it lists, and it opened every one of them. What that makes the list is
-/// the whole of the question — a name outside it is never started at all — so a file that reaches
-/// this cannot be one the engine refuses.
+/// WHY: f3d 4.0.1 was measured to open every extension it lists; the list plus
+/// `model_formats::claims_content` is the whole filter, so a name outside the list is never
+/// launched and a file reaching here is not one the engine refuses.
 pub fn refused(_path: &Path) -> bool {
     false
 }
 
-/// The `f3d.exe` a launch runs: the path the setting names while it is still a file, and the
-/// first installation this machine has otherwise.
-///
-/// The choice is a path the user set and the installations are only this app's defaults, so a
-/// chosen program that is not one of them — a portable copy, a build of their own — is still the
-/// one to run (see `resolve`).
+/// The `f3d.exe` a launch runs: `resolve` over the chosen `config.f3d_path` (while it is a
+/// file), the PATH install, then `%ProgramFiles%\f3d\bin\f3d.exe`.
+/// CONTRACT: a chosen path that has gone falls back to detection while the setting stays as
+/// written, so a portable or custom build still wins once its file exists (see `resolve`).
 pub fn program() -> Option<PathBuf> {
     let chosen = crate::CONFIG
         .lock()
@@ -198,24 +181,19 @@ pub fn program() -> Option<PathBuf> {
     resolve(chosen.as_deref(), on_path, installed)
 }
 
-/// Where this machine's f3d copies are: the one a `PATH` lookup found, and the one the installer
-/// wrote.
+/// `(find_program hit, %ProgramFiles% installer hit)`; both are existing files or `None`.
 type Installs = (Option<PathBuf>, Option<PathBuf>);
 
-/// The two installations this machine has, found once: what a `PATH` lookup answers and what the
-/// installer wrote.
-///
-/// Cached apart from the chosen path because they are facts about the machine rather than about
-/// the configuration, and the one caller that must not take that configuration's lock is the one
-/// asking whether there is an engine at all (see `available_in`).
+/// Machine-level f3d installs, probed once and cached apart from `config.f3d_path`.
+/// WHY: these are machine facts, and `available_in` must not take the `CONFIG` lock to ask
+/// whether an engine exists at all (see `available_in`).
 static INSTALLATIONS: Lazy<Mutex<Option<Installs>>> = Lazy::new(|| Mutex::new(None));
 
-/// Ask where f3d is again, which is what the tray's menu build does before it lists the engines.
-///
-/// The two probes above are the only half of the answer that can change under a running app: an
-/// f3d installed from the menu is a file after that install and before any restart, and without
-/// this the rows would read present — that install is recorded in `codecs` — while every hover
-/// went on answering from the folder list the process started with (see `codecs::refresh`).
+/// Clear the cached machine installs so a newly installed `f3d.exe` resolves.
+/// Called via `src/formats/codecs.rs::refresh` on tray menu build, winget completion
+/// (`src/app/winget.rs::started`) and config load/reload
+/// (`src/config/config/settings_io.rs::reset_engine_choices`). Without it the menu row can
+/// record the install while hovers keep using the startup install list.
 pub(crate) fn refresh() {
     if let Ok(mut cached) = INSTALLATIONS.lock() {
         *cached = None;
@@ -230,7 +208,8 @@ fn installations() -> Installs {
     }
 
     let answer = (
-        // The two places `Command::new` looks in, which f3d is found by on most machines.
+        // `find_program` checks the app exe folder, then each PATH entry, first file hit;
+        // then the installer folder under `%ProgramFiles%` if its f3d.exe exists.
         codecs::find_program(F3D_NAME),
         install_folder(std::env::var_os("ProgramFiles").as_deref())
             .filter(|program| program.is_file()),
@@ -243,11 +222,9 @@ fn installations() -> Installs {
     answer
 }
 
-/// Which of the three answers to run, in the order they are preferred: the chosen path while it is
-/// still a file, then the one a `PATH` lookup found, then the folder the installer wrote.
-///
-/// A chosen path that has gone is not fatal: what is installed is run instead, and the setting is
-/// left as the user wrote it for a machine they put it back on.
+/// Preferred order: chosen path while `is_file`, then PATH hit, then installer hit.
+/// CONTRACT: a stale chosen path is not an error; it is skipped and the setting is left
+/// untouched for when the file returns.
 fn resolve(
     chosen: Option<&Path>,
     on_path: Option<PathBuf>,
@@ -260,7 +237,7 @@ fn resolve(
         .or(installed)
 }
 
-/// The program the Windows installer writes: `%ProgramFiles%\f3d\bin\f3d.exe`.
+/// `%ProgramFiles%\f3d\bin\f3d.exe`; `None` when the `ProgramFiles` env var is unset.
 fn install_folder(program_files: Option<&OsStr>) -> Option<PathBuf> {
     Some(
         Path::new(program_files?)
@@ -273,11 +250,11 @@ fn install_folder(program_files: Option<&OsStr>) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// **The launch is the file, the box, and every switch that keeps f3d's own furniture off the
-    /// screen**, and nothing else is asserted: the flags themselves are the measurement (see
-    /// `launch_args`), and what a test can hold is that the one that matters most — the stock
-    /// configuration's axis, grid and filename — is turned off rather than the configuration being
-    /// dropped for the per-format camera with it.
+    /// CONTRACT: `launch_args` emits resolution from `box_`, position from `position`, `single`
+    /// multi-file mode, overlay switches off (axis/grid/filename), the backdrop colour,
+    /// `loading-progress=true`, never `--no-config`, with the file last.
+    /// GOTCHA: this call passes the same `(10, 20)` as box origin and position, so the `10,20`
+    /// assertion does not distinguish them; `the_parked_launch_*` below does.
     #[test]
     fn the_launch_asks_for_the_box_and_turns_every_overlay_off() {
         let args = launch_args(
@@ -315,11 +292,11 @@ mod tests {
         );
     }
 
-    /// **The size is the box's and the place is the caller's**, which are two different numbers on the
-    /// parked launch a hover or a pin is actually begun with (see `f3d_player::the_parking_origin`): a
-    /// viewer's window is begun off every display and moved to the box once this app holds it, so a flag
-    /// read the other way round would put the decorated window back on the screen for a composition
-    /// frame — the flash this road exists to not have.
+    /// CONTRACT: `--resolution` comes from `box_` (`640,480`), `--position` from the caller's
+    /// parking origin (`12345,-400`); the box origin (`10,20`) is never emitted.
+    /// WHY: `src/ui/preview_window/f3d_player.rs::the_parking_origin` parks the viewer past the
+    /// right edge of every display until this app moves it to the box; launching at the box would
+    /// flash the decorated window there first.
     #[test]
     fn the_parked_launch_takes_the_size_from_the_box_and_the_place_from_the_caller() {
         let asked: Vec<String> = launch_args(
@@ -347,11 +324,8 @@ mod tests {
         );
     }
 
-    /// **Depth is the one effect the launch adds**, and it is asked for by the name f3d's own
-    /// configuration files use: a plain grey mesh is lit as a near-uniform silhouette without it,
-    /// and the shading it buys is the only thing that makes one read as a solid rather than a cut
-    /// out. Nothing else is asked for that the stock configuration already sets — a switch that
-    /// agreed with it could drift out of step with the next f3d and would never be noticed.
+    /// CONTRACT: `ambient-occlusion=true` is emitted; stock-set options (`tone-mapping`,
+    /// `anti-aliasing`, `light-intensity`) are not repeated (they would drift from stock config).
     #[test]
     fn the_launch_asks_for_depth_as_well_as_the_box() {
         let asked: Vec<String> =
@@ -372,8 +346,8 @@ mod tests {
         }
     }
 
-    /// A model's backdrop is the app's own, colour for colour: the two flat ones as themselves,
-    /// and the two a viewer cannot paint as the darker of the squares a picture is drawn over.
+    /// CONTRACT: `background_argument` maps White/Black to flat values and
+    /// Checkerboard/Transparent to the darker checker square `0.565,0.565,0.565`.
     #[test]
     fn the_backdrop_is_the_apps_own_colour() {
         assert_eq!(
@@ -395,13 +369,10 @@ mod tests {
         );
     }
 
-    /// The three places are preferred in the order a launch depends on: a path the user set is
-    /// their choice and wins wherever it points, `f3d.exe` on the `PATH` comes next, and the
-    /// installer's own folder is the fallback.
-    ///
-    /// Every one of the three is handed in rather than read, so nothing here touches the `PATH` or
-    /// a real `Program Files`: the machine this runs on has an f3d of its own, and what a test
-    /// answers about a machine must not be what that machine happens to hold.
+    /// CONTRACT: `resolve` prefers the chosen file, then PATH, then installer; a gone chosen
+    /// path falls through; all three absent returns `None`.
+    /// WHY: all three are injected, so the developer machine's PATH/Program Files cannot decide
+    /// the expectations.
     #[test]
     fn the_chosen_program_is_the_one_run_and_the_rest_are_what_it_falls_back_to() {
         let chosen = std::env::current_exe().expect("this test's own executable");
@@ -434,8 +405,7 @@ mod tests {
             "and to the installer's folder where the PATH has none"
         );
 
-        // Which is the whole of what an availability question answers: nothing chosen, nothing
-        // found and nothing installed is no engine, and any one of them is one.
+        // `resolve` is also the availability answer: None only when all three are absent.
         assert_eq!(
             resolve(None, None, None),
             None,
@@ -452,8 +422,7 @@ mod tests {
         );
     }
 
-    /// The installer's folder follows whichever root the environment gives, and a machine that
-    /// names no `Program Files` at all has no such folder to look in.
+    /// CONTRACT: `install_folder(Some(root)) = root\f3d\bin\f3d.exe`; `None` root -> `None`.
     #[test]
     fn the_install_folder_follows_the_root_it_is_given() {
         assert_eq!(

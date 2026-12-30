@@ -1,7 +1,7 @@
 use super::*;
 
-/// Build a little-endian TIFF with an IFD0 and an Exif IFD, so the parser sees the
-/// same shape a camera writes.
+/// Build a little-endian TIFF (`II`) with IFD0 and Exif IFD (`0x8769` pointer), sorted entries
+/// and data areas after each IFD, matching a camera's layout.
 fn tiff_with(mut ifd0: Vec<(u16, u16, Vec<u8>)>, exif: Vec<(u16, u16, Vec<u8>)>) -> Vec<u8> {
     let ifd0_size = 2 + (ifd0.len() + 1) * 12 + 4; // +1: the Exif IFD pointer
     let data0_start = 8 + ifd0_size;
@@ -60,8 +60,8 @@ fn tiff_with(mut ifd0: Vec<(u16, u16, Vec<u8>)>, exif: Vec<(u16, u16, Vec<u8>)>)
 
     ifd0.push((0x8769, 4, (exif_offset as u32).to_le_bytes().to_vec()));
     write_ifd(&mut out, &mut data0, data0_start, &mut ifd0);
-    // The data area is written after the IFD in the file, so the IFD bytes come first
-    // and the data is appended here.
+    // IFD bytes go out first; out-of-line values accumulate in `data0` and are appended here
+    // (data0_start = 8 + ifd0_size).
     out.extend_from_slice(&data0);
     out.extend_from_slice(&(exif.len() as u16).to_le_bytes());
     let mut data1 = Vec::new();
@@ -91,8 +91,8 @@ fn tiff_with(mut ifd0: Vec<(u16, u16, Vec<u8>)>, exif: Vec<(u16, u16, Vec<u8>)>)
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&data1);
 
-    // The data offsets were computed as if data0 followed the IFDs, which is where it
-    // is written above; data1 was computed after data0 and is appended last.
+    // Offsets: data0 follows IFD0 (data0_start), Exif IFD follows data0 (exif_offset), and
+    // data1 follows the Exif IFD (data1_start) and is appended last.
     let _ = exif_size;
     out
 }
@@ -210,7 +210,7 @@ fn reads_exif_orientation_and_camera_facts_from_a_tiff() {
     assert_eq!(row("Aperture").as_deref(), Some("f/2.8"));
 
     assert_eq!(metadata.orientation(&Settings::default()), 6);
-    // With EXIF switched off there is no XMP here, so the picture is drawn plainly.
+    // EXIF off and this fixture has no XMP -> default orientation 1 (drawn plainly).
     let without = Settings {
         exif: false,
         ..Settings::default()
@@ -342,7 +342,7 @@ fn maker_notes_are_summarized_not_interpreted() {
 
 #[test]
 fn orientation_is_a_rearrangement_of_the_same_samples() {
-    // 2x3, one distinct colour per pixel, in BGRA.
+    // 2x3 BGRA fixture: one distinct blue value per pixel (`index * 10`).
     let pixels: Vec<u8> = (0u8..6)
         .flat_map(|index| [index * 10, index * 10 + 1, index * 10 + 2, 255])
         .collect();
@@ -351,38 +351,39 @@ fn orientation_is_a_rearrangement_of_the_same_samples() {
         (buffer[offset], buffer[offset + 1])
     };
 
-    // Identity.
+    // Orientation 1: identity.
     let (out, w, h) = orient_bgra(pixels.clone(), 2, 3, 1);
     assert_eq!((w, h), (2, 3));
     assert_eq!(at(&out, 1, 2, 2), at(&pixels, 1, 2, 2));
 
-    // Turned a quarter clockwise: 3x2, and the source's bottom-left is the new top-left.
+    // EXIF 6: quarter clockwise -> 3x2; source bottom-left becomes new top-left.
     let (out, w, h) = orient_bgra(pixels.clone(), 2, 3, 6);
     assert_eq!((w, h), (3, 2));
     assert_eq!(at(&out, 0, 0, 3), at(&pixels, 0, 2, 2));
     assert_eq!(at(&out, 2, 0, 3), at(&pixels, 0, 0, 2));
 
-    // Turned a quarter the other way.
+    // EXIF 8: quarter counter-clockwise -> 3x2; source top-right becomes new top-left.
     let (out, w, h) = orient_bgra(pixels.clone(), 2, 3, 8);
     assert_eq!((w, h), (3, 2));
     assert_eq!(at(&out, 0, 0, 3), at(&pixels, 1, 0, 2));
 
-    // Mirrored.
+    // EXIF 2: horizontal mirror.
     let (out, w, h) = orient_bgra(pixels.clone(), 2, 3, 2);
     assert_eq!((w, h), (2, 3));
     assert_eq!(at(&out, 0, 0, 2), at(&pixels, 1, 0, 2));
 
-    // Upside down.
+    // EXIF 3: 180-degree rotation.
     let (out, _, _) = orient_bgra(pixels.clone(), 2, 3, 3);
     assert_eq!(at(&out, 0, 0, 2), at(&pixels, 1, 2, 2));
 
-    // Transposed: the diagonal mirror, which is also 3x2.
+    // EXIF 5: main-diagonal transpose -> 3x2.
     let (out, w, h) = orient_bgra(pixels.clone(), 2, 3, 5);
     assert_eq!((w, h), (3, 2));
     assert_eq!(at(&out, 0, 0, 3), at(&pixels, 0, 0, 2));
     assert_eq!(at(&out, 2, 0, 3), at(&pixels, 0, 2, 2));
 
-    // Every orientation keeps every sample: the same multiset comes out.
+    // INVARIANT: every orientation is a permutation; blue values (distinct per pixel) keep the
+    // same multiset.
     for orientation in 1..=8 {
         let (out, _, _) = orient_bgra(pixels.clone(), 2, 3, orientation);
         let mut before: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
@@ -392,7 +393,7 @@ fn orientation_is_a_rearrangement_of_the_same_samples() {
         assert_eq!(before, after, "orientation {orientation}");
     }
 
-    // And the size the layout plans is the size that comes out.
+    // CONTRACT: `oriented_size` matches `orient_bgra` output dimensions for all 1..=8.
     for orientation in 1..=8 {
         let (_, w, h) = orient_bgra(pixels.clone(), 2, 3, orientation);
         assert_eq!(
@@ -466,8 +467,8 @@ fn file_facts_are_the_general_ones() {
     assert!(row("Size").is_some());
 }
 
-/// The away flush gives the compact facts for a caption back, so the next caption reads them
-/// from the file again.
+/// CONTRACT: `clear_compact_facts` (called by `src/app/away_flush.rs::flush_the_caches`) drops
+/// `COMPACT_FACTS`; the next caption misses and re-reads the file.
 #[test]
 fn clearing_the_compact_facts_gives_the_caption_memo_back() {
     let key = crate::formats::head::key(std::path::Path::new("cleared-facts.jpg"));
@@ -497,7 +498,8 @@ fn clearing_the_compact_facts_gives_the_caption_memo_back() {
     );
 }
 
-/// Parse a byte string the way [`read`] parses a file, without a file system.
+/// Parse bytes like `read` for the JPEG/TIFF/PNG heads these tests build (dispatch plus
+/// `scan_for_embedded`), without filesystem or `COMPACT_FACTS`.
 fn parse_bytes(data: &[u8]) -> Metadata {
     let mut metadata = Metadata::default();
     if data.starts_with(&[0xFF, 0xD8]) {

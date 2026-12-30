@@ -1,15 +1,19 @@
-//! What a picture's own header says about its samples: how many bits each one carries and what
-//! each pixel is made of.
+//! Bit depth and pixel format read from a picture's own header: the caption's verbose facts
+//! (`8-bit RGBA`, `16-bit RGB`, `8-bit Indexed`, `8-bit Gray`, ...).
 //!
-//! It is read out of the front of the file the metadata reader already holds — the same window
-//! the EXIF parse works on — so the caption's verbose facts about a picture cost nothing past the
-//! read a preview of it already made. Nothing is decoded, and a container whose header this
-//! module has no walk for answers nothing rather than a guess: a format is left out rather than
-//! named wrong.
+//! XREF: called by `src/formats/metadata.rs::compact_facts_of` with the same bounded front
+//! slice (`MAX_METADATA_BYTES`) the EXIF parse reads, so no extra file read is made.
+//!
+//! CONTRACT: nothing is decoded; a container this module has no walk for, or a truncated or
+//! malformed front, returns `None` rather than a guess (a format is left out, not named
+//! wrong). Recognized: PNG, JPEG, GIF, BMP, WebP, TIFF (also camera-raw containers).
 
-/// The bit depth and pixel format a picture's front declares, as one label a caption reads —
-/// `8-bit RGBA`, `16-bit RGB`, `8-bit Indexed`, `8-bit Gray` — or nothing where the front names
-/// no format this module knows.
+/// Bit depth and pixel format a picture's front declares as one caption label — e.g.
+/// `8-bit RGBA`, `16-bit RGB`, `8-bit Indexed`, `8-bit Gray` — or `None` when the front
+/// matches no format this module walks.
+///
+/// ORDER: magic checks PNG -> JPEG -> GIF -> BMP -> WebP -> TIFF; GIF is always
+/// `8-bit Indexed`; the rest delegate to the per-format walk below.
 pub(crate) fn pixel_format(front: &[u8]) -> Option<String> {
     if is_png(front) {
         png(front)
@@ -32,8 +36,9 @@ fn is_png(front: &[u8]) -> bool {
     front.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
 }
 
-/// A PNG's `IHDR`: the bit depth and colour type of every sample, which the chunk writes in the
-/// first twenty-six bytes of the file.
+/// PNG `IHDR`: bit depth at byte 24 and colour type at byte 25 of the first 26 bytes, with
+/// the `IHDR` fourcc at 12..16 (first chunk after the 8-byte signature).
+/// UNIT: colour type 0 Gray, 2 RGB, 3 Indexed, 4 Gray+Alpha, 6 RGBA; anything else -> `None`.
 fn png(front: &[u8]) -> Option<String> {
     if front.len() < 26 || &front[12..16] != b"IHDR" {
         return None;
@@ -54,23 +59,27 @@ fn is_jpeg(front: &[u8]) -> bool {
     front.starts_with(&[0xFF, 0xD8])
 }
 
-/// A JPEG's start-of-frame marker, walked through the segment chain: the precision byte is the
-/// sample depth and the component count says what a pixel is made of.
+/// JPEG start-of-frame marker walked through the segment chain: precision byte -> bit depth,
+/// component count -> `1` Gray, `3` RGB, `4` CMYK; any other count -> `None`.
+///
+/// Walks from offset 2; `0xFF` fill bytes are skipped; SOF markers (`C0..C3`, `C5..C7`,
+/// `C9..CB`, `CD..CF`) answer; a segment length `< 2`, SOS (`DA`) or EOI (`D9`) before a frame,
+/// or a frame header that runs past the probe (`marker_at + 9 >= len`) -> `None`.
 fn jpeg(front: &[u8]) -> Option<String> {
     let mut at = 2usize;
     while at + 4 <= front.len() {
         if front[at] != 0xFF {
             return None;
         }
-        // Marker bytes may be padded with further `FF`s, which are skipped the way a decoder skips
-        // them.
+        // GOTCHA: marker bytes may be padded with extra 0xFF fill bytes; skip them as a decoder
+        // does.
         let mut marker = front[at + 1];
         let mut marker_at = at + 1;
         while marker == 0xFF && marker_at + 1 < front.len() {
             marker_at += 1;
             marker = front[marker_at];
         }
-        // Start of scan: the frame header would have come before it.
+        // SOS/EOI before any SOF: no frame header to read.
         if marker == 0xDA || marker == 0xD9 {
             return None;
         }
@@ -125,7 +134,9 @@ fn is_bmp(front: &[u8]) -> bool {
     front.starts_with(b"BM")
 }
 
-/// A BMP's `BITMAPINFOHEADER`: the bits a pixel carries, which is all the depth the format has.
+/// BMP `BITMAPINFOHEADER`: bits per pixel is the LE u16 at bytes 28..30.
+/// CONTRACT: 32 -> `8-bit RGBA`, 24 -> `8-bit RGB`, 8 -> `8-bit Indexed`, 4 -> `4-bit Indexed`,
+/// 1 -> `1-bit Indexed`; other values or a front under 30 bytes -> `None`.
 fn bmp(front: &[u8]) -> Option<String> {
     if front.len() < 30 {
         return None;
@@ -146,8 +157,12 @@ fn is_webp(front: &[u8]) -> bool {
     front.len() >= 16 && &front[0..4] == b"RIFF" && &front[8..12] == b"WEBP"
 }
 
-/// A WebP's chunk: the lossless form states whether an alpha channel is used in its own header
-/// word, the extended form in its flags byte, and the lossy form carries neither.
+/// WebP chunk at 12..16 decides alpha:
+/// - `VP8X` (extended): flags byte at 20, bit `0x10` = alpha.
+/// - `VP8L` (lossless): LE u32 header word at 21..25, bit 28 = alpha (needs 25 bytes).
+/// - `VP8 ` (lossy): no alpha channel.
+///
+/// Any other chunk fourcc -> `None`. CONTRACT: `8-bit RGBA` if alpha, else `8-bit RGB`.
 fn webp(front: &[u8]) -> Option<String> {
     let chunk = &front[12..16];
     let alpha = match chunk {
@@ -168,8 +183,13 @@ fn is_tiff(front: &[u8]) -> bool {
     front.len() >= 8 && (front.starts_with(b"II*\0") || front.starts_with(b"MM\0*"))
 }
 
-/// A TIFF's first IFD — which is also where many camera raw formats keep the same three tags:
-/// the bits a sample carries, how many samples a pixel has and what colour space they are in.
+/// TIFF first IFD: reads tags 258 (`BitsPerSample`), 277 (`SamplesPerPixel`) and 262
+/// (`PhotometricInterpretation`) — the same three tags many camera raws keep in their first
+/// IFD. Byte order comes from the `II`/`MM` magic at 0.
+///
+/// CONTRACT: colour from (samples, photometric): 1 Gray, 2 Gray+Alpha, 3 RGB, (4, 5) CMYK,
+/// 4 otherwise RGBA; any other sample count, or a missing tag -> `None`. Entries are 12 bytes
+/// each; checked arithmetic turns a corrupt IFD offset/count into `None`, never a panic.
 fn tiff(front: &[u8]) -> Option<String> {
     let little = front.starts_with(b"II");
     let read_u16 = |at: usize| -> Option<u16> {
@@ -201,8 +221,8 @@ fn tiff(front: &[u8]) -> Option<String> {
         let kind = read_u16(entry + 2)?;
         let number = read_u32(entry + 4)?;
         let value_at = |slot: usize| -> Option<u16> {
-            // A SHORT fits in the entry's own four-byte value field; anything wider lives at the
-            // offset the entry names.
+            // SHORT (kind 3) count 1 is inline in the 4-byte value field at entry+8; SHORT
+            // count > 1 is an offset to the values; LONG (kind 4) is an offset to one u32.
             if kind == 3 && number == 1 {
                 read_u16(entry + 8 + slot)
             } else if kind == 3 {
@@ -238,6 +258,8 @@ fn tiff(front: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Minimal PNG front: signature, `IHDR` chunk length, `IHDR` with the given depth and
+    /// colour type (29 bytes).
     fn png_front(depth: u8, colour: u8) -> Vec<u8> {
         let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         bytes.extend_from_slice(&[0, 0, 0, 13]);
@@ -265,7 +287,7 @@ mod tests {
     #[test]
     fn a_jpeg_names_the_precision_and_components_of_its_frame() {
         let mut bytes = vec![0xFF, 0xD8];
-        // An APP0 segment ahead of the frame, the way a JPEG carries one.
+        // APP0 segment (`FF E0`, length 6) ahead of the SOF0 frame, the usual JPEG layout.
         bytes.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00]);
         bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8, 0, 1, 0, 1, 3]);
         bytes.extend_from_slice(&[1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);

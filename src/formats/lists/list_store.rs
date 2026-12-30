@@ -1,9 +1,9 @@
-//! The row that is a list: what each of the seventeen holds, where the file writes it, and the four
-//! moves over the table — the read out of a file, the write into one, the two resets and the
-//! repair that brings a file an older build wrote up to the list of now.
+//! Row table for every configured extension/name list: `List`, `LISTS`, and the read, write,
+//! reset, and repair operations over them.
 //!
-//! The entries a row is read by are named rather than inlined, so a change of rule is a change of
-//! one [`Entries`] and not of seventeen call sites; the lists themselves are in `built_ins`.
+//! Each row owns its `Entries` validation rule and its `AppConfig` accessors, so list policy lives
+//! in this table rather than per call site; built-in and historical list strings live in
+//! `src/formats/lists/built_ins.rs`.
 
 use super::built_ins::{
     ARCHIVE_EXTENSIONS_BEFORE_THE_COMICS, CALIBRE_EXTENSIONS_BEFORE_THE_EBOOKS,
@@ -28,84 +28,67 @@ use crate::config::config::AppConfig;
 use configparser::ini::Ini;
 use std::path::Path;
 
-/// One configured extension list: where the file writes it, what it holds, what it held before, and
-/// which field of the configuration it is.
+/// One configured list row: its `config.ini` location, built-in and historical strings, entry
+/// rule, repair flag, and `AppConfig` accessors.
 pub(crate) struct List {
-    /// The section of `config.ini` the list is written under.
-    ///
-    /// One section per list rather than a key of the settings section among fifty others, so the
-    /// one long value stays easy to find and edit by hand — and so a section is what a list is keyed
-    /// by, which is the only thing about a list two lists of the same app might have in common.
+    /// `config.ini` section holding the row; `[text]` is shared by `TEXT` (key `extensions`) and
+    /// `NAMES` (key `names`), every other row has its own section. WHY separate sections: keeps
+    /// long comma lists out of `[settings]` and easy to hand-edit.
     pub(crate) section: &'static str,
-    /// The key within that section: `extensions` for every list but one, which is a list of names
-    /// rather than of extensions.
+    /// Key inside `section`: `extensions` for every row except `NAMES` (`names`).
     pub(crate) key: &'static str,
-    /// What the list holds on the first run, and what a file whose list is the built-in one is
-    /// read back as.
+    /// Raw comma-separated built-in string from `src/formats/lists/built_ins.rs::DEFAULT_*`;
+    /// sanitized by `entries` in `List::built_in` and written on first run.
     pub(crate) defaults: &'static str,
-    /// The built-in lists this app shipped and then changed.
-    ///
-    /// Migration data, and the reason it sits in the row rather than beside the list it belongs to:
-    /// nothing reads these but the repair below, and a version of a list is a fact about what this
-    /// app wrote rather than about what a format is called.
+    /// Raw strings of older built-in lists this app shipped and later changed.
+    /// CONTRACT: each is sanitized through `entries` before comparison in `repair_older_lists`;
+    /// empty for rows never changed. Tests also read these snapshots.
     pub(crate) before: &'static [&'static str],
-    /// What an entry of the list may be, which is what the built-in list and every older one is
-    /// read by as well — a `tar.gz` was a compound when the list held it first.
+    /// Entry validation rule (`Bare`, `Compound`, `Hashed`, `Name`) used by `built_in`, `read`,
+    /// `write`, and each `before` snapshot in `repair_older_lists`.
     pub(crate) entries: Entries,
-    /// Whether the repair that brings a file an older build wrote up to the list of now walks this
-    /// row.
+    /// Whether `repair_older_lists` walks this row.
     ///
-    /// It walks a row this app has shipped an older list under, because a file holding that older
-    /// list is a file this app wrote and is brought up to the list of now — and it walks `[ffmpeg]`,
-    /// which is new with the split and has no older list, because a file holding the built-in
-    /// entries in another order is a list this app wrote whatever order it wrote them in. The six
-    /// lists that arrived with their kind are not walked at all: no build of this app ever wrote a
-    /// different list under them, so a file that has one has had it edited by a person, and a
-    /// person's order is theirs.
+    /// Walked: rows with a `before` snapshot, plus `FFMPEG` (new with the `[video]` split and no
+    /// older snapshot, but an app-written reorder of its built-in set still equals canonical).
+    /// Not walked: `FONT`, `AUDIO`, `OFFICE`, `EBOOK`, `TEXT`, `NAMES` — no build wrote a
+    /// different list under them, so any content or order there is the user's and stays untouched.
+    /// INVARIANT: non-walked rows keep `before` empty (asserted in
+    /// `src/formats/lists/tests.rs::a_section_that_arrived_with_its_kind_is_not_walked`).
     pub(crate) repaired: bool,
-    /// What the configuration holds for this list, read: the file is written from it, and the
-    /// settings reset is the reset that has to leave it alone.
+    /// Getter for this row's `AppConfig` list field; read by `write_all`, `List::entries`, and
+    /// `held` (settings-reset snapshot).
     pub(crate) held: fn(&AppConfig) -> &[String],
-    /// What the configuration is set to for this list, written: a file is read into it, and the
-    /// lists reset is the one that puts the built-in list back.
+    /// Setter for this row's `AppConfig` list field; called by `read_all`, `put`, and
+    /// `reset_built_in`.
     ///
-    /// Two and not one because the two are asked of different borrows — the file is written from a
-    /// shared borrow of the whole configuration and no lock of its own, and the read and the two
-    /// resets are reached with the only borrow there is.
+    /// WHY two fn pointers (`held` + `set`): `write_all`/`to_ini` need a shared `&AppConfig`,
+    /// while `read_all`/resets need `&mut AppConfig`; separate accessors avoid per-row lock/borrow
+    /// plumbing.
     pub(crate) set: fn(&mut AppConfig, Vec<String>),
 }
 
 impl List {
-    /// The built-in list in the form the lookups compare against.
+    /// Built-in list sanitized by `entries`, in canonical lookup/reset form.
     pub(crate) fn built_in(&self) -> Vec<String> {
         self.entries.sanitize(self.defaults)
     }
 
-    /// The list the configuration holds for this row, which is what a lookup of it is read
-    /// against.
-    ///
-    /// It is the row's own `held` under a name a caller can write, and that is the whole of it:
-    /// the alternative is the field of the configuration behind the row, and a list read by field
-    /// is a list read from a second place — which is what the seventeen modules this table replaced
-    /// were, each holding its list's one read of the configuration and its own copy of the
-    /// question.
+    /// Current configured list for this row via `held`; read by lookups and `List::claims`.
     pub(crate) fn entries<'a>(&self, config: &'a AppConfig) -> &'a [String] {
         (self.held)(config)
     }
 
-    /// Whether the configuration's list for this row claims `path`.
+    /// Whether this row's configured list claims `path` (name-only; never opens or probes the file).
     ///
-    /// What an entry of a list may be and how one of them is compared against a file's name are
-    /// the same question asked twice, and for three of the four rules the second follows from the
-    /// first: a bare extension, a `C#`-shaped one and a whole file name are each looked up the way
-    /// that rule reads them. The fourth is the archive row's, where a compound entry names a whole
-    /// file rather than an extension — `tar.gz` — and so is matched against the end of the name as
-    /// well as against the extension; that one is asked of `archive_formats`, which is where that
-    /// half of the rule is written down.
+    /// Dispatch by `entries` rule: `Bare`/`Hashed` use
+    /// `src/formats/text_formats.rs::matches_configured_extension`; `Name` uses
+    /// `matches_configured_name`; `Compound` (`ARCHIVE` only) uses
+    /// `src/formats/archive_formats.rs::claims_in`, which matches both the last extension and a
+    /// dotted entry's suffix in the lowercased file name (`tar.gz`).
     ///
-    /// It is the row's question and not the router's: nothing here opens the file, nothing is
-    /// probed and no half of a kind is settled, so it answers what a name is written in. What kind
-    /// a file is, is `routing::kind_of`, which is the same rows asked in an order.
+    /// Not the router: `src/formats/routing.rs::kind_of` asks all rows in order to pick a kind;
+    /// content probing is `content_type`'s job.
     pub(crate) fn claims(&self, path: &Path, config: &AppConfig) -> bool {
         let entries = self.entries(config);
 
@@ -118,14 +101,15 @@ impl List {
         }
     }
 
-    /// One list as the file has it: the entries its key names, or the built-in list when the key is
-    /// gone — which is a file to write, since what it holds is then not what the app is using.
+    /// Reads this row's list from `ini`: sanitized value when `key` is present (empty value ->
+    /// empty list), else `built_in()`.
     ///
-    /// What is read here is what the file says: a list anyone has edited keeps its own entries and
-    /// its own order, and an empty value is a list with nothing in it rather than a missing one. A
-    /// list this app itself wrote and has since added entries to was dealt with before this ran, by
-    /// the repair below, so by the time a list is read here it is either the user's or the list of
-    /// now.
+    /// CONTRACT: present key keeps sanitized file order (trimmed, lowercased, deduped, invalid
+    /// entries dropped); absent key returns built-in, which
+    /// `src/config/config/ini_mapping.rs::AppConfig::differs` reports as missing so
+    /// `src/config/config/settings_io.rs::AppConfig::load` saves it. ORDER: `repair_older_lists`
+    /// runs before `read_all` on both load paths, so app-authored older lists are already
+    /// canonicalized here.
     pub(crate) fn read(&self, ini: &Ini) -> Vec<String> {
         match ini.get(self.section, self.key) {
             Some(value) => self.entries.sanitize(&value),
@@ -133,16 +117,17 @@ impl List {
         }
     }
 
-    /// One list as the file writes it: what the configuration holds, read back by the rule it was
-    /// read in by, so a list a caller set by hand is written as the file will read it rather than as
-    /// it was given.
+    /// Serializes a list for `config.ini`: join, sanitize through `entries`, join again, so written
+    /// text re-reads as the same sanitized entries (round-trip tested in
+    /// `src/formats/lists/tests.rs::a_list_written_out_of_the_configuration_is_the_list_read_back_from_it`).
     pub(crate) fn write(&self, list: &[String]) -> String {
         self.entries.sanitize(&list.join(",")).join(",")
     }
 }
 
-/// The `[image]` list: the still and animated pictures this app decodes itself, so a file refused
-/// here is never opened at all.
+/// `[image]`: master picture list (still and animated), read by in-app decoders or Windows WIC
+/// codecs; camera raws live here too, with ImageMagick as fallback when a codec is absent.
+/// XREF: `src/formats/lists/built_ins.rs::DEFAULT_IMAGE_EXTENSIONS`, `src/formats/routing.rs::chain`.
 pub(crate) const IMAGE: List = List {
     section: "image",
     key: "extensions",
@@ -161,8 +146,8 @@ pub(crate) const IMAGE: List = List {
     set: |config, list| config.image_extensions = list,
 };
 
-/// The `[vector]` list: the drawings, which a browser or the drawing layer plays rather than a
-/// decoder.
+/// `[vector]`: drawings — `svg`/`svgz` drawn by WebView2, `wmf`/`emf` by the drawing layer, EPS
+/// spellings read for their embedded preview picture (`DEFAULT_VECTOR_EXTENSIONS`).
 pub(crate) const VECTOR: List = List {
     section: "vector",
     key: "extensions",
@@ -177,8 +162,9 @@ pub(crate) const VECTOR: List = List {
     set: |config, list| config.vector_extensions = list,
 };
 
-/// The `[design]` list: the layered documents and the project containers holding a flattened
-/// picture.
+/// `[design]`: layered documents and project containers holding a flattened picture; the render
+/// engine slot is preferred where installed, otherwise the in-app thumbnail reader
+/// (`src/formats/routing.rs::chain`).
 pub(crate) const DESIGN: List = List {
     section: "design",
     key: "extensions",
@@ -194,8 +180,8 @@ pub(crate) const DESIGN: List = List {
     set: |config, list| config.design_extensions = list,
 };
 
-/// The `[font]` list: new with its kind, so an older file has no section at all and is given the
-/// built-in entries with the key.
+/// `[font]`: WebView2 specimen fonts (`ttf`, `otf`, `ttc`, `woff`, `woff2`); `repaired: false`,
+/// `before` empty. An older file lacks the section/key and gets the built-in list on read.
 pub(crate) const FONT: List = List {
     section: "font",
     key: "extensions",
@@ -207,8 +193,8 @@ pub(crate) const FONT: List = List {
     set: |config, list| config.font_extensions = list,
 };
 
-/// The `[audio]` list: every sound, in the one list, because which engine plays a format is the
-/// machine's answer and not the list's. New with its kind.
+/// `[audio]`: every sound in one list; which player (Windows media engine vs FFmpeg) handles a
+/// file is a per-file machine answer, not the list's. New with its kind: `repaired: false`.
 pub(crate) const AUDIO: List = List {
     section: "audio",
     key: "extensions",
@@ -220,10 +206,10 @@ pub(crate) const AUDIO: List = List {
     set: |config, list| config.audio_extensions = list,
 };
 
-/// The `[video]` list: the containers and streams the media engine Windows has is asked to play,
-/// so a pinned window of one is this app's own to draw. It is read only on a machine with no
-/// FFmpeg on it; where FFmpeg is installed its player takes every video there is (see
-/// `DEFAULT_VIDEO_EXTENSIONS`).
+/// `[video]`: containers/streams played by the Windows media engine in this app's own window
+/// (pins resize/maximize); only used when FFmpeg is not installed. With FFmpeg installed, FFmpeg
+/// plays both `[video]` and `[ffmpeg]`.
+/// XREF: `DEFAULT_VIDEO_EXTENSIONS`, `src/formats/video_formats.rs`.
 pub(crate) const VIDEO: List = List {
     section: "video",
     key: "extensions",
@@ -235,11 +221,10 @@ pub(crate) const VIDEO: List = List {
     set: |config, list| config.video_extensions = list,
 };
 
-/// The `[ffmpeg]` list: the rest of the one list `[video]` was, which FFmpeg's player is asked about
-/// instead and this app's own window cannot touch. What it means depends on the machine rather
-/// than on the list: FFmpeg's player plays both lists wherever it is installed, and this one is
-/// the set of names that have nothing to play them at all on a machine where it is not (see
-/// `DEFAULT_FFMPEG_EXTENSIONS`).
+/// `[ffmpeg]`: the rest of the pre-split `[video]` list, handed to FFmpeg's `ffplay` and not
+/// playable by this app's own window. Without FFmpeg installed these names have no player at all;
+/// with it, FFmpeg plays both video lists.
+/// XREF: `DEFAULT_FFMPEG_EXTENSIONS`, `src/formats/video_formats.rs`.
 pub(crate) const FFMPEG: List = List {
     section: "ffmpeg",
     key: "extensions",
@@ -251,8 +236,9 @@ pub(crate) const FFMPEG: List = List {
     set: |config, list| config.ffmpeg_extensions = list,
 };
 
-/// The `[archive]` list: the one list that holds a name rather than an extension, because a tarball
-/// is claimed by the end of a file's whole name.
+/// `[archive]`: only `Entries::Compound` row; entries are extensions or dotted names such as
+/// `tar.gz`, matched by `src/formats/archive_formats.rs::claims_in` against the lowercased
+/// whole-name tail. Read by the in-app archive listing.
 pub(crate) const ARCHIVE: List = List {
     section: "archive",
     key: "extensions",
@@ -264,8 +250,9 @@ pub(crate) const ARCHIVE: List = List {
     set: |config, list| config.archive_extensions = list,
 };
 
-/// The `[office]` list: the documents whose own application may or may not be installed, which is
-/// why the engine is asked about a page of one.
+/// `[office]`: Office documents; the owning Office application (`Reader::Office`, where
+/// installed) is asked first, then the render engine slot (LibreOffice or CLI office converter).
+/// XREF: `src/formats/office_formats.rs::page_engine`, `src/formats/routing.rs::chain`.
 pub(crate) const OFFICE: List = List {
     section: "office",
     key: "extensions",
@@ -277,8 +264,10 @@ pub(crate) const OFFICE: List = List {
     set: |config, list| config.office_extensions = list,
 };
 
-/// The `[ebook]` list: the two readers' worth of names one kind of preview has — the PDF's own three
-/// spellings and the comic containers.
+/// `[ebook]`: one kind, two readers — PDF spellings (`pdf`, `pdfa`, `epdf`) drawn by the PDF
+/// reader, comic containers (`cbz`, `cbr`, `cbc`) whose first plate
+/// `src/readers/comic_preview.rs` decodes.
+/// XREF: `DEFAULT_EBOOK_EXTENSIONS`, `src/formats/ebook_formats.rs::page_spelling`.
 pub(crate) const EBOOK: List = List {
     section: "ebook",
     key: "extensions",
@@ -290,8 +279,8 @@ pub(crate) const EBOOK: List = List {
     set: |config, list| config.ebook_extensions = list,
 };
 
-/// The `[libre]` list: the documents the render engine is asked about, which are the ones nothing
-/// else here reads.
+/// `[libre]`: documents handed to the render engine (LibreOffice or CLI office converter) — names
+/// no in-app reader handles. XREF: `DEFAULT_LIBRE_EXTENSIONS`, `src/formats/libre_formats.rs`.
 pub(crate) const LIBRE: List = List {
     section: "libre",
     key: "extensions",
@@ -303,8 +292,10 @@ pub(crate) const LIBRE: List = List {
     set: |config, list| config.libre_extensions = list,
 };
 
-/// The `[magick]` list: the pictures the ImageMagick engine is asked about, which are the camera raw
-/// formats above all.
+/// `[magick]`: pictures handed to ImageMagick — formats with no in-app reader and no Windows WIC
+/// codec; also the fallback behind in-app/WIC readers when a native read fails (e.g. raw, `cur`,
+/// `rle` names whose WIC codec is absent). Camera raws default to `[image]`, not here.
+/// XREF: `DEFAULT_MAGICK_EXTENSIONS`, `src/formats/magick_formats.rs`.
 pub(crate) const MAGICK: List = List {
     section: "magick",
     key: "extensions",
@@ -319,8 +310,11 @@ pub(crate) const MAGICK: List = List {
     set: |config, list| config.magick_extensions = list,
 };
 
-/// The `[peazip]` list: the archives the console archiver lists and this app has no reader of its
-/// own for.
+/// `[peazip]`: archives, installers, single-stream compressors and disk images handled by
+/// installed PeaZip backends (7z for most; FreeArc for `arc`; zpaq for `zpaq`; zstd for
+/// `zst`/`tzst`; `br`/`bcm`/`lpaq8` are name-only cards with no listing process). No in-app
+/// reader.
+/// XREF: `DEFAULT_PEAZIP_EXTENSIONS`, `src/formats/peazip_formats.rs::Backend`.
 pub(crate) const PEAZIP: List = List {
     section: "peazip",
     key: "extensions",
@@ -336,8 +330,9 @@ pub(crate) const PEAZIP: List = List {
     set: |config, list| config.peazip_extensions = list,
 };
 
-/// The `[calibre]` list: the books the ebook engine is asked to convert, which is the only way this
-/// app can draw a page of one.
+/// `[calibre]`: books handed to the ebook conversion engine (Calibre `ebook-convert`), the only
+/// way this app draws a page of one.
+/// XREF: `DEFAULT_CALIBRE_EXTENSIONS`, `src/formats/calibre_formats.rs`.
 pub(crate) const CALIBRE: List = List {
     section: "calibre",
     key: "extensions",
@@ -352,10 +347,9 @@ pub(crate) const CALIBRE: List = List {
     set: |config, list| config.calibre_extensions = list,
 };
 
-/// The `[f3d]` list: the scenes an installed f3d is asked to draw, which are the only preview
-/// of the kind there is — nothing here reads a model. It is walked by the repair because a `dxf`
-/// was put into it beside the render engine's own list, and a file holding the list before that is
-/// this app's own rather than an edit.
+/// `[f3d]`: models/scenes handed to installed `f3d`; no in-app model renderer. Walked by repair
+/// because `dxf` was added after files existed; `before` holds the pre-`dxf` list.
+/// XREF: `DEFAULT_F3D_EXTENSIONS`, `src/formats/f3d_render.rs`.
 pub(crate) const F3D: List = List {
     section: "f3d",
     key: "extensions",
@@ -367,8 +361,8 @@ pub(crate) const F3D: List = List {
     set: |config, list| config.f3d_extensions = list,
 };
 
-/// The `[text] extensions` key: the extensions read as text, and the one extension list of the
-/// seventeen that admits a `#` so that a C# project is a text file.
+/// `[text]` key `extensions` (`Entries::Hashed`): extensions previewed as text; admits `#` for
+/// `C#`/`F#` sources. Only row using `Entries::Hashed`.
 pub(crate) const TEXT: List = List {
     section: "text",
     key: "extensions",
@@ -380,8 +374,9 @@ pub(crate) const TEXT: List = List {
     set: |config, list| config.text_extensions = list,
 };
 
-/// The `[text] names` key: the files a repository is recognized by, which have no extension to match
-/// at all.
+/// `[text]` key `names` (`Entries::Name`): repository file names with no real extension
+/// (`.gitignore`, `Makefile`); matched whole-name, leading dot stripped.
+/// XREF: `src/formats/text_formats.rs::matches_configured_name`.
 pub(crate) const NAMES: List = List {
     section: "text",
     key: "names",
@@ -393,29 +388,28 @@ pub(crate) const NAMES: List = List {
     set: |config, list| config.text_names = list,
 };
 
-/// Every list, in the order the file writes them.
-///
-/// The order is the table's own and nothing reads it back: the file sorts its own sections, and the
-/// two things that walk this list in step — the settings reset and the lists reset — are both
-/// walking the same one.
+/// Every list row. Order is the table's own, not file order: `ordered_text` sorts `config.ini`
+/// sections alphabetically. ORDER: `held` and `put` walk this array in step (zipped by index), so
+/// both must see the same order; resets and tests iterate it.
 pub(crate) const LISTS: &[List] = &[
     ARCHIVE, AUDIO, CALIBRE, DESIGN, EBOOK, F3D, FONT, FFMPEG, IMAGE, LIBRE, MAGICK, OFFICE,
     PEAZIP, TEXT, NAMES, VECTOR, VIDEO,
 ];
 
-/// Every list, read out of the file into the configuration.
+/// Reads every row from `ini` into `config`: present key -> sanitized value (empty value -> empty
+/// list), absent key -> built-in list.
 ///
-/// A list is what the file says it is, and a key that is gone is a list the file no longer has: the
-/// built-in entries are put back, and the file is written out again because it does not say what the
-/// app is using. An empty value is not the same thing — it is a list the user emptied, and it is
-/// kept as written.
+/// CONTRACT: absent keys leave built-ins in config; `AppConfig::differs`
+/// (`src/config/config/ini_mapping.rs`) then sees missing keys and `AppConfig::load`
+/// (`src/config/config/settings_io.rs`) saves the file. ORDER: `repair_older_lists` must run on
+/// `ini` before this (both `load` and `reload_from_disk` do).
 pub(crate) fn read_all(ini: &Ini, config: &mut AppConfig) {
     for list in LISTS {
         (list.set)(config, list.read(ini));
     }
 }
 
-/// Every list, written out of the configuration into the file.
+/// Writes every row from `config` into `ini` as sanitized comma-joined text (`List::write`).
 pub(crate) fn write_all(config: &AppConfig, ini: &mut Ini) {
     for list in LISTS {
         ini.set(
@@ -426,13 +420,15 @@ pub(crate) fn write_all(config: &AppConfig, ini: &mut Ini) {
     }
 }
 
-/// Every list the configuration holds, as one piece, so a caller can put them back where they were.
+/// Snapshot of every row's configured list in `LISTS` order, restored with `put`.
 ///
-/// The two resets are the reason it exists: one puts every setting back at what this build
-/// recommends and must leave the lists exactly as they are, the other puts the lists back and must
-/// leave everything else alone, and both are one move with this in between. A list added to
-/// `AppConfig` later belongs in the table above too — a field no row names is a list nothing writes,
-/// and nothing in the tree would say so.
+/// WHY: `src/config/config/settings_io.rs::AppConfig::reset_to_recommended` snapshots lists before
+/// replacing `self` with `Default` and restores them via `put`; `reset_extension_lists` instead
+/// calls `reset_built_in`.
+/// INVARIANT: every list field added to `AppConfig` needs a `LISTS` row — a field with no row is
+/// never written or reset, and no test catches that
+/// (`every_row_names_a_list_a_fresh_configuration_holds` only checks that each row's accessor
+/// matches its built-in list).
 pub(crate) fn held(config: &AppConfig) -> Vec<Vec<String>> {
     LISTS
         .iter()
@@ -440,45 +436,43 @@ pub(crate) fn held(config: &AppConfig) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Put every list back, in the order [`held`] took them in.
+/// Restores every row's list from a `held` snapshot, zipping `LISTS` with `taken` by index.
+/// CONTRACT: `taken` must come from `held` on this table; missing tail items leave rows untouched
+/// and extra items are ignored.
 pub(crate) fn put(config: &mut AppConfig, taken: Vec<Vec<String>>) {
     for (list, held) in LISTS.iter().zip(taken) {
         (list.set)(config, held);
     }
 }
 
-/// Put the built-in list back, under every name.
+/// Sets every row's list to `List::built_in`; called from `AppConfig::default` (via
+/// `with_built_in_lists`) and from `reset_extension_lists`.
 pub(crate) fn reset_built_in(config: &mut AppConfig) {
     for list in LISTS {
         (list.set)(config, list.built_in());
     }
 }
 
-/// Whether a list holds exactly the entries the built-in list holds, order aside.
+/// Order-insensitive equality of two sanitized lists (same length, every canonical entry present).
+/// Precondition: both inputs are deduplicated (callers pass `Entries::sanitize` output or
+/// `built_in()`), so length + containment equals set equality; duplicates would break it.
 fn same_entries(list: &[String], canonical: &[String]) -> bool {
     list.len() == canonical.len() && canonical.iter().all(|entry| list.contains(entry))
 }
 
-/// The built-in lists this app shipped and then changed, brought up to the list of now.
+/// Rewrites app-authored older or reordered built-in lists in `ini` to current `built_in()` text.
 ///
-/// A list is only ever read out of a file — nothing in the tray edits one — so a list that differs
-/// from the built-in one is either this app's own older list, written before an entry was added to
-/// it or before its entries were put in alphabetical order, or an edit somebody made by hand. The
-/// two are told apart by their entries, and only one of them is rewritten: a list holding exactly
-/// the entries of a list this app shipped is this app's own — nobody typed it — so it is replaced
-/// with the built-in list, while a list with any one entry added, removed or spelled differently is
-/// the user's and is kept exactly as it is. Without this, an entry added to a built-in list would
-/// reach a fresh installation only, since every file already written holds the list as it was.
+/// CONTRACT: returns `true` iff at least one key was rewritten. Walks rows with `repaired: true`
+/// and skips absent keys. A row is rewritten only when its sanitized entries equal the current
+/// built-in set (reordered) or one of its `before` snapshots, and differ from canonical order.
 ///
-/// Telling them apart by their entries costs one thing, and it is worth saying out loud: an entry a
-/// user took out can come back, because a list trimmed to exactly the entries this app shipped before
-/// that entry existed is this app's own as far as this can tell, and is read as one. What that buys
-/// is the other half — the formats added since, which a list nobody had touched would otherwise
-/// never be given.
+/// WHY: lists are only read from `config.ini` (no tray editor; resets write built-ins), so a list
+/// differing from built-in is either an app-written older list or a hand edit. Entry-set matching
+/// rewrites the former and leaves any added/removed/respelled entry untouched. Trade-off: a user
+/// who manually trims a list to exactly an older snapshot gets the removed entry back.
 ///
-/// The rows it walks are the ones marked repaired, and the history it reads them against is the
-/// `before` of each — which is why the two are one struct rather than two tables: a list this app
-/// changed and a list the repair walks are the same fact about the same list.
+/// GOTCHA: idempotent — an already-canonical list is not rewritten, avoiding mtime churn that
+/// `src/main.rs::watch_the_configuration` would reload as an edit.
 pub(crate) fn repair_older_lists(ini: &mut Ini) -> bool {
     let mut repaired = false;
 
@@ -495,9 +489,8 @@ pub(crate) fn repair_older_lists(ini: &mut Ini) -> bool {
                 .iter()
                 .any(|older| same_entries(&held, &list.entries.sanitize(older)));
 
-        // A list that already agrees with the built-in one, entry for entry and in order, is left
-        // alone rather than written out again: a write moves the mtime, and the watcher would read
-        // the file back for a change that was not one.
+        // GOTCHA: skip already-canonical lists so no mtime change wakes the config watcher
+        // (`src/main.rs::watch_the_configuration`).
         if written_by_the_app && held != canonical {
             ini.set(list.section, list.key, Some(canonical.join(",")));
             repaired = true;

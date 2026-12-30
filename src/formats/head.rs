@@ -1,16 +1,14 @@
-//! The head of a file: what its own first bytes say.
+//! File-head cache: what a file's first bytes say, independent of its name or config.
 //!
-//! Read once, for every question about the front of a file. The content tables ask what
-//! kind a file is, the readers ask which of them is asked about it, and the layout asks
-//! whether what it holds moves — and all three are answered from one read of one window,
-//! held under the file's name and version, rather than each opening the file for itself.
+//! One read per file/version (`Key` = path + mtime + len), shared by content tables
+//! (`src/formats/content_type/probe.rs::Probe::read`), picture reader selection
+//! (`src/formats/native_formats.rs::picture_job`) and animated scaling
+//! (`src/ui/preview_window/preview_scale.rs::image_is_animated`).
 //!
-//! The window is read to the front of a file first, and only read further when that front
-//! settles nothing: the picture families all declare themselves in the first bytes, so a
-//! hover onto one costs sixteen bytes of it, and a file whose own form says nothing is the
-//! file the whole window was always read for. What the front says is kept as facts —
-//! nothing here depends on the configuration — so a list edited between hovers is a list
-//! the next hover is decided by.
+//! ORDER: read a short front (`SHORT_BYTES` = 16) first; if `facts` settles the front
+//! (`front`/`nature`), the head stays short and complete only on EOF; otherwise read on to
+//! `PROBE_BYTES` (4096). `full` upgrades a held short head. Head facts depend on bytes only,
+//! never on configuration, so list edits apply on the next hover.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -23,34 +21,36 @@ use once_cell::sync::Lazy;
 
 use crate::readers::jxl_image;
 
-/// How much of a file is read before it is decided whether the rest of it is wanted:
-/// enough for every signature written at the very start of a file, which is where the
-/// picture families are. RIFF's form type — `WEBP` against `AVI` — is why it is sixteen
-/// and not eight.
+/// Short front window (16 bytes): covers start-of-file signatures and picture families.
+/// 16 covers the RIFF form type at 8..12 (`WEBP` vs `AVI`), the 16-byte `ftyp` header
+/// (major brand/minor version) and GIF's 13-byte header; `of` reads only this much unless
+/// the front settles nothing.
 const SHORT_BYTES: usize = 16;
 
-/// How far a file is read where its front settles nothing, and the window every table is
-/// asked about. Nothing further is ever read: every signature this app knows is in the
-/// head of a file, and a hover onto a video costs this and not the video.
+/// Full head window kept for content tables (4096 bytes). Read when a short front settles
+/// nothing or `full` is asked. Nothing past this is kept in `Head::bytes`; picture-header
+/// walks in `facts` may seek/read further for structural headers (never pixel data).
 pub(crate) const PROBE_BYTES: usize = 4096;
 
-/// How many heads are held. What it bounds is a pointer dragged across a large folder.
+/// Capacity of `HEADS` (`crate::cache::BoundedCache`, LRU eviction); bounds memory for a
+/// pointer dragged across a large folder.
 const HEADS_MAX_ENTRIES: usize = 512;
 
-/// A file being walked by one of the chunk walks below.
+/// `BufReader<&mut File>` used by the picture/chunk walks; seeks/reads length-prefixed records.
 type Reader<'a> = BufReader<&'a mut File>;
 
-/// What a file's own head says about the picture in it, where its name cannot say.
+/// What a file's head says about the picture in it, independent of the file name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct PictureNature {
     pub(crate) form: PictureForm,
-    /// Whether what the file holds is a sequence in time, which is what the animated scale
-    /// is for — as against a picture that merely has more than one page in it.
+    /// Whether the file is a sequence in time (`Plays` families or `Unplayable` MNG), not
+    /// just a multi-page still (`Paged`); `src/ui/preview_window/preview_scale.rs::image_is_animated`
+    /// uses it.
     pub(crate) moves: bool,
-    /// Whether the container is one a camera raw is written in. Which names a raw answers
-    /// with, and so which reader is asked about it, is a question the byte tables answer
-    /// rather than this one (see `content_type::classify`), so a front of that kind is a
-    /// front that settles nothing on its own.
+    /// True for a TIFF front (camera raws are TIFF). Which raw reader is asked is decided by
+    /// byte tables/name, not here: `src/formats/content_type/probe.rs::read` skips the front
+    /// fast path when this is set and `src/formats/content_type/probe.rs::classify` applies
+    /// `src/formats/content_type/matchers.rs::names_the_container_of_a_raw`.
     pub(crate) container_of_a_raw: bool,
 }
 
@@ -59,30 +59,31 @@ pub(crate) struct PictureNature {
 pub(crate) enum PictureForm {
     /// One frame, or a container with one picture in it.
     Still,
-    /// A sequence this app plays: the animated reader for the family is asked first.
+    /// A sequence this app plays; `src/formats/native_formats.rs::picture_job` maps the
+    /// family to its `Animated*` reader.
     Plays(PictureFamily),
-    /// A sequence this app has no reader for: what is drawn is its first frame.
+    /// A sequence with no in-app reader (MNG): drawn as its first frame by the default
+    /// `[magick]` engine (`-delete 1--1`, `src/engines/imagemagick_render.rs`).
     Unplayable,
-    /// More than one page or size in a container that is otherwise still: the first one is
-    /// the picture, and the pages after it are not a thing that moves.
+    /// Multiple pages/sizes in an otherwise still container (multi-IFD TIFF, multi-image
+    /// ICO/CUR): the first is the picture; `moves` is false.
     Paged,
 }
 
-/// The animated families this app reads itself.
+/// The animated families `PictureForm::Plays` can name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PictureFamily {
     Gif,
     Webp,
     Apng,
-    /// An AVIF or HEIF image sequence — the ISO base media family, played through the media
-    /// engine Windows has rather than by a decoder of this app's own, since HEVC and AV1
-    /// have no other one here (see `heif_sequence`).
+    /// HEIF/AVIF sequence (ISO base media, `avis`/`msf1` brands), played through Windows
+    /// Media Foundation in `src/readers/heif_sequence.rs` (no in-app HEVC/AV1 decoder).
     Heif,
-    /// An animated JPEG XL, which the `jxl-oxide` decoder reads (see `jxl_image`).
+    /// Animated JPEG XL, decoded by `jxl-oxide` (see `src/readers/jxl_image.rs`).
     Jxl,
 }
 
-/// The head of one file: what was read of it, and what that says.
+/// Cached head of one file: bytes kept plus front/nature facts.
 pub(crate) struct Head {
     bytes: Vec<u8>,
     complete: bool,
@@ -91,32 +92,29 @@ pub(crate) struct Head {
 }
 
 impl Head {
-    /// The window the content tables are asked about.
+    /// Bytes kept for content tables (`<= PROBE_BYTES`; a settled short front may be 16).
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// Whether what is held is the whole window a table is asked about, rather than the front
-    /// of a file. A front that settled the question is held as the front it is — the rest of
-    /// the window is read only when something asks for it (see `full`).
+    /// CONTRACT: true once `bytes` covers the full `PROBE_BYTES` window or EOF; false for a
+    /// settled short front that `full`/`full_with_facts` can upgrade.
     pub(crate) fn complete(&self) -> bool {
         self.complete
     }
 
-    /// The names the front answers with, where the form the file is in says what it is
-    /// without the signature tables.
+    /// Names the front settled without signature tables (picture families, `tif`, ...).
     pub(crate) fn front(&self) -> Option<&'static [&'static str]> {
         self.front
     }
 
-    /// What the front says about the picture in the file, where the file is one.
+    /// Picture nature when the front is a recognized picture family.
     pub(crate) fn nature(&self) -> Option<PictureNature> {
         self.nature
     }
 }
 
-/// The file and the version of it a head was read from. A file saved again is a file whose
-/// head is read again rather than held to what it was.
+/// Cache key for a head: path + mtime + length; a re-saved or replaced file misses.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
     path: PathBuf,
@@ -134,21 +132,21 @@ impl Key {
         }
     }
 
-    /// The three things the key stands for, for a cache that writes them into its entry as the
-    /// stamp it was written for rather than hashing them into a name and keeping nothing else.
+    /// The key tuple `(path, modified, len)`.
+    /// XREF: `src/readers/audio_track/disk.rs::entry_path` hashes it into the entry file name
+    /// and `encode` stores it as the matching stamp; `src/ui/preview_window/pin_info.rs` reads
+    /// `.1` for the modified time.
     pub(crate) fn stamp(&self) -> (&Path, Option<SystemTime>, u64) {
         (&self.path, self.modified, self.len)
     }
 }
 
-/// What one reading of a file's directory entry settles: that it is there, what version it is
-/// at, whether it is a file, and whether its content is on this machine.
-///
-/// A hover asks a file all of those — is it there, may its content be read, is it one of this
-/// app's kinds, is it a file — and every one of them used to be its own question for the
-/// volume: five or six reads of the same directory entry, on the thread that draws the hover,
-/// for a file whose answers are all in the one entry. What is read here is read once and
-/// handed to the questions that follow (see `explorer_hook::normalize_media_path`).
+/// One `std::fs::metadata` read per hover: `key` (version), `attributes` (cloud recall
+/// flags), `is_file`, `len`.
+/// WHY: `src/shell/explorer_hook/locations.rs::normalize_media_path` reads the entry once and
+/// hands `Facts` to `is_media_file_with_facts` -> `content_type::of_with_facts` ->
+/// `head::of_with_facts`/`full_with_facts`, avoiding repeated metadata reads on the hover
+/// thread.
 pub(crate) struct Facts {
     key: Key,
     attributes: u32,
@@ -156,7 +154,7 @@ pub(crate) struct Facts {
 }
 
 impl Facts {
-    /// Read the file's own entry, or `None` where there is nothing there to read.
+    /// Read the directory entry; `None` if `std::fs::metadata` fails.
     pub(crate) fn read(path: &Path) -> Option<Self> {
         let metadata = std::fs::metadata(path).ok()?;
 
@@ -173,7 +171,7 @@ impl Facts {
         &self.key
     }
 
-    /// Whether reading the file would have to fetch its content first (see `cloud_files`).
+    /// Whether reading would trigger a cloud download (`src/shell/cloud_files.rs::is_remote`).
     pub(crate) fn needs_download(&self) -> bool {
         crate::shell::cloud_files::is_remote(self.attributes)
     }
@@ -183,38 +181,34 @@ impl Facts {
         self.is_file
     }
 
-    /// How long the file was when its entry was read, which is what a format whose signature is
-    /// its own length is held to (see `model_formats`).
+    /// File length from the entry read; passed to `src/formats/model_formats.rs` matchers that need it.
     pub(crate) fn len(&self) -> u64 {
         self.key.len
     }
 }
 
-/// The head of the file at `path`, read to the front of it and no further where the front
-/// settles the question.
+/// Head of `path`, short front first; reads to `PROBE_BYTES` only if the front settles nothing.
 pub(crate) fn of(path: &Path) -> Option<Arc<Head>> {
     held_or_read(path, false, None)
 }
 
-/// The same for a caller that has already read the file's own entry, so that the version and
-/// the question of whether its content is here are not asked of the volume again (see
-/// `Facts`).
+/// `of` using an already-read `Facts` (no second metadata read; remote check from attributes).
 pub(crate) fn of_with_facts(path: &Path, facts: &Facts) -> Option<Arc<Head>> {
     held_or_read(path, false, Some(facts))
 }
 
-/// The head of the file at `path`, read to the whole window the tables are asked about.
+/// Head of `path` with the full `PROBE_BYTES` window; upgrades an incomplete held head.
 pub(crate) fn full(path: &Path) -> Option<Arc<Head>> {
     held_or_read(path, true, None)
 }
 
-/// The same for a caller that has already read the file's own entry (see `Facts`).
+/// `full` using an already-read `Facts`.
 pub(crate) fn full_with_facts(path: &Path, facts: &Facts) -> Option<Arc<Head>> {
     held_or_read(path, true, Some(facts))
 }
 
-/// The head of a file, from the heads already read where one is held and from the file itself
-/// where none is.
+/// Cache lookup (`HEADS` by `Key`) then `read`. A held head is returned unless `whole` is true
+/// and it is incomplete; `whole` re-reads from the file and replaces the entry.
 fn held_or_read(path: &Path, whole: bool, facts: Option<&Facts>) -> Option<Arc<Head>> {
     let key = facts.map_or_else(|| key(path), |facts| facts.key().clone());
 
@@ -233,13 +227,13 @@ fn held_or_read(path: &Path, whole: bool, facts: Option<&Facts>) -> Option<Arc<H
     Some(keep(key, head))
 }
 
-/// What the head of a picture says about it, where the file's own form is one this module
-/// reads. Nothing is decoded, and nothing past the head is read.
+/// Picture nature from `of(path)`; `None` if the head is unreadable or names no picture family.
+/// No pixels decoded; picture-header walks may seek past the head window (see `facts`).
 pub(crate) fn picture_nature(path: &Path) -> Option<PictureNature> {
     of(path).and_then(|head| head.nature)
 }
 
-/// The key a file's head is held under, read from the file's own entry.
+/// Key from one `std::fs::metadata`; missing/unreadable file -> `Key { path, modified: None, len: 0 }`.
 pub(crate) fn key(path: &Path) -> Key {
     std::fs::metadata(path)
         .map(|metadata| Key::of_metadata(path, &metadata))
@@ -257,8 +251,8 @@ fn held(key: &Key) -> Option<Arc<Head>> {
     HEADS.lock().ok()?.get(key).map(Arc::clone)
 }
 
-/// Give the held heads back, which is what the away timer asks for (see `app::away_flush`): a head
-/// is read off the file again on its next hover.
+/// Clear `HEADS` on the away flush (`src/app/away_flush.rs::flush_the_caches`); the next hover
+/// re-reads from the file.
 pub(crate) fn clear_heads() {
     if let Ok(mut heads) = HEADS.lock() {
         heads.clear();
@@ -274,8 +268,8 @@ fn keep(key: Key, head: Arc<Head>) -> Arc<Head> {
 }
 
 fn read(path: &Path, whole: bool, remote: bool) -> Option<Head> {
-    // A file whose content is not on this machine is not opened: reading its front is what
-    // would bring it down. What it is called is the whole of what is known about it.
+    // Remote/cloud-placeholder content is never opened: reading would start a download.
+    // Caller falls back to name-only classification (`of` returns None).
     if remote {
         return None;
     }
@@ -290,11 +284,9 @@ fn read(path: &Path, whole: bool, remote: bool) -> Option<Head> {
 
     let (front, nature) = facts(path, &mut file, &bytes);
 
-    // A front whose form this module knows is the whole answer — what it says does not change
-    // for the rest of the window being read — so nothing more of it is read. It is still held
-    // as the front it is: the tables are asked about the whole window and the rest is read when
-    // something asks for them (see `full`). A front that says nothing is a file whose signature
-    // may be further in, which is what the rest of the window is for.
+    // A settled front (front or nature Some) is the whole answer from bytes; keep it short
+    // and incomplete unless `whole`/EOF. An unsettled front reads the rest of the window here
+    // so signatures later in the file are seen. `full` upgrades a short settled head on demand.
     let settled = front.is_some() || nature.is_some();
     let mut complete = whole || bytes.len() < front_bytes;
     if !whole && !settled && !complete {
@@ -315,12 +307,10 @@ fn read(path: &Path, whole: bool, remote: bool) -> Option<Head> {
     })
 }
 
-/// What the front of a file says: the names its own form answers with, and — where it is a
-/// picture — the form the picture is in.
-///
-/// The walks that some of these need go past the front and are given the whole file for it
-/// (a PNG's `acTL` may sit behind an ancillary chunk of any size), but they are walks by
-/// length and not reads: no pixels are decoded to answer any of this.
+/// What the front says: front names (picture families, `tif`, ...) and picture nature.
+/// Walks may read past the front (PNG `acTL` behind any ancillary chunk, GIF blocks, WebP
+/// chunks, ftyp brands, TIFF IFD chain, JXL header via `jxl_image::is_animated`), but
+/// walk length-prefixed headers only; no pixels are decoded.
 fn facts(
     path: &Path,
     file: &mut File,
@@ -361,31 +351,23 @@ fn facts(
         return (Some(&["webp"]), Some(nature(form, animated, false)));
     }
 
-    // The ISO base media family, where the brand at the front of the file is what says
-    // whether it is one picture or a sequence of them. A brand this module does not know
-    // is a front that settles nothing, which is what leaves a `.mov` to the tables.
+    // ISO base media (`ftyp`): brand list decides still vs sequence. Unknown brands return
+    // `(None, None)` so `.mov` falls through to the tables.
     //
-    // The brand that settles it is the *major* one at the front only most of the time: an
-    // encoder is free to name a compatible brand behind a still major brand, and `avis`
-    // behind `avif` is the ordinary way an animated AVIF is written. So the whole
-    // compatible list is read, and the first brand of either kind that is recognised is
-    // the one that decides.
+    // The major brand is not enough: encoders may put `avis` behind a still `avif` major
+    // brand (ordinary animated AVIF). Read all compatible brands up to `FTYP_BRANDS_MAX`.
     if front.len() >= 12 && &front[4..8] == b"ftyp" {
-        // The compatible brands are past the sixteen bytes the front window holds, so this
-        // is a walk of the file and not a read of what is already in hand — the same
-        // shape as `webp_is_animated`, and for the same reason: a box of any size may sit
-        // in front of the thing being asked about.
+        // Compatible brands lie after the 16-byte ftyp header; `ftyp_brands` seeks to offset 16
+        // and reads them from the file (not from `front`), bounded by the declared box size and
+        // `FTYP_BRANDS_MAX`. Same header-walk shape as `webp_is_animated`; no pixel data.
         let brands = ftyp_brands(&mut BufReader::new(&mut *file), front);
 
-        // What makes a sequence a sequence is a *sequence* brand, and only that. `mif1` is
-        // not one: it is the generic HEIF image brand, and an ordinary single-image HEIC
-        // is commonly written with it in front. Treating it as a sequence would give every
-        // camera photo the animated scale and a pointless attempt to open it as one.
+        // Sequence iff any brand is `avis` or `msf1`; `mif1` is the generic HEIF image brand
+        // (common on single-image HEIC) and must not trigger sequence handling.
         //
-        // `av01` is likewise a codec brand, not a container brand. It is read only where it
-        // is the *major* brand, which is the one position that says what the file is rather
-        // than what it was made with: as a compatible brand it appears behind `heic` on
-        // files that are HEIC and nothing else, and answering those as AVIF renames them.
+        // `av01` is a codec brand, not a container brand: treat it as AVIF only in the major
+        // slot. As a compatible brand it sits behind `heic` on HEIC files; calling those AVIF
+        // renames them.
         let major = brands.first().copied().unwrap_or([0; 4]);
         let is_sequence = brands
             .iter()
@@ -396,9 +378,9 @@ fn facts(
                 .any(|brand| matches!(&brand[..], b"avis" | b"avif" | b"msf1"));
 
         if is_sequence {
-            // A sequence in time: an AVIF sequence is named `avis`, and the sequence form
-            // of HEIF is `msf1`. An AVIF one answers as `avif`; a HEIF one is named after
-            // what it codes with, or `heic`.
+            // Sequence: `avis` is AVIF sequence, `msf1` is HEIF sequence. Name `avif` when
+            // `is_avif` (major `av01` or an AVIF-sequence brand), else `heic`; form is
+            // `Plays(Heif)` with `moves = true`.
             let names: &'static [&'static str] = if is_avif { &["avif"] } else { &["heic"] };
 
             return (
@@ -436,18 +418,13 @@ fn facts(
         return (None, None);
     }
 
-    // A JPEG XL arrives in two forms, and both are common: a naked codestream, which opens
-    // with the two signature bytes, and a container, which wraps one in a box. The
-    // container is the easy half — a fourcc walk finds the codestream behind `jxlc` — but
-    // the question this is asked is not where the pixels are but whether the file is a
-    // sequence in time, and that is a flag in the codestream's own image header, behind the
-    // box. So the second question is put to a decoder rather than walked.
+    // JPEG XL has two front forms: naked codestream (`FF 0A`) or container box `JXL `.
+    // Whether it is a sequence lives in the codestream image header (behind container boxes),
+    // not in a byte pattern; `src/readers/jxl_image.rs::is_animated` parses that header via `jxl-oxide`.
     //
-    // The first is the signature, and it is asked first and of the bytes already in hand,
-    // because this arm is reached by every file whose front settled nothing above — which
-    // is a great many files that are not JPEG XL at all. Opening one of those to read a
-    // header it does not have would put a header parse on this app's hover path for a
-    // format it almost never has.
+    // Signature check (`src/readers/jxl_image.rs::begins_like_jxl`) runs first on bytes in hand:
+    // this arm sees every file the arms above did not settle, so opening each one would put
+    // a header parse on the hover path for a format rarely present.
     if jxl_image::begins_like_jxl(front) {
         if jxl_image::is_animated(path) {
             return (
@@ -462,9 +439,12 @@ fn facts(
         );
     }
 
-    // A TIFF is the one still container a camera raw is written in — a `.dng`, a `.cr2`, a
-    // `.nef` are TIFFs — so its front is a front that settles nothing: whether it is a
-    // picture or a raw behind a picture's name is the tables' question.
+    // TIFF (`II*\0` / `MM\0*`): the container camera raws (`.dng`, `.cr2`, `.nef`, ...) use.
+    // Returns `["tif"]` with `container_of_a_raw = true`;
+    // `src/formats/content_type/probe.rs::read` skips the front fast path for it and the byte
+    // tables/name settle raw vs picture (`probe.rs::classify`,
+    // `src/formats/content_type/matchers.rs::names_the_container_of_a_raw`). Multi-IFD TIFF
+    // is `Paged`, otherwise `Still`.
     if front.starts_with(b"II*\0") || front.starts_with(b"MM\0*") {
         let paged =
             tiff_holds_more_than_one_page(&mut BufReader::new(&mut *file), front[0] == b'I');
@@ -477,8 +457,8 @@ fn facts(
         return (Some(&["tif"]), Some(nature(form, false, true)));
     }
 
-    // An icon or a cursor: the count of images it holds is in its own header, and more than
-    // one of them is a set of sizes rather than a thing that moves.
+    // ICO (`00 00 01 00`) or CUR (`00 00 02 00`): image count is LE u16 at offset 4; count > 1
+    // is `Paged` (sizes, not animation).
     if front.len() >= 6
         && (front[..4] == [0x00, 0x00, 0x01, 0x00] || front[..4] == [0x00, 0x00, 0x02, 0x00])
     {
@@ -495,26 +475,24 @@ fn facts(
     }
 
     let names: &'static [&'static str] = if front.starts_with(&[0xFF, 0xD8]) {
-        // A JPEG, and whether it is one picture or the two of a stereo pair is written in
-        // an `APP2` segment that a segment of any size may sit in front of; what is read
-        // of it is its first frame, the same as before (see `TODO.md`).
+        // JPEG: stereo/multi-picture pair (`APP2`) is not counted; first frame only (see `TODO.md`).
         &["jpg"]
     } else if front.starts_with(&[0x8A, b'M', b'N', b'G']) {
-        // A multiple-image PNG: an animation, and one this app has no reader for — it is
-        // the engine that draws one, and it draws its first frame.
+        // MNG: multiple-image PNG animation; no in-app reader (`Unplayable`, moves=true), so
+        // the default `[magick]` engine draws its first frame.
         return (
             Some(&["mng"]),
             Some(nature(PictureForm::Unplayable, true, false)),
         );
     } else if front.starts_with(b"DDS ") {
-        // Whether the surfaces behind the first one are a mip chain, a cube map or a
-        // volume is in the header's own flags; what is drawn is the first surface.
+        // DDS: header flags may declare mip chain/cubemap/volume; drawn as first surface
+        // (`src/readers/dds_image.rs` reads one level/face).
         &["dds"]
     } else if front.starts_with(b"SIMPLE  =") {
-        // A FITS, whose header records say how many axes it has beyond the picture's two.
+        // FITS: header records declare extra axes beyond the picture's two; drawn Still.
         &["fits"]
     } else if front.starts_with(b"gimp xcf ") {
-        // An XCF, whose layers are its own structure and not pages.
+        // XCF: layers are internal structure, not pages; drawn Still.
         &["xcf"]
     } else {
         return (None, None);
@@ -523,44 +501,32 @@ fn facts(
     (Some(names), Some(nature(PictureForm::Still, false, false)))
 }
 
-/// How many brands an ISO base media file is asked for: the major one and three compatible
-/// ones behind it. Past any real file's list, and the bound that keeps a file claiming a
-/// very large `ftyp` box from being walked end to end to answer a question its first two
-/// entries answer (see `ftyp_brands`).
+/// Maximum brands read by `ftyp_brands`: major + 3 compatible. Bounds work for a file whose
+/// declared `ftyp` box is huge (the declared size is untrusted); 4 is past any real brand list.
 const FTYP_BRANDS_MAX: usize = 4;
 
-/// The brands an ISO base media file declares: the major one first, then every compatible
-/// one behind it, up to a handful.
+/// Major-brand-first list of an ISO base media `ftyp` box: major brand + up to
+/// `FTYP_BRANDS_MAX - 1` compatible brands.
 ///
-/// The compatible list is the reason this is not simply a read of the bytes at the front.
-/// An `ftyp` box is a size, the fourcc `ftyp`, the major brand, a minor version, and then a
-/// run of further brands the file says it is also readable as — and an animated AVIF is
-/// commonly written with `avif` in front and `avis` in that run. Reading only the first
-/// brand is what made an animated AVIF look like a still one.
+/// CONTRACT: returns empty unless `front.len() >= 16` and `front[4..8] == "ftyp"`; otherwise
+/// pushes major `front[8..12]`. Reads compatible brands from the file at offset 16 while
+/// `at + 4 <= declared` (BE u32 at `front[0..4]`), stopping at EOF; `declared <= 16` yields
+/// only the major brand. Bounded by `FTYP_BRANDS_MAX` because the declared size is the file's
+/// own untrusted claim.
 ///
-/// The list is past the front window, so it is read out of the file: this is a walk by
-/// length, and no pixels are decoded to answer any of it.
-///
-/// A handful is all that is read, and the bound is what keeps that a cheap question. The
-/// size the box declares is the file's own claim, and a file that claims a gigabyte of
-/// brands and then has a gigabyte behind it would otherwise be walked four bytes at a
-/// time to answer a question its first two entries answer. Four is past any real file's
-/// list and well inside what a hover may spend.
-///
-/// A box that claims no room for anything has no compatible brands in it, which is a still
-/// file of the ordinary shape. A file that has run out before the end of its own declared
-/// box yields the brands it did declare.
+/// WHY: compatible brands are past the 16-byte short front; an animated AVIF is commonly
+/// `avif` major with `avis` in the compatible list, and reading only the major brand missed the
+/// sequence. Byte-table walk only; no pixels decoded.
 fn ftyp_brands(reader: &mut Reader<'_>, front: &[u8]) -> Vec<[u8; 4]> {
     let mut brands = Vec::new();
     if front.len() < 16 || &front[4..8] != b"ftyp" {
         return brands;
     }
 
-    // The major brand, which is in the front window and is where every file that names one
-    // at all names it.
+    // Major brand is at front[8..12] (requires the 16-byte front from the guard above).
     brands.push([front[8], front[9], front[10], front[11]]);
 
-    // The size the box declares, as the end of the brand list.
+    // Declared box size (BE u32) bounds the compatible-brand walk.
     let declared = u32::from_be_bytes([front[0], front[1], front[2], front[3]]) as i64;
     if declared <= 16 {
         return brands;
@@ -592,11 +558,11 @@ const fn nature(form: PictureForm, moves: bool, container_of_a_raw: bool) -> Pic
     }
 }
 
-/// Whether a PNG holds an animation control chunk before its image data.
+/// Whether a PNG has an `acTL` chunk before `IDAT`/`IEND` (APNG).
 ///
-/// An APNG is an ordinary PNG plus an `acTL` chunk ahead of its first `IDAT`, and the
-/// animation chunks are defined to precede the image data — so the chunk list is walked,
-/// and the walk stops where the pixels start. Nothing is decoded.
+/// APNG is a PNG plus `acTL` ahead of image data; walks chunk headers from offset 8, skips
+/// `length + 4` (body + CRC) per chunk, stops at `acTL` (true), `IDAT`/`IEND` (false) or EOF.
+/// Nothing decoded; CRCs not checked.
 fn png_is_animated(reader: &mut Reader<'_>) -> bool {
     if reader.seek(SeekFrom::Start(8)).is_err() {
         return false;
@@ -622,28 +588,26 @@ fn png_is_animated(reader: &mut Reader<'_>) -> bool {
     false
 }
 
-/// Whether a GIF holds more than its first frame, which is the whole of what makes one an
-/// animation rather than a picture: the frames are the file's own blocks, and whether there
-/// is a second one is a thing its structure says.
+/// Whether a GIF contains a second image block (`0x2C`), i.e. is an animation.
 ///
-/// Nothing is decoded: the blocks are walked by their own lengths — an extension's
-/// sub-blocks are stepped over the same way, since they carry lengths too — so what this
-/// costs is a few seeks and no pixels.
+/// Walks structural blocks by their length fields: 13-byte header, optional global colour
+/// table, then `0x2C` frame (9-byte descriptor, optional local table, LZW code-size byte,
+/// length-prefixed sub-blocks), `0x21` extension (label byte + sub-blocks), `0x3B` trailer.
+/// Nothing decoded; no pixels read.
 fn gif_is_animated(reader: &mut Reader<'_>) -> bool {
     if reader.seek(SeekFrom::Start(0)).is_err() {
         return false;
     }
 
-    // The signature and the logical screen descriptor: `GIF87a` or `GIF89a`, then seven
-    // bytes of screen size, colour table and background.
+    // 13-byte header: 6-byte signature (`GIF87a`/`GIF89a`) + 7-byte logical screen descriptor
+    // (width/height, packed flags at [10], background, aspect).
     let mut header = [0u8; 13];
     if reader.read_exact(&mut header).is_err() || &header[..3] != b"GIF" {
         return false;
     }
 
-    // A global colour table follows the descriptor, and the frame blocks after it: `0x2C`
-    // opens one and carries its own bounds and local table, `0x21` opens an extension whose
-    // sub-blocks carry lengths, and `0x3B` ends the file.
+    // Global colour table (if header[10] flag 0x80) precedes the block stream: `0x2C` frame
+    // (bounds + optional local table), `0x21` extension (label + sub-blocks), `0x3B` end.
     if header[10] & 0x80 != 0 {
         let table_bytes = 3 * (1u64 << ((header[10] & 0x07) + 1));
         if reader.seek(SeekFrom::Current(table_bytes as i64)).is_err() {
@@ -662,8 +626,8 @@ fn gif_is_animated(reader: &mut Reader<'_>) -> bool {
                     return true;
                 }
 
-                // The frame's bounds and flags: the local colour table, where it has one,
-                // sits between the flags and the frame's pixels.
+                // 9-byte image descriptor: bounds + packed flags at [8]; optional local
+                // colour table precedes the LZW data.
                 let mut descriptor = [0u8; 9];
                 if reader.read_exact(&mut descriptor).is_err() {
                     return false;
@@ -687,7 +651,7 @@ fn gif_is_animated(reader: &mut Reader<'_>) -> bool {
                 }
             }
             0x3B => return false,
-            // Anything else is not where the next block can be, so the walk is over.
+            // Anything else is not a valid block start; stop walking.
             _ => return false,
         }
     }
@@ -695,9 +659,8 @@ fn gif_is_animated(reader: &mut Reader<'_>) -> bool {
     false
 }
 
-/// Step a GIF reader over one run of sub-blocks: a length byte per block, ending at a
-/// zero-length one. The pixels and the extensions a specimen of either is skipped by are
-/// both held this way, so the one walk serves both.
+/// Skip one GIF sub-block run: length byte per block, ending at length 0.
+/// Shared by image-data and extension blocks; seeks over bodies, false on EOF/seek error.
 fn skip_gif_sub_blocks(reader: &mut Reader<'_>) -> bool {
     let mut length = [0u8; 1];
     loop {
@@ -713,13 +676,11 @@ fn skip_gif_sub_blocks(reader: &mut Reader<'_>) -> bool {
     }
 }
 
-/// Whether a WebP holds an animation, which its container says: an extended WebP that
-/// animates carries an `ANIM` chunk, and its frames are `ANMF` chunks after it.
+/// Whether a WebP carries an `ANIM` chunk (animated extended WebP; frames are `ANMF`).
 ///
-/// The chunks are walked by their own lengths for the same reason the GIF's blocks are:
-/// what is asked is what the file holds, and nothing has to be decoded to answer it. A
-/// plain `VP8 ` or `VP8L` WebP has no chunk list at all — its picture data is the chunk
-/// itself — so the walk stops where the picture starts.
+/// Walks RIFF chunks from offset 12 by 8-byte headers + LE u32 length, padded to even; returns
+/// true on `ANIM`, false on `VP8 `/`VP8L` (plain picture data, no animation), EOF or seek error.
+/// Nothing decoded.
 fn webp_is_animated(reader: &mut Reader<'_>) -> bool {
     if reader.seek(SeekFrom::Start(0)).is_err() {
         return false;
@@ -739,9 +700,8 @@ fn webp_is_animated(reader: &mut Reader<'_>) -> bool {
             return true;
         }
 
-        // The picture data is the end of anything worth walking: an extended WebP that
-        // animates names its animation ahead of its frames, and a plain one is nothing but
-        // the picture.
+        // `VP8 `/`VP8L` picture data ends the walk: an animated WebP declares `ANIM` before its
+        // frames; a plain WebP is only the picture chunk.
         if &chunk[..4] == b"VP8 " || &chunk[..4] == b"VP8L" {
             return false;
         }
@@ -755,9 +715,11 @@ fn webp_is_animated(reader: &mut Reader<'_>) -> bool {
     false
 }
 
-/// Whether a TIFF's first image directory points at another one, which is what a second
-/// page of one is. The directory is read for its own entry count and the four bytes after
-/// its entries, and nothing of the pictures inside it is read at all.
+/// Whether TIFF IFD0's next-IFD pointer is non-zero (multi-page TIFF).
+///
+/// `little_endian` selects LE (`II`) or BE (`MM`) field decoding. Reads IFD0 offset at 4,
+/// entry count at IFD0, then the 4-byte next-IFD offset at `ifd0 + 2 + entries * 12`. False
+/// on seek/read failure or zero offset; no image data read.
 fn tiff_holds_more_than_one_page(reader: &mut Reader<'_>, little_endian: bool) -> bool {
     let u16_of = |bytes: [u8; 2]| {
         if little_endian {

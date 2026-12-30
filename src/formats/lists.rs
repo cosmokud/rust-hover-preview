@@ -1,32 +1,24 @@
 //! Every extension list this app holds, and the one place a list is written down.
 //!
-//! Seventeen lists — sixteen kinds and the name list the text preview reads a dot file by —
-//! were seventeen files whose whole content was a `pub const` of comma-separated extensions and
-//! three lines that read the list back and handed the answer to a gate. Adding a kind meant
-//! writing that file, importing its default list into `config`, coercing its sanitiser to a
-//! `fn(&str) -> Vec<String>` so an array of the seventeen would typecheck at all, taking the list
-//! out of `AppConfig` and putting it back again for the two resets, and naming the field in the
-//! read that fills it from the file: six edits across three files, and the four of them that
-//! were not the list itself had nothing in them to fail when one was forgotten.
+//! One `List` row per list in [`LISTS`]: each kind list plus `NAMES` (the `[text] names` key a
+//! dot file such as `.gitignore` is matched by). A row carries the `config.ini` section/key,
+//! built-in entries and older shipped spellings (`built_ins`), the entry rule (`Entries`),
+//! whether `repair_older_lists` walks it, and the `AppConfig` field getter/setter. Everything
+//! that touches lists — `read_all`, `write_all`, `reset_built_in`, the settings-reset
+//! `held`/`put` pair, `repair_older_lists`, and the per-row `claims` lookup — iterates this
+//! table, so a new kind/list is a new row, not a new module.
 //!
-//! Two of the seventeen had to be read by a rule of their own — the archive list holds a dotted
-//! compound name, and the name list holds a file name rather than an extension — and each of
-//! those rules was written out as its own sanitiser rather than as a parameter, because the
-//! thirteen that were byte-identical were copied rather than shared, and a copy is a copy that
-//! can drift from the twelve beside it.
+//! WHY: the per-list modules this replaces each held a `pub const` plus its own copy of the
+//! read/sanitise/reset code; adding a kind meant ~six edits across three files with nothing to
+//! fail when one was missed. `archive` (dotted compounds like `tar.gz`) and `NAMES` (file names,
+//! not extensions) are distinct `Entries` rules rather than copy-pasted sanitisers for that
+//! reason.
 //!
-//! So the lists are rows here. A row says where the file writes the list, what it holds on the
-//! first run, what this app held of it before, what an entry of it may be, and which field of
-//! the configuration it is; everything that used to name those things one list at a time — the
-//! read out of a file, the write into one, the two resets, the repair that brings a file an older
-//! build wrote up to the list of now, and the lookup each list is asked through — walks this table
-//! instead, and a kind added to the app is a row added to it.
+//! Submodules: `sanitize` (entry rules), `built_ins` (shipped and historical lists),
+//! `list_store` (the `List` row, [`LISTS`], and the table-wide operations).
 //!
-//! The table is in three files below: `sanitize` for what an entry of a list may be,
-//! `built_ins` for the lists as this build ships them and the older ones it has shipped, and
-//! `list_store` for the row itself, the seventeen of them in [`LISTS`] and the four moves over
-//! them. What is left in this file is the way in — every name the rest of the tree reaches as
-//! `lists::` — and the two imports the tests beside it build their file with.
+//! GOTCHA: the `#[cfg(test)]` imports below (`AppConfig`, `Ini`) look unused from this file;
+//! `src/formats/lists/tests.rs` reaches them through `use super::*`.
 
 #[cfg(test)]
 use crate::config::config::AppConfig;
@@ -37,9 +29,9 @@ mod built_ins;
 mod list_store;
 mod sanitize;
 
-// The way in rather than a list of what the tree reaches: a list is read through its row and
-// never through the string it holds, so a good half of what follows is named by tests alone —
-// and a re-export nothing in a build reaches is an unused import to the lint that says so.
+// Public surface of the table: lists are read through their rows, never through raw strings, so
+// many names below are reached only by tests. `allow(unused_imports)` because a re-export no
+// build path reaches would otherwise trip the unused-import lint.
 #[allow(unused_imports)]
 pub use built_ins::{
     ARCHIVE_EXTENSIONS_BEFORE_THE_COMICS, CALIBRE_EXTENSIONS_BEFORE_THE_EBOOKS,

@@ -1,60 +1,60 @@
-//! Which files are previewed by a render engine rather than by a reader of this app's own.
+//! Files previewed by an external render engine rather than an in-app reader.
 //!
-//! LibreOffice imports a hundred-odd formats across four families — word processing,
-//! spreadsheets, presentations and drawings — through the Document Liberation Project's
-//! libraries and its own filters, and where it is installed this app asks it to draw one
-//! as a PDF (see `libreoffice_render`). What is listed here is which of those names this
-//! app hands over, and the list is deliberately narrower than the engine's reach:
+//! LibreOffice imports document formats (word processing, spreadsheets, presentations,
+//! drawings) via Document Liberation Project libraries/filters and converts a page to PDF (see
+//! `src/engines/libreoffice_render.rs`; Office documents can fall back to it or another render
+//! engine via `src/formats/office_formats.rs::page_engine`). `[libre]` is deliberately narrower
+//! than the engine's reach:
 //!
-//! * A name another kind already reads is not here. Pictures, drawings, videos, archives,
-//!   fonts, PDFs and the text lists are answered by this app's own readers, and asking an
-//!   office suite about a `.png` or a `.md` would be a launch that answers worse than what
-//!   is already there. The one exception is a document this app reads only the picture of:
-//!   `cdr` is listed both here and in the design list, because what this app reads of one
-//!   by itself is the thumbnail its program kept, and the engine draws the drawing.
-//! * A name whose file is text a person can read is not here either. `.txt`, `.csv`,
-//!   `.html`, `.rtf` and the rest of the text lists are shown by the text preview, which
-//!   reads and highlights them; what belongs to an engine is the document that is packed
-//!   or encrypted past reading — `.wpd`, `.wps`, `.abw`, `.doc` saved as one of those old
-//!   formats, and the spreadsheets and presentations of the same vintage.
+//! - No plain-text names (`.txt`, `.csv`, `.html`, `.rtf`, ...); those stay in `[text]` and are
+//!   read/highlighted by the text preview. Old/engine-only binary formats (`.wpd`, `.wps`,
+//!   `.abw`, `.sda`, ...) belong here; modern Office names live in `[office]` and route through
+//!   `office_formats` (`engine_page_kind` below handles the engine fallback).
+//! - No name another list claims, with two shared exceptions: `dxf` is also in `[f3d]` and the
+//!   body decides 3D vs 2D (`src/formats/model_formats/dxf.rs::is_3d`,
+//!   `src/formats/routing.rs::claim_libre` / `claim_models`); `dif` is also in `[ffmpeg]`, where
+//!   a DV signature in `src/formats/content_type/signatures.rs` wins as video, a text head goes
+//!   to `Libre` (`src/formats/content_type/matchers.rs::spreadsheet_or_dv_stream`), and other
+//!   binaries fall to list order (`video` before `libre`). `cdr` is `[libre]`-only (moved out of
+//!   `[design]`; the content
+//!   signature recognizes RIFF `CDR` and classifies it as `Libre`; old design-list configs
+//!   migrate via `src/formats/lists/built_ins.rs::DESIGN_EXTENSIONS_WITH_CDR`).
+//! - Only names an installed filter registry actually reads (no `.swf`, `.epub`, `.qxp`, ...;
+//!   see `src/formats/lists/built_ins.rs::DEFAULT_LIBRE_EXTENSIONS`).
 //!
-//! The list of names this answers for is a row of `crate::formats::lists` — the one table
-//! every kind's list is a row of, and the one place a list is written down, the built-in
-//! entries and the older lists this app shipped and then changed included.
+//! The list is a row of `crate::formats::lists` (`src/formats/lists/list_store.rs::LIBRE`);
+//! defaults and older shipped lists live in `src/formats/lists/built_ins.rs`.
 
 use crate::config::config::{OfficeEngine, PreviewType};
 use crate::formats::lists;
 use crate::CONFIG;
 use std::path::Path;
 
-/// Which kind a page the render engine draws for this file is shown under, or `None` for a
-/// file the engine is not asked about at all.
+/// Kind under which an engine-drawn page for `path` is shown: `Some(PreviewType::Libre)` for
+/// `[libre]` documents, `Some(PreviewType::Document)` for Office documents the engine draws,
+/// `None` when the render engine is not asked about the file.
 ///
-/// Two kinds of document have a page that is the engine's rather than a reader's or an
-/// application's. One is this list's own: the documents whose formats this app has no
-/// reader for, named here or recognized by their own bytes. The other is an Office document
-/// the engine is the one that draws — one whose own application is not installed, so there
-/// is no engine of its own to ask for a page, and one the tray has asked the engine for
-/// outright, so there is no other engine to ask. Either way the page is shown as the Office
-/// document the file is rather than as a document of the engine's kind, which is what
-/// `office_formats::page_engine` answers — the one place the choice and the machine are
-/// read together, so that both sides here answer the same way.
+/// CONTRACT: bytes-first classification (`content_type::of_reaching_config`):
+/// - `Content::Kind(Libre)` -> `Some(Libre)`; any other `Kind` or `Foreign` -> `None` (a picture
+///   under a document name is rejected).
+/// - `Content::Unknown` -> `[libre]` name list claims -> `Some(Libre)`; else
+///   `src/formats/office_formats.rs::page_engine(path)` decides: `Some(Document)` only when it
+///   returns a render engine (`LibreOffice`, `OnlyOffice`, `WordCraft`, `GridCraft`,
+///   `DeckCraft`), not `MicrosoftOffice`. `page_engine` combines the latched choice
+///   (`src/config/config/engines_in_effect.rs::office_engine_in_effect`) with machine
+///   availability. Office containers (OOXML zip, OLE) classify `Unknown`, so the name/list or
+///   `page_engine` decides them.
 ///
-/// The file's own bytes are asked first, as they are wherever a kind is settled: a picture
-/// left under a document's name is not a document for this engine. Every Office format is a
-/// container — a zip, an OLE compound file — and a container is not a kind here, so the
-/// content never names Office and the name is what settles one, below. What the answer is
-/// *not* is a gate: whether that kind may be shown is the caller's to ask
-/// (`PreviewType::enabled`), because the same question is asked of a preview that is already
-/// on screen when a switch is thrown.
+/// `[libre]` pages show as `Libre`; Office pages the engine draws show as `Document`, not
+/// `Libre` (`src/ui/preview_window/engine_render.rs::libre_render_is_due`).
+/// NOT a gate: callers still check `PreviewType::enabled` and engine availability; the same
+/// question is asked of a preview already on screen when a switch is thrown.
 pub fn engine_page_kind(path: &Path) -> Option<PreviewType> {
     use crate::formats::content_type::Content;
 
-    // What follows the question asks the machine rather than a list — the name's own row, and
-    // which of the two kinds the page belongs to — and takes its own answers. The question
-    // itself reads the file's entry before taking the lock, so the guard is not held across
-    // the read (see `content_type::of_reaching_config`), and this list comparison is in memory
-    // under a guard of its own.
+    // Bytes first: `of_reaching_config` snapshots `CONFIG` under a short lock, drops the guard,
+    // then probes the file (see `src/formats/content_type/probe.rs::of_reaching_config`); this
+    // later list check takes its own short `CONFIG` guard and compares in memory only.
     let content = crate::formats::content_type::of_reaching_config(path);
 
     match content {
@@ -70,10 +70,9 @@ pub fn engine_page_kind(path: &Path) -> Option<PreviewType> {
         return Some(PreviewType::Libre);
     }
 
-    // An Office document is the engine's only where the engine is the one that draws it: a
-    // page that has an application to draw it is that application's, and asking the engine for
-    // one as well would be a second rendering of the same document — the one thing this
-    // fallback is not for (see `office_formats::page_engine`).
+    // Office document is the engine's only where `page_engine` picks a render engine (not
+    // Microsoft Office's own application); avoids a second rendering under the app's page
+    // (see `src/formats/office_formats.rs::page_engine`).
     matches!(
         crate::formats::office_formats::page_engine(path),
         Some(
@@ -91,11 +90,10 @@ pub fn engine_page_kind(path: &Path) -> Option<PreviewType> {
 mod tests {
     use super::*;
 
-    /// What the list holds is what this app has no reader for: a picture, a drawing, a
-    /// font, a PDF and a text file are all answered elsewhere, and none of them is here.
-    /// `cdr` is the one name that is in two lists on purpose — this app reads the picture a
-    /// CorelDRAW file keeps, and the engine draws the drawing — and it is the reason the
-    /// rule is worth stating rather than assuming.
+    /// Default `[libre]` list contains no name claimed by the checked lists (image, vector,
+    /// office, video/ffmpeg, text, file names; candidates not claimed by any are skipped).
+    /// `cdr` is asserted present in `[libre]` only (old `DESIGN_EXTENSIONS_WITH_CDR` configs
+    /// migrate; see `src/formats/lists/built_ins.rs::DEFAULT_DESIGN_EXTENSIONS`).
     #[test]
     fn holds_no_name_another_kind_already_reads() {
         let config = crate::config::config::AppConfig::default();
@@ -145,8 +143,10 @@ mod tests {
         );
     }
 
-    /// And the names it does hold are the documents no other kind claims, from the engines
-    /// of the nineties to the open formats of today.
+    /// Default `[libre]` list holds the engine-only document names asserted here (old
+    /// word processors/spreadsheets/presentations, Visio, OpenDocument, ...). Exceptions to
+    /// "only list": `dxf` is shared with `[f3d]` (body decides) and `dif` with `[ffmpeg]`
+    /// (head guard decides); `cdr` is `[libre]`-only.
     #[test]
     fn holds_the_documents_no_reader_of_this_app_takes() {
         let config = crate::config::config::AppConfig::default();
@@ -184,11 +184,10 @@ mod tests {
         }
     }
 
-    /// And the names the engine has no filter of its own for are not handed to it: a name
-    /// like that is a launch that answers nothing, and one of them — a Flash file — is a
-    /// launch that does not end. Each of these was read out of an installed engine's own
-    /// filter registry, which is the only thing that settles what it answers for; the case
-    /// that made it worth checking is beside them.
+    /// Names no installed LibreOffice import filter declares are absent from `[libre]`; each
+    /// was read from an installed engine's filter registry (`share/registry/*.xcd`). `swf` is
+    /// the dangerous one: its filter chain spins a core without writing a page; `epub` is
+    /// export-only (see `src/formats/lists/built_ins.rs::DEFAULT_LIBRE_EXTENSIONS`).
     #[test]
     fn hands_over_no_name_the_engine_has_no_filter_for() {
         let config = crate::config::config::AppConfig::default();
@@ -228,10 +227,10 @@ mod tests {
         }
     }
 
-    /// A page the engine draws answers with the kind it is shown under, and the question is
-    /// asked of the file's own bytes before its name: a picture left under a document's name
-    /// is not a document for this engine, while a CorelDRAW drawing — one whose own container
-    /// says what it is, whatever it is called — is.
+    /// Bytes outrank name in `engine_page_kind`: a RIFF/CDR container under `.bin` (a name
+    /// `[f3d]` claims) -> `Some(Libre)`; an absent `drawing.cdr` -> `Unknown` content ->
+    /// `[libre]` name -> `Some(Libre)`; PNG bytes under `report.docx` -> `Kind(Images)` -> `None`.
+    /// GOTCHA: mutates process-wide `CONFIG.libre_extensions` to defaults without restoring.
     #[test]
     fn a_page_the_engine_draws_answers_with_the_kind_it_is_shown_under() {
         if let Ok(mut config) = crate::CONFIG.lock() {
@@ -243,8 +242,8 @@ mod tests {
         let folder = std::env::temp_dir().join("rust-hover-preview-engine-page-kind");
         std::fs::create_dir_all(&folder).expect("a test folder");
 
-        // A drawing in CorelDRAW's own RIFF container, under a name no list claims at all:
-        // what settles it is the file.
+        // CorelDRAW RIFF container under `.bin` (a name `[f3d]` claims): the signature in
+        // `src/formats/content_type/signatures.rs` names `cdr`, which claims `Libre` by content.
         let renamed = folder.join("drawing.bin");
         std::fs::write(&renamed, b"RIFF\x00\x00\x00\x00CDR6").expect("a written drawing");
         assert_eq!(
@@ -253,14 +252,14 @@ mod tests {
             "a CorelDRAW drawing is the engine's to draw, whatever it is called"
         );
 
-        // And under the name its own list holds, which is what a real one is.
+        // Under its own list's name (no file on disk): content `Unknown`, so `[libre]` claims it.
         assert_eq!(
             engine_page_kind(&folder.join("drawing.cdr")),
             Some(PreviewType::Libre),
             "a name of the engine's own list is its document too"
         );
 
-        // A picture under a document's name is a picture: no engine is asked about one.
+        // PNG bytes under `.docx`: `Content::Kind(Images)` -> `engine_page_kind` returns `None`.
         let picture = folder.join("report.docx");
         std::fs::write(&picture, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
             .expect("a written picture");
@@ -273,33 +272,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// An Office document is one engine's or the other's, never both and never neither: the
-    /// application that owns the format draws its page where it is installed, and the render
-    /// engine beside it draws one where it is not. Both drawing it is what a **smaller
-    /// version** of a page in front of the right one was: the engine's page was laid out at
-    /// the wait's own size and shown for the second or two the application took to draw the
-    /// real one over it. Neither drawing it is a hover that waits for a page nothing was
-    /// asked to draw.
+    /// INVARIANT: each Office document has one page owner: `engine_page_kind` returns
+    /// `Some(Document)` exactly where `office_formats::page_engine` picks a render engine
+    /// (`LibreOffice`, `OnlyOffice`, `WordCraft`, `GridCraft`, `DeckCraft`), and `None` where it
+    /// picks `MicrosoftOffice`.
+    /// - `office_engine = MicrosoftOffice`: app installed -> `page_engine` returns
+    ///   `MicrosoftOffice` -> `None`; app not installed -> `page_engine` falls back to
+    ///   `LibreOffice` -> `Some(Document)` (even if LibreOffice is not installed).
+    /// - `office_engine = ArtCraft`: expands to the family member (`WordCraft`/`GridCraft`/
+    ///   `DeckCraft`); with that member available (`cli_office_render::available(member)`)
+    ///   `page_engine` returns it -> `Some(Document)`.
     ///
-    /// The machine's own answer is what the expectation is written from — whether an
-    /// application is installed is not something a test can decide — but the rule is one of
-    /// this app's, and it is what this asserts.
+    /// CONTRACT: expectations are computed from machine answers (`app_installed`,
+    /// `cli_office_render::available`), never from fixed install state. Both engines drawing a
+    /// page was a smaller engine page under the real one; neither is a hover waiting on a page
+    /// nobody was asked to draw.
     #[test]
     fn an_office_document_is_one_engine_or_the_others() {
-        // The choice seeded below is process-wide and latched, and other tests seed it too:
-        // the suite's room keeps one seeder at a time (see
-        // `preview_window::tests::the_room_to_itself`).
+        // `CONFIG` and `latch_engines()` state are process-wide; the suite room serializes
+        // tests that seed them (see `src/ui/preview_window/tests.rs::the_room_to_itself`).
         let _room = crate::ui::preview_window::tests::the_room_to_itself();
 
-        // What the app's own `config.ini` holds is not what this test is about: it asks the
-        // machine, and the setting is pinned to the one that asks the machine.
+        // Pin the choice that asks the machine (`MicrosoftOffice`) rather than whatever
+        // `config.ini` holds.
         if let Ok(mut config) = CONFIG.lock() {
             config.office_engine = OfficeEngine::MicrosoftOffice;
         }
 
-        // And a choice is read where a preview is begun rather than off the setting of now,
-        // so the question below is asked under the one pinned above only where it is read
-        // here too (see `engines_in_effect`).
+        // `page_engine` reads the latched choice, not live config: `latch_engines()` copies
+        // `CONFIG` into `IN_EFFECT` (`src/config/config/engines_in_effect.rs::latch_engines`).
         crate::config::config::latch_engines();
 
         let folder = std::env::temp_dir().join("rust-hover-preview-office-engine-choice");
@@ -318,10 +319,9 @@ mod tests {
             );
         }
 
-        // The ArtCraft choice asks its member for the family, and a member's document is
-        // the engine's in exactly the same way — asked of the file here, so a workbook or
-        // a deck whose member is here is owed a page rather than waiting for one nothing
-        // was asked to draw (the X mark a hover ends on where this answered no).
+        // ArtCraft has no engine of its own: `OfficeEngine::for_document` expands it to the
+        // family member (`WordCraft`/`GridCraft`/`DeckCraft`); with that member available
+        // `page_engine` returns it and `engine_page_kind` returns `Some(Document)`.
         if let Ok(mut config) = CONFIG.lock() {
             config.office_engine = OfficeEngine::ArtCraft;
         }

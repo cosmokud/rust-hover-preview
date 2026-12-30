@@ -1,39 +1,35 @@
-//! What an entry of a list may be, and the one sanitiser the four rules below are written in.
+//! Entry rules for extension/name lists: the `Entries` enum, its four character tables, and the
+//! shared sanitiser they dispatch to.
 //!
-//! A row names the rule rather than a function of its own, so what is here is the rule and the
-//! characters it is read by — [`Entries`], the four tables, and the function they share — and
-//! nothing else: no list, no section, and no knowledge of what any format is called.
+//! Deliberately list-agnostic: no list, section, or format knowledge. Rows in
+//! `src/formats/lists/list_store.rs` choose a rule by `Entries` variant, not by function pointer.
 
-/// What the entries of one list are allowed to be, which is the whole of what sixteen
-/// sanitizers differed on once fourteen of them were one function.
+/// Entry rule for one list row: which non-alphanumeric characters an entry may contain.
 ///
-/// A choice of characters rather than of function on purpose: a row that named a sanitiser could
-/// name one that does not exist, and the difference between the four was never a different
-/// function — it was a different set of characters to read an entry by.
+/// WHY a character table rather than a function pointer: a row naming a sanitizer function could
+/// name one that does not exist, and the four rules differ only in allowed characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Entries {
-    /// A bare extension: its alphanumerics and `+`, `-` and `_`. Twelve of the sixteen lists are
-    /// this and nothing else, and every one of them reads the same way.
+    /// Bare extension: ASCII alphanumerics plus `+`, `-`, `_`; no `.` or `#`.
+    /// Used by every row except `ARCHIVE` (`Compound`), `TEXT` (`Hashed`) and `NAMES` (`Name`).
     Bare,
-    /// A bare extension, or a compound of two of them. The archive list alone, because `tar.gz`
-    /// is a name rather than an extension — the last dot of `sources.tar.gz` is `gz`, which is
-    /// not an archive on its own — so a sanitiser that dropped the dot would silently stop the
-    /// list claiming the format it exists to claim.
+    /// Extensions and dotted compounds: `Bare` chars plus `.` and `#`.
+    /// `ARCHIVE` only; keeps `tar.gz`, which `src/formats/archive_formats.rs::claims_in` matches
+    /// against the lowercased file-name tail (the last extension `gz` is not an archive alone).
     Compound,
-    /// A bare extension, or one holding a `#`. The text list alone, and only so that a C# or F#
-    /// project is a text file rather than an extension nobody can type.
+    /// Extensions plus `#`: `Bare` chars plus `#`. `TEXT` only row using this rule
+    /// (`[text] extensions`): keeps `C#` and `F#` sources.
     Hashed,
-    /// A file name rather than an extension: a dot begins the name instead of changing it, so
-    /// `.gitignore` has no extension at all and `cmakelists.txt` has one in the middle of it.
+    /// File names, not extensions: ASCII alphanumerics plus `.`, `-`, `_`. `NAMES` only
+    /// (`[text] names`). `sanitized_list` strips leading dots (`.gitignore` -> `gitignore`) and
+    /// keeps interior ones (`cmakelists.txt`).
     Name,
 }
 
 impl Entries {
-    /// One list as the entries a lookup compares against, by the rule the row names.
-    ///
-    /// Every list in the running app is read through here and nowhere else — the four rules
-    /// below are the four this dispatches to, under the names the rest of the tree has always
-    /// called them by.
+    /// Sanitises one raw comma-separated list by this row's rule: dispatches to
+    /// `sanitize_extension_list`, `sanitize_archive_extension_list`, `sanitize_extensions`, or
+    /// `sanitize_names`.
     pub(super) fn sanitize(self, list: &str) -> Vec<String> {
         match self {
             Entries::Bare => sanitize_extension_list(list),
@@ -44,24 +40,22 @@ impl Entries {
     }
 }
 
-/// The characters an ordinary extension list admits besides its alphanumerics.
-///
-/// Deliberately without `#` and without `.`, which are the two rules that need them: `#` for a
-/// name like `C#`, `.` for a compound like `tar.gz`.
+/// `Entries::Bare` chars: `+`, `-`, `_` (ASCII alphanumerics are always allowed).
+/// Deliberately excludes `#` (C#/F#) and `.` (compound names).
 const PLAIN_EXTENSION_CHARS: &[char] = &['+', '-', '_'];
-/// The archive list's own set, which is the one list that may hold a dotted compound name.
+/// `Entries::Compound` chars: `Bare` plus `.` (dotted names such as `tar.gz`) and `#`.
 const COMPOUND_EXTENSION_CHARS: &[char] = &['.', '+', '-', '_', '#'];
-/// The text list's own set, which is the one extension list that may hold a `#`.
+/// `Entries::Hashed` chars: `Bare` plus `#` for C#/F# sources.
 const HASHED_EXTENSION_CHARS: &[char] = &['+', '-', '_', '#'];
-/// And the name list's, for entries that are file names rather than extensions.
+/// `Entries::Name` chars: ASCII alphanumerics plus `.`, `-`, `_` for file names.
 const NAME_CHARS: &[char] = &['.', '-', '_'];
 
-/// One list split into the entries a lookup compares against, each read by the rule `allowed`
-/// names.
+/// Splits `list` on `,`, trims, strips all leading dots, lowercases, drops empty entries and any
+/// entry containing a char outside ASCII alphanumerics + `allowed`, then dedups.
 ///
-/// A leading dot is accepted because `py` and `.py` are both what a user might type, and an entry
-/// that is not a plausible name or extension is dropped so a stray path or sentence in the list
-/// cannot turn into a match — which is what an entry is read as everywhere else in this app.
+/// CONTRACT: output is non-empty, unique, lowercase ASCII entries (alnum + `allowed`) in
+/// first-seen input order. Leading-dot stripping lets `py` and `.py` both mean `py`; dropping
+/// implausible entries keeps a stray path or sentence from becoming a match.
 fn sanitized_list(list: &str, allowed: &[char]) -> Vec<String> {
     let mut entries: Vec<String> = Vec::new();
 
@@ -75,8 +69,8 @@ fn sanitized_list(list: &str, allowed: &[char]) -> Vec<String> {
             continue;
         }
 
-        // A list is a set, and a user who typed a name twice gets it once: the second entry would
-        // be a second match where one file already satisfies the first.
+        // CONTRACT: first occurrence wins and order is preserved; a list is a set, and a duplicate
+        // would be a second match for the same file.
         if !entries.iter().any(|held| held == &entry) {
             entries.push(entry);
         }
@@ -85,26 +79,28 @@ fn sanitized_list(list: &str, allowed: &[char]) -> Vec<String> {
     entries
 }
 
-/// The sanitiser for the twelve lists that are a bare extension and nothing else.
+/// `Entries::Bare` sanitiser: bare extensions only; XREF `PLAIN_EXTENSION_CHARS`,
+/// `sanitized_list`.
 pub fn sanitize_extension_list(list: &str) -> Vec<String> {
     sanitized_list(list, PLAIN_EXTENSION_CHARS)
 }
 
-/// The archive list's own sanitiser, which is the one list that holds a dotted compound name.
+/// `Entries::Compound` sanitiser: bare extensions plus dotted compounds such as `tar.gz`.
 ///
-/// `tar.gz` is a name rather than an extension, and `archive_formats::matches_archive_list`
-/// matches it against the end of a whole file name — so a sanitiser that dropped the dot would
-/// silently stop the list claiming the format it exists to claim.
+/// `tar.gz` is a whole-name suffix, not an extension (`gz` alone is not an archive);
+/// `src/formats/archive_formats.rs::claims_in` matches dotted entries against the lowercased
+/// file-name tail, so dropping `.` here would silently stop the list claiming `.tar.gz`.
 pub fn sanitize_archive_extension_list(list: &str) -> Vec<String> {
     sanitized_list(list, COMPOUND_EXTENSION_CHARS)
 }
 
-/// The text list's own sanitiser, which is the one extension list that admits a `#`, for `C#`.
+/// `Entries::Hashed` sanitiser for `[text] extensions`: bare extensions plus `#` for `C#`/`F#`.
 pub fn sanitize_extensions(list: &str) -> Vec<String> {
     sanitized_list(list, HASHED_EXTENSION_CHARS)
 }
 
-/// The name list's own sanitiser, for a list whose entries are file names and not extensions.
+/// `Entries::Name` sanitiser for `[text] names`: file names, not extensions. Leading dots are
+/// stripped (`.gitignore` stored as `gitignore`); interior dots are kept (`cmakelists.txt`).
 pub fn sanitize_names(list: &str) -> Vec<String> {
     sanitized_list(list, NAME_CHARS)
 }

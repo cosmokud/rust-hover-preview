@@ -1,11 +1,9 @@
 use super::*;
 
-/// The one sanitiser, read by four rules: what each of them keeps is the whole of what seventeen
-/// lists that are one function are seventeen lists.
-///
-/// The failures are the ones the rules exist for — a compound name the archive list claims by
-/// silently ceasing to be claimed, a C# project of the text list not being a text file, and a
-/// dot file the name list cannot find because its dot was read as a separator.
+/// Covers all four `Entries` rules over the shared `sanitized_list`: trim, leading-dot strip,
+/// lowercase, drop empty/invalid entries, dedup. Cases lock each rule's difference: `Bare`
+/// rejects `tar.gz` and `C#`, `Compound` keeps `tar.gz`, `Hashed` keeps `c#`, `Name` strips the
+/// leading dot and keeps interior dots.
 #[test]
 fn an_entry_is_read_by_the_rule_its_list_names() {
     assert_eq!(
@@ -47,8 +45,7 @@ fn an_entry_is_read_by_the_rule_its_list_names() {
     );
 }
 
-/// A list is a set, so the same name typed twice is one name: two entries would be two matches
-/// where one file already satisfies the first.
+/// Dedup happens after trim/lowercase: `TTF, ttf ,ttf` -> `["ttf"]`, preserving first-seen order.
 #[test]
 fn a_name_typed_twice_is_one_name() {
     assert_eq!(
@@ -58,12 +55,10 @@ fn a_name_typed_twice_is_one_name() {
     );
 }
 
-/// The whole of the repair: a `config.ini` an older build wrote must come up to the list of now,
-/// for every older list this app ever shipped, and the entries must not drift.
-///
-/// This is walked from the table rather than written out list by list, which is what it is for:
-/// an older list no row names is a format that never reaches an installation which already
-/// exists, and nothing else in the tree would say so.
+/// Every `before` snapshot of every `repaired` row is rewritten by `repair_older_lists` to
+/// canonical `built_in()` text, and the call returns `true`.
+/// Driven from `LISTS` so new `before` rows are covered automatically; `seen > 0` guards against
+/// an empty scan.
 #[test]
 fn every_older_list_this_app_shipped_is_brought_up_to_the_list_of_now() {
     let mut seen = 0;
@@ -100,10 +95,8 @@ fn every_older_list_this_app_shipped_is_brought_up_to_the_list_of_now() {
     );
 }
 
-/// A list a person edited is theirs, and the repair is not what decides otherwise: a file
-/// holding the built-in entries and one of their own is kept exactly as it is, because the
-/// repair can only tell an edit from a list this app wrote by the entries, and one entry the
-/// app never shipped is an edit.
+/// A `repaired` row whose file list carries an extra entry (`mine`) is the user's: kept verbatim
+/// and `repair_older_lists` returns `false`.
 #[test]
 fn a_list_a_person_edited_is_theirs_and_is_left_exactly_as_it_is() {
     for list in LISTS.iter().filter(|list| list.repaired) {
@@ -123,12 +116,10 @@ fn a_list_a_person_edited_is_theirs_and_is_left_exactly_as_it_is() {
     }
 }
 
-/// The six lists that arrived with their kind are not walked, and this is the whole of what that
-/// buys: a file holding one of them has been edited by a person, and a person's order is theirs.
-///
-/// It is also the one thing here that is a fact about a row rather than about a list, and the
-/// flag on the row is the only place that says so — so it is held here against a row being given
-/// the flag by accident.
+/// INVARIANT: `repaired: false` rows have empty `before`, and the rows that arrived with their
+/// kind — sections `font`, `audio`, `office`, `ebook`, and `text` (`extensions` + `names` rows) —
+/// stay non-repaired. Guards against a row silently gaining `repaired`/`before`, which would let
+/// repair overwrite a user's list or order.
 #[test]
 fn a_section_that_arrived_with_its_kind_is_not_walked() {
     for list in LISTS.iter().filter(|list| !list.repaired) {
@@ -139,9 +130,8 @@ fn a_section_that_arrived_with_its_kind_is_not_walked() {
         );
     }
 
-    // The model list is not one of them any more: a `dxf` was put into it after it had been
-    // written to files, so the list of before that is written down on the row (see
-    // `F3D_EXTENSIONS_BEFORE_DXF`).
+    // F3D is not one of them any more: `dxf` was added after files existed, so F3D is walked
+    // with `F3D_EXTENSIONS_BEFORE_DXF` as its older snapshot.
     for name in ["font", "audio", "office", "ebook", "text"] {
         assert!(
             LISTS
@@ -152,19 +142,11 @@ fn a_section_that_arrived_with_its_kind_is_not_walked() {
     }
 }
 
-/// The model list is the one list of the seventeen a reader here can never read: every entry is a
-/// name an installed f3d was measured to open, and — `dxf` aside — no entry is one another list
-/// already claims, because a name in two lists is a file whose preview depends on the order the
-/// rows are asked in rather than on the name (see `DEFAULT_F3D_EXTENSIONS`).
-///
-/// The drawing is the exception, and it is written down here rather than left to the rule: the
-/// viewer reads the 3D half of the format and the render engine the 2D sheet, so a name in two
-/// lists is settled by what the file holds — which is a question neither the name nor the order
-/// can answer (see `model_formats::dxf`).
-///
-/// What is held here is the shape the subtraction left: alphabetical, deduplicated, lowercase, no
-/// single-character name — too broad a claim for a file manager — and not one entry shared with
-/// the row of any other kind, `dxf` alone.
+/// Locks the shape `DEFAULT_F3D_EXTENSIONS` has after subtracting names other rows claim:
+/// sorted, deduplicated, lowercase, length > 1, and claimed by no other section's built-in list
+/// — except `dxf`, which `[libre]` also carries. `src/formats/model_formats/dxf.rs` settles 2D
+/// vs 3D by file content (render engine draws the 2D sheet, f3d the 3D model).
+/// `models.len() > 20` guards against an empty/truncated list.
 #[test]
 fn the_model_list_is_sorted_and_holds_no_name_another_list_claims() {
     let config = AppConfig::default();
@@ -217,8 +199,11 @@ fn the_model_list_is_sorted_and_holds_no_name_another_list_claims() {
     }
 }
 
-/// A list is written and read back as the same entries, which is what a save followed by a load
-/// has to be for the settings reset to leave a file's own lists alone.
+/// `write_all` then `read_all` round-trips every row's configured list: each row is set to
+/// `built_in()` + `rhn-test` (valid under all four `Entries` rules), written, read into a fresh
+/// `AppConfig::default`, and compared through `held`.
+/// WHY: settings reset re-saves config after restoring lists; any row not round-tripping would
+/// mutate a user's lists on the next load.
 #[test]
 fn a_list_written_out_of_the_configuration_is_the_list_read_back_from_it() {
     let mut config = AppConfig::default();
@@ -244,9 +229,8 @@ fn a_list_written_out_of_the_configuration_is_the_list_read_back_from_it() {
     }
 }
 
-/// The built-in lists, as the app starts with them, are the lists a configuration that has just
-/// been made holds — which is what the lists reset promises, and what it used to reach by way of
-/// a default configuration.
+/// `reset_built_in` restores every row's `AppConfig` field to `List::built_in()`, wiping a set
+/// `rhn-test` value.
 #[test]
 fn the_lists_reset_puts_the_built_in_lists_back() {
     let mut config = AppConfig::default();
@@ -266,8 +250,9 @@ fn the_lists_reset_puts_the_built_in_lists_back() {
     }
 }
 
-/// The settings reset has to leave the lists exactly as they are, which is the whole of what
-/// taking them out and putting them back is for.
+/// Mirrors `reset_to_recommended`'s list preservation: snapshot with `held`, replace config with
+/// `AppConfig::default` (keeping `is_first_run`), restore via `put`, and assert every row's held
+/// list matches the snapshot.
 #[test]
 fn the_settings_reset_leaves_the_lists_exactly_as_they_are() {
     let mut config = AppConfig::default();
@@ -289,8 +274,11 @@ fn the_settings_reset_leaves_the_lists_exactly_as_they_are() {
     );
 }
 
-/// A kind added to the app is a row added to the table, and a list no row names would be a
-/// field nobody wrote: empty on a fresh configuration, with nothing anywhere to say so.
+/// Every row's `held` accessor points at an `AppConfig` field whose default equals that row's
+/// `built_in()` list; a row wired to the wrong field (or a field not populated by
+/// `with_built_in_lists`) fails.
+/// GOTCHA: a list field with no row at all is not detected here (it stays empty from `Default`);
+/// see `held` in `src/formats/lists/list_store.rs`.
 #[test]
 fn every_row_names_a_list_a_fresh_configuration_holds() {
     let config = AppConfig::default();
@@ -306,9 +294,8 @@ fn every_row_names_a_list_a_fresh_configuration_holds() {
     }
 }
 
-/// The lists are keyed by the section they are written under, and two of them may share a
-/// section only by being two keys of it — the text kind's extensions and its names, which is the
-/// only pair anywhere that does.
+/// `(section, key)` pairs in `LISTS` are unique; `text` is the only section shared by two rows
+/// (`TEXT` key `extensions`, `NAMES` key `names`).
 #[test]
 fn a_list_is_keyed_by_its_section_and_its_key() {
     let mut keys: Vec<(&str, &str)> = LISTS.iter().map(|list| (list.section, list.key)).collect();
@@ -335,16 +322,16 @@ fn a_list_is_keyed_by_its_section_and_its_key() {
     );
 }
 
-/// The entries this app took out of a built-in list and put in no other one, and the row each was
-/// taken out of.
+/// Entries removed from a built-in list and claimed by no other list now, grouped by the
+/// `[section]` they were removed from.
 ///
-/// The repair rewrites a file holding one of the lists this app shipped into the built-in list of
-/// now, so an entry dropped from a built-in list is an entry dropped from every `config.ini` that
-/// holds it. That is the right answer for a name no engine here reads — `[libre]`'s older spelling
-/// named the documents LibreOffice cannot open, and a name left in a list is a hover that offers a
-/// preview which never comes — and the wrong answer for a format that has merely been forgotten,
-/// which is what the test below is for. So the ones that went nowhere are named here, and an entry
-/// that goes nowhere without being named here is that test's failure.
+/// WHY: `repair_older_lists` rewrites any file holding a `before` snapshot to the current built-in
+/// list, so a removed entry disappears from every existing `config.ini`. An entry moved to another
+/// list still previews; one that went nowhere is intentionally retired (e.g. `[libre]`'s older
+/// list named documents LibreOffice cannot import, so keeping one would offer a preview that never
+/// comes). `an_entry_an_older_list_names_is_still_claimed_by_a_list_of_now` requires each `before`
+/// entry to be in the row's built-in list, moved to another row, or listed here; retired entries
+/// still present in the row's built-in list also fail there.
 const RETIRED_ENTRIES: &[(&str, &[&str])] = &[(
     "libre",
     &[
@@ -353,14 +340,11 @@ const RETIRED_ENTRIES: &[(&str, &[&str])] = &[(
     ],
 )];
 
-/// Every entry of every list this app has shipped is still claimed by a list of now — the one it
-/// was in, or the one the kind moved to when the two were told apart — because an entry that is
-/// neither is an entry no hover can meet any more, taken out of every `config.ini` that had it by
-/// the very repair that is here to put the formats of now into it.
-///
-/// This is walked from the table rather than written out list by list, for the reason the round
-/// trip above is: they are the older lists the repair matches a file against, and an entry they
-/// name and the built-in list does not is the one shape of that data nothing else reads.
+/// Every entry in every `before` snapshot must be accounted for: in the row's current
+/// `built_in()`, in another row's `built_in()` (moved kind), or in `RETIRED_ENTRIES` for this
+/// section. Also fails when a retired entry is back in the row's current list (otherwise it would
+/// mask a later removal). Walked from `LISTS` so new `before` rows are covered; `checked > 20`
+/// guards against an empty scan.
 #[test]
 fn an_entry_an_older_list_names_is_still_claimed_by_a_list_of_now() {
     let mut checked = 0;
@@ -394,8 +378,8 @@ fn an_entry_an_older_list_names_is_still_claimed_by_a_list_of_now() {
             }
         }
 
-        // An entry declared retired and claimed again is a line that would let the next removal
-        // of it pass, so it goes with the change that claimed it.
+        // A retired entry that is claimed again must leave `RETIRED_ENTRIES`, or it would mask a
+        // later removal of the same entry.
         for entry in retired {
             assert!(
                 !canonical.iter().any(|held| held.as_str() == *entry),
