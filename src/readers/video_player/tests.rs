@@ -1,8 +1,12 @@
 use super::*;
 
-/// The name a media source is read by is the Shell's path with the verbatim prefix
-/// taken off, which is the whole of what the engine was failing on: a verbatim path
-/// is not a URL, and the engine resolves this name as one.
+/// `plain_path` strips the verbatim prefix for the name the media engine resolves.
+/// CONTRACT: `\\?\UNC\server\share` -> `\\server\share`; other `\\?\...` loses the prefix;
+/// non-verbatim paths are returned unchanged (lossy UTF-8). `Session::begin` passes this plain
+/// form to `SetSourceFromByteStream` (`src/readers/video_player/session.rs`) — the verbatim
+/// path is not a URL and the engine fails to resolve it after `Play` answered; the stream
+/// itself still opens on the verbatim path.
+/// XREF: `src/paths.rs::plain_path`.
 #[test]
 fn reads_the_plain_form_of_a_verbatim_path() {
     assert_eq!(
@@ -27,15 +31,15 @@ fn reads_the_plain_form_of_a_verbatim_path() {
     );
 }
 
-/// A file the engine has been watched failing at is a file FFmpeg's player plays from then
-/// on: the mark is written where the probe's own answer is kept and read by the same
-/// question, so what the routing asks about the file is the answer this side learned by
-/// watching it rather than the one it guessed at.
+/// `mark_unplayable` stores `false` in the same per-path+version `PLAYABLE` cache `plays`
+/// consults, so the next routing decision (`src/ui/preview_window/video_hw.rs::video_route` ->
+/// `named_for_the_media_engine` -> `plays`) sees the mark without re-probing. CONTRACT: the mark
+/// overrides the `can_play` probe answer for that path+version.
+/// XREF: `src/readers/video_player/playback.rs::{mark_unplayable,plays}`.
 #[test]
 fn a_file_the_engine_failed_at_is_ffmpegs_from_here_on() {
-    // A file of this module's own holding nothing a decoder could read, so that the answer
-    // the mark corrects is one about a file no engine can play rather than about whatever
-    // this machine happens to have decoders for.
+    // Fixture: unplayable bytes under `<temp>/rust-hover-preview-video-tests/unplayable`,
+    // independent of installed decoders. Rewritten on each run; never removed.
     let folder = std::env::temp_dir()
         .join("rust-hover-preview-video-tests")
         .join("unplayable");
@@ -52,21 +56,22 @@ fn a_file_the_engine_failed_at_is_ffmpegs_from_here_on() {
     );
 }
 
-/// The pixel at a row and column of a frame of the box's own width.
+/// Reads one BGRA pixel at `(row, column)` from a tightly packed top-down frame of `width`
+/// pixels; panics if fewer than 4 bytes remain at that offset.
 fn pixel_at(bgra: &[u8], width: usize, row: usize, column: usize) -> [u8; 4] {
     let at = (row * width + column) * 4;
 
     bgra[at..at + 4].try_into().expect("four bytes to a pixel")
 }
 
-/// A picture read above its own size is read *between* its pixels, which is the whole of
-/// what this side scales a preview above 100% for: the edge of a picture that was two pixels
-/// wide arrives as the four steps between them rather than as the two it was made of.
+/// Bilinear upscale: a 2x2 black|blue edge scaled to 4x4 resolves into intermediate blue
+/// levels (64 and 191 of 255) instead of repeating source pixels (`0, 0, 255, 255`).
+/// XREF: `src/readers/video_player/frame_copy.rs::{scale_rows,interpolate_row}`.
 #[test]
 fn an_enlarged_edge_is_read_between_its_pixels() {
-    // A 2x2 picture of one edge: black down the left of it and blue down the right.
+    // 2x2 BGRA: vertical black|blue edge, two identical rows (8 = row stride in bytes).
     let source = [
-        0u8, 0, 0, 255, 255, 0, 0, 255, //
+        0u8, 0, 0, 255, 255, 0, 0, 255, // black | blue
         0, 0, 0, 255, 255, 0, 0, 255,
     ];
     let mut out = vec![0u8; 4 * 4 * 4];
@@ -74,9 +79,9 @@ fn an_enlarged_edge_is_read_between_its_pixels() {
 
     assert!(scale_rows(&source, 8, (2, 2), (4, 4), &mut rows, &mut out));
 
-    // The outermost pixels stand on the two the picture has, and each of the two between them
-    // is a quarter of the way from one to the other — where a picture read a source pixel at a
-    // time would have arrived as `0, 0, 255, 255`.
+    // Blue channel per column: 0 and 255 stand on the source pixels; the inner columns get
+    // weights 64/256 and 192/256 (step_x = 0.5 px in 16.16; blend `(a*(256-w) + b*w + 128) >> 8`).
+    // Nearest-pixel sampling would give `0, 0, 255, 255` instead.
     let expected = [0u8, 64, 191, 255];
 
     for row in 0..4 {
@@ -90,14 +95,15 @@ fn an_enlarged_edge_is_read_between_its_pixels() {
     }
 }
 
-/// The other direction is read the same way — a picture read below its own size lands between
-/// four of its pixels and is answered with their average — which is what a file whose pixels
-/// are not square asks of the one axis it is stretched along at every size.
+/// Bilinear downscale: a 2x2 black-over-blue picture sampled into 1x1 picks the 2x2
+/// neighbourhood with equal 128/256 weights on both axes -> `[128, 0, 0, 255]` (blue average).
+/// The per-axis mapping is the same as upscale; a box smaller than the picture shrinks that
+/// axis.
 #[test]
 fn a_shrunken_picture_is_read_between_its_pixels_too() {
-    // Black above blue, read into the one pixel between them.
+    // 2x2 BGRA: black row over blue row; the 1x1 box centre lands at 0.5 px on both axes.
     let source = [
-        0u8, 0, 0, 255, 0, 0, 0, 255, //
+        0u8, 0, 0, 255, 0, 0, 0, 255, // black row
         255, 0, 0, 255, 255, 0, 0, 255,
     ];
     let mut out = vec![0u8; 4];
@@ -108,10 +114,11 @@ fn a_shrunken_picture_is_read_between_its_pixels_too() {
     assert_eq!(out, [128, 0, 0, 255], "the pixel standing between them");
 }
 
-/// Who scales the picture is one question and these are its two sizes: a box meaningfully larger
-/// than the picture on either axis is a file shown above its own size and is this side's to
-/// scale, and everything at or below the picture's own size is the engine's, as it always
-/// was.
+/// `scales_here(picture, width, height)` is true iff both picture axes are non-zero and the box
+/// exceeds the picture on either axis by more than `ENLARGEMENT_WORTH_RESAMPLING` (1.02).
+/// CONTRACT: 2x or single-axis enlargement over the threshold -> true; at/below 100% -> false;
+/// `(0, 0)` (sound) -> false.
+/// XREF: `src/readers/video_player/playback.rs::scales_here`.
 #[test]
 fn a_box_larger_than_the_picture_is_the_one_this_side_scales() {
     assert!(
@@ -135,11 +142,10 @@ fn a_box_larger_than_the_picture_is_the_one_this_side_scales() {
     );
 }
 
-/// A box a hair bigger than the picture is not a file shown above its own size, and the
-/// difference is the whole of this side's argument: the two sizes do not come out of the
-/// layout equal even at 100%, and a comparison rather than a share resamples a whole film
-/// for a hundredth of a pixel. So the three cases are the three answers, and the middle one
-/// is the one that used to be the first.
+/// The 2% (`ENLARGEMENT_WORTH_RESAMPLING = 1.02`) dead band: integer layout rounding makes the
+/// box differ from the picture even at 100%, so an exact comparison would resample a whole film
+/// for a fraction of a pixel. CONTRACT: box <= picture * 1.02 on both axes -> false (engine
+/// scales); strictly above 1.02 on either axis -> true (this side resamples).
 #[test]
 fn only_an_enlargement_worth_the_resampler_comes_to_this_side() {
     assert!(
@@ -147,8 +153,7 @@ fn only_an_enlargement_worth_the_resampler_comes_to_this_side() {
         "an exact match is the picture itself, and is what a preview at 100% is"
     );
 
-    // One per cent: a 4K file on a 4K display, which is what `fit` places, and the largest
-    // enlargement that is not worth resampling for by any distance.
+    // ~1% over 4K (3878x2182 vs 3840x2160): below the 1.02 threshold, left to the engine.
     assert!(
         !scales_here((3840, 2160), 3878, 2182),
         "a box a per cent bigger than a 4K picture is left to the engine"
@@ -178,16 +183,17 @@ fn only_an_enlargement_worth_the_resampler_comes_to_this_side() {
     );
 }
 
-/// The two rows a row of the box is mixed from are kept between the rows that need them,
-/// and the only way to see whether they are is to count what is read: a resampler that
-/// reads each row twice and one that reads each once draw exactly the same frame. At twice
-/// the picture's size each source row is wanted by two rows of the box and at four times by
-/// four, so the two numbers are one half and one quarter — and a cache that keeps the upper
-/// row but reads the lower one again on every tick comes to one and a bit either way.
+/// Count invariant for the two-row cache in `scale_rows`: each source row is read across
+/// (`interpolate_row`) once per frame however far the box stretches it. `ROWS_READ` is the
+/// only way to observe it — reading a row twice draws the same frame.
+/// UNIT: `rows_read_per_destination_row` = reads / box_height: 0.5 at 2x, 0.25 at 4x, 1.0 at
+/// 1x; <= 0.5 for height-stretched with width unchanged, <= 1.0 for width-stretched with height
+/// unchanged.
+/// XREF: `src/readers/video_player/frame_copy.rs::rows_read_per_destination_row`.
 #[test]
 fn every_row_of_the_picture_is_read_once_however_far_it_is_stretched() {
-    // A picture big enough for the mapping's arithmetic to be the whole of the cost and
-    // small enough to be written out by hand.
+    // 100x100 zero-filled BGRA source (40 000 bytes): large enough for mapping arithmetic to
+    // dominate; only read counts are asserted, not pixel values.
     let picture = (100u32, 100u32);
     let source = vec![0u8; picture.0 as usize * picture.1 as usize * 4];
 
@@ -203,18 +209,16 @@ fn every_row_of_the_picture_is_read_once_however_far_it_is_stretched() {
         "and by four at four times the size, for the same reason: {quadrupled:.3}"
     );
 
-    // A box the same size as the picture is the other end of it: one row wanted by one row,
-    // and one read for it. It is also the last row of the picture under every other box,
-    // where the pair is a row and the same row again and so is read once rather than twice.
+    // 1:1 box: one read per source row -> 1.0. The final box row has `upper_row == lower_row`
+    // (clamped to `picture_height - 1`), so it reuses the last row without re-reading it.
     let matched = rows_read_per_destination_row(&source, picture, (100, 100));
     assert!(
         matched <= 1.0,
         "the last row of a picture is its own lower half, so a whole frame reads one row fewer than it has: {matched:.3}"
     );
 
-    // One axis equal and the other stretched is what a file of non-square pixels asks for at
-    // every size, and it is asked along the height here: the row cache does not care which
-    // axis it is, and the horizontal half of this is a copy rather than a resample.
+    // 100x200: width equals picture_width so `step_x == A_WHOLE_PIXEL` and `interpolate_row`
+    // delegates to `copy_row_opaque`; the vertical stretch still reads each row once (0.5).
     let stretched = rows_read_per_destination_row(&source, picture, (100, 200));
     assert!(
         stretched <= 0.5,
@@ -228,15 +232,15 @@ fn every_row_of_the_picture_is_read_once_however_far_it_is_stretched() {
     );
 }
 
-/// A box as wide as the picture needs no resampling across, and the row it is given is the row
-/// it was handed rather than a mix of it with itself: which is the difference between reading
-/// a row and copying it, and is what a picture of non-square pixels gets on the axis that is
-/// not being stretched.
+/// `interpolate_row` with `step == A_WHOLE_PIXEL` (box width == picture width) delegates to
+/// `copy_row_opaque` instead of bilinear-mixing the row with itself. Colour bytes stay
+/// verbatim; alpha is forced to 255.
+/// XREF: `src/readers/video_player/frame_copy.rs::interpolate_row`.
 #[test]
 fn a_box_as_wide_as_the_picture_is_given_the_row_unchanged() {
-    // One row of a picture, with the alpha bytes a converter chose rather than this app.
+    // One 4-pixel BGRA row (stride 16) whose alpha bytes are 0, 253, 254, 255.
     let source = [
-        10u8, 20, 30, 0, //
+        10u8, 20, 30, 0, // alpha 0
         40, 50, 60, 253, 70, 80, 90, 254, 100, 110, 120, 255,
     ];
     let mut row = [0u8; 16];
@@ -259,16 +263,17 @@ fn a_box_as_wide_as_the_picture_is_given_the_row_unchanged() {
     }
 }
 
-/// The alpha byte the colour converter writes into `ARGB32` is not one anybody could draw
-/// with, so the copy writes it rather than reading it: which is what a row of the engine's
-/// surface has to be for the preview to be opaque at all.
+/// `copy_row_opaque` writes `OPAQUE` (255) into every pixel's alpha while keeping BGRA colour
+/// bytes. GOTCHA: the engine's `MFVideoFormat_ARGB32` converter leaves alpha unstable (seen
+/// 253/254/255 across a frame, and 0 on the first frame before the converter ran), so reusing
+/// it would composite the preview transparent.
+/// XREF: `src/readers/video_player/frame_copy.rs::{copy_row_opaque,force_opaque}`.
 #[test]
 fn a_copied_row_is_opaque_whatever_the_converter_wrote_in_it() {
-    // Three pixels carrying the three alpha values a transfer into `MFVideoFormat_ARGB32`
-    // has been seen to leave behind, plus the all-zero alpha of a frame nothing has been
-    // written into yet.
+    // 4 BGRA pixels with alpha 0, 253, 254, 255: the three values seen from an `ARGB32`
+    // transfer plus the untouched-surface zero.
     let source = [
-        10u8, 20, 30, 0, //
+        10u8, 20, 30, 0, // alpha 0
         40, 50, 60, 253, 70, 80, 90, 254, 100, 110, 120, 255,
     ];
     let mut row = [0u8; 16];
@@ -291,12 +296,13 @@ fn a_copied_row_is_opaque_whatever_the_converter_wrote_in_it() {
     }
 }
 
-/// A picture the engine wrote less of than it said it would is answered with no frame rather
-/// than with one drawn from the rows it managed: half a picture is not a picture, and the
-/// frame the preview is holding is a better answer than a half-filled one.
+/// `scale_rows` rejects a short source: it requires `stride * (picture_height - 1) +
+/// picture_width * 4` bytes (full stride for all but the last row) and `out.len() >= box_width
+/// * 4 * box_height`. CONTRACT: returns false and leaves `out` untouched.
+/// XREF: `src/readers/video_player/frame_copy.rs::scale_rows`.
 #[test]
 fn a_picture_short_of_its_own_size_is_no_frame_at_all() {
-    // One row of a two-row picture, read into a box with room for it.
+    // 2x2 picture with only 8 source bytes (one row); `out` is pre-filled with 9.
     let source = [0u8; 8];
     let mut out = vec![9u8; 4 * 4 * 4];
     let mut rows = [Vec::new(), Vec::new()];
@@ -308,10 +314,10 @@ fn a_picture_short_of_its_own_size_is_no_frame_at_all() {
     );
 }
 
-/// The engine offering the frame it offered last is not a frame, and a session that has
-/// drawn nothing is owed the first picture whatever the engine has to say about it. This is
-/// the whole of the question, and it is asked in hundred-nanosecond units because that is
-/// what the tick is answered in.
+/// `is_a_new_frame(drawn, pts)` is `drawn != Some(pts)`: `pts` is the presentation time
+/// `OnVideoStreamTick` reports in 100-ns units; `drawn == None` means the next frame is owed
+/// regardless of time (session start, resize, seek, pause/unpause).
+/// XREF: `src/readers/video_player/session.rs::is_a_new_frame`.
 #[test]
 fn a_frame_the_engine_is_still_holding_is_not_drawn_again() {
     assert!(
@@ -329,9 +335,9 @@ fn a_frame_the_engine_is_still_holding_is_not_drawn_again() {
         "while the same time is the same picture however many ticks it is offered over"
     );
 
-    // What a file that loops hands back, and what a seek hands back that a bar was
-    // dragged to: the beginning of the file arriving again, and the time of a frame
-    // that did change arriving as the time of one that did not.
+    // Loop wraparound: `pts` jumps back to 0 after 12_000_000 (1.2 s), so it differs from
+    // `drawn` -> new frame. `drawn == None` after a seek -> new regardless of `pts` (a seek to
+    // the same position still yields a frame).
     assert!(
         is_a_new_frame(Some(12_000_000), 0),
         "the loop of a file starts its times over without starting its frames"
@@ -342,16 +348,14 @@ fn a_frame_the_engine_is_still_holding_is_not_drawn_again() {
     );
 }
 
-/// A run of transfers that all failed is a session that has failed, and a run that does not
-/// is not: which is the whole of what the bound is for, and the only thing standing between
-/// a video that is not moving and a video this side has stopped being able to ask for.
-///
-/// The two ends are what a file on a network drive is and what this module's own frame path
-/// was: a gap, a seek and a loop are a tick or two of this, while a pipeline that cannot give
-/// a frame up at all is three seconds of it and never anything else. A bound anywhere near
-/// the first number would hand a film over to another engine every time the network hiccuped,
-/// and a bound nowhere near the second would leave a preview frozen on a frame from a second
-/// ago reporting nothing whatever was wrong.
+/// `a_run_of_refusals_is_a_failure(run)` is `run >= TRANSFER_FAILURES_GIVE_UP` (188).
+/// CONTRACT: 0..187 refusals -> false; >= 188 -> true (the session count saturates, no upper
+/// bound).
+/// WHY: one refusal is an ordinary seek/loop/gap; 188 ticks at 16 ms = 3.008 s matches
+/// `FIRST_FRAME_GIVE_UP` (3 s), so a stuck pipeline is reported about as fast as a session that
+/// never drew. A much lower bound would hand a film to FFmpeg's player on a network hiccup.
+/// XREF: `src/readers/video_player/playback.rs::TRANSFER_FAILURES_GIVE_UP`,
+/// `src/readers/video_player/session.rs::Session::refused`.
 #[test]
 fn a_transfer_that_keeps_failing_is_a_session_that_has_failed() {
     assert!(
@@ -377,11 +381,9 @@ fn a_transfer_that_keeps_failing_is_a_session_that_has_failed() {
         "and a longer one is the same fault rather than a worse one"
     );
 
-    // The bound is three seconds of the preview loop's own ticks, which is the same length of
-    // time as the wait a session gets for its first frame. A file this side cannot take
-    // frames out of is a file another engine has to take over, and the two answers ought to
-    // arrive in about the same time whichever order the two mistakes happen in — within a
-    // tick, which is the resolution a count of ticks has.
+    // Cross-check: 188 ticks * 16 ms (`TICK_MS`) = 3008 ms, within one tick of
+    // FIRST_FRAME_GIVE_UP (3 s). Both bounds must stay within one tick so "cannot draw" and
+    // "never drew" reach the FFmpeg handover in about the same time.
     let bound = Duration::from_millis(TRANSFER_FAILURES_GIVE_UP as u64 * 16);
     assert!(
         bound >= FIRST_FRAME_GIVE_UP && bound < FIRST_FRAME_GIVE_UP + Duration::from_millis(16),
@@ -389,12 +391,12 @@ fn a_transfer_that_keeps_failing_is_a_session_that_has_failed() {
     );
 }
 
-/// The four answers a tick can have are four different facts and the caller is given one
-/// answer for three of them, which is right — a tick with nothing to paint is a tick with
-/// nothing to say — but only because the session keeps them apart for itself. The two
-/// faults this module now has to tell apart are a session that never drew and a session
-/// that cannot take a frame out of the one it has, and the difference between reporting the
-/// second and not the first is this condition.
+/// `engine_is_failing(surface, drew, refusals, age)` = `surface && (refusals >= 188 || (!drew
+/// && age >= FIRST_FRAME_GIVE_UP))`. `Take` keeps `Nothing`/`Refused`/`Failed` apart internally
+/// (`src/readers/video_player/session.rs::Take`) while `copy_frame_into` maps all three to
+/// `None`; this predicate reports the two faults: never drew (time floor) and drawn-but-refused
+/// (count bound).
+/// XREF: `src/readers/video_player/playback.rs::engine_is_failing`.
 #[test]
 fn a_file_whose_frames_cannot_be_taken_out_is_a_failure_after_the_first_frame_too() {
     let give_up = FIRST_FRAME_GIVE_UP;
@@ -413,20 +415,18 @@ fn a_file_whose_frames_cannot_be_taken_out_is_a_failure_after_the_first_frame_to
          away would be a real loss"
     );
 
-    // The case this is for. A session that has drawn a frame and cannot draw another keeps
-    // the frame it had, and every question the app asks about it is answered well: the
-    // picture on screen is the picture from three seconds ago and nothing is wrong with the
-    // preview as far as anything outside can see.
+    // Drawn session with a full refusal run: `engine_is_failing` must report it even at age 0.
+    // Without the count leg this freeze is invisible — `copy_frame_into` returns `None`, the old
+    // frame stays on screen, and `is_playing` stays true until the bound sets `failed`.
     assert!(
         engine_is_failing(true, true, long, Duration::ZERO),
         "a session whose transfers keep being refused is failing whatever it has drawn"
     );
 
-    // And what must not move with it. `drew` means a frame has been handed over, and the
-    // reason is written on `failing_before_a_frame`: a film that played and then met a bad
-    // sector is a film the probe got right about, and handing it to another engine over a
-    // fault that has nothing to do with what plays it costs the engine its decoder for the
-    // rest of a file it was getting on with.
+    // `drew` gates the time floor only: a drawn session under the refusal bound must not be
+    // reported on age (a played-then-bad-sector film is one the probe got right; re-routing it
+    // via `mark_unplayable` costs the engine its decoder). WHY:
+    // `src/readers/video_player/playback.rs::failing_before_a_frame`.
     assert!(
         !engine_is_failing(true, true, short, fresh),
         "a run of refusals short of the bound is a hiccup, and a session that has drawn a \
@@ -443,25 +443,22 @@ fn a_file_whose_frames_cannot_be_taken_out_is_a_failure_after_the_first_frame_to
     );
 }
 
-/// The two answers to "has this sound ended" are the engine's own word for a
-/// file it was asked to play once and a clock that has run to the length of
-/// the file, and what they are between them is this condition: the word is
-/// the answer where it has been given, the clock is the answer where it has
-/// not, and a sound held where it is is a sound that has not ended however
-/// far its clock has gone.
+/// `a_sound_that_has_played_to_its_end(ended, paused, at, length)` =
+/// `ended || (!paused && at.zip(length).is_some_and(|(at, length)| at >= length))`.
+/// CONTRACT: the engine `ENDED` flag wins even when paused or clocks are `None`; the clock leg
+/// needs both `position()` and `duration()` to be `Some` (either `None` -> false) and is blocked
+/// by pause.
+/// XREF: `src/readers/video_player/playback.rs::audio_ended`.
 #[test]
 fn a_sound_whose_clock_has_run_to_the_length_of_its_file_is_one_that_ended() {
-    // The engine's own word is the whole answer, and it is the answer even
-    // where the clock has nothing to say: a file played through is a file
-    // played through.
+    // `ended = true` with no duration -> true (short-circuits before the clock pair).
     assert!(
         a_sound_that_has_played_to_its_end(true, false, Some(0.0), None),
         "the end the engine reports is the end of the sound, whatever the \
          clock says"
     );
 
-    // The clock is the answer where the word has not arrived — an engine
-    // that does not report the end of a file it was asked to play once.
+    // `ended = false`: the clock leg compares `at >= length` in seconds; no ENDED event needed.
     assert!(
         a_sound_that_has_played_to_its_end(false, false, Some(60.0), Some(60.0)),
         "a clock at the length the engine says the file is has ended it"
@@ -475,16 +472,14 @@ fn a_sound_whose_clock_has_run_to_the_length_of_its_file_is_one_that_ended() {
         "while a clock short of the length is a sound still going"
     );
 
-    // A sound held where it is is not a sound that has ended: the pin's own
-    // pause is a hold, not the end of the file.
+    // Paused blocks only the clock leg: `at == length` is still false when not ended.
     assert!(
         !a_sound_that_has_played_to_its_end(false, true, Some(60.0), Some(60.0)),
         "a sound held where it is has not ended, whatever its clock says"
     );
 
-    // And a clock either side will not say: a length is a container's own
-    // reading of a header, and an engine that is not talking about one is
-    // not one to read an end from.
+    // Either clock side `None` -> false: `position()`/`duration()` return `None` until the engine
+    // reports a finite value (`duration()` also requires > 0).
     assert!(
         !a_sound_that_has_played_to_its_end(false, false, Some(60.0), None),
         "a sound of no known length is a sound that has not ended"
@@ -495,49 +490,42 @@ fn a_sound_whose_clock_has_run_to_the_length_of_its_file_is_one_that_ended() {
     );
 }
 
-/// What this side costs to take a frame of a video: frames actually drawn, wall time, and
-/// the CPU the process burned while it did — against a real file, played at the box the
-/// layout would have placed it at.
+/// Ignored perf harness: plays the video named in `RHP_VIDEO_PERF` at the preview box and
+/// prints frames drawn, wall time, process CPU and ms of CPU per frame.
 ///
-/// It is the measurement this module's own numbers are argued from, and it is here rather
-/// than in a harness of its own because the thing being measured is a thread-local session
-/// and a static this module owns; nothing outside can reach them. Three things are
-/// measured because a change to this path moves them independently: how many frames the
-/// caller was actually handed, how long the window took, and what the process's own clock
-/// says it spent. The first says whether the picture moved at all, the second whether the
-/// loop kept up with the file, and the third is the whole of the question this module
-/// exists to answer — a preview that costs a core of the CPU is a preview that makes every
-/// other hover on the desktop stutter.
+/// WHY in-tree: binary crate with no lib target, and the harness uses `pub(super)` items
+/// (`scales_here`, `FIRST_FRAME_GIVE_UP`) plus the `SESSION` thread-local and `PLAYABLE` static
+/// in this module tree.
 ///
-/// The box matters as much as the file. A 320 x 240 box measures the *engine* and nothing
-/// this side does: the copies, the resample and the hand to the compositor are all
-/// proportional to the number of pixels, so a small box hides the entire cost. The default
-/// is a 2560 x 1440 file at `fit` on this machine's display, which is a little over
-/// 2493 x 1400 — a box this side does *not* scale into (see `ENLARGEMENT_WORTH_RESAMPLING`),
-/// so what it measures is the copy and not the resampler. `RHP_VIDEO_PERF_BOX` overwrites it
-/// as `WIDTHxHEIGHT` for a machine whose display is another size.
+/// ENV: `RHP_VIDEO_PERF` is the video path (unset -> prints a hint and returns, test passes).
+/// `RHP_VIDEO_PERF_BOX` overrides the box as `WIDTHxHEIGHT` (lowercase `x`, both > 0; malformed
+/// or zero falls back to the default `(2493, 1400)`, see `box_from_env`).
 ///
-/// The window is eight seconds with the first one spent settling, which is where a first
-/// frame's decoder comes up and where a hardware pipeline's device is made; a run that
-/// started its clock at `Play` would be measuring setup rather than a preview. The tick is
-/// sixteen milliseconds, which is `preview_window::FRAME_WAIT_MS` — that constant belongs to
-/// the loop and is not this file's to read, and a measurement taken at any other cadence is
-/// not the loop being measured.
+/// Box: the default `(2493, 1400)` approximates a 2560x1440 picture at `fit` on a 2560-wide
+/// display; it is smaller than the picture on both axes (well under
+/// `src/readers/video_player/playback.rs::ENLARGEMENT_WORTH_RESAMPLING` = 1.02), so the engine
+/// scales and this side only copies — the run excludes `scale_rows`. A small box (e.g. 320x240)
+/// hides the pixel-proportional copy/resample cost; a box above 1.02x on either axis measures
+/// the resampler.
 ///
-/// The CPU is the process's own, read from `GetProcessTimes` on this process: kernel and
-/// user together, in 100-nanosecond units, over the same window. Shelling out to an external
-/// timer would be a second program and its own precision to measure a first.
+/// UNIT: CPU is kernel + user `GetProcessTimes` ticks (100 ns); percent-of-one-core is CPU /
+/// wall; ms/frame is CPU / frames drawn. `frames` counts only `Take::Drawn` takes; `refused`
+/// counts ticks where `copy_frame_into` returned `None` while `failing_path` was `Some` or
+/// `!is_playing`. A failed second `cpu_hundred_nanoseconds()` read maps to 0.
 ///
-/// Run it by hand:
+/// ORDER: `play` (volume 0/muted, crop `None`, loop on) -> wait up to `FIRST_FRAME_GIVE_UP`
+/// (3 s) for the first `copy_frame_into` hit, else print elapsed ms and `stop` -> 1 s settling
+/// loop (decoder/pipeline warm-up, excluded from the CPU window) -> baseline CPU -> 8 s `WINDOW`
+/// loop sleeping `TICK_MS` per tick -> `stop`.
 ///
-/// ```text
-/// cargo test video_take_cost -- --ignored --nocapture
-/// ```
+/// Cadence: `TICK_MS` (16 ms) mirrors `src/ui/preview_window/tick.rs::FRAME_WAIT_MS`, which is
+/// `pub(super)` to `preview_window` and therefore not importable here; measuring at another
+/// cadence is not the preview loop.
 ///
-/// The file it is most worth running on is one that decodes as a rate the display cannot
-/// show — a 144 fps file of near-duplicate frames — because that is where the difference
-/// between decoding on the GPU and decoding in software is the largest thing in the
-/// measurement, and where the waste of decoding frames nobody is shown is at its height.
+/// RUN: `cargo test video_take_cost -- --ignored --nocapture`
+///
+/// Most informative on a frame rate the display cannot show (e.g. 144 fps): the engine decodes
+/// every frame, the tick runs ~60 Hz, and decode of undrawn frames dominates CPU.
 #[test]
 #[ignore = "plays the file named in RHP_VIDEO_PERF at the size of the display"]
 fn video_take_cost() {
@@ -556,10 +544,9 @@ fn video_take_cost() {
         picture.0, picture.1
     );
 
-    // The crop the geometry probe would have settled on is not asked for: this is a
-    // measurement of the frame pipeline and the file's own bars are its own business. A
-    // file with a crop is measured a few thousand pixels narrower than this box, which is
-    // what it is played at in the app too.
+    // `crop: None`: no geometry-probe crop, so this measures the full-frame pipeline. The
+    // printed `scales_here(picture, width, height)` line shows whether this run hits
+    // `scale_rows` or only the copy path.
     play(
         &path,
         width,
@@ -579,9 +566,9 @@ fn video_take_cost() {
         scales_here(picture, width, height)
     );
 
-    // The first frame is waited for rather than assumed, because a file the engine cannot
-    // draw has none to arrive and a window measured over a session that never drew is a
-    // measurement of nothing (see `failing_path`).
+    // Wait for the first `Take::Drawn` (timeout `FIRST_FRAME_GIVE_UP`): a session that never
+    // drew has nothing to measure, so a timeout prints and stops instead of reporting zeros.
+    // `copy_frame_into` returns `None` for `Take::Nothing`, `Refused` and `Failed`.
     let mut pixels = Vec::new();
     let ticks = Duration::from_millis(TICK_MS);
     let waiting = Instant::now();
@@ -605,9 +592,8 @@ fn video_take_cost() {
         return;
     }
 
-    // A second of the file is played before the clock is read, so that what is measured is
-    // a preview and not a pipeline coming up: a first frame's decoder, and a device that
-    // has not been made yet if there is a GPU path to make one.
+    // 1 s settling pass before the CPU baseline: excludes decoder/pipeline start-up from the
+    // measured window. `settling_frames` is printed for reference only.
     let settling = Instant::now();
     let mut settling_frames = 0;
     while settling.elapsed() < Duration::from_secs(1) {
@@ -618,10 +604,8 @@ fn video_take_cost() {
         std::thread::sleep(ticks);
     }
 
-    // And what the process's own clock says before and after: the kernel's and the user's
-    // together, since a decode that is handed to a driver runs partly in one and partly in
-    // the other and neither on its own is the cost. A process whose own CPU time cannot be
-    // read has no measurement to make, and says so rather than reporting a zero.
+    // Baseline process CPU before the window: kernel + user together. `None` means
+    // `GetProcessTimes` failed; stop rather than report a fake zero.
     let Some(before) = cpu_hundred_nanoseconds() else {
         println!("this process's own CPU time cannot be read — nothing to measure");
         stop();
@@ -672,21 +656,19 @@ fn video_take_cost() {
     stop();
 }
 
-/// How long the preview loop waits between its ticks, which is the cadence the measurement
-/// above is taken at: `preview_window::FRAME_WAIT_MS`, written out here because that
-/// constant belongs to the loop and this module does not read it.
+/// Preview loop tick cadence in ms used by `video_take_cost`, mirroring
+/// `src/ui/preview_window/tick.rs::FRAME_WAIT_MS` (16). That const is `pub(super)` to
+/// `preview_window`, so this module cannot import it; keep the two in sync.
 const TICK_MS: u64 = 16;
 
-/// How long `video_take_cost` measures a preview for, once it has settled: long enough that
-/// the answer is a number rather than a rounding, and short enough to run before a film is
-/// over — which matters, because a 144 fps file of eight seconds is over a thousand frames
-/// of decode and the file the measurement is most worth running on is twelve minutes long.
+/// Measurement window length for `video_take_cost` after the 1 s settling pass.
+/// UNIT: 8 s — long enough to average out per-tick noise, short enough to finish mid-film.
 const WINDOW: Duration = Duration::from_secs(8);
 
-/// The box a preview is played at, from `RHP_VIDEO_PERF_BOX` as `WIDTHxHEIGHT` or the
-/// default this module's own measurements have been taken at: a 1440p file at `fit` on a
-/// 2560-wide display, which is the box the layout hands `play` and therefore the size at
-/// which every copy and every hand to the compositor is paid for.
+/// Parses `RHP_VIDEO_PERF_BOX` as `WIDTHxHEIGHT` (lowercase `x`, each side trimmed, both
+/// parsed as `u32` and > 0) or returns `default` when unset, malformed or zero.
+/// CONTRACT: never panics; invalid input prints a message and returns `default`
+/// (`video_take_cost` passes `(2493, 1400)`).
 fn box_from_env(default: (u32, u32)) -> (u32, u32) {
     let Ok(setting) = std::env::var("RHP_VIDEO_PERF_BOX") else {
         return default;
@@ -706,9 +688,9 @@ fn box_from_env(default: (u32, u32)) -> (u32, u32) {
     }
 }
 
-/// What this process has spent on the CPU, in 100-nanosecond units: kernel and user
-/// together, since a preview that hands its decoding to a driver spends the time in
-/// whichever of the two the driver spends it in.
+/// Process CPU time in 100-nanosecond `FILETIME` units: `kernel + user` from
+/// `GetProcessTimes(GetCurrentProcess())`; `None` when the call fails (distinguishable from a
+/// genuine 0).
 fn cpu_hundred_nanoseconds() -> Option<u64> {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -718,10 +700,9 @@ fn cpu_hundred_nanoseconds() -> Option<u64> {
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
 
-    // SAFETY: all four out-parameters are the caller's own, initialised, and live for the
-    // duration of the call; `GetCurrentProcess` is a pseudo-handle that is always valid and
-    // is what the process's own times are read from. A refusal reads as no measurement
-    // rather than as a zero, which would flatter everything this is used for.
+    // SAFETY: all four `FILETIME` out-params are live, default-initialised locals;
+    // `GetCurrentProcess()` is a valid pseudo-handle (-1) and `GetProcessTimes` writes the
+    // process times into them. Failure -> `.ok()?` yields `None`, never a fake zero.
     unsafe {
         GetProcessTimes(
             GetCurrentProcess(),
@@ -739,23 +720,22 @@ fn cpu_hundred_nanoseconds() -> Option<u64> {
     Some(as_units(kernel) + as_units(user))
 }
 
-/// The engine's report of a first frame is the one thing a frame transfer may be asked for,
-/// and it arrives as an event on the notify callback rather than as anything to be read off
-/// the engine's own state.
-///
-/// It is the gate `copy_into` waits on: until this flag is set the engine is not ticked, no
-/// transfer is asked for, nothing is written to the caller's pixels and the session is not
-/// recorded as having drawn. `GetReadyState` cannot stand in for it, because a cold read
-/// reaches `HAVE_CURRENT_DATA` before the engine has drawn anything, and the surface a
-/// transfer would read is a bitmap of zeros until it does.
+/// `Notify::EventNotify` sets three independent atomics by event id: `FIRSTFRAMEREADY` ->
+/// `first_frame`, `ERROR` -> `failed`, `ENDED` -> `ended`; all other events are ignored.
+/// CONTRACT: `first_frame` gates `Session::copy_into` — until set, `OnVideoStreamTick` is not
+/// called, no `TransferVideoFrame` is requested, the caller's pixels stay untouched and `drawn`
+/// stays unset. GOTCHA: `GetReadyState() >= HAVE_CURRENT_DATA` on a cold read precedes any
+/// drawn pixel and the destination surface is all zeros until the engine draws, so it cannot
+/// substitute.
+/// XREF: `src/readers/video_player/session.rs::Session::copy_into`.
 #[test]
 fn only_the_engines_own_report_of_a_first_frame_is_taken_as_one() {
     let failed = Arc::new(AtomicBool::new(false));
     let first_frame = Arc::new(AtomicBool::new(false));
     let ended = Arc::new(AtomicBool::new(false));
 
-    // The callback as the engine reaches it: behind a COM object, called by the name the
-    // vtable calls it by.
+    // `ComObject<Notify>` derefs to the impl generated by `#[implement(IMFMediaEngineNotify)]`;
+    // calling `EventNotify` directly exercises the handler the engine reaches through COM.
     let notify = windows::core::ComObject::new(Notify {
         failed: Arc::clone(&failed),
         first_frame: Arc::clone(&first_frame),
@@ -794,8 +774,7 @@ fn only_the_engines_own_report_of_a_first_frame_is_taken_as_one() {
         "an error is still an error, recorded on its own flag beside this one"
     );
 
-    // The end of a file the engine was asked to play once, which is
-    // the word a pinned sound whose loop switch is off is advanced by.
+    // ENDED is what `audio_ended` reads for a non-looping pinned sound.
     notify
         .EventNotify(MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32, 0, 0)
         .expect("the callback");
@@ -806,9 +785,12 @@ fn only_the_engines_own_report_of_a_first_frame_is_taken_as_one() {
     );
 }
 
-/// **A picture-only retry is only ever asked of a video that is playing.** With no session
-/// there is nothing to rebuild, and a retry already begun is not rebuilt again — the guard is
-/// what keeps a file whose picture the engine cannot draw from restarting on every tick.
+/// `retry_video_only` guard: returns `false` with no session (this test stops any session
+/// first), for a sound (`bitmap.is_none()`), or when the session is already `video_only`.
+/// INVARIANT: at most one picture-only rebuild per session — `video_only` prevents a file whose
+/// audio codec is missing (e.g. AC-3/E-AC-3 on Windows without that decoder) from being rebuilt
+/// on every tick.
+/// XREF: `src/readers/video_player/playback.rs::retry_video_only`.
 #[test]
 fn a_picture_only_retry_needs_a_running_video_and_runs_once() {
     stop();

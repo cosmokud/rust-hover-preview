@@ -1,5 +1,6 @@
-//! What the app asks of a running engine — start, stop, pause, seek, resize — and the file-level
-//! probes that decide whether one is started at all. See the module above for the reasoning.
+//! Engine session API (play/stop/pause/seek/resize/volume/ended) and the file-level probes
+//! (`header`, `can_play`/`plays`, `dimensions`) that decide whether a session starts.
+//! XREF: parent module doc `src/readers/video_player.rs` for engine/decoding rationale.
 
 use super::frame_copy::{open_stream, presentation_duration, surface, unpack_pair};
 use super::session::{Session, Take};
@@ -22,15 +23,15 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 
-/// What the letterboxing is filled with, where a box has any letterboxing in it at all.
+/// Letterbox fill colour passed to `IMFMediaEngine::TransferVideoFrame`: opaque black
+/// (`rgbAlpha = 255`).
 ///
-/// The box a preview is placed at is the shape of the picture that goes into it — the probe's
-/// crop where it settled on one, the frame itself where it did not — so an ordinary preview is
-/// filled to its own edges and this is never reached. What is left for it is the box that has
-/// been given another shape since: a pinned window dragged by its edges, into which the engine
-/// scales the picture and pads what is left. A video is an opaque rectangle — the window it
-/// used to be played in was opaque too — so the padding is black rather than the backdrop the
-/// rest of a frame is composited over.
+/// The preview box is placed at the picture's displayed shape (probe crop's `displayed_shape`
+/// when a crop is settled, else the frame's — see
+/// `src/ui/preview_window/video_probe.rs::probe_video_geometry`), so ordinary previews fill
+/// their own edges and never hit this. Only a box reshaped later — a pinned window dragged by
+/// its edges — lets the engine scale into it and pad; padding is opaque black because video is
+/// an opaque rectangle, not the compositor's backdrop.
 pub(super) const BORDER: MFARGB = MFARGB {
     rgbBlue: 0,
     rgbGreen: 0,
@@ -38,127 +39,104 @@ pub(super) const BORDER: MFARGB = MFARGB {
     rgbAlpha: 255,
 };
 
-/// How long a seek a session was asked for may wait for the engine to be ready for one.
+/// Give-up bound for a queued seek waiting on the engine's ready state (`Session::take_pending`).
+/// UNIT: 3 s measured from session start (`Session::began`), not from the seek.
 ///
-/// Reading a file's own header is a fraction of a second's work for a file on this machine —
-/// it is the header, not the file — so this is a give-up rather than a wait anything is
-/// expected to reach. What it is here for is the file the engine never gets to the header of:
-/// what a sound is answered with then is its beginning, rather than a seek asked for again on
-/// every read of its clock for as long as it is hovered.
+/// Reading a container header is sub-second work; this only bounds a file the engine never
+/// reaches `MF_MEDIA_ENGINE_READY_HAVE_METADATA` on. On expiry `pending_seek` is dropped and
+/// the sound stays at its beginning instead of retrying on every `apply_seek` tick.
 pub(super) const SEEK_GIVE_UP: Duration = Duration::from_secs(3);
 
-/// How long a session is given to hand over its first frame before the engine is taken to be
-/// failing at the file rather than slow to start it.
+/// Give-up bound for a session to deliver its first frame before the engine is treated as
+/// failing at the file rather than slow. UNIT: 3 s from `Session::began`.
 ///
-/// Reading a file's first frame is a fraction of a second's work for a file on this machine, so
-/// this is a give-up rather than a wait anything is expected to reach. It is generous on purpose:
-/// what the answer does is hand the file to FFmpeg's player, and a file that was merely slow to
-/// start would be a preview taken away from the engine that could have drawn it.
+/// Sub-second work on a local file; generous on purpose because expiry feeds `engine_is_failing`
+/// and `a_video_only_retry_failed`, after which the app marks the file unplayable
+/// (`mark_unplayable`) and routes it to the next player (ffplay where installed); a merely slow
+/// start would lose the engine that could have drawn it.
 pub(super) const FIRST_FRAME_GIVE_UP: Duration = Duration::from_secs(3);
 
-/// How many transfers in a row have to fail before a session is a session that has failed.
+/// Consecutive refused frame transfers (`Session::transfer_failures`) before the session is
+/// marked failed. UNIT: tick count at `FRAME_WAIT_MS` = 16 ms
+/// (`src/ui/preview_window/tick.rs`) -> 188 * 16 ms = 3.008 s, the nearest whole tick >=
+/// `FIRST_FRAME_GIVE_UP`; `tests::a_transfer_that_keeps_failing_is_a_session_that_has_failed`
+/// pins that equality.
 ///
-/// A transfer that fails is not a video that has stopped: it is a video the engine is offering
-/// a frame of and will not give over. One of those is ordinary — a seek asks the engine for a
-/// frame it has not decoded yet, a loop lands on the time it started from, a gap in a file is a
-/// gap — and a run of them is what is not ordinary. What this bounds is therefore a *run*, and
-/// it is counted in ticks rather than seconds for the reason [`FIRST_FRAME_GIVE_UP`] is counted
-/// in seconds: the two are the same length of time measured two ways, the preview loop turning
-/// sixty times a second, and a bound in seconds would have to assume that sixty itself.
+/// One failed transfer is ordinary (seek to an undecoded frame, loop landing on its start, a
+/// gap); only a run is a fault. Counted in ticks so no tick rate is assumed; matched to
+/// `FIRST_FRAME_GIVE_UP`'s 3 s so "engine cannot draw this file" arrives in about the same time
+/// as "engine has not drawn this file". A much shorter bound would hand good films to ffplay on
+/// a quarter-second network hiccup.
 ///
-/// One hundred and eighty-eight is three seconds of those ticks — the nearest whole tick at or
-/// above [`FIRST_FRAME_GIVE_UP`], which is the resolution a count of ticks has — and deliberately
-/// so: the answer to "this engine cannot draw this file" should arrive in about as long as the
-/// answer to "this engine has not drawn this file", whatever order the two mistakes arrive in. A
-/// bound a great deal shorter would hand a perfectly good film over to FFmpeg's player every time
-/// a network drive hiccuped for a quarter of a second.
-///
-/// What this is for is the fault that has no symptom at all. A session that has drawn a frame
-/// and cannot draw another keeps the frame it had and reports nothing: the picture on screen is
-/// the picture from a second ago and every question the app asks it is answered well. That is
-/// exactly what the DXGI device manager does to a preview on this machine — one frame off the
-/// software path, then nothing but refusals off the hardware one (see this module's own note on
-/// where the decoding happens).
+/// Targets the symptomless freeze: after one frame the DXGI device manager refuses every later
+/// transfer while the engine reports nothing (see "Where the decoding happens" in
+/// `src/readers/video_player.rs`).
 pub(super) const TRANSFER_FAILURES_GIVE_UP: u32 = 188;
 
-/// Whether a run of transfers that all failed is a session that has failed, which is the whole
-/// of what the count above is for.
+/// Whether a consecutive-refusal run has reached `TRANSFER_FAILURES_GIVE_UP` (the count above).
 ///
-/// A function of one number rather than of a session and a clock because the question has to be
-/// answerable without one: the run *is* the evidence, and what it has to be judged against is a
-/// count rather than a moment, since a session that took a seek to get here has no useful moment
-/// to measure a gap against.
+/// Pure function of one number, not of a session/clock, so tests can ask it: the run is the
+/// evidence, and a session that took a seek to get here has no useful start moment to measure a
+/// gap against.
 pub(super) fn a_run_of_refusals_is_a_failure(run: u32) -> bool {
     run >= TRANSFER_FAILURES_GIVE_UP
 }
 
-/// How much bigger than the picture a box has to be before this side is the one that scales into
-/// it, as a share of the picture's own size: one part in fifty.
+/// Box/picture size ratio above which this side resamples instead of letting the engine scale.
+/// UNIT: multiplier 1.02 (+2%, one part in fifty).
 ///
-/// The choice is between the two engines, and they cost very different amounts. The engine
-/// scales on the GPU as part of the frame it is already writing, so its share of the work is
-/// nothing this app can measure; this side's share is a scalar bilinear over every pixel of
-/// every frame, on the preview thread (see [`scale_rows`](super::frame_copy::scale_rows)). So the answer to "who is bigger" has
-/// to be a threshold and not a comparison, and what it is worth is a trade between a picture
-/// very slightly too small for its box — where the engine scales and the difference is a
-/// hundredth of a pixel per pixel, and nobody would ever have known — against the alternative,
-/// where a box one pixel wider than the picture sends a whole film down the scalar path and
-/// pays for it on every frame.
-///
-/// What makes this the number rather than anything near it is that the two sizes do not move
-/// together. A box is the picture at the scale setting times the share of the work area it was
-/// given, and the layout computes both in integers: a 1920-wide picture at 50% is 960 and
-/// nothing is round, so the smallest enlargement a box of a whole size can arrive at is a
-/// fraction of a percent, and a threshold of a hair would fire on nearly every file at every
-/// setting but 100%. Two per cent is above every one of those and far below the enlargements
-/// worth resampling for, and the largest share that is not worth it — a 4K file shown on a
-/// 4K display by `fit`, where the two sizes are within a pixel of one another — is exactly the
-/// case this is here for.
+/// Two engines, very different cost: engine scaling is GPU work inside the frame it already
+/// writes (unmeasurable here); this side's share is scalar bilinear over every frame pixel on
+/// the preview thread (`super::frame_copy::scale_rows`). Hence a threshold, not `box > picture`:
+/// a 4K file on a 4K display via `fit` lands ~1% over (e.g. 3878x2182 for 3840x2160) and must
+/// stay on the engine. Layout rounds integer scales (e.g. 1920 at 50% = 960), so a hair threshold
+/// would fire on nearly every file below 100%; 2% clears that rounding and stays far below
+/// enlargements worth resampling (see
+/// `tests::only_an_enlargement_worth_the_resampler_comes_to_this_side`).
 const ENLARGEMENT_WORTH_RESAMPLING: f64 = 1.02;
 
-/// The engine's event sink, which is what the engine needs before it will run at all —
-/// `MF_MEDIA_ENGINE_CALLBACK` is required in every mode.
+/// `IMFMediaEngineNotify` sink; `MF_MEDIA_ENGINE_CALLBACK` is required in every engine mode and
+/// `Session::begin` always sets it.
 ///
-/// Three events are acted on and the rest are thrown away: an engine that reports an error has
-/// nothing left to hand over, and what this side does about that is stop asking it for
-/// frames; an engine that reports its first frame has a picture to give, which is the only
-/// thing that makes a frame transfer worth asking for; and an engine that reports the end of
-/// its file has said the one thing a sound asked not to loop is waiting to hear (see
-/// [`audio_ended`]). The callback arrives on a thread of the engine's own, so what it
-/// touches is an atomic and nothing else.
+/// Only these events are acted on, each by storing `Release` into an `Arc<AtomicBool>` (the
+/// callback runs on an engine-owned thread and touches nothing else):
+/// - `MF_MEDIA_ENGINE_EVENT_ERROR` -> `failed`: the engine has nothing left to hand over;
+///   `is_playing` and `Session::copy_into` stop trusting the session.
+/// - `MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY` -> `first_frame`: the only proof a picture exists
+///   to take; gates `Session::copy_into` (see
+///   `tests::only_the_engines_own_report_of_a_first_frame_is_taken_as_one`).
+/// - `MF_MEDIA_ENGINE_EVENT_ENDED` -> `ended`: only fires when the engine was asked not to loop;
+///   read by `audio_ended` and `Session::copy_into`.
+///
+/// Other events are ignored.
 #[implement(IMFMediaEngineNotify)]
 pub(super) struct Notify {
+    /// Engine-reported fatal error (`MF_MEDIA_ENGINE_EVENT_ERROR`), stored `Release`.
     pub(super) failed: Arc<AtomicBool>,
-    /// That the engine has decoded a frame of the file and handed it over, which is its own word
-    /// about the file and the one thing here that means a picture exists to be taken.
+    /// Engine decoded and handed over a frame (`MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY`), stored
+    /// `Release`; proves a picture exists to take.
     pub(super) first_frame: Arc<AtomicBool>,
-    /// That the engine played the file to its end, which is only ever set where the
-    /// session was asked not to loop: a looping engine reports no end, so the flag
-    /// stays down and nothing asks it.
+    /// Engine played the file to its end (`MF_MEDIA_ENGINE_EVENT_ENDED`), stored `Release`. Only
+    /// ever set for a session asked not to loop (a looping engine never ends); cleared by
+    /// `Session::seek`.
     pub(super) ended: Arc<AtomicBool>,
 }
 
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
     fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> windows::core::Result<()> {
-        // The failure the app acts on first: an error is the flag being set, and there is
-        // nothing for this engine to hand over after that.
+        // ERROR -> failed; this engine has nothing left to hand over.
         if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
             let _ = (param1, param2);
             self.failed.store(true, Ordering::Release);
         }
 
-        // The engine saying it has decoded a frame of the file and handed it over, which is the
-        // only answer that means there is a picture here to take. Everything above this line is
-        // about a file the engine cannot play; this is about one it can.
+        // FIRSTFRAMEREADY -> first_frame; the only proof a picture exists to take.
         if event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32 {
             self.first_frame.store(true, Ordering::Release);
         }
 
-        // The engine saying it played the file to the end, which only a session asked
-        // not to loop ever says: the loop the engine runs on its own otherwise ends
-        // nothing. The end is a word and not a stop — the engine stays ready to be
-        // asked of — so it is a flag set rather than a session taken (see
-        // [`audio_ended`]).
+        // ENDED -> ended; only for a non-looping session. A flag, not a stop: the engine
+        // stays ready to be asked for frames/position.
         if event == MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32 {
             let _ = (param1, param2);
             self.ended.store(true, Ordering::Release);
@@ -168,37 +146,28 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     }
 }
 
-// The playback this thread is running, if it is running one.
+// The engine session owned by the preview thread, if any.
 //
-// It is thread-local because it is not shared: the preview thread is the only thread that
-// starts a video, asks for its frames or stops it, and a media engine belongs to the
-// apartment that made it. The two threads that have to agree about *which* engine plays a
-// video — the load worker measuring a file and the preview thread placing it — only read
-// `codecs::plays_video_natively`, which is not this state.
+// INVARIANT: thread-local only — the preview thread is the sole production caller of
+// play/play_audio/copy_frame_into/resize/stop, and a media engine belongs to the COM apartment
+// that created it. Threads that must agree on *which* engine plays a video (video probe worker,
+// layout, preview thread) ask `crate::ui::preview_window::video_hw::resolve_video_engine` /
+// `video_route` (`named_for_the_media_engine` -> `plays`), never this slot.
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
-/// The size a video asks to be shown at — its frame, corrected for the pixel shape the
-/// file says it has — or `None` when this machine cannot open the file at all.
+/// Displayed size of `path` (`displayed_shape` of the raw frame and its pixel aspect); `None`
+/// if the media stack cannot open the file (no video media type, zero frame size, MF down).
 ///
-/// This is the measuring half of the path, and it runs on whatever thread the layout is
-/// on: what a video's size is has to be known before a preview is placed, and the answer
-/// is also the one that decides whether there is a preview to place. A file no reader
-/// claims — an `.flv`, a `.rmvb`, an MPEG program stream — is answered with no size, which
-/// is how the layout drops it rather than opening a box nothing would be drawn into.
+/// Test/perf-only: `src/readers/video_player.rs` re-exports it under `#[cfg(test)]` only and
+/// non-test builds mark it `allow(dead_code)`. Production geometry goes through `header` in
+/// `src/ui/preview_window/video_probe.rs::probe_video_geometry` (and
+/// `src/ui/preview_window/custom_preview.rs::base_size`). Only caller: `tests::video_take_cost`
+/// (a bare size for a perf run of the frame pipeline).
 ///
-/// It is the source reader that is asked rather than the engine, because this question is
-/// asked before there is anything to play: the reader opens the file, reports the first
-/// video stream's own media type and is dropped, so a hover that is turned down costs a
-/// header parse rather than a player.
-///
-/// It is [`header`]'s shape half alone: a caller that wants the film's length as well as its
-/// size asks for the header itself (see `probe_video_geometry`).
-///
-/// It is asked of by the media engine's own measurements rather than by the app, whose geometry
-/// probe reads the header directly: a size and nothing else is exactly what a perf run of the frame
-/// pipeline needs (see `tests::video_take_cost`).
+/// `header` opens a source reader, reads the first video stream's native media type and drops
+/// it: a header parse, no player or decoder chain.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let header = header(path)?;
@@ -210,42 +179,39 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     ))
 }
 
-/// What a film's own header says about it, read by the media stack rather than by an external
-/// program: the size of the frame, the shape of one of its pixels, how long the file plays, the
-/// codec the picture is in and the pace it plays at.
+/// Container facts about a film from Media Foundation's source reader (not FFprobe): raw frame
+/// size, pixel aspect, presentation duration, codec name and frame rate.
 ///
-/// **It is the shape and the length a film needs before any player is begun, and neither needs
-/// FFprobe to answer.** The reader is opened over the file, reports the first video stream's own
-/// media type, is asked for the media source's presentation length — which is the container's
-/// answer rather than a decoder's — and is dropped. It is the same parse the engine's own
-/// `dimensions` has always been, widened by the one fact the length is, so that a machine with no
-/// FFmpeg on it can still place a film mpv plays and draw a seekbar against it.
+/// WHY: shape and length are needed before any player starts and must not depend on FFprobe;
+/// `header` opens the reader, reads the first video stream's native media type, asks the media
+/// source for `MF_PD_DURATION` (`presentation_duration`) and drops it. Consumers: the geometry
+/// probe for Native/mpv routes (`src/ui/preview_window/video_probe.rs::probe_video_geometry`)
+/// and the custom preview size fallback (`src/ui/preview_window/custom_preview.rs::base_size`).
 ///
-/// **No decoder chain is built here**, which is what separates it from `can_play`: the header is
-/// the container's, so a file this machine cannot decode still has one this can read.
+/// CONTRACT: no decoder chain is built here (unlike `can_play`), so a file this machine cannot
+/// decode can still yield a header.
 #[derive(Clone, Copy)]
 pub struct Header {
-    /// The frame's own size, in the file's pixels — not the size it is displayed at, which
-    /// `displayed_shape` is the rule for.
+    /// Raw frame size in file pixels; NOT the displayed size — apply `aspect` via
+    /// `displayed_shape`.
     pub frame_width: u32,
     pub frame_height: u32,
-    /// The shape of one pixel as the file states it, `(1, 1)` where it says nothing usable.
+    /// Pixel aspect `(n, d)` as stated; `(1, 1)` when absent or either part is 0.
     pub aspect: (u32, u32),
-    /// How long the file plays, where the container says.
+    /// Container presentation length in seconds (`presentation_duration`); `None` if unstated.
     pub duration: Option<f64>,
-    /// The codec's own name, where the media type names one this side knows — `H.264`, `H.265`,
-    /// `VP9`, `AV1` and the rest of the table below — so a caption's verbose facts can say what a
-    /// film is in without a second probe.
+    /// Codec display name from `codec_name` (`H.264`, `H.265`, `VP9`, `AV1`, ...); feeds verbose
+    /// caption facts through `VideoHeader.codec`.
     pub codec: Option<&'static str>,
-    /// Frames a second, where the media type states a rate that is not zero — the same pace a
-    /// caption's verbose facts name, read off the same media type the size comes from.
+    /// Media-type frame rate (numerator / denominator); `None` if either part is 0. Feeds verbose
+    /// caption facts through `VideoHeader.fps`.
     pub fps: Option<f64>,
 }
 
-/// The codec's own name for a media type's subtype GUID, where this side knows one.
+/// Display name for a Media Foundation video subtype GUID, or `None` if unnamed.
 ///
-/// The table is the media stack's own video formats, which is the same list the codec check above
-/// asks about; a subtype no line names is a codec with no name here rather than a guess at one.
+/// Same video formats as the Components rows in `src/formats/codecs.rs::video` (H.264, HEVC,
+/// VP9, AV1, MPEG-2, MPEG-4/WMV, Theora); unknown subtypes stay `None` (no guessing).
 fn codec_name(subtype: windows::core::GUID) -> Option<&'static str> {
     if subtype == MFVideoFormat_H264 {
         Some("H.264")
@@ -268,10 +234,11 @@ fn codec_name(subtype: windows::core::GUID) -> Option<&'static str> {
     }
 }
 
-/// The header of `path`, read by the media stack Windows has (see [`Header`]).
+/// Read `path`'s container header through Media Foundation (see [`Header`]); `None` if MF is not
+/// started, the stream/reader/native video media type cannot be opened, or frame size is 0.
 ///
-/// It is `dimensions` with the two facts it was always opening the file for but never answered:
-/// the pixel shape as a ratio rather than already applied, and the container's own length.
+/// CONTRACT: raw frame size + aspect ratio (not `displayed_shape`), container duration, codec
+/// name and fps; builds no decoder chain.
 pub fn header(path: &Path) -> Option<Header> {
     if !codecs::mf_started() {
         return None;
@@ -290,16 +257,14 @@ pub fn header(path: &Path) -> Option<Header> {
         return None;
     }
 
-    // A file that states no ratio states the square pixel, which is what the layout assumes for
-    // one (see `displayed_shape`).
+    // CONTRACT: absent/unusable ratio -> (1, 1) square pixel; `displayed_shape` relies on it.
     let aspect = unsafe { media_type.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO) }
         .ok()
         .map(unpack_pair)
         .filter(|(n, d)| *n > 0 && *d > 0)
         .unwrap_or((1, 1));
 
-    // The pace the media type states, as a packed pair of numbers a second: a rate with no
-    // numerator or no denominator is no answer rather than a zero pace.
+    // UNIT: packed (numerator, denominator) via `unpack_pair`; either part 0 -> None.
     let fps = unsafe { media_type.GetUINT64(&MF_MT_FRAME_RATE) }
         .ok()
         .map(unpack_pair)
@@ -320,21 +285,20 @@ pub fn header(path: &Path) -> Option<Header> {
     })
 }
 
-/// The shape a frame is displayed at, given its own size and the shape of one of its pixels.
+/// Displayed `(width, height)` for a frame of `width x height` with pixel aspect `aspect`
+/// (`(n, d)`): `n > d` stretches width, `n < d` stretches height.
 ///
-/// A pixel that is not square makes the picture a different shape from its frame, and which
-/// axis grows is whichever the ratio takes past one — a DVD's 720 x 480 is shown as 4:3 by a
-/// pixel that is wider than it is tall, and a file that stores 1080 x 1080 through a 9:16 pixel
-/// is a portrait film. Both players read the same ratio from different places (the source
-/// reader here, FFprobe's `sample_aspect_ratio` there), so this rule is stated once.
+/// Both players get the aspect from different places (source reader here; FFprobe's
+/// `sample_aspect_ratio` in `src/ui/preview_window/video_probe.rs`) and apply this one rule.
+/// INVARIANT: zero size/aspect or `n == d` returns the input unchanged; otherwise both
+/// output axes are >= 1.
 pub fn displayed_shape(width: u32, height: u32, aspect: (u32, u32)) -> (u32, u32) {
     let (n, d) = (u64::from(aspect.0), u64::from(aspect.1));
     if width == 0 || height == 0 || n == 0 || d == 0 || n == d {
         return (width, height);
     }
 
-    // Rounded half up rather than truncated, and never down to nothing: a zero-height shape is
-    // not a picture, and `d > n` only ever grows the height.
+    // Round half up; `max(1)` so a downscale never yields a zero axis.
     if n > d {
         let shown = ((u64::from(width) * n + d / 2) / d) as u32;
         (shown.max(1), height)
@@ -344,56 +308,49 @@ pub fn displayed_shape(width: u32, height: u32, aspect: (u32, u32)) -> (u32, u32
     }
 }
 
-/// The part of a video's own frame a preview is drawn from: the rectangle the geometry probe's
-/// cropdetect pass settled on, in the frame's own pixels, together with the frame it is a part
-/// of.
+/// Crop rectangle of a raw video frame (geometry probe's cropdetect result), in file pixels,
+/// plus the raw frame it lies within.
 ///
-/// It is the one thing about a crop that both players have to be told, and each is told it in
-/// its own terms — FFmpeg's player as a filter on its command line, and the engine as the source
-/// rectangle of its frame transfer, which is normalized over the frame rather than in pixels
-/// (see [`source_rect`]). What it is for is the difference between a box with black bars in it
-/// and a picture that fills the box: the box is placed at the crop's shape, so a *whole* frame
-/// drawn into one is scaled down to fit and padded with the border colour on the two sides the
-/// file's own bars leave over.
+/// Both players are told it in their own terms: ffplay as a `vf` filter in pixels, the media
+/// engine as `source_rect` normalized over the raw frame. The probe sizes the box at the crop's
+/// displayed shape (`displayed_shape(crop.width, crop.height, aspect)`), so a whole frame drawn
+/// into it is scaled down and padded with `BORDER` on the sides the file's bars left over.
+/// XREF: `src/ui/preview_window/video_probe.rs::probe_video_geometry`.
 #[derive(Clone, Copy)]
 pub struct Crop {
     pub x: u32,
     pub y: u32,
     pub width: u32,
     pub height: u32,
-    /// The frame the rectangle is a part of: the probe reads both together, and what the engine
-    /// is told is the rectangle as a share of this.
+    /// Raw frame the rectangle lies within; `source_rect` normalizes against this.
     pub frame_width: u32,
     pub frame_height: u32,
 }
 
-/// The picture a preview of a video is drawn from: the size the file is shown at, and — where the
-/// probe settled on one — the part of the frame that picture is cut from.
+/// What a video preview draws from: displayed size (`width`/`height`) plus optional `crop`.
 ///
-/// The two halves are what the choice of who scales the picture is made of, so they are handed
-/// over together rather than one being worked out from the other: a box larger than the picture
-/// is a picture this side scales into it, and a box that is not is one the engine scales into it
-/// (see [`play`]).
+/// CONTRACT: `width`/`height` are what `scales_here` compares the box against (box larger by
+/// `ENLARGEMENT_WORTH_RESAMPLING` on either axis -> this side resamples; otherwise the engine
+/// fills the box). `crop` becomes the session's `source` via `source_rect`. A sound passes
+/// `Picture::default()` (0 x 0, no crop).
 #[derive(Clone, Copy, Default)]
 pub struct Picture {
-    /// The size the picture is shown at — the box at 100%, and what every other share of the
-    /// setting is a share of. A sound has no picture and is played with none of this.
+    /// Displayed size at 100% (frame or crop shape); other scales are a share of this. A sound
+    /// has 0 x 0 and no picture.
     pub width: u32,
     pub height: u32,
-    /// Where in the frame the picture is taken from, where the file carries its own bars: the
-    /// rectangle both players are told about, each in its own terms (see [`Crop`]).
+    /// Where in the frame the picture is taken from when the file carries its own bars; told to
+    /// both players (see [`Crop`]).
     pub crop: Option<Crop>,
 }
 
-/// A crop as the rectangle the engine's frame transfer is asked for — the same region, in the
-/// normalized coordinates that call takes — or nothing at all for a rectangle with no area in
-/// it or a frame with no size.
+/// Normalizes `Crop` into the `MFVideoNormalizedRect` for `TransferVideoFrame`; `None` if the
+/// crop or the frame has a zero axis.
 ///
-/// **The frame this is normalized over is the raw one**, the decoded frame as the file holds it,
-/// while the surface it is transferred into is the displayed shape (`Picture::width/height`, which
-/// the file's pixel aspect has already been applied to — see [`displayed_shape`]). The two are
-/// deliberately different spaces: the rectangle is cut out of the frame in the frame's pixels, and
-/// the engine draws it into a surface whose size is the shape the picture is shown at.
+/// GOTCHA: normalized over the RAW frame (`Crop::frame_width/frame_height`) while the transfer
+/// surface is the displayed shape (`Picture::width/height`, pixel aspect already applied by
+/// `displayed_shape`). The rectangle is cut in raw-frame pixels and drawn into a surface sized
+/// to the displayed shape.
 pub(super) fn source_rect(crop: Crop) -> Option<MFVideoNormalizedRect> {
     if crop.width == 0 || crop.height == 0 || crop.frame_width == 0 || crop.frame_height == 0 {
         return None;
@@ -410,23 +367,17 @@ pub(super) fn source_rect(crop: Crop) -> Option<MFVideoNormalizedRect> {
     })
 }
 
-/// Start playing `path` into a surface of `width` by `height`, at `volume` per cent, from the
-/// picture `picture` names.
+/// Start playing `path` into a `width x height` box at `volume` percent, from `picture`.
 ///
-/// The two sizes are what settles who scales the picture into that box: a box meaningfully
-/// larger than the picture is a file being shown above its own size, and one the engine is
-/// asked for at the picture's own size and this side scales (see [`scale_rows`](super::frame_copy::scale_rows)), while a box
-/// that is not larger is the engine's to fill as it always was (see `scales_here`). What the
-/// first costs is a resample of every frame and what the second costs is nothing beyond the
-/// copy every frame paid before it — a preview drawn at or below the picture's own size is the
-/// copy it always was, and a preview drawn a per cent above it is deliberately left there too,
-/// since the difference between the two engines' scaling and this one's is not worth a whole
-/// film at a hundredth of a pixel (see [`ENLARGEMENT_WORTH_RESAMPLING`]).
+/// Scaling split (`scales_here` + `ENLARGEMENT_WORTH_RESAMPLING`): a box larger than the picture
+/// on either axis by > 2% -> engine delivers at picture size into a picture-sized surface and
+/// this side resamples (`super::frame_copy::resample_locked` -> `scale_rows`); otherwise the
+/// engine fills the box and `copy_locked` copies. A preview drawn a per cent above 100% stays on
+/// the copy path deliberately (a hundredth of a pixel is not worth resampling a whole film).
 ///
-/// Anything already playing is stopped first, so a video is never two videos. A call that
-/// could not start one leaves nothing behind rather than a session that will never produce
-/// a frame: [`is_playing`] answers for that, and the hover it was for is answered with no
-/// preview.
+/// CONTRACT: stops any running session first (`stop`); zero width/height or MF not started
+/// returns with no session. Failure to begin leaves no session; callers check [`is_playing`].
+/// Forwards `picture`, `volume`, `loop_` and `video_only = false` to `Session::begin`.
 pub fn play(path: &Path, width: u32, height: u32, volume: u32, picture: Picture, loop_: bool) {
     stop();
 
@@ -447,19 +398,20 @@ pub fn play(path: &Path, width: u32, height: u32, volume: u32, picture: Picture,
     }
 }
 
-/// Rebuild the running film as the picture alone, with its audio streams deselected and the
-/// engine told to continue past a codec it has not got.
+/// Rebuild the running video session as picture-only: audio streams deselected
+/// (`Session::begin` -> `deselect_audio_streams`) and `MF_MEDIA_ENGINE_CONTINUE_ON_CODEC_ERROR`
+/// set, muted at volume 0.
 ///
-/// **A missing audio decoder is not a film this machine cannot draw.** Windows 11 24H2 and later
-/// ship no AC-3/E-AC-3 decoder, and a file carrying one fails the media engine before its first
-/// frame — the whole playback is marked unsupported for the soundtrack's sake. Where there is a
-/// fallback player the film is handed to FFmpeg instead (see `mark_unplayable`); where there is
-/// none, this is the native answer: the same file, the same box, the same picture, and silence.
-/// The retry is only ever made once per session (a session rebuilt this way answers no here).
+/// WHY: Windows 11 24H2+ ships no AC-3/E-AC-3 decoder; a file carrying one fails the engine
+/// before its first frame (error event). Where a fallback player is available the file is handed
+/// to ffplay instead (`video_hw::a_player_fallback_is_available` -> `mark_unplayable`); where not,
+/// this is the native answer: same file/box/picture, silent.
 ///
-/// Answers whether a picture-only session was begun. The caller keeps waiting for its first
-/// frame as it did for the original session; the placeholder already in `CURRENT_MEDIA` is the
-/// buffer the retried engine writes into.
+/// CONTRACT: `true` iff a picture-only session began. At most once per session: `false` when no
+/// session, no surface (`bitmap.is_none()`, i.e. a sound), or `session.video_only` already set.
+/// On success the caller keeps waiting for a first frame; the placeholder frame buffer in
+/// `CURRENT_MEDIA` (`MediaData::frames`, written by `MediaData::take_native_video_frame`) is what
+/// the retried engine's frames are copied into.
 pub fn retry_video_only() -> bool {
     SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -481,12 +433,12 @@ pub fn retry_video_only() -> bool {
 
         if let Some(mut old) = slot.take() {
             old.shut_down();
-            // Dropping the session lets the player go before the source it was reading from
-            // (`engine` is declared before `byte_stream`).
+            // Drop order: `engine` is declared before `byte_stream`, so the player is released
+            // before the stream it reads from.
         }
 
-        // Volume zero asks the engine for a muted session, and `video_only` sets the attribute
-        // that lets it keep drawing the picture when the audio track is the stream it lacks.
+        // Volume 0 -> muted session; `video_only` sets CONTINUE_ON_CODEC_ERROR so the engine
+        // keeps drawing video when the missing stream is audio.
         if let Some(session) =
             Session::begin(&path, Some((width, height)), picture, 0, 0.0, loop_, true)
         {
@@ -498,23 +450,14 @@ pub fn retry_video_only() -> bool {
     })
 }
 
-/// Start playing `path` as a sound at `volume` per cent and `start` seconds in:
-/// the same engine and the same file, with no surface and nothing to draw, and
-/// the file gone round for as long as the sound is on screen where `loop_`
-/// says so.
+/// Start `path` as a sound at `volume` percent, `start` seconds in; no surface (audio only) and
+/// loops per `loop_`.
 ///
-/// Anything already playing is stopped first, so a sound is never two sounds. A call that could
-/// not start one leaves nothing behind rather than a session that will never make a noise:
-/// [`is_playing`] answers for that, and the card the hover shows stands alone.
-///
-/// Where the sound starts is the caller's answer rather than this one's — what a file's own
-/// length is, and what the tray has been asked for, are questions this side is not asked (see
-/// `audio_seek`). What it is handed is a number of seconds, and a sound that starts at the
-/// beginning is handed zero.
-///
-/// A sound asked not to loop is one the engine plays once, and the end of it
-/// is what a pinned sound whose loop switch is off is advanced by (see
-/// [`audio_ended`]).
+/// CONTRACT: stops any running session first (`stop`); if MF is not started or `Session::begin`
+/// fails, leaves no session ([`is_playing`] reports it and the card stands alone). `start` is
+/// caller-computed seconds (`src/readers/audio_seek.rs::start_position`); 0 = beginning. `loop_`
+/// is the caller's loop switch (`audio_engine::pin_audio_loops`); a non-looping engine fires
+/// `ENDED`, which `audio_ended` reads.
 pub fn play_audio(path: &Path, volume: u32, start: f64, loop_: bool) {
     stop();
 
@@ -522,8 +465,7 @@ pub fn play_audio(path: &Path, volume: u32, start: f64, loop_: bool) {
         return;
     }
 
-    // A sound has no picture, so there is no frame for a crop to be a part of and none is
-    // handed over: the argument is a video's question and is answered as one by the caller.
+    // A sound has no picture/crop: `Picture::default()` (0 x 0) -> `scales_here` false.
     if let Some(session) =
         Session::begin(path, None, Picture::default(), volume, start, loop_, false)
     {
@@ -531,13 +473,15 @@ pub fn play_audio(path: &Path, volume: u32, start: f64, loop_: bool) {
     }
 }
 
-/// Hold the sound or picture where it is, or let it go on.
+/// Pause or resume the running engine session; no-op with no session.
 ///
-/// It is the engine's own pause, which is the one thing this app cannot do for itself: what is
-/// playing is decoded ahead of the clock, and a pause that only stopped drawing would go on
-/// playing. What it is asked by is a pinned preview's transport bar — the one window of this
-/// app's that has buttons of its own — and it does nothing where nothing is playing, which is a
-/// pin whose file has already been let go.
+/// WHY the engine's own Pause()/Play(): playback is decoded ahead of the clock, so stopping only
+/// drawing would keep audio playing. Callers: pin transport/key toggle
+/// (`pin_playback::toggle_pinned_playback`, `toggle_pinned_audio`), pin bubble park/restore
+/// (`pin_bubble::bubble_playback_to_park`, `put_back_bubble_playback`), native pass-end hold
+/// (`video_retire::answer_native_pass_end`).
+///
+/// Clears `session.drawn` so the next tick redraws even if the engine hands back the last pts.
 pub fn set_paused(paused: bool) {
     SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -554,32 +498,23 @@ pub fn set_paused(paused: bool) {
             }
         };
 
-        // The picture the caller is holding is not known to be the picture the engine is
-        // holding: a file asked to pause with a frame queued up hands that frame over on
-        // the way, and whether the next tick reports it as a new one is the engine's
-        // business rather than a question this app can answer from here. What a pause or
-        // an unpause costs is one frame drawn that may have been drawn already, which is
-        // nothing beside the frame that is not drawn because a hold was mistaken for one.
+        // Pause may hand over a frame whose pts equals the last drawn one; force the next
+        // tick to redraw (`drawn = None`) rather than risk missing the held frame.
         session.drawn = None;
     });
 }
 
-/// Take the sound of what is playing to `volume` per cent, which is what a pinned preview's own
-/// volume control asks for the moment its knob is moved — the one thing about a running session
-/// that can be changed while it runs, since a seek is deferred and a pause is a state.
+/// Set the running engine's level to `volume` percent (clamped to 100); returns whether a
+/// session was there to take it.
 ///
-/// A level of nothing is asked for as mute rather than as a volume of zero, which is the form a
-/// session is started in as well: the engine is then free to leave the audio path out
-/// altogether. Nothing is done where nothing is playing, which is a pin whose file has already
-/// been let go of; the level a player is started at is the caller's answer, as it has always
-/// been (see [`play`]).
+/// `0` -> `SetMuted(true)`; otherwise unmute and `SetVolume(volume.min(100) / 100.0)` — the same
+/// mute-at-0 convention as `Session::begin`. Called live as the pin's volume knob moves
+/// (`src/ui/preview_window/pin_chrome_layout.rs`); applies immediately, unlike `seek` (queued in
+/// `pending_seek`).
 ///
-/// **The answer says whether a session was there to take the level**, because the caller records
-/// the level as the player's own only where the player was told it: a level claimed as given to a
-/// session that had already been let go of is a level nothing is owed and no settling repairs
-/// (see `pin_chrome_layout`'s `set_pin_volume` and `settle_pin_volume`). A pin let go of while
-/// its knob is still under the hand is an ordinary thing rather than a failure, so the answer is
-/// a fact of what happened and not a report of an error.
+/// CONTRACT: the bool matters — callers record `playing_at` only when true
+/// (`pin_chrome_layout::set_pin_volume` / `settle_pin_volume`); a level claimed for a session
+/// already gone is never owed back. No session -> `false` (normal, not an error).
 pub fn set_volume(volume: u32) -> bool {
     SESSION.with(|slot| {
         let slot = slot.borrow();
@@ -601,12 +536,14 @@ pub fn set_volume(volume: u32) -> bool {
     })
 }
 
-/// Take the sound that is playing to `seconds` into its file, which is what a start position
-/// the probe could not work out asks for once the engine has said how long the file is.
+/// Queue a seek to `seconds` into the file on the running session; no-op with no session.
 ///
-/// It is asked of the session rather than of the engine because the seek may have to wait for
-/// one (see `Session::pending_seek`), and it does nothing where nothing is playing — a sound
-/// whose file has been left by the time the length lands is a sound that is over.
+/// Callers: pinned transport scrub (`pin_playback::seek_pinned_playback`,
+/// `pin_chrome_layout::settle_pinned_audio_seek`), native pass-end hold
+/// (`video_retire::answer_native_pass_end`), deferred start-position seek (`event_loop`, once
+/// the share of an unknown length lands). Goes through `Session::seek` (clears `ended`, clamps
+/// to >= 0, stores `pending_seek`, tries immediately); applied on the first tick the engine
+/// reaches `HAVE_METADATA` via `apply_seek`. A sound whose file is gone by then is already over.
 pub fn seek(seconds: f64) {
     SESSION.with(|slot| {
         if let Some(session) = slot.borrow_mut().as_mut() {
@@ -615,20 +552,16 @@ pub fn seek(seconds: f64) {
     });
 }
 
-/// Give the surface a new size, which is what a preview that is placed again at another
-/// size asks for.
+/// Resize the video session's box to `width x height`; no-op for sounds (`bitmap.is_none()`),
+/// zero size, or unchanged size.
 ///
-/// The engine is told nothing: what it delivers is scaled into whatever rectangle the
-/// frame transfer names, so the only thing a new size costs is a new bitmap to deliver
-/// into.
+/// The engine is told nothing: it writes into whatever rect `TransferVideoFrame` names, so only
+/// the surface may need remaking:
+/// - `scales_here` true -> surface is `session.picture` (fixed); box changes need no new bitmap.
+/// - `scales_here` false -> surface must equal the box (the engine writes where told), so a
+///   changed box remakes it.
 ///
-/// Which rectangle that is depends on the box the new size makes, and the two sides of the
-/// picture's own size cost different things. A box meaningfully larger than the picture is
-/// this side's to scale, and the surface it reads is the picture's own — the same surface
-/// whatever the box is, so a window dragged about up there is dragged about without a bitmap
-/// being made. A box at or below the picture's size is the engine's to scale into, and the
-/// surface has to *be* that box: the engine writes where it is told to, so a box that changed
-/// is a bitmap that is made again (see `scales_here`).
+/// Also clears `session.drawn` so the next tick redraws at the new box size.
 pub fn resize(width: u32, height: u32) {
     SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -636,8 +569,7 @@ pub fn resize(width: u32, height: u32) {
             return;
         };
 
-        // A sound has no surface to resize, and asking one for a new one would be a video's
-        // question put to a file that has no picture.
+        // A sound has no surface to resize.
         if session.bitmap.is_none() {
             return;
         }
@@ -648,9 +580,8 @@ pub fn resize(width: u32, height: u32) {
 
         let scaled = scales_here(session.picture, width, height);
 
-        // The surface has to be made again wherever the engine is the one that scales — every box
-        // it is handed is the box it writes — and wherever the scaling has just come back to this
-        // side, whose surface is the picture's rather than the box's.
+        // Remake the surface whenever the engine scales (surface = box) or scaling just moved to
+        // this side (surface = picture).
         if !scaled || scaled != session.scaled {
             let size = if scaled {
                 session.picture
@@ -669,33 +600,22 @@ pub fn resize(width: u32, height: u32) {
         session.width = width;
         session.height = height;
 
-        // A box is not a picture, and the frame the caller is holding was drawn at the size
-        // the last box was: the next frame is owed to it whatever the engine makes of the
-        // time, because the time has not changed at all. This is where the frame is first
-        // asked for again, so it is also where the tick has to be believed for the first
-        // time after it.
+        // The caller's current frame was drawn at the old box size; force the next tick to
+        // deliver a redraw regardless of pts.
         session.drawn = None;
     });
 }
 
-/// Whether this side scales the picture into the box rather than asking the engine to: a box
-/// meaningfully larger than the picture on either axis is a file shown above its own size,
-/// which is the one case the engine's own scaling is not asked for.
+/// Whether this side resamples the picture into the box rather than letting the engine scale
+/// it: true when EITHER axis exceeds the picture's by `ENLARGEMENT_WORTH_RESAMPLING` (1.02).
 ///
-/// "Meaningfully" is [`ENLARGEMENT_WORTH_RESAMPLING`] and the difference matters because of
-/// what the two sides cost, which is written on [`play`]: this side's share is a scalar
-/// bilinear over every pixel of every frame and the engine's is a share of a frame it is
-/// writing anyway, so a box one pixel wider than the picture is a whole film resampled on the
-/// preview thread to correct for a hundredth of a pixel. A preview at 100% is the picture
-/// itself and is not scaled by anybody, and that is where a hover leaves a video most of the
-/// time — the resampler is for a file deliberately shown larger than it is, not for the
-/// rounding of a box that was meant to be its own size.
+/// WHY threshold: costs differ wildly (scalar bilinear on the preview thread via `scale_rows`
+/// vs engine scaling inside the frame it already writes; see `play`), so a box one pixel wider
+/// than the picture must not resample a whole film for a hundredth of a pixel. At 100% the box
+/// is the picture itself and nothing scales.
 ///
-/// Either axis rather than both, because the two are not always scaled alike — a file whose
-/// pixels are not square is stretched along one of them at every size — and a picture already
-/// being asked for at its own size may as well be scaled by the one sampler for both
-/// directions. A picture with no size at all is a sound, which has nothing to scale and
-/// nothing to ask for.
+/// OR rather than AND: non-square pixels stretch one axis at every size, and then the same
+/// sampler should handle both directions. A `(0, 0)` picture (a sound) -> `false`.
 pub(super) fn scales_here(picture: (u32, u32), width: u32, height: u32) -> bool {
     picture.0 > 0
         && picture.1 > 0
@@ -703,13 +623,20 @@ pub(super) fn scales_here(picture: (u32, u32), width: u32, height: u32) -> bool 
             || f64::from(height) > f64::from(picture.1) * ENLARGEMENT_WORTH_RESAMPLING)
 }
 
-/// The file being played, which is what a hover that lands on the same file again compares
-/// against rather than restarting it.
+/// Path of the file the running session plays, if any.
+///
+/// Callers compare it to a target and reuse the session instead of restarting it: `event_loop`
+/// resizes instead of replaying the same file; `audio_engine` treats the same sound as playing;
+/// `mark_unplayable` stops only the session playing its path.
 pub fn playing_path() -> Option<PathBuf> {
     SESSION.with(|slot| slot.borrow().as_ref().map(|session| session.path.clone()))
 }
 
-/// Whether a video is playing, which is also whether one that was just asked for started.
+/// Whether a session exists and is not marked failed (`Session::failed`); covers video and
+/// sound sessions.
+///
+/// Also answers "did the `play`/`play_audio` I just called start?". Does NOT consider `ended`:
+/// an ended non-looping session still answers `true` until stopped or replaced.
 pub fn is_playing() -> bool {
     SESSION.with(|slot| {
         slot.borrow()
@@ -718,19 +645,12 @@ pub fn is_playing() -> bool {
     })
 }
 
-/// Whether the engine is holding what it is playing where it stands, and would go on from there
-/// rather than stop.
+/// Whether the running session's engine reports `IsPaused()`; `false` with no session.
 ///
-/// [`is_playing`] is the wrong question for this one and has to be: a session that was asked to
-/// hold is a session that is still there, so it answers yes for a sound nobody can hear. That is
-/// the whole of what made a play/pause on a pinned sound ask a held one to hold again — a pause
-/// of a pause, which is a sound held for ever with no way to let it go — and what left the pause
-/// glyph on a card with nothing running behind it (see `toggle_pinned_audio` and
-/// `pinned_audio_chrome`). The hold is the engine's own state, and asking it is the only road to
-/// either answer.
-///
-/// Nothing at all is what a pin whose file has already been let go of answers, the same one
-/// [`is_playing`] gives there: no session is no sound being held.
+/// WHY not `is_playing`: a paused session still exists, so `is_playing` returns true for a held
+/// sound — asking it made a pause key re-pause a held sound forever and showed a pause glyph on
+/// an idle card. Only the engine's own state answers this:
+/// `pin_playback::toggle_pinned_audio`, `pin_lifecycle::pinned_audio_chrome`.
 pub fn is_paused() -> bool {
     SESSION.with(|slot| {
         slot.borrow()
@@ -739,15 +659,11 @@ pub fn is_paused() -> bool {
     })
 }
 
-/// Whether a sound has ended, in the sense [`audio_ended`] uses the words: the
-/// engine's own word for the end of a file it was asked to play once, or a clock
-/// that has run to the length the engine says the file is while the sound is
-/// still going.
+/// Whether a session has reached the end of its file: `ended` is set, OR not paused and
+/// `at.zip(length)` has `at >= length` (engine clock at container length).
 ///
-/// Four values rather than a `&Session` because the question has to be answerable
-/// without one: the session is a thread-local the preview thread holds, and a
-/// question that has to be asked with a borrow of it is a question that cannot be
-/// asked in a test at all — the same shape as `engine_is_failing` above.
+/// Pure over plain values (no `&Session`/thread-local borrow) so tests can call it; same shape
+/// as `engine_is_failing`. Read by `audio_ended`.
 pub(super) fn a_sound_that_has_played_to_its_end(
     ended: bool,
     paused: bool,
@@ -757,26 +673,17 @@ pub(super) fn a_sound_that_has_played_to_its_end(
     ended || (!paused && at.zip(length).is_some_and(|(at, length)| at >= length))
 }
 
-/// Whether the film being played has run to the end of it: the video half of what
-/// [`audio_ended`] answers for a sound, read the same way — the engine's own word for
-/// the end of a file it was asked to play once, or a clock that has run to the length
-/// the engine says the file is while the film is still going. Only a film asked not to
-/// loop ever ends, so this is the one answer a pinned film whose end of file is `Continue`
-/// is advanced by, and every other film answers no for as long as it is on screen.
-/// Whether the sound being played has run to the end of its file.
+/// Whether the sound in the running session has reached the end of its file; `false` with no
+/// session.
 ///
-/// Only a sound asked not to loop ever ends: a looping engine reports no end, so this
-/// is the one answer a pinned sound whose end of file is `Continue` is advanced by (see
-/// `pin_audio_loops`), and every other sound answers no for as long as it
-/// is on screen.
+/// Only a non-looping session ever ends (a looping engine reports no `ENDED`). The engine's
+/// `ENDED` flag wins where set; otherwise a non-paused clock at/past the container length
+/// (`position` >= `duration`) counts as ended, covering engines that never report `ENDED`.
+/// `position`/`duration` return `None` when the engine is not reporting, so an unknown length
+/// never reads as ended.
 ///
-/// The engine's own word is the answer where it has been given — a session asked not
-/// to loop is told when it has played its file through. Where it has not, the clock is
-/// the answer: a sound that is not paused and has run to the length the engine says its
-/// file is has ended it, whether or not the engine has said so, which is what keeps the
-/// answer working on an engine that never reports the end. Both clock accessors answer
-/// nothing where the engine is not talking, so a sound of no known length is a sound
-/// that has not ended (see [`position`] and [`duration`]).
+/// Read by `audio_engine::pinned_native_audio_end`: Loop never asks (returns `None` first),
+/// Continue steps the walk and Pause holds the card.
 pub fn audio_ended() -> bool {
     SESSION.with(|slot| {
         let slot = slot.borrow();
@@ -793,31 +700,15 @@ pub fn audio_ended() -> bool {
     })
 }
 
-/// The file the engine is failing at, if it is failing at one: a session with a surface that has
-/// been up a while and has not handed over a single frame of it, or one whose transfers have been
-/// refused for long enough to be a fault rather than a hiccup.
+/// The path of a picture-only retry that has failed to draw: session exists, `video_only`,
+/// `!drew`, not paused, and `began.elapsed() >= FIRST_FRAME_GIVE_UP`.
 ///
-/// It is how the app finds out that a question a probe answered yes to was still the wrong
-/// question. A probe asks the engine's *parts* — a decoder for the stream and a converter to the
-/// format this app composes in — and the engine plays through a pipeline of its own, which can
-/// have no mode for a file the parts both accept: an H.264 film in a chroma the hardware decoder
-/// does not do is decoded and converted happily by a source reader, and never drawn by the
-/// engine. What is left of such a file without this is a preview of the placeholder pixels — the
-/// pixels a video preview is opened with and that nothing replaces — so the app asks this on the
-/// tick and answers it with [`mark_unplayable`], which is what hands the file to FFmpeg's player.
-///
-/// Only a session with a surface is asked about: a sound has no frames to hand over and is never
-/// waiting for one.
-/// The file a picture-only retry is failing at after the hover's first-frame give-up.
-///
-/// **Only a retried session is bounded by a clock, and only because the engine has already
-/// failed this file once.** An ordinary pinned session deliberately has no time floor — a cold
-/// read of a large film can take longer than three seconds before its first frame, and a pin is
-/// a window the user put up, not a hover to be given up on. A retry is the opposite case: the
-/// engine failed before a frame, the session was rebuilt as the picture alone, and one that still
-/// draws nothing in the time a first frame is given is a picture this machine cannot draw either.
-/// The hover reads `failing_path`'s floor for every session; a pin asks this beside
-/// `failing_before_a_frame` so its wait is bounded only where the retry made it so.
+/// WHY: an ordinary pinned session deliberately has no time floor (`failing_before_a_frame`
+/// waits for the engine's own error) because a cold read of a large film can take >3 s. A retry
+/// already failed this file once: the session was rebuilt picture-only, and still drawing
+/// nothing after `FIRST_FRAME_GIVE_UP` means this machine cannot draw it. The hover is bounded
+/// anyway via `failing_path`'s floor; a pin asks this beside `failing_before_a_frame`
+/// (`pin_lifecycle::pin_media_failed_before_a_frame`) so its wait is bounded only for a retry.
 pub fn a_video_only_retry_failed() -> Option<PathBuf> {
     SESSION.with(|slot| {
         let slot = slot.borrow();
@@ -832,14 +723,24 @@ pub fn a_video_only_retry_failed() -> Option<PathBuf> {
     })
 }
 
+/// The file the engine is failing at, if any: session has a surface, is not paused, and
+/// `engine_is_failing` says so (no frame after `FIRST_FRAME_GIVE_UP`, or a refusal run reached
+/// `TRANSFER_FAILURES_GIVE_UP`).
+///
+/// WHY: probes check the engine's parts (`can_play`: decoder + RGB32 converter), not the
+/// engine's own pipeline; a file can pass both and never be drawn (e.g. H.264 in a chroma the
+/// engine's pipeline lacks), leaving placeholder pixels on screen. Callers (`event_loop`) answer
+/// it with `retry_video_only` where no fallback player exists, else with `mark_unplayable` so the
+/// next route falls through to ffplay.
+///
+/// CONTRACT: only sessions with a surface (`bitmap.is_some()`); a sound is never asked. Paused
+/// sessions are excluded (paused before the first frame is not a failure at the file).
 pub fn failing_path() -> Option<PathBuf> {
     SESSION.with(|slot| {
         let slot = slot.borrow();
         let session = slot.as_ref()?;
 
-        // A session that was asked to pause hands nothing over because nothing was asked of it,
-        // which is not a session failing at its file: a pin whose pause was pressed before the
-        // first frame arrived is a file this side stopped.
+        // Paused before the first frame is not a failure at the file.
         if unsafe { session.engine.IsPaused() }.as_bool() {
             return None;
         }
@@ -854,105 +755,69 @@ pub fn failing_path() -> Option<PathBuf> {
     })
 }
 
-/// Whether the file behind a running session is one the engine is failing at, in the sense
-/// [`failing_path`] uses the words: a session with a surface to draw into that is either not
-/// getting frames or cannot take the ones it is offered.
+/// Whether a session with a surface is failing at its file: a refusal run reached
+/// `TRANSFER_FAILURES_GIVE_UP` OR it never drew and `age >= FIRST_FRAME_GIVE_UP`.
 ///
-/// It is two faults in one condition because they are the same fault arrived at by two roads,
-/// and what they have in common is the length of time: three seconds of an engine that will not
-/// draw this file and three seconds of an engine that will not give this one a frame are both a
-/// file FFmpeg's player has to be handed. What they are *not* is one thing about `drew`, and
-/// that is the half of the condition with the reasoning on it: `drew` says a frame has been
-/// handed over at all, so it is asked about a session that has not, and a session that has drawn
-/// is asked about the run of refusals alone — the frame it saw being exactly what makes a run of
-/// refusals worth reporting rather than merely embarrassing.
+/// Two fault roads in one condition, both ~3 s: an engine that will not draw this file and one
+/// that will not give this session a frame. `drew` switches off the age branch: a session that
+/// has drawn proves the pipeline works, so only a refusal run counts then (a bad sector later
+/// is not "cannot draw this file").
 ///
-/// The four arguments rather than a `&Session` because the third is a number this does not own
-/// — it belongs to a tick — and a question that has to be asked with a borrow of a session on
-/// the preview thread is a question that cannot be asked in a test at all.
+/// Pure over four values rather than `&Session` so tests can call it (the third, `refusals`,
+/// belongs to a tick, not to this function).
 pub(super) fn engine_is_failing(surface: bool, drew: bool, refusals: u32, age: Duration) -> bool {
     surface && (a_run_of_refusals_is_a_failure(refusals) || (!drew && age >= FIRST_FRAME_GIVE_UP))
 }
 
-/// The file the engine is failing at before it has drawn a frame of it, if it is failing at one
-/// there: the engine saying so, on a window that has been put up for the file and is standing
-/// there until something else is put up instead.
+/// The path of a session the engine has reported an error for before drawing a frame: surface
+/// present, `!drew`, `failed` flag set, not paused.
 ///
-/// What it is read is the one thing the engine can be asked that means failure — an
-/// `MF_MEDIA_ENGINE_EVENT_ERROR` raised into [`Notify`], the engine admitting outright that it
-/// cannot play the file it was handed rather than taking its time over it, and worth acting on
-/// the tick it arrives rather than a second later.
+/// Reads `MF_MEDIA_ENGINE_EVENT_ERROR` raised into [`Notify`]: the engine admitting it cannot
+/// play the file, acted on the tick it arrives. Callers ask this before `failing_path` so an
+/// error does not wait out the 3 s floor (`event_loop`); a pin reads this beside
+/// `a_video_only_retry_failed` (`pin_lifecycle::pin_media_failed_before_a_frame`).
 ///
-/// There is deliberately no time floor beside it. There was [`FIRST_FRAME_GIVE_UP`], and it was
-/// there for a silence: a session with a surface that had drawn nothing for three seconds was
-/// read as the engine with nothing to report because it has no pipeline to report on (see
-/// [`failing_path`]) — the same failure arrived at by not-arrival rather than by an error. But
-/// a file being slow to decode is not that, and a cold read of a large one can exceed three
-/// seconds of opening before there is a frame in it at all: on that file the floor fired, the
-/// engine was taken away over the disk's speed, and the pin was left with a preview of the
-/// placeholder — the very flash the frame gate exists to prevent. A wait this long is better
-/// ended by the engine's own word or by the user closing the pin or stepping to another file
-/// than by a clock that cannot tell a slow file from a broken one.
+/// WHY no time floor here: a pinned window is put up for the file and stands until replaced, and
+/// a cold read of a large film can exceed 3 s before its first frame; expiring on a clock would
+/// mark it unplayable over disk speed and flash a placeholder. The wait ends on the engine's own
+/// error, the user closing the pin, or stepping to another file. (`failing_path` still carries
+/// [`FIRST_FRAME_GIVE_UP`] for the hover and generic paths.)
 ///
-/// A session that has drawn a frame is left out, which is the same distinction drawn the other
-/// way round: a file that played and then met a bad sector is not a file the engine cannot
-/// draw, and handing it to FFmpeg's player over a fault that has nothing to do with what plays
-/// it costs the engine its decoder for the rest of a file it was getting on with. What
-/// [`mark_unplayable`] writes down is that the probe's answer was wrong about the file, and a
-/// file that has drawn a frame is one the probe got right.
-///
-/// A paused session is left out for the reason [`failing_path`] gives, and it is the whole of
-/// it: a pin whose pause was pressed before the first frame arrived is a file this side
-/// stopped, and a window its own transport has stopped is not a broken preview to be taken away
-/// from the reader of it.
-///
-/// Only a session with a surface is asked about, as in [`failing_path`]: a sound has no frames
-/// to hand over and is never waiting for one, so an engine failing at a sound is not this
-/// either.
+/// Excludes: sessions that have drawn (`drew` — a later bad sector is not "cannot draw this
+/// file", and `mark_unplayable` would record the probe's answer as wrong when it was right);
+/// paused sessions (paused before the first frame is not a file failure); sounds (no surface,
+/// never waiting for a frame).
 pub fn failing_before_a_frame() -> Option<PathBuf> {
     SESSION.with(|slot| {
         let slot = slot.borrow();
         let session = slot.as_ref()?;
 
-        // A session that was asked to pause hands nothing over because nothing was asked of it,
-        // which is not a session failing at its file: a pin whose pause was pressed before the
-        // first frame arrived is a file this side stopped.
+        // Paused before the first frame is not a failure at the file.
         if unsafe { session.engine.IsPaused() }.as_bool() {
             return None;
         }
 
-        // There is no time floor here, and the reason is the file rather than the engine: a
-        // pinned window is put up for this file and stands there until something else is put up
-        // instead, so a wait that ends by a clock is a file called unplayable because this machine
-        // read it slowly. A cold read of a large file is exactly that — seconds of opening it
-        // before there is a frame in it — and giving up on the clock hands it to FFmpeg's player
-        // over a fault that is the disk's and not the codec's. What ends the wait is the engine
-        // saying so, or the user closing the pin or stepping to another file.
+        // No time floor: a pinned window waits on the engine's own error, not a clock (see doc).
         (session.bitmap.is_some() && !session.drew && session.failed.load(Ordering::Acquire))
             .then(|| session.path.clone())
     })
 }
 
-/// Write a file down as one the media engine cannot draw, and let go of the session that was
-/// failing at it, so that what plays the file from here on is FFmpeg's player.
+/// Record `path` as unplayable by the media engine (`PLAYABLE[head::key(path)] = false`) and stop
+/// the running session if it is playing that path.
 ///
-/// On a machine that has FFmpeg's player this has almost nothing left to correct, because that
-/// player was already what the file was routed to: the engine is only playing a video there
-/// because it is not installed at all. What this still settles on such a machine is the audio,
-/// where the engine is asked first for a format it can decode and this is the correction when it
-/// then failed anyway — and it is the correction for a *video* on a machine with no FFmpeg, where
-/// the file stops having any preview rather than gaining one (see
-/// [`plays_video_natively`](crate::formats::codecs::plays_video_natively)).
+/// CONTRACT: keyed by path + file version (`head::key`), so the mark holds per version and a
+/// rewritten file is probed again. Next `plays(path)` returns `false` ->
+/// `video_hw::named_for_the_media_engine` fails -> `video_hw::resolve_video_engine` /
+/// `video_route` falls through to the next installed candidate (ffplay where available; with no
+/// fallback the file gets `VideoRoute::NoPreview`). Called by the hover and pin failure paths
+/// (`event_loop`), not for audio (`audio_probe` is the audio gate instead).
 ///
-/// The answer is held where the probe's own answer is held and the same way — per file and the
-/// version of it, in the same map — because it is the same question. What a probe answers yes to
-/// and the engine then fails at is that answer being wrong about this file, and a correction
-/// belongs where the answer was read from: the routing asks [`plays`] and gets this, the next
-/// hover of the file takes the other road, and the load that follows agrees with it. A file
-/// written again is a file asked about again, since the version is part of the key.
+/// WHY: `can_play` can accept a file the engine's pipeline then fails, so this learned answer
+/// replaces the probe's in the same map the router already reads.
 ///
-/// The session is stopped rather than left running: an engine that has not drawn a frame of the
-/// file in all this time is not going to, and what it is holding is the file.
+/// The session is stopped rather than left running: the engine is not going to draw the file,
+/// and what the session holds is the file.
 pub fn mark_unplayable(path: &Path) {
     let key = head::key(path);
 
@@ -965,12 +830,11 @@ pub fn mark_unplayable(path: &Path) {
     }
 }
 
-/// How far into the file the running session has played, in seconds.
+/// Engine playback clock in seconds (`GetCurrentTime`); `None` with no session or if the engine
+/// reports a non-finite/negative time.
 ///
-/// It is the engine's own clock rather than this app's, which is what makes it the right
-/// answer for a sound: an engine that decodes, paces itself and loops is the one thing that
-/// knows where the sound is, and a card drawn from a wall clock beside it would drift from
-/// what is being heard. `None` is no session, and a position the engine will not report yet.
+/// The engine's own clock, not a wall clock, so a card's playhead does not drift from the audio
+/// being heard.
 pub fn position() -> Option<f64> {
     SESSION.with(|slot| {
         let slot = slot.borrow();
@@ -982,16 +846,13 @@ pub fn position() -> Option<f64> {
     })
 }
 
-/// Take the running session to the position it was asked to start at, where the engine has not
-/// taken it there yet.
+/// Apply the session's queued seek as soon as the engine is ready (`Session::take_pending`);
+/// no-op with no session.
 ///
-/// A seek cannot be made the instant a session is begun — the engine has not read the file's own
-/// header — so it is kept and made here instead, and what this is for is the *moment* it is
-/// made: it is called on the tick a sound is on screen for, which is a sixtieth of a second,
-/// while the clock the card is drawn from is read four times a second. A seek waiting on the
-/// slower of those is a quarter of a second of the file's beginning heard before the sound is
-/// where it was asked to start, and this is what makes what is heard of the beginning the time
-/// it takes to read a header instead (see `Session::take_pending`).
+/// Called each preview tick while a sound is on screen (`event_loop`; tick ~16 ms,
+/// `FRAME_WAIT_MS`), not on the 4 Hz card repaint (`AUDIO_CARD_REPAINT`, 250 ms), so a deferred
+/// start-position seek lands as soon as the header is read rather than after a quarter second of
+/// file-beginning audio.
 pub fn apply_seek() {
     SESSION.with(|slot| {
         if let Some(session) = slot.borrow_mut().as_mut() {
@@ -1000,11 +861,11 @@ pub fn apply_seek() {
     });
 }
 
-/// How long the file plays, in seconds, where the running session has said.
+/// Engine playback duration in seconds (`GetDuration`); `None` with no session or if
+/// non-finite/<= 0.
 ///
-/// A duration is not known the moment a session exists — the engine reads the container's own
-/// header first — so a card drawn before it lands is a card with no whole to measure against,
-/// and the one drawn a moment later has it (see `audio_preview::Card`).
+/// Unknown until the engine has read the container header, so an early card paint has no total
+/// to measure against; a later one does (`src/text/audio_preview/card.rs::Card`).
 pub fn duration() -> Option<f64> {
     SESSION.with(|slot| {
         let slot = slot.borrow();
@@ -1016,19 +877,18 @@ pub fn duration() -> Option<f64> {
     })
 }
 
-/// Whether this machine can play `path` as a video: the question the router asks before it hands
-/// a file to this engine rather than to FFmpeg's player.
+/// Uncached probe of whether the media engine can decode `path` as video: opened as a source
+/// reader, must expose a video stream, and must accept RGB32 with
+/// `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` (needs a decoder AND a converter).
 ///
-/// It is the question `audio_probe` asks about a sound, asked about a picture and the same way:
-/// the file is opened as a source reader, it has to hold a video stream, and the reader is then
-/// asked to produce *decoded* RGB32 on it — a decoder *and* a converter, which is what the
-/// engine needs before a frame can be handed over. A no here is a file FFmpeg's player takes,
-/// and the two engines between them are why a video is previewed at all on a machine that has
-/// only one of them.
+/// The router asks the cached `plays(path)`; this is the probe behind it (re-exported only
+/// under `#[cfg(test)]` in `src/readers/video_player.rs`). Same shape as `audio_probe` for
+/// sounds (`src/readers/video_player/frame_copy.rs::audio_probe`). `false` means route to the
+/// other player.
 ///
-/// What is deliberately not asked is whether the file would play *well*: a file this engine opens
-/// and then fails on is answered where every other failure about a preview is, and a probe that
-/// decoded a frame to find out would make every video hover pay for a decoder's worth of work.
+/// Deliberately does not test playback quality or decode a frame: runtime failures are handled
+/// by `failing_path`/`failing_before_a_frame`/`mark_unplayable`, and decoding a frame per probe
+/// would make every hover pay a decoder's work.
 pub fn can_play(path: &Path) -> bool {
     if !codecs::mf_started() {
         return false;
@@ -1038,12 +898,8 @@ pub fn can_play(path: &Path) -> bool {
         return false;
     };
 
-    // The reader is asked for decoded frames in the format this app composes in, and that is a
-    // question with two halves: a decoder for the stream, and something to turn what the decoder
-    // hands back into RGB32. Asked without `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` it asks
-    // whether the *decoder itself* delivers RGB32, which no H.264 decoder does: every video of
-    // every kind would be answered no, and the file would go to FFmpeg's player for a reason
-    // that has nothing to do with the file.
+    // GOTCHA: without `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING`, requesting RGB32 asks whether
+    // the decoder itself outputs RGB32 (no H.264 decoder does), rejecting every video.
     let mut attributes: Option<IMFAttributes> = None;
     if unsafe { MFCreateAttributes(&mut attributes, 1) }.is_err() {
         return false;
@@ -1061,8 +917,7 @@ pub fn can_play(path: &Path) -> bool {
         return false;
     };
 
-    // A file with no video stream at all — a sound, a container of something else — is not a
-    // video, and there is nothing to be asked about it beyond that.
+    // No video stream (a sound or other container) -> not a video.
     if unsafe { reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) }
         .is_err()
     {
@@ -1079,27 +934,22 @@ pub fn can_play(path: &Path) -> bool {
         return false;
     }
 
-    // The decoder, asked for the only way that answers it: a stream the reader will hand back as
-    // frames is a stream this machine has a decoder for.
+    // Decoder check: only a stream the reader will output as RGB32 frames has a decoder here.
     unsafe {
         reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &frames)
     }
     .is_ok()
 }
 
-/// What the engine said about a file, held by the path and the version of the file it was said
-/// about: what the router asks before every video it previews, answered once per version.
+/// Cached playability answer for `path`: `PLAYABLE[head::key(path)]`, computed by `can_play` on
+/// miss; one answer per path + file version (rewritten files are re-probed).
 ///
-/// It is `audio_track`'s arrangement for the same reason: a probe opens a file and builds a
-/// decoder chain for it, and a hover that asks twice — a measure and a render, a hover that comes
-/// back to a file — must not pay for that twice. A file that is written again is a file whose
-/// answer is asked again, because the version is part of the key.
-///
-/// It is asked for every film the route would draw with the media engine — which, since the engine
-/// is a setting, is a small film under the hybrid, every film under an explicit `Native`, and every
-/// film on a machine with no `ffplay` at all; a film FFmpeg's player takes never opens the file
-/// (see `video_hw::resolve_video_engine` and
-/// [`plays_video_natively`](crate::formats::codecs::plays_video_natively)).
+/// Asked only after the name gate: `src/ui/preview_window/video_hw.rs::named_for_the_media_engine`
+/// = name in the `[video]` list && `plays`. The router (`video_hw::resolve_video_engine` /
+/// `video_route`) calls it only for Native candidates, so films routed to ffplay/mpv never open
+/// the file here. Under default `Best`/`Hybrid` (no mpv) Native is tried first for a small
+/// measured film; an explicit `Native` tries it for every film; with no ffplay/mpv it is the
+/// only candidate. `mark_unplayable` writes `false` into the same map.
 pub fn plays(path: &Path) -> bool {
     let key = head::key(path);
 
@@ -1120,12 +970,14 @@ pub fn plays(path: &Path) -> bool {
     answer
 }
 
-/// What the engine has been asked about, one answer per file and version.
+/// Per path+version `plays` answers; bounded LRU (`crate::cache::BoundedCache`,
+/// `PLAYABLE_MAX_ENTRIES`).
 static PLAYABLE: Lazy<Mutex<crate::cache::BoundedCache<head::Key, bool>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(PLAYABLE_MAX_ENTRIES)));
 
-/// Give the asked playability answers back, which is what the away timer asks for (see
-/// `app::away_flush`): the next film asks the engine again.
+/// Clears `PLAYABLE` so the next film re-probes the engine; called on away flush
+/// (`src/app/away_flush.rs::flush_the_caches`) and on resume from sleep
+/// (`src/ui/preview_window/event_loop.rs`).
 pub(crate) fn clear_playable() {
     if let Ok(mut held) = PLAYABLE.lock() {
         held.clear();
@@ -1133,24 +985,15 @@ pub(crate) fn clear_playable() {
 }
 const PLAYABLE_MAX_ENTRIES: usize = 512;
 
-/// Take the frame the engine has ready into `pixels`, answering with the size it was
-/// written at — or `None` when there is nothing new to take.
+/// Copy the engine's current frame into `pixels` (BGRA, top-down, 4 bytes/pixel, surface size)
+/// and return `(width, height)`; `None` when there is nothing new to paint.
 ///
-/// The frame that comes out is the preview's own composition: BGRA, top-down, four bytes
-/// to the pixel, at the size the surface is. It is handed to the caller's buffer rather
-/// than returned in one of its own, because this runs for every frame of a video that is
-/// playing and a fresh megabyte a frame is a megabyte a frame.
-///
-/// `None` is the whole of "there is nothing to repaint for", and a caller is to read it that
-/// way and leave both its buffer and the compositor alone. It is a deliberately wider answer
-/// than it was: a tick that finds the engine still holding the picture already on the screen
-/// is a tick with no work in it, and the buffer is left as it was rather than filled again
-/// with the picture the caller already has (see [`is_a_new_frame`](super::session::is_a_new_frame)). It is also wider than the
-/// failure it stands for, which is deliberate and is where the narrower question is asked
-/// instead: of the four answers [`Take`] has, only one is a frame, and the three that are not
-/// are all a tick with nothing to paint — including the one that is a fault, which the session
-/// keeps to itself and which [`failing_path`] is the question to ask about (see
-/// [`Session::refused`]).
+/// `None` covers all non-`Drawn` `Take` variants (`Nothing`, `Refused`, `Failed`): caller must
+/// leave `pixels` and the compositor untouched. `Nothing` includes a repeat of the frame already
+/// on screen (`super::session::is_a_new_frame`), not-ready, no first-frame report and ended;
+/// `Refused`/`Failed` are the fault answers — ask `failing_path`/`failing_before_a_frame` and
+/// `is_playing` (see `Session::refused`). Caller-owned buffer is reused to avoid a frame-sized
+/// allocation per tick.
 pub fn copy_frame_into(pixels: &mut Vec<u8>) -> Option<(u32, u32)> {
     SESSION.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -1163,14 +1006,14 @@ pub fn copy_frame_into(pixels: &mut Vec<u8>) -> Option<(u32, u32)> {
     })
 }
 
-/// Stop playing and let the engine go. Nothing outside the process is involved, so there is
-/// nothing here to wait for: the frames stop being asked for and the player is gone.
+/// Stop the running session and drop it: engine shut down (`Session::shut_down`), then fields
+/// dropped `engine` before `byte_stream`. No-op with no session; nothing external to wait for.
 pub fn stop() {
     SESSION.with(|slot| {
         if let Some(mut session) = slot.borrow_mut().take() {
             session.shut_down();
-            // The player is let go before the source it was reading from is, because
-            // `engine` is declared before `byte_stream` and the session is dropped here.
+            // Drop order: `Session::engine` is declared before `byte_stream`, so the player is
+            // released before the stream it reads from.
         }
     });
 }

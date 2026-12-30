@@ -1,6 +1,6 @@
-//! The file as the media stack reads it and the picture as the compositor composes it: the
-//! stream, what a probe finds in it, and the surface a frame is copied or resampled out of.
-//! See the module above for the reasoning.
+//! Media-stack I/O and frame pixels: `IMFByteStream` over a file, source-reader probes
+//! (`audio_probe`), WIC surface allocation, and opaque BGRA copy/resample from a locked bitmap.
+//! XREF: module overview in `src/readers/video_player.rs`.
 
 use crate::formats::codecs;
 use crate::readers::audio_track;
@@ -25,8 +25,9 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{IStream, STGM_READ, STGM_SHARE_DENY_NONE};
 use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 
-/// A surface for the engine to deliver into: a bitmap in the format a frame is composed
-/// in, made at the size the preview came out at.
+/// Allocate a WIC bitmap for the engine to deliver frames into.
+/// CONTRACT: `GUID_WICPixelFormat32bppBGRA` (4 B/px, app frame layout), `WICBitmapCacheOnLoad`;
+/// `None` if the WIC factory (`src/readers/wic_image.rs::factory`) or `CreateBitmap` fails.
 pub(super) fn surface(width: u32, height: u32) -> Option<IWICBitmap> {
     let factory = crate::readers::wic_image::factory()?;
 
@@ -42,14 +43,15 @@ pub(super) fn surface(width: u32, height: u32) -> Option<IWICBitmap> {
     }
 }
 
-/// The file as the media stack's own stream, which is the form every reader here is handed and
-/// is shared with `heif_sequence` (see there).
+/// Open `path` as an `IMFByteStream` over the file.
+/// XREF: used by `src/readers/video_player/playback.rs`, `src/readers/video_player/session.rs`,
+/// and `src/readers/heif_sequence.rs`.
 ///
-/// The path goes in as it is — verbatim prefix and all — because `SHCreateStreamOnFileEx`
-/// is handed a path rather than being asked to resolve a URL, which is what
-/// `pdf_preview::open_document` settled for the same reason. The name is set on the stream
-/// as well: the handler that opens a byte stream is chosen by the name it carries, and a
-/// stream made from a file has none.
+/// GOTCHA: `SHCreateStreamOnFileEx` takes the path as-is (verbatim `\\?\` prefix included;
+/// long/odd paths open) because it opens a path, not a URL — same pattern as
+/// `src/readers/pdf_preview.rs::open_document`.
+/// CONTRACT: sets `MF_BYTESTREAM_ORIGIN_NAME` to the wide path (handler selection uses the
+/// stream's origin name, which a file stream otherwise lacks); `None` if any step fails.
 pub(crate) fn open_stream(path: &Path) -> Option<IMFByteStream> {
     let wide: Vec<u16> = path
         .as_os_str()
@@ -75,67 +77,48 @@ pub(crate) fn open_stream(path: &Path) -> Option<IMFByteStream> {
     Some(stream)
 }
 
-/// The alpha byte a frame of this app's is composed with, which is what every frame is
-/// written with whether the codec behind it had an opinion or not.
-///
-/// It is a named constant rather than the literal at each of the four places that write one,
-/// because the four are the same decision: the samplers below write it because their
-/// arithmetic has no alpha channel to carry, the copy writes it because the converter that
-/// produced the frame has no reason to have written one either (see [`force_opaque`]), and
-/// `heif_sequence` writes it because the format it read the frame in does not have the byte
-/// at all.
+/// Alpha byte every app-composed frame is written with: 255 (opaque), whatever the codec
+/// produced.
+/// WHY: all four writers (`force_opaque`, `interpolate_row`, `blend_rows`, `copy_row_opaque`)
+/// make one decision: sampler sums carry RGB only; the engine converter gives no reliable alpha
+/// (see `force_opaque`); `src/readers/heif_sequence.rs`'s `RGB32` fallback has no defined
+/// alpha byte.
 const OPAQUE: u8 = 255;
 
-/// A frame's alpha bytes forced opaque, which is what every frame of this app's is composed with
-/// and is shared with `heif_sequence`.
+/// Force every pixel's alpha byte to `OPAQUE` (255); only caller is
+/// `src/readers/heif_sequence.rs` (copies frames as-is, with no copy pass to fold this into).
 ///
-/// The fourth byte of a pixel is set rather than taken from whatever produced the frame, because
-/// a picture has no transparency here: the window a video used to be played in was opaque, so a
-/// frame that carried an alpha of nothing composites to a preview that fades out or opens blank.
-/// What the engine hands over in `RGB32` has no alpha written into it at all (see
-/// `heif_sequence::set_output_type`).
-///
-/// That last point was settled by measurement for `ARGB32` as well rather than assumed from the
-/// format's name, since the natural question is whether the colour converter writes `0xFF` into
-/// a destination that has an alpha channel and so makes all of this unnecessary. It does not: a
-/// 1920 x 800 frame read straight out of the engine's own surface after a transfer into
-/// `MFVideoFormat_ARGB32` carried a histogram of the fourth byte over the whole surface of
-/// `253`, `254` and `255` — which is not opaque, is not stable, and is not a value anybody
-/// could have drawn with — and the very first frame of a session, before the converter had
-/// written anything at all into the surface it had just been handed, was `0` throughout. So the
-/// byte is written here and this function is not merely a convenience for the one caller who
-/// needs a whole frame of it forced: it is the reason a video preview is opaque at all.
-///
-/// It is no longer on the video path itself, which sets the byte as it copies rather than
-/// walking the frame afterwards, because a pass of its own over thirty megabytes is a pass of
-/// its own over thirty megabytes (see [`copy_locked`]). What is left here is `heif_sequence`,
-/// which has no copy of its own to fold it into.
+/// WHY: a picture has no transparency here — alpha 0 composites to a preview that fades out or
+/// opens blank. Engine output is not reliably opaque: `RGB32` writes no alpha at all
+/// (`src/readers/heif_sequence.rs::set_output_type`), and a measured 1920x800 transfer into
+/// `MFVideoFormat_ARGB32` held only 253/254/255 across the frame, first frame of a session all
+/// 0 — so ARGB32 is not guaranteed 0xFF either. The video path writes alpha during its copy
+/// instead (`copy_locked` / `copy_row_opaque` / resamplers) to avoid a separate ~30 MB pass per
+/// frame.
+/// CONTRACT: trailing 0..=3 bytes (not a whole pixel) are left untouched.
 pub(crate) fn force_opaque(pixels: &mut [u8]) {
-    // `as_chunks_mut` rather than `chunks_exact_mut`: a frame is a few million bytes and this
-    // is a per-pixel pass over every one of them, so the bounds check the other form carries is
-    // worth taking out. A frame that is not a whole number of pixels is left alone rather than
-    // shortened, since it is not a frame.
+    // GOTCHA: `as_chunks_mut::<4>` avoids the per-pixel bounds check `chunks_exact_mut` carries;
+    // a sub-pixel tail (<4 bytes) is ignored rather than shortened.
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel[3] = OPAQUE;
     }
 }
 
-/// A pair packed the way Media Foundation packs one into a `UINT64` — `MF_MT_FRAME_SIZE`'s width
-/// over height, a pixel aspect ratio's numerator over denominator, `MF_MT_FRAME_RATE`'s numerator
-/// over denominator — the first of the two in the high half and the second in the low.
-///
-/// It is written as the unpacking it is rather than as arithmetic because it is the reverse of
-/// the way a `(u32, u32)` reads, and the mistake is a file that opens and then decodes into a
-/// transposed frame.
+/// Unpack a Media Foundation `UINT64` pair: high 32 bits = first value, low 32 = second.
+/// UNIT: `MF_MT_FRAME_SIZE` = width/height; `MF_MT_PIXEL_ASPECT_RATIO` and `MF_MT_FRAME_RATE`
+/// = numerator/denominator. XREF: `src/readers/video_player/playback.rs::header`,
+/// `src/readers/heif_sequence.rs`.
+/// WHY: explicit unpacking mirrors the packing so width/height cannot be swapped (a file that
+/// opens and then decodes transposed).
 pub(crate) fn unpack_pair(packed: u64) -> (u32, u32) {
     ((packed >> 32) as u32, packed as u32)
 }
 
-/// The surface locked for writing, with the bytes and the row stride the lock reports: the
-/// prologue [`copy_locked`] and [`resample_locked`] both open with.
-///
-/// The lock is handed back rather than let go of here, because what the bytes are read through
-/// borrows it and a picture is only drawn while it is held.
+/// Lock `bitmap` for writing and return `(lock, pixels, stride)`; shared prologue of
+/// `copy_locked` and `resample_locked`.
+/// CONTRACT: returned slice covers the `size` bytes `GetDataPointer` reports and borrows the
+/// lock's data pointer, so the returned lock must outlive it; `None` on lock/stride/pointer
+/// failure.
 fn locked_surface(bitmap: &IWICBitmap) -> Option<(IWICBitmapLock, &[u8], usize)> {
     let lock = unsafe { bitmap.Lock(std::ptr::null(), WICBitmapLockWrite.0 as u32) }.ok()?;
     let stride = (unsafe { lock.GetStride() }).ok()? as usize;
@@ -146,9 +129,8 @@ fn locked_surface(bitmap: &IWICBitmap) -> Option<(IWICBitmapLock, &[u8], usize)>
         return None;
     }
 
-    // SAFETY: `data` is the pointer the lock just reported, it is not null, and it describes the
-    // `size` bytes the same call reports. The lock is handed back with it and is what lets the
-    // surface go when the picture has been drawn.
+    // SAFETY: `GetDataPointer` succeeded with non-null `data` valid for `size` bytes; caller
+    // keeps the returned lock alive beside the slice.
     Some((
         lock,
         unsafe { std::slice::from_raw_parts(data, size as usize) },
@@ -156,14 +138,15 @@ fn locked_surface(bitmap: &IWICBitmap) -> Option<(IWICBitmapLock, &[u8], usize)>
     ))
 }
 
-/// Take the picture out of a locked bitmap and into the box, scaled by this side: the road every
-/// frame of a preview shown above the picture's own size takes (see `scales_here`).
+/// Resample the locked surface (`picture`, displayed shape) into `pixels` at `box_size`
+/// (`box_size.0 * box_size.1` BGRA pixels, alpha opaque) via `scale_rows`; used when this side
+/// scales (`scales_here` in `src/readers/video_player/playback.rs`).
 ///
-/// It is [`copy_locked`]'s other half and is written in the same terms — BGRA both ways, the alpha
-/// forced opaque, the caller's buffer rewritten rather than replaced — with the one difference
-/// that the picture is read out of the engine's own surface a row at a time, as the rows are
-/// needed, rather than copied out whole first: a row of the picture that two rows of the box are
-/// mixed from is read twice from the lock and touched once in memory.
+/// CONTRACT: `pixels` is resized only when its length differs from
+/// `box_size.0 * box_size.1 * 4` (never zeroed; every byte is overwritten); `rows` is the
+/// two-row cache; `false` on lock failure, size overflow, or short source/out.
+/// WHY: reads picture rows from the lock on demand instead of copying the whole engine surface
+/// first; `pixels` is reused across frames to avoid per-frame ~30 MB reallocation.
 pub(super) fn resample_locked(
     bitmap: &IWICBitmap,
     pixels: &mut Vec<u8>,
@@ -175,11 +158,9 @@ pub(super) fn resample_locked(
         return false;
     };
 
-    // The buffer is the frame's own and is kept between frames, and every byte of it is written by
-    // the rows below: what it needs is the room rather than a zeroing, which at the size of a
-    // display was a pass of its own over thirty megabytes sixty times a second. The room it needs
-    // is the box's, which a buffer still holding a frame of an older box — a pinned window dragged
-    // to another size — does not have yet.
+    // WHY: `pixels` is reused across frames and fully overwritten below, so resize without
+    // zeroing (zeroing a display-sized buffer is ~30 MB per frame at 60 Hz). The buffer may
+    // still be sized for an older box (a resized pinned window).
     let row_bytes = box_size.0 as usize * 4;
     let Some(needed) = row_bytes.checked_mul(box_size.1 as usize) else {
         return false;
@@ -191,23 +172,19 @@ pub(super) fn resample_locked(
     scale_rows(source, stride, picture, box_size, rows, pixels)
 }
 
-// How many rows of the picture the scaler has read on this thread since the last time it was
-// asked, which is the only question a cache of two rows can be judged by.
-//
-// It is counted rather than reasoned about because the whole of the cache is invisible from
-// the picture it draws: a resampler that reads every row twice and one that reads each once
-// draw exactly the same frame. It is thread-local because the tests that ask are run beside
-// one another and a counter they all wrote to would be counting every test's frame, and it is
-// compiled in only under `cfg(test)` because a number only a test reads is not worth an
-// increment on the preview thread.
+// Per-thread count of source rows interpolated (`interpolate_row` calls) since the last
+// `rows_read_per_destination_row` query.
+// WHY: the two-row cache is invisible in output (reading a row twice draws the same frame);
+// thread-local because tests run concurrently; `cfg(test)` only.
 #[cfg(test)]
 thread_local! {
     static ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-// How many source rows a resample read per destination row of the box: the number the cache
-// exists to keep at one per source row of the picture, and which no test can get at any other
-// way.
+// Average source rows interpolated per destination row for one `scale_rows` run (resets
+// `ROWS_READ`, asserts success, returns reads / box height). Test helper: with the row cache
+// each source row needed at all is interpolated once, so 2x enlargement reads <= 0.5 per box
+// row, 4x <= 0.25, equal size <= 1.0.
 #[cfg(test)]
 pub(super) fn rows_read_per_destination_row(
     source: &[u8],
@@ -230,33 +207,31 @@ pub(super) fn rows_read_per_destination_row(
     ROWS_READ.with(|read| read.replace(0)) as f64 / f64::from(box_size.1)
 }
 
-/// One source pixel for one destination pixel, in the 16.16 the two axes are mapped in.
-///
-/// It is named because a step of exactly this is the one that says the axis needs nothing done
-/// to it, which is a different kind of fact from the mapping itself and is not obvious from the
-/// arithmetic: every column lands on the column it started on, so the whole of the horizontal
-/// half of the scaling is a copy.
+/// 16.16 fixed-point step of exactly one source pixel per destination pixel: `1 << 16`.
+/// CONTRACT: `step == A_WHOLE_PIXEL` iff `box_width == picture_width` (integer division makes
+/// it exact only at equality); `interpolate_row` then copies via `copy_row_opaque`.
 pub(super) const A_WHOLE_PIXEL: u64 = 1 << 16;
 
-/// The scaling itself: the picture at its own size read into a buffer of the box's.
+/// Scale `source` (picture `picture` dims, `stride` bytes/row) into `out` (`box_size` dims,
+/// BGRA, alpha opaque): separable bilinear — `interpolate_row` reads needed picture rows across
+/// to box width (256ths weights), `blend_rows` mixes two rows vertically (256ths).
 ///
-/// Bilinear and separable — a row of the box is two rows of the picture read across to the box's
-/// width and then mixed, and a pixel of that row is two of those columns mixed — which is the
-/// reading `preview_window::resample_into_band` gives a picture being dragged to another size, in
-/// the same 16.16 arithmetic and the same 256ths. It is the cheapest filter a picture can be
-/// shown above its own size at without the edges of the file arriving a whole destination pixel
-/// wide, which is what was being looked at.
+/// Same bilinear reading and 256ths weights as `src/ui/preview_window/paint.rs::resample_into_band`,
+/// but 16.16 fixed-point mapping here (destination centre mapped back minus half a pixel) vs
+/// 32.32 there. Used when this side scales (box larger than picture on either axis, see
+/// `src/readers/video_player/playback.rs::scales_here`); the row cache only pays off on
+/// enlargement, not shrink.
 ///
-/// The row of the picture a row of the box takes its lower half from is the row the next one takes
-/// its upper half from wherever the box is the larger of the two, and reading it across twice is
-/// half the scaling's work done twice over, so the two rows a row of the box is mixed from are
-/// kept in `rows` between the rows that need them. Both of them are looked for, and neither is
-/// read across twice while the buffer that has it is still holding it: at four times the
-/// picture's size a pair of rows is mixed into sixteen rows of the box, and the cache as it
-/// stood was reading the lower one on all sixteen of them, so it kept the row for the ticks
-/// that needed it and paid for the ones that did not. Below the picture's own size the rows no
-/// longer come in pairs and every row is read for itself, which is `resample_into_band`'s
-/// arrangement for the same reason: a scale down is not what this is here for.
+/// ORDER: `rows`/`held` cache the last two interpolated source rows. Upper hit -> reuse its
+/// index; miss -> interpolate into `rows[0]`, `held[0] = upper_row`. Lower equal to upper
+/// (clamped last picture row) -> reuse `upper`; else cache hit -> reuse; else interpolate into
+/// `rows[1 - upper]`. On enlargement the lower row of a row is usually the upper of the next,
+/// so each needed source row is interpolated once per run; when rows do not pair (shrink or
+/// large step) each destination row reads its own.
+///
+/// CONTRACT: returns false, leaving `out` untouched, on any zero dim, overflow of
+/// `box_width*4*box_height` or `stride*(picture_height-1) + picture_width*4`, or when
+/// `source.len()`/`out.len()` are below those sizes.
 pub(super) fn scale_rows(
     source: &[u8],
     stride: usize,
@@ -277,10 +252,9 @@ pub(super) fn scale_rows(
         return false;
     };
 
-    // Every row of the picture this reads has to be there, and the last of them is the one that
-    // says so: a lock is as long as the surface's own rows, and a picture sized by the file and
-    // delivered by the engine is one this can be short of only where the engine wrote less than it
-    // said it would — half a frame being no frame.
+    // CONTRACT: every source row this reads must exist; `picture_bytes` is the last row's end
+    // (`stride*(h-1) + width*4`). The lock spans the whole surface, so a short source means the
+    // engine wrote less than it claimed (half a frame is no frame).
     let Some(picture_bytes) = stride
         .checked_mul(picture_height as usize - 1)
         .and_then(|rows| rows.checked_add(picture_width as usize * 4))
@@ -291,9 +265,8 @@ pub(super) fn scale_rows(
         return false;
     }
 
-    // Where a destination row and column map back to in the picture, in 16.16, a pixel's own half
-    // taken off so that a destination pixel stands on the centre of the source pixel it lands in:
-    // the mapping `resample_into_band` makes, and the whole of what the loop repeats.
+    // UNIT: 16.16 fixed point; destination pixel centre mapped back: `v*step + step/2 - 0x8000`
+    // (saturating at 0). Centre-mapping idea as `resample_into_band` (which uses 32.32).
     let step_x = ((picture_width as u64) << 16) / box_width as u64;
     let step_y = ((picture_height as u64) << 16) / box_height as u64;
 
@@ -301,8 +274,7 @@ pub(super) fn scale_rows(
         row.resize(row_bytes, 0);
     }
 
-    // Which row of the picture each of the two holds, which is what says whether it has to be read
-    // across for the row of the box in hand at all.
+    // Which source row each `rows` buffer holds (`None` = empty), so cached rows are reused.
     let mut held: [Option<u32>; 2] = [None, None];
 
     for y in 0..box_height as usize {
@@ -311,10 +283,8 @@ pub(super) fn scale_rows(
         let lower_row = (upper_row + 1).min(picture_height - 1);
         let weight = ((sy & 0xFFFF) >> 8) as u32;
 
-        // The row of the box above the one in hand ends where this one starts wherever the picture
-        // is being enlarged, so the buffer the last row was mixed from is the one to use here
-        // wherever it still holds the row this one needs: only a row neither buffer holds is read
-        // across again.
+        // ORDER: upper lookup checks both cached rows; miss interpolates into `rows[0]` and
+        // records `held[0] = upper_row` (overwrites any stale row 0).
         let upper = match held.iter().position(|row| *row == Some(upper_row)) {
             Some(index) => index,
             None => {
@@ -332,16 +302,13 @@ pub(super) fn scale_rows(
             }
         };
 
-        // The lower half of the pair is asked for the same way and for the same reason, and this
-        // is where the cache was not doing its job: a pair of rows mixed into four of the box is
-        // read across five times, and one mixed into sixteen is read across seventeen, all of it
-        // into a buffer that has held the row since the first of them. Reading it again costs a
-        // pass over the whole picture for nothing, which at a large enlargement is most of what
-        // the scaling is.
+        // ORDER: lower row: reuse `upper` when clamped at the last picture row
+        // (`lower_row == upper_row`); else check cache; else interpolate into `rows[1 - upper]`.
+        // WHY: without caching the lower row, 4x enlargement re-reads each pair for all 16 of
+        // its destination rows (a full picture pass wasted).
         let lower = if lower_row == upper_row {
-            // The last row of the picture is its own lower half — the mapping is clamped to the
-            // picture's own rows, and the row below the last one does not exist. It is mixed
-            // with itself, which is the row, so it is read once and read for both.
+            // GOTCHA: the last picture row is its own lower half (`lower_row == upper_row`);
+            // blending it with itself yields the row.
             upper
         } else if let Some(index) = held.iter().position(|row| *row == Some(lower_row)) {
             index
@@ -368,20 +335,15 @@ pub(super) fn scale_rows(
     true
 }
 
-/// One row of the picture read across to the box's width: the whole of the horizontal half of the
-/// scaling, and the reason a row of the picture is read where a row of the box asks for one.
+/// Interpolate one picture row (`picture_row` of `source`, `stride` bytes/row) across to box
+/// width (`out`, 4 B/px) with 256ths bilinear weights; alpha is written `OPAQUE`, never read.
 ///
-/// The alpha is not read at all — a picture is opaque here, so the fourth byte of every pixel
-/// written is 255 whatever the codec put beside it (see [`force_opaque`]).
-///
-/// A box exactly as wide as the picture is the one case where this is not a resample at all, and
-/// it is worth the branch because it is the case a box that enlarged one axis only arrives at: a
-/// file whose pixels are not square is stretched along one axis at every size, so the other
-/// comes out equal, and every row of every frame of it would be read by the loop below, two
-/// pixels at a time, mixed by nothing, to arrive at the row it was given. A step of
-/// [`A_WHOLE_PIXEL`] says exactly that — one pixel per pixel, with the half-pixel offset the
-/// mapping takes leaving every column standing on its own — and the whole of the row comes then
-/// from [`copy_row_opaque`], which is what copying a row here already is.
+/// CONTRACT: caller (`scale_rows`) guarantees `picture_width > 0` and the source row in
+/// bounds; `out` is `box_width * 4` bytes.
+/// GOTCHA: `step == A_WHOLE_PIXEL` (box width == picture width — e.g. an enlargement on one
+/// axis only, as a non-square-pixel picture gets) bypasses the loop with `copy_row_opaque`.
+/// UNIT: `step` is 16.16; `sx = (x*step + step/2).saturating_sub(0x8000)`.
+/// `#[cfg(test)]`: increments `ROWS_READ` once per call.
 pub(super) fn interpolate_row(
     source: &[u8],
     stride: usize,
@@ -421,9 +383,9 @@ pub(super) fn interpolate_row(
     }
 }
 
-/// Mix the two rows of the picture a row of the box sits between, by how far into the pair that
-/// row falls: the vertical half of the scaling, weighed in the same 256ths [`interpolate_row`]
-/// weighs a column by.
+/// Vertical bilinear half: blend `upper`/`lower` interpolated BGRA rows (4-byte chunks zipped)
+/// by `weight` (0..=255, lower row weight; `near_weight = 256 - weight`), rounding
+/// `(sum + 128) >> 8`; output alpha is always `OPAQUE`.
 fn blend_rows(upper: &[u8], lower: &[u8], weight: u32, out: &mut [u8]) {
     let near_weight = 256 - weight;
 
@@ -444,17 +406,16 @@ fn blend_rows(upper: &[u8], lower: &[u8], weight: u32, out: &mut [u8]) {
     }
 }
 
-/// Copy a locked bitmap out as the preview's frame, which is the one place a video's pixels
-/// are touched where the engine is the one that scaled them.
+/// Copy a locked engine-scaled bitmap (`width` x `height`) into `pixels` (tightly packed BGRA)
+/// in one pass that also forces alpha `OPAQUE`.
 ///
-/// The copy and the alpha are one pass, which is the whole of what this function is for: a
-/// frame at the size of a display is thirty megabytes, so a second pass over it is a second
-/// thirty megabytes read back out of main memory and thirty more written over the compositor's
-/// copy — a hundred megabytes of traffic for a byte in every fourth position, on the preview
-/// thread, once for each frame of the file. Written as two passes it was two traversals of a
-/// buffer that does not fit in a cache, and the second one paid for every byte of the first.
-/// Written as one there is nothing to pay for at all: the fourth byte is set as the pixel goes
-/// past rather than by walking over what was just written.
+/// WHY: copy + alpha in one pass — a display-sized frame is ~30 MB; a second alpha walk over a
+/// cache-unfriendly buffer cost ~100 MB of traffic per frame on the preview thread.
+/// CONTRACT: `pixels` resized to `width*4*height` only if length differs (no zeroing; every byte
+/// is overwritten); `false` if `width*4` or `width*4*height` overflows, lock fails, or the
+/// locked surface is shorter than `needed`. Rows are read at the lock's `source_stride`.
+/// XREF: counterpart of `resample_locked`; called from
+/// `src/readers/video_player/session.rs::Session::copy_into` when `scaled == false`.
 pub(super) fn copy_locked(
     bitmap: &IWICBitmap,
     pixels: &mut Vec<u8>,
@@ -475,9 +436,8 @@ pub(super) fn copy_locked(
         return false;
     }
 
-    // The buffer is the frame's own and is kept between frames, and every byte of it is written
-    // by the rows below: what it needs is the room rather than a zeroing, which at the size of a
-    // display was a pass of its own over thirty megabytes sixty times a second.
+    // WHY: `pixels` is reused across frames and fully overwritten; resize without zeroing
+    // (zeroing a display-sized buffer is ~30 MB per frame at 60 Hz).
     if pixels.len() != needed {
         pixels.resize(needed, 0);
     }
@@ -492,19 +452,15 @@ pub(super) fn copy_locked(
     true
 }
 
-/// One row of the engine's surface into one row of the box's, with every pixel of it opaque as
-/// it goes past rather than by a walk over the row afterwards.
+/// Copy one row of engine pixels (`from`) into one frame row (`to`), writing alpha `OPAQUE`
+/// per pixel during the copy (no separate alpha pass).
 ///
-/// The two are separate functions for the reason every other row-level step in this file is
-/// one: this is the whole of [`copy_locked`] that can be looked at without a bitmap to lock,
-/// and the alpha is the part of it that is easy to get wrong. A pixel past the end of the
-/// pair is left as it was, which is the same rule [`force_opaque`] keeps and for the same
-/// reason — the two slices are the same length here, so a byte over is a byte over rather than
-/// a frame.
+/// Split from `copy_locked` so the alpha path is testable without a bitmap.
+/// CONTRACT: 4-byte chunks are zipped; if `to` is longer than `from` (or has a sub-pixel
+/// tail), leftover destination bytes are left unchanged — same rule as `force_opaque`.
 pub(super) fn copy_row_opaque(from: &[u8], to: &mut [u8]) {
-    // `as_chunks` rather than `chunks_exact`: pairing the two by index costs a bounds check
-    // per pixel on the way round a whole frame, and the pairing is the guarantee that each
-    // pixel is copied with its own alpha written beside it.
+    // WHY: `as_chunks::<4>` yields fixed `[u8; 4]` elements (no per-pixel bounds check) and zip
+    // pairs each source pixel with its destination so alpha is written beside its colour bytes.
     for (pixel, from) in to
         .as_chunks_mut::<4>()
         .0
@@ -515,23 +471,19 @@ pub(super) fn copy_row_opaque(from: &[u8], to: &mut [u8]) {
     }
 }
 
-/// Whether this machine can play `path` as a sound, and what the file says it holds.
+/// Probe `path` as a sound through Media Foundation; `None` unless this machine can play it.
 ///
-/// It is the one question the sound list cannot answer, asked the way every other question in
-/// this app is asked — of the machine rather than of a table. The file is opened as a source
-/// reader (the header parse a hover pays for and nothing more), its own media type is read for
-/// the facts the card is drawn with, and then the reader is asked for *decoded* PCM on that
-/// stream: a source reader can only give what a registered decoder can produce, so a yes there
-/// is the whole of "this will play".
-///
-/// The last fact is the file's own length, read off the reader's presentation — which is the
-/// container's answer rather than a decoder's, and is what the probe is asked for beyond the
-/// card: where a sound starts is a position or a share of its length, and a share of a length
-/// nothing has read yet is not a place at all (see `audio_seek`). It is read from the media
-/// source rather than from the media engine because the engine is not started by a probe — and
-/// a duration in hundred-nanosecond units, which is the unit the property is written in, is
-/// what the seconds the rest of the app speaks in are made of. A container that does not say
-/// leaves it out, and the engine's own answer is what the card is drawn from then.
+/// CONTRACT: requires `src/formats/codecs.rs::mf_started()`; opens a source reader (header
+/// parse only) over `open_stream`, requires a first audio stream, reads subtype/sample
+/// rate/channels (converted to `u16`)/average bitrate (values `<= 0` and missing attributes
+/// become `None`), then asks the reader to produce *decoded* PCM on stream 0 — succeeds only
+/// where a registered decoder can produce PCM (a yes here means "will play"). Duration from
+/// `presentation_duration(&reader)` (container's own answer; `None` when absent —
+/// `src/ui/preview_window/audio_engine.rs::native_length` falls back to the running engine's
+/// `duration()`). `codec` from `codec_name`; `None` is displayed as the file extension by
+/// `src/text/audio_preview/card.rs::facts_of`.
+/// XREF: `src/readers/audio_track.rs::Track`, `src/readers/audio_track.rs::Player::Native`,
+/// `src/readers/audio_seek.rs::planned` (uses the duration for Remember/Middle/Random starts).
 pub fn audio_probe(path: &Path) -> Option<audio_track::Track> {
     if !codecs::mf_started() {
         return None;
@@ -541,8 +493,7 @@ pub fn audio_probe(path: &Path) -> Option<audio_track::Track> {
     let reader =
         unsafe { MFCreateSourceReaderFromByteStream(&byte_stream, None::<&IMFAttributes>) }.ok()?;
 
-    // A file with no audio stream at all — a film, or a container of something else — is not a
-    // sound, and there is nothing to be asked about it beyond that.
+    // CONTRACT: no first audio stream (film or other container) -> None.
     let media_type =
         unsafe { reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, 0) }
             .ok()?;
@@ -555,8 +506,8 @@ pub fn audio_probe(path: &Path) -> Option<audio_track::Track> {
     let bitrate = unsafe { media_type.GetUINT32(&MF_MT_AVG_BITRATE) }.ok();
     let duration = presentation_duration(&reader);
 
-    // The decoder, asked for the only way that answers it: a stream the reader will hand back
-    // as PCM is a stream this machine has a decoder for.
+    // CONTRACT: "can play" = `SetCurrentMediaType(PCM)` succeeds (registered decoder exists);
+    // no sample is decoded here.
     let pcm = unsafe { MFCreateMediaType() }.ok()?;
     unsafe { pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio) }.ok()?;
     unsafe { pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM) }.ok()?;
@@ -573,14 +524,10 @@ pub fn audio_probe(path: &Path) -> Option<audio_track::Track> {
     })
 }
 
-/// How long the file a reader was opened over plays, in seconds, where the container says.
-///
-/// The property is the media source's own rather than a stream's, and it is written in
-/// hundred-nanosecond units — the unit every duration in this API is kept in — so what is
-/// handed back is the number of seconds the rest of the app works in. A file that does not say,
-/// and a reader that will not answer, are one answer here: nothing, which is a card drawn
-/// without a length and a hover that starts a sound at its beginning rather than at a share of
-/// a length nothing knows.
+/// Container duration of the reader in seconds; `None` when the media source gives no
+/// `MF_PD_DURATION`, or it is non-positive/non-finite.
+/// UNIT: `MF_PD_DURATION` is 100 ns ticks; divided by `10_000_000.0`.
+/// XREF: `src/readers/video_player/playback.rs::header` and `audio_probe`.
 pub(crate) fn presentation_duration(reader: &IMFSourceReader) -> Option<f64> {
     let hundred_nanoseconds = unsafe {
         reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
@@ -593,12 +540,9 @@ pub(crate) fn presentation_duration(reader: &IMFSourceReader) -> Option<f64> {
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
-/// What a stream's own codec is called, where this app has a name for it.
-///
-/// The engine names its formats by the GUID of the stream rather than by a word, and the words
-/// beside them are the ones a person reads on a label: what is left unnamed is a codec this
-/// app has no name for, which the card answers for with the extension the file carries (see
-/// `audio_preview::facts_of`).
+/// Friendly audio codec label for a stream subtype GUID (`MP3`, `AAC`, `WMA Lossless`, ...);
+/// `None` when this table has no name.
+/// XREF: card falls back to the file extension in `src/text/audio_preview/card.rs::facts_of`.
 fn codec_name(subtype: &GUID) -> Option<String> {
     const CODECS: &[(GUID, &str)] = &[
         (MFAudioFormat_MP3, "MP3"),

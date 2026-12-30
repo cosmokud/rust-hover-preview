@@ -1,5 +1,6 @@
-//! One playing file: the session the engine plays it in, the seek it is still owed, and the one
-//! place a frame is ever asked of the engine. See the module above for the reasoning.
+//! One playing file (video or sound): the media engine instance, its frame surface, the seek
+//! still owed, and the single place a frame is requested (`Session::copy_into`).
+//! XREF: module overview in `src/readers/video_player.rs`.
 
 use super::frame_copy::{copy_locked, open_stream, resample_locked, surface};
 use super::playback::{
@@ -22,106 +23,114 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
-/// One playing video: the engine, the surface its frames are delivered into, and what the
-/// surface is currently the size of.
+/// One playing file: `IMFMediaEngine` in frame-server mode, its delivery surface (video only),
+/// and per-session state. Created by `Session::begin`; owned by the thread-local `SESSION` in
+/// `src/readers/video_player/playback.rs`.
 pub(super) struct Session {
+    /// Frame-server engine. Must be declared before `byte_stream` so fields drop (and release
+    /// the engine) before the stream it reads from; `shut_down` runs in `Drop`.
     pub(super) engine: IMFMediaEngine,
-    /// The stream the engine was handed, kept until the video is over so that nothing it is
-    /// still reading from can go out of scope under it. It is held for its drop order beside
-    /// `engine` rather than read, so it is not named anywhere.
+    /// Stream handed to the engine; kept alive until drop so the engine never reads a freed
+    /// source. Held only for drop order (declared after `engine` so the engine drops first; see
+    /// `src/readers/video_player/playback.rs::stop`) and never read — `#[allow(dead_code)]`.
     #[allow(dead_code)]
     pub(super) byte_stream: IMFByteStream,
-    /// Where a video's frames are delivered, and nothing at all for a sound — which has no
-    /// frames to deliver and no box to draw one in.
+    /// Delivery surface for video frames; `None` for a sound (no frames, no box).
     pub(super) bitmap: Option<IWICBitmap>,
-    /// The box the preview draws at: the size of the frame this side hands over, and the size
-    /// the engine is asked to deliver at only while it is the one scaling (see `scaled`).
+    /// Preview box size = size of the BGRA frame handed to the caller (`Take::Drawn`). The
+    /// engine delivers at this size only when `scaled == false`; when `scaled`, `picture` is the
+    /// delivery size and `resample_locked` scales into this box.
     pub(super) width: u32,
     pub(super) height: u32,
-    /// The size the picture has in the file, which is what the engine is asked for where this
-    /// side scales it.
+    /// Displayed picture shape at 100% (`Picture::width/height` = picture/crop dims corrected
+    /// by pixel aspect, see `src/readers/video_player/playback.rs::displayed_shape`), NOT raw
+    /// frame pixel dims. Surface and engine delivery size when `scaled`.
     pub(super) picture: (u32, u32),
-    /// The crop the picture was handed over with, kept for the picture-only retry (see
-    /// [`retry_video_only`](super::playback::retry_video_only)).
+    /// Crop handed in with `Picture`, kept so
+    /// `src/readers/video_player/playback.rs::retry_video_only` can rebuild it.
     pub(super) crop: Option<super::playback::Crop>,
-    /// Whether the film was asked to go round, kept for the same retry.
+    /// Engine loop flag passed to `SetLoop`; kept for
+    /// `src/readers/video_player/playback.rs::retry_video_only`.
     pub(super) loop_: bool,
-    /// Whether this session was rebuilt as the picture alone, with the audio stream deselected
-    /// and the engine told to continue past a codec it lacks (see
-    /// [`retry_video_only`](super::playback::retry_video_only)).
+    /// True once rebuilt by `src/readers/video_player/playback.rs::retry_video_only` (audio
+    /// streams deselected, muted, `MF_MEDIA_ENGINE_CONTINUE_ON_CODEC_ERROR` set); blocks a second
+    /// retry and gates `src/readers/video_player/playback.rs::a_video_only_retry_failed`.
     pub(super) video_only: bool,
-    /// Whether this side scales the picture into the box rather than the engine: the two sizes
-    /// above are what settles it, and what each of the two costs is written on [`play`](super::playback::play).
+    /// True when this side scales the picture into the box
+    /// (`src/readers/video_player/playback.rs::scales_here(picture, box)`) instead of the
+    /// engine; recomputed by `src/readers/video_player/playback.rs::resize`; costs written on
+    /// `src/readers/video_player/playback.rs::play`.
     pub(super) scaled: bool,
-    /// The two rows of the picture already read across to the box's width, kept between the
-    /// rows of the box mixed from them, and empty while the engine is the one scaling.
+    /// Two-row cache for `scale_rows` (source rows interpolated across to box width); starts
+    /// empty, reused across frames, not cleared when `scaled` turns false on resize (unused).
     rows: [Vec<u8>; 2],
-    /// Where in the frame the picture is taken from, where the probe settled on a crop: the
-    /// rectangle the engine's frame transfer is asked for. The whole frame is `None`, which is
-    /// a file the probe found no crop in and every sound.
+    /// Normalized source rect for `TransferVideoFrame` from
+    /// `src/readers/video_player/playback.rs::source_rect(crop)`; `None` = whole frame (no crop,
+    /// degenerate crop, or sound). UNIT: fraction of the raw frame; the destination surface is
+    /// the displayed shape.
     source: Option<MFVideoNormalizedRect>,
+    /// Playing file path (compared by `src/readers/video_player/playback.rs::playing_path` /
+    /// `mark_unplayable`).
     pub(super) path: PathBuf,
+    /// Shared with `Notify`: set on `MF_MEDIA_ENGINE_EVENT_ERROR` or by `Session::refused` when
+    /// the refusal run reaches `TRANSFER_FAILURES_GIVE_UP`; read by `copy_into` (`Take::Failed`),
+    /// `src/readers/video_player/playback.rs::is_playing` and
+    /// `src/readers/video_player/playback.rs::failing_before_a_frame`.
     pub(super) failed: Arc<AtomicBool>,
-    /// The engine's own word that it decoded a frame of the file and handed it over. It is a
-    /// different and a stronger statement than [`Self::drew`], which records only that a
-    /// transfer was *asked for*: a surface the engine has not drawn into is a bitmap of zeros,
-    /// and a frame taken from one is a picture of nothing (see `copy_into`).
+    /// Shared with `Notify`: set on `MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY` (engine decoded and
+    /// delivered a frame). Gate in `copy_into`: until set, no tick, transfer or caller-pixel
+    /// write — an undrawn surface is all zeros, so a transfer would hand back black. Distinct
+    /// from `drew`, which is set after a successful engine `TransferVideoFrame`.
     first_frame: Arc<AtomicBool>,
-    /// The engine's own word that it played the file to its end.
-    ///
-    /// It is only set where the engine was asked *not* to loop — a looping
-    /// engine never ends, so the flag stays down and nothing reads it — and
-    /// it is what a sound's card is advanced by when the pin's own loop
-    /// switch is off (see [`audio_ended`](super::playback::audio_ended)), and
-    /// what stops a film that has finished being asked for frames it has
-    /// none of (see [`copy_into`](Session::copy_into)).
-    ///
-    /// A word about a *pass*, which is why it goes down where the film is taken to another second:
-    /// a flag left up over a film that has been sent back to the top is a film whose frames nothing
-    /// asks for again (see [`seek`](Session::seek)).
+    /// Shared with `Notify`: set on `MF_MEDIA_ENGINE_EVENT_ENDED` (engine fires it only when not
+    /// looping). While set, `copy_into` returns `Take::Nothing` without asking for a frame so the
+    /// last drawn frame stays visible; `Session::seek` clears it. Consumers:
+    /// `src/readers/video_player/playback.rs::audio_ended` and `copy_into`.
     pub(super) ended: Arc<AtomicBool>,
-    /// Whether a frame of the file has been handed over at all: a session is not a promise that
-    /// a picture will come of it, since the engine accepts a file whose decoder and converter
-    /// are both there and whose *pipeline* is not (see [`failing_path`](super::playback::failing_path)).
-    ///
-    /// It says whether a frame has *ever* been handed over and is not cleared by a transfer that
-    /// fails after one, because that is a different fault: a file that played and then met a bad
-    /// sector is not a file the engine cannot draw, and handing it to FFmpeg's player over one
-    /// costs the engine its decoder for the rest of a film it was getting on with (see
-    /// [`transfer_failures`] and [`failing_before_a_frame`](super::playback::failing_before_a_frame)).
+    /// True once an engine `TransferVideoFrame` succeeded at least once this session; never
+    /// cleared. Distinguishes "engine cannot draw this file"
+    /// (`src/readers/video_player/playback.rs::engine_is_failing` requires `!drew` and age >=
+    /// `FIRST_FRAME_GIVE_UP`) from a failure after playback started;
+    /// `src/readers/video_player/playback.rs::failing_before_a_frame` and
+    /// `src/readers/video_player/playback.rs::a_video_only_retry_failed` also require `!drew`.
+    /// Set after transfer success and before the copy in `copy_into`.
     pub(super) drew: bool,
-    /// How many transfers in a row the engine has refused, reset by the one that succeeds.
-    ///
-    /// This is what distinguishes a video that is not moving from a video this side cannot get
-    /// frames out of, and the distinction is invisible from outside: both answer the loop's tick
-    /// with no frame and neither reports anything wrong. The run is bounded and reaching
-    /// [`TRANSFER_FAILURES_GIVE_UP`](super::playback::TRANSFER_FAILURES_GIVE_UP) of it is the session failing, which is what makes this
-    /// something the app can be told about rather than a picture that freezes.
+    /// Consecutive refused transfers; reset to 0 on a successful `TransferVideoFrame`.
+    /// `Session::refused` saturating-adds; reaching
+    /// `src/readers/video_player/playback.rs::TRANSFER_FAILURES_GIVE_UP` (188 ticks ≈ 3 s at
+    /// 60 Hz) sets `failed` and returns `Take::Failed`.
+    /// WHY: distinguishes "no frame offered" (`Take::Nothing`, ordinary) from "engine keeps
+    /// refusing transfers", which otherwise looks identical outside.
     pub(super) transfer_failures: u32,
-    /// The time of the frame the caller is holding, in the hundred-nanosecond units the engine
-    /// ticks in, and `None` where the next frame is owed whatever the engine says about it — a
-    /// session that has just been begun, resized or sought somewhere has a picture the caller
-    /// has not seen, and a seek in particular can land on the very time it has just drawn
-    /// (see [`is_a_new_frame`]).
+    /// Presentation time (100 ns units, from `OnVideoStreamTick`) of the last transferred
+    /// frame, used by `is_a_new_frame` to skip duplicates; `None` = next frame is owed whatever
+    /// the engine reports. Set to `None` on begin, an applied seek (`take_pending`),
+    /// `src/readers/video_player/playback.rs::resize` and
+    /// `src/readers/video_player/playback.rs::set_paused`. NOTE: set to `Some(pts)` before the
+    /// copy in `copy_into`, so a failed copy is not retried for the same `pts`.
     pub(super) drawn: Option<i64>,
-    /// Where the sound was asked to start, while the engine has not taken it there yet: `Load`
-    /// answers before the header is there, so the position is kept and made on the first tick
-    /// that finds the engine loaded (see `apply_seek`).
+    /// Pending seek target in seconds (`None` = none). Set by `Session::seek` (called from
+    /// `Session::begin` for the start offset and from `src/readers/video_player/playback.rs::seek`
+    /// for transport seeks).
+    /// GOTCHA: `Load` returns before the header is read, so the seek waits for
+    /// `MF_MEDIA_ENGINE_READY_HAVE_METADATA` and is retried by
+    /// `src/readers/video_player/playback.rs::apply_seek` each tick, dropped after `SEEK_GIVE_UP`
+    /// of session age.
     pending_seek: Option<f64>,
-    /// When the session was started, which bounds the wait for a pending seek: an engine that
-    /// has not read the header of its file in this long is not going to, and a seek left
-    /// standing is a seek made on every read of the clock after it.
+    /// Session start instant. Bounds: pending-seek wait (`SEEK_GIVE_UP`, session age not seek
+    /// age), first-frame give-up (`FIRST_FRAME_GIVE_UP` in
+    /// `src/readers/video_player/playback.rs::engine_is_failing`), and
+    /// `src/readers/video_player/playback.rs::a_video_only_retry_failed`.
     pub(super) began: Instant,
-    /// Whether the engine has been shut down, so that `Drop` does not shut it down twice.
+    /// Set by `shut_down` so `engine.Shutdown()` runs at most once (`Drop`, `retry_video_only`).
     shut_down: bool,
 }
 
-/// Whether the stream at `index` of the media engine's own stream table is an audio stream.
-///
-/// The engine reports a stream's media type as a `VT_CLSID` `PROPVARIANT` under
-/// `MF_MT_MAJOR_TYPE`; a stream whose major type is `MFMediaType_Audio` is one the picture-only
-/// retry deselects.
+/// Whether media-engine stream `index` is audio: `GetStreamAttribute(index, MF_MT_MAJOR_TYPE)`
+/// yields a `VT_CLSID` `PROPVARIANT` whose GUID equals `MFMediaType_Audio`.
+/// CONTRACT: any error, non-`VT_CLSID` vt, or null `puuid` -> false.
 fn stream_is_audio(engine_ex: &IMFMediaEngineEx, index: u32) -> bool {
+    // UNIT: VARENUM value for `VT_CLSID`.
     const VT_CLSID: u16 = 72;
 
     let Ok(value) = (unsafe { engine_ex.GetStreamAttribute(index, &MF_MT_MAJOR_TYPE) }) else {
@@ -141,14 +150,13 @@ fn stream_is_audio(engine_ex: &IMFMediaEngineEx, index: u32) -> bool {
         == (audio.data1, audio.data2, audio.data3, audio.data4)
 }
 
-/// Deselect every audio stream the media engine lists, where it has read its stream table yet.
-///
-/// Best-effort by design: `Load` is asynchronous and the stream table may not be there the
-/// instant it returns, and a stream the table does not name yet is already covered by the
-/// engine's continue-on-codec-error attribute (see [`Session::begin`]). What the deselection buys
-/// on top is that an audio decoder that is present is never opened at all; the short bounded
-/// wait only happens on the retry, which is the one moment a missing audio codec has already
-/// cost the preview a failed session.
+/// Best-effort: deselect every audio stream in the media engine's stream table.
+/// ORDER/GOTCHA: `Load` is async; polls `GetNumberOfStreams` up to 20 × 2 ms (40 ms) for a
+/// non-empty table, calls `SetStreamSelection(index, false)` for audio streams and one
+/// `ApplyStreamSelections`. Only called on the `video_only` retry, between `Load` and `Play`
+/// (`Session::begin`). A stream still absent is covered by
+/// `MF_MEDIA_ENGINE_CONTINUE_ON_CODEC_ERROR`; deselection keeps a present audio decoder from
+/// being opened for a codec that already cost the preview one failed session.
 fn deselect_audio_streams(engine_ex: &IMFMediaEngineEx) {
     let mut count = 0;
     for _ in 0..20 {
@@ -187,14 +195,13 @@ impl Session {
     ) -> Option<Self> {
         let byte_stream = open_stream(path)?;
 
-        // A video is played into a surface of its own; a sound is played into nothing, and the
-        // engine is left with no output for a picture at all.
+        // Video gets its own delivery surface; a sound gets `bitmap = None`, no video output
+        // format, and no playback window/visual.
         let (bitmap, width, height, scaled) = match surface_size {
             Some((width, height)) => {
-                // Whose scaling the picture is handed to is settled here, once, because it is what
-                // the surface is made of as well as what every frame of the session costs: the
-                // picture's own size where this side scales it, and the box itself where the engine
-                // does (see `scales_here`).
+                // `scales_here` settles scaling once per begin: surface is `picture` (this side
+                // scales via `resample_locked`) or the box (engine scales, `copy_locked`).
+                // `src/readers/video_player/playback.rs::resize` recomputes and may rebuild the surface.
                 let scaled = scales_here((picture.width, picture.height), width, height);
                 let (surface_width, surface_height) = if scaled {
                     (picture.width, picture.height)
@@ -212,10 +219,10 @@ impl Session {
             None => (None, 0, 0, false),
         };
 
-        // What the picture is taken from, which is settled here rather than at every frame:
-        // the crop where the probe settled on one, and the whole frame where it did not. The
-        // rectangle is a share of the raw frame, while the surface above is the displayed shape —
-        // the frame's own pixels corrected by its pixel aspect (see `source_rect`).
+        // Settled once per session: normalized source rect from
+        // `src/readers/video_player/playback.rs::source_rect(crop)`, else `None` (whole frame).
+        // UNIT: fraction of the raw frame; destination surface is the displayed shape (pixel
+        // aspect applied, `src/readers/video_player/playback.rs::displayed_shape`).
         let source = picture.crop.and_then(source_rect);
 
         let failed = Arc::new(AtomicBool::new(false));
@@ -234,21 +241,19 @@ impl Session {
         .into();
         unsafe { attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify) }.ok()?;
 
-        // **A picture-only retry is told to carry on past a codec it has not got.** The engine
-        // otherwise fails the whole film for a track it cannot open — a missing AC-3/E-AC-3
-        // decoder on Windows 11 24H2 and later is the everyday case — and reports the failure
-        // before a single video frame is drawn. With this set it reports the failed stream as
-        // `STREAMRENDERINGERROR` and goes on drawing the streams it can, which is what lets the
-        // video play silently where the machine has no fallback player at all (see
-        // [`retry_video_only`](super::playback::retry_video_only)).
+        // GOTCHA: the engine fails the whole film when one track's decoder is missing (no
+        // AC-3/E-AC-3 decoder on Windows 11 24H2+ is the common case, see
+        // `src/readers/video_player/playback.rs::retry_video_only`). With this attribute it
+        // reports STREAMRENDERINGERROR and keeps drawing streams it can decode (video plays
+        // silently).
         if video_only {
             unsafe { attributes.SetUINT32(&MF_MEDIA_ENGINE_CONTINUE_ON_CODEC_ERROR, 1) }.ok()?;
         }
 
-        // Frame-server mode delivers frames in one format or another, and this is the one
-        // this app composes in: `MFVideoFormat_ARGB32` is a D3D `A8R8G8B8`, which is the
-        // same bytes in the same order as the WIC bitmap below. It is asked for where there
-        // is a surface to deliver into, and not for a sound.
+        // GOTCHA: `MFVideoFormat_ARGB32` = D3D `A8R8G8B8` = byte order B,G,R,A in memory,
+        // matching the `GUID_WICPixelFormat32bppBGRA` WIC bitmap
+        // (`src/readers/video_player/frame_copy.rs::surface`). Set only when a surface exists
+        // (not for a sound).
         if bitmap.is_some() {
             unsafe {
                 attributes.SetGUID(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, &MFVideoFormat_ARGB32)
@@ -261,30 +266,28 @@ impl Session {
         }
         .ok()?;
 
-        // No playback window and no playback visual: the engine is left in frame-server
-        // mode, which is the mode that delivers frames to this side and still renders the
-        // audio itself.
+        // Flags 0, no playback window/visual: frame-server mode delivers frames to this side
+        // through `TransferVideoFrame` and still renders audio itself.
         let engine: IMFMediaEngine = unsafe { factory.CreateInstance(0, &attributes) }.ok()?;
         let engine_ex: IMFMediaEngineEx = engine.cast().ok()?;
 
-        // The file is handed over as a stream rather than as a URL, for the reason the PDF
-        // engine is: the Shell gives a hovered path in its verbatim form — `\\?\C:\…` —
-        // and that form is not a URL anything will open. The name goes on the stream as the
-        // *plain* form, which is the one the engine resolves: handed the verbatim path the
-        // resolution fails, and the failure arrives *after* `Play` has already answered — as
-        // an error on the notify callback a moment later — so a sound was a card whose clock
-        // never moved, with nothing on this side able to say why. The stream itself is still
-        // opened on the verbatim path — long paths and odd names open by it, and it is not a
-        // name anything parses — so what changes is only the name handed over beside it.
+        // GOTCHA: pass the file as a byte stream, and pass `plain_path(path)` (verbatim `\\?\`
+        // prefix stripped) as the URL to `SetSourceFromByteStream`. The engine resolves this
+        // URL; handed the verbatim form, resolution fails after `Play` has already returned
+        // (the error arrives on the notify callback), leaving a sound with a frozen clock and no
+        // clue why. The stream itself is still opened on the path as given (verbatim prefix
+        // included) by `src/readers/video_player/frame_copy.rs::open_stream` (long/odd paths
+        // open; nothing parses that name).
         let url = BSTR::from(plain_path(path).as_str());
         unsafe { engine_ex.SetSourceFromByteStream(&byte_stream, &url) }.ok()?;
 
         unsafe { engine.SetLoop(loop_) }.ok()?;
 
-        // A preview is muted by default, and a muted one is asked for as mute rather than
-        // as a volume of nothing: the engine is then free to leave the audio path out
-        // altogether, which is what the volume setting means at zero on the FFmpeg path
-        // as well.
+        // WHY: `DEFAULT_VIDEO_VOLUME` is 0; `SetMuted(true)` instead of `SetVolume(0.0)` lets
+        // the engine omit the audio path. mpv gets `--aid=no` at 0
+        // (`src/ui/preview_window/video_launch.rs::launched_without_audio`); ffplay keeps its
+        // track at mixer level 0 (`src/ui/preview_window/video_launch.rs::AudioForm`).
+        // `video_only` retry is always muted.
         if volume == 0 || video_only {
             let _ = unsafe { engine.SetMuted(true) };
         } else {
@@ -316,64 +319,54 @@ impl Session {
             ended,
             drew: false,
             transfer_failures: 0,
-            // The first frame of a session is the first picture the caller has of the file,
-            // so it is owed one whatever the engine makes of a tick that finds its own
-            // first frame already on its clock.
+            // First frame of a session is always owed (`drawn = None`; see `is_a_new_frame`).
             drawn: None,
             pending_seek: None,
             began: Instant::now(),
             shut_down: false,
         };
 
-        // A sound that was asked to start somewhere other than the beginning is taken there
-        // before anything is heard of the beginning of it: the engine has the file's header by
-        // the time `Load` has answered for a local file often enough that this call lands, and
-        // a call it was too early for is kept and made again on the first tick after it (see
-        // `take_pending`).
+        // Apply start offset (`0.0` for videos) now if metadata is ready; otherwise `seek`
+        // stores it in `pending_seek` for the first tick after header load (see `take_pending`).
+        // Also clears `ended`.
         session.seek(start);
 
         Some(session)
     }
 
-    /// Ask to be taken to `seconds` into the file. Nothing is a position rather than the
-    /// beginning: the beginning is somewhere a transport bar can be dragged to, and a seek
-    /// dropped because the second asked for is the zeroth is a bar that does nothing at its
-    /// own left-hand end.
+    /// Request playback at `seconds` seconds into the file (start offset or transport seek).
+    /// CONTRACT: non-finite ignored; negative clamped to 0; `0.0` is a real target (bar left
+    /// edge). Clears `ended` immediately, stores `pending_seek`, calls `take_pending` (applies
+    /// now if metadata is ready and clears `drawn`).
     pub(super) fn seek(&mut self, seconds: f64) {
         if !seconds.is_finite() {
             return;
         }
 
-        // **A film taken to another second is not a film that has reached its end**, and the engine's
-        // word for an end is a flag rather than a session's state: without this, the frames of the
-        // second pass are never asked for at all, and a film the press had taken back to its beginning
-        // would stand on its first frame for good (see `Session::copy_into`).
+        // INVARIANT: seek clears `ended` before the target lands, else `copy_into` keeps
+        // returning `Take::Nothing` and a replay after pass end freezes on the last frame.
         self.ended.store(false, Ordering::Release);
 
         self.pending_seek = Some(seconds.max(0.0));
         self.take_pending();
     }
 
-    /// The seek this session is still owed, made where the engine is ready for one.
-    ///
-    /// What "ready" means is the engine's own ready state rather than a wait of this side's: a
-    /// seek asked for before the media is loaded is one the engine refuses, and one asked for
-    /// the moment it lands is what this app wants — so what is watched is the state that says
-    /// the file's own header has been read.
-    ///
-    /// A seek is made once and not checked afterwards, because a source that will not seek and
-    /// a position past the end of a file that says nothing about its length are both answered
-    /// by the engine playing on from where it is. The one length that is read is where the
-    /// file's own says the position asked for is past it, which is a remembered position past
-    /// a file edited since it was asked for (see `audio_seek::planned`).
+    /// Apply the owed seek once the engine can accept it.
+    /// ORDER: requires `GetReadyState() >= MF_MEDIA_ENGINE_READY_HAVE_METADATA`; gives up
+    /// (clears `pending_seek`) when `began.elapsed() >= SEEK_GIVE_UP`. With a known finite
+    /// duration, drops the seek if `target >= duration` (remembered position past a shortened
+    /// file, see `src/readers/audio_seek.rs::planned`); else `SetCurrentTime(target)`, clears
+    /// `pending_seek`, sets `drawn = None`.
+    /// CONTRACT: seek is issued once, never verified (non-seekable source / unknown length just
+    /// play on from where they are).
     pub(super) fn take_pending(&mut self) {
         let Some(target) = self.pending_seek else {
             return;
         };
 
-        // The wait is bounded by the session's own age and not by the age of the seek: a seek
-        // asked of a file that has been playing for a minute is not one that arrived late, and
-        // an engine that has not read a header by now is not going to (see `SEEK_GIVE_UP`).
+        // GOTCHA: bound is session age (`began`), not seek age: a stalled engine that never
+        // reads a header gives up `SEEK_GIVE_UP` after begin; a late seek on an already-loaded
+        // session passes immediately because ready state is already >= `HAVE_METADATA`.
         if unsafe { self.engine.GetReadyState() } < MF_MEDIA_ENGINE_READY_HAVE_METADATA.0 as u16 {
             if self.began.elapsed() >= SEEK_GIVE_UP {
                 self.pending_seek = None;
@@ -390,26 +383,21 @@ impl Session {
         let _ = unsafe { self.engine.SetCurrentTime(target) };
         self.pending_seek = None;
 
-        // A seek is not told apart from playing by the picture: the engine moves its own
-        // clock and the next tick can hand over a frame whose time is the one the caller
-        // is already holding, and on a video cut at a whole second — or on a bar dragged
-        // back to where it was — that is not a corner case but the ordinary one. So a
-        // position change is a new picture owed, whatever its time turns out to say.
+        // INVARIANT: `drawn = None` forces the next frame to be taken even if the engine
+        // reports the same time back (whole-second cut, bar dragged back to the same spot).
         self.drawn = None;
     }
 
-    /// The one place a frame is asked for, and the only place a session is found to be failing
-    /// at its file.
-    ///
-    /// It is a tick of the preview loop: the engine's own ready state, its own offer of a frame,
-    /// its own identity for that frame, the transfer, and then the copy out of the surface the
-    /// transfer wrote into. Each of those can end the tick with nothing to paint, and each says
-    /// something different about why — which is what [`Take`] is for, since only one of them is
-    /// a fault and a fault flattened into the other two is a fault nothing is done about.
+    /// Take one frame for this tick: the only caller of `OnVideoStreamTick`/`TransferVideoFrame`.
+    /// ORDER: surface exists -> `failed` -> `ended` -> ready state >= `HAVE_CURRENT_DATA` ->
+    /// `first_frame` -> `OnVideoStreamTick` -> `is_a_new_frame(drawn, pts)` -> `TransferVideoFrame`
+    /// (`refused()` on error) -> `transfer_failures = 0`, set `drew`/`drawn` -> `resample_locked`
+    /// (scaled) or `copy_locked` (engine-scaled).
+    /// CONTRACT: `Take::Drawn((width, height))` only after a fresh frame was transferred and
+    /// copied; `Take::Nothing` for sound/no new frame/not ready/ended/copy failure;
+    /// `Take::Refused`/`Take::Failed` for engine transfer refusal (`refused` counts the run).
     pub(super) fn copy_into(&mut self, pixels: &mut Vec<u8>) -> Take {
-        // A sound has no frames to take, and the session that plays one is never asked for
-        // any: what the card beside it is drawn from is the engine's clock and not its
-        // output. It is the one of the three answers below that is not about a tick at all.
+        // Sound session: no surface, no frames ever taken (card is driven by engine clock).
         let Some(bitmap) = self.bitmap.as_ref() else {
             return Take::Nothing;
         };
@@ -418,69 +406,49 @@ impl Session {
             return Take::Failed;
         }
 
-        // **A pass the engine has said is over is not asked for another frame.** An engine hands a
-        // frame over per tick while a film plays, and at the end of a film it was asked to play once
-        // it has none — and what an engine with nothing to hand over does to a transfer asked for
-        // anyway is refuse it, which is the run `engine_is_failing` reads as a file this side cannot
-        // draw. That is the right reading of an engine that has *stuck* and the wrong one of a film
-        // that has *finished*: a pinned film that ended was marked a file nothing can play, and the
-        // pin's own liveness — which is this session playing — went down with it, so the window came
-        // down over a film that had simply reached its end (see `pin_media_is_alive` and
-        // `pin_is_playing`, and `answer_native_pass_end` for the ends of file that are answered
-        // before this is reached at all).
-        //
-        // The frame the engine wrote last is the one the caller is holding, and nothing outside this
-        // thread can take it away, so what is on screen stays on it. A seek puts the word down again,
-        // so a film taken to another second is asked for frames again (see `Session::seek`).
+        // INVARIANT: never ask for a frame after ENDED — an engine with nothing queued refuses
+        // the transfer, and the refusal run would mark a finished pinned film as unplayable and
+        // take down its window (`src/ui/preview_window/pin_lifecycle.rs::pin_media_is_alive`,
+        // `src/ui/preview_window/pin_playback.rs::pin_is_playing`). The last drawn frame stays
+        // on screen; pinned pass ends are handled earlier by
+        // `src/ui/preview_window/video_retire.rs::answer_native_pass_end`. `seek()` clears `ended`.
         if self.ended.load(Ordering::Acquire) {
             return Take::Nothing;
         }
 
-        // A frame is only there to be taken once the engine has current data.
-        // `OnVideoStreamTick` reports a frame as due some while before one is queued, and
-        // a transfer asked for in that window is *failed* rather than answered late —
-        // which is a video that never starts, an `.mp4` being the format that shows it.
+        // GOTCHA: `OnVideoStreamTick` can report a frame due before one is queued;
+        // `TransferVideoFrame` in that window fails (video never starts; seen with `.mp4`). Require
+        // `HAVE_CURRENT_DATA`.
         if unsafe { self.engine.GetReadyState() } < MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0 as u16
         {
             return Take::Nothing;
         }
 
-        // And ready is not the same as decoded. `HAVE_CURRENT_DATA` says a frame is queued for
-        // the *stream*, which on a cold read is true before the engine has drawn a single pixel
-        // of the file — and the surface it is delivered into is a bitmap of zeros until it does,
-        // so a transfer asked for in that window succeeds and hands over a rectangle of black.
-        // The engine's own report of a first frame is the only thing that says a picture exists,
-        // and until it is made there is nothing here to take: the engine is not ticked, no
-        // transfer is asked for, nothing is written to the caller's pixels and the session is not
-        // recorded as having drawn.
+        // GOTCHA: `HAVE_CURRENT_DATA` only means queued for the stream, before any pixel is
+        // drawn; the surface is zeros until FIRSTFRAMEREADY and an early transfer returns black.
+        // Until `first_frame`, do not tick, transfer, or touch caller pixels.
         if !self.first_frame.load(Ordering::Acquire) {
             return Take::Nothing;
         }
 
-        // The tick is where the engine says whether there is a *new* frame, and answers
-        // with the presentation time of the one there is. `S_FALSE` — which arrives as
-        // anything but `S_OK` here — is the engine saying there is not, and is the
-        // ordinary answer on two ticks in three of a file that runs at half the tick: a
-        // tick that finds no new frame is no frame, and the caller is told so rather than
-        // shown the picture it already has.
+        // `OnVideoStreamTick` returns the offered frame's presentation time (100 ns) in `Ok`;
+        // `Err` -> `Take::Nothing`. Whether a frame is actually new is decided by
+        // `is_a_new_frame` below (same time = same picture; the engine re-offers a frame over
+        // several ticks whenever the display tick outruns the film).
         let pts = match unsafe { self.engine.OnVideoStreamTick() } {
             Ok(pts) => pts,
             Err(_) => return Take::Nothing,
         };
 
-        // And the engine saying there is one is not the same question as whether it is a
-        // different one: while a film plays, the same picture is offered on every tick
-        // until the next one is ready, and copying one out of the engine and into the
-        // compositor again is thirty megabytes of memory traffic at the size of a 4K
-        // display for a picture nobody is waiting for. The time is the identity, and a
-        // frame at a time already drawn is left in the engine's own surface where it is.
+        // Dedup: same pts = same picture, skip re-transfer/copy (a 4K frame is ~33 MB of
+        // traffic); frame identity is presentation time (see `is_a_new_frame`).
         if !is_a_new_frame(self.drawn, pts) {
             return Take::Nothing;
         }
 
-        // The rectangle the engine is asked to write: the box, where it is the one scaling, and the
-        // picture's own size where this side is — where what comes back is the picture as the file
-        // holds it, for the sampler below to read into the box (see `scales_here`).
+        // Delivery rect: `picture` (displayed shape) when this side scales (then
+        // `resample_locked` expands it to the box), else the box (engine scales; `copy_locked`
+        // copies 1:1).
         let (delivered_width, delivered_height) = if self.scaled {
             self.picture
         } else {
@@ -493,24 +461,19 @@ impl Session {
             right: delivered_width as i32,
             bottom: delivered_height as i32,
         };
-        // A surface that cannot be asked to be a destination is a surface frames cannot be taken out
-        // of, which is the fault rather than the ordinary answer: a tick that said otherwise
-        // would be a tick that froze the preview without ever reporting anything wrong, which is
-        // the whole thing this side is here to stop. It cannot actually happen — the cast is a
-        // COM identity query and the bitmap is a COM object — and it is counted rather than
-        // swallowed anyway, since the cost of being wrong here is a frozen preview and the cost
-        // of counting it is three seconds of a session that was never going to work.
+        // `IWICBitmap` -> `IUnknown` identity cast for `TransferVideoFrame`'s destination. Cannot
+        // fail for a live bitmap, but counted as a refusal rather than silently returning: a
+        // frozen preview that reports nothing is the failure this side exists to avoid; the
+        // refusal run bounds the cost.
         let Ok(destination) = bitmap.cast::<IUnknown>() else {
             return self.refused();
         };
 
-        // The picture drawn into the whole surface: the engine is asked for the box the layout
-        // planned and for the part of the frame that goes into it — the crop the probe settled
-        // on, where there is one, which is the shape that box was placed at. What is left of
-        // the box is filled with the border colour, which an ordinary preview has nothing of;
-        // asked for the whole frame while the box is the shape of a crop inside it, the engine
-        // is left with the difference to pad, and the preview grows black bars down the sides
-        // the file's own bars do not cover.
+        // Draw the source rect (probe crop or whole frame) into `rect` (whole surface) with
+        // `BORDER` (opaque black, `src/readers/video_player/playback.rs::BORDER`) filling any
+        // part of the box not covered when aspect differs (resized pin window; an ordinary
+        // preview fills its edges). Passing the crop avoids black bars on the sides the file's
+        // own bars do not cover.
         if unsafe {
             self.engine.TransferVideoFrame(
                 &destination,
@@ -524,16 +487,12 @@ impl Session {
             return self.refused();
         }
 
-        // One that got through is a run of nothing, whatever the run was: a file that hiccuped
-        // and came back is a file that is playing, and a counter that survived it would be
-        // counting two sessions' faults as one.
+        // Successful transfer ends any refusal run.
         self.transfer_failures = 0;
 
-        // A frame of the file has been drawn: whatever becomes of this session later, it is not
-        // a session that never had one (see `failing_path`). What is drawn is what the
-        // caller is holding from here on, and it is held only once the engine has written
-        // it: a transfer that failed leaves the surface as it was, so recording the frame
-        // as taken would be a picture the caller never saw remembered as one it has.
+        // ORDER: set `drew`/`drawn` only after the transfer succeeded (a failed transfer leaves
+        // the surface unchanged, so this frame was never shown). `drew` is sticky; `drawn` is
+        // set before the copy below, so a failed copy is not retried for the same `pts`.
         self.drew = true;
         self.drawn = Some(pts);
 
@@ -549,10 +508,9 @@ impl Session {
             copy_locked(bitmap, pixels, self.width, self.height)
         };
 
-        // A surface that would not open is not the engine failing at the file and is not a run
-        // of anything: the frame was written, the caller was not shown it, and the next tick
-        // finds the same time and leaves it where the engine has it. What is reported to the
-        // caller is the one answer it has always been given for that, which is no frame.
+        // Copy failure (lock/overflow/short surface) is `Take::Nothing`, not an engine refusal:
+        // frame was transferred but caller not shown it; the same `pts` is skipped next tick.
+        // Does not touch `transfer_failures` or `failed`.
         if copied {
             Take::Drawn((self.width, self.height))
         } else {
@@ -560,16 +518,17 @@ impl Session {
         }
     }
 
-    /// A frame was offered and could not be taken out of the engine: counted into the run, and
-    /// the session failed once the run is long enough to be a fault rather than a hiccup.
-    ///
-    /// It sets the *engine's own* failure flag rather than one of its own, and that is the whole
-    /// of what makes the fault visible outside: the flag is what
-    /// [`is_playing`](super::playback::is_playing) and both of the
-    /// failing paths read, so a session whose transfers keep being refused is answered exactly
-    /// as one whose engine gave an error event — which is the truth, and the reason the three
-    /// seconds after which the app hands the file to FFmpeg's player arrives on a schedule
-    /// rather than never.
+    /// Count a refused transfer into `transfer_failures`; once the run reaches
+    /// `src/readers/video_player/playback.rs::TRANSFER_FAILURES_GIVE_UP`
+    /// (`a_run_of_refusals_is_a_failure`), set shared `failed` and return `Take::Failed`;
+    /// otherwise `Take::Refused`.
+    /// WHY: sets the same shared failure flag as `MF_MEDIA_ENGINE_EVENT_ERROR` so callers see
+    /// the flag identically: `src/readers/video_player/playback.rs::is_playing` returns false,
+    /// `copy_into` returns `Take::Failed`,
+    /// `src/readers/video_player/playback.rs::failing_before_a_frame` reports it when `!drew`;
+    /// `src/readers/video_player/playback.rs::engine_is_failing`/`failing_path` independently
+    /// read the refusal run. Makes a stuck pipeline surface as unplayable (~3 s) instead of a
+    /// frozen preview.
     pub(super) fn refused(&mut self) -> Take {
         self.transfer_failures = self.transfer_failures.saturating_add(1);
 
@@ -582,7 +541,7 @@ impl Session {
         Take::Refused
     }
 
-    /// Shut the media engine down once, letting go of its decoder and its surface.
+    /// Shut the engine down at most once (guarded by `shut_down`); releases decoder/surface.
     pub(super) fn shut_down(&mut self) {
         if !self.shut_down {
             self.shut_down = true;
@@ -597,49 +556,37 @@ impl Drop for Session {
     }
 }
 
-/// What a tick of the preview loop was answered with, which is a question the caller cannot ask
-/// and the session has to keep the answer to.
-///
-/// Three of these are no frame at all and the caller is given one answer for all of them, which
-/// is right — a tick with nothing in it is a tick with nothing to paint and nothing to say about
-/// it. What they are not is the same *fact*, and keeping them apart here is the only place they
-/// can be kept apart: one of the three is a fault, and a fault that cannot be told from the
-/// ordinary answer is a fault nothing is ever done about.
+/// Result of one `Session::copy_into` tick.
+/// `src/readers/video_player/playback.rs::copy_frame_into` flattens the three non-frame variants
+/// to `None`, while `src/readers/video_player/playback.rs::failing_path` asks about the fault
+/// separately; keeping the variants apart here is what lets the session count refusals and
+/// remember failure.
 pub(super) enum Take {
-    /// A frame, at the size it was written for the caller to compose.
+    /// A fresh frame was transferred and copied into the caller's buffer, at this `(width, height)`
+    /// (the preview box).
     Drawn((u32, u32)),
-    /// The engine was not offering a frame this tick: it has none new, or not one yet, or the
-    /// session has been asked for nothing at all. This is the ordinary answer on two ticks in
-    /// three of any film, and the one [`is_a_new_frame`]'s dedup rests on being able to tell
-    /// apart from the next.
+    /// No frame this tick: sound session, not ready, no new frame (`is_a_new_frame`), ended pass,
+    /// or copy failure. Ordinary answer whenever the display tick outruns the film; `is_a_new_frame`
+    /// relies on telling it apart from a new frame.
     Nothing,
-    /// The engine had a frame this tick and would not give it over, which is this side's fault
-    /// and not the file's, and which is counted into a run so that enough of them is not one.
+    /// Engine refused the transfer this tick (this side's/pipeline fault); counted by `refused`
+    /// into a run that becomes `Failed` at the bound.
     Refused,
-    /// The session has failed, by an error event out of the engine or by a run of refusals this
-    /// side reached the bound of, and is handing over nothing at all from here on.
+    /// Session failed (engine error event or refusal run reached bound); `failed` makes every
+    /// later `copy_into` return this.
     Failed,
 }
 
-/// Whether the frame the engine says is ready at `pts` is one the caller has not been given.
-///
-/// The tick carries the presentation time of the picture it is offering, and a picture is not
-/// new because a tick happened: the clock this side ticks on is a vertical blank and runs at
-/// whatever refresh the display is set to, so between one frame of a film and the next the
-/// engine offers that same frame three or four times over. Every one of those offers costs a
-/// transfer out of the engine, a copy into the caller and a hand of the whole frame to the
-/// compositor, and none of them is a picture anybody is waiting for — which is why this is the
-/// difference between a preview on the engine and a preview of a film at four times its own
-/// size, since the frame is the largest thing in the loop and it is proportional to the square
-/// of the file.
-///
-/// `drawn` is `None` wherever the next frame is owed rather than merely new, and each of the
-/// places that leaves it `None` is a place where the caller's picture and the engine's have no
-/// reason to agree: a session has drawn nothing yet, a box has changed size under a frame
-/// drawn at the old one, and a seek has moved a clock a transport bar is drawn from. A seek is
-/// the one that earns the distinction outright — a bar dragged back to where it was asks for
-/// the very time just drawn, and a picture that genuinely changed hands back a time the caller
-/// is already holding.
+/// Whether the frame the engine offers at `pts` differs from the last transferred frame
+/// (`drawn == None` -> always true: next frame is owed).
+/// WHY: the preview tick is a vertical blank (60 Hz regardless of film fps), so the engine
+/// re-offers the same frame over several ticks; re-transferring/copying/compositing it (a 4K
+/// frame is ~33 MB) is the largest cost in the loop. Presentation time is frame identity.
+/// UNIT: `drawn`/`pts` in 100 ns ticks from `OnVideoStreamTick`.
+/// `drawn = None` callers (next frame owed even if `pts` equals the old time): `begin`, applied
+/// seek in `take_pending`, `src/readers/video_player/playback.rs::resize`,
+/// `src/readers/video_player/playback.rs::set_paused` — clearing it on a seek is what makes a
+/// bar dragged back to the same spot draw again even when `pts` repeats.
 pub(super) fn is_a_new_frame(drawn: Option<i64>, pts: i64) -> bool {
     drawn != Some(pts)
 }
