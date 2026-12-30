@@ -1,34 +1,32 @@
 use super::*;
-// The two halves of the caption's own width rule, which `pin_chrome` re-exports only the second of:
-// a name's room and whether there is one are questions the caption asks itself, and the test of that
-// rule has to reach them where they live rather than through the glob — which finds the *test* module
-// named `caption` first.
+// Caption width-policy seams not re-exported by `pin_chrome` (`title_room`, `title_fits`,
+// `title_fits_beside_pill`, `buttons_fit`) are imported by full path: `use super::*` binds the name
+// `caption` to this test module, not to `src/text/pin_chrome/caption.rs`.
 use crate::text::pin_chrome::caption::{
     buttons_fit, title_fits, title_fits_beside_pill, title_room,
 };
 
 #[test]
 fn a_cut_name_is_the_whole_name_where_it_fits_and_the_longest_beginning_where_it_does_not() {
-    // Six pixels a character, so a budget of 24 is four characters and no more. The width is
-    // a closure rather than a font so the arithmetic of a name can be pinned down exactly;
-    // `a_real_font_cuts_the_name_where_the_measured_width_runs_out` is what pins the font.
+    // 6 px per char via closure (not GDI) so prefix arithmetic is exact; the real-font path is
+    // `a_real_font_cuts_the_name_where_the_measured_width_runs_out`.
     let mut width = |text: &str| text.chars().count() as i32 * 6;
 
     assert_eq!(longest_prefix_that_fits("abcdef", 24, &mut width), "abcd…");
     assert_eq!(longest_prefix_that_fits("abcdef", 30, &mut width), "abcde…");
-    // Nothing fits beside the ellipsis, so nothing is drawn — a lone ellipsis is not a name.
+    // No prefix fits the budget (0 or 5 < 6) -> ""; a lone ellipsis is never returned.
     assert_eq!(longest_prefix_that_fits("abcdef", 0, &mut width), "");
     assert_eq!(longest_prefix_that_fits("abcdef", 5, &mut width), "");
-    // One boundary that fits, and the name is kept to its first character.
+    // First boundary fits (6 px = one char) -> "a…".
     assert_eq!(longest_prefix_that_fits("abcdef", 6, &mut width), "a…");
-    // A single character has no boundary to cut at, so it is not cut either.
+    // Single-char title has no internal boundary -> "".
     assert_eq!(longest_prefix_that_fits("a", 0, &mut width), "");
 }
 
 #[test]
 fn a_cut_name_is_cut_on_a_character_rather_than_inside_one() {
-    // A name of multi-byte characters: every boundary the search tries is the start of a
-    // character, so a cut cannot land in the middle of one and leave half a glyph.
+    // Multi-byte title: `longest_prefix_that_fits` probes only `char_indices` byte offsets, so the
+    // cut stays on a char boundary ("äö…": 2 chars = 20 px <= 25, 3 chars = 30 > 25).
     let title = "äöüäöüäöü";
     let mut width = |text: &str| text.chars().count() as i32 * 10;
 
@@ -39,14 +37,11 @@ fn a_cut_name_is_cut_on_a_character_rather_than_inside_one() {
     assert!(cut.is_char_boundary(cut.len()));
 }
 
-/// The search and the walk it replaced must answer the same thing for every budget, because
-/// the search is the walk with fewer measurements and the whole claim of the change is that
-/// the caption is not shorter for it.
-///
-/// The property is asked of `longest_prefix_that_fits`, which is the function `fit_title`
-/// draws its name through — a second copy of the search would agree with this loop whatever
-/// the caption did, which is how the three tests above it came to pass with `fit_title`
-/// deleted outright.
+/// `longest_prefix_that_fits` agrees with walking every char-boundary prefix at every budget.
+/// INVARIANT: binary search assumes `width` is non-decreasing in prefix length; both `fit_title`
+/// and `fit_text_with` (the caption's cut path) call this function, so the property is asserted
+/// here rather than against a copy.
+/// XREF: `src/text/pin_chrome/caption.rs::longest_prefix_that_fits`, `fit_title`, `fit_text_with`.
 #[test]
 fn the_search_agrees_with_walking_it() {
     let title = "D:\\some\\folder\\a rather long file name.txt";
@@ -81,13 +76,12 @@ fn the_search_agrees_with_walking_it() {
     }
 }
 
-/// A caption is cut by what its own font measures, and not by anything a test can arrange:
-/// every width above is six or ten pixels a character because a real one is not, and a name
-/// cut at the wrong place in a real font is a name with its last character gone.
-///
-/// So the search is asked through `fit_title` on a surface with a font in it — the path
-/// that has no test at all when the search is copied rather than shared, which is what left
-/// this function free to be wrong for as long as it was here.
+/// GDI-measured cut through `fit_title` on a real `DibSurface` font: exact fit returns `title`,
+/// one pixel short cuts with `…`, 1/0 px return `""`, every intermediate budget returns a prefix +
+/// `…` measuring <= the budget.
+/// WHY: `fit_title` shares `longest_prefix_that_fits` with the caption path (`fit_text_with`),
+/// pinning the measured path rather than only synthetic widths.
+/// XREF: `src/text/pin_chrome/caption.rs::fit_title`, `longest_prefix_that_fits`.
 #[test]
 fn a_real_font_cuts_the_name_where_the_measured_width_runs_out() {
     let palette = ChromePalette {
@@ -104,9 +98,7 @@ fn a_real_font_cuts_the_name_where_the_measured_width_runs_out() {
     let style = caption_style(palette.foreground);
     let title = "D:\\some\\folder\\a rather long file name.txt";
 
-    // The whole name where it fits, exactly, and something cut a character or two off where
-    // it does not — measured rather than counted, so the last few characters go in the order
-    // their own widths say they can and not in the order a name reads.
+    // Exact fit returns `title` unchanged; `whole - 1` px cuts with `…` and removes >1 byte of title.
     let whole = measure_text(&surface, &style, title, 1.0);
     assert_eq!(fit_title(&surface, &style, title, whole, 1.0), title);
 
@@ -120,14 +112,11 @@ fn a_real_font_cuts_the_name_where_the_measured_width_runs_out() {
         "a name one pixel too wide loses the ellipsis and at least one character to it"
     );
 
-    // And nothing at all where even the first character will not fit beside the ellipsis,
-    // which a search over a made-up width could not have shown.
+    // 1 px and 0 px fit no character beside the ellipsis -> "".
     assert_eq!(fit_title(&surface, &style, title, 1, 1.0), "");
     assert_eq!(fit_title(&surface, &style, title, 0, 1.0), "");
 
-    // Every room in between: what comes back is a beginning of the name with an ellipsis
-    // after it, it is not the whole name, and it is as wide as the room allows — never
-    // wider, which is the whole claim of measuring rather than counting.
+    // Every budget 1..whole: result is a prefix + optional `…`, never `title`, and measures <= budget.
     for available in 1..whole {
         let fitted = fit_title(&surface, &style, title, available, 1.0);
         assert!(
@@ -142,9 +131,9 @@ fn a_real_font_cuts_the_name_where_the_measured_width_runs_out() {
     }
 }
 
-/// Every button a caption carries is found by pointing at it. Painting and hit-testing are
-/// both read off the one list of boxes, so a button that is drawn and is not on, or is on
-/// and is not drawn, is a caption the hand and the eye disagree about.
+/// Every painted caption button hit-tests to its own kind at its centre and both ends.
+/// INVARIANT: `paint_caption` and `button_at` both read `button_boxes`, so painted and clickable
+/// geometry cannot diverge.
 #[test]
 fn every_button_of_a_caption_is_the_one_under_the_pointer() {
     let buttons = button_boxes(600, 30, 96, true, false);
@@ -158,7 +147,7 @@ fn every_button_of_a_caption_is_the_one_under_the_pointer() {
             "the middle of {:?} is not on it",
             button.kind
         );
-        // Each end of the box is its own, and the pixel past the last one is the title's.
+        // Box bounds are half-open (`left..right`); `right - 1` hits, one px left of the leftmost box is title.
         assert_eq!(
             button_at(button.rect.left, 0, 600, 30, 96, true, false),
             Some(button.kind)
@@ -176,13 +165,13 @@ fn every_button_of_a_caption_is_the_one_under_the_pointer() {
     );
 }
 
-/// The strip a press on a caption is answered by, as one box, is the buttons the same caption
-/// carries as many boxes: the same edges, for every width and both kinds of strip.
+/// `button_strip` equals the first..last `button_boxes` box as one `RECT` for all tested widths and
+/// both `maximizable` values (`full_mode_offered=false`).
 ///
-/// It is what the hook is given instead of this list — it cannot build one inside its own callback —
-/// so a strip that came back one button wide, or that began where the walk's first surviving button
-/// does not, would be a press on a button read as a press on the listing behind it (see `button_strip`
-/// and `ui::preview_window::publish_pin_button_boxes`).
+/// CONTRACT: the Explorer hook gets this single box, not the list (it cannot build a Vec in its
+/// callback); a mismatch would read a caption-button press as a press on the listing behind it.
+/// XREF: `src/text/pin_chrome/caption.rs::button_strip`, `button_boxes`;
+/// `src/ui/preview_window.rs::publish_pin_button_boxes`; `src/app/seam.rs::pin_button_covers`.
 #[test]
 fn the_strip_a_press_is_answered_by_is_the_buttons_the_caption_carries() {
     for width in [0, 40, 200, 600, 3_000] {
@@ -207,17 +196,15 @@ fn the_strip_a_press_is_answered_by_is_the_buttons_the_caption_carries() {
     }
 }
 
-/// A caption too narrow for the walk carries the window's buttons and nothing else. A pin is worth
-/// less than a window it can be closed from, and the buttons that stay are the ones a hand has been
-/// reaching for on every window it has ever had — so the walk goes first, from its own left end, and
-/// close keeps the right edge of the strip.
+/// A 200 px caption (96 dpi, 4 slots of 46 px) keeps only the `caption_button_kinds(true, false)`
+/// suffix `Detach, Minimize, Maximize, Close`: `Previous`, `Next`, `OpenWith`, `OpenWithList`,
+/// `AlwaysOnTop` drop from the left; `Close` keeps the right edge.
 #[test]
 fn a_caption_narrower_than_its_own_walk_keeps_the_window_s_buttons() {
     let narrow = button_boxes(200, 30, 96, true, false);
 
-    // Buttons are 46 wide and never narrower, so a strip 200 wide holds four of them: the window's
-    // own, taken from close at the right edge back to the left (see `button_boxes`) — the detach
-    // among them, because the road out of being a pin is a window's road and stands with them.
+    // 46 logical px per button (`BUTTON_PIXELS`), never shrunk: 200 / 46 = 4 slots -> suffix
+    // `[Detach, Minimize, Maximize, Close]` from `button_boxes`.
     assert_eq!(narrow.len(), 4);
     assert_eq!(narrow[0].kind, CaptionButton::Detach);
     assert_eq!(narrow[1].kind, CaptionButton::Minimize);
@@ -225,7 +212,7 @@ fn a_caption_narrower_than_its_own_walk_keeps_the_window_s_buttons() {
     assert_eq!(narrow[3].kind, CaptionButton::Close);
     assert_eq!(narrow[3].rect.right, 200);
 
-    // And the pointer agrees with the painter about what is there.
+    // `button_at` reads the same boxes, so pointer and painter agree.
     for button in &narrow {
         assert_eq!(
             button_at(button.rect.left + 1, 5, 200, 30, 96, true, false),
@@ -246,8 +233,8 @@ fn a_caption_narrower_than_its_own_walk_keeps_the_window_s_buttons() {
     }
 }
 
-/// A document's caption carries the **Full Mode** button immediately left of **Open With**, and
-/// a caption for a kind with no document mode offers the same row it always did.
+/// Document caption (`full_mode_offered=true`) carries `FullMode` immediately left of `OpenWith`;
+/// non-document captions keep the 9-kind row without it.
 #[test]
 fn a_document_caption_carries_full_mode_left_of_open_with() {
     let buttons = button_boxes(600, 30, 96, true, true);
@@ -269,8 +256,7 @@ fn a_document_caption_carries_full_mode_left_of_open_with() {
         "a document's caption lists Full Mode to the left of Open With"
     );
 
-    // The button is its own target in the strip, at the place the row says, and a caption without
-    // a document kind has no such button at all.
+    // `FullMode` hit-tests to its own box at the row position; without a document kind it is absent.
     let full_mode = buttons
         .iter()
         .find(|button| button.kind == CaptionButton::FullMode)
@@ -300,9 +286,8 @@ fn a_document_caption_carries_full_mode_left_of_open_with() {
         "and no Full Mode button on any other kind"
     );
 
-    // The row is narrowed from its left end the same way whether or not the document button is
-    // there: Full Mode survives while the walk's own two buttons go first, and is gone before
-    // Open With stays.
+    // Left-edge narrowing: at 8 slots `FullMode` survives (walk dropped first); at 7 slots it is gone
+    // before `OpenWith` stays. Non-maximizable drops `Maximize`: 9 kinds with full mode, 8 without.
     let eight = button_boxes(8 * 46, 30, 96, true, true);
     assert_eq!(eight.len(), 8);
     assert_eq!(eight[0].kind, CaptionButton::FullMode);
@@ -319,9 +304,10 @@ fn a_document_caption_carries_full_mode_left_of_open_with() {
     assert_eq!(button_boxes(600, 30, 96, false, false).len(), 8);
 }
 
-/// The Full Mode button is highlighted while its document is held whole, in the same numbers' ink
-/// and persistent wash **Always On Top** wears while its pin is kept on top, and falls back to the
-/// faded ink of a state that is not in force in normal mode.
+/// `FullMode` state ink matches `AlwaysOnTop`: `Some(true)` uses `palette.number` on a persistent
+/// `palette.hover(0.10)` wash (hovered: `palette.lit(number)` + `hover(0.15)`); `Some(false)` at rest
+/// uses `palette.faded()`, hovered `palette.foreground` + `hover(0.10)`.
+/// XREF: `src/text/pin_chrome/caption.rs::paint_button`, `src/text/pin_chrome/primitives.rs::ChromePalette`.
 #[test]
 fn full_mode_is_highlighted_like_always_on_top() {
     let palette = ChromePalette {
@@ -376,8 +362,7 @@ fn full_mode_is_highlighted_like_always_on_top() {
         seen
     };
 
-    // In Full Mode the mark stands in the numbers' ink over a persistent wash, and under the hand
-    // it lights a step further toward white, the way Always On Top does while kept on top.
+    // `Some(true)`: number ink on hover(0.10) rest wash; hovered uses lit(number) on hover(0.15).
     let active = inks(&strip(true, Some(true), None, None));
     assert!(active.contains(&palette.number));
     assert!(active.contains(&palette.hover(0.10)));
@@ -393,8 +378,7 @@ fn full_mode_is_highlighted_like_always_on_top() {
     assert!(held.contains(&palette.lit(palette.number)));
     assert!(held.contains(&palette.hover(0.15)));
 
-    // In normal mode the mark is the faded ink of a state that is not in force, and only a hand on
-    // it gives it the strip's own ink and a hover wash.
+    // `Some(false)`: faded at rest; hovered uses foreground ink + hover(0.10), never number.
     let off = inks(&strip(true, Some(false), None, None));
     assert!(off.contains(&palette.faded()));
     assert!(!off.contains(&palette.number));
@@ -409,8 +393,8 @@ fn full_mode_is_highlighted_like_always_on_top() {
     assert!(hovered.contains(&palette.hover(0.10)));
     assert!(!hovered.contains(&palette.number));
 
-    // A detached window's Full Mode button is still a live switch: its own process repins the
-    // document. Its Detach button stays spent, with no wash and no ink change under the pointer.
+    // Detached (`detachable=false`): `FullMode` stays offered (its process repins via
+    // `switch_document_mode`); `Detach` ignores hover (same number ink + hover(0.10) under pointer).
     let detached = strip(false, Some(true), None, None);
     let pointed = strip(false, Some(true), Some(CaptionButton::FullMode), None);
     assert_ne!(
@@ -430,13 +414,11 @@ fn full_mode_is_highlighted_like_always_on_top() {
     );
 }
 
-/// A caption narrows one button at a time, and in the one order a window owes: the walk from its own
-/// left end, then the window's own from nothing to close last, so that the button that closes the
-/// window is the one a caption keeps longest.
+/// Buttons drop one at a time from the left end of `caption_button_kinds` (`Previous` first,
+/// `Close` last) as `width / button` capacity shrinks; `Close` is kept longest.
 ///
-/// The widths are the boundaries of the rule rather than a sample of it: each one is either side of a
-/// button being lost, because a caption that dropped two at once, or the wrong one, would still answer
-/// right at every width in the middle of a step.
+/// Widths bracket each `k * 46` step (`k = 9..1`, plus 0) so double-drop or wrong-order bugs fail at
+/// the exact boundary.
 #[test]
 fn a_caption_gives_up_its_buttons_one_at_a_time_from_the_left() {
     const ORDER: [CaptionButton; 9] = [
@@ -481,8 +463,7 @@ fn a_caption_gives_up_its_buttons_one_at_a_time_from_the_left() {
         );
         assert_eq!(buttons_fit(width, 96, true, false), kept == ORDER.len());
 
-        // Close is against the right edge and its neighbours stand beside it without a gap: the
-        // survivors keep the places they had on a caption wide enough to carry all of them.
+        // `Close` is last and flush to `width`; surviving boxes abut with no gap and remain 46 px wide.
         assert_eq!(
             boxes.last().map(|button| (button.kind, button.rect.right)),
             (kept > 0).then_some((CaptionButton::Close, width)),
@@ -499,9 +480,9 @@ fn a_caption_gives_up_its_buttons_one_at_a_time_from_the_left() {
     }
 }
 
-/// A caption too narrow for even close is still a bar: the background with its hairline under it, and
-/// nothing on it to press. A title bar that vanished when the window was dragged narrow and came back
-/// on the way out would be a band that flickered with the drag; this one just runs out of buttons.
+/// A caption narrower than one button (`width = 30 < 46`) still paints its bar: background on rows
+/// `0..height - 1`, `palette.hover(0.18)` hairline on the bottom row, no buttons or title.
+/// WHY: `caption_fits` stays true for any `width > 0`, so dragging narrow never blanks the strip.
 #[test]
 fn a_caption_too_narrow_for_close_still_paints_its_bar() {
     let palette = ChromePalette {
@@ -536,7 +517,7 @@ fn a_caption_too_narrow_for_close_still_paints_its_bar() {
     };
     paint_caption(&surface, &palette, &caption, 96);
 
-    // The surface is the desktop's own byte order, so a pixel is read back the way it was written.
+    // Surface pixels are BGRA; `at` returns RGB by swapping the outer bytes.
     let pixels = surface.pixels();
     let at = |x: u32, y: u32| {
         let index = (y as usize * width as usize + x as usize) * 4;
@@ -561,10 +542,10 @@ fn a_caption_too_narrow_for_close_still_paints_its_bar() {
     }
 }
 
-/// A name is not said beside a row of buttons a caption has given up, even where the room the missing
-/// ones left would be room for a name: the name belongs to the caption that is whole, and one said
-/// beside a row that grows and shrinks as the window is dragged would be a title whose own buttons
-/// moved out from under a hand reaching for one (see `title_fits`).
+/// `title_fits` requires `buttons_fit`, so a caption that dropped any button draws no title at all.
+/// WHY: buttons re-pack from the right while dragging; a title beside a shrinking row would move
+/// buttons under a hand reaching for one.
+/// XREF: `src/text/pin_chrome/caption.rs::title_fits`, `buttons_fit`.
 #[test]
 fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
     let palette = ChromePalette {
@@ -596,7 +577,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
         surface.pixels()
     };
 
-    // A caption 240 wide has dropped four of its nine buttons and still says nothing.
+    // 240 px: 5 of 9 buttons fit -> `buttons_fit` and `title_fits` false; strip identical with/without title.
     assert!(
         !buttons_fit(240, 96, true, false) && !title_fits(240, 96, true, false),
         "a caption with buttons missing has given the name up"
@@ -607,7 +588,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
         "a strip with buttons missing painted a name beside them"
     );
 
-    // And a caption that carries all nine says the name it has room for.
+    // 520 px: all 9 buttons + 82 px title room -> title drawn, strips differ.
     assert!(
         buttons_fit(520, 96, true, false) && title_fits(520, 96, true, false),
         "a caption with every button has room for a name beside them"
@@ -618,7 +599,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
         "a whole caption did not paint the name it had room for"
     );
 
-    // The two questions cannot disagree: no width says a name beside a row that is short a button.
+    // Loop 1..1200: invariant `title_fits => buttons_fit`.
     for width in 1..1200 {
         assert!(
             !(title_fits(width, 96, true, false) && !buttons_fit(width, 96, true, false)),
@@ -627,10 +608,11 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
     }
 }
 
-/// A wait puts its arc at the left of the name, in the strip's own rows, and the name
-/// starts right of the arc's box while it is up: the band's own arc is covered where a
-/// viewer stands in the band, and the caption is the one place the wait can be seen
-/// while a document is up (see `Caption::loading`).
+/// Loading arc: `paint_loading_arc` draws at the left of the strip while `Caption::loading` is
+/// `Some`; `caption_text_layout` shifts the title run right by `spinner_inset` (2 * reach + gap).
+/// XREF: `src/text/pin_chrome/caption.rs::paint_loading_arc`, `spinner_inset`, `Caption::loading`;
+/// band arc is skipped when `the_document_holds_the_band` (document pin in Full Mode;
+/// `src/ui/preview_window/paint.rs::render_pinned_preview_at`).
 #[test]
 fn a_loading_arc_stands_left_of_the_name_and_pushes_it_right() {
     let palette = ChromePalette {
@@ -671,7 +653,7 @@ fn a_loading_arc_stands_left_of_the_name_and_pushes_it_right() {
     };
     let ink = |pixels: &[u8], x: u32, y: u32| at(pixels, x, y) != palette.background;
 
-    // The arc is drawn in the left of the strip, in the rows the name stands in.
+    // Any arc ink in the left margin (x 0..48, y 3..27) absent from the idle strip.
     let arc_drawn =
         (0..48).any(|x| (3..height - 3).any(|y| ink(&waiting, x, y) && !ink(&idle, x, y)));
     assert!(
@@ -679,9 +661,8 @@ fn a_loading_arc_stands_left_of_the_name_and_pushes_it_right() {
         "a wait up drew its arc at the left of the caption"
     );
 
-    // And the name no longer stands where it stood: glyphs the idle strip drew in the
-    // arc's own ground are background in the waiting one, because the run started right
-    // of the arc's box.
+    // Idle title pixels (x 0..120, y 3..27) now background while waiting: title run starts at
+    // `padding + spinner_inset` = 12 + 30 = 42 px at 96 dpi (arc box spans x 12..36).
     let pushed = (0..120)
         .filter_map(|x| (3..height - 3).find(|&y| ink(&idle, x, y)).map(|y| (x, y)))
         .filter(|&(x, y)| !ink(&waiting, x, y))
@@ -691,16 +672,14 @@ fn a_loading_arc_stands_left_of_the_name_and_pushes_it_right() {
         "the name was pushed right clear of the arc ({pushed} glyph pixels vacated)"
     );
 
-    // And the name is still there, right of where it was.
+    // Title ink still present right of the arc (x 40..240, y 3..27).
     let name_still_said = (40..240).any(|x| (3..height - 3).any(|y| ink(&waiting, x, y)));
     assert!(name_still_said, "and the name is still said beside the arc");
 }
 
-/// A pin with nothing to maximize — a sound's card — carries the two buttons that mean
-/// something on it, packed against the right edge the way Windows packs a window's: the one
-/// that closes it keeps the place it has on every other caption, and the one beside it is
-/// the minimize that was there before. Neither of them moves for the walk, which sits
-/// against the group and is measured off the same strip.
+/// Non-maximizable caption (`maximizable=false`, e.g. sound card `PinFrame::None`): `Maximize` is
+/// absent (8 kinds); `Close` keeps its rect, `Minimize` slides into the old `Maximize` slot, and the
+/// pin buttons shift right with the packed-right group.
 #[test]
 fn a_caption_without_a_maximize_keeps_the_close_button_where_it_was() {
     let three = button_boxes(600, 30, 96, true, false);
@@ -736,8 +715,7 @@ fn a_caption_without_a_maximize_keeps_the_close_button_where_it_was() {
         minimize.right - minimize.left
     );
 
-    // And the space the button used to take is a button's, not a hole: it is the minimize
-    // that has moved along into it, with the walk along beside it.
+    // Old `Maximize` slot now hit-tests as `Minimize` when `maximizable=false` and as `Maximize` when true.
     let maximize = three
         .iter()
         .find(|button| button.kind == CaptionButton::Maximize)
@@ -753,17 +731,12 @@ fn a_caption_without_a_maximize_keeps_the_close_button_where_it_was() {
     );
 }
 
-/// A caption is opaque everywhere, and a tooltip drawn on one of its own surfaces carries
-/// its text across with the coverage that text has.
-///
-/// The name is written through GDI, and GDI knows nothing of an alpha channel: it leaves the
-/// alpha byte of everything it draws at zero. A caption is copied into the layered surface
-/// a row at a time and composited with `AC_SRC_ALPHA`, so a pixel left at zero is a hole in
-/// the title bar — and a run of text is drawn with an opaque background over the whole of
-/// its box, not just over its glyphs, so the hole is a box rather than a letter.
-///
-/// This is the one thing about a caption's text a test on its layout cannot see, and the
-/// reason the caption hands its own coverage back after the last of its runs.
+/// `paint_caption` output is opaque everywhere (`alpha == 255`), with or without a title.
+/// GOTCHA: GDI text writes RGB only and leaves alpha 0; the strip is carried to a layered window
+/// with `UpdateLayeredWindow` + `AC_SRC_ALPHA` (`src/ui/preview_window/pin_chrome_strips.rs::paint_a_strip`),
+/// so alpha 0 would punch holes; `RunPainter` also fills the whole run rect background, making holes
+/// boxes. `caption::paint_caption` seals alpha to 255 after the last GDI call.
+/// GOTCHA: `DibSurface::pixels()` ORs alpha to 255 on its copy, so this test reads raw `surface.bits()`.
 #[test]
 fn a_caption_is_opaque_everywhere_it_is_painted() {
     let palette = ChromePalette {
@@ -777,13 +750,13 @@ fn a_caption_is_opaque_everywhere_it_is_painted() {
         dark: false,
     };
     let width = 600u32;
-    // A caption is as tall as a pinned window's caption is given at a display's scale, which
-    // is the height the surface is really created at (see `pinned_caption_height`).
+    // 30 px at 96 dpi matches `pinned_caption_height(96, None)` = logical `PIN_CAPTION_PIXELS`
+    // (`src/ui/preview_window/pin_model.rs::pinned_caption_height`,
+    // `src/ui/preview_window/pin_chrome_layout.rs::PIN_CAPTION_PIXELS`).
     let height = 30u32;
     let surface = DibSurface::create(width, height).expect("a surface");
 
-    // With a name on it and without: the coverage is the caption's own, and a caption that
-    // only happened to be opaque on a strip with nothing written on it is not opaque.
+    // With and without a title: an empty strip alone would not prove painted text keeps opacity.
     for title in ["picture.png", ""] {
         let caption = Caption {
             detachable: true,
@@ -816,15 +789,14 @@ fn a_caption_is_opaque_everywhere_it_is_painted() {
     }
 }
 
-/// The strip a repaint copies is the strip that was painted, and every change that would
-/// have moved a pixel on it is a change that misses the cache.
+/// `paint_caption` cache: same inputs return identical bytes; each changed input must produce a
+/// different strip (`CaptionStrip::painted_from` key).
 ///
-/// A cached caption that does not repaint is the worst failure this module has available: a
-/// window whose title bar shows the last file's name, or a button that stays washed under a
-/// pointer that has walked off it, with nothing in the window to say so. So each input the
-/// drawing reads is changed on its own and the strip is required to change with it — and
-/// then the *same* strip is asked for twice and required to come back byte for byte, which
-/// is what makes the cache worth having at all.
+/// CONTRACT: cache must miss on every painted-input change (stale title/hover would show with no
+/// other symptom). Each case (except the pressed case, which also clears `hovered` from
+/// `Some(OpenWith)`) resets the cache to the base strip, then paints one changed caption once;
+/// `read_only` and `loading` are cache-keyed but not exercised here.
+/// XREF: `src/text/pin_chrome/caption.rs::CaptionStrip::painted_from`.
 #[test]
 fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
     let palette = ChromePalette {
@@ -847,9 +819,8 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
         value: [209, 154, 102],
         dark: true,
     };
-    // A name short enough to be drawn whole on the strip: a caption whose name is cut away
-    // entirely is the same picture whichever file it is, so a test on one of those could not
-    // tell a stale strip from a changed one.
+    // Short title (`Readme.md`) drawn whole at 760 px; a cut title would look identical across files
+    // and hide a stale cache.
     let caption = Caption {
         detachable: true,
         detail: "4:3",
@@ -863,8 +834,8 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
         pressed: None,
         loading: None,
     };
-    // Wide enough for the name and its short run of facts to stand whole beside the buttons,
-    // so the facts are drawn and a change to them is a change to the strip.
+    // 760 px at 96 dpi leaves 322 px title room: title and detail ("4:3") both drawn whole, so a
+    // change to either alters the strip.
     let surface = DibSurface::create(760, 30).expect("a surface");
 
     let strip = |palette: &ChromePalette, caption: &Caption, dpi: u32| {
@@ -873,17 +844,15 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
     };
 
     let first = strip(&palette, &caption, 96);
-    // The same strip again, and byte for byte the one before: a cached caption is the bytes
-    // the eye has already been shown, or it is a caption that flickers for nothing.
+    // Cache hit: same inputs painted twice must return byte-identical pixels.
     assert_eq!(
         strip(&palette, &caption, 96),
         first,
         "the same caption asked for twice is not the strip it was"
     );
 
-    // And every one of these is a different strip. Each is asked for straight after the
-    // first one rather than after the one before it, so that only what it changes differs —
-    // a cache missing one field is only caught by a change that is *only* that field.
+    // Each entry changes one (or more listed) caption/palette/dpi input relative to the base, then
+    // must produce a strip different from `first`.
     let changed = [
         (
             "another file",
@@ -991,8 +960,7 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
         ("another theme", &dark, &caption, 96),
     ];
     for (what, other_palette, other_caption, other_dpi) in changed {
-        // Straight back to the strip painted above, so the cache holds it and the only thing
-        // that differs about the next paint is what this case changes.
+        // Reset cache to the base strip first; the next paint differs only in this case's fields.
         assert_eq!(
             strip(&palette, &caption, 96),
             first,
@@ -1005,9 +973,7 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
         );
     }
 
-    // And a wider window is not a narrow one's strip with room at the end of it: the buttons
-    // are against the right edge and the name is cut against the left one, so both of them
-    // move with the window.
+    // Width is in the cache key: 1200 px differs (buttons right-anchored, title left-anchored).
     let wide = DibSurface::create(1200, 30).expect("a surface");
     paint_caption(&wide, &palette, &caption, 96);
     assert_ne!(
@@ -1017,16 +983,16 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
     );
 }
 
-/// The pictures this test writes are the design under review: the marks the caption's own
-/// buttons carry, at both scales, side by side in one strip. A row of marks is judged as a
-/// row — one of them twice the size of the rest, or a third the size, or sitting a pixel or
-/// two off the middle of its own button, is what a strip shows and a test on one mark at a
-/// time cannot.
+/// Writes review PNGs of every caption glyph at 96 and 192 dpi side by side in one strip
+/// (`scratch("caption-glyphs")`).
+/// Checks per-row consistency: ink centre within ±1 px of button centre, walk chevrons exactly
+/// `glyph + 1` square, non-minimize mark heights within 2 rows, and always-on-top/full-mode/open-with
+/// matching maximize/close ink rows.
 #[test]
 fn draws_the_caption_glyphs() {
     let dir = scratch("caption-glyphs");
-    // The marks on the bar's own background: the glyphs are ink, so a picture that is not
-    // the colour behind them shows nothing, which is what a black buffer and black ink do.
+    // Opaque light bar under dark ink so the blue-channel < 128 test below detects heavy ink
+    // coverage; a black buffer with black ink would show nothing.
     let bar = [250u8, 250, 250];
     let glyph_ink = [56u8, 58, 66];
     let marks = [
@@ -1053,9 +1019,7 @@ fn draws_the_caption_glyphs() {
 
         for (index, (name, kind, maximized)) in marks.iter().enumerate() {
             let surface = DibSurface::create(side as u32, height).expect("a surface");
-            // The bar behind the mark, opaque, so that a column the glyph did not reach
-            // reads as the background and not as ink. Filled through the same raw bits
-            // every glyph here is drawn into.
+            // Fill the cell opaque with `bar` (BGRA swap) through raw bits; unpainted columns read as bar.
             let filled = unsafe {
                 std::slice::from_raw_parts_mut(surface.bits(), 4 * side as usize * height as usize)
             };
@@ -1085,8 +1049,7 @@ fn draws_the_caption_glyphs() {
             let painted = surface.pixels();
             let ink = |x: usize, y: usize| painted[(y * side as usize + x) * 4] < 128;
 
-            // The mark's own bounds in the surface it was painted into, as the min and
-            // max of every row and column that carries any ink at all.
+            // Ink bounding box: min/max x and y over pixels where blue < 128.
             let mut low = (i32::MAX, i32::MAX);
             let mut high = (i32::MIN, i32::MIN);
             for y in 0..height as usize {
@@ -1103,9 +1066,7 @@ fn draws_the_caption_glyphs() {
                 "{name} drew nothing at all at {tag}"
             );
 
-            // The mark sits in the middle of its own button, which is the half of "beauty"
-            // a row of glyphs is judged on that no single-glyph test can see: a mark one
-            // pixel off its centre is a mark the hand does not aim where the eye is.
+            // Ink bounding-box centre must sit within ±1 px of (`side / 2`, `side / 2`); 2+ px off fails.
             let middle = side / 2;
             let (across, down) = ((low.0 + high.0) / 2 - middle, (low.1 + high.1) / 2 - middle);
             assert!(
@@ -1113,11 +1074,8 @@ fn draws_the_caption_glyphs() {
                 "{tag} {name} is {across}px across and {down}px down from the middle of its button"
             );
 
-            // And it is the size of the rest of the row, which is the other half. A glyph
-            // drawn twice the height of its neighbours is the one the report is about, and
-            // a picture is the only place that shows: the chevron once reached a whole span
-            // either side of the middle row, twice every other mark's height. The
-            // minimize bar is a bar, so it is not held to the height of the rest.
+            // Record `(name, tall, wide, top, bottom)` for the row assertions and println below;
+            // minimize is excluded later because it is a bar, not a square mark.
             let (tall, wide) = (high.1 - low.1 + 1, high.0 - low.0 + 1);
             sizes.push((*name, tall, wide, low.1, high.1));
 
@@ -1135,16 +1093,12 @@ fn draws_the_caption_glyphs() {
             blit_cell(&mut out, width, height, &painted, side as u32, at);
         }
 
-        // The walk buttons are the size of the marks they sit beside, which is the whole
-        // of the report they were redrawn for: they used to reach a whole span either side
-        // of the middle row and come out twice the height of every other mark in the bar.
-        //
-        // The size they have to match is the glyph square the strip is drawn on — a mark
-        // is asked for a span, and a span across and a span down is what it should be. The
-        // close cross is not the yardstick: a diagonal stroke laid down a pixel at a time
-        // overshoots its own ends by the stroke's width, so the cross is a row or two taller
-        // than it is wide at 200% and always has been. Comparing to it would be holding the
-        // chevron to the cross's overhang rather than to the size a glyph is asked for.
+        // Walk chevrons (previous/next) must measure `glyph + 1` px on both axes at 96/192 dpi
+        // (`glyph = scaled(GLYPH_PIXELS, scale).max(6)` = 10/20, the span `paint_glyph` passes to
+        // `draw_chevron`).
+        // GOTCHA: the close cross is not the yardstick: `draw_cross` stroke segments extend beyond
+        // the square (any-alpha box ~23 px vs 21 at 192 dpi), while `draw_chevron` stops each arm
+        // half a stroke short of the vertex to stay at `glyph + 1`.
         let glyph = text_paint::scaled(GLYPH_PIXELS as i32, scale).max(6);
         let square = glyph + 1;
         for (name, tall, wide, ..) in &sizes {
@@ -1158,9 +1112,8 @@ fn draws_the_caption_glyphs() {
             );
         }
 
-        // And the row is one size the rest of the way: nothing stands much taller than the
-        // rest, which is the property a picture shows and a per-glyph test cannot. The
-        // minimize bar is not counted: it is a bar, and is one row tall by being a bar.
+        // Non-minimize marks' ink heights must span <= 2 rows. Minimize is excluded: a bar, 1 px at
+        // 96 dpi / `round(GLYPH_STROKE_PIXELS * scale)` = 3 px at 192 dpi.
         let heights = sizes
             .iter()
             .filter(|(name, ..)| *name != "minimize")
@@ -1172,12 +1125,8 @@ fn draws_the_caption_glyphs() {
             "{tag} the row runs from {smallest} to {tallest} rows tall"
         );
 
-        // The always-on-top pin and the external-link mark are the height of the window's own
-        // marks beside them, which is what a hand reads before it reads any of their shapes:
-        // the pin's ceiling and the link's corner on the row a maximize's top edge is on, and
-        // the pin's stem and the link's box bottom on the row that box's bottom edge is on. A
-        // mark drawn to a smaller square inside its button is the one a row of them shows as
-        // the odd one out, whatever its own lines are drawn like.
+        // always-on-top, full-mode and open-with must have identical (top, bottom) ink rows to both
+        // maximize and close (same glyph square); a mark fitted to a smaller square fails here.
         let rows = |name: &str| {
             let (_, _, _, top, bottom) = sizes
                 .iter()
@@ -1203,11 +1152,11 @@ fn draws_the_caption_glyphs() {
     }
 }
 
-/// Both Lucide marks stand on the caption's own glyph square at every display scale: their
-/// topmost and bottommost inked rows are exactly the maximize box's own rows, with solid ink on
-/// those rows and no anti-aliased pixel above or below them. The external link's ink is square,
-/// so it meets the square's left and right columns too; the document keeps Lucide's
-/// taller-than-wide page proportions inside them, centered between the columns it does not reach.
+/// Both Lucide marks (`OpenWith` ExternalLink, `FullMode` FileText) fill the caption glyph square
+/// at 96/120/144/168/192/240 dpi: top/bottom inked rows equal `Maximize`'s, solid ink on those rows,
+/// no ink pixel above/below. ExternalLink's ink is square (matches `Maximize` columns too); FileText
+/// keeps Lucide's taller-than-wide page proportions, centered in the square's columns.
+/// XREF: `src/text/pin_chrome/lucide.rs::draw`, `src/text/pin_chrome/caption.rs::paint_glyph`.
 #[test]
 fn lucide_marks_stand_on_the_maximize_rows_at_every_display_scale() {
     let bar = [250u8, 250, 250];
@@ -1299,15 +1248,15 @@ fn lucide_marks_stand_on_the_maximize_rows_at_every_display_scale() {
             );
         }
 
-        // The external link's ink is square and fills the square on both axes.
+        // ExternalLink columns equal maximize's: square ink fills the glyph square on both axes.
         assert_eq!(
             (link.0, link.2),
             (maximize.0, maximize.2),
             "{dpi}dpi the external link's columns {link:?} differ from maximize's {maximize:?}"
         );
 
-        // The document is a page, not a square stretched across: taller than wide, centered in
-        // the square's columns, its top and bottom on the square's own rows.
+        // FileText is a page: taller than wide (`page_wide < page_tall`), centred on the square's
+        // columns (sum difference <= 1), top/bottom already asserted equal to maximize's rows.
         let (page_wide, page_tall) = (page.2 - page.0, page.3 - page.1);
         assert!(
             page_wide < page_tall,
@@ -1320,34 +1269,23 @@ fn lucide_marks_stand_on_the_maximize_rows_at_every_display_scale() {
     }
 }
 
-/// The two walk buttons point opposite ways, each points the way it walks, and each is
-/// drawn the size of every other glyph in the bar.
+/// Both walk buttons are chevrons, Previous pointing left and Next right: mirrored shapes, `span + 1`
+/// rows tall, one ink row at the pointing vertex and two at the open end.
 ///
-/// A chevron whose arms open on both sides of its middle is a cross, and one whose arms
-/// open away from the end the columns stop at points the wrong way — either of which is a
-/// button that reads as something other than what it does, and neither of which a test on
-/// the boxes alone could see. Arms that reach further than the mark is wide are the third
-/// of the same kind: a row of marks that are not one size is a row of things that are not
-/// one kind of thing, and the walk buttons are the two biggest of the six.
-///
-/// The ink is measured by coverage here and not by whole pixels, which is the measure the
-/// glyph dump above uses and the one the assertions are about: the arms are anti-aliased, and
-/// a band a pixel wide down a slope covers no pixel whole — nine tenths of one is the most
-/// there is at this slope — so counting whole pixels would be asking this test for the walk
-/// the arms used to be drawn with rather than for the shape a chevron has.
+/// A wrong-handed or cross-shaped mark fails these shapes; ink is counted by threshold (`blue < 128`
+/// over white-to-black, i.e. coverage > ~0.5) because the anti-aliased arms are mostly partial
+/// coverage and counting fully inked pixels would miss them.
+/// XREF: `src/text/pin_chrome/primitives.rs::draw_chevron`.
 #[test]
 fn the_two_walk_buttons_are_chevrons_pointing_opposite_ways() {
-    // A box with room for the whole glyph and a row to spare: the arms part half a span
-    // either side of the middle row, so a box the glyph's own width would cut the open
-    // end off and leave a test that passes for a chevron that is really a stub.
+    // W = H = 24 gives margin around the 11-px glyph (centre 12, span 10) so vertex and open end are not clipped.
     const W: i32 = 24;
     const H: i32 = 24;
     let span = 10;
     let ink = [0u8, 0, 0];
 
-    // The rows carrying ink in one column. The buffer is filled with a colour first, so that
-    // a blank column reads as blank rather than as ink, and a pixel counts as ink where it is
-    // more ink than bar — which is more than half of it, the ink being black and the bar white.
+    // Rows in column `x` where blue < 128 (white bar -> black ink: counts coverage > ~0.5); buffer
+    // pre-filled white so blank columns read as blank.
     fn drawn(buffer: &[u8], x: i32) -> Vec<i32> {
         (0..H)
             .filter(|y| buffer[((*y * W + x) * 4) as usize] < 128)
@@ -1359,10 +1297,8 @@ fn the_two_walk_buttons_are_chevrons_pointing_opposite_ways() {
     let mut right = vec![255u8; (W * H * 4) as usize];
     draw_chevron(&mut right, W, 12, 12, span, 1.0, ink, true);
 
-    // A chevron has a vertex: the end it points at is a single row, and the arms open
-    // away from it to two that part as they go. A cross has two rows at both ends and
-    // four through its middle, so the end that is one row is what says a chevron — and
-    // the point is at the end the button walks off, which is a different end for each.
+    // Vertex end has one ink row, open end has two. Previous (left) points at x=7; Next (right)
+    // points at x=17 (point_end = 12 - span/2, open_end = 12 + span/2).
     let point_end = 12 - span / 2;
     let open_end = 12 + span / 2;
     for (buffer, point, open, name) in [
@@ -1383,11 +1319,8 @@ fn the_two_walk_buttons_are_chevrons_pointing_opposite_ways() {
         );
     }
 
-    // The two are the same shape facing the other way, so what the back one draws in a
-    // column is what the on one draws in the column reflected about the middle of the
-    // glyph. Two buttons drawn the same way round would be equal column for column
-    // instead, and this is what catches that. Only the columns the glyph itself covers
-    // are compared: the rest of the box is empty on both sides and reflects out of it.
+    // Mirror check: `drawn(back, x) == drawn(on, 2*12 - x)` for glyph columns x 7..=17; other columns
+    // are empty on both sides. A same-handed duplicate would match column-for-column instead.
     for x in 12 - span / 2..=12 + span / 2 {
         assert_eq!(
             drawn(&left, x),
@@ -1396,9 +1329,8 @@ fn the_two_walk_buttons_are_chevrons_pointing_opposite_ways() {
         );
     }
 
-    // The arms part half a span either side of the middle row, which is what the close
-    // cross and the maximize box are drawn at: a chevron taller than the glyph beside it
-    // is an arrow in a row of marks, not a mark in a row.
+    // Height across x 7..=17 must equal `span + 1` (11): arms part ±span/2 from the middle row, the
+    // same glyph square the close cross and maximize box occupy.
     for buffer in [&left, &right] {
         let ink = |x: i32, y: i32| buffer[((y * W + x) * 4) as usize] == 0;
         let (top, bottom) = (0..H)
@@ -1417,15 +1349,13 @@ fn the_two_walk_buttons_are_chevrons_pointing_opposite_ways() {
     }
 }
 
-/// The two steps of a walk are one another's mirror: a bar at the far edge of the mark and a
-/// triangle beside it pointing the way the step goes — ⏮ beside a step back and ⏭ beside a
-/// step on, which is what a hand has been reaching for beside a play button for thirty years.
+/// `draw_track_step` steps are mirror images: bar at the leading edge plus triangle pointing the
+/// walk direction (`forward=true`: bar right, triangle right; `forward=false`: bar left, triangle
+/// left), reflected across `2 * centre - 1 - x` (`31 - x`, line between columns 15 and 16).
 ///
-/// The bar is the wall the triangle is pushed off, and it is at a different end for each of
-/// them; so is the triangle's wide end. A mark whose triangle is walked from the wrong end is
-/// a mark whose bar and triangle are the wrong distance apart and, once the walk runs past
-/// the far edge of the button, a mark cut in half at one end and drawn twice at the other —
-/// none of which a test on the boxes alone can see.
+/// The mark spans exactly `centre - span/2 ..= centre + span/2 - 1` columns (9..=22 for span 14,
+/// even 14-wide); mirror/edge checks catch handedness and width bugs box tests cannot see.
+/// XREF: `src/text/pin_chrome/transport.rs::draw_track_step`.
 #[test]
 fn the_two_steps_of_a_walk_are_mirrors_of_one_another() {
     const W: i32 = 32;
@@ -1434,8 +1364,7 @@ fn the_two_steps_of_a_walk_are_mirrors_of_one_another() {
     let span = 14;
     let ink = [0u8, 0, 0];
 
-    // The rows drawn in one column. The buffer is filled with a colour first, so that a
-    // blank column reads as blank rather than as ink.
+    // Rows in column `x` where blue == 0 (full-coverage black ink; partial anti-aliased pixels excluded).
     fn drawn(buffer: &[u8], x: i32) -> Vec<i32> {
         (0..H)
             .filter(|y| buffer[((*y * W + x) * 4) as usize] == 0)
@@ -1447,11 +1376,9 @@ fn the_two_steps_of_a_walk_are_mirrors_of_one_another() {
     let mut back = vec![255u8; (W * H * 4) as usize];
     draw_track_step(&mut back, W, centre, 12, span, ink, false);
 
-    // The two are the same mark facing the other way, so what the back one draws in a column
-    // is what the on one draws in the column reflected about the centreline — which is the line
-    // between the two middle columns, a whole mark being an even number of columns wide. Two
-    // marks drawn the same way round would be equal column for column instead, and a mark drawn
-    // a column too wide would fail only on one of the two ends, and this is what catches that.
+    // Mirror check: `drawn(back, x) == drawn(on, 31 - x)`; out-of-range mirrors skipped, and pairs
+    // where both columns are empty skipped. Same-handed output would match column-for-column; a
+    // mark one column too wide fails at one end only, which this catches.
     for x in 0..W {
         let mirror = 2 * centre - 1 - x;
         if !(0..W).contains(&mirror)
@@ -1466,9 +1393,7 @@ fn the_two_steps_of_a_walk_are_mirrors_of_one_another() {
         );
     }
 
-    // And both are inside the button they are drawn in, which is what a walk past the far edge
-    // would otherwise have lost: neither mark is a column wider than the other, or wider than
-    // the button.
+    // Both marks span exactly `centre - span/2` (9) ..= `centre + span/2 - 1` (22): 14 columns inside W = 32.
     for (buffer, name) in [(&on, "the on one"), (&back, "the back one")] {
         let mut columns = (0..W).filter(|x| !drawn(buffer, *x).is_empty());
         assert_eq!(
@@ -1484,14 +1409,13 @@ fn the_two_steps_of_a_walk_are_mirrors_of_one_another() {
     }
 }
 
-/// The close mark is two diagonals, and a diagonal is the one thing a mark drawn a whole column
-/// at a time cannot be: the pixels it crosses are some of the bar and some of the ink, and a
-/// painter that gives each of them the one or the other draws a staircase (see `draw_cross`).
+/// Close mark is two anti-aliased diagonal strokes; partial-coverage pixels blend bar and ink, so a
+/// binary column-walk painter would draw a staircase.
+/// XREF: `src/text/pin_chrome/primitives.rs::draw_cross`, `stroke_segment`.
 #[test]
 fn the_close_mark_carries_a_share_of_the_ink_at_its_edges() {
     let side = 24usize;
-    // A white bar under a dark ink, so that a pixel which is neither is a share of both: at full
-    // coverage the pixel is the ink exactly, and at none of it the bar.
+    // White bar + dark ink so partial coverage is neither colour exactly; full coverage = ink, zero = bar.
     let bar = [255u8, 255, 255];
     let ink = [56u8, 58, 66] as [u8; 3];
 
@@ -1520,8 +1444,7 @@ fn the_close_mark_carries_a_share_of_the_ink_at_its_edges() {
         1.0,
     );
 
-    // The two colours a pixel of the mark can be, in the buffer's own order, and the byte that
-    // tells them apart: a pixel that is neither is carrying a share of the stroke.
+    // BGRA bytes: pixel[0] is blue; ink blue = `ink[2]`, bar blue = `bar[2]`; any other value is partial coverage.
     let painted = surface.pixels();
     let partial = painted
         .as_chunks::<4>()
@@ -1537,15 +1460,13 @@ fn the_close_mark_carries_a_share_of_the_ink_at_its_edges() {
     );
 }
 
-/// The walk buttons' chevron is two strokes, and a stroke is the one thing a mark drawn a whole
-/// column at a time cannot be: the pixels its arms cross are some of the bar and some of the ink,
-/// and a painter that gives each of them the one or the other draws a staircase (see
-/// `draw_chevron`).
+/// Walk chevron is two anti-aliased strokes; partial-coverage pixels blend bar and ink (a binary
+/// column-walk painter would staircase).
+/// XREF: `src/text/pin_chrome/primitives.rs::draw_chevron`, `stroke_segment`.
 #[test]
 fn the_chevrons_arms_carry_a_share_of_the_ink() {
     let side = 24usize;
-    // A white bar under a dark ink, so that a pixel which is neither is a share of both: at full
-    // coverage the pixel is the ink exactly, and at none of it the bar.
+    // White bar + dark ink so partial coverage is neither colour exactly; full coverage = ink, zero = bar.
     let bar = [255u8, 255, 255];
     let ink = [56u8, 58, 66];
 
@@ -1574,8 +1495,7 @@ fn the_chevrons_arms_carry_a_share_of_the_ink() {
         1.0,
     );
 
-    // The two colours a pixel of the mark can be, in the buffer's own order, and the byte that
-    // tells them apart: a pixel that is neither is carrying a share of the arms.
+    // BGRA bytes: pixel[0] is blue; ink blue = `ink[2]`, bar blue = `bar[2]`; any other value is partial coverage.
     let painted = surface.pixels();
     let partial = painted
         .as_chunks::<4>()
@@ -1591,11 +1511,11 @@ fn the_chevrons_arms_carry_a_share_of_the_ink() {
     );
 }
 
-/// The two buttons that say a state of the window's own rather than a choice it still offers — that it is
-/// kept on top, that it is a window of its own — say it in the ink those states are read in, standing in
-/// the wash a button that is saying something about its window stands in, and light a step further toward
-/// white under the hand: the same two inks a sound's card says the same two things in (see
-/// `ChromePalette::number` and `paint_button`).
+/// State buttons (`AlwaysOnTop` on, `Detach` on a detached window) use `palette.number` ink with a
+/// persistent `palette.hover(0.10)` wash; hovered offered `AlwaysOnTop` uses `palette.lit(number)` +
+/// `hover(0.15)`. `AlwaysOnTop` off draws `palette.faded()`; a detached `Detach` ignores hover; an
+/// offered hovered `Detach` draws `palette.foreground` + `hover(0.10)`.
+/// XREF: `src/text/pin_chrome/caption.rs::paint_button`, `src/text/pin_chrome/primitives.rs::ChromePalette`.
 #[test]
 fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
     let palette = ChromePalette {
@@ -1608,7 +1528,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
         value: [209, 154, 102],
         dark: true,
     };
-    // A strip wide enough for every button the caption carries, so that both of these are drawn at all.
+    // 9 * 46 = 414 px at 96 dpi: all 9 kinds fit (`maximizable=true`, `full_mode_offered=false`).
     let (width, height) = (9 * 46, 30);
     let surface = DibSurface::create(width as u32, height as u32).expect("a surface");
 
@@ -1640,8 +1560,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
             .expect("a caption this wide carries every button")
     };
 
-    // The colours a pixel of one button's own box is made of, in the order of the surface, which is the
-    // desktop's own: the bar, the wash under it, and the ink of what is drawn on it.
+    // Unique RGB triples in one button box: surface bytes are BGRA, so swap `index+2,+1,+0`.
     fn inks(button: &CaptionButtonBox, width: i32, painted: &[u8]) -> Vec<[u8; 3]> {
         let mut seen: Vec<[u8; 3]> = Vec::new();
         for y in button.rect.top..button.rect.bottom {
@@ -1659,9 +1578,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
     let pin = box_of(CaptionButton::AlwaysOnTop);
     let detach = box_of(CaptionButton::Detach);
 
-    // A pin that is kept on top: the numbers' ink on the mark and the wash a button saying something
-    // about its window stands in, and under the hand the same ink a step toward white — not the strip's
-    // own ink, which is what a button that says nothing but that it is a button wears.
+    // AlwaysOnTop on: number ink + hover(0.10) wash, no foreground.
     let kept = inks(&pin, width, &strip(true, true, None, None));
     assert!(
         kept.contains(&palette.number),
@@ -1691,8 +1608,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
         "washed the way a hovered button of the strip is"
     );
 
-    // The same button on a pin that is not kept on top is a mark the window is showing and not offering,
-    // which is the one thing that is still drawn faded.
+    // AlwaysOnTop off at rest: faded ink, no number ink.
     let free = inks(&pin, width, &strip(true, false, None, None));
     assert!(
         free.contains(&palette.faded()),
@@ -1700,8 +1616,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
     );
     assert!(!free.contains(&palette.number));
 
-    // A window of its own: its detach says what became of the window, in the same two inks as the pin
-    // beside it — and it is still not a hand's to have, so a pointer on it changes nothing at all.
+    // Detached window's `Detach` (`detachable=false`): number ink + hover(0.10) wash; unchanged by hover.
     let own = inks(&detach, width, &strip(false, false, None, None));
     assert!(
         own.contains(&palette.number),
@@ -1727,8 +1642,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
         );
     }
 
-    // And a pin that still has its detach to hand over wears the plain ink of a button, washed under the
-    // pointer: the state ink belongs to the window being one of its own, not to the button.
+    // Offered `Detach` (`detachable=true`) hovered: foreground ink + hover(0.10) wash, never number.
     let live = inks(
         &detach,
         width,
@@ -1745,20 +1659,15 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
     assert!(!live.contains(&palette.number));
 }
 
-/// A caption is narrowed in steps, and each is the width the one before it stopped being worth it at:
-/// the name is cut, then the name is given up, then the buttons go one at a time, and the bare bar is
-/// the last of it.
-///
-/// It is one test rather than several because they are one rule read at several widths, and the thing
-/// worth pinning down is the *order*: a name given up before it was cut would be a title that vanished
-/// at the size it most needed to say something, and a caption given up while it still carried a row of
-/// buttons that work on it would be a command bar thrown away with work left in it.
+/// Caption width order: title ellipsized while room allows, pill dropped, title dropped
+/// (`title_fits` false), then buttons dropped left-to-right; `caption_fits` stays true for any
+/// `width > 0` (bare bar). This test pins `title_room` arithmetic and that `title_fits` falls before
+/// `caption_fits` ever does.
+/// XREF: `src/text/pin_chrome/caption.rs::title_room`, `title_fits`, `caption_fits`.
 #[test]
 fn a_caption_gives_up_its_name_before_it_gives_up_itself() {
-    // Buttons are 46 logical pixels at 100% and are never shrunk, so a caption carries as many of them
-    // as its width divides into 46, counted from close at the right edge back to the left (see
-    // `button_boxes`), and its room for a name is its width less those buttons and less the 24 of
-    // padding at either end of the run.
+    // At 96 dpi: 46 px/button (`BUTTON_PIXELS`), never shrunk; `capacity = width / 46`, suffix packed
+    // from the right; `title_room` = width - kept*46 - 2 * TITLE_PADDING_PIXELS (24 px = 12 px each end).
     assert_eq!(
         title_room(600, 96, true, false),
         600 - 9 * 46 - 24,
@@ -1770,7 +1679,7 @@ fn a_caption_gives_up_its_name_before_it_gives_up_itself() {
         "and a narrower one carries only the five buttons that fit"
     );
 
-    // The steps, at a width each of them is still worth taking at and one it is not.
+    // Thresholds: 600 px title fits; 240/210 px `title_fits` false but `caption_fits` true; 20 px bare bar fits.
     assert!(
         title_fits(600, 96, true, false) && caption_fits(600, 96, true),
         "a wide caption says the name of what is pinned"
@@ -1788,27 +1697,23 @@ fn a_caption_gives_up_its_name_before_it_gives_up_itself() {
         "and a caption too narrow for even close is a bare bar rather than no bar at all"
     );
 
-    // A pin with nothing to maximize carries one window button fewer, so it has a button's width more
-    // to say a name in: at 460 the caption with a maximize has given its name up and the one without
-    // has not.
+    // Non-maximizable drops `Maximize` (8 kinds) -> +46 px title room: at 460 px `title_fits` is true
+    // with `maximizable=false`, false with true.
     assert!(
         !title_fits(460, 96, true, false) && title_fits(460, 96, false, false),
         "a caption's room is measured against the buttons it is actually carrying"
     );
 
-    // And the whole rule is the display's own scale, because every width it is asked about is: a
-    // caption on a display at 200% needs twice the room for the same name, and the window it is on is
-    // measured in the same doubled pixels.
+    // Scale: at 192 dpi (200%) 480 px = 2 x 240 px still fails `title_fits`; `caption_fits` true at both.
     assert!(!title_fits(240, 96, true, false) && !title_fits(480, 192, true, false));
     assert!(caption_fits(240, 96, true) && caption_fits(480, 192, true));
 }
 
-/// The strip a page's window carries says the page is read only, and the strips of every other kind
-/// say nothing of it: the pill stands at the right end of the title area, immediately left of the
-/// buttons (see `Caption::read_only` and `page_marks`).
-///
-/// Asked at 100% and at 150%, because every measurement the pill is drawn from is the display's scale
-/// and a pill that only says its piece at 100% is one a reader at 150% never sees.
+/// Read-only pill: a page caption (`read_only=true`) paints the pill just left of `title_right`
+/// (`title_right - scaled(READ_ONLY_PILL_GAP_PIXELS)`, vertically centred); a non-page caption leaves
+/// the pill box as background in this fixture. Tested at 96 and 144 dpi (100%/150%).
+/// XREF: `src/text/pin_chrome/caption.rs::Caption::read_only`,
+/// `src/text/pin_chrome/page_marks.rs::paint_read_only_pill`, `read_only_pill_box`.
 #[test]
 fn a_page_says_it_is_read_only_and_a_caption_for_another_kind_does_not() {
     let palette = ChromePalette {
@@ -1882,9 +1787,10 @@ fn a_page_says_it_is_read_only_and_a_caption_for_another_kind_does_not() {
     }
 }
 
-/// The name's room stops at the pill rather than running under it, and the room a name is measured
-/// against is the room it actually has — a caption with no pill keeps a name the pill's room would
-/// have given up (see `title_fits` and `title_fits_beside_pill`).
+/// Title room stops at the pill's left edge (`name_right = pill.left`), not at the buttons: a long
+/// title's pixels never enter the pill box, and where `title_fits` holds but `title_fits_beside_pill`
+/// fails the name is still drawn and the pill is dropped.
+/// XREF: `src/text/pin_chrome/caption.rs::title_fits`, `title_fits_beside_pill`.
 #[test]
 fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room() {
     let palette = ChromePalette {
@@ -1917,7 +1823,7 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
         surface.pixels()
     };
 
-    // A caption wide enough for a name and the pill together, and one long enough to be cut.
+    // 600 px: room for title + pill; the long title is cut at the pill's left edge.
     let width = 600u32;
     let surface = DibSurface::create(width, 30).expect("a surface");
     let buttons = button_boxes(width as i32, 30, 96, true, false);
@@ -1928,8 +1834,7 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
         .unwrap_or(width as i32);
     let pill = page_marks::read_only_pill_box(&surface, width as i32, 30, title_right, 96);
 
-    // The pill on its own, with nothing written beside it, so that what the name changed is the only
-    // difference between the two strips.
+    // Strip with empty title vs long title (both `read_only=true`): only the title pixels differ.
     let pill_only = strip(width, "", true);
     let named = strip(
         width,
@@ -1950,9 +1855,8 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
         }
     }
 
-    // And a caption too narrow for both keeps the name: the pill is what the strip is saying about
-    // the file, and a strip with no room to say what the file is has nothing for the pill to be
-    // about. The width is found rather than written down, so the rule is asked rather than guessed.
+    // `narrow` = first width where `title_fits` && !`title_fits_beside_pill`: name kept, pill dropped;
+    // strip with `read_only=false` still paints ink for "notes.txt".
     let narrow = (160..width as i32)
         .find(|width| {
             title_fits(*width, 96, true, false) && !title_fits_beside_pill(*width, 96, true, false)
@@ -1973,14 +1877,11 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
     );
 }
 
-/// The pill's ring closes at both ends: a run of text drawn on the caption's own surface is drawn with
-/// an opaque background over the whole of its box, so a run whose box reached the pill's edge painted
-/// that background over the ring's right cap and left the pill cut off where the words stop (see
-/// `page_marks::paint_read_only_pill`).
-///
-/// Measured as ink rather than as a picture: the last pixel of the middle row is the ring, which is the
-/// accent over the wash, so it is nearer the accent than the wash is. A run's background there would be
-/// the wash itself, and the pill would read as open at that end.
+/// Pill right cap survives the label run: `RunPainter::draw` fills its rect background over the whole
+/// box, so `paint_read_only_pill` stops the label rect at `box_.right - padding`; the rightmost
+/// pixel of the middle row (`box_.right - 1`) must stay closer to `palette.accent` (ring, 0.55
+/// coverage over wash) than to `wash = blend(background, accent, 0.14)`.
+/// XREF: `src/text/pin_chrome/page_marks.rs::paint_read_only_pill`.
 #[test]
 fn the_pills_ring_closes_at_the_end_the_words_stop_at() {
     let palette = ChromePalette {
@@ -2009,8 +1910,7 @@ fn the_pills_ring_closes_at_the_end_the_words_stop_at() {
         page_marks::paint_read_only_pill(&surface, &palette, box_, dpi);
 
         let middle = (box_.top + box_.bottom) / 2;
-        // The surface is the desktop's own byte order, so a pixel is read back the way it was
-        // written: blue first.
+        // Surface is BGRA (blue at index 0); `at` returns RGB.
         let at = |x: i32, y: i32| {
             let index = (y as usize * width as usize + x as usize) * 4;
             let pixels = surface.pixels();
@@ -2035,9 +1935,11 @@ fn the_pills_ring_closes_at_the_end_the_words_stop_at() {
     }
 }
 
-/// The facts a caption says after the file's name stand after a separator in the strip's
-/// numbers' ink, cut with an ellipsis where the room beside the whole name will not take them
-/// whole; a strip with no room even for the separator and a cut fact draws its name alone.
+/// Facts run after `TITLE_DETAIL_SEPARATOR` in `palette.number` ink when the whole title fits;
+/// detail is cut with `…` when remaining room is short, and omitted (`detail_complete=false`, no
+/// separator) when the title is cut or no detail fits. Title pixels are unchanged by facts; changing
+/// numbers ink alters pixels only past the title's right edge.
+/// XREF: `src/text/pin_chrome/caption.rs::caption_text_layout`, `caption_text_layout_with`.
 #[test]
 fn the_details_follow_the_whole_name_after_a_separator_and_are_cut_with_an_ellipsis() {
     let palette = ChromePalette {
@@ -2092,8 +1994,7 @@ fn the_details_follow_the_whole_name_after_a_separator_and_are_cut_with_an_ellip
         "a caption with details painted the strip that had none"
     );
 
-    // The name is drawn whole and at its own place, the separator stands after it, and the facts
-    // begin after the separator.
+    // 760 px layout: title whole, separator then detail whole (`detail_complete == true`).
     let layout = caption_text_layout(
         width as i32,
         30,
@@ -2134,8 +2035,7 @@ fn the_details_follow_the_whole_name_after_a_separator_and_are_cut_with_an_ellip
         }
     }
 
-    // And the separator and facts are drawn in the numbers' ink rather than the name's: another
-    // numbers colour is another strip, and the change is past the name.
+    // Green numbers ink changes the strip past `name_end`; name pixels stay identical to the base.
     let (surface, green) = caption_with(width, "clip.mp4", detail);
     paint_caption(&surface, &green_ink, &green, 96);
     let green_detail = surface.pixels().to_vec();
@@ -2154,8 +2054,7 @@ fn the_details_follow_the_whole_name_after_a_separator_and_are_cut_with_an_ellip
         }
     }
 
-    // A strip too narrow for the whole run of facts cuts the facts with an ellipsis after the
-    // separator rather than dropping them; the name is still drawn whole.
+    // 530 px: title whole, separator drawn, detail cut ending in `…`, `detail_complete == false`.
     let narrow = 530u32;
     let (surface, plain) = caption_with(narrow, "clip.mp4", "");
     paint_caption(&surface, &palette, &plain, 96);
@@ -2191,9 +2090,9 @@ fn the_details_follow_the_whole_name_after_a_separator_and_are_cut_with_an_ellip
     assert!(!narrow_layout.detail_complete);
 }
 
-/// The separator is only drawn with facts after it: a caption with no facts — `Filename Only` and
-/// a file with nothing to say — stays the name alone, and a name too long for the strip leaves the
-/// facts off for the name's tooltip rather than cutting the name for them.
+/// No facts -> no separator/detail (`detail_complete=true`). A title too long for the strip is cut
+/// with `…` and facts are omitted (`detail_complete=false`); `part_at` hits it as `Filename`, and
+/// `caption_tooltip_text` gives `Filename` the full line (`title · detail`), `Detail` its own text.
 #[test]
 fn a_caption_without_facts_has_no_separator_and_a_long_name_leaves_the_facts_for_its_tooltip() {
     let plain = caption_text_layout(760, 30, 96, true, false, false, false, "photo.png", "");
@@ -2247,10 +2146,12 @@ fn a_caption_without_facts_has_no_separator_and_a_long_name_leaves_the_facts_for
     );
 }
 
-/// A caption narrowed until even the file's name is gone draws no written line, and the empty
-/// title room at its top left still answers the pointer with the caption's whole line as a
-/// tooltip. The role of the right-click hit test is unchanged: an empty room is not a written
-/// run to copy.
+/// Caption narrowed past its name (`width=300`, `buttons_fit=false`): no title/detail runs, but
+/// `line_present=true` and `name_right=24` (leftmost kept button's left); `part_at` returns `None`
+/// over the empty room while `tooltip_part_at` returns `Filename` for `0..name_right` x `0..height`;
+/// `run_anchor(Filename)` is `0..name_right` x `0..height`.
+/// GOTCHA: `part_at` `None` keeps the right-click copy menu off the empty room
+/// (`src/ui/preview_window/pin_input.rs::pinned_caption_text_at`, `src/ui/preview_window/window_proc.rs`).
 #[test]
 fn a_caption_narrowed_past_its_name_owes_its_line_to_the_empty_title_room() {
     let layout = caption_text_layout(

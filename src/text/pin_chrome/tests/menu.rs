@@ -4,10 +4,7 @@ use super::super::menu::{
 };
 use super::*;
 
-/// The rows the card's menu carries: the two that turn a mode
-/// on and off, and the one that opens the seek choices — a door,
-/// the way the card's own Seek row is. Which of them is the one in
-/// force is what the marks say.
+/// Three-row main-menu fixture: `Shuffle` check on, `Loop` check off, `Seek` door.
 fn three_rows() -> Vec<MenuRow> {
     vec![
         MenuRow {
@@ -28,9 +25,10 @@ fn three_rows() -> Vec<MenuRow> {
     ]
 }
 
-/// The rows a card's own menu carries: the two doors its flyouts hang from and
-/// the check between them, in the words a pinned sound's card puts on them
-/// (see `pin_menu::menu_rows`).
+/// Three-row fixture shaped like the pinned card's door group: `End of File` door,
+/// `Shuffle` check, `Seek` door. Labels are fixture stand-ins; real
+/// `src/ui/preview_window/pin_menu.rs::menu_rows` also emits rules and the
+/// `Hover Seek` / `Pin Mode Seek` doors.
 fn card_rows() -> Vec<MenuRow> {
     vec![
         MenuRow {
@@ -51,9 +49,8 @@ fn card_rows() -> Vec<MenuRow> {
     ]
 }
 
-/// The rows of a menu whose first and last rows are doors and whose middle row answers:
-/// the shape a card's own menu has, where both rows that open a flyout carry the arrow a
-/// door carries and the row between them carries none (see `pin_menu::menu_rows`).
+/// Three-row fixture with `MenuMark::Door` rows at both ends (`Jump`, `Seek`) and an
+/// answering `Check(true)` row between (`Shuffle`); only door rows draw the panel arrow.
 fn two_doors() -> Vec<MenuRow> {
     vec![
         MenuRow {
@@ -74,51 +71,44 @@ fn two_doors() -> Vec<MenuRow> {
     ]
 }
 
-/// The point a menu is opened at in these tests, in the window's own
-/// coordinates: somewhere that leaves room for a flyout to its right at
-/// the widths the flyout cases are asked of.
+/// Window-relative click point shared by these tests: `(300, 40)`, leaving room
+/// for a right-side flyout at the wide-window cases.
 fn a_point() -> (i32, i32) {
     (300, 40)
 }
 
-/// The row a card's flyout is opened from and hung on, counted the way a hand counts the
-/// rows of a menu: the menu's last row here, which is the row its Seek row is. The rows
-/// these tests hand over carry no rules between them, so the row a hand counts is the row
-/// itself (see `pin_chrome::MenuRowBand`).
+/// `hang_row` for the fixtures' last entry (the `Seek` row in the three-row fixtures):
+/// fixtures carry no separators, so band index and `answers` index coincide
+/// (`src/text/pin_chrome/menu.rs::MenuRowBand`).
 fn last_row(rows: &[MenuRow]) -> usize {
     rows.len() - 1
 }
 
-/// The menu opens with its top-left at the point the right-click landed,
-/// and its rows are held in from its own ends by the pad the panel is
-/// drawn with, so a row is never the panel's edge.
+/// `menu_popup_from_point`: panel top-left = click point when the window has room,
+/// rows inset from panel edges by `MENU_PAD_PIXELS`, panel clamped inside the window.
 #[test]
 fn the_menu_opens_at_the_point_the_click_landed() {
     let rows = three_rows();
     let popup = menu_popup_from_point((120, 40), 400, 300, 96, &rows);
 
-    // The panel's own top-left corner is the point itself, where the
-    // window leaves it room.
+    // Window has room at (120, 40), so the panel anchors at the click point.
     assert_eq!(
         (popup.panel.left, popup.panel.top),
         (120, 40),
         "the panel's top-left is the point the click landed"
     );
 
-    // The rows are held in from the panel's own ends by the pad the
-    // panel is drawn with.
     assert!(popup.rows_top > popup.panel.top);
     let rows_bottom = popup.rows_top + rows.len() as i32 * popup.row_height;
     assert!(rows_bottom < popup.panel.bottom);
 
-    // And the panel is inside the window it belongs to.
     assert!(popup.panel.right <= 400);
     assert!(popup.panel.bottom <= 300);
 }
 
-/// A rule between two groups of rows takes half a row and no more: there is nothing on it
-/// to read or answer, so a panel holding one is shorter than a panel of the same rows with a
-/// row in the rule's place.
+/// `MenuMark::Separator` band height = `(row_height / 2).max(1)` px
+/// (`src/text/pin_chrome/menu.rs::menu_band_height`): three rows with a rule are a
+/// two-row panel plus half a row, and `popup.rows` still counts the separator.
 #[test]
 fn a_rule_between_two_groups_of_rows_takes_half_a_row() {
     let ruled = vec![
@@ -170,18 +160,16 @@ fn a_rule_between_two_groups_of_rows_takes_half_a_row() {
     );
 }
 
-/// A menu asked for near an edge is held inside the window: a panel off
-/// the side of a window is a row a hand cannot reach, and one off the
-/// bottom is rows that cannot be read at all. The window's own scale
-/// changes the panel's size, so the holding is asked of more than one.
+/// `menu_popup_from_point` clamps the anchor into the window: the narrow window puts
+/// `panel.left == 0`, the right-edge point puts `panel.right == 400`, the short window
+/// keeps `panel.bottom <= 120`; repeated at 144 DPI.
+/// GOTCHA: a window narrower than `MENU_PANEL_MIN_PIXELS` clamps the panel to the
+/// window width (`width.max(8)`), as the 60 px case does.
 #[test]
 fn a_menu_that_would_run_off_the_window_stays_inside_it() {
     let rows = three_rows();
 
-    // A window too narrow to hold the panel with its left at the point:
-    // the panel is held at the window's own left rather than running off
-    // it. The window is narrower than the panel the menu's own rows
-    // measure to, which is what makes it too narrow.
+    // 60 px window: narrower than the measured panel, so the panel clamps to it.
     let narrow = menu_popup_from_point((90, 0), 60, 300, 96, &rows);
     assert_eq!(
         narrow.panel.left, 0,
@@ -189,16 +177,14 @@ fn a_menu_that_would_run_off_the_window_stays_inside_it() {
     );
     assert!(narrow.panel.right <= 60);
 
-    // A point near the window's own right edge: the panel is moved back
-    // until its own right edge is the window's.
+    // Point past the right limit: panel is pulled back to panel.right == 400.
     let right = menu_popup_from_point((380, 0), 400, 300, 96, &rows);
     assert_eq!(
         right.panel.right, 400,
         "a panel that would run off the right is moved back to the edge"
     );
 
-    // A short window: a point near the bottom puts the panel off it, so
-    // the panel is moved up until its own bottom edge is the window's.
+    // Short window, low point: panel is pulled up so panel.bottom <= 120.
     let short = menu_popup_from_point((10, 200), 400, 120, 96, &rows);
     assert!(
         short.panel.bottom <= 120,
@@ -209,8 +195,7 @@ fn a_menu_that_would_run_off_the_window_stays_inside_it() {
         "and it is still a panel of the window"
     );
 
-    // And the same two holdings at a display's own larger scale, where
-    // the panel is bigger than it is at 96 DPI.
+    // Same holdings at 144 DPI (larger panel).
     let scaled = menu_popup_from_point((90, 200), 80, 120, 144, &rows);
     assert_eq!(
         scaled.panel.left, 0,
@@ -223,19 +208,14 @@ fn a_menu_that_would_run_off_the_window_stays_inside_it() {
     );
 }
 
-/// The main menu's own panel is only as wide as its longest
-/// row: a menu whose longest row is longer than the card's
-/// own ("Shuffle") is a wider panel at the same
-/// display's own scale, and the room the longest row's label
-/// asks for moves with the display's own scale the way the
-/// labels' does — double the scale, and the text room is
-/// roughly doubled, the way a hinted font's own rounding
-/// leaves it.
+/// Panel width tracks the longest row: `longer_rows`'s longest label beats
+/// `three_rows()`'s longest (`Shuffle`) and yields a wider panel at 96 DPI; doubling
+/// the scale to 192 DPI roughly doubles the label room (`panel_width` minus scaled
+/// marker_room + pad + right_room), asserted within 3/2..5/2 of the 96-DPI value
+/// because hinted `measure_text` rounds.
 #[test]
 fn the_main_menu_is_only_as_wide_as_its_longest_row() {
-    // A menu whose longest row is longer than the card's
-    // own longest: the same three rows, the first carrying
-    // a label no other row comes near.
+    // Same three-row shape, first label far longer than any other row.
     let longer_rows = vec![
         MenuRow {
             disabled: false,
@@ -259,16 +239,13 @@ fn the_main_menu_is_only_as_wide_as_its_longest_row() {
         popup.panel.right - popup.panel.left
     };
 
-    // The same display's own scale: the longer row's panel
-    // is the wider one.
+    // Same DPI: the longer label forces a wider panel.
     assert!(
         panel_width(&longer_rows, 96) > panel_width(&three_rows(), 96),
         "a longer row is a wider panel at the same scale"
     );
 
-    // Double the display's own scale: the room the longest
-    // row's label asks for — the panel less the marks' room,
-    // the pad and the right room — is roughly doubled.
+    // Label room = panel width minus scaled marker_room + pad + right_room.
     let text_room = |rows: &[MenuRow], dpi: u32| {
         let scale = dpi as f32 / 96.0;
         let held = text_paint::scaled(MENU_MARKER_ROOM_PIXELS as i32, scale)
@@ -286,20 +263,17 @@ fn the_main_menu_is_only_as_wide_as_its_longest_row() {
     );
 }
 
-/// The main menu's panel is exactly its longest row's
-/// measurement, at the display's own scale and in the theme's
-/// own face, plus the room the marks stand in, the pad the
-/// panel holds its rows in on its left, and the room it holds
-/// to the right of its longest row — the arithmetic of the
-/// width, not a size of its own.
+/// CONTRACT: `menu_main_panel_width` = max measured label (theme face,
+/// `caption_style([0, 0, 0])` at dpi scale) + scaled `MENU_MARKER_ROOM_PIXELS` +
+/// scaled `MENU_PAD_PIXELS` + scaled `MENU_PANEL_RIGHT_ROOM_PIXELS`, floored at
+/// `MENU_PANEL_MIN_PIXELS` and clamped to `width.max(8)`.
+/// (`src/text/pin_chrome/menu.rs::menu_main_panel_width_with`)
 #[test]
 fn the_main_menu_panel_is_the_longest_row_plus_the_marks_and_the_rooms() {
     let rows = three_rows();
     let popup = menu_popup_from_point(a_point(), 620, 300, 96, &rows);
 
-    // The longest of the rows the panel was handed, measured
-    // the way the panel's own labels are painted: the theme's
-    // face at the display's own scale, on a throwaway context.
+    // Longest label measured like paint: theme face, dpi scale, throwaway 1x1 DIB.
     let surface = DibSurface::create(1, 1).expect("a surface");
     let style = caption_style([0, 0, 0]);
     let scale = 96f32 / 96.0;
@@ -319,11 +293,9 @@ fn the_main_menu_panel_is_the_longest_row_plus_the_marks_and_the_rooms() {
     );
 }
 
-/// A menu of the shortest rows does not collapse the panel
-/// below the floor: the panel is never narrower than the
-/// narrowest panel a hand can read, whatever its rows
-/// measure, which is what keeps a menu of one-character
-/// rows a panel rather than a sliver.
+/// `MENU_PANEL_MIN_PIXELS` floor: one-character rows measure below `scaled(64)`
+/// (96 DPI), so the panel is held at the floor and is wider than
+/// label + marker_room + pad + right_room.
 #[test]
 fn a_menu_of_one_character_rows_does_not_collapse_below_the_floor() {
     let rows = vec![
@@ -356,9 +328,7 @@ fn a_menu_of_one_character_rows_does_not_collapse_below_the_floor() {
         "a menu of one-character rows does not collapse below the floor"
     );
 
-    // And the floor is what holds it there: the rows alone ask
-    // for less than it, so the panel is wider than its own
-    // rows are.
+    // Floor, not the labels, sets the width: panel > label + chrome.
     let surface = DibSurface::create(1, 1).expect("a surface");
     let style = caption_style([0, 0, 0]);
     let longest = rows
@@ -372,20 +342,18 @@ fn a_menu_of_one_character_rows_does_not_collapse_below_the_floor() {
     );
 }
 
-/// Every panel is measured from its own rows, the flyout's as well as the main menu's: the
-/// seek flyout's panel is its longest row's own measurement plus the marks' room and the
-/// pads, so a flyout of short rows is a panel that hugs them rather than one with an empty
-/// side of it — and a longer row is a wider panel at the same display's own scale, the way
-/// the main menu's own panel is. The room the two panels are placed in is still the fixed
-/// one, which is what the arrows' side is answered from (see `menu_flyout_tier`).
+/// Flyout panels are measured from their own rows, like the main menu's: longest
+/// label + scaled marker_room + pad + right_room, floored and clamped
+/// (`src/text/pin_chrome/menu.rs::menu_main_panel_width`). Panel width matches that
+/// reference at 96 and 144 DPI, the longer fixture beats `four_choices()`, and
+/// `four_choices()` stays under the fixed tier room `MENU_PANEL_WIDTH_PIXELS`
+/// (150 logical px) that decides the arrow side.
 #[test]
 fn every_flyout_panel_is_measured_from_its_own_rows() {
     let menu_rows = three_rows();
 
-    /// The width a panel of these rows measures to: the longest of their labels as the
-    /// theme draws it at the display's own scale, plus the room the marks stand in, the pad
-    /// the panel holds its rows in and the room it holds to the right of its longest row —
-    /// the arithmetic the main menu's own width is (see `menu_main_panel_width`).
+    /// Reference width mirroring `src/text/pin_chrome/menu.rs::menu_main_panel_width`:
+    /// max `measure_text` label + scaled marker_room + pad + right_room.
     fn measured_width(rows: &[MenuRow], dpi: u32) -> i32 {
         let scale = dpi as f32 / 96.0;
         let surface = DibSurface::create(1, 1).expect("a surface");
@@ -417,8 +385,7 @@ fn every_flyout_panel_is_measured_from_its_own_rows() {
         }
     }
 
-    // The panel follows the rows it holds rather than being one size for every flyout: a
-    // longer row is a wider panel.
+    // Flyout width follows its rows: longer labels give a wider panel at the same DPI.
     let width_of = |choices: &[MenuRow], dpi: u32| {
         let menu = menu_popup_from_point(a_point(), 900, 300, dpi, &menu_rows);
         let placed = menu_flyout_from_menu(&menu, 900, 300, dpi, last_row(&menu_rows), choices);
@@ -429,22 +396,19 @@ fn every_flyout_panel_is_measured_from_its_own_rows() {
         "a longer row is a wider flyout panel at the same scale"
     );
 
-    // And the room the tier gives a flyout is the room a flyout panel measures inside of,
-    // which is what lets the tier place the two panels before either is measured: the four
-    // seeks' own panel is narrower than it.
+    // INVARIANT: `four_choices()` panel width < scaled `MENU_PANEL_WIDTH_PIXELS`;
+    // the tier sizes the side room from that fixed constant, never from measured rows.
     assert!(
         width_of(&four_choices(), 96) < text_paint::scaled(MENU_PANEL_WIDTH_PIXELS as i32, 1.0),
         "the flyout's own rows measure inside the fixed room the tier places them in"
     );
 }
 
-/// Both panels stay inside a window narrower than either of
-/// them: the main menu's measured width is held to the
-/// window's own — and the flyout's own panel is narrowed
-/// beside it — so a window too narrow for the panels is
-/// still a window they are painted wholly inside, the paint
-/// held to the window's bounds wherever a panel would run
-/// past them.
+/// 100 px window at 96 DPI: both side rooms fall below the flyout floor, so
+/// `src/text/pin_chrome/menu.rs::menu_flyout_tier` takes its split branch (menu
+/// `[0, half]`, flyout `[width - half, width]`). `paint_menu_popup` keeps both panels
+/// wholly inside the window-sized buffer: each panel's bottom pad pixel reads the
+/// `palette.background` page colour (BGRA, reversed).
 #[test]
 fn both_panels_stay_painted_inside_a_window_narrower_than_they_are() {
     let (width, height) = (100i32, 300i32);
@@ -466,11 +430,8 @@ fn both_panels_stay_painted_inside_a_window_narrower_than_they_are() {
     let placed =
         menu_flyout_from_menu(&menu, width, height, 96, last_row(&menu_rows), &flyout_rows);
 
-    // Both panels are inside the window, at the width the
-    // clamps hold them to: the main menu's measured width is
-    // the window's own, and the flyout's own panel is the
-    // half the window leaves beside it or its own rows'
-    // measurement, whichever is the narrower.
+    // Both panels inside the window: the split branch halves the window
+    // (`half = ((width - gap) / 2).max(8).min(width.max(8))`).
     for panel in [placed.menu.panel, placed.popup.panel] {
         assert!(
             panel.left >= 0 && panel.right <= width,
@@ -482,23 +443,16 @@ fn both_panels_stay_painted_inside_a_window_narrower_than_they_are() {
         );
     }
 
-    // And both panels paint, into a buffer of the window's own
-    // size: what the paint lands is inside the window, which
-    // is every pixel there is — a panel that would run past
-    // the window's edges is clipped to them, the way the
-    // placement already holds it. The page colour at a
-    // pixel of the panel's own bottom pad, which no row's
-    // label or mark is drawn in, is what a painted panel
-    // looks like.
+    // Paint into a window-sized buffer; a pixel in each panel's bottom pad
+    // (clear of hairline, rows and marks) must be the panel page colour.
     let page = [
         palette.background[2],
         palette.background[1],
         palette.background[0],
     ];
     let mut buffer = vec![0u8; (width * height * 4) as usize];
-    // A pixel of the panel's own bottom pad, two rows above its
-    // edge — the row the hairline is drawn in is the edge's own,
-    // and no row's label or mark is drawn in the pad.
+    // Two px above the panel's bottom edge (`panel.bottom - 2`): inside the
+    // bottom pad, clear of the hairline at the edge and of any row ink.
     let painted_inside = |buffer: &[u8], panel: RECT| {
         let middle = (panel.left + panel.right) / 2;
         let at = ((panel.bottom - 2) * width + middle) as usize * 4;
@@ -536,13 +490,11 @@ fn both_panels_stay_painted_inside_a_window_narrower_than_they_are() {
     );
 }
 
-/// A row the window is not offering is the panel's own text given up toward the panel, mark and
-/// all, and it is the one row the panel is painted with nothing under: a hand over it is a hand over
-/// a row that is not one, and a wash would be the panel saying it is (see `MenuRow::disabled`).
-///
-/// The comparison is made on whole panels rather than on one ink at a time: a row painted faded with
-/// its band still washed would be a row that reads as a row that answers, which is the one thing the
-/// ink alone cannot undo.
+/// CONTRACT: a `disabled` row draws label and mark in `palette.faded()` (never
+/// `palette.foreground`) and gets no hover wash — painting with `Some(1)` over a
+/// disabled row is byte-identical to `None`. Compared on whole buffers, not single
+/// inks, because a faded row on a washed band would still read as interactive
+/// (`src/text/pin_chrome/menu.rs::MenuRow::disabled`).
 #[test]
 fn a_row_the_window_is_not_offering_is_faded_and_washed_by_nothing() {
     let (width, height) = (240i32, 160i32);
@@ -558,9 +510,8 @@ fn a_row_the_window_is_not_offering_is_faded_and_washed_by_nothing() {
     };
     let surface = DibSurface::create(width as u32, height as u32).expect("a surface");
 
-    // Two rows of the panel, the second of them the hand-off: a rule above them keeps the panel's
-    // own geometry out of the comparison, and a check on the second says the mark is faded with the
-    // label rather than instead of it.
+    // Two rows; the second is the disabled candidate and carries `Check(true)` so
+    // the mark is checked to fade along with the label. No separator rows.
     let rows = |disabled: bool| {
         vec![
             MenuRow {
@@ -593,8 +544,8 @@ fn a_row_the_window_is_not_offering_is_faded_and_washed_by_nothing() {
         buffer
     };
 
-    // The band the hand-off row is drawn in, and the colours it is made of: the surface's own order
-    // is blue, green, red, alpha, and a pixel is a colour read backwards out of it.
+    // Distinct RGB colours in the second row's band. Buffer pixels are BGRA, so
+    // RGB is read backwards as [b+2, b+1, b].
     let band = menu.bands[1];
     let colors = |buffer: &[u8]| -> Vec<[u8; 3]> {
         let mut seen: Vec<[u8; 3]> = Vec::new();
@@ -610,8 +561,8 @@ fn a_row_the_window_is_not_offering_is_faded_and_washed_by_nothing() {
         seen
     };
 
-    // Nothing under the hand: the row the window offers is drawn in the panel's own ink, and the one
-    // it does not offer in the ink of what a window no longer offers.
+    // No hover: offered row draws `palette.foreground`; disabled row draws
+    // `palette.faded()` and no `palette.foreground`.
     let resting = painted(&rows(false), None);
     let offered = colors(&painted(&rows(false), None));
     let given_up = colors(&painted(&rows(true), None));
@@ -628,8 +579,8 @@ fn a_row_the_window_is_not_offering_is_faded_and_washed_by_nothing() {
         "with nothing of the ink a row that answers wears left on it"
     );
 
-    // A hand on the row the window offers washes it, and the same hand on the one it does not offer
-    // changes nothing at all: the two panels are the same bytes.
+    // Hover on the offered row changes bytes (wash); hover on the disabled row
+    // changes nothing.
     assert_ne!(
         painted(&rows(false), Some(1)),
         resting,
@@ -640,13 +591,14 @@ fn a_row_the_window_is_not_offering_is_faded_and_washed_by_nothing() {
         painted(&rows(true), None),
         "and a hand on a row that is not one is nothing at all"
     );
-    // The panel is a picture of two rows either way, so the faded row is a row and not a hole.
+    // Band still holds > 2 distinct colours, so the disabled row is drawn, not a hole.
     assert!(given_up.len() > 2, "the row is still drawn: {:?}", given_up);
 }
 
-/// The rows the seek flyout holds: the four seek
-/// choices, in the order the menu lists them in, with
-/// the one in force carrying its disc.
+/// Four seek-choice rows in `src/ui/preview_window/pin_menu.rs::SEEK_CHOICES`
+/// order (Remember, From the Start, From the Middle, Random), `Random` carrying
+/// the `Bullet` mark as the active choice; labels match `tray.audio_seek.*` in
+/// `lang/en-US.json`.
 fn four_choices() -> Vec<MenuRow> {
     vec![
         MenuRow {
@@ -672,10 +624,9 @@ fn four_choices() -> Vec<MenuRow> {
     ]
 }
 
-/// A flyout's rows whose longest row is longer than the
-/// four choices' own longest ("From the Middle"): a set
-/// the flyout's fixed width is asked of, to show the
-/// width does not follow its rows.
+/// Three-row flyout fixture whose longest label (`A Choice Longer Than Any Other`)
+/// beats `four_choices()`'s `From the Middle`, proving a flyout panel widens with
+/// its rows instead of using the fixed `MENU_PANEL_WIDTH_PIXELS` room.
 fn longer_flyout_rows() -> Vec<MenuRow> {
     vec![
         MenuRow {
@@ -696,23 +647,16 @@ fn longer_flyout_rows() -> Vec<MenuRow> {
     ]
 }
 
-/// The seek flyout hangs right of the main menu's own
-/// right edge, top-aligned with the Seek row — the main
-/// menu's third row — so the menu the flyout came from
-/// stays wholly visible beside it, and the Seek row's
-/// arrow points that way. The window is one the flyout
-/// fits in beside the menu at the point, which is asked
-/// of more than one width and one display's own scale,
-/// because the scale is what sizes the two panels.
+/// Right-hung flyout: `popup.left == menu.right + gap`, top = Seek row band top
+/// (index 2 = `rows_top + 2 * row_height`, no separators), `menu.arrow == Right`,
+/// both panels inside the window. Checked at 96 DPI (widths 620, 700) and 144 DPI
+/// (width 760); gap = `scaled(MENU_PANEL_GAP_PIXELS = 4)` -> 4 px at 96 DPI, 6 at 144.
 #[test]
 fn the_seek_flyout_hangs_right_of_the_menu_on_the_seek_row() {
     let menu_rows = three_rows();
     let flyout_rows = four_choices();
 
-    // A window the flyout fits in beside the menu at the
-    // point, at the scale of a 96-DPI display and at
-    // a second width: the gap the flyout is held off the
-    // menu by is four logical pixels at 96 DPI.
+    // 96 DPI, two widths with room right of the menu; gap is 4 px at 96 DPI.
     for width in [620i32, 700i32] {
         let placed = menu_flyout_from_menu(
             &menu_popup_from_point(a_point(), width, 300, 96, &menu_rows),
@@ -723,10 +667,7 @@ fn the_seek_flyout_hangs_right_of_the_menu_on_the_seek_row() {
             &flyout_rows,
         );
 
-        // The menu is left where the point anchored it, and
-        // the flyout's left edge is a small gap right of its
-        // own right edge, its top the Seek row's own top —
-        // the row the flyout is hung from.
+        // Menu unmoved; flyout gap-right of menu and top-aligned with row 2.
         assert_eq!(
             (placed.menu.panel.left, placed.menu.panel.top),
             a_point(),
@@ -748,7 +689,6 @@ fn the_seek_flyout_hangs_right_of_the_menu_on_the_seek_row() {
             "the Seek row's arrow points at the flyout on its right"
         );
 
-        // Both panels are inside the window they belong to.
         for panel in [placed.menu.panel, placed.popup.panel] {
             assert!(panel.left >= 0, "the panel is not off the window's left");
             assert!(panel.right <= width, "nor off its right");
@@ -757,9 +697,7 @@ fn the_seek_flyout_hangs_right_of_the_menu_on_the_seek_row() {
         }
     }
 
-    // The same placement at a display's own larger scale,
-    // where both panels are bigger than they are at 96 DPI
-    // and the gap is the six logical pixels that is.
+    // Same placement at 144 DPI: panels scale and the gap becomes 6 px.
     let placed = menu_flyout_from_menu(
         &menu_popup_from_point(a_point(), 760, 300, 144, &menu_rows),
         760,
@@ -782,10 +720,10 @@ fn the_seek_flyout_hangs_right_of_the_menu_on_the_seek_row() {
     }
 }
 
-/// The flyout hangs from the row it was opened from rather than from the panel's last
-/// row: the Jump row's flyout is top-aligned with the Jump row — the menu's own first —
-/// so a panel beside a row sits beside the row a hand pressed or rested on, which is what
-/// makes the two panels read as one menu (see `pin_menu::pinned_menu_paint`).
+/// `hang_row` selects the band whose `answers` matches: row 0 aligns with band 0,
+/// row 1 with band 1, last row with band 2 — never a fixed panel edge. Caller
+/// computes it by row name via `row_of` in
+/// `src/ui/preview_window/pin_menu.rs::pinned_menu_paint`.
 #[test]
 fn the_flyout_hangs_on_the_row_it_was_opened_from() {
     let menu_rows = three_rows();
@@ -793,8 +731,7 @@ fn the_flyout_hangs_on_the_row_it_was_opened_from() {
 
     let menu = menu_popup_from_point(a_point(), 900, 300, 96, &menu_rows);
 
-    // Hung from the first row: the flyout's top is that row's own band top, and not the
-    // top of the row below it.
+    // Row 0: top == band 0 top, not band 1 top.
     let first = menu_flyout_from_menu(&menu, 900, 300, 96, 0, &flyout_rows);
     assert_eq!(
         first.popup.panel.top, menu.bands[0].top,
@@ -805,11 +742,8 @@ fn the_flyout_hangs_on_the_row_it_was_opened_from() {
         "and not on the row below it"
     );
 
-    // And hung from the last row: the top moves down with the row it was opened from, by a
-    // row's own height here, where no rule sits between the rows.
+    // Row 1 and last row: top follows the opened row's band top.
     let last = menu_flyout_from_menu(&menu, 900, 300, 96, last_row(&menu_rows), &flyout_rows);
-    // And hung from the middle row: the top follows the row it was opened from, whatever
-    // the row is.
     let middle = menu_flyout_from_menu(&menu, 900, 300, 96, 1, &flyout_rows);
     assert_eq!(
         middle.popup.panel.top, menu.bands[1].top,
@@ -821,22 +755,17 @@ fn the_flyout_hangs_on_the_row_it_was_opened_from() {
     );
 }
 
-/// Where the flyout does not fit right of the menu, it flips to
-/// the menu's own left, a small gap off its left edge with the same top
-/// alignment — the standard Windows behavior — and the Seek row's
-/// arrow flips with it. The menu is not moved to make room on the
-/// right; it stays where the point anchored it, at whatever width
-/// its own rows measure to.
+/// No right room: `src/text/pin_chrome/menu.rs::menu_flyout_tier` branches Left —
+/// flyout sits at `popup.right == menu.left - gap` (gap 4 px at 96 DPI, 6 px at 144),
+/// same row-2 top alignment, `menu.arrow == Left`, menu panel unchanged by the tier.
+/// A flyout whose measured rows exceed the left side room is clamped to that room
+/// and held at x = 0.
 #[test]
 fn the_seek_flyout_flips_left_where_it_does_not_fit_right() {
     let menu_rows = three_rows();
     let flyout_rows = four_choices();
 
-    // A window the flyout does not fit in beside the menu
-    // where the point anchored it: the menu's own right edge
-    // and the gap and the flyout's fixed room together run
-    // past the window's own right, so the flyout goes to the
-    // menu's left.
+    // Right side room < fixed tier room, left side room >= fixed room: flips Left.
     for (width, dpi, gap) in [(400i32, 96u32, 4i32), (500, 144, 6)] {
         let placed = menu_flyout_from_menu(
             &menu_popup_from_point(a_point(), width, 300, dpi, &menu_rows),
@@ -872,10 +801,7 @@ fn the_seek_flyout_flips_left_where_it_does_not_fit_right() {
             "the flipped flyout is top-aligned with the Seek row"
         );
 
-        // The menu is left where the point anchored it — the
-        // flyout's placement does not move it to make room on
-        // the right, whatever width the menu's own rows
-        // measure to — and both panels are inside the window.
+        // Tier leaves the menu panel untouched; both panels stay inside the window.
         assert_eq!(
             placed.menu.panel,
             menu_popup_from_point(a_point(), width, 300, dpi, &menu_rows).panel,
@@ -888,9 +814,8 @@ fn the_seek_flyout_flips_left_where_it_does_not_fit_right() {
         }
     }
 
-    // A flyout wider than the room the menu leaves, in a window too narrow for the two
-    // panels: it is narrowed to that room and held at the window's own left edge, so it stands
-    // beside the menu it came from rather than over it or off the window.
+    // Longer flyout rows than the left side room at 250 px / 96 DPI: measured width
+    // is clamped to that room and the panel is pushed to x = 0.
     let wide = menu_flyout_from_menu(
         &menu_popup_from_point(a_point(), 250, 300, 96, &menu_rows),
         250,
@@ -916,30 +841,24 @@ fn the_seek_flyout_flips_left_where_it_does_not_fit_right() {
     }
 }
 
-/// The Seek row carries its arrow whenever the menu is up, whether
-/// its flyout is up or not: the arrow is a property of the main
-/// menu's own panel, answered from the same tier the flyout's own
-/// placement asks (see `menu_flyout_tier`), so the row says it opens
-/// a submenu before the submenu is there — the way every submenu
-/// door reads. Asked of every tier a window gives the pair, at more
-/// than one display's own scale, which is what sizes the panels.
+/// `MenuPopup::arrow` comes from `menu_flyout_tier` even with the flyout down, so
+/// every `MenuMark::Door` row (here `Seek`) shows the side its flyout will open on.
+/// Covers all three tier shapes (Right fit, Left flip, Left narrowed) at 96 and
+/// 144 DPI; panel placement stays inside the window.
+/// (`src/text/pin_chrome/menu.rs::menu_flyout_tier`)
 #[test]
 fn the_seek_row_carries_its_arrow_while_the_flyout_is_down() {
     let rows = three_rows();
 
-    // The tiers, at the widths that give them: a window the flyout
-    // fits in right of the menu at the point, a window wide enough
-    // only for the flyout to the menu's left, and a window too narrow
-    // for the two panels beside each other, where the flyout is
-    // narrowed into the side with the more room — the arrows pointing
-    // the side the flyout took.
+    // (width, height, dpi, expected arrow): Right fit, Left flip, Left narrowed;
+    // repeated at 144 DPI where panels are larger.
     let placements = [
-        (620i32, 300i32, 96u32, MenuArrow::Right), // the flyout fits right
-        (400, 300, 96, MenuArrow::Left),           // the flyout flips left
-        (180, 300, 96, MenuArrow::Left),           // narrowed into the menu's left
-        (760, 300, 144, MenuArrow::Right),         // fits right, larger scale
-        (500, 300, 144, MenuArrow::Left),          // flips left, larger scale
-        (250, 300, 144, MenuArrow::Left),          // narrowed into the menu's left
+        (620i32, 300i32, 96u32, MenuArrow::Right), // fixed room fits right
+        (400, 300, 96, MenuArrow::Left),           // flips left
+        (180, 300, 96, MenuArrow::Left),           // narrowed left (right room 0)
+        (760, 300, 144, MenuArrow::Right),         // fits right at 144 DPI
+        (500, 300, 144, MenuArrow::Left),          // flips left at 144 DPI
+        (250, 300, 144, MenuArrow::Left),          // narrowed left at 144 DPI
     ];
 
     for (width, height, dpi, arrow) in placements {
@@ -950,37 +869,34 @@ fn the_seek_row_carries_its_arrow_while_the_flyout_is_down() {
             width, height, dpi
         );
 
-        // The panel itself is the main menu's own placement: the anchor
-        // held inside the window, and the whole panel inside it — the
-        // tier answers where the flyout goes and never moves the menu.
+        // Flyout-down placement only: anchor and panel clamped inside the
+        // window; only the tier's split branch ever changes menu edges.
         assert!(popup.panel.left >= 0 && popup.panel.right <= width);
         assert!(popup.panel.top >= 0 && popup.panel.bottom <= height);
     }
 }
 
-/// The arrow the main menu carries while the flyout is down is the side
-/// the flyout opens on when it does open: the arrow and the flyout's
-/// placement are one computation, the same tier asked of the same panel
-/// (`menu_flyout_tier`), so the arrow cannot disagree with the flyout —
-/// and it does not move when the flyout comes up. Asked of every tier a
-/// window gives the pair.
+/// INVARIANT: the arrow from `menu_popup_from_point` equals
+/// `MenuFlyout::menu.arrow` from `menu_flyout_from_menu` (both call
+/// `src/text/pin_chrome/menu.rs::menu_flyout_tier` on the same panel), and the
+/// flyout lies on that side: `Right` => `popup.left >= menu.right`,
+/// `Left` => `popup.right <= menu.left`.
 #[test]
 fn the_arrow_while_the_flyout_is_down_is_the_side_the_flyout_opens_on() {
     let menu_rows = three_rows();
     let flyout_rows = four_choices();
 
     let placements = [
-        (620i32, 300i32, 96u32), // the flyout fits right
-        (400, 300, 96),          // the flyout flips left
-        (250, 300, 96),          // narrowed into the menu's left
-        (760, 300, 144),         // fits right, larger scale
-        (500, 300, 144),         // flips left, larger scale
-        (250, 300, 144),         // narrowed into the menu's left
+        (620i32, 300i32, 96u32), // fits right
+        (400, 300, 96),          // flips left
+        (250, 300, 96),          // fits left
+        (760, 300, 144),         // fits right at 144 DPI
+        (500, 300, 144),         // flips left at 144 DPI
+        (250, 300, 144),         // narrowed left at 144 DPI
     ];
 
     for (width, height, dpi) in placements {
-        // The panel as the main menu's own placement answers it, with the
-        // flyout down, and the arrow it carries.
+        // Flyout-down placement and its arrow.
         let down = menu_popup_from_point(a_point(), width, height, dpi, &menu_rows);
         assert_ne!(
             down.arrow,
@@ -991,8 +907,7 @@ fn the_arrow_while_the_flyout_is_down_is_the_side_the_flyout_opens_on() {
             dpi
         );
 
-        // The same panel with the flyout up: the two placed together,
-        // the flyout beside the menu.
+        // Flyout-up placement from the same down panel.
         let placed = menu_flyout_from_menu(
             &down,
             width,
@@ -1008,9 +923,7 @@ fn the_arrow_while_the_flyout_is_down_is_the_side_the_flyout_opens_on() {
             width, height, dpi
         );
 
-        // And the flyout's panel is on the side the arrow points: right
-        // of the menu where the arrow points right, left of it where the
-        // arrow points left.
+        // Flyout must be on the arrow's side of the menu.
         match down.arrow {
             MenuArrow::Right => assert!(
                 placed.popup.panel.left >= placed.menu.panel.right,
@@ -1033,24 +946,18 @@ fn the_arrow_while_the_flyout_is_down_is_the_side_the_flyout_opens_on() {
     }
 }
 
-/// Both panels stay inside the window at every width: where the
-/// flyout fits on neither side of the menu it is anchored at — a
-/// window too narrow for the two panels beside each other — the flyout
-/// is narrowed into the room the menu leaves on the side with the more
-/// of it, and the menu is left where the point anchored it and as wide
-/// as its own rows measure to. A window too short to hold the
-/// flyout below the Seek row is a flyout held at the window's own
-/// bottom, the same holding the menu's own panel has. Each holding is
-/// asked of more than one display's own scale.
+/// Narrowed and short windows: when neither side holds the fixed tier room but one
+/// holds `MENU_PANEL_MIN_PIXELS` (floor), the flyout is narrowed into the wider side
+/// room (`Left` here) and the menu panel stays as anchored. A short window clamps
+/// the flyout's top to `height - flyout_height`, holding its bottom at the window
+/// edge. Checked at 96 and 144 DPI.
 #[test]
 fn both_panels_stay_inside_the_window_at_every_width() {
     let menu_rows = three_rows();
     let flyout_rows = four_choices();
 
-    // A window too narrow for the two panels beside each other at the
-    // fixed room: the menu is left where the point anchored it, at its
-    // own width, and the flyout is narrowed into the room that side
-    // leaves rather than being laid over the menu or off the window.
+    // 200 px / 96 DPI: right room 0, left room above floor but under fixed
+    // room -> tier narrows the flyout into the left room; menu stays anchored.
     let split = menu_flyout_from_menu(
         &menu_popup_from_point(a_point(), 200, 300, 96, &menu_rows),
         200,
@@ -1078,7 +985,7 @@ fn both_panels_stay_inside_the_window_at_every_width() {
         "and it is narrowed into the room beside the menu, not over it"
     );
 
-    // And the same holding at a display's own larger scale.
+    // Same at 144 DPI (250 px window).
     let split = menu_flyout_from_menu(
         &menu_popup_from_point(a_point(), 250, 300, 144, &menu_rows),
         250,
@@ -1097,10 +1004,8 @@ fn both_panels_stay_inside_the_window_at_every_width() {
     assert!(split.popup.panel.right < split.menu.panel.left);
     assert!(split.popup.panel.right > 0, "the flyout still holds rows");
 
-    // A window too short to hold the flyout below the Seek
-    // row: the flyout is held at the window's own bottom,
-    // moved up from the row it is aligned with, and the menu
-    // is still inside the window.
+    // Short window (600x120): hang top is pulled up so popup.bottom == 120,
+    // above the Seek row top; menu still fits.
     let short = menu_flyout_from_menu(
         &menu_popup_from_point(a_point(), 600, 120, 96, &menu_rows),
         600,
@@ -1124,26 +1029,21 @@ fn both_panels_stay_inside_the_window_at_every_width() {
     );
 }
 
-/// While the flyout is up, the menu it came from stays
-/// wholly visible and uncovered: every row of the menu is
-/// inside the window, and the flyout's panel does not reach
-/// into the menu's own — the flyout is beside the menu, not
-/// over it. Asked of the placements a window gives the pair:
-/// the flyout at the menu's side, the menu held where it stands
-/// with the flyout flipped to its left, and the flyout narrowed
-/// into the room the menu leaves on a window too small for the two
-/// panels beside each other.
+/// INVARIANT: while the flyout is up, flyout and menu panels never overlap
+/// (`flyout.left >= menu.right || flyout.right <= menu.left`), every menu row band
+/// lies inside the window, and the flyout is inside the window too. Covers Right fit
+/// and Left (fits-left and narrowed-left) at 96 and 144 DPI.
 #[test]
 fn every_menu_row_stays_visible_and_uncovered_while_the_flyout_is_up() {
     let menu_rows = three_rows();
     let flyout_rows = four_choices();
 
     let placements = [
-        (620i32, 300i32, 96u32), // the flyout to the menu's right
-        (400, 300, 96),          // flipped to the menu's left
-        (250, 300, 96),          // narrowed into the menu's left
-        (500, 300, 144),         // flipped left at a larger scale
-        (250, 300, 144),         // narrowed into the menu's left
+        (620i32, 300i32, 96u32), // fits right
+        (400, 300, 96),          // flips left
+        (250, 300, 96),          // fits left
+        (500, 300, 144),         // flips left at 144 DPI
+        (250, 300, 144),         // narrowed left at 144 DPI
     ];
 
     for (width, height, dpi) in placements {
@@ -1158,11 +1058,8 @@ fn every_menu_row_stays_visible_and_uncovered_while_the_flyout_is_up() {
         let menu = placed.menu;
         let flyout = placed.popup;
 
-        // The flyout is beside the menu, not over it: its panel
-        // lies wholly off one of the menu's own sides, so no row
-        // of the menu is covered — the flyout is to the menu's
-        // right where it fits there and to its left where it does
-        // not (see `menu_flyout_from_menu`).
+        // Flyout panel lies wholly to one side of the menu panel
+        // (`src/text/pin_chrome/menu.rs::menu_flyout_from_menu`).
         assert!(
             flyout.panel.left >= menu.panel.right || flyout.panel.right <= menu.panel.left,
             "the flyout does not cover the menu ({}x{} at {} DPI)",
@@ -1171,10 +1068,7 @@ fn every_menu_row_stays_visible_and_uncovered_while_the_flyout_is_up() {
             dpi
         );
 
-        // Every row of the menu is inside the window: the
-        // rows' own band, from the first row's top to the last
-        // row's bottom, held between the window's own edges
-        // with the panel it is drawn in.
+        // Every menu row band is inside the window.
         let rows_bottom = menu.rows_top + menu.rows * menu.row_height;
         assert!(
             menu.rows_top >= 0 && rows_bottom <= height,
@@ -1195,31 +1089,25 @@ fn every_menu_row_stays_visible_and_uncovered_while_the_flyout_is_up() {
             );
         }
 
-        // And the flyout is inside the window too, which is
-        // what keeps it reachable.
+        // Flyout panel is inside the window too.
         assert!(flyout.panel.left >= 0 && flyout.panel.right <= width);
         assert!(flyout.panel.top >= 0 && flyout.panel.bottom <= height);
     }
 }
 
-/// A right-click at the middle of a pinned card's own window — the point where
-/// neither side of the menu holds the fixed room the flyout's tier places a
-/// flyout in — leaves the menu where the click put it and at the width its own
-/// rows measure to, with the flyout beside it on the side that has the room, at
-/// its own rows' width. The menu is not moved to the window's edge and not held
-/// at half the window's width, and the flyout is not widened with it: both
-/// panels are their own rows' own, and the arrows say which side the flyout
-/// took.
+/// Mid-card click (376x220 at 144 DPI, point `(width / 2, 40)`): neither side
+/// room reaches the fixed tier room, so the tier narrows Left (left room >= floor);
+/// the menu stays at the click point at its measured width (< `width / 2`), the
+/// flyout sits left at its own measured width without widening, `arrow == Left`,
+/// both panels inside the window.
 #[test]
 fn a_menu_opened_at_the_middle_of_a_card_stays_where_the_click_put_it() {
     let menu_rows = card_rows();
     let flyout_rows = four_choices();
 
-    // A window of a pinned card's own width, at a display's own larger scale:
-    // wide enough to hold the menu's own panel inside it, and narrower than
-    // the menu and the flyout side by side at the fixed room — which is the
-    // room the tier decides the side with, and not the room the two panels
-    // ask for (see `menu_flyout_tier`).
+    // Pinned-card window width at 144 DPI: holds the measured menu panel but
+    // leaves neither side the fixed tier room
+    // (`src/text/pin_chrome/menu.rs::menu_flyout_tier`).
     let (width, height, dpi) = (376i32, 220i32, 144u32);
     let point = (width / 2, 40);
 
@@ -1233,11 +1121,8 @@ fn a_menu_opened_at_the_middle_of_a_card_stays_where_the_click_put_it() {
         &flyout_rows,
     );
 
-    /// The width a panel of these rows measures to: the longest of their labels
-    /// as the theme draws it at the display's own scale, plus the room the marks
-    /// stand in, the pad the panel holds its rows in and the room it holds to
-    /// the right of its longest row — the arithmetic the panel's own width is
-    /// (see `menu_main_panel_width`).
+    /// Reference width mirroring `src/text/pin_chrome/menu.rs::menu_main_panel_width`:
+    /// max `measure_text` label + scaled marker_room + pad + right_room.
     fn measured_width(rows: &[MenuRow], dpi: u32) -> i32 {
         let scale = dpi as f32 / 96.0;
         let surface = DibSurface::create(1, 1).expect("a surface");
@@ -1254,9 +1139,7 @@ fn a_menu_opened_at_the_middle_of_a_card_stays_where_the_click_put_it() {
             + text_paint::scaled(MENU_PANEL_RIGHT_ROOM_PIXELS as i32, scale)
     }
 
-    // The menu is where the click put it: it was not moved to the window's
-    // own edge to make the flyout room, and it keeps the width its own rows
-    // measure to rather than being held at half the window's width.
+    // Menu unmoved at click point, at its measured width (not `width / 2`).
     assert_eq!(
         (placed.menu.panel.left, placed.menu.panel.top),
         point,
@@ -1272,9 +1155,7 @@ fn a_menu_opened_at_the_middle_of_a_card_stays_where_the_click_put_it() {
         "the rows' own width is less than the half the window would hold it to"
     );
 
-    // The flyout is beside it on the side that has the room, at its own
-    // rows' width again rather than half the window's, and it covers none
-    // of the menu.
+    // Flyout left of menu at its own measured width; does not cover the menu.
     assert_eq!(
         placed.popup.panel.right - placed.popup.panel.left,
         measured_width(&flyout_rows, dpi),
@@ -1286,7 +1167,6 @@ fn a_menu_opened_at_the_middle_of_a_card_stays_where_the_click_put_it() {
     );
     assert_eq!(placed.menu.arrow, MenuArrow::Left, "the arrows point at it");
 
-    // Both panels are inside the window they belong to.
     for panel in [placed.menu.panel, placed.popup.panel] {
         assert!(panel.left >= 0, "a panel is off the window's left");
         assert!(panel.right <= width, "a panel is off the window's right");
@@ -1297,20 +1177,18 @@ fn a_menu_opened_at_the_middle_of_a_card_stays_where_the_click_put_it() {
     }
 }
 
-/// A window that leaves no room beside the menu for a panel a hand can read
-/// — narrower than the menu's own panel and the room a flyout is worth
-/// opening in, on either side of it — is the one case the two panels share the
-/// window: the menu at its own left edge and the flyout at its right, each the
-/// half the window leaves, rather than a flyout narrowed to a sliver beside
-/// the menu the click put up.
+/// `src/text/pin_chrome/menu.rs::menu_flyout_tier` split branch: both side rooms
+/// fall below `scaled(MENU_PANEL_MIN_PIXELS)` (64 px at 96 DPI), so the menu panel
+/// becomes `[0, half]` and the flyout `[width - half, width]` with
+/// `half = ((width - gap) / 2).max(8).min(width.max(8))`, arrow `Right`; neither
+/// panel is narrower than the floor.
 #[test]
 fn a_window_that_leaves_no_room_for_a_flyout_splits_the_two_panels() {
     let menu_rows = card_rows();
     let flyout_rows = four_choices();
 
-    // A window narrower than the menu's own panel: the menu is held to the
-    // window's own width, and what it leaves either side of itself is less
-    // than a panel a hand can read.
+    // 160 px window, midpoint click, 96 DPI: placement leaves both side rooms
+    // under the 64 px floor (asserted below), forcing the split branch.
     let (width, height, dpi) = (160i32, 300i32, 96u32);
     let point = (80, 40);
     let gap = 4;
@@ -1332,8 +1210,7 @@ fn a_window_that_leaves_no_room_for_a_flyout_splits_the_two_panels() {
         "the window leaves no side room for a flyout a hand can read"
     );
 
-    // The two panels share the window between them: the menu at its own left
-    // edge, the flyout right of it at its own right edge.
+    // Split: menu `[0, half]`, flyout `[width - half, width]`.
     assert_eq!(
         placed.menu.panel.left, 0,
         "the menu is held at the window's own left edge"
@@ -1349,8 +1226,7 @@ fn a_window_that_leaves_no_room_for_a_flyout_splits_the_two_panels() {
         "the arrows point at it"
     );
 
-    // Both panels are inside the window they belong to, and neither is
-    // narrower than a panel a hand can read.
+    // Both panels inside the window and at least `floor` wide.
     for panel in [placed.menu.panel, placed.popup.panel] {
         assert!(
             panel.left >= 0 && panel.right <= width,
@@ -1363,10 +1239,9 @@ fn a_window_that_leaves_no_room_for_a_flyout_splits_the_two_panels() {
     }
 }
 
-/// A point answers a row only inside the rows: the pad the panel is
-/// drawn with above and below them is no row at all, and neither is
-/// anywhere outside the panel, above it or below it — a press there is
-/// a press outside the menu, which is what closes it.
+/// CONTRACT: `menu_row_at` (`src/text/pin_chrome/menu.rs::menu_row_at`) hits iff
+/// `x in [panel.left, panel.right)` and `y in band.top..band.top + band.height`;
+/// pads above/below the bands and anything outside the panel return `None`.
 #[test]
 fn a_point_is_a_row_only_inside_the_rows() {
     let popup = menu_popup_from_point(a_point(), 400, 300, 96, &three_rows());
@@ -1377,19 +1252,19 @@ fn a_point_is_a_row_only_inside_the_rows() {
     assert_eq!(menu_row_at(&popup, middle_x, row_middle(0)), Some(0));
     assert_eq!(menu_row_at(&popup, middle_x, row_middle(1)), Some(1));
     assert_eq!(menu_row_at(&popup, middle_x, row_middle(2)), Some(2));
-    // The last row's own bottom pixel is still that row.
+    // Last row's bottom pixel (exclusive band end - 1) is still the last row.
     assert_eq!(
         menu_row_at(&popup, middle_x, popup.rows_top + 3 * popup.row_height - 1),
         Some(2)
     );
 
-    // The pad above the rows and the pad below them.
+    // Pads above and below the rows.
     assert_eq!(menu_row_at(&popup, middle_x, popup.rows_top - 1), None);
     assert_eq!(
         menu_row_at(&popup, middle_x, popup.rows_top + 3 * popup.row_height),
         None
     );
-    // Outside the panel's own edges, and above and below the panel.
+    // Outside the panel edges.
     assert_eq!(
         menu_row_at(&popup, popup.panel.left - 1, row_middle(0)),
         None
@@ -1399,18 +1274,16 @@ fn a_point_is_a_row_only_inside_the_rows() {
     assert_eq!(menu_row_at(&popup, middle_x, popup.panel.bottom), None);
 }
 
-/// A row's mark is painted in the room the labels are held away
-/// from, and each kind of mark is its own art there: a check row the
-/// check alone — no box — where the setting is on and nothing at all
-/// where it is off, and a choice of a seek page its disc. The row that
-/// carries no mark carries nothing there at all.
+/// Marker-column art (`src/text/pin_chrome/menu.rs::paint_menu_popup_at`):
+/// `Check(true)` = check arms only (no box), `Check(false)` = nothing, `Bullet` =
+/// radius-2.5 disc, `None` = nothing. Scan window is the marker column
+/// `panel.left + 1 .. panel.left + 22` at 96 DPI (1 px hairline skip .. pad 6 +
+/// marker_room 16), counting pixels that are neither page nor backdrop.
 #[test]
 fn a_check_row_carries_a_check_alone_and_a_choice_its_disc() {
     let (width, height) = (400i32, 300i32);
 
-    // What is behind the menu: a flat colour the theme holds
-    // nothing of, so the panel and what is drawn in it are
-    // told apart from it.
+    // Backdrop: flat colour unlike any theme page/ink, to separate drawn pixels.
     let backdrop = [90u8, 60, 30];
     let mut buffer = vec![0u8; (width * height * 4) as usize];
     for pixel in buffer.as_chunks_mut::<4>().0 {
@@ -1465,15 +1338,12 @@ fn a_check_row_carries_a_check_alone_and_a_choice_its_disc() {
         1.0,
     );
 
-    // The room the marks stand in: the pad the panel holds its
-    // rows in and the column the marks are centred in, inside
-    // the hairline that keeps the panel off what is behind it
-    // and short of the labels it holds.
+    // Marker column x-range: pad 6 + marker_room 16 puts marks in
+    // [panel.left + 6, panel.left + 22); +1 skips the 1 px hairline, +22 stops
+    // at the label start (`label_left`).
     let marks = popup.panel.left + 1..popup.panel.left + 22;
 
-    /// The pixels of a band of the buffer that are neither the
-    /// panel's own page nor what was behind it, which is what
-    /// a mark being drawn means.
+    /// Pixels in the band whose BGRA colour is neither `page` nor `behind`.
     fn ink_of(
         buffer: &[u8],
         width: i32,
@@ -1512,8 +1382,8 @@ fn a_check_row_carries_a_check_alone_and_a_choice_its_disc() {
         )
     };
 
-    // The mark of a row is centred in the room the labels are
-    // held away from, which is where its art is measured from.
+    // Expected mark centre: (panel.left + pad 6 + marker_room / 2 = panel.left + 14,
+    // band mid + 0.5), mirroring paint (`src/text/pin_chrome/menu.rs::paint_menu_popup_at`).
     let centre = |index: usize| {
         (
             popup.panel.left as f32 + 6.0 + 8.0,
@@ -1531,37 +1401,31 @@ fn a_check_row_carries_a_check_alone_and_a_choice_its_disc() {
         })
     };
 
-    // The checked row: a check mark in the room and nothing
-    // around it — the box is gone. Its ink is held near the
-    // mark's own centre, which is what a check alone is rather
-    // than the square that used to be drawn around one.
+    // Check(true): ink within 5 px of centre (two 3 px arms from
+    // `src/text/pin_chrome/menu.rs::paint_menu_check`, 9 px side / 3), no box.
     let checked = row_ink(0);
     assert!(!checked.is_empty(), "a checked row carries its check");
     assert!(
         near_to(&checked, centre(0), 5.0),
         "the check alone stands in the room, with no box around it"
     );
-    // And the check is a check and not a dot: its ink lies on
-    // both sides of the mark's own centre column.
+    // Ink exists left and right of centre x (check, not dot).
     assert!(
         checked.iter().any(|&(x, _)| (x as f32 + 0.5) < centre(0).0)
             && checked.iter().any(|&(x, _)| (x as f32 + 0.5) > centre(0).0),
         "the check reaches across its own middle"
     );
 
-    // The row whose setting is off: nothing at all in the room —
-    // no empty box, no mark.
+    // Check(false): marker column empty.
     assert!(
         row_ink(1).is_empty(),
         "a setting that is off carries nothing at all"
     );
 
-    // The row that carries no mark: nothing at all in the room.
+    // MenuMark::None: marker column empty.
     assert!(row_ink(2).is_empty(), "the Seek row carries no mark");
 
-    // The disc of a choice in force: ink held near the mark's
-    // own centre and nowhere else, which is what a disc is
-    // rather than a box.
+    // Bullet: disc ink within 4 px of centre.
     let bullet = row_ink(3);
     assert!(!bullet.is_empty(), "a choice in force carries its disc");
     assert!(
@@ -1570,9 +1434,9 @@ fn a_check_row_carries_a_check_alone_and_a_choice_its_disc() {
     );
 }
 
-/// A row under the pointer is washed: the band the pointer is on is
-/// painted the theme's own lift, and no other row is — which is what
-/// tells a hand where on the menu it is about to land.
+/// Hover wash: only the hovered non-disabled row's band is filled with
+/// `palette.hover(MENU_ROW_HOVER)` (`src/text/pin_chrome/menu.rs::MENU_ROW_HOVER`,
+/// lift 0.10); every other row stays the page colour (`palette.hover(0.0)`).
 #[test]
 fn the_row_under_the_pointer_is_washed() {
     let (width, height) = (400i32, 300i32);
@@ -1589,8 +1453,7 @@ fn the_row_under_the_pointer_is_washed() {
     };
     let surface = DibSurface::create(width as u32, height as u32).expect("a surface");
 
-    // The row under the pointer is the second one, and the menu is
-    // painted with it asked for.
+    // Hover index 1 (second row).
     let hovered = 1usize;
     let rows = three_rows();
     let popup = menu_popup_from_point(a_point(), width, height, 96, &rows);
@@ -1605,9 +1468,8 @@ fn the_row_under_the_pointer_is_washed() {
         palette.background[0],
     ];
 
-    // A pixel of a row that is the row's own colour and nothing
-    // else: the far pad at the row's own left, left of the marker
-    // column, where no label or mark is drawn.
+    // Sample at (panel.left + 2, band.top + 2): inside the left pad, left of the
+    // marker column (panel.left + 6) and clear of hairline, labels and marks.
     let background_of = |buffer: &[u8], index: usize| {
         let (top, _) = band(index);
         let at = (((top + 2) * width) as usize + (popup.panel.left + 2) as usize) * 4;
@@ -1646,11 +1508,11 @@ fn the_row_under_the_pointer_is_washed() {
     }
 }
 
-/// A door row carries an arrow at its own right, pointing toward the
-/// side the panel it opens sits on: a filled triangle whose ink is on that row
-/// and nowhere else, and whose point is the side the placement chose. Every door
-/// row carries one — a card's menu has two of them — and a row that answers
-/// rather than opening anything carries none, whatever side the tier answered.
+/// Door arrows (`src/text/pin_chrome/menu.rs::paint_menu_popup_at`): every
+/// `MenuMark::Door` row draws a filled triangle at the panel's right when
+/// `MenuPopup::arrow != None`; non-door rows draw none. `two_doors()` has doors at
+/// rows 0 and 2 and the answering check at row 1. `Right` apex = `center_x + half`,
+/// `Left` apex = `center_x - half`.
 #[test]
 fn a_door_row_carries_the_arrow_and_a_row_that_answers_carries_none() {
     let (width, height) = (620i32, 300i32);
@@ -1667,9 +1529,8 @@ fn a_door_row_carries_the_arrow_and_a_row_that_answers_carries_none() {
     };
     let surface = DibSurface::create(width as u32, height as u32).expect("a surface");
 
-    // The same menu painted once with no arrow at all, once with the
-    // arrows pointing right and once pointing left. The ink in the band
-    // at a row's own right is the arrow's.
+    // Paint the same menu with `MenuArrow` None / Right / Left; arrow ink is the
+    // pixel diff against the None paint within the row's right band.
     let rows = two_doors();
     let paint = |arrow: MenuArrow| -> Vec<u8> {
         let mut popup = menu_popup_from_point(a_point(), width, height, 96, &rows);
@@ -1695,19 +1556,16 @@ fn a_door_row_carries_the_arrow_and_a_row_that_answers_carries_none() {
     };
 
     let base = menu_popup_from_point(a_point(), width, height, 96, &rows);
-    // The band at a row's own right that the arrow stands in: from a
-    // little inside the panel's right edge to a little inside it again,
-    // short of the hairline the panel is outlined with.
+    // Scan columns `panel.right - 25 .. panel.right - 3`: covers the arrow
+    // (centre `panel.right - pad - half`, half 3.5 px at 96 DPI) and skips the hairline.
     let columns = base.panel.right - 25..base.panel.right - 3;
 
     let plain = paint(MenuArrow::None);
     let right = paint(MenuArrow::Right);
     let left = paint(MenuArrow::Left);
 
-    // What an arrow adds to a paint, in a row: the pixels of that row's own right band
-    // that the same paint with no arrow at all did not draw. It is the arrow and nothing
-    // else — a row's label is the same either way — which is why a row that carries no
-    // arrow has nothing here whatever side the tier answered.
+    // Arrow ink = pixels in the row's band/columns that differ from the None paint;
+    // labels are identical in both paints, so only arrows contribute.
     let arrow_ink = |buffer: &[u8], index: usize| -> Vec<(i32, i32)> {
         let band = base.bands[index];
         let mut ink = Vec::new();
@@ -1722,8 +1580,7 @@ fn a_door_row_carries_the_arrow_and_a_row_that_answers_carries_none() {
         ink
     };
 
-    // Both doors carry one, whichever way the side they point at is, and the row that
-    // answers between them carries none: there the two paints are the same picture.
+    // Every door row has ink for both Right and Left; the middle answering row has none.
     for pointed in [&right, &left] {
         for door in [0usize, 2] {
             assert!(
@@ -1737,11 +1594,8 @@ fn a_door_row_carries_the_arrow_and_a_row_that_answers_carries_none() {
         );
     }
 
-    // Which way one points: the two are the same triangle turned about
-    // the mark's own middle, so the ink of the left-pointing one is
-    // further right than the right-pointing one's — its point is the
-    // left edge and its base the right for one, and the other way
-    // round for the other.
+    // Direction check: Left's base (cx + half) is on the right and its apex
+    // (cx - half) on the left, so mean x of Left ink > mean x of Right ink.
     let mean =
         |ink: &[(i32, i32)]| ink.iter().map(|&(x, _)| x as f64).sum::<f64>() / ink.len() as f64;
     let right_ink = arrow_ink(&right, 2);
@@ -1752,19 +1606,15 @@ fn a_door_row_carries_the_arrow_and_a_row_that_answers_carries_none() {
     );
 }
 
-/// The flyout's panel is absent while the flyout is down: the
-/// menu paints its own panel alone, so the room the flyout would
-/// open into — the gap right of the main menu's own right edge
-/// and beyond it, over the Seek row's band — holds nothing of the
-/// menu, which is what a panel that is not carried is rather than
-/// one painted empty. The arrow the row carries sits inside the
-/// panel, not out in that room.
+/// Flyout-down paint carries only the main menu panel: the region right of
+/// `panel.right + scaled(MENU_PANEL_GAP_PIXELS)` (4 px at 96 DPI) across the
+/// `Seek` row's band stays equal to the backdrop; the door arrow lives inside the
+/// panel at `panel.right - pad - half`.
 #[test]
 fn the_flyout_s_panel_is_not_painted_while_the_flyout_is_down() {
     let (width, height) = (620i32, 300i32);
 
-    // What is behind the menu: a flat colour the theme holds
-    // nothing of, so anything of the menu is told apart from it.
+    // Backdrop colour unlike any theme ink/page.
     let backdrop = [90u8, 60, 30];
     let palette = ChromePalette {
         background: [30, 34, 42],
@@ -1798,13 +1648,9 @@ fn the_flyout_s_panel_is_not_painted_while_the_flyout_is_down() {
         1.0,
     );
 
-    // The room the flyout would open into while it is down: from
-    // the gap the flyout is held off the menu by — a small gap
-    // right of the main menu's own right edge — to the window's
-    // own right edge, over the Seek row's band, the band the
-    // flyout is top-aligned with when it is up. A window the
-    // flyout fits in, so the room is empty because nothing is
-    // carried into it, not because there is no room for it.
+    // Room the flyout would occupy if up: x in [panel.right + 4, width) over the
+    // Seek row's band (rows_top + 2 * row_height). The 620 px window leaves room,
+    // so emptiness proves nothing was painted there.
     let seek_top = popup.rows_top + 2 * popup.row_height;
     for y in seek_top..seek_top + popup.row_height {
         for x in popup.panel.right + 4..width {
@@ -1818,16 +1664,14 @@ fn the_flyout_s_panel_is_not_painted_while_the_flyout_is_down() {
     }
 }
 
-/// A menu is painted as the theme's own panel over what is behind it:
-/// the page colour, a hairline around it, a shadow under it, and the
-/// rows' labels written in the ink — the same way a tool tip is drawn,
-/// because a menu is the same kind of thing floating over the media.
+/// Panel paint = tooltip chrome (`src/text/pin_chrome/bubble.rs::paint_tooltip`):
+/// black 0.32 shadow offset down, flat `palette.hover(0.0)` opaque page,
+/// `palette.hover(0.15)` 1 px hairline, and row label/mark ink composited over it.
 #[test]
 fn a_menu_is_painted_as_a_panel_of_the_theme_over_what_is_behind_it() {
     let (width, height) = (400i32, 300i32);
 
-    // What is behind the menu: a flat colour the theme holds nothing
-    // of, so the panel and its text are told apart from it.
+    // Backdrop colour unlike any theme ink/page.
     let backdrop = [90u8, 60, 30];
     let mut buffer = vec![0u8; (width * height * 4) as usize];
     for pixel in buffer.as_chunks_mut::<4>().0 {
@@ -1861,11 +1705,8 @@ fn a_menu_is_painted_as_a_panel_of_the_theme_over_what_is_behind_it() {
         1.0,
     );
 
-    // The panel is the theme's own page colour, drawn over what is
-    // behind it: the bottom pad is the page and opaque, not the
-    // backdrop it covers. (The pad rather than the panel's middle,
-    // because the middle is a row's own room, and a label's ink is
-    // allowed to be there.)
+    // Bottom pad pixel (panel.bottom - 2, midpoint x) is opaque page colour: clear
+    // of rows/labels (which occupy the middle) and of the hairline on the edge.
     let pad = (
         popup.panel.bottom - 2,
         (popup.panel.left + popup.panel.right) / 2,
@@ -1882,9 +1723,8 @@ fn a_menu_is_painted_as_a_panel_of_the_theme_over_what_is_behind_it() {
     );
     assert_eq!(buffer[at + 3], 255, "and it is opaque there");
 
-    // Each row's label is written in the ink: somewhere in the row's
-    // own band is a pixel that is neither the page nor what was behind
-    // the panel, which is what a label being drawn means.
+    // Each row band has at least one pixel that is neither page nor backdrop
+    // (label, mark or door arrow ink).
     let page = [
         palette.background[2],
         palette.background[1],
@@ -1906,12 +1746,12 @@ fn a_menu_is_painted_as_a_panel_of_the_theme_over_what_is_behind_it() {
     }
 }
 
-/// **A surface sized to the panel paints the same menu as a surface sized to the whole window.**
-///
-/// The caller that keeps a menu's surface between paints sizes it to the panel the menu is drawn
-/// in rather than to the window it floats over, and the paint moves its labels into the surface's
-/// own coordinates for it (see `paint_menu_popup_at`). The whole-window paint is the reference:
-/// the two buffers agree to the byte.
+/// INVARIANT: `src/text/pin_chrome/menu.rs::paint_menu_popup_at` with a panel-sized
+/// `DibSurface` and `surface_origin = (panel.left, panel.top)` yields byte-identical
+/// output to whole-window `paint_menu_popup`.
+/// `src/ui/preview_window/pin_bubble.rs::render_pin_bubble` keeps a panel-sized
+/// surface between paints; the paint translates label boxes by `-surface_origin` and
+/// `composite_text_into` clips against the surface rect.
 #[test]
 fn a_panel_sized_surface_paints_the_same_menu_as_a_whole_window_one() {
     let (width, height) = (320i32, 240i32);

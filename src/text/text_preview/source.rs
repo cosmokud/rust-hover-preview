@@ -1,12 +1,10 @@
-//! A file as text: reading it, decoding it, and the two formats that are markup
-//! rather than text — an RTF's stripped text and ANSI color escapes.
+//! Source-file text loading for the text preview: bounded read, encoding detection/decode, tab
+//! expansion, plus the two markup reducers — `strip_rtf` and ANSI SGR (`push_ansi_spans`).
 //!
-//! The decode is what keeps a renamed archive or executable out of the renderer:
-//! bytes that are not text at all are reported as not text, which is a different
-//! answer from a file that decodes to nothing.
-//!
-//! Tabs are expanded here, before anything else looks at the text, so the
-//! highlighter, the Markdown parser and the layout all see the same columns.
+//! CONTRACT: `read_source` returns `None` for non-text bytes (renamed archive/executable) and
+//! `Some` with an empty `text` for an empty file. Decode order: BOM (UTF-8 / UTF-16 LE / BE),
+//! NUL-probe UTF-16, UTF-8, truncated UTF-8 retry, no-NUL UTF-16 (non-ANSI extensions only),
+//! mostly-control refusal, then legacy code page (`LegacyEncoding`).
 
 use super::document::{extension_of, wants_ansi, Span};
 use crate::text::text_paint::{blend, readable, rgb, TextStyle};
@@ -15,17 +13,21 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-/// Bytes read from the file. A preview shows one screenful, and this bounds the
-/// work a hover can trigger on a file that happens to be enormous.
+/// Byte cap on a source read. UNIT: 2 MiB; `read_source` reads `READ_LIMIT_BYTES + 1` to detect
+/// truncation (sets `SourceText::truncated`), then truncates the buffer before decode.
 const READ_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
 const TAB_WIDTH: usize = 4;
-/// A decoded file with its tabs already expanded. Lines are located by offset in
-/// `text` rather than copied out of it.
+/// A decoded file with tabs expanded and `\r` stripped: `text` plus whether the read hit
+/// `READ_LIMIT_BYTES`. Consumers index lines by offset in `text` (`document.rs::line_starts`)
+/// rather than copying them out.
 pub(super) struct SourceText {
     pub(super) text: String,
     pub(super) truncated: bool,
 }
 
+/// Read `path` up to `READ_LIMIT_BYTES`, decode with the extension's legacy encoding
+/// (`legacy_encoding`), expand tabs and strip `\r`. `None` if open/read fails or bytes are not
+/// text (`decode_text`).
 pub(super) fn read_source(path: &Path) -> Option<SourceText> {
     let file = File::open(path).ok()?;
     let mut bytes = Vec::new();
@@ -41,9 +43,9 @@ pub(super) fn read_source(path: &Path) -> Option<SourceText> {
     Some(SourceText { text, truncated })
 }
 
-/// The single-byte encoding a file without a byte order mark is assumed to use.
-/// Scene NFO art predates code pages being a settled thing, so those files get
-/// the table they were drawn in.
+/// Legacy single-byte fallback for files with no BOM and no valid UTF-8/UTF-16 reading.
+/// `Cp437` for ANSI-art extensions (`document.rs::wants_ansi`: `nfo`/`ans`/`asc`/`diz`), else
+/// `Windows1252`.
 #[derive(Clone, Copy)]
 enum LegacyEncoding {
     Windows1252,
@@ -58,9 +60,11 @@ fn legacy_encoding(extension: &str) -> LegacyEncoding {
     }
 }
 
-/// Decode a text file: byte order marks first, then UTF-16's own two shapes, then
-/// UTF-8, then the legacy code page. `None` means the bytes are not text at all,
-/// which is how a renamed archive or executable stays out of the renderer.
+/// Decode raw file bytes to text. ORDER: empty -> `Some("")`; UTF-8 BOM (lossy); UTF-16 BOM
+/// LE/BE; NUL probe in the first 8192 bytes -> `decode_utf16_without_mark`; valid UTF-8 unless
+/// mostly control or `Cp437`; if truncated, UTF-8 retry minus 4 bytes; non-`Cp437` UTF-16 without
+/// mark retry; mostly-control UTF-8 -> `None`; else `decode_legacy`.
+/// `None` means the bytes are not text (renamed archive/executable stays out of the renderer).
 fn decode_text(bytes: &[u8], legacy: LegacyEncoding, truncated: bool) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());
@@ -74,27 +78,25 @@ fn decode_text(bytes: &[u8], legacy: LegacyEncoding, truncated: bool) -> Option<
         return Some(decode_utf16(&bytes[2..], bytes[0] == 0xFE));
     }
 
-    // NUL bytes are checked before the UTF-8 decode, because they are valid
-    // UTF-8: a UTF-16 file without a mark and a renamed executable both read as
-    // UTF-8 text holding NULs, and neither is a page to show.
+    // NULs are checked before UTF-8 because NUL is valid UTF-8: a BOM-less UTF-16 file and a
+    // renamed executable both decode as UTF-8 text holding NULs, neither a page to show.
+    // UNIT: probe is the first 8192 bytes only.
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return decode_utf16_without_mark(bytes);
     }
 
     if let Ok(text) = std::str::from_utf8(bytes) {
-        // Valid UTF-8 is not the same as a page: bytes that decode into mostly control characters are
-        // a binary file that happened to pass. ANSI-art extensions are exempt, since their own escapes
-        // are control characters — and so is a page that is not UTF-8 at all, which is asked below
-        // before this answer is taken as a refusal (a UTF-16 page whose low bytes are control
-        // characters decodes as UTF-8 holding them, which is not a page either way).
+        // Valid UTF-8 is not a page: mostly-control decode is a binary that happened to pass.
+        // Exempt: `Cp437` (ANSI art's own escapes are controls) and BOM-less UTF-16 that decodes
+        // here as UTF-8 holding control chars — falls through to the UTF-16 retry below, then to
+        // the mostly-control refusal.
         if matches!(legacy, LegacyEncoding::Cp437) || !is_mostly_control(text) {
             return Some(text.to_string());
         }
     }
 
-    // The byte cap can land inside a multi-byte character. Dropping the few
-    // bytes a split character occupies keeps a long UTF-8 file from being
-    // mistaken for a legacy-encoded one.
+    // The byte cap can split a multi-byte UTF-8 char; dropping the last 4 bytes (max UTF-8 char
+    // length) lands on a boundary so a long UTF-8 file is not mistaken for legacy-encoded.
     if truncated {
         let head = &bytes[..bytes.len().saturating_sub(4)];
         if let Ok(text) = std::str::from_utf8(head) {
@@ -102,16 +104,17 @@ fn decode_text(bytes: &[u8], legacy: LegacyEncoding, truncated: bool) -> Option<
         }
     }
 
-    // **A page of Chinese, Japanese or Korean with no ASCII in it has no NUL byte either**, so the
-    // NUL check above let it through to here. It is not UTF-8 and it is not the code page: it is a
-    // UTF-16 file whose every character is above U+00FF.
+    // Reached when the UTF-8 branch refused (invalid UTF-8 or mostly control), the truncated retry
+    // did not return, and the extension is not ANSI art: retry as BOM-less UTF-16
+    // (`decode_utf16_without_mark`), which catches East Asian UTF-16 pages with no ASCII (and
+    // therefore no NUL byte) and no BOM.
     if !matches!(legacy, LegacyEncoding::Cp437) {
         if let Some(text) = decode_utf16_without_mark(bytes) {
             return Some(text);
         }
     }
 
-    // The bytes that decoded as mostly control characters decode as nothing else either: a binary.
+    // Valid UTF-8 that is mostly control characters, and nothing decoded as UTF-16: binary.
     if let Ok(text) = std::str::from_utf8(bytes) {
         if is_mostly_control(text) {
             return None;
@@ -121,9 +124,9 @@ fn decode_text(bytes: &[u8], legacy: LegacyEncoding, truncated: bool) -> Option<
     Some(decode_legacy(bytes, legacy))
 }
 
-/// Whether a decoded page is mostly characters no page would show. Text that is
-/// mostly control characters did not come from a text file, whatever its bytes
-/// happened to decode as.
+/// Whether more than 10% of the first 8192 chars are control characters other than `\t`/`\n`/`\r`
+/// (`controls * 10 > probe.len()`); empty probe is not mostly control. Used to reject binaries
+/// that decode as valid UTF-8.
 fn is_mostly_control(text: &str) -> bool {
     let probe: Vec<char> = text.chars().take(8192).collect();
     if probe.is_empty() {
@@ -155,22 +158,16 @@ fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// UTF-16 with no byte order mark, read from what the bytes themselves say.
+/// BOM-less UTF-16 detection and decode from NUL placement. CONTRACT: `None` unless
+/// `bytes.len()` is even and the even-truncated first-8192-byte probe is >= 4 bytes.
 ///
-/// **Two shapes reach here, and they are told apart by the NUL bytes.** A NUL is the high half of
-/// an ASCII character, so a UTF-16 file of mixed text carries a NUL beside every ASCII one, all on
-/// the same side of the pairs — that side is the byte order, and text the other way round is
-/// unreadable. NULs on *both* sides are a binary that happens to have zeroes in it.
+/// - NULs present: a UTF-16 ASCII char has its high zero byte on one side of every pair; that side
+///   gives the endianness (`zeros_even > zeros_odd` -> big-endian). If more than 20% of NULs are
+///   on the minority side (`min * 5 > zeros`), binary -> `None`. Decoded text must pass `is_a_page`.
+/// - No NULs: no ASCII anywhere -> assume little-endian, decode and require `reads_as_east_asian`
+///   (rejects GBK/Shift-JIS bytes reinterpreted as UTF-16).
 ///
-/// A file with no NUL at all is a file with no ASCII at all, which only an East Asian page is
-/// written like: the whole of it is CJK, kana, hangul, bopomofo or their punctuation. Such a file
-/// is read little-endian, because that is the order Windows and every tool that writes `Unicode`
-/// writes — and the reading has to be a page of one East Asian region, which is what keeps a GBK or
-/// Shift-JIS page read as UTF-16 out of the renderer (those come out as a scatter of Hangul and
-/// private-use code points, never as a page).
-///
-/// The decoded page is checked before it is trusted, so bytes that merely happen to look like
-/// UTF-16 are still reported as the binary they are.
+/// The page checks keep bytes that merely look like UTF-16 out (`is_a_page` / `reads_as_east_asian`).
 fn decode_utf16_without_mark(bytes: &[u8]) -> Option<String> {
     let probe = &bytes[..bytes.len().min(8192) / 2 * 2];
     if probe.len() < 4 || !bytes.len().is_multiple_of(2) {
@@ -191,7 +188,7 @@ fn decode_utf16_without_mark(bytes: &[u8]) -> Option<String> {
 
     let zeros = zeros_even + zeros_odd;
     if zeros > 0 {
-        // A NUL on both sides of the pairs is not a 16-bit encoding of text.
+        // More than 20% of NULs on the minority side (`min * 5 > zeros`): not UTF-16 text.
         if zeros_even.min(zeros_odd) * 5 > zeros {
             return None;
         }
@@ -201,16 +198,16 @@ fn decode_utf16_without_mark(bytes: &[u8]) -> Option<String> {
         return is_a_page(&text).then_some(text);
     }
 
-    // No NUL anywhere: no ASCII anywhere. East Asian text, and little-endian.
+    // No NUL anywhere: no ASCII anywhere. Assume East Asian text, little-endian; the decode must
+    // pass `reads_as_east_asian`.
     let text = decode_utf16(bytes, false);
     reads_as_east_asian(&text).then_some(text)
 }
 
-/// Whether a decoded page is one a page can be made of: no control characters but the breaks and the
-/// tabs, no private-use code points, no unpaired surrogates, nothing that decoded to nothing.
-///
-/// A `char` in Rust is never a surrogate, so what `from_utf16_lossy` made of a broken pair is the
-/// replacement character — which is the one this refuses.
+/// Whether decoded UTF-16 is a plausible text page: at least 2 chars and none in the reject set
+/// (`0x00..=0x08`, `0x0B`, `0x0C`, `0x0E..=0x1F`, `0x7F..=0x9F`, private use `0xE000..=0xF8FF`,
+/// `0xFFFD..=0xFFFF`). Unpaired surrogates become U+FFFD via `from_utf16_lossy` and are rejected.
+/// Allowed controls: `\t` (0x09), `\n` (0x0A), `\r` (0x0D).
 fn is_a_page(text: &str) -> bool {
     if text.chars().count() < 2 {
         return false;
@@ -226,12 +223,10 @@ fn is_a_page(text: &str) -> bool {
     })
 }
 
-/// Whether every character of a decoded page is one an East Asian page is written in — and there
-/// are enough of them for it to be a page rather than a coincidence of two byte pairs.
-///
-/// The regions are the ones a page of Chinese, Japanese or Korean is drawn from: the CJK radicals,
-/// kana, hangul, bopomofo and unified ideographs, the compatibility and fullwidth forms, and the
-/// punctuation and spaces that go between them.
+/// Whether decoded text reads as an East Asian page: `\t`/`\n`/`\r` skipped; every other char in
+/// `EAST_ASIAN` ranges or `0x2000..=0x206F` (general punctuation); at least 6 chars and at least 4
+/// distinct. Covers CJK radicals, kana, hangul, bopomofo, ideographs, compat/fullwidth/halfwidth
+/// forms.
 fn reads_as_east_asian(text: &str) -> bool {
     const EAST_ASIAN: [(u32, u32); 11] = [
         (0x2E80, 0x303F), // CJK radicals, Kangxi, CJK symbols and punctuation
@@ -254,7 +249,8 @@ fn reads_as_east_asian(text: &str) -> bool {
             continue;
         }
         let point = character as u32;
-        // The general punctuation a Chinese page is written with, and the ideographic space.
+        // `0x2000..=0x206F` general punctuation is also accepted (ideographic space U+3000 is in
+        // the `0x2E80..=0x303F` range above).
         let east_asian = EAST_ASIAN
             .iter()
             .any(|(low, high)| (*low..=*high).contains(&point))
@@ -266,12 +262,12 @@ fn reads_as_east_asian(text: &str) -> bool {
         distinct.insert(character);
     }
 
-    // Six characters at the least: two byte pairs are a code point, not a page.
+    // Thresholds: at least 6 chars and 4 distinct (a couple of byte pairs is coincidence, not a page).
     characters >= 6 && distinct.len() >= 4
 }
 
-/// Windows-1252 agrees with Latin-1 outside `0x80..=0x9F`, where it borrows
-/// punctuation from its own table. CP437 is a different table over `0x80..=0xFF`.
+/// Decode bytes with `encoding`: Windows-1252 equals Latin-1 outside `0x80..=0x9F` (own table
+/// there), CP437 uses its own table for `0x80..=0xFF`; both map `0x00..=0x7F` as ASCII.
 fn decode_legacy(bytes: &[u8], encoding: LegacyEncoding) -> String {
     bytes
         .iter()
@@ -282,6 +278,8 @@ fn decode_legacy(bytes: &[u8], encoding: LegacyEncoding) -> String {
         .collect()
 }
 
+/// Windows-1252 char for `byte`: ASCII `0x00..=0x7F`, `HIGH[byte - 0x80]` for `0x80..=0x9F`
+/// (undefined bytes 0x81/0x8D/0x8F/0x90/0x9D map to U+FFFD), Latin-1 `0xA0..=0xFF`.
 fn cp1252_char(byte: u8) -> char {
     const HIGH: [char; 32] = [
         '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
@@ -298,7 +296,8 @@ fn cp1252_char(byte: u8) -> char {
     }
 }
 
-/// CP437's upper half, in code point order from `0x80`.
+/// CP437 char for `byte`: ASCII `0x00..=0x7F`, else `HIGH[byte - 0x80]` (table covers
+/// `0x80..=0xFF` in byte order; 0xFF is NBSP).
 fn cp437_char(byte: u8) -> char {
     const HIGH: [char; 128] = [
         'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ',
@@ -317,10 +316,10 @@ fn cp437_char(byte: u8) -> char {
     }
 }
 
-/// Tabs are replaced with spaces before anything else looks at the text, so the
-/// highlighter, the Markdown parser and the layout all see the same columns, and
-/// no tab character ever reaches GDI's own tab stops. Carriage returns go with
-/// them, which is what makes Windows and Unix line endings read the same.
+/// Expand raw-source `\t` to 4-column tab stops (`TAB_WIDTH`), counting chars in `column`; `\n`
+/// resets the column, every `\r` is dropped so CRLF and LF read identically.
+/// Consumers (highlighter, Markdown parser, layout) then see identical columns.
+/// GOTCHA: `strip_rtf` runs later and emits `\t` for `\tab`/`\cell`, so RTF text can still hold tabs.
 fn expand_tabs(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut column = 0usize;
@@ -351,8 +350,9 @@ fn expand_tabs(text: &str) -> String {
 
 // ----------------------------------------------------------------------- RTF
 
-/// Destinations whose contents are not document text: font, color and style
-/// tables, embedded pictures, field instructions and headers.
+/// RTF destination control words whose groups are skipped whole (`ignoring = Some(depth)` until
+/// the group closes): font/file/color/style/list/rev/rsid tables, `generator`, `info`, `pict`,
+/// `object`, `themedata`, `datastore`, `fldinst`, headers/footers/footnotes, `xmlnstbl`.
 const RTF_IGNORED_DESTINATIONS: &[&str] = &[
     "fonttbl",
     "filetbl",
@@ -381,13 +381,13 @@ const RTF_IGNORED_DESTINATIONS: &[&str] = &[
     "xmlnstbl",
 ];
 
-/// Reduce RTF to the text it carries.
-///
-/// Word writes its tables ahead of the body, and those groups are skipped whole;
-/// what is left is the document with its paragraphs, tabs, escaped bytes and
-/// `\uN` sequences resolved. This is the text-stripping half of RTF and
-/// deliberately not a layout engine: the preview shows the file's text, without
-/// its formatting.
+/// Reduce RTF to the lines of text it carries (text-stripping only, no layout).
+/// CONTRACT: `\par`/`\line`/`\sect`/`\row` end a line; `\tab`/`\cell` push `\t`; `\\`/`\{`/`\}`
+/// are literals; `\'hh` decodes as Windows-1252 (`cp1252_char`); `\*` and `RTF_IGNORED_DESTINATIONS`
+/// skip their group; `\ucN` sets fallback count (default 1) and `\uN` resolves negative values
+/// (`+ 65536`) then skips that many fallback chars (`skip_rtf_character`); `bullet`/`emdash`/
+/// `endash`/quote words map to typographic chars. Source `\r`/`\n` are ignored; lines are
+/// right-trimmed; trailing partial line is pushed only if non-blank.
 pub(super) fn strip_rtf(source: &str) -> Vec<String> {
     let characters: Vec<char> = source.chars().collect();
     let mut lines: Vec<String> = Vec::new();
@@ -479,8 +479,8 @@ pub(super) fn strip_rtf(source: &str) -> Vec<String> {
                                     }
                                 }
                             }
-                            // The escape is followed by `unicode_skip` fallback
-                            // characters, which the document does not need.
+                            // The escape is followed by `unicode_skip` fallback chars (default 1, set
+                            // by `\ucN`), which the document does not need.
                             for _ in 0..unicode_skip {
                                 skip_rtf_character(&characters, &mut index);
                             }
@@ -534,8 +534,9 @@ pub(super) fn strip_rtf(source: &str) -> Vec<String> {
         .collect()
 }
 
-/// Consume one character of RTF source, whether it is plain text or an escape,
-/// which is how `\uN`'s fallback characters are counted.
+/// Advance `index` past one RTF fallback unit: one char for plain text, `\'hh` (backslash + quote +
+/// 2 hex), or a whole control word (until whitespace, trailing space left for the main loop).
+/// Used to skip `\uN`'s `unicode_skip` fallback characters.
 fn skip_rtf_character(characters: &[char], index: &mut usize) {
     if *index >= characters.len() {
         return;
@@ -564,8 +565,10 @@ pub(super) struct AnsiPalette {
     background: [[u8; 3]; 16],
 }
 
-/// The console palette, pulled toward the page's own contrast: an NFO's colors
-/// assume a black console, so on a light page its dark colors would disappear.
+/// Build the 16-colour console palette against `theme`: `foreground[i] = readable(BASE[i], page)`
+/// (pulled from the page's own luminance), `background[i] = blend(page, BASE[i], 0.25)` (tinted
+/// over the page). CONTRACT: index 0 foreground is always `theme.foreground`, so console black
+/// stays visible on either theme.
 impl AnsiPalette {
     const BASE: [[u8; 3]; 16] = [
         [12, 12, 12],
@@ -608,6 +611,10 @@ impl AnsiPalette {
     }
 }
 
+/// Split one NFO line into `Span`s on SGR escapes (`ESC [ <digits/;> m`), carrying `style` across
+/// spans and flushing pending text before each `apply_sgr`. Non-`m` CSI terminators are consumed
+/// without flushing or style change; a bare ESC not followed by `[` is dropped; an unterminated
+/// CSI at end of line is discarded (pending text before it is still pushed).
 pub(super) fn push_ansi_spans(
     spans: &mut Vec<Span>,
     line: &str,
@@ -650,7 +657,7 @@ pub(super) fn push_ansi_spans(
             }
             apply_sgr(&mut style, &parameters, base, palette);
         } else if terminator.is_none() {
-            // A truncated sequence: the rest of the line is text.
+            // Unterminated CSI at end of line: drop the sequence; pending text is flushed below.
             break;
         }
     }
@@ -663,6 +670,10 @@ pub(super) fn push_ansi_spans(
     }
 }
 
+/// Apply SGR codes to `style`. Empty `parameters` = reset (`0`); unparsable values = `0`.
+/// Supported: `0` reset foreground/background/bold/underline to `base`; `1`/`22` bold; `4`/`24`
+/// underline; `7` reverse (swap foreground/background); `30..=37`/`90..=97` foreground,
+/// `39` base foreground; `40..=47`/`100..=107` background, `49` none; others ignored.
 fn apply_sgr(style: &mut TextStyle, parameters: &str, base: TextStyle, palette: &AnsiPalette) {
     let values: Vec<u32> = if parameters.is_empty() {
         vec![0]
