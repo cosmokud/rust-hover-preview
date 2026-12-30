@@ -1,23 +1,22 @@
-//! Everything the app reads its settings out of, reached from every reader and engine as
-//! `config::config`.
+//! Configuration facade: everything the app reads settings from, reached as `config::config`.
 //!
-//! The path is the one this app has always named this module by — renaming it would touch a
-//! hundred import sites to answer a lint about the name itself — so it stays, and what changed
-//! is what is behind it. The six modules below are the pieces the configuration is made of,
-//! and this one is the whole of it as far as anything outside can tell: every name a reader,
-//! an engine or a tray row uses is re-exported here, and none of them can tell which file it
-//! came from.
+//! WHY the doubled path: `src/config.rs` declares
+//! `#[allow(clippy::module_inception)] pub(crate) mod config;`; renaming it would churn every
+//! import site for a lint about the name.
 //!
-//! - [`defaults`] — what every setting starts at, and the reduction a hand-edited file is read
-//!   through: a bound, a default, a clamp.
-//! - [`setting_types`] — the shapes a setting's value can take, and the word each is written as.
-//! - [`app_config`] — the configuration itself: [`AppConfig`], its fields, and the values a
-//!   fresh one starts at.
-//! - [`engines_in_effect`] — the video and Office engines the file on screen was built under,
-//!   read where a preview begins and kept for the whole of it.
-//! - [`settings_io`] — the file: where it is, how it is read, and how it is written.
-//! - [`ini_mapping`] — the file's shape, field by field: what is written, whether the file says
-//!   what the app is using, and the read that puts one into the other.
+//! The modules below are the implementation; readers, engines and tray rows import their names
+//! from here (re-exported below) and need not know which file defines them:
+//!
+//! - [`app_config`] — [`AppConfig`], its fields, and `Default` values.
+//! - [`custom_presets`] — custom preview presets: launch-argument parsing/validation and
+//!   program/path sanitizing.
+//! - [`defaults`] — setting defaults, bounds, sanitizers, and cache/decode-budget helpers.
+//! - [`engines_in_effect`] — latched video/Office engine choices for the current preview.
+//! - [`ini_mapping`] — INI mapping: `to_ini` writer, `differs` comparison, `apply_ini` reader.
+//! - [`migrate`] — `config_version`/`min_reader` stamps and migration steps.
+//! - [`setting_types`] — setting value enums/types, INI spellings, background sanitizers.
+//! - [`settings_io`] — `config.ini` path/read/write, heading order, reset markers, test folder
+//!   guard.
 
 mod app_config;
 mod custom_presets;
@@ -45,10 +44,9 @@ pub use engines_in_effect::{
 #[cfg(test)]
 pub(crate) use ini_mapping::KEYS_NOTHING_READS;
 
-// Every name below is part of the path the app has always reached this module by, whether
-// a reader, an engine or a tray row uses it today or not. A `pub use` in a binary crate's
-// private module is a re-export the lint would call unused the moment nothing happens to
-// call it, which says more about today's callers than about the module's shape.
+// Keep the full historical re-export surface of `defaults` (used or not). `allow(unused_imports)`
+// is needed because in a binary crate a re-export with no current caller trips the unused lint;
+// that reflects today's callers, not whether the name belongs in the facade.
 #[allow(unused_imports)]
 pub use defaults::{
     animated_webp_budget_bytes, decode_budget_bytes, engine_give_up, frame_bytes_within_budget,
@@ -127,9 +125,9 @@ pub use setting_types::{
     DEFAULT_VECTOR_SCALE, DEFAULT_VIDEO_LOOP, DEFAULT_VIDEO_SCALE, DEFAULT_ZOOM_BACKGROUND,
 };
 
-// The names below are this module's own rather than the app's: the section name the file is
-// read under, the shape it is written in, and the handful of things the tests reach through
-// `use super::*` rather than naming out of it.
+// Test-only imports hoisted into this module so `mod tests` and its submodules get them through
+// `use super::*`: `lists`, `Curve`, `Ini`, `CONFIG_SECTION` (`"settings"`), the `settings_io`
+// helpers and `SETTING_GROUPS`, `fs`, `Duration`.
 #[cfg(test)]
 use crate::formats::lists;
 #[cfg(test)]
@@ -145,9 +143,9 @@ use std::fs;
 #[cfg(test)]
 use std::time::Duration;
 
-// The folder of a test's own, reached from the tests that have the app read or write its
-// configuration — the preview window's own beside this module's — so that the machine's own
-// `config.ini`, the one a run of the app watches, is a file no test ever touches.
+// Test-only guard from `settings_io`: points `AppConfig::config_path` at a per-test temp folder
+// (also used by preview-window and tray tests), so no test reads or writes the machine's watched
+// `config.ini`.
 #[cfg(test)]
 pub(crate) use settings_io::ConfigFolderOfItsOwn;
 

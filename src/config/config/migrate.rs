@@ -1,90 +1,79 @@
-//! `config.ini` across builds: which shape a file is in, and what it takes to read one that is
-//! older than this build — and, the other way round, what a build older than the file must not do.
+//! `config.ini` versioning and migration across builds: file shape (`config_version`), downgrade
+//! guard (`min_reader`), and the steps [`apply_pending`] runs.
 //!
-//! Two numbers are written into the settings section, and they answer different questions.
+//! `config_version`: shape of the file, not app version. This build writes [`CURRENT_VERSION`]; a
+//! file with a lower value runs every `Step` in [`STEPS`] whose `from >= stated.version`. Missing
+//! or unparseable reads as [`BASE_VERSION`]. A value above [`CURRENT_VERSION`] returns
+//! [`Ahead::NewerThanThisBuild`] without touching `ini`; `AppConfig::load` and
+//! `AppConfig::reload_from_disk` still read that file's settings, and on the `Ahead` path use
+//! [`Stated::is_ahead_of_this_build`] to suppress repairs and writes.
 //!
-//! **`config_version`** is the shape the file is in — the shape, not the app. A build writes the
-//! number this build is at, and a file carrying a smaller one is read through every step that
-//! stands above it (see [`apply_pending`]). A file that carries none is at [`BASE_VERSION`], which
-//! is what every file written before this question existed is at.
+//! `min_reader`: oldest build permitted to write the file. [`Stated::is_ahead_of_this_build`] is
+//! `min_reader > SELF_MIN_READER` (missing or unparseable reads as [`SELF_MIN_READER`], so legacy
+//! files stay writable). `settings_io::file_is_ahead_of_us` re-reads the on-disk file and is the
+//! guard `AppConfig::save` consults before writing; `AppConfig::load` / `reload_from_disk` also
+//! check `is_ahead_of_this_build` on the `Ahead` path.
 //!
-//! **`min_reader`** is the oldest build that can read the file without losing something of it.
-//! A build that writes a value, or a key, that a build before it would drop or break raises it, and
-//! every build after it answers the raise by reading that file and never writing it — that is
-//! [`Stated::is_ahead_of_this_build`], asked by [`AppConfig::save`].
+//! WHY the `min_reader` guard: a build that cannot name a later build's key would read it, drop it,
+//! and overwrite the file with its own default (for example a later multi-key `pin_key`). The guard
+//! cannot be retrofitted to builds already shipped, so it protects files written by builds that
+//! carry it.
 //!
-//! The second one is the half that cannot be shipped later. A build already in the field cannot be
-//! taught to keep its hands off a file it does not understand, so the guard is written for the
-//! builds after it: each one carrying it protects every file written from then on, and it is what
-//! makes a downgrade an inconvenience rather than a loss. Without it an older build reads
-//! `pin_key=mouse3,space`, cannot name it, writes its own single-key default over it, and the
-//! binding is gone with nothing in the file and nothing on the screen saying why.
-//!
-//! Neither number is a schema. The shape a file is held to is the table
-//! [`SETTING_GROUPS`](super::settings_io::SETTING_GROUPS) names, and what a step does is the step.
+//! Neither number is a key schema: the keys written are the table
+//! [`SETTING_GROUPS`](super::settings_io::SETTING_GROUPS), and each step defines its own key/value
+//! changes.
 
 use configparser::ini::Ini;
 
 use super::defaults::CONFIG_SECTION;
 
-/// The shape every file written before `config_version` existed is in, and the one a file with no
-/// `config_version` of its own is read as.
-///
-/// Absent is the oldest shape rather than the newest, for two reasons: a file that never carried
-/// the number is one an older build wrote, and a file from a build *newer* than this is the case
-/// that has to be refused rather than guessed at (see [`apply_pending`]).
+/// Shape of every file written before `config_version` existed; also the fallback when
+/// `config_version` is missing or unparseable ([`Stated::of`]).
+/// WHY oldest: an unstamped file came from an older build, so absent must not be read as a shape
+/// this build has no steps for. A newer build always writes its higher explicit stamp, which
+/// [`apply_pending`] reports as [`Ahead::NewerThanThisBuild`].
 pub(crate) const BASE_VERSION: u32 = 1;
 
-/// The shape this build writes, and the number a file is stamped with once it has been read
-/// through every step standing above it.
-///
-/// Raising it is one commit that adds one step to [`STEPS`] and nothing else: a number with no
-/// step behind it reads a file as older than it is, and a step with no number is a step that never
-/// runs.
+/// Shape this build writes and stamps after migration.
+/// INVARIANT: [`STEPS`] covers contiguous `from`/`to` pairs from [`MIN_SUPPORTED_VERSION`] up to
+/// this value, with `STEPS.last().to == CURRENT_VERSION`; raising this without adding a matching
+/// top step silently skips that migration for files at the previous version (no step matches
+/// them) and `stamp_numbers` stamps them as current anyway.
 pub(crate) const CURRENT_VERSION: u32 = 3;
 
-/// The oldest file shape this build still carries steps for.
-///
-/// A file below this number is brought up to this number rather than to [`CURRENT_VERSION`], and it
-/// is brought up by being given the recommended settings whole rather than one key of them at a
-/// time (see [`apply_pending`]) — the keys the steps under the cut name are not the keys a file
-/// that old holds, so there is nothing under the cut still worth running.
-///
-/// What is behind the number is the decision that this app no longer supports files older than a
-/// particular release, and its cost is paid in `CHANGELOG.md`: the settings of such a file become
-/// the recommended ones. It moves on purpose and never on its own, and it is the only thing that
-/// ever deletes a step — an app that never raises it keeps every step it ever wrote.
+/// Cut-off shape: a file with `config_version` below this value takes the whole-file branch in
+/// [`apply_pending`] — `Applied::whole_file = true`, both numbers stamped, no `Step` run.
+/// Equals [`BASE_VERSION`] (1), so only an explicit `config_version=0` takes it; a missing version
+/// reads as 1 and runs [`STEPS`].
+/// GOTCHA: `whole_file` currently only selects the `Applied::says_itself` message and marks the
+/// file touched; `AppConfig::load` does not replace the file's settings with recommended ones, it
+/// still applies the file through `apply_ini`.
+/// WHY fixed cut-off: bumping it deliberately drops ancient shapes (cost noted in `CHANGELOG.md`)
+/// and is the only way old steps stop being reached, since this branch returns before [`STEPS`].
 pub(crate) const MIN_SUPPORTED_VERSION: u32 = BASE_VERSION;
 
-/// The oldest build that can read a file this build writes.
-///
-/// Raised by the first build that writes a key or a value a build before it would break on — and
-/// that is the build which carries this guard, from [`BASE_VERSION`] up. From it onward nothing
-/// this app writes is destroyed by anything older than it.
-///
-/// One number for the whole file rather than one per key. The cost is that a build old enough to
-/// lose one setting is treated as old enough to lose them all, which is the honest reading: a build
-/// that drops a key of a file it does not understand is not one to trust with the rest of it. What
-/// it buys is one number to keep and one line to write, with nothing to hold in step with every
-/// release — and the per-key question is [`Superseded`]'s, which is a different one.
+/// Oldest reader build allowed to write the files this build writes; stamped into `min_reader`.
+/// A file with `min_reader > SELF_MIN_READER` is ahead of this build
+/// ([`Stated::is_ahead_of_this_build`]): readable, never written.
+/// One file-wide number, not per-key: a build old enough to lose one setting is treated as old
+/// enough to lose them all; no per-key tracking exists. Raise this when this build writes a key or
+/// value that earlier builds would drop or corrupt.
 pub(crate) const SELF_MIN_READER: u32 = 3;
 
-/// What a file's own numbers say, read out of the settings section before anything else is.
+/// The file's own stamps (`config_version`, `min_reader`), read from the settings section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stated {
-    /// The shape the file says it is in, and the one it is read through the steps from.
+    /// Shape the file states; [`apply_pending`] selects steps with `from >= version`.
     pub(crate) version: u32,
-    /// The oldest build the file says may write it.
+    /// Oldest build the file states may write it; compared to [`SELF_MIN_READER`].
     pub(crate) min_reader: u32,
 }
 
 impl Stated {
-    /// The numbers a file states, or the ones a file stating neither is read as.
-    ///
-    /// A file holding no `config_version` is at [`BASE_VERSION`] and one holding no `min_reader` is
-    /// at [`SELF_MIN_READER`], which is what every file written before either key existed carries
-    /// by being silent. A number the file holds that this app cannot read is read as the oldest
-    /// shape: a file whose number is unreadable is a file no build wrote.
+    /// Read both stamps from the settings section; missing or unparseable values fall back:
+    /// `config_version` -> [`BASE_VERSION`], `min_reader` -> [`SELF_MIN_READER`] (so a malformed
+    /// `min_reader` never locks the file read-only). Values are trimmed then parsed as `u32` by
+    /// `read_number`.
     pub(crate) fn of(ini: &Ini) -> Self {
         Self {
             version: read_number(ini, CURRENT_VERSION_KEY).unwrap_or(BASE_VERSION),
@@ -92,49 +81,49 @@ impl Stated {
         }
     }
 
-    /// Whether this build is too old for the file: it may be read, and it must not be written.
-    ///
-    /// Asked by the reads that freeze the file (`load`, `reload_from_disk`) on their way out of a
-    /// [`Ahead`]; what `save` answers is the flag they leave (`settings_io::AHEAD_OF_US`), since a
-    /// write reaches that door from callers that have read no file at all.
-    ///
-    /// A file a newer build left behind holds keys and values this build knows nothing about, and
-    /// a write of this build's own view over it is that build's work gone — silently, on a machine
-    /// whose owner sees their settings revert and has no line to read about it.
+    /// Whether this build is older than the file permits: `min_reader > SELF_MIN_READER`.
+    /// CONTRACT: such a file may be read (settings used as-is) but must never be written.
+    /// XREF: `settings_io::file_is_ahead_of_us` re-reads the on-disk file and returns this for
+    /// `AppConfig::save`; `AppConfig::load` / `reload_from_disk` also check it on the `Ahead` path
+    /// to suppress repairs/writes.
+    /// WHY: writing this build's view over a newer file silently drops keys this build cannot name.
     pub(crate) fn is_ahead_of_this_build(&self) -> bool {
         self.min_reader > SELF_MIN_READER
     }
 }
 
-/// What [`apply_pending`] did to a file, in the terms a caller writes the file back on and a
-/// person is told about.
+/// What [`apply_pending`] changed in a file: key names and steps for reporting, plus the flags a
+/// caller uses to decide whether to write it back.
 #[derive(Clone, Default)]
 pub(crate) struct Applied {
-    /// The settings this build brought up to a value of its own, in the order they were reached.
+    /// Key names returned by the steps that ran, in step order; empty when only stamps or
+    /// `whole_file` changed.
     pub keys: Vec<&'static str>,
-    /// Whether the whole file was given the recommended settings rather than the keys of it, which
-    /// is what a file older than [`MIN_SUPPORTED_VERSION`] is given.
+    /// Set when `stated.version < MIN_SUPPORTED_VERSION`: no step ran, both numbers were stamped.
+    /// GOTCHA: `AppConfig::load` does not reset settings to recommended from this flag today; it
+    /// still applies the file via `apply_ini`.
     pub whole_file: bool,
-    /// Whether the two numbers were written, which every file written before this build needs:
-    /// neither of them was a key this app wrote.
+    /// Whether `apply_pending` wrote at least one of `config_version` / `min_reader` into `ini`
+    /// (step stamps, the cut branch, or the final `stamp_numbers`). False for a file already at
+    /// both current values.
     pub stamped: bool,
-    /// The steps that ran, which is what a person is told about and what `to_ini` writes under the
-    /// numbers of now.
+    /// Steps that ran, in order; `says_itself` joins their `why` strings.
     ran: Vec<&'static Step>,
 }
 
 impl Applied {
-    /// Whether there is anything here for a caller to write.
+    /// Whether the file changed enough that a caller should write it back: `whole_file`, any
+    /// stamp written, or any key changed.
     pub(crate) fn touched_anything(&self) -> bool {
         self.whole_file || self.stamped || !self.keys.is_empty()
     }
 
-    /// What happened, in the words of the steps that happened — nothing where a file was already
-    /// at the shape of this build.
-    ///
-    /// It is what a person is told rather than a thing written into the file: a setting that moves
-    /// between one start and the next with nothing said about it is the kind of change a person
-    /// reads as the app forgetting what they chose, which is why every step says why it ran.
+    /// Caller-facing summary of what changed, or `None` if the file was already at this build's
+    /// shape. `whole_file` returns a fixed message; otherwise the `why` strings of the steps that
+    /// ran, joined with "; ". `AppConfig::load` prints it; it is not written to the file.
+    /// GOTCHA: reports every step selected by `stated.version`, even when its `apply` returned no
+    /// keys (a version-1 file with a non-shipped `pin_key` still mentions the `pin_key` step).
+    /// WHY: a silent migration looks like the app forgot the user's choice.
     pub(crate) fn says_itself(&self) -> Option<String> {
         if self.whole_file {
             return Some(
@@ -150,16 +139,18 @@ impl Applied {
     }
 }
 
-/// Read a file through the steps standing above its shape, and stamp it with this build's numbers.
+/// Migrate `ini` from `stated.version` to this build's shape and stamp this build's numbers.
 ///
-/// A file at the shape of this build goes through none of them, which is what makes the second read
-/// of a file the app has just written a read with nothing to do — the property the watcher depends
-/// on, since a file this app writes is one it must not write again (see `settings_io::load` and
-/// `watch_the_configuration`).
-///
-/// A file carrying a `config_version` above [`CURRENT_VERSION`] is refused rather than read: the
-/// shape it is in is one this build has no steps for, and reading it as the newest shape there is
-/// is how a file silently loses what a build it cannot name had put there.
+/// CONTRACT: returns `Err(Ahead::NewerThanThisBuild)` without modifying `ini` when
+/// `stated.version > CURRENT_VERSION`. When `stated.version < MIN_SUPPORTED_VERSION`, sets
+/// `whole_file`, stamps both numbers (`stamp_numbers`) and returns without running `STEPS`.
+/// Otherwise runs every `Step` with `from >= stated.version` in `STEPS` order (oldest first;
+/// selected from `stated.version`, not from the running stamp), writes `step.to` into
+/// `config_version` after each step, then calls `stamp_numbers` if either number is not at this
+/// build's value.
+/// INVARIANT: a file already at `CURRENT_VERSION` and `SELF_MIN_READER` runs no steps and writes
+/// no stamp, so `Applied::touched_anything()` is false and a re-read does not rewrite the file
+/// (watcher stability; see `AppConfig::load`, `src/main.rs::watch_the_configuration`).
 pub(crate) fn apply_pending(ini: &mut Ini, stated: Stated) -> Result<Applied, Ahead> {
     if stated.version > CURRENT_VERSION {
         return Err(Ahead::NewerThanThisBuild {
@@ -171,10 +162,9 @@ pub(crate) fn apply_pending(ini: &mut Ini, stated: Stated) -> Result<Applied, Ah
     let mut applied = Applied::default();
 
     if stated.version < MIN_SUPPORTED_VERSION {
-        // The cut. A file older than anything this build still carries a step for does not have
-        // the shape the steps above the cut name, so it is not brought up one key at a time: it is
-        // given the recommended settings whole, by the caller, and stamped. This is the one place
-        // this app replaces a file rather than editing it.
+        // Below the cut: skip STEPS, mark whole_file, stamp both numbers. GOTCHA: the current
+        // caller (`AppConfig::load`) does not replace settings with recommended defaults from
+        // `whole_file`; it only drives `Applied::says_itself` / `touched_anything`.
         applied.whole_file = true;
         stamp_numbers(ini);
         applied.stamped = true;
@@ -184,8 +174,9 @@ pub(crate) fn apply_pending(ini: &mut Ini, stated: Stated) -> Result<Applied, Ah
     for step in STEPS.iter().filter(|step| step.from >= stated.version) {
         applied.keys.extend((step.apply)(ini));
         applied.ran.push(step);
-        // The number is raised to what the step leaves behind, so the steps after it are asked
-        // about the shape the one before it made rather than about the one on disk.
+        // Stamp the step's `to` into `config_version`: selection used `stated.version`, so this
+        // only records progress in the file; the final `writes_numbers` check calls
+        // `stamp_numbers` if the file does not then hold both current stamps.
         ini.set(
             CONFIG_SECTION,
             CURRENT_VERSION_KEY,
@@ -202,25 +193,25 @@ pub(crate) fn apply_pending(ini: &mut Ini, stated: Stated) -> Result<Applied, Ah
     Ok(applied)
 }
 
-/// Whether a file states both numbers this build writes, and so says of itself that there is
-/// nothing here left to do.
+/// Whether `ini` already holds both stamps at this build's values (`CURRENT_VERSION`,
+/// `SELF_MIN_READER`).
 fn writes_numbers(ini: &Ini) -> bool {
     read_number(ini, CURRENT_VERSION_KEY) == Some(CURRENT_VERSION)
         && read_number(ini, MIN_READER_KEY) == Some(SELF_MIN_READER)
 }
 
-/// A file that names a shape newer than the build reading it.
+/// Returned by [`apply_pending`] when the file's `config_version` is newer than this build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ahead {
-    /// `config_version` is above [`CURRENT_VERSION`]: a release went out in the wrong order, or a
-    /// file was carried from one that has not. The shape it is in is one this build has no steps
-    /// for, and guessing at it is how a file loses what it holds.
+    /// `config_version` above [`CURRENT_VERSION`]: `file` is the stated version, `build` is
+    /// `CURRENT_VERSION`. No steps exist for that shape; guessing would lose keys this build
+    /// cannot name.
     NewerThanThisBuild { file: u32, build: u32 },
 }
 
 impl Ahead {
-    /// What a person is told, since the alternative is settings that revert for a reason nothing on
-    /// the screen gives.
+    /// Message printed to stderr by `AppConfig::load` and `AppConfig::reload_from_disk` on this
+    /// error.
     pub(crate) fn says_itself(&self) -> String {
         match self {
             Self::NewerThanThisBuild { file, build } => format!(
@@ -231,43 +222,35 @@ impl Ahead {
     }
 }
 
-/// One shape of the file, and what a build changed on the way to the next.
-///
-/// The step is a shape rather than a release: `from` is a number a file carries, `to` is the number
-/// it is left carrying, and `apply` is the whole of the difference between the two.
-///
-/// It is a function rather than a list of keys because not every change is one — a rename moves a
-/// value from a key to another, and a retired value names what `retired_end_of_file` reads out of
-/// it — and a chain of steps that could not say so would be a chain that grew the `else if` runs it
-/// was meant to replace.
+/// One migration step between adjacent file shapes.
+/// `from`/`to` are `config_version` values; `apply` mutates `ini` and returns the changed key
+/// names. A function rather than a key list because a change may rename keys or rewrite values,
+/// not only add a key.
 #[derive(Debug)]
 struct Step {
-    /// The `config_version` a file this step reads carries.
+    /// `config_version` this step reads; selected when `from >= stated.version`.
     from: u32,
-    /// The `config_version` a file this step leaves behind, and the number the file is stamped with
-    /// as the step is run — so the next step asks about the shape the last one left, which is what
-    /// makes a chain read one file rather than each of them read the same one.
+    /// `config_version` written into the file after this step.
+    /// INVARIANT: equals the next step's `from`; the last step's `to` equals `CURRENT_VERSION`.
     to: u32,
-    /// The change, whose return is the settings it touched — which is what `differs` reads and what
-    /// the changelog is told.
+    /// Applies the change and returns the key names it changed (reported in `Applied::keys`).
     apply: fn(&mut Ini) -> Vec<&'static str>,
-    /// What it did, in one line, for whoever asks why a setting moved.
+    /// One-line human reason, joined by `Applied::says_itself`.
     why: &'static str,
 }
 
-/// Every step this build carries, oldest first — and the first entry is the one this schema was
-/// built for.
+/// Every migration step this build carries, oldest first; `from`/`to` are contiguous up to
+/// `CURRENT_VERSION`.
 ///
-/// **`1 → 2`**: a `pin_key` written by a build that had only one key for the setting gains the
-/// middle button beside it. `space` was the default for one build, `mouse3` for the two after it,
-/// and `mouse3,space` for this one; a file holding either of the first two names a binding this app
-/// shipped and a person did not choose, and a file holding anything else — `space,page_down`,
-/// `space,mouse3`, `f7` — is a person's, and is left exactly as it is.
+/// `1 → 2` (`bring_up_the_pin_key`): a `pin_key` written by a build that shipped a single-key
+/// default gains the middle button. `space` shipped as the default in v0.4.0-v0.4.5; `mouse3` was
+/// set in an unreleased commit and never appeared in a tag; `mouse3,space` is the default from
+/// v0.4.6 on. A file holding exactly `space` or `mouse3` (after trim) is a binding this app
+/// shipped, not a user's choice, and becomes `mouse3,space`; any other value — `space,page_down`,
+/// `space,mouse3`, `f7` — is left untouched.
 ///
-/// This is the step that answers the question this chain exists for: a person whose file says
-/// `space` because the build they installed shipped `space` ends up with the middle button AND the
-/// `space`, without being told to open the file and without a reset row that would take every other
-/// setting with it.
+/// WHY this chain exists: a user whose file says `space` because their build shipped `space` gains
+/// the middle button plus `space` without editing the file or losing other settings to a reset.
 static STEPS: &[Step] = &[
     Step {
         from: 1,
@@ -283,30 +266,34 @@ static STEPS: &[Step] = &[
     },
 ];
 
-/// **A file from before the elevated start gets both of its switches at off.**
+/// Shape `2 → 3`: adds the two elevated-start switches at their default (`false`), changing no
+/// key.
 ///
-/// The two are `run_as_administrator`, which turns the startup entry into a scheduled task that
-/// raises a UAC prompt to register, and `elevate_hand_offs`, which is the warning's own switch:
-/// on, an elevated copy hands the programs it starts its own admin token, which is a program
-/// running as administrator that nobody was prompted for. A build that turned either on for a
-/// file that never asked would be a build making that decision for a user, and the safe answer is
-/// also the one every file written before the switches existed was, in effect, already running
-/// at — so this step moves nothing and says so.
+/// The keys: `run_as_administrator` turns the `Run at Startup` entry into a Task Scheduler task
+/// with highest privileges; registering it needs elevation (see `src/app/task.rs`,
+/// `src/app/startup.rs`). `elevate_hand_offs` off (default) starts hand-offs from an elevated run
+/// with the Shell's desktop token, while on passes this process's admin token to child programs
+/// that nobody was prompted for (warning row; see `src/app/hand_off.rs`). Both defaults are
+/// `false` (`DEFAULT_RUN_AS_ADMINISTRATOR`, `DEFAULT_ELEVATE_HAND_OFFS`); a file missing either key
+/// already read it as false, and turning one on for an existing file would choose elevated
+/// behavior the user never asked for.
 ///
-/// It exists rather than not existing for the reason every step does: the number has to move, or a
-/// file of the shape before it would be given no value at all for the two keys and would be
-/// rewritten as a difference on the next start (see `differs`). What a step with nothing to change
-/// buys is the `stamped` flag, and what that buys is a file written once.
+/// The step exists to record shape `3` and supply the `why` message: `apply_pending` runs it,
+/// stamps it and `Applied::ran` makes `says_itself` explain the change; without it a version-2
+/// file would be silently stamped to 3 by `stamp_numbers` (no keys changed, hence the empty
+/// return).
 fn leave_hand_offs_alone(_ini: &mut Ini) -> Vec<&'static str> {
     Vec::new()
 }
 
-/// The `pin_key` of a file written by a build that had a single-key default, brought up to the
-/// pair this build ships.
+/// Shape `1 → 2`: rewrite a single-key `pin_key` this app shipped to `mouse3,space`; returns
+/// `["pin_key"]` when changed, empty otherwise.
 ///
-/// The values are the ones this app wrote and no others, which is what makes this narrow: a file
-/// holding `space,page_down` or `space,mouse3` is one a person wrote from the documentation, and
-/// neither of those is a value any build put there.
+/// `SHIPPED_BEFORE` holds `mouse3` and `space` (both required to upgrade by
+/// `src/config/config/tests/migration.rs::a_pin_key_this_app_shipped_gains_the_middle_button`);
+/// only `space` ever shipped in a tagged release, `mouse3` was an unreleased default. Values are
+/// compared exactly after trimming (`setting`), so user-documented spellings such as
+/// `space,page_down` or `space,mouse3`, and other bindings (`f7`), are untouched.
 fn bring_up_the_pin_key(ini: &mut Ini) -> Vec<&'static str> {
     const SHIPPED_BEFORE: &[&str] = &["mouse3", "space"];
     const OF_TODAY: &str = "mouse3,space";
@@ -320,27 +307,28 @@ fn bring_up_the_pin_key(ini: &mut Ini) -> Vec<&'static str> {
     }
 }
 
-/// Where a file says its own shape is: the shape of the settings section, beside the settings it
-/// describes rather than in a section of its own, since a section of this file is what holds a
-/// list and this is not a list.
+/// Key in `settings` (`CONFIG_SECTION`) holding the file's shape (`config_version`).
+/// Written by `AppConfig::to_ini` and `apply_pending`; listed in
+/// `ini_mapping::KEYS_NOTHING_READS` because `apply_ini` never reads it (migrate does).
 pub(crate) const CURRENT_VERSION_KEY: &str = "config_version";
 
-/// And where it says the oldest build that may write it.
+/// Key in `settings` holding `min_reader`, the oldest build allowed to write the file.
+/// Written by `AppConfig::to_ini` and `stamp_numbers`; read by `Stated::of`, not `apply_ini`.
 pub(crate) const MIN_READER_KEY: &str = "min_reader";
 
-/// The number a file holds under `key`, or `None` where it holds nothing this app can read.
+/// `settings/<key>` trimmed and parsed as `u32`, or `None` when missing or unparseable.
 fn read_number(ini: &Ini, key: &str) -> Option<u32> {
     ini.get(CONFIG_SECTION, key)
         .and_then(|value| value.trim().parse().ok())
 }
 
-/// The value a file holds under `key`, trimmed of the spaces a hand or an editor leaves around it.
+/// Trimmed `settings/<key>` value, or `None` when missing.
 fn setting(ini: &Ini, key: &str) -> Option<String> {
     ini.get(CONFIG_SECTION, key)
         .map(|value| value.trim().to_string())
 }
 
-/// The two numbers, each at the value of now.
+/// Write `config_version = CURRENT_VERSION` and `min_reader = SELF_MIN_READER` into `ini`.
 fn stamp_numbers(ini: &mut Ini) {
     ini.set(
         CONFIG_SECTION,

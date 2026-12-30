@@ -1,39 +1,35 @@
-//! Custom previews: one external program per file extension, written as `[custom:<name>]`
-//! sections of `config.ini`.
+//! Custom previews: one external program per file extension, written as `[custom:<name>]` sections
+//! of `config.ini` plus `custom_preset_order` in `[settings]`.
 //!
-//! A preset is the user's own answer to "what should preview this file", and it outranks every
-//! list this app ships: a `.rme` a preset names is previewed by that preset's program whatever
-//! `[archive]` or `[magick]` would have said about the name (see `routing::custom_preset_for`).
-//! The section is the preset's own name — `[custom:Stress Test]` — so the file reads as the
-//! window lists it, and the keys under it are the five things the window edits:
+//! CONTRACT: a preset's claim outranks every built-in list (`[archive]`, `[magick]`, ...), gated
+//! first by `custom_preview_enabled` and `AppConfig::excludes` (`preset_for`); routing additionally
+//! requires the program to resolve (`src/formats/routing.rs::custom_preset_that_draws`).
+//!
+//! `configparser` lowercases section names on parse (see `section_of`); the typed-case name lives
+//! in the section's `name` key. Written shape example (`write_all` emits every preset field):
 //!
 //! ```ini
-//! [custom:Stress Test]
+//! [custom:stress test]
+//! name=Stress Test
 //! enabled=true
-//! exe=C:\Program Files\AMD\RyzenMaster\bin\Stress.exe
+//! exe=C:\Program Files\Viewer\viewer.exe
 //! extensions=rmc, rmp
 //! window_mode=normal
 //! scaling=fit
 //! volume=35
 //! ```
 //!
-//! **Why the section is `custom:` and not a list's name.** Every other section is one of the
-//! sixteen lists, keyed by the row that reads it (`formats::lists`); a preset is not a row and
-//! is not one per kind — it is a program, and there may be a hundred of them. The prefix is what
-//! keeps the two apart in a file both are written to, and it is what makes a preset recognisable
-//! to a hand reading the file.
+//! WHY the `custom:` prefix: other sections are `[settings]` and the sixteen list sections
+//! (`src/formats/lists/list_store.rs::LISTS`); presets are user-named programs (up to
+//! `MAX_PRESETS`), so the prefix keeps them apart in a shared file.
 //!
-//! **What a preset is not.** It is not a renderer: nothing here draws anything, and the app does
-//! not decode a file a preset claims. The program is started with the file, its window is what
-//! the preview shows, and a pin opens that program properly rather than pinning a picture of it
-//! (see `ui::preview_window::custom_preview`). So `scaling` is how large the preview is drawn in
-//! the hover — a percentage of the room the display leaves beside the item, and the fit for the
-//! whole of that room, which is what the tray's own menu offers a document: `100%` is the whole of
-//! that room, so a 1024x1024 picture on a 1440-tall display is a 1440x1440 preview whatever program
-//! draws it. The file gives the shape of the box — a picture's own, and the program's window's where
-//! the file declares none — `background` is what stands behind it where the window is smaller than
-//! the band, and `volume` is the level a preview of it is played at — the same three settings the
-//! tray's own rows are, read from the preset rather than from the configuration.
+//! A preset is not a renderer: this app decodes nothing a preset claims; the program is started
+//! with the file and its own window is previewed (`src/ui/preview_window/custom_preview.rs::show`).
+//! Pinning promotes that program rather than pinning a picture
+//! (`src/ui/preview_window/custom_preview.rs::open_fully`, `CustomPromotionTechnique`).
+//! `scaling`/`window_mode`/`capture_technique`/`placement`/`sibling_windows`/`picture_window`/
+//! `child_scope`/`broker_fallback`/`promotion_technique`/`volume_enabled`/`volume` configure the
+//! preview per preset (see field docs); legacy `background=` keys are ignored.
 
 use std::path::Path;
 
@@ -47,30 +43,34 @@ use super::defaults::{
 };
 use super::setting_types::PreviewScale;
 
-/// The prefix every preset's section carries: `[custom:<name>]`.
+/// Section prefix for every preset: `[custom:<lowercased name>]` (see `section_of`).
 pub const SECTION_PREFIX: &str = "custom:";
 
-/// How many presets the file may hold, which is the window's own ceiling on its list.
+/// Max presets kept by `read_all`/`write_all` and allowed by the settings window's `Add`
+/// (`src/ui/custom_preview_settings.rs::add_preset`).
 pub const MAX_PRESETS: usize = 100;
 
-/// The longest name a preset may have, in characters — a tab has to fit it, and the section
-/// name is written from it.
+/// Max preset-name length in Unicode scalar values (`sanitize_name` truncates with `.take`);
+/// the section name and tab label are built from it.
 pub const MAX_NAME_CHARS: usize = 48;
 
-/// The settings key holding the order the window lists the presets in: their names, top first.
+/// `[settings]` key holding the window's preset order: comma-separated names, top-first.
 ///
-/// Their order is what decides which preset wins an extension two of them name
-/// (see `preset_for`), so it is written as a key of its own — the file's sections are a map's
-/// order, alphabetical, and a file read back from it would hand `.jpg` to the wrong program.
+/// ORDER: `preset_for` gives an extension to the first matching preset, so this key preserves
+/// precedence. `configparser::ini::Ini` stores sections/keys in a `HashMap` (order lost, and
+/// `read_all` sorts section names alphabetically), so section order alone cannot carry it; a file
+/// read back without this key would hand `.jpg` to the wrong preset. Written by `write_all` even
+/// when empty.
 pub(crate) const PRESET_ORDER_KEY: &str = "custom_preset_order";
 
-/// How a custom preview's target window is captured and framed.
+/// Frame handling for a custom preview's target window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomWindowMode {
-    /// Leave the target window's chrome/styles intact and capture the full window.
+    /// Leave target chrome/styles intact; capture full window rect.
     #[default]
     Normal,
-    /// Strip standard frame chrome and capture client area only.
+    /// Strip frame chrome (`src/ui/preview_window/custom_preview.rs::strip_the_frame`) and capture
+    /// client area only.
     Borderless,
 }
 
@@ -91,20 +91,25 @@ impl CustomWindowMode {
     }
 }
 
-/// How a custom preview captures and displays the target application's window.
+/// Capture/display technique for a custom preview's target window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomCaptureTechnique {
-    /// On-monitor `WS_EX_LAYERED` + `LWA_ALPHA = 1` + DWM thumbnail (auto-falls back when unsupported).
+    /// On-monitor `WS_EX_LAYERED` + `LWA_ALPHA = 1` + DWM thumbnail; falls back when the window
+    /// rejects layered alpha (`src/ui/preview_window/custom_preview.rs::make_source_invisible`
+    /// returns false).
     InvisibleLayered,
     /// On-monitor behind opaque `host` at `HWND_BOTTOM` + DWM thumbnail.
     BehindHost,
     /// Parked off-screen + DWM thumbnail.
     OffScreen,
-    /// Target window placed directly at preview rect (`HWND_TOPMOST`, click-through, no host/thumbnail).
+    /// Target window placed directly at the preview rect (`HWND_TOPMOST`, click-through, no host
+    /// or thumbnail); `PreCloakTracker::new` disables pre-cloaking for it.
     DirectWindow,
-    /// Staged at `(-10000, -10000)` until settled, then revealed on-monitor with zero flash.
+    /// Staged at `STAGE_COORD` (`-10_000`, `-10_000`) until settled, then revealed on-monitor.
     OffscreenStaged,
-    /// In-process `WH_CBT` + `WH_CALLWNDPROC` hook with `DWMWA_CLOAK` + synchronous rect lock.
+    /// In-process `WH_CBT` + `WH_CALLWNDPROC` hook with `DWMWA_CLOAK` + synchronous rect lock;
+    /// default. Falls back to `InvisibleLayered` when no hook session can be created
+    /// (`src/ui/preview_window/custom_preview.rs::run_it`).
     #[default]
     InProcessHook,
 }
@@ -138,13 +143,16 @@ impl CustomCaptureTechnique {
     }
 }
 
-/// How pinning / opening a custom preview promotes the target application.
+/// Pin/open promotion for the previewed program:
+/// `src/ui/preview_window/custom_preview.rs::open_fully` -> `dispatch_open_fully`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomPromotionTechnique {
-    /// Detach and promote the live preview window in-place (falls back to spawn when cold).
+    /// Detach the live preview window in place (`try_detach_active_preview`); falls back to ending
+    /// the preview and spawning a fresh detached process when cold.
     #[default]
     DirectPromotion,
-    /// End the preview and launch a fresh, untouched detached process for the file.
+    /// Clear the hover, hide the host, end the preview, then spawn a fresh detached process
+    /// (`spawn_detached_normal`).
     OpenAsNewProcess,
 }
 
@@ -165,24 +173,25 @@ impl CustomPromotionTechnique {
     }
 }
 
-/// How far past the launched pid a custom preview may look for the window it shows.
+/// How far past the launched pid the process-tree walk may go for a custom preview.
 ///
-/// **A program that hands its file to a process of its own is a program whose window is not the
-/// one the launched id owns** — a launcher and the window it puts up, a viewer and its renderer,
-/// the stub an installer writes and the program it starts. Walking the tree is what finds those
-/// windows, and it is also what lets a preview hide, and on teardown end, processes the user never
-/// named — so how far it may walk is the user's to say, per preset, and it is off unless asked for.
+/// WHY opt-in per preset: the walk finds windows of processes this app never launched (a launcher
+/// and the window it puts up, a viewer and its renderer, an installer stub and the program it
+/// starts), but the same owned pid set lets the preview hide and, on teardown, end those
+/// processes. Default is `Disabled`.
 ///
-/// The walk itself is bounded (see `process_tree`); these are the three shapes it is asked in.
+/// CONTRACT: the walk is bounded by `THE_LOOKUPS = 8` process lookups in
+/// `src/ui/preview_window/custom_preview.rs::process_tree_to`; these are the three shapes it is
+/// asked in. `Disabled` still allows `broker_fallback` to adopt a brokered pid (separate flag).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomChildScope {
-    /// The launched pid alone: no tree walk, no job pids, no brokered pid — the one process this
-    /// app began and nothing beside it.
+    /// Launched pid only: no tree walk, no job PIDs (`discovery_job_pids` returns empty), no DLL
+    /// pre-attach into children (`JobChildPreHook::new`); `broker_fallback` is independent.
     #[default]
     Disabled,
-    /// The launched pid and the processes it started, one level deep.
+    /// Launched pid plus processes it started directly (`CustomChildDepth::OneLevel`).
     Children,
-    /// The launched pid and everything below it, as deep as the machine's own parent links go.
+    /// Launched pid plus descendants up to the 8-lookup bound (`CustomChildDepth::WholeTree`).
     ChildrenAndGrandchildren,
 }
 
@@ -208,8 +217,7 @@ impl CustomChildScope {
         }
     }
 
-    /// How many `children_of` levels past the launched pid may be walked: none, one, or as deep as
-    /// the tree goes.
+    /// `children_of` levels walked past the launched pid: none, one, or the bounded whole tree.
     pub fn depth(self) -> CustomChildDepth {
         match self {
             Self::Disabled => CustomChildDepth::LaunchedOnly,
@@ -219,48 +227,41 @@ impl CustomChildScope {
     }
 }
 
-/// The walk a scope stands for, in the terms `process_tree` and `discovery_processes` ask it in.
+/// Walk depth passed to `src/ui/preview_window/custom_preview.rs::process_tree_to`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomChildDepth {
-    /// `[launch.pid]` and nothing else.
+    /// Launched pid only (empty vector for pid 0).
     LaunchedOnly,
-    /// `launch.pid` plus the pids it started directly.
+    /// `launch.pid` plus pids it started directly.
     OneLevel,
-    /// `launch.pid` plus every descendant, as far as the machine's parent links go.
+    /// `launch.pid` plus every descendant found within the 8-lookup bound.
     WholeTree,
 }
 
-/// Which of the program's windows is the picture, when it made more than one of them a picture could
-/// be.
+/// Which window is the picture when the program has more than one candidate.
 ///
-/// **Not the same question as [`CustomSiblingWindows`].** That row is about the windows *around* the
-/// picture — the splash, the About box — and this one is about which window the picture *is*. They
-/// are separate because a program can be wrong about the first and right about the second, and
-/// because the wrong answer here is the one the user sees as an empty preview.
+/// Distinct from [`CustomSiblingWindows`]: sibling suppression acts on the *other* windows
+/// (splash, About box); this chooses the winner itself. A wrong pick surfaces as an empty or
+/// frozen preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomPictureWindow {
-    /// The largest picture-shaped window in the best tier, and nothing else considered. What every
-    /// preset did before this row existed, and what a program whose document window is the only one
-    /// of its size class gets anyway (see the settle below).
+    /// `select_best_candidate` order only: best `CandidateRank` (tier, then visible, then area).
+    /// Behaviour of every preset before this row existed.
     Largest,
-    /// Of the windows in the best tier whose area is within [`COMPARABLE_AREA_PERCENT`] of the
-    /// largest, the one the program made **last** — once it has stopped making windows, so a helper
-    /// born first cannot be mistaken for the picture.
+    /// Among candidates in the largest's tier and visibility class with area at least
+    /// [`COMPARABLE_AREA_PERCENT`]% of the largest's, chooses the latest first-seen
+    /// (`Sightings::seen_at`; later candidate wins a tie).
     ///
-    /// **MPV Player is why this exists, and why it is the default.** Its `mpv.exe` is built with
-    /// `win32-smtc`, and that feature puts up a top-level `mpv-smtc` window titled `mpv smtc` about
-    /// 200 ms before the video window — and because this app's launch hands `STARTF_USESIZE` to the
-    /// program, USER32 gives *that* helper the preview's own box. A titled, unowned, non-tool window
-    /// at 1976x1112 against the video window's 1936x1119 is the same tier, the same visibility and
-    /// 1.4 % more area, so it won as the picture: a white, frozen rectangle where the film should be.
-    /// SVP's `mpv.exe` is the same version without the feature, which is why one build previewed and
-    /// the other did not.
+    /// ORDER: a visible winner is returned immediately; a hidden winner (including a lone hidden
+    /// candidate) returns `None` until `Sightings::has_settled`
+    /// (`NEWEST_HIDDEN_SETTLE` = 350 ms since the last new candidate) so the program's last
+    /// window can still arrive. See `src/ui/preview_window/custom_preview.rs::select_the_picture`.
     ///
-    /// **What it costs a program that is not MPV Player is nothing that was measured.** A program
-    /// with one picture-shaped window — SVP's `mpv.exe`, Windows 11's Paint, PhotoCraft, Dragon —
-    /// has already answered the question, so it is adopted without waiting: the settle is paid only
-    /// where two windows are of the same size class and the newer one is what this row asks for.
-    /// VLC's three windows were measured too: `largest` and this pick the same one.
+    /// WHY default: MPV Player's `mpv.exe` built with `win32-smtc` creates a top-level `mpv-smtc`
+    /// helper (titled `mpv smtc`) before the film window, and `STARTF_USESIZE` gives it the preview
+    /// box. At 1976x1112 vs the film's 1936x1119 it has the same tier and visibility and 1.4 % more
+    /// area, so `Largest` picked the helper (a white, frozen rectangle). The settle lets the newer
+    /// film win. Measured cases: VLC's three windows resolve to the same window under both modes.
     #[default]
     NewestComparable,
 }
@@ -283,39 +284,40 @@ impl CustomPictureWindow {
         }
     }
 
-    /// Whether the choice prefers the window made last; the ranking asks this (see
-    /// `select_best_candidate`).
+    /// True for `NewestComparable`; checked by
+    /// `src/ui/preview_window/custom_preview.rs::select_the_picture`.
     pub fn prefers_the_newest(self) -> bool {
         self == Self::NewestComparable
     }
 }
 
-/// How much of the largest candidate's area a window must cover to count as a picture of the same
-/// document rather than a different thing altogether.
+/// Minimum area of a comparable candidate, as a percent of the largest area in the same
+/// tier+visibility class (`select_the_picture`: `area >= biggest * 60 / 100`).
 ///
-/// The margin exists so that the row cannot turn "the document window owns the box" into "a small
-/// toast owns the box": only windows that are the same *size class* as the largest compete on
-/// creation order. Measured against the case that made the row (MPV Player's 1976x1112 helper
-/// against its 1936x1119 film: 98.6 %), and left clear of the furniture those programs also make —
-/// a splash or a tooltip is a few per cent of the box, not sixty.
+/// UNIT: percent of the largest candidate's area. WHY 60: keeps different size classes (toasts,
+/// splashes, tooltips are a few percent of the box) from competing on creation order while still
+/// treating same-class windows as candidates. Measured MPV helper/film pair: 98.6 % (1976x1112
+/// vs 1936x1119).
 pub const COMPARABLE_AREA_PERCENT: i64 = 60;
 
-/// What a custom preview does with the program's *other* windows — the splash, the About box, the
-/// second document — while one of them is the picture.
+/// What a custom preview does with the program's other windows (splash, About box, second
+/// document) while one window is the picture.
 ///
-/// **Not a child-process question.** Those windows belong to the same process as the one being
-/// shown, so nothing here reads the process tree; it is the suppression half of keeping a
-/// program's furniture off the listing, and it is a setting of its own rather than a step of
-/// [`CustomChildScope`] for exactly that reason.
+/// Independent of process discovery ([`CustomChildScope`]): suppresses other windows of the
+/// preview's owned PIDs; does not walk or adopt processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomSiblingWindows {
-    /// Neither concealed nor hidden: the preview shows its window and leaves the rest alone.
+    /// No cloaking and no hiding; other windows are left alone.
     Disabled,
-    /// `DWMWA_CLOAK` on every candidate before the winner is known, so nothing of the program is
-    /// composited while discovery runs. Nothing is hidden.
+    /// `DWMWA_CLOAK` on candidates before the winner is known so nothing composites during
+    /// discovery; nothing is hidden. GOTCHA: `PreCloakTracker::new` disables pre-cloak for
+    /// `DirectWindow` even when this is set
+    /// (`src/ui/preview_window/custom_preview.rs::PreCloakTracker::new`).
     Cloak,
-    /// Cloaked during discovery and then hidden once the winner is adopted: a visible companion is
-    /// `SW_HIDE`d, and a modal `#32770` dialog is closed with `WM_CLOSE` instead of hidden.
+    /// Cloak during discovery, then suppress companions once the winner is adopted
+    /// (`suppress_companion_window`): visible windows not owned by the kept window are `SW_HIDE`d;
+    /// a `#32770` dialog owned by the kept window gets `WM_CLOSE` (hiding it would leave the owner
+    /// `WS_DISABLED`); owned non-dialog windows are left alone.
     #[default]
     CloakAndHide,
 }
@@ -338,43 +340,44 @@ impl CustomSiblingWindows {
         }
     }
 
-    /// Whether candidates are cloaked before the winner is known.
+    /// Whether candidates are cloaked before the winner is known (`PreCloakTracker::new` disables
+    /// it for `DirectWindow`).
     pub fn cloaks(self) -> bool {
         self != Self::Disabled
     }
 
-    /// Whether the program's other visible windows are hidden once the winner is adopted.
+    /// Whether other visible windows are hidden once the winner is adopted.
     pub fn hides(self) -> bool {
         self == Self::CloakAndHide
     }
 }
 
-/// How a custom preview positions the target window relative to `Tray -> Placement`.
+/// Placement strategy for a custom preview's target window relative to `Tray -> Placement`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomPlacement {
-    /// Default: trust the program to honor `Tray -> Placement` coordinates.
+    /// Trust the program to honour the `Tray -> Placement` target coordinates; struct default
+    /// (the machine default for new presets is `default_on_this_machine`).
     #[default]
     FollowTray,
-    /// Aggressively enforce `Tray -> Placement` across initial show, size constraints, and drift.
+    /// Enforce `Tray -> Placement` in-process across initial show, size constraints and drift
+    /// (`enforces_placement` true; no hook DLL).
     Forced,
-    /// Inject `custom_preview_hook.dll` (and dynamic attach fallback) to lock creation & tracking rects.
+    /// Enforce `Tray -> Placement` through injected `custom_preview_hook.dll` (locks creation and
+    /// tracking rects; dynamic attach fallback via
+    /// `src/ui/preview_window/custom_preview.rs::attach_dynamic_hook_session`). Requires the DLL;
+    /// `placement_selectable` rejects it when missing.
     Hook,
 }
 
 impl CustomPlacement {
-    /// What a preset that has never had the row set reads as on this machine.
+    /// Default `placement` for a new or unspecified preset on this machine.
     ///
-    /// **`Tray -> Placement + Hook` where the hook can be had, the plain placement where it
-    /// cannot.** The hook is the placement that holds a program's window where the hover put it
-    /// whatever the program itself tries — a resize, a move, a maximize, a foreground grab — and the
-    /// DLL it needs ships beside this executable, so on a machine that has it there is no reason for
-    /// a new preset to be the weaker of the two. Without the DLL the row reads `(.dll is missing)`
-    /// and cannot be picked at all (see `placement_selectable`), which is why the fallback is the
-    /// plain placement rather than an enforcement nothing would answer.
+    /// CONTRACT: `Hook` when `crate::paths::hook_dll()` finds the DLL, else `FollowTray`. Without
+    /// the DLL the row shows `Tray -> Placement + Hook (.dll is missing)` and cannot be selected
+    /// (`src/ui/custom_preview_settings.rs::placement_selectable`).
     ///
-    /// **This is the default, not a migration.** A preset whose file says `placement=tray` was
-    /// chosen that way by whoever wrote it, and it keeps it: only a preset with no such key at all
-    /// — `Add`, and a section written before the row existed — is answered here.
+    /// Applies to `Add` (`add_preset`) and to presets read with a missing OR unrecognized
+    /// `placement` key (`read_all`); an explicit valid value such as `placement=tray` is kept.
     pub fn default_on_this_machine() -> Self {
         if crate::paths::hook_dll().is_some() {
             Self::Hook
@@ -401,12 +404,16 @@ impl CustomPlacement {
     }
 }
 
-/// How a custom preview is sized: either following `Tray -> Scaling` for the hovered file's kind,
-/// or an explicit per-preset override.
+/// Preview size for a custom preview: follow `Tray -> Scaling` for the hovered file's kind, or a
+/// per-preset override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomScaling {
+    /// `resolve_scale` -> `tray_scale_for(path)`.
     #[default]
     FollowTray,
+    /// Explicit scale normalized by `src/ui/preview_window/preview_scale.rs::fit_reduced`:
+    /// `Percent(< 100)`/`FitToScreenReduced` become a share of available room; `Percent(>= 100)`
+    /// and `FitToScreen` become `FitToScreen`.
     Override(PreviewScale),
 }
 
@@ -443,31 +450,29 @@ impl CustomScaling {
     }
 }
 
-/// How the hovered file's path is spelled on the command line.
+/// How the hovered file's path is spelled in `arguments` and the appended file argument.
 ///
-/// **A path and a URL are different words to a program**, and which one it wants is the program's
-/// own business: `mpv` takes either, `ffplay` takes a path, and a player handed `file://?/E%3A/…`
-/// answers that it cannot open the stream. So the spelling is a setting of the preset rather than
-/// something this app guesses, and the three placeholders in `arguments` read it — `{file}` in
-/// whichever spelling is picked here, `{path}` whichever-preset for the plain path and `{url}` for
-/// the URL — so one command line may carry both.
+/// WHY per-preset: programs disagree — `mpv` takes a path or URL, `ffplay` a path, and a player
+/// handed a verbatim-derived `file://?/E%3A/…` refuses to open the stream. `{file}` uses this
+/// method's spelling; `{path}` is always the plain Windows path and `{url}` always a `file://` URL,
+/// so one command line may carry both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CustomPathMethod {
-    /// `E:\Videos\a b.mkv` — the path as Windows writes it, and what every preset did before this
-    /// row existed.
+    /// `E:\Videos\a b.mkv` — plain Windows path (verbatim prefix stripped); default.
     #[default]
     Plain,
-    /// `file:///E:/Videos/a%20b.mkv` — a URL, separators turned round and the characters a URL may
-    /// not carry escaped. `file://server/share/a.mkv` for a share.
+    /// `file:///E:/Videos/a%20b.mkv` (`file://server/share/a.mkv` for a share); escapes only space,
+    /// `#`, `?`, `%` (`src/paths.rs::file_url`).
     FileUrl,
-    /// `E:/Videos/a b.mkv` — separators turned round and nothing escaped, for a program that reads
-    /// `/` but treats `\` as an escape.
+    /// `E:/Videos/a b.mkv` — separators turned round, nothing escaped; for tools that read `/` but
+    /// treat `\` as an escape.
     ForwardSlashes,
-    /// `E:\VIDEO~1\A~1.MKV` — the volume's own 8.3 name, for a program that splits on spaces or
-    /// chokes on Unicode. Reads as `Plain` on a volume that keeps no short names.
+    /// `E:\VIDEO~1\A~1.MKV` — 8.3 short name; for programs that split on spaces or choke on
+    /// Unicode. Falls back to `Plain` when `src/paths.rs::short_path` returns `None` (missing
+    /// path, 8.3 disabled, API failure, or short name equals plain).
     ShortPath,
-    /// `file:///E:/Videos/a b.mkv` — the URL with nothing escaped, for the program that takes a URL
-    /// and then hands `%20` on to the filesystem as those four characters.
+    /// `file:///E:/Videos/a b.mkv` — same URL with nothing escaped, for programs that pass `%20`
+    /// through to the filesystem literally (`src/paths.rs::file_url_literal`).
     FileUrlLiteral,
 }
 
@@ -497,14 +502,12 @@ impl CustomPathMethod {
         }
     }
 
-    /// The file in this method's spelling: what `{file}` stands for, and what is appended where no
-    /// placeholder is written at all.
+    /// Spells `path` per this method; value of `{file}` and appended when `arguments` has no
+    /// placeholder.
     ///
-    /// **Every method reads the plain path, the verbatim prefix off.** The hovered path arrives from
-    /// the Shell as `\\?\E:\…`, and that form is not a name any program resolves: VLC handed it
-    /// answered `VLC is unable to open the MRL 'file://?/E%3A/…'`, a URL it reconstructed out of a
-    /// prefix that was never part of one — so a preset with no `Path Method` of its own was broken
-    /// by the spelling this app used to hand over unread.
+    /// CONTRACT: every method strips the Shell's `\\?\` verbatim prefix via `plain_path`;
+    /// `ShortPath`/`FileUrl`/`FileUrlLiteral` fall back to `plain_path` on `None`. WHY: a verbatim
+    /// path is not a name programs resolve — VLC reconstructed `file://?/E%3A/…` and refused it.
     pub fn spell(self, path: &Path) -> String {
         match self {
             Self::Plain => crate::paths::plain_path(path),
@@ -521,23 +524,25 @@ impl CustomPathMethod {
     }
 }
 
-/// The three words a token may be written as, and what each one stands for here.
+/// Expanded spellings for the three placeholders: `{file}`, `{path}`, `{url}`.
 ///
-/// **A placeholder is this app's, not the program's**, so it is spelled in braces: `%s` is a
-/// printf field to one program and a substitution of its own to another (`vlc`'s `%` expansion is
-/// why `%S` cannot be used), `%1` is a file association's own parameter, and `$F`/`%f` belong to
-/// editors and scripts. Nothing in this app's own command line ever carries a brace.
+/// WHY braces, not `%s`/`%1`/`$F`: `%s` is a printf field to some programs and a substitution of
+/// its own to another (`vlc`'s `%` expansion precludes `%S`), `%1` is a file association
+/// parameter, and `$F`/`%f` belong to editors/scripts; this app's own command line carries no
+/// braces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathSpellings {
-    /// `{file}` — the preset's own `Path Method`.
+    /// `{file}` — spelled per the preset's `Path Method` (`CustomPathMethod::spell`).
     pub file: String,
-    /// `{path}` — the plain Windows path, whatever the method is.
+    /// `{path}` — plain Windows path with verbatim prefix stripped, regardless of method.
     pub path: String,
-    /// `{url}` — a `file://` URL, whatever the method is.
+    /// `{url}` — `file://` URL regardless of method; falls back to plain path when not absolute.
     pub url: String,
 }
 
 impl PathSpellings {
+    /// Builds the three spellings for one hovered path.
+    /// CONTRACT: `url` falls back to `path` when `file_url` returns `None` (non-absolute path).
     pub fn of(path: &Path, method: CustomPathMethod) -> Self {
         Self {
             file: method.spell(path),
@@ -546,7 +551,7 @@ impl PathSpellings {
         }
     }
 
-    /// Which of the three a given placeholder is, if it is one at all.
+    /// Returns the placeholder's own spelling when `token` is exactly one of the three.
     fn of_token(token: &str) -> Option<&str> {
         match token {
             "{file}" => Some("{file}"),
@@ -565,11 +570,12 @@ impl PathSpellings {
     }
 }
 
-/// One token with every placeholder it carries replaced **in a single pass**, and whether it
-/// carried one at all.
+/// Expands every known placeholder in `token` left-to-right in a single pass; returns the result
+/// and whether any placeholder was substituted.
 ///
-/// One pass rather than a `replace` per word: a file named `{url}.mkv` is a file, and a path that
-/// was substituted into and then read again would be a second substitution of somebody's name.
+/// WHY single pass: substituted text is never rescanned, so a file named `{url}.mkv` stays
+/// literal. Unknown `{...}` braces are copied verbatim and scanning continues after them; an
+/// unmatched `{` stops the scan and the remainder is copied as-is.
 fn expand_placeholders(token: &str, spellings: &PathSpellings) -> (String, bool) {
     let mut out = String::with_capacity(token.len());
     let mut rest = token;
@@ -580,8 +586,7 @@ fn expand_placeholders(token: &str, spellings: &PathSpellings) -> (String, bool)
         };
         let candidate = &rest[open..=close];
         let Some(known) = PathSpellings::of_token(candidate) else {
-            // Not one of ours: kept as it is, and the scan goes on past it rather than stopping,
-            // so a token holding one of ours after a brace it does not know still gets it.
+            // Unknown brace: copy verbatim and keep scanning so a later known placeholder still expands.
             out.push_str(&rest[..=close]);
             rest = &rest[close + 1..];
             continue;
@@ -595,54 +600,56 @@ fn expand_placeholders(token: &str, spellings: &PathSpellings) -> (String, bool)
     (out, substituted)
 }
 
-/// One custom preview: the program, the names it claims, and the settings a preview of it
-/// is drawn with.
+/// One custom preview: the program, the extensions it claims, and the per-preset settings.
 ///
-/// It is a plain value rather than something with a lock of its own: the configuration holds the
-/// list, a read clones the one preset it found, and every reader asks `AppConfig` for it — so a
-/// preview on a worker thread never holds the configuration's lock while a program starts.
+/// Plain value with no lock: `AppConfig::custom_presets` holds the list; readers clone the preset
+/// they found (`src/formats/routing.rs::custom_preset_that_draws`,
+/// `src/shell/explorer_hook/hook_session.rs::cache_custom_presets`) so preview workers never hold
+/// the configuration lock while a program starts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CustomPreset {
-    /// The name the window lists it by, and the half of its section name after the prefix.
+    /// Display name; `section_of` lowercases it for the section name.
     pub name: String,
-    /// Whether this preset is active; disabled presets are skipped by `preset_for`.
+    /// Skipped by `preset_for` when false.
     pub enabled: bool,
-    /// The program, as the user typed or browsed to it. Empty is a preset with nothing to run,
-    /// which is a preset that claims nothing until one is given.
+    /// Program path/command as typed or browsed; blank means nothing to run (`exe_path` ->
+    /// `None`). `sanitize_program_input` strips CR/LF and wrapping quotes on read/save.
     pub exe: String,
-    /// Optional command-line arguments passed before (or around `{file}` instead of trailing) the hovered file path.
+    /// Command-line arguments: placeholders `{file}`/`{path}`/`{url}` expand per token and the
+    /// file is appended when none appears (`build_launch_args_with`); CR/LF stripped on read/save.
     pub arguments: String,
-    /// How the path is spelled where `arguments` stands it: `{file}` and the appended file read
-    /// this, `{path}` and `{url}` do not (see [`CustomPathMethod`]).
+    /// Spelling for `{file}` and the appended path only; `{path}`/`{url}` ignore it.
     pub path_method: CustomPathMethod,
-    /// The extensions it claims, each a bare extension without its dot, lowercased — the same
-    /// shape `formats::lists` keeps its own entries in.
+    /// Bare lowercased extensions, no dot, sanitized by `sanitize_extension_list` (ASCII alnum
+    /// plus `+`/`-`/`_`, deduped).
     pub extensions: Vec<String>,
-    /// Whether the target window keeps its normal frame or is captured borderless.
+    /// `Normal` keeps target chrome; `Borderless` strips it and captures client area only.
     pub window_mode: CustomWindowMode,
-    /// Capture/display technique used for this preset's target window.
+    /// Default `InProcessHook`.
     pub capture_technique: CustomCaptureTechnique,
-    /// How far past the launched pid discovery may look for that window.
+    /// Tree-walk depth for discovery and teardown; default `Disabled`.
     pub child_scope: CustomChildScope,
-    /// Whether a program begun by an activator or a stub — a packaged app, a Squirrel/NSIS
-    /// launcher — may be found by its image name or its install folder after the launched tree
-    /// has shown nothing.
+    /// Allow adopt-by-image-name/install-dir fallback once the launched tree shows nothing
+    /// (`broker_fallback_allowed`: after launcher exit or `BROKER_FALLBACK_GRACE`, or immediately
+    /// for `WindowsApps` packaged brokers); independent of `child_scope`.
     pub broker_fallback: bool,
-    /// What happens to the program's other windows while one of them is the picture.
+    /// Suppression of the program's other windows; default `CloakAndHide`.
     pub sibling_windows: CustomSiblingWindows,
-    /// Which of the program's windows is the picture: the largest, or the last one it made of the
-    /// same size class (see [`CustomPictureWindow`]).
+    /// Winner selection among candidate windows; default `NewestComparable`.
     pub picture_window: CustomPictureWindow,
-    /// Promotion technique used when pinning / opening this preset's file.
+    /// Pin/open promotion; default `DirectPromotion`.
     pub promotion_technique: CustomPromotionTechnique,
-    /// Placement strategy used for this preset's preview window.
+    /// Struct default `FollowTray`; `read_all` and the window's `Add` seed
+    /// `default_on_this_machine()` instead.
     pub placement: CustomPlacement,
-    /// How large the preview is drawn in the hover: following `Tray -> Scaling` by default, or an
-    /// explicit per-preset share of the room.
+    /// Preview sizing; default `FollowTray`.
     pub scaling: CustomScaling,
-    /// Whether to override per-process audio volume via WASAPI (`false` leaves app/Windows Volume Mixer in control).
+    /// When true, apply `volume` to the previewed processes via WASAPI
+    /// (`src/ui/preview_window/audio_session.rs::apply_custom_preview_volume`); false leaves the
+    /// app/Windows Volume Mixer in control.
     pub volume_enabled: bool,
-    /// The level a preview of it is played at, a percentage.
+    /// UNIT: percent, `0..=100` (`sanitize_volume` clamps to `MAX_VOLUME`); default
+    /// `DEFAULT_AUDIO_VOLUME` (10); applied only when `volume_enabled`.
     pub volume: u32,
 }
 
@@ -671,7 +678,9 @@ impl Default for CustomPreset {
 }
 
 impl CustomPreset {
-    /// A preset of this name and nothing else: what the window's own `Add` makes.
+    /// New preset with this sanitized name (`sanitize_name`, empty on failure) and defaults; the
+    /// window's `Add` calls this then overwrites `placement` with
+    /// `CustomPlacement::default_on_this_machine` (`src/ui/custom_preview_settings.rs::add_preset`).
     pub fn named(name: &str) -> Self {
         Self {
             name: sanitize_name(name).unwrap_or_default(),
@@ -679,33 +688,34 @@ impl CustomPreset {
         }
     }
 
-    /// The section this preset is written under.
+    /// Lowercased section name this preset is written under (`section_of`).
     pub fn section(&self) -> String {
         section_of(&self.name)
     }
 
-    /// The extensions as the window's one input shows them: `jpg, png, gif`.
+    /// Comma-space joined extensions for the window's input (`jpg, png, gif`); inverse of
+    /// `set_extensions_text`.
     pub fn extensions_text(&self) -> String {
         self.extensions.join(", ")
     }
 
-    /// The program, where the preset has one that could be started.
+    /// Trimmed `exe`, or `None` when blank. Does not check existence; routing resolves the path
+    /// through `src/formats/routing.rs::resolve_a_custom_presets_program`.
     pub fn exe_path(&self) -> Option<&str> {
         let exe = self.exe.trim();
         (!exe.is_empty()).then_some(exe)
     }
 
-    /// Whether this preset is one a preview can be made of: a program, and at least one name it
-    /// claims. A half-filled preset is one the window keeps and nothing previews.
+    /// Non-empty `name` + `exe_path` + at least one extension; `preset_for` requires this so a
+    /// half-filled preset stays in the window but claims nothing.
     pub fn is_usable(&self) -> bool {
         self.exe_path().is_some() && !self.extensions.is_empty() && !self.name.is_empty()
     }
 
-    /// Whether this preset claims `path`, by the extension the file ends in.
+    /// True when the file's extension (alone, ASCII-lowercased) is in `extensions`.
     ///
-    /// The extension alone, lowercased, because that is what the window's input takes and what
-    /// the file lists are read by: a preset naming `psd` claims `art.PSD` and does not claim
-    /// `art.psd.bak`. A name with no extension is never claimed.
+    /// CONTRACT: `art.PSD` matches `psd`; `art.psd.bak` (extension `bak`) and extensionless names
+    /// do not; file contents are never read.
     pub fn claims(&self, path: &Path) -> bool {
         let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
             return false;
@@ -714,15 +724,18 @@ impl CustomPreset {
         self.extensions.contains(&extension)
     }
 
-    /// The extensions as the window's input would sanitize them, which is what a save puts back
-    /// in the field: a comma-separated list of anything is reduced to the names it may hold.
+    /// Replaces `extensions` with `sanitize_extension_list(text)` (commas, leading dots, case and
+    /// invalid entries handled by the list sanitiser).
     pub fn set_extensions_text(&mut self, text: &str) {
         self.extensions = sanitize_extension_list(text);
     }
 
-    /// The preset reduced to what the file and the preview may hold: a name that can be a
-    /// section, a program path that is one line, the extensions read through the list's own
-    /// sanitiser, and the three settings inside their bounds.
+    /// Returns the preset bounded for storage/preview, or `None` when `sanitize_name` rejects the
+    /// name (`write_all` skips it).
+    ///
+    /// Applies `sanitize_name`, `sanitize_exe`, `sanitize_arguments`,
+    /// `sanitize_extension_list` (on the joined list), `CustomScaling::sanitized` and
+    /// `sanitize_volume`; enum fields and `broker_fallback`/`volume_enabled` pass through as-is.
     pub fn sanitized(mut self) -> Option<Self> {
         self.name = sanitize_name(&self.name)?;
         self.exe = sanitize_exe(&self.exe);
@@ -734,21 +747,20 @@ impl CustomPreset {
     }
 }
 
-/// The section name a preset's name is written under.
+/// Section name for `name`: `custom:` + lowercased name.
 ///
-/// **Lowercased, because the file's reader lowercases every section it parses** — so a section
-/// written as `[custom:Stress Test]` is read back as `custom:stress test`, and a file this app
-/// wrote would not be the file it reads. The name as the user typed it is the `name` key inside
-/// the section, which is what the window shows and what a save writes back.
+/// WHY lowercase: `configparser` 1.0 lowercases every section/key on parse and in `set`, so a
+/// mixed-case section would never read back under its own name. The typed-case name is stored in
+/// the section's `name` key (`write_all`/`read_all`) for the window and for saves.
 pub fn section_of(name: &str) -> String {
     format!("{SECTION_PREFIX}{}", name.to_lowercase())
 }
 
-/// A preset name reduced to what may be a section of the file and a tab of the window: letters,
-/// digits, spaces, `-`, `_` and `.`, trimmed, and no longer than [`MAX_NAME_CHARS`].
+/// Filters a preset name to Unicode alphanumerics, spaces, `-`, `_`, `.`; keeps at most
+/// [`MAX_NAME_CHARS`] chars, then trims whitespace and leading/trailing dots.
 ///
-/// `None` for a name that holds nothing once those are gone, which is a name the window refuses
-/// rather than writes as an empty section.
+/// CONTRACT: `None` when nothing remains (empty or only dots/spaces); the settings window refuses
+/// an empty name rather than writing an empty section.
 pub fn sanitize_name(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .trim()
@@ -762,15 +774,15 @@ pub fn sanitize_name(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// A program path reduced to what one `key=value` line may hold: trimmed, without the quotes a
-/// user copies around a path with spaces in it, and without a newline a paste may bring.
+/// Program-path sanitiser for one `key=value` line: delegates to `sanitize_program_input` (drops
+/// CR/LF, trims, trims wrapping `"`).
 fn sanitize_exe(raw: &str) -> String {
     sanitize_program_input(raw)
 }
 
-/// The program field as a paste hands it over: **Explorer's `Copy as path` (Ctrl+Shift+C) wraps the
-/// path in `"`**, so `"C:\Program Files\IrfanView\i_view64.exe"` is the program `C:\Program
-/// Files\IrfanView\i_view64.exe`, and a multi-line copy's line break is nobody's path.
+/// Normalizes a pasted program path: Explorer's `Copy as path` (Ctrl+Shift+C) wraps it in `"`, so
+/// `"C:\Program Files\Viewer\viewer.exe"` becomes the bare path; CR/LF from multi-line copies are
+/// removed, then whitespace and wrapping quotes are trimmed.
 pub fn sanitize_program_input(raw: &str) -> String {
     raw.replace(['\r', '\n'], "")
         .trim()
@@ -779,12 +791,17 @@ pub fn sanitize_program_input(raw: &str) -> String {
         .to_string()
 }
 
-/// Strip line breaks from the Arguments field while preserving spaces, quotes, flags, and `=`.
+/// Drops `\r`/`\n` from the Arguments field, preserving spaces, quotes, flags, `=` and `%`.
 pub fn sanitize_arguments(raw: &str) -> String {
     raw.replace(['\r', '\n'], "")
 }
 
-/// Reversible INI value escaping so `configparser` 1.0 never truncates at `;`/`#` or chokes on `[`/`]`.
+/// Percent-escapes `arguments` for `configparser` 1.0; inverse of `decode_ini_arguments`.
+///
+/// CONTRACT: `%` -> `%25`, `#` -> `%23`, `;` -> `%3B`, `[` -> `%5B`, `]` -> `%5D`; all else
+/// verbatim. WHY: `configparser`'s default comment symbols `;`/`#` truncate the value on parse; an
+/// unescaped `[` makes `parse` see a section header (or error without `]`) because
+/// `trimmed.find('[')` runs before `=`; escaping `%` first keeps decoding one-pass and unambiguous.
 pub(crate) fn encode_ini_arguments(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -800,7 +817,8 @@ pub(crate) fn encode_ini_arguments(raw: &str) -> String {
     out
 }
 
-/// Inverse of [`encode_ini_arguments`], leaving unencoded literal `%` (such as hand-edited `100%`) untouched.
+/// Inverse of [`encode_ini_arguments`]: decodes `%25`, `%23`, `%3B`, `%5B`, `%5D` in one pass;
+/// any other `%` (e.g. hand-edited `100%`) is left literal.
 pub(crate) fn decode_ini_arguments(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -830,6 +848,12 @@ enum ArgQuote {
     Single,
 }
 
+/// True when `s` is one span wrapped in a matching outer pair of `"` or `'` (len >= 2) that
+/// closes only at the last byte.
+///
+/// For `"`, counts backslashes per `CommandLineToArgvW`: an even run leaves the following `"`
+/// unescaped (so it must be the last byte), an odd run escapes it. For `'`, any interior `'`
+/// disqualifies (no escapes inside `'`).
 fn is_single_outer_quoted_span(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 2 {
@@ -866,18 +890,19 @@ fn is_single_outer_quoted_span(s: &str) -> bool {
     false
 }
 
-/// Parse an Arguments string into individual argv tokens following Windows `CommandLineToArgvW`
-/// backslash-before-quote rules plus single-quote grouping outside double quotes, unwrapping an
-/// accidental single outer wrapper quote around multiple flags/args while preserving real quoted values.
+/// Splits an `Arguments` string into argv tokens.
 ///
-/// **A quoted span is one argument unless what is inside it opens as a flag.** The unwrap exists for
-/// a run of flags copied from a docs page — `"--fullscreen --silent"` — and it is the one thing the
-/// CRT does not do. Taken one step too far it is a *path* torn into its words: VLC handed
-/// `"file:///E:/Videos/…/2026 - 02 - Batch/Sample Show/82.mkv"` asked for six media files
-/// (`…/2026`, `-`, `02`, …) and played none of them, which is the failure this predicate is written
-/// against — the old one unwrapped a span on *any* `-`-led word inside it, and a file name holding
-/// ` - ` has one. So the unwrap is taken only where the first word inside the span is a flag in its
-/// own right, or one of this app's three placeholders; every later word comes along with it.
+/// Grammar: Windows `CommandLineToArgvW` backslash-before-quote rules for `"`, plus `'...'`
+/// grouping only outside double quotes (backslashes literal inside `'`); an unclosed quote runs to
+/// end of input; whitespace separates tokens only outside quotes.
+///
+/// Unwraps one outer quoted span (`"--fullscreen --silent"`) only when its inner tokens look like
+/// an argument list (`looks_like_a_run_of_flags`: >= 2 tokens, first starts with a placeholder or
+/// is a flag); a quoted value (path, URL, `"--title=My Video"`) stays one argument.
+///
+/// WHY the narrow unwrap: an earlier rule unwrapped on any `-`-led word inside the span, which
+/// split a quoted VLC file URL whose path contained ` - ` into multiple media-file arguments and
+/// played none.
 pub fn parse_arguments(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if is_single_outer_quoted_span(trimmed) {
@@ -892,11 +917,9 @@ pub fn parse_arguments(raw: &str) -> Vec<String> {
     parse_arguments_raw(trimmed)
 }
 
-/// Whether a quoted span holds an argument *list* rather than one argument.
-///
-/// The first word decides: a flag opens a list, and so does a placeholder, while a value — a path,
-/// a file name, a URL — opens one argument that happens to have spaces in it (see
-/// `parse_arguments`).
+/// True when inner tokens of a quoted span look like an argument list: >= 2 tokens and the first
+/// starts with `{file}`/`{path}`/`{url}` or is a flag (`is_a_flag`).
+/// CONTRACT: a span whose first token is a value (path, file name, URL) stays one argument.
 fn looks_like_a_run_of_flags(tokens: &[String]) -> bool {
     let Some(first) = tokens.first() else {
         return false;
@@ -908,9 +931,8 @@ fn looks_like_a_run_of_flags(tokens: &[String]) -> bool {
             || is_a_flag(first))
 }
 
-/// A word that is a flag rather than the head of a path: `-`/`/`-led, carrying no `=` (a `--k=v`
-/// pair is one argument of its own) and no separator after the lead, which is what keeps `E:/…` and
-/// `/mnt/x` out — neither of them opens a run of flags.
+/// True for a flag token: `-`- or `/`-led, rest non-empty with none of `/`, `\`, `:` and no `=`
+/// anywhere (so `--k=v` is a single argument and `E:/…`/`/mnt/x` are not flags).
 fn is_a_flag(token: &str) -> bool {
     if token.contains('=') {
         return false;
@@ -921,6 +943,10 @@ fn is_a_flag(token: &str) -> bool {
     !rest.is_empty() && !rest.contains(['/', '\\', ':'])
 }
 
+/// Tokenizer for `parse_arguments`: `"` toggles quoting, `'` toggles only outside `"`, and
+/// backslashes are literal unless followed by `"`: a run of n before `"` becomes n/2 backslashes
+/// and, when n is even, a quote toggle (odd n emits a literal `"`). An unclosed quote extends to
+/// end; `""` yields an empty token.
 fn parse_arguments_raw(raw: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -991,21 +1017,21 @@ fn parse_arguments_raw(raw: &str) -> Vec<String> {
     args
 }
 
-/// Build the argv list (excluding argv[0]) for launching a custom preview with `arguments` and
-/// `file_path`.
+/// Builds argv (excluding argv[0]) for launching a custom preview with `arguments` and
+/// `file_path`, using the default plain `Path Method`.
 ///
-/// Three placeholders stand where the file goes: `{file}` in the preset's own [`CustomPathMethod`]
-/// spelling, `{path}` for the plain Windows path and `{url}` for a `file://` URL, so a preset that
-/// needs both a path and a URL in one command line has both. Any of them may be named more than
-/// once, and any of them may sit inside a value (`--input={file}`). Where no placeholder appears at
-/// all the file is appended last, in the method's own spelling — which is what a preset with no
-/// `arguments` gets.
-#[cfg_attr(not(test), allow(dead_code))] // The plain spelling's own name: every caller in the app asks `build_launch_args_with`, and the tests read this one as what "plain" means.
+/// CONTRACT: `{file}` (method spelling), `{path}` (plain Windows path) and `{url}` (`file://`
+/// URL) expand in any token, any number of times, including inside a value (`--input={file}`);
+/// when no placeholder appears the method-spelled file is appended last (empty `arguments` yields
+/// `[file]`). NOTE: app code calls `build_launch_args_with`; tests use this as the plain-method
+/// reference.
+#[cfg_attr(not(test), allow(dead_code))] // Test-only plain-method reference; app callers use `build_launch_args_with` (`src/ui/preview_window/custom_preview.rs`).
 pub fn build_launch_args(arguments: &str, file_path: &Path) -> Vec<String> {
     build_launch_args_with(arguments, file_path, CustomPathMethod::default())
 }
 
-/// [`build_launch_args`] in the spelling `method` names.
+/// `build_launch_args` with an explicit `Path Method`: expands placeholders per parsed token in
+/// one pass and appends `spellings.file` only when no token carried a placeholder.
 pub fn build_launch_args_with(
     arguments: &str,
     file_path: &Path,
@@ -1025,6 +1051,8 @@ pub fn build_launch_args_with(
     args
 }
 
+/// Parses a config bool: true/1/yes/on, false/0/no/off (trimmed, ASCII-case-insensitive); `None`
+/// on anything else so callers keep their default.
 fn parse_enabled(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
@@ -1033,10 +1061,13 @@ fn parse_enabled(value: &str) -> Option<bool> {
     }
 }
 
-/// Every preset written as its own section, in the order the window lists them.
+/// Writes every valid preset as its own `[custom:<lowercased name>]` section plus the
+/// `custom_preset_order` key in `[settings]`.
 ///
-/// The order is the list's own rather than the map's, which is what makes a file the app writes
-/// and a file it reads back name the same preset where two claim the same extension.
+/// CONTRACT: iterates `custom_presets` in window order, takes at most `MAX_PRESETS`, skips
+/// presets `sanitized()` rejects (invalid/empty name). `arguments` is percent-escaped via
+/// `encode_ini_arguments`. The order key lists every `sanitize_name`-accepted preset name in list
+/// order (even when empty) because `Ini` is a `HashMap` and section order is not preserved.
 pub fn write_all(config: &AppConfig, ini: &mut Ini) {
     for preset in config.custom_presets.iter().take(MAX_PRESETS) {
         let Some(preset) = preset.clone().sanitized() else {
@@ -1124,10 +1155,9 @@ pub fn write_all(config: &AppConfig, ini: &mut Ini) {
         ini.set(&section, "volume", Some(preset.volume.to_string()));
     }
 
-    // The order the window lists them in, which is what the top-to-bottom precedence is
-    // (`preset_for`). Read back from the settings section rather than from the order of the
-    // sections in the file, which is a map's order: alphabetical, and not the list's. Written
-    // even with nothing to name, so a file this build wrote is one that has the key.
+    // ORDER: `[settings] custom_preset_order` names top-first, matching preset_for precedence.
+    // Ini sections live in a HashMap and `read_all` sorts section names alphabetically, so file
+    // order cannot carry precedence; written even when empty so written files always have it.
     let names: Vec<String> = config
         .custom_presets
         .iter()
@@ -1136,12 +1166,19 @@ pub fn write_all(config: &AppConfig, ini: &mut Ini) {
     ini.set(CONFIG_SECTION, PRESET_ORDER_KEY, Some(names.join(", ")));
 }
 
-/// Every `[custom:<name>]` section read into the configuration, replacing what it held.
+/// Reads every `[custom:<name>]` section into `config.custom_presets`, replacing the old list.
 ///
-/// A section that names nothing, that repeats a name already read, or that is the hundred and
-/// first is dropped: the file is the user's to edit, and what the window can show is bounded.
-/// A key that is missing or unreadable leaves the preset at where a fresh one starts rather than
-/// dropping the preset — the name and the program are the two things worth keeping.
+/// CONTRACT: sections are sorted by name and accepted presets are capped at `MAX_PRESETS`; a
+/// section whose `name` key and section suffix both sanitize to nothing, or whose name duplicates
+/// an earlier one (ASCII-case-insensitive), is skipped. The `name` key preserves typed case; a
+/// missing/invalid `name` falls back to the lowercased section suffix (`section_of`). Unknown or
+/// missing keys keep defaults; `placement` is pre-seeded from
+/// `CustomPlacement::default_on_this_machine()`, so an absent or unrecognized `placement` gets the
+/// machine default, not `FollowTray`. Legacy `background=` keys are ignored.
+///
+/// ORDER: if `[settings] custom_preset_order` exists, presets are stably sorted by position in
+/// that comma-separated list (case-insensitive); presets it does not name keep the section-sorted
+/// alphabetical order at the end.
 pub fn read_all(ini: &Ini, config: &mut AppConfig) {
     let mut presets: Vec<CustomPreset> = Vec::new();
 
@@ -1156,8 +1193,8 @@ pub fn read_all(ini: &Ini, config: &mut AppConfig) {
         if presets.len() >= MAX_PRESETS {
             break;
         }
-        // The name as the user typed it, which the section cannot hold: a parsed section is
-        // lowercased, so the `name` key is what preserves the case (see `section_of`).
+        // Typed-case name: configparser lowercases sections on parse, so the `name` key is the
+        // only place the original case survives (see `section_of`).
         let named = ini
             .get(section, "name")
             .and_then(|name| sanitize_name(&name))
@@ -1238,7 +1275,7 @@ pub fn read_all(ini: &Ini, config: &mut AppConfig) {
                 preset.scaling = scale;
             }
         }
-        // Legacy `background=` keys in existing config.ini files are silently ignored.
+        // Legacy `background=` keys in existing config.ini files are ignored (never written/read).
         if let Some(ve) = ini.get(section, "volume_enabled") {
             if let Some(val) = parse_enabled(&ve) {
                 preset.volume_enabled = val;
@@ -1252,9 +1289,9 @@ pub fn read_all(ini: &Ini, config: &mut AppConfig) {
         presets.push(preset);
     }
 
-    // The order the window listed them in, which the sections themselves do not keep: a name the
-    // order names but the file does not hold is dropped, and one it does not name — a preset
-    // written by hand — keeps the place the sections gave it, at the end.
+    // ORDER: `custom_preset_order` restores window precedence; a name the order lists but the
+    // file does not hold is ignored, and a preset it does not name (hand-written) stays at the
+    // end in section-sorted order (stable sort).
     if let Some(order) = ini.get(CONFIG_SECTION, PRESET_ORDER_KEY) {
         let names: Vec<String> = order.split(',').filter_map(sanitize_name).collect();
         presets.sort_by_key(|preset| {
@@ -1268,13 +1305,13 @@ pub fn read_all(ini: &Ini, config: &mut AppConfig) {
     config.custom_presets = presets;
 }
 
-/// The preset that claims `path`: **the first usable, enabled one in the order the window lists
-/// them, top to bottom**, which is what lets a preset above another win the extensions both name.
+/// Returns the first preset claiming `path` in window order (top preset wins shared extensions).
 ///
-/// It is the question every side asks — the hook, the loader, the layout, the pin — and it is a
-/// plain read of the configuration the caller already holds rather than a lock of its own, so a
-/// hook callback may ask it (see `routing::custom_preset_for`). A preset with no program or no
-/// extension claims nothing: a half-filled tab is one the window keeps and no file is routed by.
+/// CONTRACT: `None` when `custom_preview_enabled` is false or `AppConfig::excludes(path)` matches
+/// (global exclusions outrank presets); else the first preset where `enabled && is_usable() &&
+/// claims(path)`. Plain read of `&AppConfig` with no lock, safe from the hook callback
+/// (`src/formats/routing.rs::custom_preset_for`); program resolution is a separate check in
+/// `src/formats/routing.rs::custom_preset_that_draws`.
 pub fn preset_for<'a>(config: &'a AppConfig, path: &Path) -> Option<&'a CustomPreset> {
     if !config.custom_preview_enabled || config.excludes(path) {
         return None;
@@ -1355,7 +1392,8 @@ mod tests {
         second.exe = "C:/Art.exe".into();
         second.set_extensions_text("jpg");
 
-        // "Art" sorts above "Painted" as a section; the written order is what puts Painted top.
+        // "Art" sorts before "Painted" alphabetically (read_all sorts sections);
+        // `custom_preset_order` is what restores Painted-first.
         let config = config_with(vec![first, second]);
         let mut ini = Ini::new();
         write_all(&config, &mut ini);
@@ -1562,7 +1600,8 @@ mod tests {
         assert_eq!(read.custom_presets[0].window_mode, CustomWindowMode::Normal);
         assert_eq!(read.custom_presets[0].scaling, CustomScaling::FollowTray);
 
-        // Legacy ini without `window_mode` and with `fit` / numeric `scaling` still loads cleanly.
+        // Legacy ini without `window_mode` and with `scaling=fit` loads as Normal +
+        // Override(FitToScreen).
         let mut legacy = Ini::new();
         legacy.set("custom:old", "name", Some("Old".into()));
         legacy.set("custom:old", "exe", Some("old.exe".into()));
@@ -1716,7 +1755,7 @@ mod tests {
             assert_eq!(p.child_scope, CustomChildScope::Disabled);
         }
 
-        // A new preset from the window's `+` starts where an unasked preset starts.
+        // A new preset from the window's `Add` starts where an unasked preset starts.
         assert_eq!(
             CustomPreset::named("Fresh").child_scope,
             CustomChildScope::Disabled
@@ -1838,9 +1877,9 @@ mod tests {
 
     #[test]
     fn picture_window_round_trips_and_defaults_to_newest_comparable() {
-        // **The window made last is the default**, which is the one MPV Player's helper window
-        // needed; a program with a single picture-shaped window is adopted without waiting for it
-        // (see `select_the_picture`), so nothing else pays for the choice.
+        // NewestComparable default: a visible winner is adopted at once; a hidden/unseen winner
+        // (even alone) waits for the settle (`Sightings::has_settled`), see
+        // `src/ui/preview_window/custom_preview.rs::select_the_picture`.
         assert_eq!(
             CustomPictureWindow::default(),
             CustomPictureWindow::NewestComparable
@@ -1961,10 +2000,8 @@ mod tests {
 
     #[test]
     fn placement_round_trips_and_defaults_to_the_machines_own_placement() {
-        // The struct's own default is the plain placement, and it is the same on every machine: what
-        // varies is the *row's* default, which is asked of the machine where a preset is made (see
-        // `CustomPlacement::default_on_this_machine`). A table that read the disk is a table a test
-        // could not assert.
+        // Struct default is FollowTray on every machine; `default_on_this_machine()` is seeded
+        // by `read_all`/`add_preset` and reads the disk for the hook DLL.
         assert_eq!(CustomPlacement::default(), CustomPlacement::FollowTray);
         assert_eq!(
             CustomPreset::named("Fresh").placement,
@@ -2004,9 +2041,8 @@ mod tests {
             assert_eq!(read.custom_presets[0].placement, placement);
         }
 
-        // **A preset with no `placement` key at all is a new one, and reads the machine's default.**
-        // A key that says `tray` was chosen by whoever wrote the file, and it is left alone; an
-        // unknown value is not a choice either and takes the same default as a missing key.
+        // Missing `placement` -> machine default; explicit `tray` stays FollowTray; unknown value
+        // falls back to the same machine default as a missing key.
         let mut legacy = Ini::new();
         legacy.set("custom:missing", "name", Some("Missing".into()));
         legacy.set("custom:missing", "exe", Some("a.exe".into()));
@@ -2140,10 +2176,9 @@ mod tests {
         );
     }
 
-    /// **A quoted path is one argument, whatever is inside its name.** The unwrap that reads a docs
-    /// page's `"--fullscreen --silent"` as two flags used to fire on any `-`-led word inside the
-    /// span, and a media file named `2026 - 02 - Batch/Sample Show/…` has one: VLC was handed six media
-    /// files (`…/2026`, `-`, `02`, …), asked for each of them, and played none.
+    /// A quoted path is one argument whatever its name holds: the old unwrap fired on any
+    /// `-`-led word inside the span, so a quoted VLC file URL containing ` - ` split into several
+    /// media-file arguments and played none.
     #[test]
     fn a_quoted_path_is_never_read_as_a_run_of_flags() {
         let real =
@@ -2153,8 +2188,7 @@ mod tests {
             vec![r"file:///E:/Videos/2026 - 02 - Batch/Sample Show/Sample Show - 82 (1080p).mkv"]
         );
 
-        // A plain path with a space in it is one argument as well, and so is a name that happens to
-        // open with a dash.
+        // A plain path with a space is one argument too, as is a name opening with a dash.
         assert_eq!(
             parse_arguments(r#""E:\Videos\2026 - 02 - Batch\Sample Show\82.mkv""#),
             vec![r"E:\Videos\2026 - 02 - Batch\Sample Show\82.mkv"]
@@ -2163,7 +2197,7 @@ mod tests {
             parse_arguments(r#""- a name that opens with a dash.mkv""#),
             vec!["- a name that opens with a dash.mkv"]
         );
-        // A drive letter is not a flag: `E:/…` is not a `/`-led word with something after it.
+        // A drive letter is not a flag: `E:/…` is neither `-`- nor `/`-led.
         assert_eq!(
             parse_arguments(r#""E:/Videos/a b.mkv""#),
             vec!["E:/Videos/a b.mkv"]
@@ -2214,10 +2248,8 @@ mod tests {
         );
     }
 
-    /// **Every method reads the plain path, the verbatim prefix off.** The Shell hands a hovered
-    /// file over as `\\?\E:\…`, and that form is a name no program resolves: VLC answered
-    /// `VLC is unable to open the MRL 'file://?/E%3A/…'` — a URL it reconstructed out of a prefix that
-    /// was never part of one — which is what a preset with no `Path Method` of its own was handed.
+    /// Every `CustomPathMethod::spell` strips the Shell's `\\?\` verbatim prefix: without it VLC
+    /// reconstructed `file://?/E%3A/…` and refused to open the MRL.
     #[test]
     fn no_method_hands_a_program_the_shells_verbatim_prefix() {
         let verbatim = Path::new(r"\\?\E:\Videos\82.mkv");
@@ -2250,7 +2282,7 @@ mod tests {
         );
     }
 
-    /// A path in a quoted `Arguments` field is **one argument**, and it arrives that way.
+    /// Quoted `{file}` in `Arguments` stays one argument and still arrives verbatim-stripped.
     #[test]
     fn a_quoted_path_reaches_the_program_as_one_argument() {
         let file = Path::new(r"\\?\E:\Videos\2026 - 02 - Batch\Sample Show\82.mkv");
@@ -2259,8 +2291,7 @@ mod tests {
             vec![r"E:\Videos\2026 - 02 - Batch\Sample Show\82.mkv"]
         );
 
-        // The shape a user pastes after reading a docs page still unwraps, and the file still goes
-        // on the end.
+        // A pasted flag run still unwraps, and the file is still appended.
         assert_eq!(
             build_launch_args_with(r#""--fullscreen --silent""#, file, CustomPathMethod::Plain),
             vec![
@@ -2276,7 +2307,7 @@ mod tests {
         let file = Path::new(r"E:\Videos\a b.mkv");
 
         // A method is what `{file}` and the appended file read, and what a preset with no
-        // `arguments` at all gets.
+        // `arguments` gets.
         assert_eq!(
             build_launch_args_with("", file, CustomPathMethod::FileUrl),
             vec!["file:///E:/Videos/a%20b.mkv"]
@@ -2290,28 +2321,25 @@ mod tests {
             vec!["--input=E:/Videos/a b.mkv"]
         );
 
-        // `{path}` and `{url}` say what they are whatever the row is set to, so one command line
-        // may carry both spellings at once.
+        // `{path}` and `{url}` ignore the row's method, so one command line may carry both.
         assert_eq!(
             build_launch_args_with("--a={path} --b={url}", file, CustomPathMethod::ShortPath),
             vec![r"--a=E:\Videos\a b.mkv", "--b=file:///E:/Videos/a%20b.mkv"]
         );
 
-        // A placeholder may be named twice, once in a value and once on its own.
+        // A placeholder may be repeated in one token.
         assert_eq!(
             build_launch_args_with("--pair={url}:{url}", file, CustomPathMethod::Plain),
             vec!["--pair=file:///E:/Videos/a%20b.mkv:file:///E:/Videos/a%20b.mkv"]
         );
 
-        // A brace that is nobody's is left as it was written, and does not stop the scan: a
-        // program whose own syntax has one still gets its file.
+        // An unknown brace is kept verbatim and does not stop the scan; a later `{file}` still expands.
         assert_eq!(
             build_launch_args_with("--x={nope} --y={file}", file, CustomPathMethod::Plain),
             vec![r"--x={nope}", r"--y=E:\Videos\a b.mkv"]
         );
 
-        // A file whose own name holds a placeholder is a file, not a second substitution: the
-        // expansion is one pass, and what it wrote is never read again.
+        // A file whose own name holds a placeholder is not substituted again: expansion is one pass.
         let named = Path::new(r"E:\Videos\{url}.mkv");
         assert_eq!(
             build_launch_args_with("{file}", named, CustomPathMethod::Plain),

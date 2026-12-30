@@ -1,5 +1,6 @@
-//! The configuration itself: every field a `config.ini` can hold, and the values a
-//! configuration that has just been made starts at.
+//! Runtime configuration state: persisted `config.ini` settings, extension lists and
+//! runtime-only flags. Fresh-install values come from `Default` (`super::defaults`,
+//! `super::setting_types`).
 
 use crate::formats::lists;
 use crate::readers::tone_map::Curve;
@@ -64,1015 +65,893 @@ use super::setting_types::{
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    /// Runtime-only, never persisted: `config.ini` did not exist when loaded
+    /// (`src/config/config/settings_io.rs`); carried across `reset_to_recommended`.
     pub is_first_run: bool,
+    /// Whether a logon starts this app; a mirror of machine state (HKCU `Run` value or
+    /// scheduled task; `src/app/startup.rs::machine`), not the authority. Default `true`.
     pub run_at_startup: bool,
-    /// Whether Windows starts this app as administrator when it starts it with Windows — the
-    /// `System -> Run as Administrator` row, off where the app starts.
+    /// Whether a logon starts this app elevated (`System -> Run as Administrator`); default
+    /// `false`.
     ///
-    /// It is a choice about the **machine** rather than about a preview: on, `Run at Startup`
-    /// stops writing a `Run` value and registers a scheduled task that starts this copy with the
-    /// highest run level (see `app::startup` and `app::task`), and it is that task's presence that
-    /// the row's checkmark is drawn from. A file that asks for it without asking for
-    /// `run_at_startup` asks for nothing yet: the choise is kept and nothing is written until
-    /// something is actually to be started at a logon.
+    /// CONTRACT: the tray checkmark reads machine state — a highest-run-level scheduled task
+    /// naming this copy, or the exe's compatibility-elevation mark (`app::startup::machine`).
+    /// With `run_at_startup` on, `Run at Startup` registers that task instead of an HKCU `Run`
+    /// value (a `Run` value can never elevate; `src/app/startup.rs`, `src/app/task.rs`). With
+    /// `run_at_startup` off the choice is kept and nothing is written until logon start is on.
     pub run_as_administrator: bool,
-    /// What this app does with the programs it hands a file over to while it is running elevated:
-    /// `System -> Elevate Hand-Offs (Warning)`. Off, the Shell's own unelevated token starts them
-    /// (see `app::hand_off`); on, they inherit this process's, which is what a user of a program
-    /// that only works as an administrator needs (see `DEFAULT_ELEVATE_HAND_OFFS`).
+    /// What an elevated run hands children: off launches through the Shell's unelevated token;
+    /// on lets them inherit this process's elevated token (`System -> Elevate Hand-Offs
+    /// (Warning)`). Default `false` (`DEFAULT_ELEVATE_HAND_OFFS`; `src/app/hand_off.rs`).
     pub elevate_hand_offs: bool,
-    /// Whether the app asks GitHub for a newer release on its own, at startup, on every opening
-    /// of the menu and once per `update_check_hours` — on where the app starts, and the
-    /// `System → Check for Updates` row is the switch (see `DEFAULT_CHECK_FOR_UPDATES`).
+    /// Whether the app checks GitHub for a newer release (`System -> Check for Updates`);
+    /// default `true`. Start, every tray-menu open and `TIMER_CHECK` share one period
+    /// (`update_check_hours`; `src/app/updates.rs::due_for_check`).
     pub check_for_updates: bool,
-    /// Whether an update a check finds is put on without asking — off where the app starts, and
-    /// the `System → Silent Auto-Update` row is the switch. It installs only while the app is idle,
-    /// and what a check finds over a pin or an open menu is owed until it is (see
-    /// `DEFAULT_SILENT_AUTO_UPDATE` and `updates::the_app_is_idle`).
+    /// Whether a found update installs without asking (`System -> Silent Auto-Update`); default
+    /// `false`. Install runs only while `src/app/updates.rs::the_app_is_idle`; an update found
+    /// over a pin, preview, menu or dialog stays owed (`AWAITING_INSTALL`) until idle.
     pub silent_auto_update: bool,
-    /// How often the update checks may ask GitHub, in hours — one period for both switches; the
-    /// `System → Check for Updates` row and its `Silent Auto-Update` are what they answer. See
-    /// DEFAULT_UPDATE_CHECK_HOURS.
+    /// Hours between update checks (`1..=168`, default `6`); one period shared by run start,
+    /// tray-menu opens and `TIMER_CHECK`. Read per check (`src/app/updates.rs::check_interval`);
+    /// clamped by `sanitize_update_check_hours`.
     pub update_check_hours: u64,
+    /// Hover dwell before showing a preview; UNIT: milliseconds (default `0` = immediate).
     pub hover_delay_ms: u64,
-    /// The hover half of the toggle key's gate: the switch the toggle key flips when its
-    /// `toggle_key_target` names the hover gate (or under a hover solo mode) and the one the
-    /// tray's **Enable Preview** row turns where that is the switch in force (see
-    /// `toggle_key_switch_is_on`). It stands *after* the mode: a hover is raised only where
-    /// `preview_mode` allows one and this is on (see `hover_gate_allows`).
+    /// Hover gate standing after `preview_mode`: a hover is raised only when the mode allows
+    /// hovers and this is on (`hover_gate_allows`). Flipped by the toggle key when the effective
+    /// target is `Both` or `HoverOnly` (`toggle_key_target_in_effect`); the tray's `Enable
+    /// Preview` checkmark reads `toggle_key_switch_is_on`. Default `true`.
     pub preview_enabled: bool,
-    /// What this run shows at all, before either gate under it is asked — both hovers and pins,
-    /// hovers with promotion-only pins, only hovers, or only pins (see `PreviewMode`).
+    /// What this run may raise at all: `Both` (default), `HoverPromotion` (hovers + promotion-only
+    /// pins), `HoverOnly`, or `PinOnly` (`PreviewMode`); both toggle gates stand after it.
     pub preview_mode: PreviewMode,
-    /// Whether a preview is made where a **browse dialog** is showing — the Common Item Dialog
-    /// another program draws for itself (see the `Preview Settings → General → Enable in Browse
-    /// Dialogs` row and `DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED`).
+    /// Whether browse dialogs (Common Item Dialog) are previewed listings
+    /// (`Preview Settings -> General -> Enable in Browse Dialogs`; default `true`).
     ///
-    /// Off, a dialog is no listing the app answers for and every road reads it as the window it was
-    /// before the feature: the class predicates stay dialog classes, because a hook callback may take
-    /// no lock, and the setting is published and read where a preview is decided instead (see
-    /// `app::seam::BROWSE_DIALOG_PREVIEWS`).
+    /// CONTRACT: class predicates stay dialog classes because hook callbacks may take no lock;
+    /// the setting is published via `app::seam::BROWSE_DIALOG_PREVIEWS` and read in
+    /// `src/app/seam.rs::a_listing_is_previewed`. Off, dialogs behave as before the feature.
     pub browse_dialog_preview_enabled: bool,
-    /// Whether a preview is made where **voidtools Everything** is showing its results (see the
-    /// `Preview Settings → General → Enable in Everything` row and `DEFAULT_EVERYTHING_PREVIEWS`).
-    ///
-    /// Off, Everything's result window is no listing the app answers for and every road reads it as
-    /// the window it was before the feature: the class predicate stays Everything's own, because a
-    /// hook callback may take no lock, and the setting is published and read where a preview is
-    /// decided instead (see `app::seam::EVERYTHING_PREVIEWS`).
+    /// Whether voidtools Everything result windows are previewed listings (`Preview Settings ->
+    /// General -> Enable in Everything`; default `true`). Off,
+    /// `src/app/seam.rs::a_listing_is_previewed` suppresses them via
+    /// `app::seam::EVERYTHING_PREVIEWS`; class predicates stay lock-free
+    /// (`src/shell/window_classes.rs::everything_class_matches`).
     pub everything_previews: bool,
-    /// Whether a preview is made where **Q-Dir** is showing its panes (see the `Preview Settings →
-    /// General → Enable in Q-Dir` row and `DEFAULT_Q_DIR_PREVIEWS`).
-    ///
-    /// Off, a Q-Dir frame is no listing the app answers for and every road reads it as the window it
-    /// was before the feature: the class predicate stays Q-Dir's own, because a hook callback may take
-    /// no lock, and the setting is published and read where a preview is decided instead (see
-    /// `app::seam::Q_DIR_PREVIEWS`).
+    /// Whether Q-Dir panes are previewed listings (`Preview Settings -> General -> Enable in
+    /// Q-Dir`; default `true`). Off, `src/app/seam.rs::a_listing_is_previewed` suppresses them via
+    /// `app::seam::Q_DIR_PREVIEWS`; class predicate stays lock-free
+    /// (`src/shell/window_classes.rs::q_dir_class_matches`).
     pub q_dir_previews: bool,
-    /// Whether a preview is made where **rustyfiles** is showing a folder (see the `Preview Settings →
-    /// General → Enable in rustyfiles` row and `DEFAULT_RUSTYFILES_PREVIEWS`).
-    ///
-    /// Off, a rustyfiles window is no listing the app answers for and every road reads it as the
-    /// window it was before the feature: the class predicate stays the GPUI class, because a hook
-    /// callback may take no lock, and the setting is published and read where a preview is decided
-    /// instead (see `app::seam::RUSTYFILES_PREVIEWS`).
+    /// Whether rustyfiles windows are previewed listings (`Preview Settings -> General -> Enable
+    /// in rustyfiles`; default `true`). Match is GPUI class plus process image; off suppressed via
+    /// `app::seam::RUSTYFILES_PREVIEWS` in `src/app/seam.rs::a_listing_is_previewed`.
     pub rustyfiles_previews: bool,
-    /// Whether a preview is made where **Arke** is showing a folder (see the `Preview Settings →
-    /// General → Enable in Arke` row and `DEFAULT_ARKE_PREVIEWS`).
-    ///
-    /// Off, an Arke window is no listing the app answers for and every road reads it as the window it
-    /// was before the feature: the class predicate stays Arke's own, and the setting is published and
-    /// read where a preview is decided instead (see `app::seam::ARKE_PREVIEWS`).
+    /// Whether Arke windows are previewed listings (`Preview Settings -> General -> Enable in
+    /// Arke`; default `true`). Off suppressed via `app::seam::ARKE_PREVIEWS`; class predicate
+    /// stays lock-free (`src/shell/window_classes.rs::arke_class_matches`).
     pub arke_previews: bool,
-    /// Whether a preview is made in **any other GPUI application** — the Zed editor and every other
-    /// program drawn by the same framework (see the `Preview Settings → General → Enable in GPUI App`
-    /// row and `DEFAULT_GPUI_APP_PREVIEWS`).
-    ///
-    /// Off where the app starts, because the class is every GPUI window's: on, the app tries the
-    /// generic path-and-row reader in every GPUI window it finds, and a window that names no path
-    /// answers nothing. It is published like the two above (see `app::seam::GPUI_APP_PREVIEWS`).
+    /// Whether other GPUI app windows (Zed and any `GPUI::Window`) are previewed (`Preview
+    /// Settings -> General -> Enable in GPUI App`; default `false`). WHY off: the class is shared
+    /// by all GPUI windows and generic rows often name no file path. Published as
+    /// `app::seam::GPUI_APP_PREVIEWS`.
     pub gpui_app_previews: bool,
-    /// The key that turns the gates on or off wherever it is pressed,
-    /// by the same spellings the trigger and pin keys accept.
+    /// Global toggle-key binding; default `f7` (`DEFAULT_TOGGLE_KEY`), same spellings as
+    /// `pin_key`/`trigger_key`. Press flips the effective gate(s) and is never swallowed.
     pub toggle_key: String,
-    /// What that key turns on and off: both gates, the hover gate, or the pin gate — a gate
-    /// after the mode, flipped and kept until it is pressed again (see `ToggleKeyTarget`).
+    /// Gate(s) the toggle key flips: `Both`, `HoverOnly` (default), or `PinOnly`
+    /// (`ToggleKeyTarget`). Read only in `Both` mode; solo modes force the matching gate
+    /// (`toggle_key_target_in_effect`).
     pub toggle_key_target: ToggleKeyTarget,
-    /// The modifier the trigger key watches, by name.
+    /// Key or chord held to gate previews, by name; default `alt` (`DEFAULT_TRIGGER_KEY`), same
+    /// binding spellings as `pin_key` (`src/shell/key_binding.rs`).
     pub trigger_key: String,
-    /// What holding it does: stop previews, or allow them.
+    /// What holding the trigger key does: `Disable` stops previews; `Enable` allows them
+    /// (`TriggerKeyMode::allows_previews`; default `Disable`).
     pub trigger_key_mode: TriggerKeyMode,
-    /// Whether the trigger key is watched at all. Off means previews behave as if
-    /// no key were held, whatever the mode says.
+    /// Whether the trigger key is watched; default `true`. Off binds nothing: previews behave as
+    /// if no key were held whatever the mode says.
     pub trigger_key_enabled: bool,
-    /// Whether the trigger key reaches a pinned preview: on, holding the key brings the pin
-    /// down with the previews it stops, and off — where the app starts — the key is not read
-    /// while a preview is pinned, up or collapsed into its bubble, since a pin is a window the
-    /// user put there rather than a hover for the key to hold back. It is the `Hold to Disable
-    /// Preview` mode the setting speaks for; the reverse mode is left as it is (see the
-    /// `Preview Mode → Trigger Key` submenu).
+    /// Whether the trigger key also reaches pins in `Disable` mode (default `false`).
+    /// Off: while a pin is up (expanded or bubble) the hook ignores the trigger key, since a pin
+    /// is the user's window. On: holding the key takes the pin down with the hovers. No effect in
+    /// `Enable` mode (`Preview Mode -> Trigger Key`; `src/shell/explorer_hook/main_loop.rs`).
     pub trigger_key_affect_pin_mode: bool,
-    /// The pin half of the toggle key's gate (the switch the toggle key flips where it names
-    /// pins, and no tray row of its own): the pin
-    /// key is watched only where `preview_mode` allows a pin and this is on (see
-    /// `pin_gate_allows`).
+    /// Pin gate standing after `preview_mode`: the pin key is watched only when the mode allows a
+    /// pin and this is on (`pin_gate_allows`); flipped by the toggle key only when its effective
+    /// target is `Both` or `PinOnly`. Default `true`; no tray row of its own. INVARIANT: `Both`
+    /// mode + `HoverOnly` target + this off strands the pin gate (`pin_gate_is_stranded`, repaired
+    /// by `repair_stranded_pin_gate`).
     pub pin_enabled: bool,
-    /// Whether a pinned window stays always on top of other windows.
+    /// Whether a pin stays above other windows; default `true`. Off, it is an ordinary window in
+    /// z-order and wears the app's taskbar button while up.
     pub pin_always_on_top: bool,
-    /// Whether `Always on Top` also reaches a detached window: off where the app starts, so a
-    /// window of its own keeps the answer it was detached with until the row beneath `Enable`
-    /// is ticked (see `DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW` and
-    /// `Pin Mode → Always on Top → Shared Across Windows`).
+    /// Whether `Always on Top` also applies to detached windows (`Pin Mode -> Always on Top ->
+    /// Shared Across Windows`; default `false`). Off, a detached window keeps the always-on-top
+    /// answer it was detached with (`pin_always_on_top_for`).
     pub pin_always_on_top_affect_detached_window: bool,
-    /// The key that pins the preview on screen, by name — the same spellings the
-    /// trigger key accepts, since both are read by the same table.
+    /// Key binding that pins the preview on screen; default `mouse3,space` (`DEFAULT_PIN_KEY`,
+    /// `src/shell/key_binding.rs`). Same binding spellings as `trigger_key`/`toggle_key`.
     pub pin_key: String,
-    /// What a pinned window's minimize button puts it away as: the round bubble left on the
-    /// desktop where the window stood, or the app's own button in the taskbar. It is where a
-    /// window goes rather than what it is, which is why it sits beside the pin's key rather than
-    /// in the walk (see `PinMinimizeTo`).
+    /// Where the pin's minimize button puts it: round desktop bubble (`Bubble`, default) or the
+    /// app's taskbar button (`Taskbar`) (`PinMinimizeTo`).
     pub pin_minimize_to: PinMinimizeTo,
-    /// Whether pin swaps keep the window's current bound or recompute size from scaling settings.
+    /// What a pin swap does with the size bound: `UntilResized` (default) carries the pin's
+    /// current bound; `UseScalingSettings` drops it and recomputes from the scaling settings
+    /// (`src/ui/preview_window/pin_swap.rs::pin_swap_space_for`).
     pub pin_scaling_mode: PinScalingMode,
-    /// Whether a double-click on a pin puts the window in the middle of the screen it stands on,
-    /// its size untouched: a window that has been carried off to a corner is put back where a
-    /// window is looked at rather than dragged back by hand. A window already in the middle is
-    /// left where it is — and a window fitted to the screen is already there, a fit being the
-    /// whole of the work area's height.
+    /// Whether a double-click on a pin centres it on its screen without resizing (default `true`).
+    /// A centred window stays put (`src/ui/preview_window/pin_geometry.rs::centred_box`). When
+    /// `pin_double_click_reset_size` is also on, that reset takes precedence and also centres.
     pub pin_double_click_center: bool,
-    /// Whether a double-click on a pin also puts the window back to the size the scaling settings
-    /// ask for the kind it is showing, rather than keeping the size a hand dragged it to: the size
-    /// a fresh take-up of the same file would have been given, at the share its kind's own setting
-    /// names, so that a window pulled small comes back to the size a preview of that file is
-    /// shown at — and one pulled wider than that comes back down to it. Off, a double-click is the
-    /// move alone, which is what the switch beside this one is (see `pin_double_click_center`).
+    /// Whether that double-click also resets the pin to the size its kind's scaling setting asks
+    /// for, in the middle of its screen (default `true`), instead of only centring. Read only when
+    /// `pin_double_click_center` is on; off = centre alone. Reset goes through the pin loop as
+    /// `PreviewMessage::PinBox` (`src/ui/preview_window/pin_geometry.rs::reset_pinned_size`).
     pub pin_double_click_reset_size: bool,
-    /// Whether a pin collapsed into its bubble holds the video it is playing where it is:
-    /// on, a film is paused the moment the window becomes a bubble and started again at the
-    /// second it was stopped at when the pin comes back up, and off, it plays on behind the
-    /// bubble as it always did (see the `Pin Mode` submenu).
+    /// Whether collapsing a pin to its bubble pauses a playing video and resumes at the same
+    /// second when restored; default `true` (off keeps playing). See
+    /// `src/ui/preview_window/pin_bubble.rs::bubble_playback_to_park`.
     pub pin_pause_video: bool,
-    /// The same question about a sound, which is a switch of its own because the two are two
-    /// different things to want quiet — a film a user wants to hear while the bubble is up,
-    /// and a podcast they want left alone while the pin beside it is restored (see
-    /// `pin_pause_video`).
+    /// Same bubble pause/resume for a pinned sound (default `true`); a separate switch because a
+    /// film and a sound want different quiet (`pin_pause_video`).
     pub pin_pause_audio: bool,
-    /// Whether a pin is shown another file while it is up: a file the pointer clicks, or one
-    /// the keyboard selects, becomes the pin's own — shown in the box the pin already has
-    /// rather than as a second preview beside it (see the `Pin Mode` submenu).
+    /// Whether a pin follows the listing: a clicked or keyboard-selected file replaces the pin's
+    /// file in place (`Pin Mode -> Update Preview`; default `true`). Off, the pin keeps its file
+    /// until closed.
     ///
-    /// It is a setting of its own rather than part of the pin, because a pin is also a window
-    /// to read or work in — a text frame, a video being watched — and one that swapped its file
-    /// out from under the hand every time a key crossed the folder would be a window nobody
-    /// could read. Off, the pin keeps the file it was taken up on until it is closed.
+    /// WHY separate setting: a pin is a window to read or work in; swapping on every listing key
+    /// would make it unreadable.
     pub pin_update_enabled: bool,
-    /// Whether that following includes the pointer's own hover, or only what the user asks for
-    /// with a click or a key: on, the pin is shown whatever the pointer settles on, one file
-    /// after another, the way a Quick Look window does; off, moving the pointer across a
-    /// listing leaves the pin alone (see `pin_update_enabled`).
+    /// Whether that following also includes pointer hover, not only click/key picks (default
+    /// `false`). On: the pin shows whatever the pointer settles on (Quick Look style); off:
+    /// crossing a listing leaves it alone (`pin_update_enabled`).
     pub pin_update_on_hover: bool,
-    /// Whether an update also brings the pin in front of the windows it was behind: on, the file
-    /// the user picks is shown in a window that is put at the top of its own band, without taking
-    /// the keyboard from the listing; off, the pin stays exactly where the user's own clicks put it
-    /// (see `pin_update_enabled`).
+    /// Whether an update also raises a non-always-on-top pin in front of what it was behind
+    /// (temporarily topmost while the user stays at the listing, including on arrival) without
+    /// taking the keyboard (`Move to Top`; default `true`). Always-on-top pins and bubbles are
+    /// unaffected (`src/ui/preview_window/pin_lifecycle.rs::a_pin_may_hold_the_front`).
     pub pin_update_move_to_top: bool,
-    /// What a walk anchored on a picture steps through (see `DEFAULT_PIN_NAV_IMAGE`).
+    /// Walk pool for a pin anchored on a picture: `Category` (default, pictures only) or `All`
+    /// (`PinNavFileTypes`; `Pin Mode -> Navigation -> Image`).
     pub pin_nav_image: PinNavFileTypes,
-    /// What a walk anchored on a video steps through (see `DEFAULT_PIN_NAV_VIDEO`).
+    /// Walk pool for a pin anchored on a video: `Category` (default, videos only) or `All`
+    /// (`DEFAULT_PIN_NAV_VIDEO`).
     pub pin_nav_video: PinNavFileTypes,
-    /// What a walk anchored on a sound steps through (see `DEFAULT_PIN_NAV_AUDIO`).
+    /// Walk pool for a pin anchored on a sound: `Category` (default, sounds only) or `All`
+    /// (`DEFAULT_PIN_NAV_AUDIO`).
     pub pin_nav_audio: PinNavFileTypes,
-    /// What a walk anchored on any other file steps through (see `DEFAULT_PIN_NAV_OTHERS`).
+    /// Walk pool for a pin anchored on any other file: `All` (default, every previewable file) or
+    /// `Category` (`DEFAULT_PIN_NAV_OTHERS`).
     pub pin_nav_others: PinNavFileTypes,
-    /// Whether the pin's menu is asked for with `Ctrl`+right-click rather than with a plain
-    /// right-click, which then navigates: off where the app starts, so a right-click is the menu
-    /// (see `DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU` and `Pin Mode -> QoL`).
+    /// Whether the pin's menu moves to `Ctrl`+right-click, leaving plain right-click to navigate
+    /// (default `false`; `Pin Mode -> QoL`). Plain right-click navigates only on a body page;
+    /// caption, sound card, text page and Chromium PDF viewer still open the menu
+    /// (`src/ui/preview_window/pin_menu.rs::pin_right_click_answer`).
     pub pin_ctrl_right_click_menu: bool,
-    /// How much a pinned window's caption says after the file's name: nothing but the name, the
-    /// standard set of facts, or the standard set and what more can be read of the file (see
-    /// `DEFAULT_PIN_INFO_MODE` and `Information -> Verbosity -> Pin Mode`).
+    /// How much a pin caption shows after the file name: `FilenameOnly`, `Standard` (default), or
+    /// `Verbose` facts (`PinInfoMode`; `Information -> Verbosity -> Pin Mode`).
     pub pin_info_mode: PinInfoMode,
-    /// How much a hovered preview's chrome bar says after the file's name: standard, verbose,
-    /// or more verbose (see `DEFAULT_HOVER_INFO_MODE` and
+    /// How much a hover chrome bar/footer shows after the file name: `Standard` (default),
+    /// `Verbose`, or `ExtremelyDetailed` (shown as `More Verbose`) (`HoverInfoMode`;
     /// `Information -> Verbosity -> Hover Preview`).
     pub hover_info_mode: HoverInfoMode,
-    /// What chrome a hovered preview wears: an opaque title bar above the preview, a translucent
-    /// bar over it, an info panel beside or around it, or none (see `DEFAULT_HOVER_CHROME_BAR`
-    /// and `Information -> Info Panel`).
+    /// Hover chrome style: opaque `ChromeBar` above preview, translucent `ChromeBarTransparent`
+    /// over it, `InfoPanel` beside/around it, or `None` (default) (`HoverChromeBar`;
+    /// `Information -> Info Panel`).
     pub hover_chrome_bar: HoverChromeBar,
-    /// Where the hover info panel is placed relative to the preview (see
-    /// `DEFAULT_INFO_PANEL_POSITION` and `Information -> Info Panel -> Position`).
+    /// Info-panel side relative to the preview: `Best` (default; layout picks most room), `Top`,
+    /// `Bottom`, `Left`, or `Right` (`InfoPanelPosition`; `Information -> Info Panel -> Position`).
     pub hover_info_panel_position: InfoPanelPosition,
-    /// How the hover info panel arranges its facts when it sits on the top or bottom of the
-    /// preview (see `DEFAULT_INFO_PANEL_HORIZONTAL` and `Information -> Info Panel -> Columns`).
+    /// Fact arrangement when the panel sits top/bottom: `SingleLine` (default) or one to five
+    /// columns (`InfoPanelMode`; `DEFAULT_INFO_PANEL_HORIZONTAL`).
     pub hover_info_panel_horizontal: InfoPanelMode,
-    /// How the hover info panel arranges its facts when it sits on the left or right of the
-    /// preview (see `DEFAULT_INFO_PANEL_VERTICAL` and `Information -> Info Panel -> Columns`).
+    /// Fact arrangement when the panel sits left/right: `OneColumn` (default) to `FiveColumns`
+    /// (`InfoPanelMode::VERTICAL`; `DEFAULT_INFO_PANEL_VERTICAL`).
     pub hover_info_panel_vertical: InfoPanelMode,
-    /// Whether the hover info panel persists in Pin Mode, staying beside the pinned preview and
-    /// following its updates when it is on (see `DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE`
-    /// and `Information -> Info Panel -> Persist in Pin Mode`). Off where the app starts.
+    /// Whether the info panel persists beside a pinned preview and follows its updates (default
+    /// `false`; `Information -> Info Panel -> Persist in Pin Mode`). GOTCHA: effective only when
+    /// `hover_chrome_bar == HoverChromeBar::InfoPanel`
+    /// (`src/ui/preview_window/pin_info.rs::current_pin_info_panel_mode`).
     pub hover_info_panel_persist_in_pin_mode: bool,
-    /// How see-through the translucent hover chrome bar is, `0` solid to `100` gone (see
-    /// `DEFAULT_HOVER_CHROME_TRANSPARENCY`). Hand-edited in `config.ini`.
+    /// Transparency of the translucent hover chrome bar; UNIT: percent `0` opaque..`100` gone
+    /// (`sanitize_hover_chrome_transparency` clamps). Default `25`; hand-edited `config.ini` only.
     pub hover_chrome_transparency: u32,
-    /// What a pinned window does when it loses the focus it held: nothing by default, which
-    /// leaves it standing where the user put it, or closing it as soon as focus moves elsewhere —
-    /// Explorer's next item included (see `DEFAULT_PIN_OUT_OF_FOCUS` and
-    /// `Pin Mode → Out of Focus`). Detached pins are never closed by it.
+    /// What a pin does when it loses focus or the user works elsewhere: `Nothing` (default) keeps
+    /// it standing; `Close` closes on focus loss or first outside press (`PinOutOfFocus`). Detached
+    /// pins are never closed (`src/ui/preview_window/pin_lifecycle.rs::a_pin_may_close_out_of_focus`).
     pub pin_out_of_focus: PinOutOfFocus,
-    /// Whether `Out of Focus → Close` also closes an `Always on Top` pin: off where the app
-    /// starts, so an always-on-top pin is left standing unless the row beneath `Close` is
-    /// ticked (see `DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP` and
-    /// `Pin Mode → Out of Focus → Affect Always On Top`).
+    /// Whether `Close` also closes an `Always on Top` pin; default `false` leaves always-on-top
+    /// pins standing (`Pin Mode -> Out of Focus -> Affect Always On Top`). Read only when
+    /// `pin_out_of_focus == Close`.
     pub pin_out_of_focus_affect_always_on_top: bool,
-    /// Which windows the pin mode shortcut reaches beyond the focused pin: `Global`,
-    /// `ExplorerOnly` or `InFocusOnly` (see `DEFAULT_PIN_SHORTCUTS_MODE` and
-    /// `Pin Mode → Shortcuts`). The two older switches beside it are kept in step with this one.
+    /// Reach of the pin shortcut beyond the focused pin: `Global` (anywhere), `ExplorerOnly`
+    /// (Explorer or supported listing foreground), or `InFocusOnly` (default) (`PinShortcutsMode`;
+    /// `Pin Mode -> Shortcuts`). Legacy booleans are kept in step by `set_pin_shortcuts_mode`;
+    /// `pin_shortcuts_mode_in_force` ORs `pin_shortcuts_global_mode` in for hand edits.
     pub pin_shortcuts_mode: PinShortcutsMode,
-    /// Whether the pin mode shortcut works globally rather than only while a supported listing is
-    /// in the foreground: off where the app starts (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` and
-    /// `Pin Mode → Shortcuts → Global Mode`).
+    /// Legacy `Global Mode` switch (default `false`); `pin_shortcuts_mode_in_force` ORs it in, so
+    /// `true` forces `Global` over `pin_shortcuts_mode`. Kept in step by `set_pin_shortcuts_mode`;
+    /// seeds `pin_shortcuts_mode` when that key is absent (`src/config/config/ini_mapping.rs`).
     pub pin_shortcuts_global_mode: bool,
-    /// Whether `Explorer Only` is the pin shortcut's mode: off where the app starts, now that
-    /// `In-Focus Only` is the default, so the pin key answers an unfocused pin only while
-    /// Explorer or another supported listing is in front (see
-    /// `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY` and `Pin Mode → Shortcuts → Explorer Only`).
+    /// Legacy `Explorer Only` switch (default `false`; `In-Focus Only` is the default mode). Only
+    /// consulted when `pin_shortcuts_mode` is absent in `config.ini` to seed that field; runtime
+    /// reach reads `pin_shortcuts_mode_in_force`, never this. Written in step by
+    /// `set_pin_shortcuts_mode`.
     pub pin_shortcuts_explorer_only: bool,
-    /// Whether the pin shortcut's mode (`Global Mode`, `Explorer Only` or `In-Focus Only`)
-    /// also answers an `Always on Top` pin that does not hold the keyboard: on where the app
-    /// starts, so an always-on-top pin is answered like any other pin unless the row beneath the
-    /// mode is unticked (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP` and
-    /// `Pin Mode → Shortcuts → Affect Always On Top`).
+    /// Whether any shortcut mode reaches an `Always on Top` pin that does not hold the keyboard
+    /// (default `true`; `Pin Mode -> Shortcuts -> Affect Always On Top`). Detached pins are always
+    /// immune (`src/ui/preview_window/pin_lifecycle.rs::global_mode_reaches_the_pin`).
     pub pin_shortcuts_global_mode_affect_always_on_top: bool,
-    /// Whether the pin mode shortcut wins over a conflicting Space shortcut of the file on screen
-    /// (a video's pause, a sound's hold, a document's scroll): off where the app starts, so the
-    /// file's own shortcut stays in charge (see `DEFAULT_PIN_SHORTCUTS_PRIORITIZE` and
-    /// `Pin Mode → Shortcuts → Prioritize Shortcuts`).
+    /// Whether the pin shortcut wins over a conflicting Space action of the file on screen (video
+    /// pause, sound hold, Chromium document scroll); default `false` leaves the file's own
+    /// shortcut in charge (`Pin Mode -> Shortcuts -> Prioritize Shortcuts`).
     pub pin_shortcuts_prioritize: bool,
-    /// The key that opens the file a focused pin shows in its default app: `Enter` where the app
-    /// starts, by the same spellings the pin key accepts (see `DEFAULT_PIN_OPEN_KEY`).
+    /// Key that opens a focused pin's file in its default app; default `enter`
+    /// (`DEFAULT_PIN_OPEN_KEY`), same binding spellings as `pin_key`.
     pub pin_open_key: String,
     pub follow_cursor: bool,
     pub bypass_placement: bool,
-    /// How far a preview is placed clear of the item it is about, so the file the
-    /// pointer is on or the keyboard is focused on stays readable while its preview is
-    /// up. `Filename` by default, and it is the name that makes it so: the name of the
-    /// file being previewed is part of what the preview is about, and a preview that
-    /// covers it hides the one thing the pointer's item says, while the columns a row
-    /// writes beside the name are not the file's own. What is kept off is the name
-    /// where it is drawn rather than the column it sits in, so a short name leaves the
-    /// rest of its column to be covered; `FilenameColumn` keeps previews off the whole
-    /// of that column, `Details` off the columns beside it as well, and `Off` puts them
-    /// back where the position modes alone would have them.
+    /// How far a preview stays clear of the item it is about (pointer item or keyboard focus):
+    /// `Filename` (default) keeps the drawn name extent clear, not its whole column;
+    /// `FilenameColumn` avoids the whole name column; `Details` avoids every item column; `Off`
+    /// leaves placement modes alone (`AvoidMode`; `DEFAULT_AVOID_MODE`).
     pub avoid_mode: AvoidMode,
-    /// How long the same file waits before a preview of it is put up again, in
-    /// milliseconds: what keeps a pointer that crosses a file it has just left from
-    /// putting the preview back up on its way past (see
+    /// Re-hover delay for a suppressed same-file preview; UNIT: milliseconds (default `200`).
+    /// Effective wait is `max(hover_delay_ms, this)` (`src/shell/explorer_hook/main_loop.rs`;
     /// `DEFAULT_SAME_FILE_REHOVER_DELAY_MS`).
     pub same_file_rehover_delay_ms: u64,
-    /// How long the pointer must be still before a preview is put up for what it is on,
-    /// in milliseconds: what keeps a pointer crossing a list from answering every file it
-    /// passes on its way (see `DEFAULT_SETTLING_DELAY_MS`).
+    /// Pointer rest time required before a preview appears; UNIT: milliseconds (default `0`, no
+    /// wait). Applies to pointer hovers only; keyboard previews are not gated
+    /// (`src/shell/explorer_hook/main_loop.rs`; `DEFAULT_SETTLING_DELAY_MS`).
     pub settling_delay_ms: u64,
-    /// Whether the keyboard driving Explorer holds a parked pointer back rather than
-    /// sharing the screen with it: with this on, the file under a pointer that has not
-    /// been moved since a key press does not preview of its own — a key pressed onto an
-    /// item with no preview to give reads exactly as one pressed onto an item that has a
-    /// preview — until the pointer takes its turn back with a move or a wheel, or a
-    /// folder change hands it over. It is on where the app starts; switched off, the
-    /// pointer's own hover raises a preview whenever a file is under it, whatever the
-    /// keyboard is doing, and a key pressed onto an item with no preview to give leaves
-    /// that hover standing (see `explorer_hook`).
+    /// Whether Explorer keyboard input holds back a parked pointer and owns the screen (default
+    /// `true`). On: a file under a pointer not moved since a key press does not preview until the
+    /// pointer moves, wheels, or a folder change hands control over. Off: pointer hover previews
+    /// regardless of keyboard state, and a key on an item with no preview leaves that hover
+    /// standing (`src/shell/explorer_hook/main_loop.rs`).
     pub prioritize_keyboard: bool,
-    /// How often the app looks at the pointer's world while Explorer has focus, in
-    /// milliseconds (see `DEFAULT_TICK_MS`).
-    ///
-    /// The one timing that is about the app rather than about a hover: it is the loop's
-    /// own tick, so it sets how soon a move is answered, how soon the file under a
-    /// parked pointer is read again, and — with them — what the app costs while a folder
-    /// window is in front. Every look is a crossing into Explorer, which is why a tick
-    /// of nothing is not offered and a very small one is clamped rather than honoured.
-    /// What does not move with it: the keyboard's own probe, which keeps its rate (see
-    /// `explorer_hook`), and the folder, display and state checks, which are
-    /// amortizations of expensive enumerations with clocks of their own.
+    /// Explorer-focus hook loop tick; UNIT: milliseconds (default `15`; clamped `8..=1000` by
+    /// `sanitize_tick_ms`). Bounds answer latency for moves and parked-pointer re-reads and the
+    /// per-tick cost of crossing into Explorer. Keyboard focus probes keep their own interval;
+    /// folder, display and state checks use separate amortization clocks
+    /// (`src/shell/explorer_hook/main_loop.rs`).
     pub tick_ms: u64,
-    /// How long a hover's load may run before the waiting spinner is put up for it,
-    /// in milliseconds. `0` puts it up with the load.
-    ///
-    /// The one spinner timing there is: every kind of preview is answered by it — a
-    /// decode, a page Office is rendering, a browser that has to start — so what the
-    /// number says is the one thing it means, how long a wait is given before it is
-    /// shown as one.
+    /// Delay after a hover load starts before the waiting spinner shows; UNIT: milliseconds
+    /// (`0` = show with the load; default `250`; clamped `<=10000` by `sanitize_spinner_delay_ms`).
+    /// One timing for every preview kind (decode, Office render, browser start).
     pub spinner_delay_ms: u64,
-    /// How long the image inside a pinned window takes to swing back to its place once a zoom out has
-    /// brought the picture within a notch of the fit, in milliseconds.
+    /// Phase-1 return swing of a pinned image brought within a zoom notch of fit; UNIT:
+    /// milliseconds (`0` disables the bounce; default `100`; clamped `<=10000` by
+    /// `sanitize_pin_zoom_bounce_ms`; `src/ui/preview_window/pin_zoom.rs::bounce_swing`).
     pub pin_zoom_bounce_ms: u64,
-    /// Whether the subtle bounce past center is enabled after the image moves home.
+    /// Enables the phase-2 overshoot past centre after the image moves home; default `true`.
+    /// Effective only with `pin_zoom_bounce_speed_ms > 0` and `pin_zoom_bounce_power > 0`.
     pub pin_zoom_bounce_gate: bool,
-    /// How fast the image snaps back to the correct position after bouncing, in milliseconds.
+    /// Phase-2 overshoot duration after the image moves home; UNIT: milliseconds (`0` disables
+    /// the overshoot; default `0`; clamped `<=5000` by `sanitize_pin_zoom_bounce_speed_ms`).
+    /// Swing is `-power * sin(pi * t)` over this duration.
     pub pin_zoom_bounce_speed_ms: u64,
-    /// How far the bounce drifts past the correct position, as a fraction of the pan offset.
+    /// Peak phase-2 overshoot as a fraction of the pan offset; UNIT: fraction `0.0..=1.0`
+    /// (default `0.04`). GOTCHA: `sanitize_pin_zoom_bounce_power` reads values `> 1.0` as percent
+    /// (`v / 100`), maps negative/non-finite to `0.0`, then clamps.
     pub pin_zoom_bounce_power: f32,
-    /// Vertical pixel alignment offset for the audio preview mark beside the filename.
+    /// Vertical alignment offset for the audio card's mark beside the filename; UNIT: logical
+    /// pixels (default `0.0`; clamped `-100.0..=100.0` by `sanitize_audio_mark_offset_y`,
+    /// non-finite -> default).
     pub audio_mark_offset_y: f32,
+    /// Playback cap for animated WebP; UNIT: frames/s, `1..=90`, `0` -> default `90`
+    /// (`sanitize_webp_playback_fps`; hand-edited `config.ini`, no tray row).
     pub webp_playback_fps: u32,
-    /// The top a pinned animation's FPS slider opens at: 1 frame a second at the bottom of
-    /// it, the file's own pace where it is drawn, and this at the top (see `PinFps`).
+    /// Top of a pinned animation's FPS slider; the groove maps linearly `1..=animated_fps_max` fps
+    /// and the thumb opens at the file's detected pace (`PinFps::detected`). Default `180`; clamped
+    /// `1..=960` by `sanitize_animated_fps_max`; ceiling only, a slower file keeps its own pace.
     pub animated_fps_max: u32,
-    /// Memory the decoded-image cache may hold, in megabytes. `0` switches the
-    /// cache off, so every preview is decoded again.
+    /// Decoded-image cache budget; UNIT: megabytes (default `128`, clamped `<=16384` by
+    /// `sanitize_image_cache_mb`). `0` disables caching (every preview re-decoded). A single frame
+    /// larger than the whole budget is not cached at all
+    /// (`src/ui/preview_window/image_cache.rs::image_cache_put_into`).
     pub image_cache_mb: u32,
-    /// What the caches that are not stacks of decoded frames may hold between hovers, in
-    /// megabytes — the tray's `Performance → Memory → Others`.
-    ///
-    /// A parsed text document, an archive's listing and the one picture the image converter
-    /// develops for a preview larger than the frame cache are three kinds of thing the frame budget
-    /// beside it cannot see, and they are the three a sweep of a folder leaves behind. What is held
-    /// is measured in bytes — the document's text and its line index, an entry's name, the PNG the
-    /// engine wrote — and given back least recently used first until the whole of it fits, so the
-    /// number the row offers is one a user can compare against Task Manager. `0` holds nothing
-    /// between hovers, which is the same answer `image_cache_mb = 0` gives for frames.
+    /// Budget for in-memory caches holding no decoded frames: parsed text documents, archive
+    /// listings, and the one converted PNG too large for the frame cache; UNIT: megabytes (default
+    /// `128`, clamped `<=16384`; `Performance -> Memory -> Others`). Measured in held bytes,
+    /// evicted LRU until within budget; `0` holds nothing between hovers (same as
+    /// `image_cache_mb = 0`). Read per hover via `others_cache_limit_bytes`
+    /// (`src/config/config/defaults.rs`).
     pub others_cache_mb: u32,
-    /// The backdrop a picture is drawn over — and every other preview that is not a
-    /// document: a PDF page, a painted text frame, a page Office rendered.
+    /// Backdrop for pictures and other self-drawn previews; also PDF/Ebook pages, text frames and
+    /// Office document pages. Default `Checkerboard` (`formats::routing::backdrop_of`,
+    /// `DEFAULT_IMAGE_BACKGROUND`).
     pub image_background: TransparentBackground,
-    /// Whether EXIF is applied to a picture and shown on its details card. On by default,
-    /// because orientation is EXIF's and a picture stored sideways is drawn sideways
-    /// without it (see `formats::metadata`).
+    /// Whether EXIF is applied to pictures (orientation) and shown on the details card; default
+    /// `true` — orientation lives in EXIF (`src/formats/metadata.rs`).
     pub metadata_exif: bool,
-    /// Whether IPTC is shown on the details card. It is editorial text, not a pixel.
+    /// Whether IPTC is shown on the details card; default `false`. Editorial text only, never pixels.
     pub metadata_iptc: bool,
-    /// Whether XMP is shown on the details card, and its orientation used where EXIF is off.
+    /// Whether XMP is shown on the details card and its orientation used when EXIF is off or
+    /// absent; default `false` (`src/formats/metadata.rs::Metadata::orientation`).
     pub metadata_xmp: bool,
-    /// Whether a C2PA provenance box is noticed and shown.
+    /// Whether a C2PA provenance box is shown on the details card; default `false`.
     pub metadata_c2pa: bool,
-    /// Whether the embedded ICC profile is applied to the picture's colours.
+    /// Whether an embedded ICC profile is applied to the picture's colours; default `false`.
     pub metadata_icc: bool,
-    /// Whether the camera maker's notes are summarized on the details card.
+    /// Whether camera maker notes are summarized on the details card; default `false`.
     pub metadata_maker_notes: bool,
-    /// The backdrop the band beside a zoomed picture is filled with.
+    /// Backdrop for the band exposed when a zoomed pinned picture moves off its window.
     ///
-    /// A setting of its own for the reason the one above is not: what stands behind a
-    /// picture nobody has touched is the file's own business — a photograph's transparency
-    /// is the photograph's — while the band a hand has carried the picture off its window
-    /// is the window's, the frame around a picture rather than a page behind one. It is
-    /// read for that band and nothing else, so a hover and a pin at the size of its window
-    /// are composited over the backdrop the file's kind asks for exactly as they always
-    /// were (see `zoom_background` and `sanitize_zoom_background`).
+    /// Read only for that band and only when the picture is opaque
+    /// (`src/ui/preview_window/pin_model.rs::pinned_band_backdrop`); a transparent picture keeps
+    /// its kind's backdrop. Menu offers black (default), white and checkerboard;
+    /// `sanitize_zoom_background` maps hand-edited `transparent` -> black.
     pub zoom_background: TransparentBackground,
-    /// The backdrop a font specimen is drawn over.
-    ///
-    /// A setting of its own for the reason the one above is: a specimen is a page with text
-    /// on it rather than a picture that carries transparency of its own, and what stands
-    /// behind the glyphs is the page's business. The transparent one is the case with a rule
-    /// of its own — there is no colour of text that reads over whatever the desktop happens
-    /// to be — so the glyphs there are drawn light with a soft dark shadow behind them (see
-    /// `webview_preview::font_page`).
+    /// Backdrop a font specimen page is drawn over; default `White`.
+    /// `Transparent` has its own ink rule: light glyphs (`#f2f2f2`) with a dark text-shadow so
+    /// text reads over any desktop (`src/engines/webview_preview/pages.rs::specimen_ink`).
     pub font_background: TransparentBackground,
-    /// The backdrop a `.dds` texture is drawn over.
+    /// Backdrop a `.dds` texture is drawn over; default `White`.
     ///
-    /// A setting of its own for a reason of the format's rather than of the picture's: a
-    /// texture's alpha channel is very often not alpha at all — a mask, a height, the
-    /// roughness of a material, or a channel a tool never touched and left at zero — so a
-    /// texture is the one kind of picture whose transparency says least about what is
-    /// behind it, and the one kind a reader may want composited differently from a
-    /// photograph (see `dds_image`). For the same reason the two backdrops that show what
-    /// stands behind a preview are not offered for a texture at all — the menu lists the
-    /// two that are a page, black and white — and a file that names one of the other two
-    /// is read as the one this setting starts at (see `sanitize_dds_background`).
+    /// Texture alpha is often a mask, height or roughness rather than transparency, and DX10
+    /// "opaque" textures are drawn as if every texel were. Menu offers only the two pages (black,
+    /// white); `sanitize_dds_background` maps hand-edited `transparent`/`checkerboard` -> `White`
+    /// (`src/readers/dds_image.rs`).
     pub dds_background: TransparentBackground,
-    /// The backdrop a design document is drawn over.
-    ///
-    /// A setting of its own for the reason a texture's is: what a document is previewed
-    /// from is the picture the file keeps of the whole thing — a merged image, or the
-    /// flattened document a project container holds — and that picture is as often one a
-    /// designer saved with its transparency as it is one to be looked at against a page,
-    /// so what stands behind it is worth being a setting rather than a guess.
+    /// Backdrop a design document is drawn over; default `Checkerboard`.
+    /// Design previews use the file's merged/flattened picture, whose transparency belongs to the
+    /// document (not a texture's alpha).
     pub design_background: TransparentBackground,
-    /// The backdrop a page of HTML is drawn over.
-    ///
-    /// A setting of its own for the reason a specimen's is: a page is a page, and what is
-    /// behind it is the page to read it against rather than a transparency to be shown
-    /// through — the markup brings its own colours and a background behind it is only ever
-    /// the page's. Three of the four backdrops are offered, all but the transparent one, so
-    /// a file that names transparency — which is what a page's preview was held at before
-    /// the kind had a setting of its own — is read as the one this setting starts at rather
-    /// than kept as a value the menu beside it has no item for (see
-    /// `sanitize_html_background`).
+    /// Backdrop a page of HTML is drawn over; default `White`.
+    /// Menu offers black, white and checkerboard (no transparent: markup brings its own colours);
+    /// hand-edited `transparent` maps to `White` via `sanitize_html_background`.
     pub html_background: TransparentBackground,
-    /// The backdrop a vector drawing is drawn over.
-    ///
-    /// A setting of its own because a drawing is made for a page and says nothing about it
-    /// — the records of a metafile are what was drawn and not the sheet under it, and an
-    /// SVG document's own opacity is not a photograph's — so what stands behind the marks
-    /// is this app's answer rather than the file's. For the document half of the kind the
-    /// page is the engine's and this is the colour it is given; the checkerboard among the
-    /// four is the page's own there, since a browser can be handed a colour and nothing
-    /// else (see `webview_preview::frame_page`).
+    /// Backdrop a vector drawing (SVG or metafile) is drawn over; default `Checkerboard`.
+    /// For the engine-drawn SVG half the browser is given a colour only, so the page paints the
+    /// checkerboard squares itself (`src/engines/webview_preview/pages.rs::frame_page`).
     pub vector_background: TransparentBackground,
+    /// Video soundtrack volume; UNIT: percent `0..=100` (`sanitize_volume` clamps; menu values not
+    /// required); default `0` (silent). Detached windows read their own remembered level instead
+    /// (`app::detach::detached_volume`).
     pub video_volume: u32,
-    /// The volume a sound file is previewed at, as a percentage of what the file holds.
-    ///
-    /// A setting of its own rather than the video's above it, because the two are hovered for
-    /// different things: a video's soundtrack is played while its picture is looked at, and a
-    /// sound file is played instead of being drawn at all. Which of the two a file answers to
-    /// is the kind the router gave it, so a video whose streams hold no picture answers to
-    /// this one — the same answer the card beside it is drawn from.
+    /// Sound-file preview volume; UNIT: percent `0..=100` (`sanitize_volume`), default `10`.
+    /// Separate from `video_volume` because a sound preview is the sound itself, not a picture's
+    /// soundtrack; files the probe found to hold no picture route here too
+    /// (`src/ui/preview_window/audio_engine.rs::current_audio_volume`). Detached windows read their
+    /// own remembered level instead.
     pub audio_volume: u32,
-    /// Where in the file a sound starts playing — the same question the volume above it
-    /// answers, and a setting of its own for the same reason: what a hover on a sound is
-    /// worth depends on how much of it is heard, and a file being listened to again is
-    /// usually wanted from where it was left rather than from the top (see `AudioSeek`).
+    /// Where a hovered sound starts: `Remember` (default; per-file resume kept in memory and temp
+    /// across runs), `Start`, `Middle`, or `Random` (`AudioSeek`). Read when playback starts, so a
+    /// change applies from the next hover
+    /// (`src/ui/preview_window/audio_engine.rs::current_audio_seek`).
     pub audio_seek: AudioSeek,
-    /// The band a *pinned* sound's beat card follows, which the ripples drawn over it are
-    /// gated behind: the top of the band in hertz — the bottom is fixed at `MIN_BEAT_HZ` —
-    /// or `off` for a card whose ripples follow nothing (see `BeatHz`).
+    /// Top of the beat band (Hz) a pinned sound card's ripples follow; bottom fixed at
+    /// `MIN_BEAT_HZ` (20), top clamped `20..=16000`, default `Top(250)`, or `Off` (`BeatHz`).
     pub beat_hz: BeatHz,
-    /// Where in a file a *pinned* sound starts playing — the pin's own
-    /// answer to the question the setting above it answers for a hover,
-    /// and a setting of its own for the same reason: what a pin is
-    /// started at is the pin's to decide, and a sound already playing
-    /// where a hover left it is not moved by a change to either (see
-    /// `AudioSeek`).
+    /// Where a pinned sound starts: its own answer to `audio_seek` (default `Start`,
+    /// `DEFAULT_PIN_MODE_AUDIO_SEEK`). Read at player start; a sound already playing is not moved
+    /// (`AudioSeek`).
     pub pin_mode_audio_seek: AudioSeek,
-    /// What a *pinned* sound does at the end of its file: stop there, go round, or step
-    /// on to the next sound — the pin's own answer to what the end of a file is (see
-    /// `PinEndOfFile`).
+    /// Pinned sound behaviour at end of file: `Pause`, `Loop` (default), or `Continue` to the next
+    /// file (`PinEndOfFile`).
     pub pin_mode_audio_end_of_file: PinEndOfFile,
-    /// What the *next* file of a pinned sound's walk is: a random sound of the folder
-    /// rather than the one beside it, which is a question the pin's end of file and its
-    /// own next key and button both ask (see `pin_walk`).
+    /// Whether a pinned sound's next file is random rather than the folder neighbour; default
+    /// `false`. Asked by end-of-file `Continue` and the pin's next key/button
+    /// (`src/ui/preview_window/pin_walk.rs`).
     pub pin_mode_audio_shuffle: bool,
-    /// Whether a pinned sound's playlist band follows the file its walk stepped onto: on, a
-    /// `Next`, a `Previous` and the file an end of file goes on to each put the band's camera on
-    /// the row they landed on; off, the band is left where the hand left it and the file is only
-    /// read off the card.
+    /// Whether a pinned sound's playlist band camera follows walk steps (`Next`, `Previous`,
+    /// end-of-file `Continue`); default `true`. Hand/listing picks do not move it; off leaves the
+    /// band where the hand left it (`src/ui/preview_window/pin_playlist.rs::the_camera_follows_a_seek`).
     pub pin_mode_audio_camera_follows: bool,
-    /// Whether a sound taken up pinned comes up with its playlist band open — the
-    /// `Audio → Pin Mode → Playlist → Always Open Playlist` row. Off, the band is the one the
-    /// hand opened and left, carried from pin to pin (see `pin_playlist::toggle`).
+    /// Whether taking a sound up pinned opens its playlist band; default `false` (`Audio -> Pin
+    /// Mode -> Playlist -> Always Open Playlist`). On: opens only when no band is already open and
+    /// the pin shows a sound card; off: band state carries from the previous pin
+    /// (`src/ui/preview_window/pin_playlist.rs::open_for_the_card`).
     pub pin_mode_audio_playlist_always_open: bool,
-    /// What a *pinned* film does at the end of it — the film's own answer to the same
-    /// question (see `PinEndOfFile`).
+    /// Pinned film end-of-file behaviour: `Pause`, `Loop` (default), or `Continue`
+    /// (`PinEndOfFile`).
     pub pin_mode_video_end_of_file: PinEndOfFile,
-    /// The same shuffle for a pinned film's walk.
+    /// Whether a pinned film's next file is random rather than the folder neighbour; default `false`.
     pub pin_mode_video_shuffle: bool,
-    /// The same shuffle for a pinned picture's walk: the folder's own order, or a random
-    /// picture of the folder, which is what the pin's next key and button step on to.
+    /// Whether a pinned picture's next file is random rather than folder order; default `false`.
+    /// Pictures have no end-of-file step; only next key/button ask this.
     pub pin_mode_image_shuffle: bool,
-    /// Whether a hovered film loops: on, it goes round; off, it stops at the end.
+    /// Whether a hovered film loops; default `true` (off stops at the end).
     pub video_loop: bool,
-    /// Whether a hovered sound loops: on, it goes round; off, it stops at the end.
+    /// Whether a hovered sound loops; default `true` (off stops at the end).
     pub audio_loop: bool,
-    /// Whether a sound's loudness is measured and brought to one level before it is played —
-    /// the one thing that asks a file to be as loud as the next rather than as loud as it was
-    /// recorded.
+    /// Whether a sound's loudness is measured and normalized to one level before playback
+    /// (`Normalize (Expensive)`; default `false`).
     ///
-    /// A setting of its own rather than a level among the ones above it, because it is a
-    /// question about the file rather than about the hover: a level says how loud this app
-    /// should be, and this says where a file's own loudness is counted from. It is off where the app
-    /// starts, and on a machine without FFmpeg it does nothing at all — what measures the loudness
-    /// and what applies the gain are both FFmpeg's (see `codecs::normalize_available`), which is
-    /// also why the tray greys the row where FFmpeg is not installed.
+    /// WHY separate from volume: volume is how loud this app plays; normalization is where the
+    /// file's own loudness is counted from. Requires FFmpeg to measure and apply gain, so without
+    /// it the setting is a no-op and the tray greys the row
+    /// (`src/formats/codecs.rs::normalize_available`).
     pub normalize_volume: bool,
-    /// Whether a video's soundtrack is measured and brought to the same level before it is played,
-    /// on the same terms as the sound above it and by the same measurement.
-    ///
-    /// It is a setting of its own rather than one shared with the sound's, because the two are
-    /// hovered for different things: a sound file is the sound, and a film's soundtrack is heard
-    /// beside a picture that was asked for. It is off where the app starts, the way the video's
-    /// own level starts at silence — and like the sound's it does nothing without FFmpeg, which is
-    /// why the tray greys the row where FFmpeg is not installed.
+    /// Whether a video's soundtrack is normalized on the same terms as `normalize_volume` (default
+    /// `false`; separate switch because films are watched for picture while sound files are the
+    /// sound). No-op and greyed without FFmpeg.
     pub normalize_video_volume: bool,
-    /// Whether a sound previewed from the pinned window's own knob is previewed at that level next
-    /// time as well, rather than at whatever `audio_volume` says.
-    ///
-    /// It is asked of the knob rather than of the menu, because that is where the level changes:
-    /// with it on, letting go of the knob writes the level to the file, and the next hover plays
-    /// at it (see `current_audio_volume`). With it off the knob is the pin's own — a window's level
-    /// rather than the app's, which is why nothing at all is written when it moves.
+    /// Whether releasing a pin's volume knob writes the level to `audio_volume` for later hovers
+    /// and keeps it across pin file swaps; default `true`. Off: the knob is that pin window's level
+    /// only and nothing is written. GOTCHA: detached windows never write settings; they keep a
+    /// per-window remembered level
+    /// (`src/ui/preview_window/pin_chrome_layout.rs::remember_pin_volume`).
     pub remember_audio_volume: bool,
-    /// And the same question asked about a video's soundtrack, on its own switch for its own
-    /// reasons: a film is looked at, and its level is more often a fault to get past than a
-    /// preference to keep (see `remember_video_volume`).
+    /// Same remembered-knob switch for a pinned video's soundtrack (default `true`);
+    /// `src/ui/preview_window/pin_chrome_layout.rs::remember_pin_volume`.
     pub remember_video_volume: bool,
-    /// How large a picture is drawn, as a share of its own size: `100%` is the size the
-    /// file asks for, `50%` half of it, and `fit` the largest size the room the layout
-    /// gives it allows.
+    /// Picture scale relative to the file's own size: `Percent` (default `100`), `fit` to the
+    /// layout room, or reduced fit (`PreviewScale`; `sanitize_preview_scale_percent` clamps).
     pub preview_scale: PreviewScale,
-    /// How large a video is drawn, as a share of its own size — the same question, and the
-    /// same answers, as the picture scale above it.
-    ///
-    /// A video is measured by a probe and drawn from its first frame, and what the layout
-    /// places is that frame, so a share of it is a share of the size the file asks for the
-    /// same way a picture's is. It is a setting of its own because the two are hovered for
-    /// different reasons: a picture wants the detail it holds, while a video at a size
-    /// large enough to read a frame is a window over the file rather than a photograph on
-    /// a desk.
+    /// Video scale relative to its probed first-frame size, same answers as `preview_scale`;
+    /// default `Percent(100)`. Separate setting because videos are sized as a watchable window
+    /// rather than a picture studied at native size.
     pub video_scale: PreviewScale,
-    /// How large a sound's card is drawn, as a share of the room the display
-    /// has for it: the same question, and the same answers, as the document
-    /// scales, because a card holds no bitmap of the file's own to take a
-    /// share of — what it holds is the sound, a name, a seek bar and the facts
-    /// about the file, laid out over the room the setting names, its height
-    /// kept by the font it is set in. It is a setting of its own rather than
-    /// the picture and video scales above it, which are shares of a size a file
-    /// asks for and a sound asks for none, and it is the one scale a sound's
-    /// card answers to.
+    /// Sound card scale as a share of display room (a card has no file bitmap to scale); default
+    /// `Percent(10)`; `sanitize_audio_scale_percent` maps `0` -> default and clamps `1..=100`.
+    /// Card height follows its font.
     pub audio_scale: PreviewScale,
-    /// How large an animated picture — a GIF, an animated WebP or an APNG — is drawn, as a
-    /// share of its own size: the same question, and the same answers, as the picture scale
-    /// above it.
-    ///
-    /// An animation is decoded into frames, and a frame is a bitmap like a picture's, so a
-    /// share of it is a share of the size the file asks for the same way a picture's is —
-    /// and the share is read for one whether it moves or not: a `.gif` holding a single
-    /// frame is a still picture and keeps `preview_scale`, which is what this setting is
-    /// asked apart from. It is a setting of its own because the two are hovered for
-    /// different reasons: a picture is studied at the size it was written, while an
-    /// animation at `50%` is half the pixels to decode and draw for every frame of it.
+    /// Animated picture scale relative to its decoded-frame size, same answers as `preview_scale`;
+    /// default `Percent(100)`. Applies only to multi-frame GIF/APNG/WebP; a single-frame file uses
+    /// `preview_scale`. GOTCHA: when `animated_scale == preview_scale` the animation probe is
+    /// skipped (`src/ui/preview_window/preview_scale.rs::animated_scale_for`).
     pub animated_scale: PreviewScale,
-    /// How large a PDF page — the `Ebook` kind — is drawn, as a share of the room the
-    /// display has for it.
-    ///
-    /// A page is a vector, so what it is asked for is a size rather than a resample:
-    /// the room the display has is free quality there, and a share of that room is what
-    /// the setting names — `50%` is half the display, not half of the page. `Fit to
-    /// Screen` is the whole of it, which is where the setting starts, and `100%` or
-    /// more reads as that fit.
-    ///
-    /// It is a setting of its own rather than the vector scale beside it because the two
-    /// documents are hovered for different reasons: a page is read at a glance and a
-    /// drawing is looked at, so the size one wants is rarely the size the other wants.
+    /// PDF (`Ebook`) page scale as a share of display room; default `FitToScreen`. A vector page,
+    /// so `50%` halves the room (not the page) and percentages `>= 100` behave as `FitToScreen`
+    /// (`src/ui/preview_window/preview_scale.rs::fit_reduced`). Separate from `vector_scale`
+    /// because pages and drawings are sized differently.
     pub ebook_scale: PreviewScale,
-    /// How large a page of the `Document` kind is shown, as a share of the room the
-    /// display has — the same question, and the same answers, as the Ebook scale beside it.
-    ///
-    /// One setting covers both halves of the kind — the page an Office document's own
-    /// application exports, and the page the render engine draws for a document no
-    /// application here has — because it is one question asked of one shape of preview: how
-    /// much of the display a page is given. See `effective_preview_scale`.
-    ///
-    /// The one source that is not a page is the bitmap a workbook is answered with
-    /// where no page can be exported: it is only as good as the pixels it holds, so it
-    /// follows the share as a share of its own size and is never enlarged.
+    /// Page scale for the `Document` kind (`PreviewType::Document`/`Libre`), as a share of
+    /// the display room; default `FitToScreen`.
+    /// CONTRACT: one setting covers both a page an Office application exported and a page a
+    /// render engine converted (`scale_of_kind`). `Percent(<100)` -> `FitToScreenReduced(n)`,
+    /// `Percent(>=100)` -> `FitToScreen`, an existing `FitToScreenReduced` is kept
+    /// (`src/ui/preview_window/preview_scale.rs::fit_reduced`).
+    /// GOTCHA: the workbook raster fallback (no page export) is not a page: it follows the
+    /// share of its own pixels and is never enlarged (`bitmap_at_display_scale`); a document
+    /// with no page yet is placed at `Percent(100)` (spinner).
     pub document_scale: PreviewScale,
-    /// How large a font specimen is drawn, as a share of the room the display has — the same
-    /// question, and the same answers, as the document scales above.
-    ///
-    /// What the share is applied to is the nominal specimen box `font_preview` measures a
-    /// font at, because a font has no size of its own to be a percentage of: a file holds
-    /// outlines, and `50%` is half the room the display would give the specimen at its
-    /// largest.
+    /// Font-specimen scale as a share of the display room, same answers as the document
+    /// scales; default `Percent(50)` (`DEFAULT_FONT_SCALE_PERCENT`); applied by
+    /// `fit_reduced`.
+    /// UNIT: share of the nominal 1500x1000 specimen box
+    /// (`src/readers/font_preview/specimen.rs::SPECIMEN_WIDTH`) — a font holds outlines and no
+    /// size of its own, so `50%` is half the room the specimen would take at its largest.
     pub font_scale: PreviewScale,
-    /// How large a design document is drawn, as a share of the room the display has for
-    /// it — the same question, and the same answers, as the document scales above.
-    ///
-    /// It is a setting of its own rather than the picture scale beside them because
-    /// what the share is applied to is a whole document rather than a photograph: a
-    /// layered document is previewed from the picture its format keeps of the whole
-    /// thing, at whatever size that picture is, so the size one wants is a share of the
-    /// screen the way a page's is rather than a share of the file's own size.
+    /// Design-document scale as a share of the display room, same answers as the document
+    /// scales; default `FitToScreen`; applied by `fit_reduced`.
+    /// WHY separate from `preview_scale`: the input is a whole document — the
+    /// merged/flattened picture the format keeps or the engine page
+    /// (`src/ui/preview_window/load.rs::load_design_preview`) — so the share is of the display,
+    /// not of the raster's own pixel size.
     pub design_scale: PreviewScale,
-    /// How large a model — the `3D` kind — is drawn, as a share of the room the display has
-    /// for it: the same question, and the same answers, as the document scales above.
-    ///
-    /// It is a setting of its own rather than the picture scale beside them because a model
-    /// is a scene and not a bitmap: there is no size of the file's own to take a percentage
-    /// of, the picture an installed f3d draws of one being drawn at whatever box it is asked
-    /// for, so the share is of the display the way a page's is — the box
-    /// `f3d_render::model_box` measures, given the share of the room. See
-    /// `effective_preview_scale`.
+    /// 3D (`PreviewType::Models`) scale as a share of the display room; default
+    /// `FitToScreen`; applied by `fit_reduced`.
+    /// A scene has no own size: f3d draws it at whatever box it is given, so the share scales
+    /// the nominal 1280x800 box (`src/formats/f3d_render.rs::model_box`) rather than a file
+    /// size (`src/ui/preview_window/preview_scale.rs::scale_of_kind`).
     pub model_scale: PreviewScale,
-    /// How large a vector drawing is drawn, as a share of the room the display has for it —
-    /// the same question, and the same answers, as the document scales above.
-    ///
-    /// A drawing is not a bitmap: an SVG document is drawn by the browser engine at
-    /// whatever size it is told, and a metafile's records are played again at whatever size
-    /// the preview is, so the room the display has is free quality rather than an
-    /// enlargement — `50%` is half the display, not half of the file. It is a setting of
-    /// its own because a drawing is asked for a share of the screen the way a page is,
-    /// rather than for a share of a size the file asks for.
+    /// Vector-drawing scale (`PreviewType::Vector`: SVG page in WebView2, replayed metafile)
+    /// as a share of the display room, same answers as the document scales; default
+    /// `FitToScreen`.
+    /// Both halves are redrawn at any box asked, so the share is of the room (free quality,
+    /// never an enlargement of a bitmap); applied by `fit_reduced`.
     pub vector_scale: PreviewScale,
-    /// How large a page of text is measured for, as a share of the room the display has —
-    /// the same question, and the same answers, as the document scales above.
-    ///
-    /// What the share is applied to is the room rather than a size the file asks for, because
-    /// a page of text has no size of its own: it is measured at the font size the display
-    /// gives it, and the answer to how large it is drawn is how much display it is allowed to
-    /// be measured in. A page that takes less room than the share allows keeps the room it
-    /// takes, so this is a ceiling on the measure rather than a zoom over it — and the whole
-    /// of the display is where it starts, which is the room this kind was given before the
-    /// setting existed.
+    /// Maximum measure room for a text page, as a share of the work area; default
+    /// `FitToScreen`.
+    /// CONTRACT: a ceiling on the room in which text is measured (rows/columns), not a zoom —
+    /// a page that takes less keeps its own box, and shares `>= 100%` clamp to the whole work
+    /// area (`src/ui/preview_window/dimensions.rs::text_box_room`).
     pub text_scale: PreviewScale,
-    /// Which face of a collection a specimen is drawn from, as the menu numbers faces: `1`
-    /// (the default) is the first face the file holds.
-    ///
-    /// A `.ttc` is several fonts in one file — a family's regular and bold, a typeface's
-    /// several languages — which share their outlines and are found by offsets into them,
-    /// and a page can be pointed at none of them but the first. So which face a preview is
-    /// of is a choice rather than a property of the file, and this is that choice: the face
-    /// is the one written out for the engine to draw, and a collection with fewer faces
-    /// than the setting names is drawn from the last one it has. The specimen's heading
-    /// says which face came out — `(2 of 4)` — so what was asked for and what was drawn
-    /// cannot be mistaken for each other.
+    /// 1-based face index shown from a `.ttc` collection; default `1`, clamped `1..=10`
+    /// (`sanitize_ttc_face`). Hand-edited `config.ini`, no tray row.
+    /// A page cannot name a face inside a collection, so the chosen face is extracted to a
+    /// font file for the engine
+    /// (`src/readers/font_preview/specimen.rs::browser_source`).
+    /// GOTCHA: `configured_face` subtracts 1 and reads the last face when the collection has
+    /// fewer; the specimen title shows `(<n> of <faces>)` only when `faces > 1`.
     pub ttc_face: u32,
     pub theme: TextTheme,
-    /// The language the UI is written in: `system` (what a fresh installation starts at) for
-    /// Windows' own UI language, or a locale code such as `ja-JP` for a language file — baked into
-    /// the binary or dropped into the `lang` folder beside `config.ini`. A code no loaded file
-    /// answers to reads as English while the value stays in the file, the way an unreadable
-    /// theme's name does (see `lang`).
+    /// UI language: `"system"` (default, `DEFAULT_LANGUAGE`; Windows UI language) or a locale
+    /// code such as `ja-JP`; blank trims to `"system"` (`sanitize_language`).
+    /// CONTRACT: a code no loaded locale matches displays English but stays in `config.ini`
+    /// (`src/lang/mod.rs::resolve`; tray marks the language in force). Files load from baked
+    /// `lang/<locale>.json` plus `<config folder>/lang/<locale>.json` (`AppConfig::lang_dir`).
     pub language: String,
     pub markdown_mode: MarkdownMode,
-    /// Whether a page of HTML is drawn by the browser engine instead of shown as its
-    /// markup.
-    ///
-    /// A `.htm` and a `.html` are in the text lists, so what they are previewed by is the
-    /// text preview: the markup, at a fixed font size, in a page of this app's own. This is
-    /// what asks for the page rather than the markup — the engine that draws an SVG document
-    /// draws the page in a window of its own, and the box it is given is the share of the
-    /// display `document_scale` names, which is the document question and not the text one.
-    ///
-    /// It is a switch over two names and nothing else: `.xhtml` is a page of text, as is
-    /// every other file the text lists claim, and a machine with no WebView2 runtime keeps
-    /// the text preview whatever this says.
+    /// Whether `.htm`/`.html` are drawn as pages by WebView2 instead of shown as markup
+    /// (`Preview Settings -> Text -> Render HTML`); default `false` (`DEFAULT_RENDER_HTML`).
+    /// Only those two names are affected (`src/formats/text_formats.rs::is_html_extension`);
+    /// all other text-list names, `.xhtml` included, stay on the text preview, and a machine
+    /// without WebView2 keeps the text preview regardless
+    /// (`src/engines/webview_preview/api.rs::draws`).
+    /// GOTCHA: when engine-drawn the page is sized from `document_scale`, not `text_scale`
+    /// (`src/ui/preview_window/preview_scale.rs::scale_of_kind`).
     pub render_html: bool,
-    /// Whether pictures are previewed at all, ahead of the image list their names are
-    /// entries of.
-    ///
-    /// It is the gate for the pictures this app decodes and for the ones an installed
-    /// ImageMagick develops — the camera raw formats above all, which is `[magick]` — since
-    /// both are pictures: what the engine hands back is a PNG, drawn at the picture scale,
-    /// over the picture backdrop, held in the picture cache. Which of the two a file is, is
-    /// the list its name is in rather than a switch of its own.
+    /// Picture previews gate (`PreviewType::Images` and `PreviewType::Magick`;
+    /// `Preview Types -> Image`); default `true`.
+    /// One gate for pictures decoded here/through WIC and for ImageMagick-developed ones:
+    /// `[magick]` names go straight to ImageMagick, `[image]` names try native readers first
+    /// with ImageMagick behind them (`src/formats/routing.rs` reader chain). An ImageMagick
+    /// result is a PNG frame drawn at the picture scale over `image_background`, cached in
+    /// memory (`image_cache_mb`) and on disk (`image_disk_cache_mb`).
     pub image_preview_enabled: bool,
-    /// Whether video previews may be shown at all.
+    /// Video previews gate (`PreviewType::Videos`; `Preview Types -> Video`); default `true`.
     pub video_preview_enabled: bool,
-    /// Whether sound files are previewed at all, ahead of the sound list their names are
-    /// entries of, and of the card a preview of one is.
-    ///
-    /// It is the switch over both engines that play a file — the media engine Windows has and
-    /// FFmpeg's player — since which of the two a file is, is the machine's answer rather than
-    /// the user's, exactly as it is for the two halves of the video kind.
+    /// Sound previews gate (`PreviewType::Audio`; `Preview Types -> Audio`); default `true`.
+    /// Covers the sound card and both playback engines (Windows media engine, FFmpeg's
+    /// player): one `[audio]` list, and which engine plays a file is the machine's answer
+    /// (`src/formats/audio_formats.rs`, `src/readers/audio_track.rs`).
     pub audio_preview_enabled: bool,
-    /// Whether text files are previewed at all, ahead of the extension list.
+    /// Text previews gate (`PreviewType::Text`; `Preview Types -> Text`); default `true`.
+    /// Extra text-only gates: `text_show_extensionless` and `text_dont_preview_secrets`
+    /// (`src/formats/routing.rs::named_as`).
     pub text_preview_enabled: bool,
-    /// Whether a PDF — the `Ebook` kind — is previewed at all.
+    /// Book previews gate (`PreviewType::Ebook` for PDF/comic pages and
+    /// `PreviewType::Calibre` for converted ebooks; `Preview Types -> Ebook`); default
+    /// `true`.
     pub ebook_preview_enabled: bool,
-    /// Whether archive contents are listed at all, ahead of the extension list.
-    ///
-    /// It is the gate for the archives this app reads and for the ones an installed PeaZip
-    /// lists — the cabinet files, isos, disk images and installers that are `[peazip]` —
-    /// since both are answered with the same page of contents. Which of the two a file is,
-    /// is the list its name is in rather than a switch of its own.
+    /// Archive-listing gate (`PreviewType::Archives` and `PreviewType::Peazip`;
+    /// `Preview Types -> Archive`); default `true`.
+    /// One gate for archives listed in-process and `[peazip]` names listed by installed
+    /// PeaZip; both produce the same contents page.
     pub archive_preview_enabled: bool,
-    /// Whether documents are previewed at all, ahead of the lists their names are entries of.
-    ///
-    /// It is the gate for both halves of the `Document` kind: the documents whose own
-    /// application exports a page, and the ones an installed render engine draws — the word
-    /// processors, spreadsheets, presentations and drawings of `[libre]`, CorelDRAW above
-    /// all — since what either is previewed as is a page, drawn at the same share of the
-    /// display. Which of the two draws it is a question about the machine rather than a
-    /// switch; see `office_formats::page_engine`.
+    /// Office/document previews gate (`PreviewType::Document` and `PreviewType::Libre`;
+    /// `Preview Types -> Document`); default `true`.
+    /// One gate for both page sources — an Office application's own export and a render
+    /// engine's conversion — because both draw a page at `document_scale`; which source
+    /// handles a file is decided per machine and format
+    /// (`src/formats/office_formats.rs::page_engine`).
     pub document_preview_enabled: bool,
-    /// Whether font files are previewed at all, ahead of the font list their names are
-    /// entries of.
+    /// Font-specimen previews gate (`PreviewType::Fonts`; `Preview Types -> Font`); default
+    /// `true`.
     pub font_preview_enabled: bool,
-    /// Whether design documents and projects are previewed at all, ahead of the design
-    /// list their names are entries of.
+    /// Design-document/project previews gate (`PreviewType::Design`; `Preview Types ->
+    /// Design`); default `true`.
     pub design_preview_enabled: bool,
-    /// Whether vector drawings are previewed at all, ahead of the vector list their names
-    /// are entries of, and of the browser engine a document of that kind is drawn by.
+    /// Vector-drawing previews gate (`PreviewType::Vector`; `Preview Types -> Vector`);
+    /// default `true`.
     pub vector_preview_enabled: bool,
-    /// Whether three-dimensional models are previewed at all, ahead of the model list their names
-    /// are entries of, and of the f3d that is the only thing able to draw one.
+    /// 3D-model previews gate (`PreviewType::Models`; `Preview Types -> 3D`); default `true`.
+    /// An installed f3d is the only drawer; routing checks this gate in `claim_libre` (3D
+    /// viewer exclusion) and `enabled_in` (`src/formats/routing.rs`).
     pub f3d_preview_enabled: bool,
-    /// How much of what the engines drew is kept between hovers, in megabytes: the pages the
-    /// render tier exported and the pages the engine beside it converted, kept as files under
-    /// the temp folder and given up least recently used first. See
-    /// `Performance → Disk Cache → Document` in the tray.
+    /// Disk budget (MB) for rendered document pages; default `256`
+    /// (`DEFAULT_DOCUMENT_CACHE_MB`).
+    /// Pages are PDF/PNG/BMP files under `%TEMP%\rust-hover-preview\document`, keyed by
+    /// document, version and drawing engine; evicted least-recently-used first via an
+    /// in-memory access index (`src/engines/document_cache.rs`). Tray:
+    /// `Performance -> Disk Cache -> Document`.
     pub document_cache_mb: u32,
-    /// How much of what an image-developing engine developed is kept between hovers, in
-    /// megabytes: the PNG the engine wrote for a file, kept as a page under the temp folder
-    /// beside the documents' pages and given up least recently used first. See
-    /// `Performance → Disk Cache → Image` in the tray.
-    ///
-    /// It is the one cache a developed picture has of its own: the frame it was drawn as is
-    /// `image_cache_mb`, and a page of a *document* is `document_cache_mb` whatever it is drawn
-    /// as — a slide's PNG and a workbook's picture included.
+    /// Disk budget (MB) for ImageMagick-developed pictures; default `512`
+    /// (`DEFAULT_IMAGE_DISK_CACHE_MB`). Holds the PNG each conversion wrote under
+    /// `%TEMP%\rust-hover-preview\image` with the same LRU index as `document_cache_mb`
+    /// (`src/engines/document_cache.rs::image_folder`). Tray: `Performance -> Disk Cache ->
+    /// Image`.
+    /// Distinct from `image_cache_mb` (decoded frames in RAM); document-pipeline PNGs
+    /// (slides, workbook fallback) stay under `document_cache_mb`.
     pub image_disk_cache_mb: u32,
-    /// How much of what a film's own subtitle tracks were copied into is kept between hovers, in
-    /// megabytes: the small subtitle files this app's extraction wrote under the general folder,
-    /// with the fonts that came out of the container dumped beside them, given up least recently
-    /// used first. See `Performance → Disk Cache → General` in the tray.
-    ///
-    /// It is the one cache a hover's subtitles have, and it is what makes a hover a read of a few
-    /// dozen kilobytes instead of a stream of the whole film: the filter that draws an embedded
-    /// track opens the film and reads it to its first subtitle — measured at 14 904 ms and
-    /// 1 423 MB read on a cold 1.4 GB MKV, against 492 ms and 41 MB for the same film drawn from
-    /// its extracted `.ass` (see `subtitle_files`).
+    /// Disk budget (MB) shared by extracted subtitle folders and cached audio-track info;
+    /// default `128` (`DEFAULT_GENERAL_DISK_CACHE_MB`). Tray: `Performance -> Disk Cache ->
+    /// General`.
+    /// Holds `<key>/sub<i>.<ext>` + `<key>/fonts/` per film
+    /// (`src/ui/preview_window/subtitle_files.rs`) and `audio-track-<hash>` files
+    /// (`src/readers/audio_track/disk.rs`) under `%TEMP%\rust-hover-preview\general`,
+    /// evicted least-recently-used first; at `0` nothing is extracted and each sound is read
+    /// again.
+    /// WHY: an embedded-subtitle filter streams the whole film to reach the first subtitle
+    /// (measured 14 904 ms / 1 423 MB on a cold 1.4 GB MKV vs 492 ms / 41 MB from the
+    /// extracted `.ass`).
     pub general_disk_cache_mb: u32,
-    /// Which engine draws an Office document's page, which is the tray's
-    /// `Engine → Select Engine → Office` setting.
+    /// Which engine renders Office documents (`Engine -> Office Engine`); default
+    /// `MicrosoftOffice` (`DEFAULT_OFFICE_ENGINE`). Latched per preview via
+    /// `office_engine_in_effect` (`src/config/config/engines_in_effect.rs`) so a tray change
+    /// applies to the next document, not the one on screen.
     pub office_engine: OfficeEngine,
-    /// Which engine is asked when that one cannot read a document at all, which is the tray's
-    /// `Engine → Office Engine → Fallback` setting. `Best` walks the engines this machine has
-    /// in the app's own order; a named one asks that engine alone (see
-    /// `office_formats::for_document`).
+    /// Engine asked when `office_engine` cannot read a document at all
+    /// (`Engine -> Office Engine -> Fallback`); default `Best` (`DEFAULT_OFFICE_FALLBACK`).
+    /// `Best` walks installed engines in app order (Microsoft Office, LibreOffice, ONLYOFFICE,
+    /// WordCraft, GridCraft, DeckCraft); a named `OfficeFallback` asks only that engine
+    /// (ArtCraft = the trio member matching the document family). Not used when the front
+    /// engine reads the file and then fails (`src/formats/office_formats.rs::for_document`).
     pub office_fallback: OfficeFallback,
-    /// Which engine plays a video, which is the tray's `Engine -> Select Engine -> Video`
-    /// setting. `Best` is the machine's own answer and what the app starts at — the hybrid, which
-    /// draws a small film here and hands a large one over where FFmpeg is installed — and the other
-    /// three name an engine, or a rule between two, plainly. See `video_hw::resolve_video_engine`.
+    /// Which engine plays videos (`Engine -> Video Engine`); default `Best`
+    /// (`DEFAULT_VIDEO_ENGINE`).
+    /// `Best`: mpv when installed, else `Hybrid` when FFmpeg is present (media engine up to
+    /// 3.2 MP, FFmpeg above and for unmeasured films), else `Native`;
+    /// `Mpv`/`Native`/`Ffmpeg`/`Hybrid` name a single engine or the size rule
+    /// (`src/ui/preview_window/video_hw.rs::resolve_video_engine`).
     pub video_engine: VideoEngine,
-    /// The `mpv.exe` a launch runs, which is what the tray's `Engine → Video Engine → MPV` submenu picks
-    /// between when this machine has more than one.
-    ///
-    /// It is the only setting that holds a path — every other one is a value of this app's own —
-    /// and an empty one means the first install `codecs::mpv_installs` finds, which is what a
-    /// machine with one mpv reads it as. A path that has gone is not fatal either: the first
-    /// install is used instead and the submenu re-marks it (see `codecs::resolve_mpv`).
+    /// Chosen `mpv.exe` (`Engine -> Video Engine -> MPV`); empty (default) means the first
+    /// install `codecs::mpv_installs` finds.
+    /// Path setting like `ffmpeg_path` and the `*office_path`/`f3d_path` fields: the chosen
+    /// file is used while it still exists, otherwise the first install
+    /// (`codecs::resolve_mpv`), and the menu re-marks the path actually in use.
     pub mpv_path: String,
-    /// The `ffplay.exe` beside which an FFmpeg launch's three programs are taken, which is what
-    /// the tray's `Engine → Video Engine → FFmpeg` submenu picks: any of `ffmpeg.exe`,
-    /// `ffplay.exe` or `ffprobe.exe` may be the picked file, and what is kept is the
-    /// `ffplay.exe` in its folder, so the three programs are one install's (see
-    /// `codecs::ffmpeg_installation_of`).
-    ///
-    /// Empty means the first installation `codecs::ffmpeg_installs` finds. A folder that has
-    /// lost one of its three programs is not fatal either: that program falls back to the
-    /// detected installation, and the submenu re-marks the path in use.
+    /// Chosen FFmpeg installation (`Engine -> Video Engine -> FFmpeg`); empty (default) means
+    /// the first install `codecs::ffmpeg_installs` finds. Any of
+    /// `ffmpeg.exe`/`ffplay.exe`/`ffprobe.exe` may be picked; what is stored is that folder's
+    /// `ffplay.exe` when all three exist (`codecs::ffmpeg_installation_of`).
+    /// GOTCHA: a folder missing one of the three is not fatal — that program falls back to a
+    /// detected install (`codecs::ffmpeg_named_program`), and the menu re-marks the path in
+    /// use.
     pub ffmpeg_path: String,
-    /// The `f3d.exe` a model is drawn by, which is empty until one is picked: the first
-    /// installation `f3d_render::program` finds is then the one run — beside the app, on the
-    /// `PATH`, or in the folder the Windows installer writes. A path that has gone is not fatal
-    /// either; what is installed is used instead.
+    /// Chosen `f3d.exe`; empty (default) means the detected install: beside the app or on
+    /// `PATH`, else `%ProgramFiles%\f3d\bin\f3d.exe`
+    /// (`src/formats/f3d_render.rs::program`). A chosen path that no longer exists falls back
+    /// to the detected install.
     pub f3d_path: String,
-    /// The `soffice.exe` Office documents are converted by, which is empty until one is
-    /// picked: the first installation found is then the one run — in either `Program Files`,
-    /// or the portable copy beside `config.ini`. What is pointed at here is the program,
-    /// whatever its install folder, so an installation outside those folders can still be
-    /// the one asked, and a path that has gone is not fatal either; what is installed is
-    /// used instead.
+    /// Chosen `soffice.exe`; empty (default) means the detected install: `Program Files` /
+    /// `Program Files (x86)` LibreOffice, else a portable `libreoffice\program\soffice.exe`
+    /// beside `config.ini` (`src/engines/libreoffice_render.rs::program_in`). Any
+    /// `soffice.exe` may be chosen; a path that no longer exists falls back to detection.
     pub libreoffice_path: String,
-    /// The `docbuilder.exe` Office documents are converted by, which is empty until one is
-    /// picked: the first installation `onlyoffice_render::program` finds is then the one run.
-    /// What is pointed at here is the program, whatever its install folder, and a path that
-    /// has gone is not fatal either; what is installed is used instead.
+    /// Chosen `docbuilder.exe` (ONLYOFFICE Document Builder); empty (default) means the
+    /// detected install: portable `onlyoffice\` beside `config.ini`,
+    /// `%LOCALAPPDATA%\Programs\ONLYOFFICE\DocumentBuilder`, `Program Files` roots, then
+    /// `PATH` (`src/engines/cli_office_render.rs::program_in` with `OfficeEngine::OnlyOffice`).
+    /// A stale path falls back to detection.
     pub onlyoffice_path: String,
-    /// The `wordcraft-cli.exe` Office documents are converted by, which is empty until one is
-    /// picked: the first installation `wordcraft_render::program` finds is then the one run.
-    /// What is pointed at here is the program, whatever its install folder, and a path that
-    /// has gone is not fatal either; what is installed is used instead.
+    /// Chosen `wordcraft-cli.exe` (ArtCraft trio); empty (default) means the detected install:
+    /// portable `wordcraft\` beside `config.ini`,
+    /// `%LOCALAPPDATA%\Programs\ArtCraft\WordCraft`, `Program Files` roots, then `PATH`
+    /// (`src/engines/cli_office_render.rs::program_in` with `OfficeEngine::WordCraft`). A
+    /// stale path falls back to detection.
     pub wordcraft_path: String,
-    /// The `gridcraft-cli.exe` a workbook is converted by, which is empty until one is
-    /// picked: the first installation `cli_office_render::program` finds is then the one run,
-    /// and a path that has gone is not fatal either.
+    /// Chosen `gridcraft-cli.exe` (ArtCraft trio, workbooks); empty (default) means the detected
+    /// install: portable `gridcraft\` beside `config.ini`,
+    /// `%LOCALAPPDATA%\Programs\ArtCraft\GridCraft`, `Program Files` roots, then `PATH`
+    /// (`src/engines/cli_office_render.rs::program_in` with `OfficeEngine::GridCraft`). A
+    /// stale path falls back to detection.
     pub gridcraft_path: String,
-    /// The `deckcraft-cli.exe` a presentation is converted by, which is empty until one is
-    /// picked: the first installation `cli_office_render::program` finds is then the one run,
-    /// and a path that has gone is not fatal either.
+    /// Chosen `deckcraft-cli.exe` (ArtCraft trio, presentations); empty (default) means the
+    /// detected install: portable `deckcraft\` beside `config.ini`,
+    /// `%LOCALAPPDATA%\Programs\ArtCraft\DeckCraft`, `Program Files` roots, then `PATH`
+    /// (`src/engines/cli_office_render.rs::program_in` with `OfficeEngine::DeckCraft`). A
+    /// stale path falls back to detection.
     pub deckcraft_path: String,
-    /// Whether an explicitly chosen engine that cannot play a given file falls through to the
-    /// others, which is the `Fallback` switch at the top of the same submenu. It is read only
-    /// where the choice names an engine rather than `Best`, since `Best` is a walk of the same
-    /// list already.
+    /// Whether a chosen video engine that cannot play a file falls through to the others
+    /// (`Engine -> Video Engine -> Fallback`); default `true` (`DEFAULT_VIDEO_ENGINE_FALLBACK`).
+    /// Read by `resolve_video_engine` only for a named engine: `Best` and `Hybrid` build their
+    /// own candidate list. Explicit `Native`/`Ffmpeg` fall only to each other (never mpv);
+    /// explicit `Mpv` falls to both others
+    /// (`src/ui/preview_window/video_hw.rs::resolve_video_engine`).
     pub video_engine_fallback: bool,
-    /// Whether a film's own subtitle tracks are probed for and copied out at
-    /// all, which is the tray's `Preview Settings → Video → Subtitles` switch: off, so a
-    /// hover is a read of the film's header and nothing else, and a film is
-    /// played without subtitles rather than paid for on every launch (see
-    /// `preview_window::subtitle_files` and `video_probe`).
+    /// Whether a film's embedded subtitle tracks are probed and copied out for hover playback
+    /// (`Preview Settings -> Video -> Subtitles`, labelled `Subtitles (MPV)` when mpv plays
+    /// and `Subtitles (Expensive)` otherwise); default `false` (`DEFAULT_VIDEO_SUBTITLES`).
+    /// Off: the video probe reads only geometry/stream facts and no `subtitles` filter is
+    /// built. On: one FFmpeg pass copies tracks and attached fonts into
+    /// `general_disk_cache_mb`; a film missing the copy plays without subtitles on that hover
+    /// while the copy runs (`src/ui/preview_window/subtitle_files.rs`,
+    /// `src/ui/preview_window/video_probe.rs`).
     pub video_subtitles: bool,
-    /// How long the mpv a film is played by is kept between films, which is the tray's
-    /// `Engine → MPV TTL` setting.
-    ///
-    /// Stored and read back for that menu; nothing keeps mpv warm yet, so nothing reads it
-    /// beyond the mark the menu puts on its item (see `EngineIdle`).
+    /// TTL of the resident mpv hover player (`Engine -> MPV TTL`); default
+    /// `EngineIdle::Away`.
+    /// CONTRACT: `Away` keeps it while the run is active and the player's own idle is under
+    /// `afk_timer_seconds`; `Seconds(n)` drops it after `n` s idle; `Indefinite` never drops
+    /// it; `Seconds(0)` drops it when the hover ends. A resident showing a hover or taken
+    /// over by a pin is never reaped (`src/ui/preview_window/mpv_resident.rs::the_ttl`,
+    /// `src/app/afk.rs::engine_is_idle`).
     pub video_engine_idle: EngineIdle,
-    /// How long the f3d a model was hovered by is kept after that hover ends, which is the tray's
-    /// `Engine → F3D TTL` setting.
-    ///
-    /// What it bounds is a viewer left running with the model's picture still in its host: f3d has
-    /// no way to open another file, so a kept one is only ever the *same* model hovered again — and
-    /// what a repeat hover costs without it is the launch, which is what the setting buys. The host
-    /// and its thumbnail registration are kept with it, so the second hover is the same window shown
-    /// again (see `hover_film_host`).
+    /// TTL of the warm f3d model viewer (`Engine -> F3D TTL`); default `EngineIdle::Away`.
+    /// Bounds the viewer together with its hover-film host and thumbnail registration: f3d
+    /// cannot open a second file, so a kept viewer serves only the same model hovered again
+    /// (saves the 200-400 ms launch). Evaluated on the preview tick
+    /// (`src/ui/preview_window/hover_film_host.rs::tick_the_warm_model`).
     pub f3d_idle: EngineIdle,
-    /// How long an Office engine is kept after its last page, which is the tray's
-    /// `Engine → Office Engine TTL` setting: one setting for both Office
-    /// applications — Microsoft Office and LibreOffice — each a process this app
-    /// holds between hovers, so this is what bounds them.
+    /// TTL of kept Office engines (`Engine -> Office Engine TTL`); default
+    /// `EngineIdle::Away`.
+    /// One setting for both kept processes: Microsoft Office
+    /// (`src/engines/office_render/engines.rs::engine_idle`) and LibreOffice
+    /// (`src/engines/libreoffice_render.rs::kept_idle`); `Seconds(0)` starts a fresh engine
+    /// per document.
     pub office_engine_idle: EngineIdle,
-    /// How long the WebView2 engine is kept after the last document it drew. Beginning
-    /// one is a browser start, and pointing a warm one at another document is a few
-    /// milliseconds, so what this buys is every hover after the first.
+    /// TTL of the warm WebView2 engine (`Engine -> WebView2 TTL`); default `EngineIdle::Away`.
+    /// The one engine draws SVG documents, font specimens and HTML pages (`render_html`), so
+    /// a warm process saves a browser start on the next draw
+    /// (`src/engines/webview_preview/engine.rs`). Does not cover the pinned-PDF environment
+    /// (`webview_pdf_idle`).
     pub webview_idle: EngineIdle,
-    /// How long the WebView2 environment a pinned PDF is drawn by is kept after the last
-    /// pin's viewer closes, which is the tray's `Engine → WebView2 PDF TTL` setting.
-    ///
-    /// Only the browser environment is kept — the controller and its window belong to the
-    /// pin and close with it — so beginning another Full Mode pin skips the browser start
-    /// while a kept environment is warm (see `pdf_viewer`).
+    /// TTL of the WebView2 environment kept for pinned Full Mode PDFs
+    /// (`Engine -> WebView2 PDF TTL`); default `EngineIdle::Away`.
+    /// Only the browser environment outlives the last pin closing; each viewer controller and
+    /// its window belongs to its pin and closes with it (`src/engines/pdf_viewer.rs`).
     pub webview_pdf_idle: EngineIdle,
-    /// How long the run may go without hover, preview or pin activity before an engine set to
-    /// `Away` is let go, which is the tray's `Engine → AFK Timer` setting.
-    ///
-    /// It is the whole of what bounds such an engine: one is kept while activity is recent and
-    /// let go once the last activity is this old, whatever its idle time says (see `app::afk`).
+    /// Away Timer (`Engine -> Away Timer`); UNIT: seconds, default `60`
+    /// (`DEFAULT_AFK_TIMER_SECS`), clamped `0..=86400` (`sanitize_afk_timer_secs`).
+    /// CONTRACT: `EngineIdle::Away` engines expire on either clock
+    /// (`src/app/afk.rs::engine_is_idle`) — the run has had no hover/preview/pin activity for
+    /// this long, OR one engine's own idle reaches this long (per-engine cap). Also bounds
+    /// `respect_away_timer` flushes.
     pub afk_timer_seconds: u64,
-    /// How long an external converter is given before its give-up bound ends it, in seconds:
-    /// the one bound every converter reads — LibreOffice, the Office command-line engines,
-    /// ImageMagick, PeaZip, Calibre and Microsoft Office's own worker (see
-    /// `DEFAULT_ENGINE_GIVE_UP_SECS`). A `config.ini` setting only; the tray has no row for it.
+    /// Give-up bound for every external converter; UNIT: seconds, default `60`
+    /// (`DEFAULT_ENGINE_GIVE_UP_SECS`), clamped `1..=3600`
+    /// (`sanitize_engine_give_up_secs`).
+    /// One bound for LibreOffice, the CLI Office engines, Microsoft Office's worker,
+    /// ImageMagick, PeaZip and Calibre (`crate::config::config::engine_give_up`).
+    /// Hand-edited `config.ini` only, no tray row.
     pub engine_give_up_seconds: u64,
-    /// What one hover may decode or read for, in gigabytes.
-    ///
-    /// The one setting here that bounds a file rather than a cache: a reader is
-    /// handed it before it allocates, so a file larger than the budget is answered
-    /// with no preview instead of with memory the app may not get. The tray lists it
-    /// as `Memory → Decode Budget`, above the room an animated picture's run of frames
-    /// is given (see `animated_webp_budget_mb`).
+    /// Per-hover decode/read budget; UNIT: gigabytes, default `1.0`
+    /// (`DEFAULT_DECODE_BUDGET_GB`); `<= 0` or non-finite -> default, else clamped
+    /// `0.25..=64` (`sanitize_decode_budget_gb`). Tray: `Performance -> Memory -> Decode
+    /// Budget`.
+    /// Bounds one file, not a cache: readers check it before allocating/reading
+    /// (`decode_budget_bytes`), and an oversized file yields no preview.
     pub decode_budget_gb: f32,
-    /// What one pinned picture's held run of frames may take, in megabytes.
-    ///
-    /// A picture that plays is read once, in the background, and every frame of it is kept so
-    /// that a hand on its track is shown whatever frame it names at once (see `pin_index`). This
-    /// is what bounds that run: the frames are held at the pin's own size while they fit, and at
-    /// the largest size that does when they do not. It is `Memory → Animated Image` in the
-    /// tray, and it is the one setting under that submenu that is about what is *kept*.
+    /// RAM budget (MB) for a pinned animation's held frame run; default `512`
+    /// (`DEFAULT_ANIMATED_WEBP_BUDGET_MB`), `0` -> default, else clamped `64..=8192`
+    /// (`sanitize_animated_webp_budget_mb`). Tray: `Performance -> Memory -> Animated Image`.
+    /// Shared between the player's own run and the background index
+    /// (`src/ui/preview_window/pin_index.rs::index_room`): frames are held at the pin's size
+    /// when the whole run fits, else at the largest size that does (min proxy width 96),
+    /// capped at `max_frames` frames.
     pub animated_webp_budget_mb: u32,
-    /// Whether the away timer reaches every cache this app keeps in RAM, which is the tray's
-    /// `Performance → Memory → Respect Away Timer`.
-    ///
-    /// **It is the row that turns `Engine → Away Timer` from a rule about processes into a rule
-    /// about memory.** An engine set to `Away` is a process let go once the run has gone that long
-    /// without hover, preview or pin activity; with this on, the same moment is the one the decoded
-    /// frames, the runs a pinned picture was walked into, and the caches under `Others` are given
-    /// back in — because what they hold is memory for a hover nobody is there to make. Off, the
-    /// timer bounds the engines alone, which is what the app did before the row existed (see
-    /// `app::away_flush`).
-    ///
-    /// Nothing on screen is ever taken by it: a window of this app's that is up — pinned,
-    /// minimized, put away as a bubble, or detached into a process of its own — is a picture its
-    /// process keeps drawing, so that process flushes nothing and the flush it owed is made when
-    /// the screen is empty and the user is still away.
+    /// Whether the away timer also flushes RAM caches (`Performance -> Memory -> Respect Away
+    /// Timer`); default `true` (`DEFAULT_RESPECT_AWAY_TIMER`).
+    /// When the away timer fires, gives back decoded frames, pinned-picture frame runs,
+    /// metadata memos and `Others` caches, then trims the working set
+    /// (`src/app/away_flush.rs::flush_the_caches`). Off: the timer bounds engines only.
+    /// INVARIANT: a process with any window on screen flushes nothing; the owed flush stays
+    /// latched and runs on the first tick with no window up while the user is still away.
     pub respect_away_timer: bool,
-    /// Whether a video is decoded on the graphics card rather than on a core, which is the
-    /// `Video` row under `Performance → Hardware Acceleration` in the tray.
-    ///
-    /// **It is mpv's switch and nobody else's**, which is what its own row says: what it reaches is
-    /// mpv's `--hwdec`, whose safe list and software fallback are the player's own, and it is read
-    /// where that player is launched rather than where the route is chosen. FFmpeg's player is never
-    /// given a device, and a machine with no mpv reads this as off whatever the file holds (see
-    /// `video_hw_accel_wanted`).
+    /// Whether mpv decodes video on the GPU (`Performance -> Hardware Acceleration (MPV
+    /// Only)`); default `true` (`DEFAULT_VIDEO_HW_ACCEL`).
+    /// Only mpv's `--hwdec=auto`; FFmpeg's player is never given `-hwaccel`, and without
+    /// `mpv.exe` the answer is off regardless of the stored value
+    /// (`src/ui/preview_window/video_hw.rs::video_hw_accel_wanted`). Read at player launch.
     pub video_hw_accel: bool,
-    /// The curve a picture whose samples are light is brought into eight bits with — an
-    /// EXR, a Radiance HDR, a float texture — as `hdr_tone_map` names it.
+    /// Tone-mapping curve for float/light-sample pictures (EXR, Radiance HDR, float textures);
+    /// `Curve` in `src/readers/tone_map.rs`, default `Reinhard` (`DEFAULT_HDR_TONE_MAP`);
+    /// hand-edited `config.ini`.
+    /// UNIT: enum — `Off` (bare clamp), `Srgb` (transfer only), `Reinhard` (`x/(1+x)` +
+    /// transfer), `Aces` (filmic).
     pub hdr_tone_map: Curve,
-    /// How many stops those pictures are shifted by before that curve, as `hdr_exposure`.
+    /// Exposure shift applied before `hdr_tone_map`; UNIT: stops (`linear * 2^exposure`),
+    /// default `0.0` (`DEFAULT_HDR_EXPOSURE`), clamped `-10.0..=10.0`, non-finite -> default
+    /// (`sanitize_hdr_exposure`); hand-edited `config.ini`.
     pub hdr_exposure: f32,
-    /// Font scale for text previews, as a percentage of the default size.
+    /// Font size for text and archive previews; UNIT: percent of the default text size,
+    /// default `125` (`DEFAULT_TEXT_FONT_SCALE_PERCENT`), `0` -> default, else clamped
+    /// `1..=1000` (`sanitize_text_font_scale_percent`). Tray: `Preview Settings -> Text ->
+    /// Font Size`.
     pub text_font_scale_percent: u32,
-    /// How far past the far edge of a text preview the pointer region reaches, in
-    /// logical pixels at the display's DPI, so a hand that overshoots the edge on
-    /// its way to the scrollbar does not take the preview down with it.
+    /// Pointer-region overshoot allowed past a text preview's far edge; UNIT: logical pixels at
+    /// 96 DPI, scaled by display DPI (`src/ui/preview_window/pointer.rs::far_edge_grace`),
+    /// default `40.0` (`DEFAULT_TEXT_SCROLL_FAR_EDGE_GRACE_PIXELS`), clamped `0.0..=1000.0`,
+    /// non-finite -> default (`sanitize_text_scroll_far_edge_grace_pixels`); hand-edited
+    /// `config.ini`.
+    /// WHY: a hand moving toward the scrollbar can overshoot the edge without dismissing the
+    /// preview.
     pub text_scroll_far_edge_grace_pixels: f32,
-    /// Whether files without any extension are previewed as text.
+    /// Whether extensionless files are previewed as text (`Preview Settings -> Text -> Preview
+    /// All Extensionless`); default `false` (`DEFAULT_TEXT_SHOW_EXTENSIONLESS`). Checked by
+    /// `named_as`/`claim_text` for `PreviewType::Text`; `text_dont_preview_secrets` still
+    /// applies.
     pub text_show_extensionless: bool,
-    /// Whether to refuse previewing secret and sensitive files.
+    /// Whether secret/sensitive file names are refused the text preview (`Preview Settings ->
+    /// Text -> Don't Preview Secret Files`); default `true`
+    /// (`DEFAULT_TEXT_DONT_PREVIEW_SECRETS`). Gates only `PreviewType::Text`
+    /// (`src/formats/routing.rs::named_as` via `src/formats/secret_files.rs::is_secret_file`).
     pub text_dont_preview_secrets: bool,
-    /// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings →
-    /// Document → Pin Mode → Get Focused`, and it is about the *pin* rather than about the hover: a
-    /// document is a window of Chromium's standing in the pin's band, and what decides whose the
-    /// keyboard is is whether that window is one the user is meant to work in (see
-    /// `DEFAULT_PDF_AUTOFOCUS`).
-    ///
-    /// **On, the document is worked in**: `engines::pdf_viewer` asks Chromium for the focus where it
-    /// reveals a viewer and where it resumes one, so a notch over the page scrolls it and the arrows
-    /// are its own. **Off, the pin keeps the keyboard**: the viewer never asks, the pin's key table
-    /// is what the arrows reach, and a notch over the page is handed to the browser by the wheel
-    /// seam rather than delivered to a window Windows has not put in front (see
-    /// `pin_ask_keyboard_back`).
-    ///
-    /// It is read where a viewer is revealed rather than written into one, which is the rule a row
-    /// moved under a pin that is up follows: the next reveal or resume is the first reader of it.
+    /// Whether a pinned document's Chromium viewer takes the keyboard on reveal/resume
+    /// (`Preview Settings -> Document -> Pin Mode -> Get Focused`); default `true`
+    /// (`DEFAULT_PDF_AUTOFOCUS`).
+    /// On: `src/engines/pdf_viewer.rs::Host::take_the_caret` asks Chromium for focus so wheel
+    /// and keys go to the page. Off: the pin keeps the keyboard; the wheel is posted to the
+    /// browser, and `pin_ask_keyboard_back` (`src/ui/preview_window/pin_chrome_layout.rs`)
+    /// may take focus for the pin's key table.
+    /// Read live at each reveal/resume (`src/engines/pdf_viewer.rs::pdf_autofocus`), never
+    /// stored into the viewer.
     pub pdf_autofocus: bool,
-    /// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → Document → Pin
-    /// Mode → Full Mode`, and it is about the *pin* rather than about the hover: a hovered document
-    /// is the single page this app reads and draws itself, and the row decides whether pinning one
-    /// asks a browser for a window of its own (see `DEFAULT_PDF_FULL_MODE`).
-    ///
-    /// **On, a pinned document is worked in**: `engines::pdf_viewer` stands a viewer in the pin's band
-    /// at the take-up and at every box change after it, so the page scrolls, searches, selects and
-    /// zooms as it does in a browser. **Off, a pinned document is what a hovered one is**: the same
-    /// single page, drawn in the pin's band by this app, with the pin's own chrome and nothing of
-    /// Chromium in the pin's path at all — no viewer asked for, and one that is up is let go of.
-    ///
-    /// Read where a document would be asked for and where one is let go of (see
-    /// `the_bands_pdf_viewer_is_owed`), so a row moved under a pin that is up takes effect on the
-    /// tick that follows it rather than at the next take-up.
+    /// Whether a fresh document pin starts in Full Mode (Chromium PDF viewer standing in the
+    /// pin's band) instead of as the single page a hover draws (`Preview Settings -> Document
+    /// -> Pin Mode -> Full Mode`); default `true` (`DEFAULT_PDF_FULL_MODE`).
+    /// CONTRACT: read at a fresh pin's take-up through `pinned_document_starts_full` and when
+    /// a pin ends; it is NOT a live switch over a standing pin. A standing pin's own menu
+    /// flips `the_pinned_document_is_full` (`PIN_DOCUMENT_FULL` in
+    /// `src/ui/preview_window/pin_lifecycle.rs`), which `the_bands_pdf_viewer_is_owed` reads.
     pub pdf_full_mode: bool,
-    /// Whether a fresh document pin in a **solo pin mode** starts in `Full Mode` — `Preview
-    /// Settings → Document → Pin Mode → Full Mode in Solo Pin Mode`, off where the app starts (see
-    /// `DEFAULT_SOLO_PIN_MODE`). A solo pin mode is the gate combination where no hover can be
-    /// raised and a pin can still be taken up by hand: `Pin Mode Only` with the pin gate on, or
-    /// `Both Mode` with the hover gate off and the pin gate on. `Hover Preview + Promotion`
-    /// answers no here even with its hover gate off, because it has no cold pin to take up
-    /// (see `only_a_hand_invoked_pin_is_available`).
-    ///
-    /// **Off, the default and the new behaviour**, the pin key pressed in that run starts a
-    /// document as the single page this app reads and draws itself — the same fast page a hover
-    /// shows — rather than `Full Mode`'s Chromium viewer. **On, the previous behaviour**,
-    /// `pdf_full_mode` decides it as it does in every other run. Like `pdf_full_mode`, it is
-    /// read only where a fresh pin starts (see `pinned_document_starts_full`): no standing pin
-    /// is moved by it, and a standing document pin's right-click menu still turns that pin over
-    /// by itself.
+    /// Whether a fresh document pin in a solo pin mode starts in Full Mode (`Preview Settings
+    /// -> Document -> Pin Mode -> Full Mode in Solo Pin Mode`); default `false`
+    /// (`DEFAULT_SOLO_PIN_MODE`). A solo pin mode is
+    /// `only_a_hand_invoked_pin_is_available()`: no hover can be raised, a cold pin can.
+    /// Off: a fresh document pin starts as the fast single page this app draws. On:
+    /// `pdf_full_mode` decides as in any other run. `HoverPromotion` never qualifies (no cold
+    /// pin).
+    /// CONTRACT: consulted only at a fresh pin's start (`pinned_document_starts_full`) and at a
+    /// pin's end; never turns over a standing pin (its own menu does that).
     pub solo_pin_mode: bool,
-    /// Global switch for custom preview presets: false bypasses every preset so built-in previewers handle all files.
+    /// Master switch for custom preview presets (`Custom Preview -> Enable`); default `true`
+    /// (`DEFAULT_CUSTOM_PREVIEW_ENABLED`). When false `preset_for` returns `None` for every
+    /// preset (presets stay saved); `excluded_extensions` also outranks presets
+    /// (`src/config/config/custom_presets.rs::preset_for`).
     pub custom_preview_enabled: bool,
-    /// Extensions this app never previews, as `excluded_extensions` in `config.ini`: a global
-    /// deny list that outranks every kind's `extensions` list, every custom preview preset and
-    /// the file's own content. A bare entry matches the last extension (or `.gitignore`-like
-    /// dot name); an entry containing a dot matches the end of the whole file name, so `tar.gz`
-    /// is one entry. Already normalized for lookup.
+    /// Global exclusion list (`[settings] excluded_extensions`; hand-edited, no tray row):
+    /// normalized for lookup. A dotted entry (`tar.gz`) matches the end of the lowercase whole
+    /// file name; a bare entry matches the last extension (`lookup_extension`, dotfiles such
+    /// as `.gitignore` included).
+    /// INVARIANT: outranks every kind list, every custom preset and the file's own content
+    /// (`routing::named_as`/`claims`, `src/formats/content_type/probe.rs`, `preset_for`); read
+    /// through `AppConfig::excludes`.
     pub excluded_extensions: Vec<String>,
-    /// Extensions previewed as images, already normalized for lookup.
-    /// The user's own previews: one external program per extension, written as
-    /// `[custom:<name>]` sections beside the lists and read back the same way (see
-    /// `custom_presets`). A preset outranks every list below — a name it claims is previewed by
-    /// its program whatever the lists would have said about the name.
+    /// User-defined previews: one external program per preset plus its claimed extensions;
+    /// persisted as `[custom:<name>]` sections with `[settings] custom_preset_order` giving
+    /// precedence (`src/config/config/custom_presets.rs`, replaced wholesale by `read_all`).
+    /// An enabled, usable preset claims its extensions ahead of every built-in list, gated
+    /// first by `custom_preview_enabled` and `excludes` (`preset_for`); the program's own
+    /// window is previewed (`src/ui/preview_window/custom_preview.rs`).
     pub custom_presets: Vec<crate::config::config::CustomPreset>,
+    /// Extensions previewed as images, already normalized for lookup.
     pub image_extensions: Vec<String>,
-    /// The video names the media engine Windows has is asked to play, as `[video] extensions`
-    /// in `config.ini`: the containers and streams the codecs Windows ships demux and decode,
-    /// already normalized for lookup.
-    ///
-    /// A file of one of these names is played by the engine, in this app's own window, so its
-    /// frames are this app's to draw — which is what a pinned window of one is resized,
-    /// maximized and dragged by. Whether the machine in hand really decodes *this* file is asked
-    /// of the engine itself, once per file, and a file it turns down is played by FFmpeg's
-    /// player where one is installed. See `video_formats`.
+    /// `[video] extensions`: names asked of the Windows media engine, normalized for lookup.
+    /// Played in this app's own window (so pins of one resize/maximize). Whether the machine
+    /// actually decodes a file is asked once per file version
+    /// (`src/readers/video_player/playback.rs::plays`); a declined file falls to the next
+    /// engine in `resolve_video_engine`. See `src/formats/video_formats.rs`.
     pub video_extensions: Vec<String>,
-    /// The video names only FFmpeg's player reads, as `[ffmpeg] extensions` in `config.ini`:
-    /// what the two engines' own coverage leaves to it, already normalized for lookup.
-    ///
-    /// The engine is never asked about a name in this list, and a machine with no FFmpeg shows
-    /// nothing for one — moving a name up into `[video]` is the whole of asking the engine to
-    /// play it instead. See `video_formats`.
+    /// `[ffmpeg] extensions`: names only FFmpeg's player handles, normalized for lookup.
+    /// The media engine is never asked about a name held only here
+    /// (`src/ui/preview_window/video_hw.rs::named_for_the_media_engine` requires `[video]`); on
+    /// a machine with neither FFmpeg's player nor mpv such a name shows nothing. Moving it
+    /// into `[video]` hands it to the media engine. See `src/formats/video_formats.rs`.
     pub ffmpeg_extensions: Vec<String>,
-    /// The names of the sounds this app plays, as `[audio] extensions` in `config.ini`: the
-    /// formats the media engine Windows has decoders for and the ones only an installed FFmpeg
-    /// reads, in one list, because which engine plays a file is the machine's answer rather
-    /// than a setting. A user who wants their music left alone takes names out of it, or
-    /// switches the kind off. See `audio_formats`.
+    /// `[audio] extensions`: names treated as sound cards, normalized for lookup; a container
+    /// from another list that probes as sound-with-no-picture is also claimed as `Audio`
+    /// (`src/formats/audio_formats.rs`). One list for both players (Windows media engine,
+    /// FFmpeg's player); which one handles a file is a machine answer
+    /// (`src/readers/audio_track.rs`).
     pub audio_extensions: Vec<String>,
-    /// Extensions previewed as text, already normalized for lookup.
+    /// `[text] extensions`: extension names previewed as text, normalized for lookup (admits
+    /// `#`; `Entries::Hashed` in `src/formats/lists/list_store.rs::TEXT`).
     pub text_extensions: Vec<String>,
-    /// File names previewed as text — the ones with no extension to match, like
-    /// `LICENSE` and `Makefile` — already normalized for lookup.
+    /// `[text] names`: whole file names without an extension previewed as text (`LICENSE`,
+    /// `Makefile`, dotfiles such as `.gitignore`), normalized for lookup
+    /// (`src/formats/lists/list_store.rs::NAMES`).
     pub text_names: Vec<String>,
-    /// Extensions previewed as archives, already normalized for lookup.
+    /// `[archive] extensions`: archive formats listed in-process, normalized for lookup;
+    /// dotted entries such as `tar.gz` match the whole-name suffix
+    /// (`src/formats/archive_formats.rs`).
     pub archive_extensions: Vec<String>,
-    /// Extensions previewed as Office documents, already normalized for lookup.
+    /// `[office] extensions`: names claimed by the `Document` kind (Office page export),
+    /// normalized for lookup.
     pub office_extensions: Vec<String>,
-    /// Extensions previewed as fonts, already normalized for lookup.
-    pub font_extensions: Vec<String>,
-    /// Extensions previewed as design documents and projects, already normalized for
+    /// `[font] extensions`: font formats previewed as WebView2 specimens, normalized for
     /// lookup.
+    pub font_extensions: Vec<String>,
+    /// `[design] extensions`: design documents/projects previewed from their kept/merged
+    /// picture, normalized for lookup.
     pub design_extensions: Vec<String>,
-    /// The names of the documents the render engine is asked about, as `[libre]
-    /// extensions` in `config.ini`: the formats LibreOffice reads and this app has no
-    /// reader of its own for. See `libre_formats`.
+    /// `[libre] extensions`: document formats handed to the render engine (LibreOffice or the
+    /// chosen Office engine), normalized for lookup; deliberately excludes names other kinds
+    /// read (`src/formats/libre_formats.rs`).
     pub libre_extensions: Vec<String>,
-    /// The names of the pictures the ImageMagick engine is asked about, as `[magick]
-    /// extensions` in `config.ini`: the formats ImageMagick reads and this app has no
-    /// reader of its own for — the camera raw formats above all. See `magick_formats`.
+    /// `[magick] extensions`: picture formats only ImageMagick opens, normalized for lookup
+    /// (`src/formats/magick_formats.rs`).
+    /// GOTCHA: camera raws, `cur`, `rle` and other WIC-decodable names are NOT here — they
+    /// belong to `[image]`, with ImageMagick as fallback behind the native readers
+    /// (`src/formats/routing.rs` reader chain).
     pub magick_extensions: Vec<String>,
-    /// The names of the archives the PeaZip engine is asked about, as `[peazip] extensions` in
-    /// `config.ini`: the formats its console archiver reads and this app has no reader of its own
-    /// for — the cabinet files, isos, disk images and single-stream compressors. See
-    /// `peazip_formats`.
+    /// `[peazip] extensions`: archive formats an installed PeaZip lists, normalized for lookup
+    /// (`src/formats/peazip_formats.rs`): containers the in-process reader lacks — cab/chm,
+    /// isos, disk images, installers and single-stream compressors.
     pub peazip_extensions: Vec<String>,
-    /// The names of the books the Calibre engine is asked about, as `[calibre] extensions` in
-    /// `config.ini`: the ebook formats its converter reads and this app has no reader of its own
-    /// for — the Kindle and Mobipocket families, the open EPUB, the FictionBook, the scanned book
-    /// and the containers of the dedicated readers. See `calibre_formats`.
+    /// `[calibre] extensions`: ebook formats an installed Calibre converts to PDF, normalized
+    /// for lookup (`src/formats/calibre_formats.rs`): Kindle/Mobipocket families, EPUB, FB2,
+    /// DjVu, LIT, LRF/TCR/PML/SNB, HTMLZ.
     pub calibre_extensions: Vec<String>,
-    /// The names of the pages this app draws itself, as `[ebook] extensions` in `config.ini`: the
-    /// PDF's three spellings, which its own reader draws, and the three comic containers, whose
-    /// first plate is a picture inside the box. See `ebook_formats`.
-    ///
-    /// It is the one list that holds two readers' worth of names, because a user asks one question
-    /// of them — what is a book — rather than which reader is the right one: what the PDF reader is
-    /// asked about is a name, and what the comic reader answers for is decided by the file.
+    /// `[ebook] extensions`: names the `Ebook` kind draws itself, normalized for lookup
+    /// (`src/formats/ebook_formats.rs`): three PDF spellings (`pdf`, `pdfa`, `epdf`) read by
+    /// `pdf_preview`, and three comic containers (`cbc`, `cbr`, `cbz`) whose first plate is
+    /// shown.
+    /// One list for both readers because "is a book" is one question; extension/content
+    /// decides which reader (`ebook_formats::is_pdf_file_in_of`).
     pub ebook_extensions: Vec<String>,
-    /// Extensions previewed as vector drawings, already normalized for lookup.
+    /// `[vector] extensions`: SVG and metafile drawings, normalized for lookup.
     pub vector_extensions: Vec<String>,
-    /// The model names an installed f3d is asked about, as `[f3d] extensions` in `config.ini`:
-    /// every format that renderer opens that no list of this app's own has already claimed.
+    /// `[f3d] extensions`: model/scene formats asked of an installed f3d, normalized for lookup
+    /// (`src/formats/lists/built_ins.rs::DEFAULT_F3D_EXTENSIONS`). Every entry is unclaimed by
+    /// any other list except `dxf` (also in `[libre]`, settled by content via
+    /// `model_formats::dxf`).
     pub f3d_extensions: Vec<String>,
 }
 
@@ -1274,23 +1153,23 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Whether `path` is one the user excluded from every preview with
-    /// `excluded_extensions`: the one answer every gate, list and engine asks before it
-    /// decides a file has a preview.
-    ///
-    /// It is matched the way the archive list is — a bare extension against the file's last
-    /// extension, and a dotted entry against the tail of the whole file name — so `zip`
-    /// excludes `archive.zip` and `tar.gz` excludes `sources.tar.gz`.
+    /// Whether `path` is excluded from all previews by `excluded_extensions`; delegates to
+    /// `claims_in` (`src/formats/archive_formats.rs`), so a bare entry matches the last
+    /// extension and a dotted entry matches the whole-name tail.
+    /// INVARIANT: consulted by routing (`named_as`/`claims`), content probing, preset matching
+    /// and engine checks before any preview is granted.
     pub fn excludes(&self, path: &Path) -> bool {
         !self.excluded_extensions.is_empty()
             && crate::formats::archive_formats::claims_in(path, &self.excluded_extensions)
     }
 
-    /// Which of `Pin Mode → Shortcuts`' three radio answers is in force: `Global Mode` when
-    /// the mode or the older `pin_shortcuts_global_mode` switch says so, and the mode itself
-    /// otherwise — `Explorer Only` or `In-Focus Only`. The menu and the press both read this
-    /// one answer, so the bullet and the behaviour cannot disagree when a hand-edited file
-    /// carries the keys inconsistently.
+    /// Effective `Pin Mode -> Shortcuts` mode: `Global` when `pin_shortcuts_mode` is `Global`
+    /// OR legacy `pin_shortcuts_global_mode` is true; otherwise `pin_shortcuts_mode`
+    /// (`ExplorerOnly` / `InFocusOnly`).
+    /// GOTCHA: legacy `pin_shortcuts_global_mode = true` forces `Global` over a hand-edited
+    /// `pin_shortcuts_mode`. Read by both the tray menu and the pin press so the bullet and
+    /// behavior agree (`src/shell/tray/menus.rs`,
+    /// `src/ui/preview_window/pin_lifecycle.rs::pin_shortcuts_mode`).
     pub fn pin_shortcuts_mode_in_force(&self) -> PinShortcutsMode {
         if self.pin_shortcuts_global_mode || self.pin_shortcuts_mode == PinShortcutsMode::Global {
             PinShortcutsMode::Global
@@ -1299,54 +1178,51 @@ impl AppConfig {
         }
     }
 
-    /// Whether a hover may be *raised*: the mode allows one and the toggle key's hover gate is on.
-    ///
-    /// An invocation answer, asked where a preview would be raised — never by the machinery
-    /// behind one already up, which reads the gates as written (see `pin_enabled` in the
-    /// preview window). The mode is the gate before the toggle gate: solo pin mode answers no
-    /// here whatever the gate still holds for when the mode comes back.
+    /// Whether a hover may be raised: `preview_mode.allows_hover() && preview_enabled`.
+    /// INVARIANT: this is the invocation gate, asked only where a preview would be raised;
+    /// code serving an already-open preview reads raw `preview_enabled`/`pin_enabled`
+    /// (`src/ui/preview_window/pin_lifecycle.rs::pin_enabled`). In `PinOnly` the mode alone
+    /// refuses; in `Both`/`HoverOnly`/`HoverPromotion` only `preview_enabled` can.
     pub fn hover_gate_allows(&self) -> bool {
         self.preview_mode.allows_hover() && self.preview_enabled
     }
 
-    /// Whether a pin may be taken up: the mode allows one and the toggle key's pin gate is on.
-    /// In `HoverPromotion` this still answers yes for a hover on screen to promote — the mode's
-    /// refusal there is of the cold press only (see `cold_pin_gate_allows`).
+    /// Whether a pin may be taken up: `preview_mode.allows_pin() && pin_enabled`. In
+    /// `HoverPromotion` this is still true for promoting a live hover; the mode refuses only
+    /// cold presses there (`cold_pin_gate_allows`).
     pub fn pin_gate_allows(&self) -> bool {
         self.preview_mode.allows_pin() && self.pin_enabled
     }
 
-    /// Whether a pin may be taken up with nothing on screen to promote: the mode allows a cold
-    /// pin and the pin gate is on. `HoverPromotion` answers no here whatever the gates hold —
-    /// a pin there is only ever a hover that was already alive.
+    /// Whether a pin may be raised with no hover on screen:
+    /// `preview_mode.allows_cold_pin() && pin_enabled`. Always false in `HoverPromotion` (no
+    /// cold pin); `Both`/`PinOnly` follow `pin_enabled`.
     pub fn cold_pin_gate_allows(&self) -> bool {
         self.preview_mode.allows_cold_pin() && self.pin_enabled
     }
 
-    /// Whether the gates leave a hand-invoked pin as the only preview this run can raise: no
-    /// hover can be raised, and a cold pin can still be taken up.
-    ///
-    /// That is the solo pin mode `Document → Pin Mode → Full Mode in Solo Pin Mode` names — `Pin Mode Only`
-    /// with the pin gate on, or `Both Mode` with the hover gate off and the pin gate on, in any
-    /// toggle-key target. `Hover Preview + Promotion` answers no even with its hover gate off:
-    /// it has no cold pin, so with hovers off nothing at all can be raised.
+    /// Whether a hand-invoked pin is the only preview this run can raise:
+    /// `!hover_gate_allows() && cold_pin_gate_allows()`.
+    /// True for `PinOnly` with `pin_enabled`, or `Both` with `preview_enabled == false` and
+    /// `pin_enabled` (any toggle-key target); false for `HoverOnly` and `HoverPromotion`
+    /// whatever the gates. This is the solo pin mode `solo_pin_mode` and
+    /// `pinned_document_starts_full` mean.
     pub fn only_a_hand_invoked_pin_is_available(&self) -> bool {
         !self.hover_gate_allows() && self.cold_pin_gate_allows()
     }
 
-    /// Whether a document pin taken up now starts in `Full Mode`: the `Full Mode` row, except
-    /// where the run is a solo pin mode (`only_a_hand_invoked_pin_is_available`) and `Solo Pin
-    /// Mode` is off, which starts the pin as the single page this app draws itself.
-    ///
-    /// It is where a fresh pin's mode starts and nothing more: a pin already standing keeps its
-    /// own mode, and a repin's ask (a standing pin's menu swap) is read ahead of this.
+    /// Whether a fresh document pin starts in Full Mode: `pdf_full_mode && (solo_pin_mode ||
+    /// !only_a_hand_invoked_pin_is_available())`.
+    /// CONTRACT: start mode for a new pin only; a standing pin keeps its own
+    /// (`PIN_DOCUMENT_FULL`), and a repin's explicit ask (`PIN_FULL_MODE_NEXT`) is taken
+    /// before this (`src/ui/preview_window/pin_lifecycle.rs`).
     pub fn pinned_document_starts_full(&self) -> bool {
         self.pdf_full_mode && (self.solo_pin_mode || !self.only_a_hand_invoked_pin_is_available())
     }
 
-    /// What the toggle key turns on and off under the mode: the target as written in `Both`, and
-    /// the one gate a solo mode stands under — the hover gate in `HoverOnly` and
-    /// `HoverPromotion`, the pin gate in `PinOnly` (see `toggle_by_the_toggle_key`).
+    /// Which gate(s) the toggle key flips: `toggle_key_target` in `Both`; forced to
+    /// `HoverOnly` in `HoverOnly`/`HoverPromotion` and to `PinOnly` in `PinOnly`
+    /// (`src/shell/tray/commands/toggles.rs::toggle_by_the_toggle_key`).
     pub fn toggle_key_target_in_effect(&self) -> ToggleKeyTarget {
         match self.preview_mode {
             PreviewMode::Both => self.toggle_key_target,
@@ -1355,11 +1231,11 @@ impl AppConfig {
         }
     }
 
-    /// Whether the switch the toggle key throws is on right now: what the tray's **Enable Preview**
-    /// row checks, so the row and the key are one switch in every mode and target. `Both` is one
-    /// switch over the pair — on only while both gates are on. `toggle_by_the_toggle_key` throws
-    /// this same switch (`!this`) and writes its value to the gate(s) the target names, so the
-    /// checkmark and the action share this one rule.
+    /// State the tray's `Enable Preview` row shows and the toggle key flips: `Both` target =
+    /// `preview_enabled && pin_enabled`; `HoverOnly` target = `preview_enabled`; `PinOnly`
+    /// target = `pin_enabled`.
+    /// INVARIANT: the checkmark and `toggle_by_the_toggle_key` (`turn_on =
+    /// !toggle_key_switch_is_on()`) share this rule, so they cannot drift.
     pub fn toggle_key_switch_is_on(&self) -> bool {
         match self.toggle_key_target_in_effect() {
             ToggleKeyTarget::Both => self.preview_enabled && self.pin_enabled,
@@ -1368,17 +1244,21 @@ impl AppConfig {
         }
     }
 
-    /// Whether the pin gate is stranded: `Both` with the hover-only target leaves the pin gate
-    /// off with no tray row of its own and no press of the toggle key that turns it, so no pin
-    /// can ever be taken up until the mode or the target is chosen again.
+    /// Whether the pin gate is stranded: `preview_mode == Both`, `toggle_key_target ==
+    /// HoverOnly`, `pin_enabled == false`. In that combination neither the toggle key nor the
+    /// `Enable Preview` row can turn `pin_enabled` on, and no tray row names it, so no pin
+    /// can ever be raised.
+    /// INVARIANT: repaired at load/reload (`src/config/config/settings_io.rs`) and when the
+    /// hover-only target is chosen
+    /// (`src/shell/tray/commands/setters.rs::set_toggle_key_target`).
     pub fn pin_gate_is_stranded(&self) -> bool {
         self.preview_mode == PreviewMode::Both
             && self.toggle_key_target == ToggleKeyTarget::HoverOnly
             && !self.pin_enabled
     }
 
-    /// Put a stranded pin gate back on, leaving the hover gate and the target as they stand:
-    /// true where the gate was restored.
+    /// If `pin_gate_is_stranded()`, sets `pin_enabled = true` (leaving `preview_enabled` and
+    /// the target untouched) and returns `true`; otherwise returns `false`.
     pub fn repair_stranded_pin_gate(&mut self) -> bool {
         if self.pin_gate_is_stranded() {
             self.pin_enabled = true;
@@ -1388,12 +1268,10 @@ impl AppConfig {
         }
     }
 
-    /// This configuration with every extension list at what this build ships it with.
-    ///
-    /// The lists are not written out here one field each, which is what they used to be: what
-    /// each one holds is a row of the table in `formats::lists`, and a kind added to the app is a
-    /// row added to that. So the seventeen empty lists above are the only mention of them in this
-    /// file, and it is this line that says what they are for.
+    /// Replaces every extension-list field with this build's built-in entries via
+    /// `formats::lists::reset_built_in` (`src/formats/lists/list_store.rs`), which walks the
+    /// `LISTS` row table; called on `Default` so the empty list fields above stay inert
+    /// instead of duplicating built-in data in the literal.
     fn with_built_in_lists(mut self) -> Self {
         lists::reset_built_in(&mut self);
         self

@@ -1,37 +1,36 @@
-//! The `theme` folder beside `config.ini`: the `.tmTheme` files a user drops into
-//! it, and the names the tray menu and `config.ini` know them by.
+//! `theme` folder beside `config.ini`: user-dropped `.tmTheme` files and the names the tray
+//! menu and `config.ini` know them by (`TextTheme::Custom`, written as `custom:<name>`).
 //!
-//! A file is a theme when it carries the extension — in any case, since a Windows
-//! file name is case-insensitive — and it goes by its file stem, which is what the
-//! menu lists and what `config.ini` writes after its `custom:` marker. Nothing
-//! here reads a file: whether what one holds is a theme is `text_theme`'s to
-//! decide, and one that turns out not to be is painted with the default rather
-//! than kept out of the list.
+//! A theme is a regular file whose extension is `.tmTheme` (ASCII case-insensitive; Windows
+//! filenames are case-insensitive) with a non-empty stem; the stem is the theme name.
+//! Nothing here parses a theme: `src/text/text_theme.rs::loaded` decides validity, and an
+//! unparseable file still lists and paints with `Light` while its name stays in `config.ini`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The extension a theme file carries. A theme is named by its stem; this is what
-/// the stem is joined back to when the file is read.
+/// Theme file extension, leading dot included. `path_of` joins it back to the stem;
+/// `theme_name` compares it to `Path::extension()`'s dotless form, ASCII-case-insensitively.
 pub const EXTENSION: &str = ".tmTheme";
 
-/// The folder the user's themes live in.
+/// User theme folder (`<config folder>/theme`), or `None` when no config folder is known.
+/// XREF: `src/config/config/settings_io.rs::AppConfig::theme_dir`
 pub fn dir() -> Option<PathBuf> {
     crate::config::config::AppConfig::theme_dir()
 }
 
-/// Makes sure the folder is there, so there is somewhere to drop a file into
-/// without first having to guess a path the app never shows.
+/// Create the theme folder if missing (`AppConfig::load` calls this) so users have a known
+/// path to drop files into. Errors are ignored.
 pub fn ensure() {
     if let Some(dir) = dir() {
         let _ = fs::create_dir_all(dir);
     }
 }
 
-/// The themes the folder holds, by name, in the order the menu lists them.
-///
-/// A folder that cannot be read is an empty one: there is nothing to list and
-/// nothing to paint with, and the bundled themes are unaffected either way.
+/// Theme names (file stems) in the folder, sorted case-insensitively for the tray menu
+/// (which truncates to `MAX_TRAY_CUSTOM_THEMES`).
+/// CONTRACT: absent/unreadable folder -> empty `Vec`; only regular files whose extension is
+/// `.tmTheme` and whose stem is non-empty count. Bundled themes are unaffected either way.
 pub fn names() -> Vec<String> {
     let Some(dir) = dir() else {
         return Vec::new();
@@ -51,8 +50,8 @@ pub fn names() -> Vec<String> {
         .filter_map(|entry| Some(theme_name(&entry.path())?.to_string()))
         .collect();
 
-    // Folded, so that a folder holding `Solarized` and `atom` lists the way it
-    // reads rather than with every capitalized name ahead of the rest.
+    // WHY: lowercase fold first so `atom` sorts before `Solarized`; original spelling breaks
+    // ties deterministically.
     names.sort_by(|a, b| {
         a.to_lowercase()
             .cmp(&b.to_lowercase())
@@ -61,10 +60,10 @@ pub fn names() -> Vec<String> {
     names
 }
 
-/// The name the folder holds a theme under, for a name written by hand: matched
-/// without regard to case and with the extension optional, so `Solarized`,
-/// `solarized` and `solarized.tmTheme` are one theme. `None` when no file goes by
-/// that name.
+/// On-disk spelling of the theme matching a hand-written name, or `None` if the folder has no
+/// such file. `stem` trims and strips an optional `.tmTheme` (ASCII case-insensitive), then
+/// compares Unicode-lowercased against each held name: `Solarized`, `solarized` and
+/// `solarized.tmTheme` all match file `Solarized.tmTheme`.
 pub fn find(name: &str) -> Option<String> {
     let wanted = stem(name).to_lowercase();
     names()
@@ -72,29 +71,31 @@ pub fn find(name: &str) -> Option<String> {
         .find(|held| held.to_lowercase() == wanted)
 }
 
-/// Where a theme's file is, resolved through [`find`] so the path is the file's
-/// own name rather than the one it was written with — and so a name that is not a
-/// file name at all cannot be joined into one.
+/// Full path of the theme file for `name`, resolved through [`find`].
+/// CONTRACT: the filename appended is the folder's own spelling, never the caller's string,
+/// so `..` or other non-matching names can never be joined into a path.
 pub fn path_of(name: &str) -> Option<PathBuf> {
     let name = find(name)?;
     dir().map(|dir| dir.join(format!("{name}{EXTENSION}")))
 }
 
-/// The name a file goes by, or `None` when the file is not a theme file.
+/// Theme name for a path: `None` unless it has extension `.tmTheme` (ASCII case-insensitive)
+/// and a non-empty stem. Regular-file filtering happens in `names()`.
 fn theme_name(path: &Path) -> Option<&str> {
     let extension = path.extension()?.to_str()?;
     if !extension.eq_ignore_ascii_case(EXTENSION.trim_start_matches('.')) {
         return None;
     }
 
-    // A leading dot begins a *name*, not an extension, so `.tmTheme` never
-    // reaches this far and `.gitignore` is not a theme.
+    // `Path::extension()` is `None` for leading-dot names (`.tmTheme`, `.gitignore`), so they
+    // never reach the stem check; `(!name.is_empty())` rejects an empty stem.
     let name = path.file_stem()?.to_str()?;
     (!name.is_empty()).then_some(name)
 }
 
-/// A written name as a file stem: trimmed, and with the extension dropped when it
-/// was written with one.
+/// Normalize a written theme name to a stem: trim; strip a trailing `.tmTheme` (ASCII
+/// case-insensitive) and trim again. Length underflow is rejected via `checked_sub`, and a
+/// non-char-boundary tail via `get`.
 fn stem(name: &str) -> &str {
     let name = name.trim();
     let Some(start) = name.len().checked_sub(EXTENSION.len()) else {

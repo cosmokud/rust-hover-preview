@@ -1,13 +1,14 @@
-// The settings module is reached as `config::config` from every reader and engine,
-// which is the path this app has always named it by: renaming it would touch a
-// hundred import sites to answer a lint about the name itself.
+// INVARIANT: module stays at `config::config` — every reader/engine imports that path
+// (see `src/config/config.rs`); renaming it would churn every import site to satisfy
+// `clippy::module_inception`, hence the `allow` below.
 #[allow(clippy::module_inception)]
 pub(crate) mod config;
 pub(crate) mod theme_files;
 
 use crate::app::seam::{self, PreviewMessage};
 
-/// Consistent point-in-time copy of `AppConfig` under one lock acquisition (recovers if poisoned).
+/// Point-in-time copy of `AppConfig`: cloned under one `CONFIG` lock (poison recovered).
+/// CONTRACT: one consistent snapshot — callers never see a half-applied `commit_config`.
 pub(crate) fn snapshot() -> config::AppConfig {
     crate::CONFIG
         .lock()
@@ -15,16 +16,19 @@ pub(crate) fn snapshot() -> config::AppConfig {
         .clone()
 }
 
-/// Mutate `CONFIG`, persist `config.ini`, bump cross-process config generation, and dispatch
-/// `PreviewMessage::ConfigChanged` (waking the viewer loop and the Explorer hook). Lock drops
-/// before seam notifications.
+/// Mutate `CONFIG`, save `config.ini`, bump cross-process `seam::config_generation`, then
+/// notify: `PreviewMessage::ConfigChanged` to the preview ring/loop, `seam::wake_tray` (Explorer
+/// hook loop), `seam::wake_config_watcher` (config watchers + viewer windows).
+/// ORDER: mutation, `save` and generation bump run under the `CONFIG` lock; every notification
+/// runs after it drops. GOTCHA: `save` is a no-op while
+/// `src/config/config/settings_io.rs::file_is_ahead_of_us`.
 pub(crate) fn commit_config<R>(mutate: impl FnOnce(&mut config::AppConfig) -> R) -> R {
     let result = {
         let mut cfg = crate::CONFIG.lock().unwrap_or_else(|e| e.into_inner());
         let out = mutate(&mut cfg);
         cfg.save();
-        // Bumped under the configuration lock so a watcher woken by the file write cannot
-        // mistake our own save for a hand edit before the new generation is visible.
+        // ORDER: bump while `CONFIG` is still held, after `save`: a watcher woken by the file
+        // write then sees the new generation rather than treating our save as a hand edit.
         seam::bump_config_generation();
         out
     };
@@ -34,7 +38,9 @@ pub(crate) fn commit_config<R>(mutate: impl FnOnce(&mut config::AppConfig) -> R)
     result
 }
 
-/// Commit a config mutation and dispatch follow-up preview messages strictly AFTER `ConfigChanged`.
+/// Commit a config mutation, then send each of `follow_ups` as a `PreviewMessage`.
+/// ORDER: `ConfigChanged` (sent by `commit_config`) precedes every follow-up; the viewer
+/// handles `ConfigChanged` before the follow-ups (`publication_tests` below).
 pub(crate) fn publish_config_change<R>(
     mutate: impl FnOnce(&mut config::AppConfig) -> R,
     follow_ups: &[PreviewMessage],
