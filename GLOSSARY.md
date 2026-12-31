@@ -141,7 +141,7 @@ _Avoid_: Right-click popup, context menu window
 _Avoid_: Hint window, balloon
 
 **Ask Card**:
-The themed question card `ask_card.rs` (`RustHoverPreviewAskCard`) used for confirmations such as resetting settings, elevated hand-off warnings, and other prompts owned by this app. It is not the details card.
+The themed question card `ask_card.rs` (`RustHoverPreviewAskCard`) asked over a window of this app's own — the `Custom Preview` editor's delete-preset confirmation (`custom_preview_settings.rs::delete_selected`), owned by the editor and disabling it for the length of the question. Resets, elevated hand-off warnings and other prompts go through the platform `MessageBoxW` dialogs (`app::dialogs::confirm*`). It is not the details card.
 
 **WebView2 Host Window**:
 `RustHoverPreviewWebView` — the browser host window created by the shared WebView2 layer (`webview_preview` + `webview_preview/environment`), used on the hover HTML/SVG/font road and by the pinned Full Mode PDF viewer (`pdf_viewer`).
@@ -215,7 +215,7 @@ The tray submenu below **Preview Types**. Its halves are `General` (listing/dial
 _Avoid_: Per-kind settings, advanced options
 
 **Volume menu**:
-The tray's one **Volume** submenu with a `Video` half and an `Audio` half. Each half holds `Normalize (Expensive)` (`normalize_video_volume`/`normalize_audio_volume`), `Remember Level` (`remember_video_volume`/`remember_audio_volume`, on by default), then levels loudest first. Video starts `0%` (hovered videos silent), Audio `10%`. A pinned item's own volume is the pin's, changing tray settings only when Remember Level is on; a detached window always has its own volume. Volume level rows are built once and hung from the tray (`volume_menu`, `menu_flyout_tier` shares geometry with the pinned sound card's menu).
+The tray's one **Volume** submenu with a `Video` half and an `Audio` half. Each half holds `Normalize (Expensive)` (`normalize_video_volume` for Video, `normalize_volume` for Audio), `Remember Level` (`remember_video_volume`/`remember_audio_volume`, on by default), then levels loudest first. Video starts `0%` (hovered videos silent), Audio `10%`. A pinned item's own volume is the pin's, changing tray settings only when Remember Level is on; a detached window always has its own volume. Volume level rows are built once and hung from the tray (`volume_menu`, `menu_flyout_tier` shares geometry with the pinned sound card's menu).
 _Avoid_: Sound settings, loudness menu
 
 **Information menu**:
@@ -603,7 +603,7 @@ The tray icon and popup menu (`shell/tray/{menus,submenus,commands,ids,event_loo
 _Avoid_: System tray popup (that is the Shell's), menu items
 
 **Settings reset**:
-`Reset to Recommended Settings` counts the difference and asks first (greyed with nothing to reset); it keeps user lists and custom presets, and it leaves `run_as_administrator` and `excluded_extensions` exactly as they are. `Reset Lists` is the separate list-only reset; the reset card is an `ask_card`. The reset diff is computed with `settings_apart_from_recommended`, which excludes those two keys; the dialog offers what differs.
+`Reset to Recommended Settings` counts the difference and asks first (greyed with nothing to reset); it keeps user lists and custom presets, and it leaves `run_as_administrator` and `excluded_extensions` exactly as they are. `Reset Lists` is the separate list-only reset; both questions are platform message boxes (`dialogs::confirm_reset_settings`, `dialogs::confirm_reset_lists`), not an `ask_card`. The reset diff is computed with `settings_apart_from_recommended`, which excludes those two keys; the dialog offers what differs.
 _Avoid_: Factory reset, clear config
 
 **Startup / Elevation / Hand-off**:
@@ -706,7 +706,7 @@ _Avoid_: Localization table, translation dictionary
 | `text_show_extensionless`, `text_dont_preview_secrets`, `secret` family | false; true; see `formats/secret_files.rs` |
 | `pdf_full_mode`, `pdf_autofocus`, `solo_pin_mode` | true, true, false |
 | `metadata_exif`, `metadata_iptc`, `metadata_xmp`, `metadata_c2pa`, `metadata_icc`, `metadata_maker_notes` | true, false, false, false, false, false |
-| `video_volume`, `audio_volume`, `audio_seek`, `pin_mode_audio_seek`, `video_loop`, `audio_loop`, `normalize_volume`, `remember_video_volume`, `remember_audio_volume` | 0%; 10%; seek modes; loops true; normalize false; remember true |
+| `video_volume`, `audio_volume`, `audio_seek`, `pin_mode_audio_seek`, `video_loop`, `audio_loop`, `normalize_volume`, `normalize_video_volume`, `remember_video_volume`, `remember_audio_volume` | 0%; 10%; seek modes; loops true; normalize false; remember true |
 | `pin_mode_video_end_of_file`, `pin_mode_audio_end_of_file`, `pin_mode_video_shuffle`, `pin_mode_audio_shuffle`, `pin_mode_image_shuffle` | `loop` default (`pause`/`continue`); shuffles false |
 | `pin_mode_audio_camera_follows`, `pin_mode_audio_playlist_always_open`, `beat_hz` | true, false, `Top(250)` |
 | `image_background`, `zoom_background`, `vector_background`, `font_background`, `dds_background`, `design_background`, `html_background` | checkerboard/white/black/transparent defaults per kind (see `setting_types.rs`) |

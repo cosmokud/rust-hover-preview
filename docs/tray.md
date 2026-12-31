@@ -13,8 +13,8 @@ Everything about pinned previews is here. The pin key is shown on **Preview Mode
 ### Pin key and pinned window
 
 - Press the pin key on a preview to turn it into its own window. The window has a caption, can be moved and resized, stays on top unless Always on Top is off, and stays open when the pointer leaves.
-- The caption has **Previous**, **Next**, **Open With**, and **Open With...**. Document pins also have **Full Mode** between **Next** and **Open With**.
-  - **Previous** and **Next** step through files in the folder where the pin started, in Explorer's order. Files that cannot open are skipped.
+- The caption has **Previous**, **Next**, **Open With**, and **Open With...**, then the **Always on Top** pin mark and **Detach Window**, with the window controls **Minimize**, **Maximize**, and **Close** at the right. Document pins also have **Full Mode** between **Next** and **Open With**.
+  - **Previous** and **Next** step through files in the folder where the pin started, in Explorer's order. Files that cannot open are skipped. With **Shuffle** on, a forward step picks a random file of the same kind; a step back returns to the previous file.
   - **Open With** opens the file in its registered Windows app. **Open With...** lets you pick another app.
   - **Full Mode** switches this pin between the single-page preview and the full PDF viewer. It does not change the tray setting. The button label and highlight show which mode is active and which mode a click will switch to.
 - Right-click opens the pin's menu: close, **Next File**, **Previous File**, **Pause on Minimize** for media, **To Bubble**, **To Taskbar**, and **Close**. Document pins have a **Preview Mode** or **Full Mode** row at the top to switch only that pin. The menu also has **Details...** at the bottom: a card with general file facts and sections for enabled metadata. Text pages add **Select All**, **Copy**, **Find**, and **Find Next**. Sound cards have their own menu.
@@ -22,7 +22,7 @@ Everything about pinned previews is here. The pin key is shown on **Preview Mode
 - For pictures, the caption and controls are drawn over the picture and fade in when the pointer enters over the active strip. Browser-drawn pages and specimens behave like pictures. HTML with **Render HTML** runs in front, so its caption keeps its bands.
 - Scroll over a pinned picture to zoom it. The window grows around the picture, then the picture zooms around the cursor. Scrolling out reverses the zoom with a small bounce, and an off-center picture returns with a swing.
 - A pinned video has a transport bar: play/pause, seek bar, two clocks, and volume. The volume changes in `5%` steps and glides to the new level. For FFmpeg playback, seeking restarts the player at the new position, and volume uses its Windows mixer.
-- A pinned sound card has **Previous**, **Play/Pause**, **Next**, and **Volume**, plus **Playlist**:
+- A pinned sound card has **Previous**, **Play/Pause**, **Next**, and **Volume**, plus **Playlist**. Its top corner shows the four window buttons — **Always on Top**, **Detach Window**, **Minimize**, and **Close** — while the pointer is near them.
   - `Space` pauses and resumes from the same position. Click the progress bar to seek.
   - The beat mark beside the name follows the bass band set by `beat_hz`, and `audio_mark_offset_y` moves it.
   - The **Playlist** band lists the folder's sounds in walk order with names and track details. `Up`/`Down` move the highlight; `Return` plays the highlighted row. Mouse wheel moves three rows, and the band can be resized. State and height are kept for the run.
@@ -112,7 +112,7 @@ Controls what the app may show. Changing the mode turns both default gates back 
 
 ## Preview Types
 
-Turn each preview type on or off: **Image**, **Video**, **Audio**, **Text**, **Ebook**, **Archive**, **Document**, **Vector**, **Font**, and **Design**.
+Turn each preview type on or off: **Image**, **Video**, **Audio**, **Text**, **Ebook**, **Archive**, **Document**, **Vector**, **Font**, **Design**, and **3D**.
 
 - Turning a type off does not erase its extension list. Turning it back on restores those files.
 - One switch covers both built-in previews and engine-drawn previews:
@@ -120,6 +120,7 @@ Turn each preview type on or off: **Image**, **Video**, **Audio**, **Text**, **E
   - Office and LibreOffice documents use **Document**.
   - PeaZip archives use **Archive**.
   - Calibre books, PDF pages, and comic pages use **Ebook**.
+  - 3D models use **3D**.
 
 ## Preview Settings
 
@@ -175,7 +176,7 @@ Enables previews in other file lists:
 ### Document
 
 - **Pin Mode**:
-  - **Full Mode** — On by default. Pinned PDFs and fully converted documents open in WebView2's PDF viewer, with scrolling, search, selection, and zoom. Documents converted whole by LibreOffice, ONLYOFFICE, ArtCraft, or Calibre open from their cached PDF. Microsoft Office pins stay single-page. Off shows the same single page as hover previews. This setting only affects new pins; an open pin can switch modes from its own menu.
+  - **Full Mode** — On by default. Pinned PDFs and fully converted documents open in WebView2's PDF viewer, with scrolling, search, selection, and zoom. Documents converted whole by LibreOffice, ONLYOFFICE, ArtCraft, Calibre, or Microsoft Office open from their cached PDF; Word and PowerPoint export the whole document, and Excel prints every sheet where a printer is installed, so without one an Excel pin keeps the hover's first page. Off shows the same single page as hover previews. This setting only affects new pins; an open pin can switch modes from its own menu.
   - **Get Focused** — On by default, disabled when Full Mode is off. Gives the PDF viewer keyboard focus when a pin appears or resumes. Off keeps arrow keys walking the folder while the wheel still scrolls the page.
   - **Full Mode in Solo Pin Mode** — Off by default, disabled when Full Mode is off. In a solo pin mode (hover previews cannot open, only manual pinning), new document pins open as a single page unless this is on. A solo pin mode is Pin Mode Only with the pin gate on, or Both Mode with the hover gate off and the pin gate on.
 
@@ -258,7 +259,7 @@ One menu with a **Video** half and an **Audio** half. Each has **Normalize (Expe
 - **Video Engine** — Which engine plays videos:
   - **Best** (default) — mpv if installed. Otherwise, with FFmpeg installed, the Windows media engine for videos up to 3.2 megapixels and FFmpeg for larger or unmeasured videos. Without either, the media engine alone.
   - **MPV** — mpv only. Its submenu lists detected `mpv.exe` copies, **Not detected** if none, and `(…)` to pick one. Choosing a path also selects MPV.
-  - **FFmpeg** — FFmpeg only. Its submenu lists detected `ffplay.exe` copies, **Not detected** if none, and `(…)` to pick a folder. The folder must contain `ffmpeg.exe`, `ffplay.exe`, and `ffprobe.exe`. Choosing a path also selects FFmpeg.
+  - **FFmpeg** — FFmpeg only. Its submenu lists detected `ffplay.exe` copies, **Not detected** if none, and `(…)` to pick one of `ffmpeg.exe`, `ffplay.exe`, or `ffprobe.exe`. The folder must contain all three, and the folder's `ffplay.exe` is stored. Choosing a path also selects FFmpeg.
   - **Native** — Windows media engine only.
   - **Native (FFmpeg above 3.2MP)** — The size rule above, chosen plainly. Disabled without FFmpeg.
   - **Fallback** — On by default. A chosen engine that cannot play a file may try the allowed others: MPV can try both, and Native and FFmpeg can try each other. Off makes the chosen engine stand alone.
@@ -273,6 +274,7 @@ One menu with a **Video** half and an **Audio** half. Each has **Normalize (Expe
   - **WebView2 TTL** — Keeps the browser used for SVG and fonts warm. Disabled without WebView2.
   - **WebView2 PDF TTL** — Keeps only the browser environment used by pinned Full Mode PDFs warm after the last viewer closes. Viewer windows still close with their pins. Disabled without WebView2.
   - **MPV TTL** — Keeps mpv warm between videos. A pin that takes over the player keeps it while open. Disabled without mpv.
+  - **F3D TTL** — Keeps a hover's f3d viewer warm after the hover ends, so the same model opens again without a new launch. Disabled without f3d.
   - ImageMagick, PeaZip, and Calibre have no TTL. They run and exit on demand.
 
 ## Components
@@ -308,7 +310,7 @@ Use your own programs as previewers, one preset per program. A file claimed by a
 - **Check for Updates** — On by default. Checks GitHub at startup, when the tray menu opens, and on a timer every `update_check_hours` hours (default `6`; `24` is once a day). When an update exists, **Update Available** appears above this submenu on the next menu open. Turning updates on checks immediately.
 - **Silent Auto-Update** — Off by default, disabled when Check for Updates is off. Downloads and installs updates without asking, then restarts the app. It only installs while the app is idle: no pins, detached windows, previews, spinners, rendering pages, menus, or dialogs. Otherwise it waits until the screen is clear. Failed silent installs leave **Update Available** in place. A portable copy has no installer, so its update row opens the release page instead.
 - **Run at Startup** — Adds or removes the Windows startup entry. The checkmark reflects Windows: the entry must exist and be enabled. If Windows has disabled it, the row reads **Run at Startup (turned off in Windows)**; clicking restores it. If `run_at_startup=true`, the app recreates missing entries and points them to the running copy. On elevated runs it uses a Task Scheduler task instead of the `Run` key.
-- **Run as Administrator** — Off by default. Turns on elevated startup via a Task Scheduler task with highest privileges, and marks the executable to ask for administrator rights on manual launch. Turning it on asks for one UAC confirmation and restarts the app elevated. Turning it off removes the task and mark and restarts the app unelevated. If automatic restart fails, exit and open the app again. **Reset to Recommended Settings** does not change this row.
+- **Run as Administrator** — Off by default. Turns on elevated startup via a Task Scheduler task with highest privileges, and marks the executable to ask for administrator rights on manual launch. With **Run at Startup** on, turning it on asks for one UAC confirmation and restarts the app elevated; with **Run at Startup** off, it writes only the executable's mark — no prompt and no restart, and the next launch asks for administrator rights. Turning it off removes the task and mark and restarts the app unelevated. If automatic restart fails, exit and open the app again. **Reset to Recommended Settings** does not change this row.
 - **Elevate Hand-Offs (Warning)** — Off by default, disabled unless the app is elevated or elevated startup is on. When off, programs opened through the app run as your normal desktop account: default app, Open With, Open Path, Edit Config.ini, web pages, `winget`, and installers. When on, they inherit administrator rights. Turning it on asks for confirmation first; turning it off does not. Preview engines always run elevated with the app at either setting.
 - **Language** — Lists Windows' language (**System Default**) and every built-in or folder language, in its own script and code. A folder file with missing keys shows their count, and may offer **Add Missing Keys to File (N)** and **Use Built-in Translation**. Switching seeds a language file only for the selected language; existing files are never overwritten. **Open Language Folder** opens the folder. Edits to language files apply on restart; a tray selection applies at once. See [translations.md](translations.md).
 - **Theme** — **Atom One Light**, **One Dark Pro**, or any `.tmTheme` in `%APPDATA%\rust-hover-preview\theme`.

@@ -255,7 +255,7 @@ The media engine decodes H.264, MPEG-4, and WMV out of the box; each codec below
 | MPEG-1 and MPEG-2                      | [MPEG-2 Video Extension](https://apps.microsoft.com/detail/9N95Q1ZZPMH4) |
 | Theora, Vorbis and Opus in an Ogg file | [Web Media Extensions](https://apps.microsoft.com/detail/9N5TDP8VCMHS)   |
 
-All are free, official from Microsoft. Windows 11 usually has HEVC, VP9, and AV1 already. Installing one takes effect the next time the tray's **Components** menu is opened — no restart, nothing to configure.
+All are free, official from Microsoft. Windows 11 usually has HEVC, VP9, and AV1 already. Installing one takes effect after the app restarts — nothing to configure.
 
 ### Optional: Enable HEIC, AVIF, JPEG XL, WebP, Camera Raws Preview (Windows Codecs)
 
@@ -283,7 +283,7 @@ Windows 11 decodes Opus, but not always the Ogg container it travels in. Without
 | ------------------------------------- | ---------------------------------------------------------------------- |
 | `ogg`, `oga` (Vorbis, Theora), `opus` | [Web Media Extensions](https://apps.microsoft.com/detail/9N5TDP8VCMHS) |
 
-It is free and official from Microsoft. Windows 11 does not always ship it. Installing it takes effect the next time the tray's **Components** menu is opened — no restart, nothing to configure.
+It is free and official from Microsoft. Windows 11 does not always ship it. Installing it takes effect after the app restarts — nothing to configure.
 
 Which of these a sound needs is under [Supported Formats](#supported-formats) above.
 
@@ -458,7 +458,7 @@ Please report vulnerabilities privately, not in a public issue. See [SECURITY.md
 
 Licensed under the MIT License. See [LICENSE](LICENSE).
 
-The app is built out of other people's code as much as its own — the Windows bindings, the image decoders, the syntax highlighter, the archive readers, the browser bindings — and each of those carries its own licence, with the notices MIT and BSD ask to be reproduced. [THIRD-PARTY.md](THIRD-PARTY.md) lists every dependency grouped by licence, with the copyright holders beside it, and the full texts are in [`LICENSES/`](LICENSES). Both are generated from the dependency tree rather than kept by hand; `generate-attribution.ps1` refreshes them.
+The app is built out of other people's code as much as its own — the Windows bindings, the image decoders, the syntax highlighter, the archive readers, the browser bindings — and each of those carries its own licence, with the notices MIT and BSD ask to be reproduced. [THIRD-PARTY.md](THIRD-PARTY.md) lists every dependency grouped by licence, with the copyright holders beside it, and the full texts are in [`LICENSES/`](LICENSES). They are generated from the dependency tree rather than kept by hand: `generate-attribution.ps1` runs `cargo tribute --locked` with the hand-written `tribute.toml` (which also attributes the bundled themes and the UnRAR sources) and refreshes `THIRD-PARTY.md`, `LICENSES/`, and `NOTICES/`.
 
 ---
 

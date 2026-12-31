@@ -66,13 +66,13 @@ See [README.md](README.md) for app usage, [docs/tray.md](docs/tray.md) for the t
    cargo test
    ```
 
-   Fix any failure before opening a pull request. `rust-toolchain.toml` pins the toolchain, so cargo, rustfmt, and clippy give the same answers on every machine and in CI. `ci.yml` runs on every push and pull request. It runs the path gate, the formatter, and the linter, but not the test suite. `cargo test` runs in `manual-ci.yml`, which you start by hand from the Actions tab.
+   Fix any failure before opening a pull request. `rust-toolchain.toml` pins the toolchain, so cargo, rustfmt, and clippy give the same answers on every machine and in CI. No workflow runs on a push or pull request: `manual-ci.yml` runs the path gate (`cargo test --test no_path_leaks`), the formatter, the linter, and the test suite, and you start it by hand from the Actions tab. `deploy.yml` runs when a `v*.*.*` tag is pushed: it checks the tag against `Cargo.toml` and the `CHANGELOG.md` heading, runs the path gate, and builds and publishes the release. `manual-deploy.yml` builds and publishes an existing tag by hand, and `test-deploy.yml` dry-runs the deploy path.
 
    `pwsh -File scripts/verify.ps1` runs the checks in one command. Use `-Fast` for the compile-and-targets loop, `-Pure` for a session with no desktop, `-Filter <name>` for one test, and `-NoTest` for a change the suite has nothing to say about.
 
-   To start a release cycle, run `pwsh -File scripts/bump-version.ps1`. It bumps the patch version in `Cargo.toml` and `Cargo.lock` and opens a `## [X.Y.Z] - Unreleased` section in `CHANGELOG.md`. Use `-Version X.Y.Z` to set another version. The deploy workflow checks the tag against those three files. The script is not interactive, keeps each file's line endings, and writes nothing until all its checks pass.
+   To start a release cycle, run `pwsh -File scripts/bump-version.ps1`. It bumps the patch version in `Cargo.toml` and `Cargo.lock` and opens a `## [X.Y.Z] - Unreleased` section in `CHANGELOG.md`. Use `-Version X.Y.Z` to set another version. The deploy workflow checks the tag against the version in `Cargo.toml` and the `## [<version>]` heading in `CHANGELOG.md`; it does not read `Cargo.lock`. The script is not interactive, keeps each file's line endings, and writes nothing until all its checks pass.
 
-   If your change adds or updates a dependency in `Cargo.lock`, run `pwsh -File generate-attribution.ps1` and commit the updated `THIRD-PARTY.md` and `LICENSES/` files.
+   If your change adds or updates a dependency in `Cargo.lock`, run `pwsh -File generate-attribution.ps1` and commit the updated `THIRD-PARTY.md`, `LICENSES/`, and `NOTICES/` files.
 
 4. Write a clear commit message in the present tense. For example, `Fix preview placement on second monitor`, not `Fixed...`.
 5. Push your branch and open a pull request against `main`.
