@@ -1888,13 +1888,19 @@ pub fn run_preview_window() {
                                 pin_walk_anchor(&pin_walk),
                             );
 
-                            // Windows-engine sound played once (`PinPassEnd` != Wrap):
-                            // `pinned_native_audio_end` returns `Some(Walk)` / `Some(Held)` once
-                            // `audio_ended()`, never `Some(Wrap)` (Wrap maps to `None` there). Walk
-                            // -> stop session (else end re-read every tick) + ask next file +
-                            // `PinWait` (same as caption Next). Held (Pause) -> stop,
-                            // `audio_paused` = `Some(0.0)`, dirty card: card stands at 0:00 and its
-                            // play button restarts from there.
+                            // Windows-engine sound pass end (`PinPassEnd`; the decision itself is
+                            // `audio_engine::native_audio_pass_end`, which reads whether the engine
+                            // session loops itself):
+                            // - `Walk` (Jump): stop session (else end re-read every tick) + ask next
+                            //   file + `PinWait` (same as caption Next).
+                            // - `Held` (Pause): stop, `audio_paused = Some(0.0)`, dirty card: card
+                            //   stands at 0:00 and its play button restarts from there.
+                            // - `Wrap` (Loop) on a session begun once (hover `Audio Loop` off at
+                            //   take-up, or `End of File` moved to Loop mid-pass): the engine fired
+                            //   ENDED and stopped instead of wrapping; begin it again at 0:00 under
+                            //   the pin's loop (true here) at the pin's own level.
+                            // - `None`: nothing ended (mid-pass, not this path, or a looping engine
+                            //   under Loop, which wraps itself).
                             match pinned_native_audio_end(path) {
                                 Some(PinPassEnd::Walk) => {
                                     video_player::stop();
@@ -1906,11 +1912,20 @@ pub fn run_preview_window() {
                                     audio_paused = Some(0.0);
                                     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
                                 }
-                                // INVARIANT: `pinned_native_audio_end` maps Wrap to None, so the
-                                // only other answer is None (not ended, not pinned path, or loop).
-                                // `_` keeps the match exhaustive because rustc cannot see that
-                                // `Some(Wrap)` is never produced.
-                                _ => {}
+                                Some(PinPassEnd::Wrap) => {
+                                    video_player::stop();
+                                    audio_started = None;
+                                    audio_start_offset = 0.0;
+                                    audio_paused = None;
+                                    let _ = start_audio_playback_at(
+                                        path,
+                                        media,
+                                        0.0,
+                                        pin_playback::pinned_audio_level(),
+                                    );
+                                    AUDIO_CARD_DIRTY.store(true, Ordering::Release);
+                                }
+                                None => {}
                             }
                         }
 

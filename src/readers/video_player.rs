@@ -111,8 +111,8 @@ pub(crate) use playback::clear_playable;
 pub use playback::{
     a_video_only_retry_failed, apply_seek, audio_ended, copy_frame_into, displayed_shape, duration,
     failing_before_a_frame, failing_path, header, is_paused, is_playing, mark_unplayable, play,
-    play_audio, playing_path, plays, position, resize, retry_video_only, seek, set_paused,
-    set_volume, stop, Crop, Picture,
+    play_audio, playing_path, plays, position, resize, retry_video_only, seek, session_loops,
+    set_paused, set_volume, stop, Crop, Picture,
 };
 
 // Test-only re-export for the frame-pipeline perf run (`tests::video_take_cost`); the app's

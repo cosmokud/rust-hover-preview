@@ -1579,19 +1579,21 @@ pub(super) fn restart_pinned_audio(path: &Path, from: f64) -> Option<Instant> {
 ///
 /// WHY: the take-up inherits the hover's player; no new player starts (`event_loop.rs`
 /// `PreviewMessage::Pin`). Hover start read `current_audio_loop()`, the pin reads
-/// `pin_audio_loops()` (`pin_mode_audio_end_of_file`, default `Loop`). A self-looping ffplay never
-/// exits, so the pin's rule is never read and `audio_clock` (which asks `pin_audio_loops()`)
-/// clamps the card at the file end from pass one.
+/// `pin_audio_loops()` (`pin_mode_audio_end_of_file`, default `Loop`). A self-looping player
+/// never exits (ffplay `-loop`, or the media engine begun with `SetLoop(true)` — which loops the
+/// whole source even from a remembered mid-file start), so the pin's rule is never read; for
+/// ffplay `audio_clock` (which asks `pin_audio_loops()`) also clamps the card at the file end
+/// from pass one.
 ///
 /// CONTRACT: no-op when `audio_track::playable` is `None` or `paused.is_some()` (FFmpeg player
-/// killed by a key hold), or when the rules agree. `played` = `audio_clock(..).0`. If
-/// `a_pass_end_is_owed` (needs re-begin && duration known && `duration - played` > 0.5 s) ->
-/// `owe_a_pass_end(path, played)`; `audio_engine.rs::end_a_sound_a_pin_took_up` applies the pin's
-/// rule at the seam. Else restart at `played`: `Player::Native` ->
-/// `video_player::play_audio(.., pinned_audio_level(), played, pin_audio_loops())` (`play_audio`
-/// stops the old session and sets the engine loop flag, which is only settable at start; engine
-/// owns its clock, `*started` untouched, `*offset = played`); `Player::Ffmpeg` ->
-/// `*started = restart_pinned_audio(path, played); *offset = played;`.
+/// killed by a key hold), or when the rules agree (`a_taken_up_sound_is_begun_again`). `played` =
+/// `audio_clock(..).0`. If `a_pass_end_is_owed` (needs re-begin && `played` past 0.5 s && duration
+/// known && `duration - played` > 0.5 s) -> `owe_a_pass_end(path, played)`;
+/// `audio_engine.rs::end_a_sound_a_pin_took_up` applies the pin's rule at the seam. Else restart at
+/// `played`: `Player::Native` -> `video_player::play_audio(.., pinned_audio_level(), played,
+/// pin_audio_loops())` (`play_audio` stops the old session and sets the engine loop flag, which is
+/// only settable at start; engine owns its clock, `*started` untouched, `*offset = played`);
+/// `Player::Ffmpeg` -> `*started = restart_pinned_audio(path, played); *offset = played;`.
 pub(super) fn take_up_pinned_audio(
     path: &Path,
     started: &mut Option<Instant>,
@@ -1607,17 +1609,23 @@ pub(super) fn take_up_pinned_audio(
         return;
     }
 
-    if !a_taken_up_sound_is_begun_again(current_audio_loop(), pin_audio_loops(), *offset) {
+    let hover_loops = current_audio_loop();
+    let player = playing_player(path, &track);
+
+    if !a_taken_up_sound_is_begun_again(player, hover_loops, pin_audio_loops(), *offset) {
         return;
     }
 
     let played = audio_clock(path, *started, *offset, None).0.unwrap_or(0.0);
 
-    // More than `A_PASS_END_MARGIN` (0.5 s) of file left with a known duration: owe the pass end
-    // (`owe_a_pass_end`) so the tick applies the pin's rule at the seam; a restart mid-phrase is
-    // the audible gap. Unknown duration or <= 0.5 s left -> restart now (seam is next tick anyway).
+    // More than `A_PASS_END_MARGIN` (0.5 s) of file left with a known duration, and already past
+    // it: owe the pass end (`owe_a_pass_end`) so the tick applies the pin's rule at the seam; a
+    // restart mid-phrase is the audible gap. Unknown duration, <= 0.5 s left, or a take-up in the
+    // first 0.5 s (no wrap baseline to read) -> restart now (inaudible that early; next tick
+    // anyway at the end).
     if a_pass_end_is_owed(
-        current_audio_loop(),
+        player,
+        hover_loops,
         pin_audio_loops(),
         *offset,
         played,
@@ -1627,7 +1635,7 @@ pub(super) fn take_up_pinned_audio(
         return;
     }
 
-    match playing_player(path, &track) {
+    match player {
         Player::Native => {
             video_player::play_audio(path, pinned_audio_level(), played, pin_audio_loops());
             // Engine seeks itself to `played` (`play_audio`), so only the offset record is
@@ -1645,18 +1653,25 @@ pub(super) fn take_up_pinned_audio(
 }
 
 /// Whether a taken-up sound must be begun again for the pin's `End of File` to reach it:
-/// `player_loops_itself(hover_loops, from) && !player_loops_itself(pin_loops, from)`.
+/// `a_player_loops_itself(player, hover_loops, from) && !a_player_loops_itself(player, pin_loops,
+/// from)`.
 ///
-/// CONTRACT: pure (no player/file/engine). Compares what each switch makes of the player, not the
-/// switches: a mid-file start (`from > 0.0`) is not self-looping however the switch is set
-/// (`audio_engine.rs::player_loops_itself`: ffplay `-loop` returns to its `-ss` start), so both
-/// sides agree. XREF: `take_up_pinned_audio`; `pinned_pass_end` is the same pure-rule shape.
+/// CONTRACT: pure (no player/file/engine). Compares what each switch makes of the actual player,
+/// not the switches: for `Player::Ffmpeg` a mid-file start (`from > 0.0`) is not self-looping
+/// however the switch is set (`audio_engine.rs::player_loops_itself`: ffplay `-loop` returns to its
+/// `-ss` start), so both sides agree; for `Player::Native` `engine.SetLoop(loop_)` loops the whole
+/// source whatever second playback started at, so a hover's `true` and a pin's `false` disagree at
+/// ANY `from` — the mid-file case is the ordinary one with `Audio Seek = Remember`, and treating
+/// it as agreement left the engine looping forever under `End of File = Jump/Pause`.
+/// XREF: `take_up_pinned_audio`; `pinned_pass_end` is the same pure-rule shape.
 pub(super) fn a_taken_up_sound_is_begun_again(
+    player: Player,
     hover_loops: bool,
     pin_loops: bool,
     from: f64,
 ) -> bool {
-    player_loops_itself(hover_loops, from) && !player_loops_itself(pin_loops, from)
+    a_player_loops_itself(player, hover_loops, from)
+        && !a_player_loops_itself(player, pin_loops, from)
 }
 
 /// Level (`UNIT: percent 0..=100`) a pinned sound starts at: `pinned_level(true)` ->

@@ -1218,9 +1218,11 @@ pub(in super::super) fn set_pin_mode_audio_seek(index: u16) {
 /// film (`video = true`, `pin_mode_video_end_of_file`) or sound (`pin_mode_audio_end_of_file`) does at
 /// end of pass — `Pause`, `Loop`, `Continue` (`PinEndOfFile`; `Continue` is the tray's `Jump`).
 ///
-/// CONTRACT: an out-of-range index is a no-op; `commit_config` only. GOTCHA: a player already looping
-/// on its own does not see a changed end until restarted (seek/resume/swap/take-up;
-/// `audio_engine.rs::pin_audio_loops`).
+/// CONTRACT: an out-of-range index is a no-op; `commit_config` only. GOTCHA: FFmpeg's own looping
+/// player (`ffplay -loop`) does not see a changed end until restarted (seek/resume/swap/take-up;
+/// `audio_engine.rs::pin_audio_loops`). A media-engine sound's self-loop is read live at the pass
+/// seam (`audio_engine.rs::pinned_native_audio_end` -> `native_audio_pass_end`), so moving off or
+/// onto `Loop` reaches a sound the engine is already playing.
 pub(in super::super) fn set_pin_end_of_file(index: u16, video: bool) {
     let Some(end_of_file) = end_of_file_at(index) else {
         return;

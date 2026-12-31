@@ -969,57 +969,150 @@ fn a_sound_a_pin_is_about_to_show_is_begun_with_the_pin_s_end_of_file() {
     stand_pin(None);
 }
 
-/// `a_taken_up_sound_is_begun_again(hover_loops, pin_loops, from)` =
-/// `player_loops_itself(hover_loops, from) && !player_loops_itself(pin_loops, from)`.
+/// `a_taken_up_sound_is_begun_again(player, hover_loops, pin_loops, from)` =
+/// `a_player_loops_itself(player, hover_loops, from) &&
+/// !a_player_loops_itself(player, pin_loops, from)`.
 ///
 /// WHY: a pin taken up on a sound the hover is already playing starts no new player; if the
 /// hover's player loops itself while the pin's `End of File` says `Jump`/`Pause`, the pin rule
-/// is unreachable forever (`take_up_pinned_audio`). Mid-file starts (`from > 0.0`) are not
-/// self-looping on either side (`ffplay -loop` returns to `-ss`), so the rules cannot disagree.
+/// is unreachable forever (`take_up_pinned_audio`). FFmpeg's `-loop` returns to `-ss`, so a
+/// mid-file start never loops itself; the media engine's `SetLoop` loops the whole source at any
+/// start position, so a mid-file take-up under `Audio Seek = Remember` still disagrees.
 #[test]
 fn a_sound_a_pin_takes_up_is_begun_again_only_where_the_two_rules_disagree() {
     assert!(
-        a_taken_up_sound_is_begun_again(true, false, 0.0),
+        a_taken_up_sound_is_begun_again(Player::Ffmpeg, true, false, 0.0),
         "a sound the hover began looping itself, under a pin whose own end of file is Jump, is one the pin has to begin again"
     );
     assert!(
-        !a_taken_up_sound_is_begun_again(true, true, 0.0),
+        !a_taken_up_sound_is_begun_again(Player::Ffmpeg, true, true, 0.0),
         "where both rules say a sound goes round, there is nothing for the pin to begin again"
     );
     assert!(
-        !a_taken_up_sound_is_begun_again(false, true, 0.0),
+        !a_taken_up_sound_is_begun_again(Player::Ffmpeg, false, true, 0.0),
         "and a sound the hover plays once is not begun again for a pin that loops it either"
     );
     assert!(
-        !a_taken_up_sound_is_begun_again(true, false, 30.0),
-        "a sound the hover began half way into its file has no loop of its own, so nothing disagrees about it"
+        !a_taken_up_sound_is_begun_again(Player::Ffmpeg, true, false, 30.0),
+        "ffplay -loop returns to its -ss start, so a sound the hover began half way into its file has no loop of its own"
+    );
+    assert!(
+        a_taken_up_sound_is_begun_again(Player::Native, true, false, 0.0),
+        "the media engine loops the whole source from the beginning too"
+    );
+    assert!(
+        a_taken_up_sound_is_begun_again(Player::Native, true, false, 30.0),
+        "and engine.SetLoop(true) loops the whole source whatever second playback began at, so a remembered-position take-up under Jump still disagrees"
+    );
+    assert!(
+        !a_taken_up_sound_is_begun_again(Player::Native, true, true, 30.0),
+        "where the pin also wants Loop there is nothing to begin again"
     );
 }
 
-/// `a_pass_end_is_owed(hover_loops, pin_loops, from, played, duration)` is
-/// `a_taken_up_sound_is_begun_again(..)` && `duration` known &&
+/// `a_pass_end_is_owed(player, hover_loops, pin_loops, from, played, duration)` is
+/// `a_taken_up_sound_is_begun_again(..)` && `played > A_PASS_END_MARGIN` && `duration` known &&
 /// `duration - played > A_PASS_END_MARGIN` (0.5 s).
 ///
 /// WHY: restarting mid-phrase is an audible gap; play the pass out and apply the pin rule at the
 /// seam. No known duration -> no seam to aim at; end within 0.5 s -> next tick's seam, restart
-/// is indistinguishable.
+/// is indistinguishable; played within the first 0.5 s -> no wrap baseline (`from`, see
+/// `a_sound_has_gone_round`), restart is equally inaudible.
 #[test]
 fn a_pass_end_is_owed_only_where_there_is_a_seam_to_apply_it_at() {
     assert!(
-        a_pass_end_is_owed(true, false, 0.0, 4.0, Some(180.0)),
+        a_pass_end_is_owed(Player::Ffmpeg, true, false, 0.0, 4.0, Some(180.0)),
         "a looping hover taken up by a pin that continues at the end of the file has a long pass left: it is played out and owed its end"
     );
     assert!(
-        !a_pass_end_is_owed(true, false, 0.0, 179.8, Some(180.0)),
+        a_pass_end_is_owed(Player::Native, true, false, 30.0, 34.0, Some(180.0)),
+        "a native sound taken up at a remembered mid-file position is owed its seam too"
+    );
+    assert!(
+        !a_pass_end_is_owed(Player::Ffmpeg, true, false, 0.0, 0.2, Some(180.0)),
+        "a take-up within the first 0.5 s has no wrap baseline to read a seam against, so it is begun again at once"
+    );
+    assert!(
+        !a_pass_end_is_owed(Player::Native, true, false, 0.0, 0.4, Some(180.0)),
+        "and the same for the media engine"
+    );
+    assert!(
+        !a_pass_end_is_owed(Player::Ffmpeg, true, false, 0.0, 179.8, Some(180.0)),
         "a file whose end is already at hand is the next tick's seam, so it is begun again as it always was"
     );
     assert!(
-        !a_pass_end_is_owed(true, false, 0.0, 4.0, None),
+        !a_pass_end_is_owed(Player::Ffmpeg, true, false, 0.0, 4.0, None),
         "a length nothing here can name leaves no seam to aim at, so the sound is begun again"
     );
     assert!(
-        !a_pass_end_is_owed(true, true, 0.0, 4.0, Some(180.0)),
+        !a_pass_end_is_owed(Player::Ffmpeg, true, true, 0.0, 4.0, Some(180.0)),
         "where both rules say the sound goes round there is nothing owed"
+    );
+}
+
+/// `native_audio_pass_end(end_of_file, looping, ended, position, duration)`: a looping engine
+/// session never fires `ENDED`, so `Jump`/`Pause` read the pass seam off its clock; a session
+/// begun once under `Loop` fired `ENDED` and asks to be begun again; a looping session under
+/// `Loop` owns its own wrap.
+///
+/// Regression: a native sound taken up from a hover at a remembered position kept the hover's
+/// `SetLoop(true)` engine under `End of File = Jump`; `audio_ended()` never fired, so the card
+/// looped forever instead of jumping, and only a manual Next (fresh pinned player, loop off)
+/// made later ends work.
+#[test]
+fn native_audio_pass_end_reads_a_looping_engines_seam_and_restarts_a_stopped_one() {
+    assert_eq!(
+        native_audio_pass_end(
+            PinEndOfFile::Continue,
+            true,
+            false,
+            Some(179.98),
+            Some(180.0)
+        ),
+        Some(PinPassEnd::Walk),
+        "a self-looping engine under Jump jumps at the seam even though ENDED never came"
+    );
+    assert_eq!(
+        native_audio_pass_end(PinEndOfFile::Continue, true, false, Some(90.0), Some(180.0)),
+        None,
+        "mid-file a looping engine under Jump asks for nothing"
+    );
+    assert_eq!(
+        native_audio_pass_end(PinEndOfFile::Pause, true, false, Some(179.98), Some(180.0)),
+        Some(PinPassEnd::Held),
+        "and under Pause it holds the card at 0:00 at the same seam"
+    );
+    assert_eq!(
+        native_audio_pass_end(
+            PinEndOfFile::Continue,
+            false,
+            true,
+            Some(179.98),
+            Some(180.0)
+        ),
+        Some(PinPassEnd::Walk),
+        "a session begun once ends by its own ENDED"
+    );
+    assert_eq!(
+        native_audio_pass_end(
+            PinEndOfFile::Continue,
+            false,
+            false,
+            Some(179.99),
+            Some(180.0)
+        ),
+        None,
+        "a non-looping session is not cut off before its own end"
+    );
+    assert_eq!(
+        native_audio_pass_end(PinEndOfFile::Loop, false, true, Some(180.0), Some(180.0)),
+        Some(PinPassEnd::Wrap),
+        "a session begun once under Loop fired ENDED and asks the tick to begin it again"
+    );
+    assert_eq!(
+        native_audio_pass_end(PinEndOfFile::Loop, true, true, Some(180.0), Some(180.0)),
+        None,
+        "a looping session under Loop wraps itself; the clock at its seam is not a pass end"
     );
 }
 
@@ -1058,7 +1151,14 @@ fn a_sound_a_pin_takes_up_mid_pass_is_left_playing_and_owed_its_end() {
 
     // Hover 4 s into a 180 s sound taken up under pin rule Continue: seam owed.
     let played = 4.0;
-    assert!(a_pass_end_is_owed(true, false, 0.0, played, Some(180.0)));
+    assert!(a_pass_end_is_owed(
+        Player::Native,
+        true,
+        false,
+        0.0,
+        played,
+        Some(180.0)
+    ));
     owe_a_pass_end(&path, played);
 
     assert_eq!(
@@ -1068,6 +1168,28 @@ fn a_sound_a_pin_takes_up_mid_pass_is_left_playing_and_owed_its_end() {
             from: played,
         }),
         "the sound is owed the end of its pass, which is where the pin's rule is applied rather than by a player begun under it"
+    );
+
+    // The clock's high-water mark becomes the wrap baseline: a tick that missed the last 50 ms
+    // still reads the wrap on the tick after it (`position + 0.5 < from`).
+    note_the_owed_pass_end_position(&path, 179.94);
+    assert_eq!(
+        owed_pass_end(),
+        Some(OwedEnd {
+            path: path.clone(),
+            from: 179.94,
+        }),
+        "the seam baseline is raised to the highest clock position seen"
+    );
+    note_the_owed_pass_end_position(&path, 0.02);
+    assert_eq!(
+        owed_pass_end().map(|owed| owed.from),
+        Some(179.94),
+        "a lower reading (the wrapped clock) never lowers the baseline"
+    );
+    assert!(
+        a_sound_has_gone_round(0.02, 179.94, 180.0),
+        "so the wrap reads as the pass end even though no tick sampled the file's last 50 ms"
     );
 
     // Fresh start supersedes the debt: a seek/resume/swap drops it.

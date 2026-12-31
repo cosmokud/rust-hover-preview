@@ -646,6 +646,19 @@ pub fn is_playing() -> bool {
     })
 }
 
+/// Whether the running engine session carries a loop of its own: the `loop_` it was begun with
+/// (`Session::begin` -> `engine.SetLoop(loop_)`; fixed at begin, there is no live setter).
+/// `false` with no session.
+///
+/// WHY: an engine begun with `SetLoop(true)` loops the whole source and never fires `ENDED`, while
+/// one begun once fires `ENDED` and stops; `audio_engine::pinned_native_audio_end`
+/// (`native_audio_pass_end`) must know which one it has — a pin that adopts a hover's looping
+/// session under `End of File = Jump/Pause` reads the pass seam off the clock, and a session begun
+/// once under `End of File = Loop` is restarted by the tick when `audio_ended` fires.
+pub fn session_loops() -> bool {
+    SESSION.with(|slot| slot.borrow().as_ref().is_some_and(|session| session.loop_))
+}
+
 /// Whether the running session's engine reports `IsPaused()`; `false` with no session.
 ///
 /// WHY not `is_playing`: a paused session still exists, so `is_playing` returns true for a held
@@ -683,8 +696,10 @@ pub(super) fn a_sound_that_has_played_to_its_end(
 /// `position`/`duration` return `None` when the engine is not reporting, so an unknown length
 /// never reads as ended.
 ///
-/// Read by `audio_engine::pinned_native_audio_end`: Loop never asks (returns `None` first),
-/// Continue steps the walk and Pause holds the card.
+/// Read by `audio_engine::native_audio_pass_end` (through `pinned_native_audio_end`): a session
+/// begun with `SetLoop(true)` never ends this way, so `Jump`/`Pause` on it read the seam off the
+/// clock (`native_sound_reached_the_seam`); a session begun once ends by this answer for
+/// `Jump`/`Pause`, and for `Loop` it asks `PinPassEnd::Wrap` to begin the sound again.
 pub fn audio_ended() -> bool {
     SESSION.with(|slot| {
         let slot = slot.borrow();

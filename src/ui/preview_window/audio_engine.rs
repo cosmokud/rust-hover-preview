@@ -911,6 +911,22 @@ pub(super) fn player_loops_itself(loop_: bool, start: f64) -> bool {
     loop_ && !(start.is_finite() && start > 0.0)
 }
 
+/// Whether `player` actually loops itself under `loop_` when begun at `from` seconds.
+///
+/// `Player::Ffmpeg`: `player_loops_itself(loop_, from)` — `ffplay -loop` returns to the `-ss`
+/// start, so a mid-file start is never given `-loop` (`start_audio_player`).
+/// `Player::Native`: plain `loop_` — `Session::begin` calls `engine.SetLoop(loop_)`, which loops
+/// the whole source wherever playback was seeked to. Using the FFmpeg rule for the engine was the
+/// bug: a pinned sound taken up at a remembered position under `End of File = Jump/Pause` kept a
+/// self-looping engine that never reported `ENDED`, so the jump was unreachable until a manual
+/// step began a fresh pinned player (`take_up_pinned_audio`).
+pub(super) fn a_player_loops_itself(player: Player, loop_: bool, from: f64) -> bool {
+    match player {
+        Player::Native => loop_,
+        Player::Ffmpeg => player_loops_itself(loop_, from),
+    }
+}
+
 /// FFmpeg `-af` filter for a sound's measured gain: `volume=<gain:.4>`, or `None` when unmeasured.
 ///
 /// CONTRACT: gain only, never the app's level (that goes to the mixer session,
@@ -1022,9 +1038,11 @@ pub(super) fn reached_the_end(played: Duration, length: Option<f64>, offset: f64
 /// the file's end from the first pass on (regression test:
 /// `src/ui/preview_window/tests/pin_keys.rs::a_sound_a_pin_is_about_to_show_is_begun_with_the_pin_s_end_of_file`).
 ///
-/// GOTCHA: a rule changed while a self-looping player is running is not seen until the player is
-/// restarted (seek, resume, swap, take-up); `src/shell/tray/commands/setters.rs::set_pin_end_of_file`
-/// documents this. Upgrade point if `End of File` must affect an already self-looping sound.
+/// GOTCHA: for FFmpeg's player a rule changed while its self-looping player runs is not seen until
+/// the player is restarted (seek, resume, swap, take-up);
+/// `src/shell/tray/commands/setters.rs::set_pin_end_of_file` documents this. The native engine's
+/// self-loop is read live at the seam by `pinned_native_audio_end` (`native_audio_pass_end`), so a
+/// pin whose rule moved off `Loop` still ends at the pass seam.
 pub(super) fn pin_audio_loops() -> bool {
     if pinned() {
         current_pin_mode_audio_end_of_file() == PinEndOfFile::Loop
@@ -1066,33 +1084,85 @@ pub(super) fn current_pin_pass_end() -> PinPassEnd {
     pinned_pass_end(current_pin_mode_audio_end_of_file())
 }
 
-/// Pass end for a pinned sound played by the Windows media engine: `Some(Walk)` or `Some(Held)`
-/// once the engine reports EOF, `None` otherwise (not pinned / different path / not playing / not
-/// ended / looping). Never `Some(Wrap)`: a self-looping engine sound (`pin_audio_loops` true) never
-/// ends, so `Wrap` maps to `None` (the clock at the loop seam is ignored); callers match `Walk` and
-/// `Held` and treat every other answer as no pass end.
+/// Whether a self-looping native engine sound has reached the end of its pass, read off the
+/// engine clock: `duration > 0` and `position >= duration - A_PASS_END_SEAM`.
 ///
-/// `start_audio_playback_at` starts the engine with `loop_ = pin_audio_loops()`; when
-/// `pin_audio_loops` is false it plays once and
-/// `src/readers/video_player/playback.rs::audio_ended` reports the end via the engine `ENDED` flag
-/// or a non-paused clock at/past container length. `path` is required because the engine holds one
-/// sound at a time: a file it is not playing has not ended, whatever the on-screen clock says.
+/// WHY the clock, not `audio_ended()`: an engine begun with `SetLoop(true)` reports no `ENDED`
+/// and its clock wraps to 0 instead of standing at the length, so the seam is the only moment the
+/// pin's `End of File` rule can be applied to it. Same seam `a_sound_has_gone_round` uses for the
+/// app-clock (FFmpeg) player; 50 ms is ~3 ticks of the 16 ms audio cadence.
+pub(super) fn native_sound_reached_the_seam(position: Option<f64>, duration: Option<f64>) -> bool {
+    match (position, duration) {
+        (Some(position), Some(duration)) if duration > 0.0 => {
+            position.is_finite() && position >= duration - A_PASS_END_SEAM
+        }
+        _ => false,
+    }
+}
+
+/// Pure pass-end decision for a pinned sound played by the Windows media engine, from the pin's
+/// `End of File` rule, whether the engine session was begun with its own loop (`looping`, see
+/// `video_player::session_loops`), `audio_ended()` (`ended`) and the engine clock.
+///
+/// CONTRACT:
+/// - `Loop` (`Wrap`): `Some(Wrap)` only when the session was begun *without* its loop and has
+///   ended (`!looping && ended`) — the tick begins it again at 0:00 under the pin's loop. A
+///   session begun with its loop wraps itself, so `None` (the clock at the loop seam is ignored,
+///   including `audio_ended()`'s `at >= length` leg).
+/// - `Jump`/`Pause` (`Walk`/`Held`): a session begun with its loop never fires `ENDED`, so its pass
+///   end is the clock at the seam (`native_sound_reached_the_seam`); a session begun once ends by
+///   `ended` (`audio_ended`: the `ENDED` flag or a non-paused clock at/past container length).
+///
+/// Test: `src/ui/preview_window/tests/pin_keys.rs::native_audio_pass_end_reads_a_looping_engines_seam_and_restarts_a_stopped_one`.
+pub(super) fn native_audio_pass_end(
+    end_of_file: PinEndOfFile,
+    looping: bool,
+    ended: bool,
+    position: Option<f64>,
+    duration: Option<f64>,
+) -> Option<PinPassEnd> {
+    let end = pinned_pass_end(end_of_file);
+    match end {
+        PinPassEnd::Wrap => (!looping && ended).then_some(PinPassEnd::Wrap),
+        _ => {
+            let passed = if looping {
+                native_sound_reached_the_seam(position, duration)
+            } else {
+                ended
+            };
+
+            passed.then_some(end)
+        }
+    }
+}
+
+/// Pass end for a pinned sound played by the Windows media engine: `Some(Wrap)` when a session
+/// begun once reached its end under `End of File = Loop` (the tick restarts it), `Some(Walk)` or
+/// `Some(Held)` at the pass end of a non-looping rule, `None` otherwise (not pinned / different
+/// path / not playing / mid-pass / a looping session under `Loop`).
+///
+/// `start_audio_playback_at` begins the engine with `loop_ = pin_audio_loops()`; the session's own
+/// `loop_` (`video_player::session_loops`) is what decides how the end is reached, NOT the current
+/// rule alone: a pin can inherit a hover's looping session (`take_up_pinned_audio`) or the rule can
+/// move under a standing pin. `path` is required because the engine holds one sound at a time: a
+/// file it is not playing has not ended, whatever the on-screen clock says.
 pub(super) fn pinned_native_audio_end(path: &Path) -> Option<PinPassEnd> {
     if !(pinned() && pinned_path().as_deref() == Some(path)) {
         return None;
     }
-
-    match current_pin_pass_end() {
-        // Self-looping engine sound (`pin_audio_loops` true) never ends; ignore the clock at the
-        // loop seam.
-        PinPassEnd::Wrap => None,
-        end => {
-            let ended = video_player::playing_path().as_deref() == Some(path)
-                && video_player::audio_ended();
-
-            ended.then_some(end)
-        }
+    if video_player::playing_path().as_deref() != Some(path) {
+        return None;
     }
+
+    let file_duration = audio_track::playable(path).and_then(|track| track.duration);
+
+    native_audio_pass_end(
+        current_pin_mode_audio_end_of_file(),
+        video_player::session_loops(),
+        video_player::audio_ended(),
+        video_player::position(),
+        native_length(file_duration, video_player::duration()),
+    )
 }
 
 /// Wrap an FFmpeg sound's finished pass: restart at 0:00 (looping), ask the pin walk
@@ -1204,8 +1274,9 @@ pub(super) fn wrap_audio_player(
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
 }
 
-/// Pass end owed by a pin take-up: `path` = sound taken up; `from` = seconds position at take-up
-/// (fall-back seam baseline in `a_sound_has_gone_round`).
+/// Pass end owed by a pin take-up: `path` = sound taken up; `from` = the self-looping player's
+/// clock high-water mark in seconds (starts at the take-up position `played`, raised each tick by
+/// `note_the_owed_pass_end_position`; the fall-back seam baseline in `a_sound_has_gone_round`).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct OwedEnd {
     pub(super) path: PathBuf,
@@ -1236,23 +1307,30 @@ pub(super) const A_PASS_END_SEAM: f64 = 0.05;
 /// `UNIT: seconds` (0.5). Fall-back threshold: `position + A_PASS_END_MARGIN < from` reads as a
 /// wrapped clock rather than jitter (`a_sound_has_gone_round`). Also the minimum time-to-EOF for a
 /// take-up to wait for the seam instead of restarting: `duration - played > A_PASS_END_MARGIN`
-/// (`a_pass_end_is_owed`).
+/// (`a_pass_end_is_owed`), and the minimum already-played position for the debt's wrap baseline to
+/// be readable (`played > A_PASS_END_MARGIN`).
 pub(super) const A_PASS_END_MARGIN: f64 = 0.5;
 
 /// Whether a pin take-up leaves a rule change for the pass seam instead of restarting the player:
-/// `a_taken_up_sound_is_begun_again(hover_loops, pin_loops, from)` AND `duration` is known AND
-/// `duration - played > A_PASS_END_MARGIN`.
+/// `a_taken_up_sound_is_begun_again(player, hover_loops, pin_loops, from)` AND `played` is past
+/// `A_PASS_END_MARGIN` AND `duration` is known AND `duration - played > A_PASS_END_MARGIN`.
 ///
-/// `false` -> restart immediately (`take_up_pinned_audio`): no seam exists without a known length,
-/// and an end within `A_PASS_END_MARGIN` is next tick, where a restart is indistinguishable.
+/// `false` -> restart immediately (`take_up_pinned_audio`): no seam exists without a known length;
+/// an end within `A_PASS_END_MARGIN` is next tick, where a restart is indistinguishable; and a
+/// take-up within the first `A_PASS_END_MARGIN` of the file has no wrap baseline (`from`), so the
+/// engine-clock wrap couldn't be told from jitter — a restart there is equally inaudible.
 pub(super) fn a_pass_end_is_owed(
+    player: Player,
     hover_loops: bool,
     pin_loops: bool,
     from: f64,
     played: f64,
     duration: Option<f64>,
 ) -> bool {
-    if !a_taken_up_sound_is_begun_again(hover_loops, pin_loops, from) {
+    if !a_taken_up_sound_is_begun_again(player, hover_loops, pin_loops, from) {
+        return false;
+    }
+    if !(played.is_finite() && played > A_PASS_END_MARGIN) {
         return false;
     }
 
@@ -1281,6 +1359,25 @@ pub(super) fn owe_a_pass_end(path: &Path, from: f64) {
     });
 }
 
+/// Raise the owed pass end's seam baseline (`OwedEnd::from`) to `position` when the clock has
+/// moved past it: the baseline is the high-water mark of the self-looping player's clock, so the
+/// wrap arm of `a_sound_has_gone_round` (`position + A_PASS_END_MARGIN < from`) still reads a
+/// wrap the tick's near-EOF sample missed (a stalled tick spanning the last 50 ms). No-op when no
+/// debt is owed, the debt is another file's, or `position` is not higher.
+pub(super) fn note_the_owed_pass_end_position(path: &Path, position: f64) {
+    if !position.is_finite() {
+        return;
+    }
+
+    if let Ok(mut owed) = A_PASS_END_IS_OWED.lock() {
+        if let Some(owed) = owed.as_mut() {
+            if owed.path == path && position > owed.from {
+                owed.from = position;
+            }
+        }
+    }
+}
+
 /// Clear the owed pass end: answered, superseded by a fresh start, or its sound is gone.
 /// GOTCHA: ignores a poisoned lock (`if let Ok`), leaving the debt set.
 pub(super) fn drop_the_owed_pass_end() {
@@ -1307,7 +1404,8 @@ pub(super) fn owed_pass_end() -> Option<OwedEnd> {
 /// card.
 ///
 /// Never starts a player mid-phrase. Stop lands up to `A_PASS_END_SEAM` before exact EOF for the
-/// app-clock shape, or after the wrap is seen for the native clock.
+/// app-clock shape, or after the wrap is seen for the native clock (the debt's baseline is raised
+/// each tick, `note_the_owed_pass_end_position`, so a missed seam sample still reads the wrap).
 pub(super) fn end_a_sound_a_pin_took_up(
     media: &mut MediaData,
     path: &Path,
@@ -1349,6 +1447,7 @@ pub(super) fn end_a_sound_a_pin_took_up(
         return;
     };
     if !a_sound_has_gone_round(position, owed.from, duration) {
+        note_the_owed_pass_end_position(path, position);
         return;
     }
 
