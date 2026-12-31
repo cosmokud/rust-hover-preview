@@ -448,8 +448,10 @@ fn names_of(kind: &Type) -> Option<&'static [&'static str]> {
         "psd" => Some(&["psd", "psb"]),
         "heic" => Some(&["heic", "heif"]),
         "avif" => Some(&["avif"]),
-        // `jxl`: Windows' JPEG XL codec is asked first, `jxl-oxide` is the fallback
-        // (`src/readers/jxl_image.rs`); `ora`: OpenRaster project read from its zip container
+        // `jxl`: animated `.jxl` is routed straight to `jxl-oxide` (`Plays(Jxl)` ->
+        // `src/ui/preview_window/animated.rs::load_animated_jxl`); still `.jxl` goes through the
+        // Windows JPEG XL codec (`PictureCodec`), and `src/readers/jxl_image.rs` has no still
+        // decoder. `ora`: OpenRaster project read from its zip container
         // (`src/readers/project_image.rs`). Both names are carried by lists (`[image]`, `[design]`)
         // and named by `infer`.
         "jxl" => Some(&["jxl"]),

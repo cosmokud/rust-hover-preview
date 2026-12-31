@@ -209,8 +209,11 @@ fn a_win_chord_asks_the_pin_nothing_and_is_not_the_key_table() {
 /// release that caused it. A recorder that only recorded the release would miss the re-entrant settle
 /// that clears every captured gesture (caption press, seek, knob drag).
 ///
-/// WHY shared: it is the machine stand-in, not one road's — used by `pin_cards.rs`,
-/// `text_page_presses.rs`, `ws_k_chrome_nav.rs` and `ws_m_frame_truth.rs`.
+/// WHY shared: it is the machine stand-in, not one road's — used by
+/// `src/ui/preview_window/tests/pin_cards.rs`,
+/// `src/ui/preview_window/tests/text_page_presses.rs`,
+/// `src/ui/preview_window/tests/ws_k_chrome_nav.rs` and
+/// `src/ui/preview_window/tests/ws_m_frame_truth.rs`.
 pub(super) struct CapturingWindow {
     inner: RecordedPinWindow,
 }

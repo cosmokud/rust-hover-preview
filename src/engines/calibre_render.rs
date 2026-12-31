@@ -126,8 +126,10 @@ pub fn request(path: &Path) {
         return;
     }
 
-    // End a run past the give-up bound instead of queueing behind it: `supervisor::wait` then
-    // returns `None` (the book is refused) and the worker thread is freed for newer requests.
+    // End a run past the give-up bound instead of queueing behind it: `supervisor::end_hung` ends
+    // the recorded overrun child (the worker's `supervisor::wait` returns `Some(status)`), the run
+    // then finds no `%PDF-` output and `convert` refuses the book, freeing the worker thread for
+    // newer requests.
     supervisor::end_hung(Adapter::Calibre, engine_give_up());
 
     // This book is already the run in flight: the in-flight request covers it, and queueing it

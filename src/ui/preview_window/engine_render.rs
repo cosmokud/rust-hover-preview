@@ -493,6 +493,9 @@ pub(super) fn request_calibre_render(path: &Path, generation: u64) -> Option<(Pa
 /// the first `Some` is returned. `None` if no reader requested work.
 /// CONTRACT: no blocking wait here - every request queues on an engine thread; completion
 /// arrives by message (`notify_*_ready`) or by page-polling (`engine_page_answer`).
+/// CONTRACT: `room` = display room px, forwarded only to `request_office_render(path, generation,
+/// room.0, room.1)` (`Reader::Office`) and `request_magick_render(path, generation, room)`
+/// (`Reader::ImageMagick`); the other requests take no room.
 /// GOTCHA: holds `CONFIG` across `kind_of` and `readers_for`; `readers_for` is built for that
 /// (`src/formats/routing/readers.rs`), but `routing::kind_of` can `File::open` a `.ts`/`.mts`
 /// probe (`video_formats::matches_any_video_list`) despite its own doc forbidding the lock.

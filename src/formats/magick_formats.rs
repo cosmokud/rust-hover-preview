@@ -75,9 +75,10 @@ use std::path::Path;
 ///
 /// NOT a gate: preview callers check `PreviewType::Magick.enabled()`
 /// (`src/ui/preview_window/engine_render.rs::magick_fallback_is_due`), while
-/// `src/engines/imagemagick_render.rs::request` checks only this predicate plus `available()` and
-/// `refused()`. Whether the engine is owed a picture is separate: `is_the_only_reader` and
-/// `src/ui/preview_window/engine_render.rs::magick_render_is_due`.
+/// `src/engines/imagemagick_render.rs::request` checks this predicate plus `available()`,
+/// `refused()`, and returns early when `developed(path)` or `has_page(path)` already holds a
+/// picture (dedupe, not a gate). Whether the engine is owed a picture is separate:
+/// `is_the_only_reader` and `src/ui/preview_window/engine_render.rs::magick_render_is_due`.
 pub fn is_engine_picture(path: &Path) -> bool {
     use crate::formats::content_type::Content;
 

@@ -312,8 +312,8 @@ pub(crate) const MAGICK: List = List {
 
 /// `[peazip]`: archives, installers, single-stream compressors and disk images handled by
 /// installed PeaZip backends (7z for most; FreeArc for `arc`; zpaq for `zpaq`; zstd for
-/// `zst`/`tzst`; `br`/`bcm`/`lpaq8` are name-only cards with no listing process). No in-app
-/// reader.
+/// `zst`/`tzst` and a user-added `zstd`; `br`/`bcm`/`lpaq8` are name-only cards with no listing
+/// process). No in-app reader.
 /// XREF: `DEFAULT_PEAZIP_EXTENSIONS`, `src/formats/peazip_formats.rs::Backend`.
 pub(crate) const PEAZIP: List = List {
     section: "peazip",

@@ -745,7 +745,8 @@ pub fn loop_is_ours(seeked: bool) -> bool {
 /// clock still reads 0. A relaunch at 0 with no `-ss` (the launch a hover already gets; cannot be
 /// combined with ffplay `-loop 0`, see `loop_is_ours`) costs one window teardown/raise per pass, in
 /// exchange for each pass being the whole film.
-/// XREF: `video_hw.rs::video_loop_action`, `pin_playback.rs::restart_pinned_player`.
+/// XREF: `src/ui/preview_window/video_hw.rs::video_loop_action`,
+/// `src/ui/preview_window/pin_playback.rs::restart_pinned_player`.
 pub fn rewind_launch_seconds() -> f64 {
     0.0
 }

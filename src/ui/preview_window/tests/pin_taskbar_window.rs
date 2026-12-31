@@ -2668,14 +2668,16 @@ fn an_own_window_pin_moved_from_the_bubble_into_the_taskbar_holds_the_picture_it
     forget_the_stand_in();
 }
 
-/// Regression test: with `Pin Mode -> Update Preview -> Move To Top` on, an update brings a pin put away
-/// into the taskbar back on top of the listing the file was picked in; with the row off it stays away.
+/// Regression test: with `Pin Mode -> Update Preview -> Move to Top` on, an update brings a pin put
+/// away into the taskbar back on top of the listing the file was picked in; with the row off it
+/// stays away.
 ///
-/// Fault: a put-away pin has no window in any band for `Move To Top` to bring; the file was swapped into a
-/// hidden window behind the taskbar button and the row did nothing. `pin_lifecycle::bring_a_put_away_pin_back`
-/// restores (`restore_pin(.., PinRestore::Update)`) and then raises (`raise_pinned_preview`).
-/// ORDER: raise after restore — an off-screen window has no z-order place, and a hidden window's show lands
-/// behind everything opened over it since (see `src/ui/preview_window/pin_lifecycle.rs::show_pinned_window`).
+/// CONTRACT: `src/ui/preview_window/pin_lifecycle.rs::bring_a_put_away_pin_back` restores
+/// (`restore_pin(.., PinRestore::Update)`) then raises (`raise_pinned_preview`); a put-away pin has
+/// no window in any band before that, so the row alone would do nothing.
+/// ORDER: raise after restore — an off-screen window has no z-order place, and a hidden window's
+/// show lands behind everything opened over it since (see
+/// `src/ui/preview_window/pin_lifecycle.rs::show_pinned_window`).
 #[test]
 fn an_update_brings_a_pin_put_away_into_the_taskbar_back_on_top() {
     let _room = the_room_to_itself();
@@ -2770,7 +2772,7 @@ fn an_update_brings_a_pin_put_away_into_the_taskbar_back_on_top() {
         "and the ask this app made of its own window is no restore of the Shell's"
     );
 
-    // The update: `an_update_brings_a_put_away_pin_back` (Move To Top on), then the named-file door brings
+    // The update: `an_update_brings_a_put_away_pin_back` (Move to Top on), then the named-file door brings
     // the window back in front of the listing.
     assert!(
         an_update_brings_a_put_away_pin_back(),
@@ -3581,8 +3583,8 @@ fn a_take_away_by_another_program_is_not_a_click_on_the_chromes_button() {
     let _ = take_pin_command();
     pin_film_host::stand_the_caret_moved_at(Some(Instant::now() - Duration::from_millis(300)));
 
-    // Taskbar thread stood, and **another program's** thread as the side that took the app away: the Alt-Tab
-    // shape, away and back inside a settle.
+    // Taskbar thread stood; another program's thread (`ANOTHER_PROGRAMS_THREAD`) is the side that took
+    // the app away: the Alt-Tab shape, away and back inside a settle.
     pin_film_host::stand_the_taskbars_thread_at(Some(THE_TASKBARS_THREAD));
     pin_trace::clear_noted();
     unsafe {
@@ -3660,7 +3662,7 @@ fn a_click_the_app_moved_its_own_caret_for_is_not_a_click_on_the_chromes_button(
     );
     let _ = take_pin_command();
 
-    // **A press on the pin**: `pin_take_focus` asks for the foreground (activating the chrome) and notes the
+    // Press on the pin: `pin_take_focus` asks for the foreground (activating the chrome) and notes the
     // caret move; the take-away note is set as the Shell leaves it, so only the caret note can refuse.
     pin_film_host::stand_the_caret_moved_at(None);
     pin_film_host::stand_the_app_taken_away_with_the_caret_at(Some(Instant::now()));
@@ -3679,7 +3681,7 @@ fn a_click_the_app_moved_its_own_caret_for_is_not_a_click_on_the_chromes_button(
          the note never made"
     );
 
-    // **The host-from-behind handover**: `pin_take_the_caret` moves the caret the other road's way and is
+    // Host-from-behind handover: `pin_take_the_caret` moves the caret the other road's way and is
     // read by the same note.
     pin_film_host::stand_the_caret_moved_at(None);
     let recorder = RecordedPinWindow::new(film.pin_hwnd.0 as isize);

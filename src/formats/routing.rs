@@ -176,7 +176,10 @@ pub enum DrawnBy {
     /// `src/formats/native_formats.rs::job_for`.
     Native(NativeJob),
     /// A video: player chosen in `src/ui/preview_window/video_hw.rs::VideoRoute` — media engine
-    /// draws into this app's own window; `Ffplay`/`Mpv` use a window of their own.
+    /// draws into this app's own window; a hovered `Ffplay`/`Mpv` film uses the player's own
+    /// window (or the hover host), while a pinned one of either stands in the pin's own window
+    /// (`pin_film_host`; see
+    /// `src/ui/preview_window/pin_lifecycle.rs::pin_should_stand_in_its_own_window`).
     MediaEngine,
     /// Painted into the layout's box: an archive listing (native or PeaZip), a page of text, or
     /// a sound's card.
@@ -508,8 +511,10 @@ pub fn kind_of_with_facts(
 /// Used where content already answered or opening the file is forbidden (e.g.
 /// `src/ui/preview_window/pin_drop.rs::the_pin_can_show`, walk scans, `content_type` tests).
 /// NOT the form `content_type` asks: it calls [`kind_of_content_name`] (no exclusion check).
-/// GOTCHA: `Asked::Name` still reaches `audio_formats::probed_audio_only(path)` (one
-/// `fs::metadata` via `head::key`) through `claim_video`/`claim_audio`.
+/// GOTCHA: `Asked::Name` still calls `audio_formats::probed_audio_only(path)` (one
+/// `fs::metadata` via `head::key`) through `claim_video`/`claim_audio`, and `claim_ebook` ->
+/// `page_of` -> `pdf_preview::is_pdf_file_in` still stats (`needs_download`) and opens a local
+/// `.ai` for `has_pdf_header`.
 pub fn kind_of_name(path: &Path, config: &AppConfig) -> Option<PreviewType> {
     if config.excludes(path) {
         return None;

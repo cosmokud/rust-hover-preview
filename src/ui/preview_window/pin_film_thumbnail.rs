@@ -864,7 +864,8 @@ pub(super) fn the_source_is_standing(pid: u32) -> bool {
 /// `settle_the_registration`, which calls `client_origin(host)`/`client_size(host)`/`window_box(host)`
 /// on this app's own UI-thread window; a blocking lock from that thread would deadlock it. Contention
 /// or poison answers `false` (no handover yet): `PinSwapHold::settle` ->
-/// `video_playback::player_swap_wait` waits another tick; only `VIDEO_START_WAIT_SECS` ends the wait.
+/// `video_playback::player_swap_wait` waits another tick; `VIDEO_START_WAIT_SECS` or a dead player
+/// (`!alive`) abandons the wait.
 pub(super) fn the_source_is_standing_try(pid: u32) -> bool {
     if !the_source_is_up(pid) {
         return false;

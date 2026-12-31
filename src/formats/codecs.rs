@@ -737,9 +737,8 @@ fn normalize_available_for(chosen: &str) -> bool {
 /// preferred. With FFmpeg installed, videos route to mpv (if present) or FFmpeg before Native
 /// (`src/ui/preview_window/video_hw.rs::resolve_video_engine`).
 /// CONTRACT: `#[allow(dead_code)]`; no production caller. Only
-/// `src/ui/preview_window/tests/video_engine.rs::video_engine_probe` calls it and
-/// `src/readers/video_player/playback.rs` links it in docs; routing asks `ffplay_is_here` /
-/// `VideoEngine::installed` per engine instead.
+/// `src/ui/preview_window/tests/video_engine.rs::video_engine_probe` calls it; routing asks
+/// `ffplay_is_here` / `VideoEngine::installed` per engine instead.
 #[allow(dead_code)]
 pub fn plays_video_natively() -> bool {
     !ffplay_available()

@@ -826,10 +826,11 @@ pub(super) unsafe fn pin_command_request(
                 step_pinned_subtitle();
                 None
             }
-            // `PlayRow` (`Return`): play the sound card band's picked row
-            // (`pin_playlist::play_the_pick`; no-op if band down or nothing picked). With no pick,
-            // a plain-`Return` open key opens the pinned file (`pin_open_includes_plain_enter`,
-            // `open_the_pinned_file`); if the open key was rebound away from plain `Return`, no-op.
+            // `PlayRow` (`Return`): `pin_playlist::play_the_pick` plays the sound card band's
+            // picked row when one is picked; with no pick (band down, nothing picked) a
+            // plain-`Return` open key opens the pinned file instead
+            // (`pin_open_includes_plain_enter`, `open_the_pinned_file`), and when the open key was
+            // rebound away from plain `Return` it is a no-op.
             PinCommand::PlayRow => {
                 if !pin_playlist::play_the_pick() && pin_open_includes_plain_enter() {
                     open_the_pinned_file(hwnd);
@@ -940,8 +941,9 @@ pub(super) unsafe fn apply_pin_drag(hwnd: HWND) {
             let pin = pinned.pin_mut()?;
             let zoom = pin.zoom?;
             // `home_share` releases the pan offset only over the last notch of overhang, matching
-            // the wheel's own scaling (`pin_zoom.rs::pin_zoom_to`): a hand cannot leave an offset
-            // near the fit that the wheel would then have to drop in one frame.
+            // the wheel's own scaling (`src/ui/preview_window/pin_zoom.rs::pin_zoom_to`): a hand
+            // cannot leave an offset near the fit that the wheel would then have to drop in one
+            // frame.
             let window = region_size(pin.content).0 as f32;
             let share = home_share(zoom.drawn.0 - window, window);
             let carried = (carried.0 * share, carried.1 * share);
@@ -1045,7 +1047,8 @@ pub(super) unsafe fn apply_pin_drag(hwnd: HWND) {
     // `paint.rs::render_layered_preview_at` GOTCHA).
     if matches!(drag.action, PinDragAction::Resize(_)) {
         // Text page: the only kind laid out for the dragged box instead of scaled into it
-        // (`pointer.rs::relayout_text_for_the_box` redraws at content size); every other kind
+        // (`src/ui/preview_window/pointer.rs::relayout_text_for_the_box` redraws at content size);
+        // every other kind
         // keeps its decoded frame, scaled into the band by the paint below.
         relayout_text_for_the_box(content);
 
@@ -1079,7 +1082,8 @@ pub(super) unsafe fn apply_pin_drag(hwnd: HWND) {
         // `DwmFlush` blocks one display frame, letting queued pointer moves coalesce; the next
         // pass reads the live pointer. A compositor that refuses the flush falls back to pointer
         // pace. The step's paint increments `PIN_PAINTS`, so the following tick's
-        // `the_pin_owes_a_paint` skips the duplicate paint (`tick.rs::the_pin_owes_a_paint`).
+        // `the_pin_owes_a_paint` skips the duplicate paint
+        // (`src/ui/preview_window/tick.rs::the_pin_owes_a_paint`).
         //
         // SAFETY: `DwmFlush` takes no arguments, touches no app state, and only asks the
         // compositor to flush a frame (returns `HRESULT`).

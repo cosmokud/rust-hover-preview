@@ -162,8 +162,9 @@ pub(super) fn image_cache_get(key: &ImageCacheKey) -> Option<Arc<ImageFrame>> {
     image_cache_get_from(&mut cache, key, limit)
 }
 
-/// `image_cache_get` against a caller-owned cache and explicit `limit`; currently used only by
-/// unit tests that own their cache (`src/ui/preview_window/tests/cache.rs`).
+/// `image_cache_get` against a caller-owned cache and explicit `limit`; also the production
+/// `image_cache_get` road, not only unit tests that own their cache
+/// (`src/ui/preview_window/tests/cache.rs`).
 pub(super) fn image_cache_get_from(
     cache: &mut ImageCache,
     key: &ImageCacheKey,

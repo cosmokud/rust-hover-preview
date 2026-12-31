@@ -247,7 +247,8 @@ pub(crate) fn release_measure_surface() {
 /// ASCII fast path: every ASCII glyph is one cell at every Consolas size/style, so layout keeps
 /// `chars * advance`. Non-ASCII may hit a GDI-linked fallback face (Consolas has no CJK) at widths of
 /// its own; counted as one cell per char it lays out shorter than drawn, putting the next run inside
-/// its ink and clipping the tail (see `src/text/text_preview/layout.rs`). CONTRACT: one entry per `char`
+/// its ink and clipping the tail (see `src/text/text_preview/layout.rs`: `wrap_line`,
+/// `placed_run`, `cell_edge`/`LaidRun`). CONTRACT: one entry per `char`
 /// (not per UTF-16 code unit) — `GetTextExtentExPointW` reports columns per code unit and
 /// `measure_character_advances` folds a char's units into its end column. Cached per thread by
 /// `AdvanceKey` (successful measurements only). GOTCHA: indexes `LEVEL_FONT_PIXELS[style.level]`

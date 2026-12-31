@@ -18,8 +18,8 @@ use std::path::Path;
 const READ_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
 const TAB_WIDTH: usize = 4;
 /// A decoded file with tabs expanded and `\r` stripped: `text` plus whether the read hit
-/// `READ_LIMIT_BYTES`. Consumers index lines by offset in `text` (`document.rs::line_starts`)
-/// rather than copying them out.
+/// `READ_LIMIT_BYTES`. Consumers index lines by offset in `text`
+/// (`src/text/text_preview/document.rs::line_starts`) rather than copying them out.
 pub(super) struct SourceText {
     pub(super) text: String,
     pub(super) truncated: bool,
@@ -44,7 +44,8 @@ pub(super) fn read_source(path: &Path) -> Option<SourceText> {
 }
 
 /// Legacy single-byte fallback for files with no BOM and no valid UTF-8/UTF-16 reading.
-/// `Cp437` for ANSI-art extensions (`document.rs::wants_ansi`: `nfo`/`ans`/`asc`/`diz`), else
+/// `Cp437` for ANSI-art extensions
+/// (`src/text/text_preview/document.rs::wants_ansi`: `nfo`/`ans`/`asc`/`diz`), else
 /// `Windows1252`.
 #[derive(Clone, Copy)]
 enum LegacyEncoding {

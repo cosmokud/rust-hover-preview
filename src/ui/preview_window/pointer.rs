@@ -881,8 +881,9 @@ pub(super) unsafe fn step_pinned_text_size(hwnd: HWND, notches: i32) {
 /// `options == before` (every other config setting leaves `options` equal).
 ///
 /// `font_scale` `Some(percent)` overrides the page's own size from the tray's `Font Size` row
-/// (`set_text_font_scale` / `TrayTextSize` / config diff); the reader's own size then goes with the
-/// pick as when the pin is closed (see `keep_text_place`). `full_mode` stays the page's own: it is
+/// (`set_text_font_scale` / `TrayTextSize` / config diff) or from Ctrl+wheel
+/// (`step_pinned_text_size`); the reader's own size then goes with the pick as when the pin is
+/// closed (see `keep_text_place`). `full_mode` stays the page's own: it is
 /// not a config setting (`current_text_options` derives it from `pinned()`).
 ///
 /// The render runs with the media lock dropped; after re-locking, the frame is dropped unless

@@ -63,8 +63,11 @@ pub(super) struct Bar {
 /// Ripple count in a beat's train (see `mark`, `paint`).
 const RIPPLE_COUNT: usize = 3;
 /// Facts-line separators: between two facts, and between the played clock and its total.
-/// GOTCHA: `src/text/pin_chrome/playlist.rs` duplicates the ` · ` separator and the 0.45 muted
-/// blend for its own facts line; keep them in step.
+/// GOTCHA: `src/text/pin_chrome/playlist.rs` duplicates the ` · ` separator and a 0.45 muted
+/// blend for its own facts line, but the two muted inks are not equal: page
+/// `blend(foreground, page_color, 0.45)` = 55 % foreground vs playlist
+/// `blend(background, foreground, 0.45)` = 45 % foreground
+/// (`src/text/pin_chrome/playlist.rs::MUTED_INK`).
 const FACT_SEPARATOR: &str = " · ";
 const CLOCK_SEPARATOR: &str = " / ";
 

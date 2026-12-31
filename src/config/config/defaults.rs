@@ -311,12 +311,14 @@ pub const MAX_PIN_ZOOM_BOUNCE_MS: u64 = 10_000;
 /// Whether the subtle phase-2 overshoot past center plays after the image moves home (`true`).
 pub const DEFAULT_PIN_ZOOM_BOUNCE_GATE: bool = true;
 /// Phase-2 overshoot duration after the image moves home, milliseconds (`0` = overshoot
-/// disabled; also needs gate on and power > 0; see `pin_zoom::bounce_swing`).
+/// disabled; also needs gate on and power > 0;
+/// see `src/ui/preview_window/pin_zoom.rs::bounce_swing`).
 pub const DEFAULT_PIN_ZOOM_BOUNCE_SPEED_MS: u64 = 0;
 /// Upper clamp for hand-edited `pin_zoom_bounce_speed_ms`: `5000` ms.
 pub const MAX_PIN_ZOOM_BOUNCE_SPEED_MS: u64 = 5_000;
 /// Peak overshoot past center as a fraction of the pan offset (`0.04`); phase 2 swing is
-/// `-power * sin(pi * t)` over `pin_zoom_bounce_speed_ms` (`pin_zoom::bounce_swing`).
+/// `-power * sin(pi * t)` over `pin_zoom_bounce_speed_ms`
+/// (`src/ui/preview_window/pin_zoom.rs::bounce_swing`).
 pub const DEFAULT_PIN_ZOOM_BOUNCE_POWER: f32 = 0.04;
 /// Minimum bounce power (`0.0`).
 pub const MIN_PIN_ZOOM_BOUNCE_POWER: f32 = 0.0;
@@ -360,9 +362,9 @@ pub const MAX_DOCUMENT_CACHE_MB: u32 = 131072;
 /// launch again (~fraction of a second to 1 s). Disk, not memory; untouched until used.
 pub const DEFAULT_IMAGE_DISK_CACHE_MB: u32 = 512;
 pub const MAX_IMAGE_DISK_CACHE_MB: u32 = 131072;
-/// General disk cache budget, megabytes (`128`, max `131072`). UNIT: MB. LRU folder
-/// (`src/ui/preview_window/subtitle_files.rs::general_folder`) holding film-subtitle
-/// extractions (`<film-key>/sub<i>.<ext>` + `fonts/`) and the audio-track memo files
+/// General disk cache budget, megabytes (`128`, max `131072`). UNIT: MB. Oldest-written folder
+/// (mtime; `src/ui/preview_window/subtitle_files.rs::trim_folder`, `general_folder`) holding
+/// film-subtitle extractions (`<film-key>/sub<i>.<ext>` + `fonts/`) and the audio-track memo files
 /// (`audio-track-<hash>`, `src/readers/audio_track/disk.rs`); one budget for both.
 /// WHY cache subtitles: embedded-subtitle hovers otherwise stream the whole container before
 /// the first frame; measured on a 1.4 GB MKV: 1 423 MB / 14 904 ms with embedded filter vs

@@ -26,7 +26,7 @@ use std::path::Path;
 /// Callers: `src/formats/routing.rs::named_as` (Archives arm, `lists::ARCHIVE.entries`),
 /// `src/formats/lists/list_store.rs::List::claims` (`Entries::Compound`),
 /// `src/config/config/app_config.rs::AppConfig::excludes`,
-/// `src/formats/peazip_formats.rs::is_custom_preview`,
+/// `src/formats/peazip_formats.rs::is_peazip_file`,
 /// `src/shell/explorer_hook/hook_session.rs::HookSession::is_custom_preview`.
 pub fn claims_in(path: &Path, extensions: &[String]) -> bool {
     if text_formats::matches_configured_extension(path, extensions) {

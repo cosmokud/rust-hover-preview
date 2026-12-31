@@ -185,8 +185,9 @@ impl Host {
 
         let started = Instant::now();
         // A controller is refused with `ERROR_INVALID_STATE` while another browser holds this
-        // run's profile folder (`environment::user_data_folder`; usually a leftover from an
-        // earlier run, gone shortly). Up to 4 asks total: the first immediately (it is
+        // run's profile folder (`environment::user_data_folder` is per-run `<pid>`, so only this
+        // run's stale controller or a shared `RHP_WEBVIEW_PROFILE` can collide; retries stay
+        // valid). Up to 4 asks total: the first immediately (it is
         // `create_controller` that spends the deadline), retries after `250 * asked` ms sleeps
         // (250/500/750 ms), each capped at `remaining(deadline)`. A silent browser consumes the
         // shared deadline instead of getting a fresh per-call clock, so retries stop at the same
@@ -574,6 +575,9 @@ impl Host {
     /// not written for is a different page, not just a controller colour. A tray switch behind a
     /// pin arrives as one `Placement` carrying the new background (one rewrite); later pointer
     /// moves carry the same background (moves).
+    /// GOTCHA: `src/engines/webview_preview/pages.rs::place` short-circuits on `same_box`
+    /// comparing `WANTED.path` and `area` only (background ignored, `BoxChange::Nothing`), so a
+    /// same-box backdrop change must arrive via `raise`/`ask_place`, not `place`.
     pub(super) fn needs_page(&self, placement: &Placement) -> bool {
         self.current
             .as_ref()

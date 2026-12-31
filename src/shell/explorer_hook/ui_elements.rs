@@ -72,8 +72,10 @@ pub(super) fn is_valid_file_path(s: &str) -> bool {
 
 /// The item the pointer is over, or `None` when it is over no item.
 ///
-/// ORDER: `window_classes::the_window_under_the_point(point)` (descends to the leaf and steps off
-/// a tooltip/popup over the row) -> Everything frame (`everything::row_at`) -> Q-Dir pane list
+/// ORDER: `src/shell/window_classes.rs::the_window_under_the_point(point)` (descends to the leaf
+/// and steps off a `tooltips_class32` tooltip over the row; `#32768` menus are handled separately
+/// by `popup_class_matches` in `src/shell/explorer_hook/window_state.rs::the_pick_road_answers`)
+/// -> Everything frame (`everything::row_at`) -> Q-Dir pane list
 /// (`q_dir::the_q_dir_list_under` -> `list_view::row_at_in_list`) -> desktop icon list
 /// (`desktop::row_at`), all before `resolver.automation`/`cache` are touched. GOTCHA: Everything
 /// must never be walked through UI Automation — reported to hang Everything and leave it holding

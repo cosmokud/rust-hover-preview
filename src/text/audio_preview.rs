@@ -47,7 +47,8 @@ mod card;
 mod page;
 
 /// Test-only re-export of `card::NAME_HOLD` (`src/text/audio_preview/card.rs::NAME_HOLD`), the
-/// hold a scroll keeps at either end; tests wait it out (app code reads it inside `card`).
+/// hold a scroll keeps at the start and either end; tests wait it out (app code reads it inside
+/// `card`).
 #[cfg(test)]
 pub(crate) use card::NAME_HOLD;
 pub(crate) use card::{

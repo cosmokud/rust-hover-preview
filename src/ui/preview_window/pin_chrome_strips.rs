@@ -6,8 +6,11 @@
 //! painted into TLS DIB surfaces (`CHROME_SURFACE`, `TRANSPORT_SURFACE`, `VOLUME_SURFACE`,
 //! `FPS_SURFACE`) and copied by `UpdateLayeredWindow` into layered child strips of the real pin
 //! window: caption (first rows), transport (last rows), volume popup footprint, FPS popup footprint.
-//! A film host or DWM thumbnail composites over the pin window's own content, so chrome painted
-//! into the pin's bitmap would sit under it.
+//! A DWM thumbnail composites over the pin window's own content, so chrome painted into the pin's
+//! bitmap would sit under it; a film host stands behind the pin's layered bitmap
+//! (`pin_film_host::place_pair_in_band_atomic`), and `own_the_pin_window` keeps the chrome above
+//! the host it owns while the strips are re-raised over it
+//! (`raise_the_chrome_strips_over_the_host`).
 //!
 //! Tooltip popup: over Full Mode's Chromium viewer (`Pdf` full document) the viewer covers the pin's
 //! band below the caption, so text/document-viewer tooltips ride in a separate owned layered popup
@@ -788,7 +791,9 @@ pub(super) unsafe fn raise_the_chrome_strips_over_the_host() {
 /// handle slots. Production keeps the real pin window between pins (`hide_real_pin_window`), except
 /// `destroy_real_pin_window` (Full Mode exit) where Windows destroys child strips/owned popups and
 /// stale slots are rebuilt by `take_the_strips_up` / `the_caption_popup_at` / `the_tooltip_popup_at`
-/// on `IsWindow` checks. Used by `tests/pin_film_host_window.rs::StandingFilm`.
+/// on `IsWindow` checks. Callers: `src/ui/preview_window/tests/pin_film_host_window.rs::StandingFilm`,
+/// `src/ui/preview_window/tests/pin_page_raised.rs::the_window_and_the_registration_are_owed_the_page_rather_than_the_wait`,
+/// and this module's `the_tooltip_popup_carries_its_panel_and_hides_again` test.
 #[cfg(test)]
 pub(super) unsafe fn take_the_strips_down() {
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;

@@ -101,7 +101,8 @@ jobs:
 
       # SECURITY: regression guard for the injection shape where a workflow expression is
       # assigned inside a `run:` script (GitHub substitutes it before the shell parses). Inputs
-      # belong in `env:` and are read as data. Greps deploy.yml and manual-deploy.yml for `= ${{`.
+      # belong in `env:` and are read as data. Greps `.github/workflows/deploy.yml` and
+      # `.github/workflows/manual-deploy.yml` for `= ${{`.
       - name: No deploy workflow writes an expression into a script
         shell: bash
         run: |
@@ -174,8 +175,9 @@ jobs:
 
       # INVARIANT: `Cargo.toml` and `CHANGELOG.md` are fetched at REF (not the workflow
       # branch), so the release carries the released commit's manifest and notes. Manifest
-      # version must equal VERSION and CHANGELOG must contain `## [VERSION]`; deploy.yml
-      # refuses a release on the same checks (its version-shape check is a separate step here).
+      # version must equal VERSION and CHANGELOG must contain `## [VERSION]`;
+      # `.github/workflows/deploy.yml` refuses a release on the same checks (its version-shape
+      # check is a separate step here).
       # Non-tag REF only: VERSION must sort newer than the newest `v*` tag (`sort -V`), since an
       # unbumped version computes a tag that already exists and cannot be pushed.
       - name: The reference, the manifest and the changelog agree

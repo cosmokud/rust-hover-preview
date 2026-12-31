@@ -6,8 +6,9 @@
 //! - `NoTrack`: `aid == "no"` (a launch or resident given `--aid=no`; see `video_launch::AudioForm`).
 //!   No track means no Windows audio session. An absent `aid` is `Unanswered`, not `NoTrack` (see
 //!   `playback_trace::EngineAnswers::verdict`).
-//! - `NoDevice`: track selected, no real output opened (`current-ao` empty/absent/`null`, or
-//!   `audio-out-params` absent; see `playback_trace::EngineAnswers::an_output_opened`).
+//! - `NoDevice`: track selected, no real output opened (`current-ao` is `"null"`, or
+//!   `audio-out-params` absent; a missing/empty `current-ao` falls back to params; see
+//!   `playback_trace::EngineAnswers::an_output_opened`).
 //! - `Silent`: track + open output + player told to be quiet (`volume <= 0` or `mute == true`; see
 //!   `playback_trace::EngineAnswers::told_to_be_quiet`).
 //! - `SessionMuted`: player answers `Heard` but Windows' `ISimpleAudioVolume` for its pid is muted

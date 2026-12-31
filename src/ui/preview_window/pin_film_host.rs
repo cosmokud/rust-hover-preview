@@ -1825,7 +1825,9 @@ pub(super) unsafe fn place_the_pin_film_host(content: ScreenRegion) {
         let _ = SetWindowPos(host, HWND::default(), x, y, width, height, flags);
     }
     // A resize step costs this one call on the thumbnail road: the destination is the host's new
-    // client area; the player's source window is not touched (`pin_film_thumbnail`).
+    // client area. `the_band_was_placed` -> `settle_the_registration` can slide the source
+    // (`move_the_source`) and read `osd-dimensions` synchronously; the source is never resized
+    // (`pin_film_thumbnail`).
     pin_film_thumbnail::the_band_was_placed(host);
     pin_resize_probe::note_the_host_placement(started);
     pin_chrome_strips::place_the_chrome_strips();

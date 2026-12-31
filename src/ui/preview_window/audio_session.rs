@@ -661,7 +661,7 @@ impl Seen {
         self
     }
 
-    /// Fold the OS session answer into the player's verdict (`Verdict`); the third silent-film road.
+    /// Fold the OS session answer into the player's verdict (`Verdict`); the fourth silent-film road.
     ///
     /// CONTRACT: any `engine != Verdict::Heard` passes through unchanged (`NoTrack` / `NoDevice` /
     /// `Silent` are the ladder's road; a session cannot soften one). For `Heard`: `There { mute:

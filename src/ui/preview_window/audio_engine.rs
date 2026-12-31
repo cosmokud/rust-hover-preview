@@ -134,10 +134,10 @@ pub(super) fn current_audio_options() -> AudioPreviewOptions {
 /// Theme for a sound card, re-read from `CONFIG` on every repaint (failed lock ->
 /// `TextTheme::Light`).
 ///
-/// The theme is the one card option that still follows the configuration for a drawing already
-/// on screen: the Audio Scaling share is fixed to `MediaData::audio_scale`, and repaints/relayouts
-/// (`MediaData::refresh_audio_card`, `MediaData::relayout_audio_card`) compose this theme over the
-/// frame's share via `audio_options_of`.
+/// The theme and mark offset are the card options that still follow the configuration for a
+/// drawing already on screen: the Audio Scaling share is fixed to `MediaData::audio_scale`, and
+/// repaints/relayouts (`MediaData::refresh_audio_card`, `MediaData::relayout_audio_card`) compose
+/// this theme and the current `audio_mark_offset_y` over the frame's share via `audio_options_of`.
 pub(super) fn current_audio_theme() -> TextTheme {
     CONFIG
         .lock()

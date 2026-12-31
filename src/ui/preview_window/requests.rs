@@ -18,13 +18,14 @@ pub fn pinned() -> bool {
     pin_window::pin_is_up_here()
 }
 
-/// Legacy `--detach` hand-off note: sets `crate::app::seam::PIN_HANDED_OFF` via
-/// `src/ui/preview_window/pin_window.rs::note_pin_handed_off`.
+/// Dead legacy hand-off note with no remaining caller: sets `crate::app::seam::PIN_HANDED_OFF`
+/// via `src/ui/preview_window/pin_window.rs::note_pin_handed_off`.
 ///
 /// CONTRACT: the Explorer hook reads the next pin end as a hand-off to another program (suspends
 /// previews until the next user input) rather than a close. Live hand-off roads call
 /// `pin_window::note_pin_handed_off` directly.
-// `--detach` road leftover kept until `src/app/detach.rs` drops that road; dead code.
+// WHY: its `--detach` launch road is gone (`src/app/detach.rs::parse` accepts only `--viewer` and
+// the elevated helper); dead code, safe to delete in a code change.
 #[allow(dead_code)]
 pub fn note_the_pin_was_handed_off() {
     pin_window::note_pin_handed_off();
@@ -554,11 +555,13 @@ pub fn is_preview_window(handle: isize) -> bool {
         return true;
     }
 
-    // The pin film host draws the pin's picture and owns its chrome; `WM_NCHITTEST` answers
-    // `HTTRANSPARENT` so the press falls through to the pin's layered band under it
-    // (`src/ui/preview_window/pin_film_host.rs::film_host`). If this returned false, a press on the
-    // pin's picture would read as a press on the desktop (`pin_drag::settle_pinned_press`,
-    // `click_is_over_a_listing`). The hover film host is deliberately absent: it is no pin window.
+    // The pin film host draws the pin's picture (the band) and owns the chrome window, which
+    // stands over the host (`pin_film_host::own_the_pin_window`; `place_pair_in_band_atomic` puts
+    // the host directly behind the chrome). The host's `WM_NCHITTEST` answers `HTTRANSPARENT`
+    // (`src/ui/preview_window/pin_film_host.rs`) rather than taking a press itself. If this
+    // returned false, a press on the pin's picture would read as a press on the desktop
+    // (`pin_drag::settle_pinned_press`, `click_is_over_a_listing`). The hover film host is
+    // deliberately absent: it is no pin window.
     pin_film_host::film_host().is_some_and(|host| host.0 as isize == handle)
 }
 

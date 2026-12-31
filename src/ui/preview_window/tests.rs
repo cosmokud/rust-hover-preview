@@ -376,8 +376,10 @@ impl Drop for PictureScale {
     }
 }
 
-/// Overlay-chrome picture pin (`PinnedPreview::for_test` defaults): `bound` = longest content
+/// Overlay-chrome picture pin over `PinnedPreview::for_test()` defaults: `bound` = longest content
 /// side, `content` and `chrome` as given; window box == media box.
+/// GOTCHA: `zoom` stays the `for_test` default (`PinZoom::filling((0, 0, 100, 100))`, centre
+/// `(50, 50)`) even when `content` is another box; callers assert the window box / `drawn` only.
 fn overlay_pin(content: ScreenRegion, chrome: PinChrome) -> PinnedPreview {
     PinnedPreview {
         bound: Some((content.2 - content.0).max(content.3 - content.1).max(1)),

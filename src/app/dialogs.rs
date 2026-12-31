@@ -273,7 +273,7 @@ pub(crate) fn report_startup_failure(outcome: crate::app::startup::Outcome) {
 
     let state = match outcome {
         // `held`: what the machine still holds — false: no working entry (nothing starts at logon);
-        // true: the old entry still starts the app.
+        // true: an old entry (Run value or task) may still start the app.
         crate::app::startup::Outcome::NotWritten { held: false } => {
             crate::lang::tr!("dialog.startup_failure.not_written_off")
         }

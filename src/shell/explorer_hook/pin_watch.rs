@@ -1101,8 +1101,8 @@ impl PinUpdateWatch {
     /// click after the pin takes the focus, which the press (spent before the shell catches up)
     /// and the focus read (only while Explorer is foreground) both miss.
     ///
-    /// INVARIANT: selection is read only on a witness, never on a clock — a click ticket
-    /// (`FocusMoveInput::clicked`, `src/app/seam.rs::click_ticket`), a keyboard walk ticket
+    /// INVARIANT: selection is read only on a witness, never on a clock — the tick's `pick` (a
+    /// click that passed the pick rule, passed as `clicked`), a keyboard walk ticket
     /// (`src/app/seam.rs::last_keyboard_action`), or a listing selection/focus event
     /// (`src/shell/explorer_hook/selection_events.rs::listing_selection_changed`,
     /// `src/app/seam.rs::selection_event_ticket`). A wheel notch is not a witness: an advance
@@ -1176,7 +1176,7 @@ impl PinUpdateWatch {
     }
 
     /// Which selection witness this tick is owed, without spending any ticket: `Click` when
-    /// `clicked` (mouse-hook click, `src/app/seam.rs::click_ticket`); else `Keyboard` when
+    /// `clicked` (the tick's `pick`, a click that passed the pick rule); else `Keyboard` when
     /// `sel_keyboard_ticket` is `Some(seen)` and `src/app/seam.rs::last_keyboard_action`
     /// advanced; else `SelectionEvent` when `sel_event_ticket` advanced against
     /// `src/app/seam.rs::selection_event_ticket` (`src/shell/explorer_hook/selection_events.rs`);

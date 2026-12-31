@@ -626,7 +626,8 @@ impl MediaData {
     ///
     /// Frames are taken only while `retained_room` has space: the decoder blocks in
     /// `animated::await_frame_queue_room` once its queue is full, capping decode-ahead memory.
-    /// Once fully loaded or finished, the window no longer limits a take.
+    /// Once fully loaded, finished, or starved (`frames.len() <= current_frame + 1`), the room no
+    /// longer limits a take (a starved run takes one frame regardless of room).
     ///
     /// Frames match by `file_index`: a place already held is replaced in place (a box change
     /// re-decodes the same file around the old run; `pin_install::merge_the_run`), never

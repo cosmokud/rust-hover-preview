@@ -164,8 +164,8 @@ pub(super) fn video_duration(path: &Path) -> Option<f64> {
 /// arms leave it `None`; mpv finds its own sidecars), or when the folder holds none.
 ///
 /// WHY cached: finding it is a `read_dir` of the film's folder (`video_launch::sidecar_for`), done
-/// once per file version on the FFmpeg-route probe thread so seek/resize/volume/track relaunches
-/// on the preview thread never walk the folder (`video_probe::probe_video_geometry`).
+/// once per file version on the FFmpeg-route probe thread so seek/subtitle/end/engine/sound
+/// relaunches on the preview thread never walk the folder (`video_probe::probe_video_geometry`).
 ///
 /// `#[cfg(test)]` accessor only: the launch reads `VideoGeometry::sidecar` off the `measured`
 /// geometry it already holds (`video_playback::start_video_playback_where`); this named reader
@@ -205,10 +205,10 @@ pub(super) fn video_subtitles(path: &Path) -> SubtitleStreams {
 /// `subtitle_files::resolve` found no finished drawable copy.
 ///
 /// Asked by the pin's adopted-player path (`pin_playback::reload_adopted_subtitles`, run after
-/// `pin_install::take_up_pinned_window` adopts a hover player as it stands): a player begun
-/// before the copy landed would draw on without subtitles, so the take-up hands the copy over
-/// (mpv) or preloads it for the next relaunch (FFmpeg). A film no probe answered for is `false`
-/// on the same terms as `video_subtitles`.
+/// `pin_install::take_up_pinned_window_with_facts` adopts a hover player as it stands): a player
+/// begun before the copy landed would draw on without subtitles, so the take-up hands the copy
+/// over (mpv) or preloads it for the next relaunch (FFmpeg). A film no probe answered for is
+/// `false` on the same terms as `video_subtitles`.
 pub(super) fn video_copy_ready(path: &Path) -> bool {
     if !subtitles_wanted() {
         return false;
@@ -824,8 +824,9 @@ pub(super) fn media_dimensions_of(
 /// area; failed `CONFIG` lock -> 1.0).
 ///
 /// Ceiling, not zoom: the setting names only the room text is wrapped/measured in; a page that
-/// takes less keeps its own box (`text_box`), and a large `Text Size` cannot grow it past the
-/// share. UNIT: physical px of `bounds`; each axis rounded to nearest, floored at 1.
+/// takes less keeps its own box (`text_box`), and a large `Font Size` (`text_font_scale_percent`)
+/// cannot grow it past the share. UNIT: physical px of `bounds`; each axis rounded to nearest,
+/// floored at 1.
 pub(super) fn text_box_room(bounds: ScreenBounds) -> (u32, u32) {
     let share = CONFIG
         .lock()

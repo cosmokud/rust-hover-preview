@@ -1210,8 +1210,8 @@ pub(super) fn fps_from_wheel_units(units: i64) -> u32 {
 /// (`fps_from_wheel_units(carry) == pace`), else `pace * WHEEL_FPS_UNITS_PER_FRAME`.
 /// `pace` is `PinnedPreview::fps.pace()` (`PinFps::pace`): the wanted/detected pace, or during a
 /// glide the rounded applied pace.
-/// GOTCHA: unlike `wheel_base_units` there is no `glide_pending` override — a drag/tray change in
-/// between re-bases the carry so the next notch does not jump the knob back toward the older pace.
+/// GOTCHA: unlike `wheel_base_units` there is no `glide_pending` override — a drag or press change
+/// in between re-bases the carry so the next notch does not jump the knob back toward the older pace.
 pub(super) fn fps_wheel_base_units(carry: Option<i64>, pace: u32) -> i64 {
     let fresh = i64::from(pace) * WHEEL_FPS_UNITS_PER_FRAME;
     match carry {
@@ -1240,7 +1240,7 @@ pub(super) fn set_pin_fps_target(units: i64) {
 /// `PIN_VOLUME_RAMP_SHARE` of the gap (at least one fine unit), then writes `PinFps::wanted` and, for
 /// animations, `AnimationPlayback::wanted` to the rounded applied pace so the delay scale follows
 /// the glide (`AnimationPlayback::delay_scale`; see `effective_frame_delay_ms`). The last tick
-/// writes the exact target so a notch settles on a whole frame; returns the rounded applied pace.
+/// writes the exact target so a notch settles on a whole frame.
 pub(super) fn ramp_pin_fps() {
     let pace = {
         let Some(mut pinned) = pin_state() else {
@@ -1659,8 +1659,10 @@ pub(super) fn put_remembered_pin_volume(
 /// `settle_pin_volume`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PinLevelSettling {
-    /// A player is behind the pin and takes the level at its mixer session (`ask_the_ffplay_its_level`):
-    /// nothing is begun/ended/restarted, and `playing_at` moves to the level.
+    /// A player is behind the pin (`playing || running`): an ffplay player takes the level at its
+    /// mixer session (`ask_the_ffplay_its_level`, gated by `ffplay_holds_the_level`), while any
+    /// other `Video` route only updates `playing_at`; nothing is begun/ended/restarted, and
+    /// `playing_at` moves to the level.
     Mixed,
     /// A player is behind the pin and holding the file (`held && running`): left as it is, and the
     /// level is owed to the player begun when the file is let go of.

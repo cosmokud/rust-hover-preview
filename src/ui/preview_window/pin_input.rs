@@ -483,7 +483,7 @@ pub(super) unsafe fn pinned_transport_press(hwnd: HWND, x: i32, y: i32) -> bool 
             });
 
             // Animated bar: track share -> file frame (`pin_frame_share`; `None` when no timeline
-            // was walked, so decline before capture). Hold playback
+            // was walked or the timeline has <= 1 frame, so decline before capture). Hold playback
             // (`hold_the_picture_on_its_frame(true)`), record `fps.seeking`/`fps.seeking_frame`,
             // show the frame (`take_the_picture_to_frame`), capture and return; drag scrubs frame
             // by frame, release settles (`pinned_transport_release`).
@@ -673,9 +673,12 @@ pub(super) unsafe fn pinned_transport_release(
     // `fps.open`), release the picture hold, and when `pin_frame_share(share)` still resolves
     // call `settle_the_picture_on(frame)` (drops `shown_for_the_hand`, moves the playhead to the
     // run's nearest frame; no decode, nothing installed). Film seek (following branch):
-    // `seek_pinned_playback` -- FFmpeg route ends/begins the player once here, old player keeps
-    // drawing until the replacement takes over; mpv seeks in place when its IPC write lands,
-    // NativeVideo seeks in place. The press listed nothing; the film played under the hand.
+    // `seek_pinned_playback` -- FFmpeg route ends/begins the player once here; the outgoing
+    // player ends at once when a `FreezeRoad::Dc` still covers the band
+    // (`pin_film_thumbnail.rs::stand_the_outgoing_picture_from_its_dc`), else it is retired when
+    // the replacement takes over (`relaunch_pinned_player`); mpv seeks in place when its IPC
+    // write lands, NativeVideo seeks in place. The press listed nothing; the film played under
+    // the hand.
     if let Some(share) = seeking_frame {
         let aim = pin_frame_share(share);
         update_pin_fps(|fps| {
@@ -706,10 +709,11 @@ pub(super) unsafe fn pinned_transport_release(
         }
 
         if let Some((path, content, _, _)) = pinned_playback_state() {
-            // `seek_pinned_playback`: the current player keeps drawing and its source keeps the
-            // registration while the replacement is begun behind it. FFmpeg route (and an mpv whose
-            // IPC write fails) relaunches here; mpv normally seeks in place (`mpv_ipc::seek_absolute`)
-            // and NativeVideo seeks in place (`video_player::seek`).
+            // `seek_pinned_playback`: FFmpeg route (and an mpv whose IPC write fails) relaunches
+            // here; the outgoing player ends at once when a `FreezeRoad::Dc` still covers the band
+            // (`pin_film_thumbnail.rs::stand_the_outgoing_picture_from_its_dc`), else it is retired
+            // when the replacement takes over (`relaunch_pinned_player`); mpv normally seeks in
+            // place (`mpv_ipc::seek_absolute`) and NativeVideo seeks in place (`video_player::seek`).
             seek_pinned_playback(&path, content, seconds);
         }
     }
@@ -1676,9 +1680,10 @@ pub(super) unsafe fn pinned_press(hwnd: HWND, x: i32, y: i32) -> bool {
 /// ORDER: the pointer/gesture work runs before `pin_take_focus`. A pin the user has not clicked is
 /// not the foreground window, so the press must first begin its drag/resize (taking capture) and
 /// only then do the synchronous window-manager work: `SetForegroundWindow`/`SetFocus` can deliver
-/// messages back into this thread and walk for the ordinary window behind the pin (see
-/// `pin_take_focus`). Asking for the keyboard first stood between press and pointer — the "first
-/// click-and-hold does nothing, second works" bug.
+/// messages back into this thread (see `pin_take_focus`); the z-order walk for the window behind
+/// (`pin_lifecycle.rs::the_window_behind`) is deferred to
+/// `pin_window.rs::hand_keyboard_back`. Asking for the keyboard first stood between press and
+/// pointer — the "first click-and-hold does nothing, second works" bug.
 ///
 /// CONTRACT: `wants_the_keyboard` is the caller's answer to "the pin is not the window the user is
 /// in": `window_proc` passes `!pin_is_focused()`, tests stage it without a desktop.
@@ -1750,9 +1755,10 @@ unsafe fn a_documents_press(hwnd: HWND, x: i32, y: i32) -> bool {
 /// left for it (see `settle_pinned_audio_toggle`).
 pub(super) unsafe fn pinned_audio_control_press(hwnd: HWND, x: i32, y: i32) -> bool {
     // GOTCHA: can run while the media lock is held (the loop's audio block repaints the card under
-    // it), so ask the pin's own facts, never `CURRENT_MEDIA`: `pin_shows_an_audio_card` (three pin
-    // fields) and the remembered `pinned_audio_options` for the same look — the press must match the
-    // layout the card was drawn in, not the current configuration.
+    // it), so ask the pin's own facts, never `CURRENT_MEDIA`: `pin_shows_an_audio_card` (four pin
+    // fields: `collapsed`, `transport_bar`, `overlay`, `frame == PinFrame::None`) and the
+    // remembered `pinned_audio_options` for the same look — the press must match the layout the
+    // card was drawn in, not the current configuration.
     let (shows, options) = pin_state()
         .and_then(|pinned| {
             let pin = pinned.pin()?;
@@ -1883,8 +1889,8 @@ pub(super) unsafe fn pinned_release(hwnd: HWND, x: i32, y: i32, window: &dyn Pin
     if pin_menu_hand_off_release(hwnd) {
         return true;
     }
-    // Then a press the playlist band took: a height drag ends and gives the pointer back; a row
-    // press has nothing left to do (see `pin_playlist::release`).
+    // Then a press the playlist band took: a height drag, a thumb drag or a selection drag ends
+    // and gives the pointer back; a row press has nothing left to do (see `pin_playlist::release`).
     if pin_playlist::release(hwnd) {
         return true;
     }

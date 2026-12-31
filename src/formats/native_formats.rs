@@ -2,9 +2,12 @@
 //!
 //! `src/formats/routing.rs::{kind_of, resolve}` decide what a file is; `job_for` narrows a settled kind to the
 //! native reader or browser handoff that does the work. `PreviewType::Images` is the multi-reader
-//! case: `NativeJob::Picture` (`image` crate), `NativeJob::PictureCodec` (embedded raw preview,
-//! then WIC codec, then `src/readers/dds_image.rs`/`src/readers/webp_image.rs`; see
-//! `src/ui/preview_window/load.rs::picture_from_codec`),
+//! case: `NativeJob::Picture` (`image` crate), `NativeJob::PictureCodec`
+//! (`src/ui/preview_window/load.rs::load_static_image`: `developed_preview` for linear-RGB scanner
+//! raws first, then WIC codec, then `src/readers/dds_image.rs`/`src/readers/webp_image.rs` via
+//! `picture_from_codec`; the camera embedded preview `raw_preview::preview` is the last fallback
+//! after ImageMagick in `src/ui/preview_window/load_dispatch.rs::load_media_of_kind` ->
+//! `src/ui/preview_window/load.rs::load_raw_preview`),
 //! and the `Animated*` jobs chosen from the file head.
 //!
 //! Crates/readers behind jobs (a job names the work, not a crate):

@@ -499,9 +499,10 @@ pub(super) fn pin_walk_synced_its_playlist(walk: &PinStep) {
 /// elsewhere starts a fresh walk anchored on the picked file). A pick in the walk's folder
 /// keeps the playlist: the next press re-anchors to the file on screen in that order
 /// (`PinUp::walk`). `user_named` = (`pin_pick` or `swap_requested` was populated before the
-/// takes) and `path != walk.at`; the `Update Preview` gate in
-/// `src/ui/preview_window/event_loop.rs` (`pin_pick_dropped || pin_update_enabled() ||
-/// !user_named`) governs only user-named picks, never a retried walk step (`pin_drop`).
+/// takes) and (`walk` is `None` or `!pin_navigation::same_file(&walk.at, &path)`); the
+/// `Update Preview` gate in `src/ui/preview_window/event_loop.rs` (`pin_pick_dropped ||
+/// pin_update_enabled() || !user_named`) governs only user-named picks, never a retried walk step
+/// (`src/ui/preview_window/pin_drop.rs`).
 pub(super) fn take_pin_pick(
     pin_pick: &mut Option<PathBuf>,
     held_pick: &mut Option<PathBuf>,

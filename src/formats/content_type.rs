@@ -20,9 +20,10 @@
 //!   absent). Transport streams reuse
 //!   `video_formats::has_mpegts_packets`; the same header question
 //!   `office_formats::container_kind` and `src/readers/pdf_preview.rs::has_pdf_header_in` ask.
-//! - `probe::KIND_BY_NAME` via `probe::kind_by_name`: names no head settles — containers silent
-//!   in the probe, text-signature formats, names no demuxer reads; the name decides.
-//!   `probe::GUARDS` asks a byte question first for names shared by two formats.
+//! - `probe::KIND_BY_NAME` via `probe::kind_by_name`: names no head settles — video names no
+//!   demuxer reads, Libre/Calibre container-or-text names (`fodg`/`fodp`/`fodt`/`vdx`, …), ebooks
+//!   with no signature; the name decides. `probe::GUARDS` asks a byte question first for names
+//!   shared by two formats.
 //!
 //! Name conflicts (`probe::GUARDS`):
 //! - `.pdb`: Palm OS database (ebook the render engine's filters read) or Microsoft program
@@ -39,8 +40,10 @@
 //!   `.xls`, `.ppt`) leave the name to decide — which is why a `.docx` that is really a `.doc`
 //!   still reaches an engine. Exception: a package declaring its own type at a fixed offset
 //!   (`signatures::Matcher::Package`: OpenDocument, StarOffice XML, Krita, EPUB).
-//! - A format whose signature is its own text (SVG, HTML, JSON, flat OpenDocument) is left to
-//!   the text lists; a name another kind already claimed is not improved by a prefix match.
+//! - A format whose signature is its own text is left to its list name: HTML/JSON to the text
+//!   lists (`DEFAULT_TEXT_EXTENSIONS`), SVG to `[vector]`, flat OpenDocument (`fodg`/`fodp`/`fodt`)
+//!   and `vdx` to `probe::KIND_BY_NAME`; a name another kind already claimed is not improved by a
+//!   prefix match.
 //!
 //! The probe reads the head once: the front, then the whole `crate::formats::head::PROBE_BYTES`
 //! window (4096 bytes) only when the front settles nothing (`Probe::read`); every question is

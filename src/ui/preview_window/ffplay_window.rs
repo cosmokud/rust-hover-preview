@@ -410,13 +410,14 @@ pub(super) unsafe fn apply_noactivate_to_hwnd(hwnd: HWND) -> bool {
     // `player_order` answers `PlayerOrder::Leave` — `pin_chrome_up() || pin_volume_open() ||
     // pin_menu_open()`. The style must still be written while held off: the player creates its
     // window without `WS_EX_NOACTIVATE`, and this is the only road that puts it on.
-    // WHY hold the raise: this is the one raise road a player's window has — the monitor calls it
-    // every pass (`the_monitor_wait`, 5/20/100 ms) while a film plays, not only the tick — so a
-    // raise here puts the film window over the pin's own window and buries an open volume popup, a
-    // showing strip of the pin's chrome (`pin_overlay_chrome`) or the card's menu panel
-    // (`pin_menu_window`). Nothing re-raises on the way out: popup close raises the pin
-    // (`toggle_pin_volume`), a strip is raised by the tick's chrome block, the menu is raised by
-    // `render_pin_menu`; the next raise through here settles the order.
+    // WHY hold the raise: the monitor calls this every pass (`the_monitor_wait`, 5/20/100 ms)
+    // while a film plays, not only the tick, and `f3d_player::show_the_window` is the other caller
+    // for a model viewer, so a raise here puts the film window over the pin's own window and
+    // buries an open volume popup, a showing strip of the pin's chrome (`pin_overlay_chrome`) or
+    // the card's menu panel (`pin_menu_window`). Nothing re-raises on the way out: the popup close
+    // lets the next tick's raise settle it (`set_pin_volume_open` raises only on open), a strip is
+    // raised by the tick's chrome block, the menu is raised by `render_pin_menu`; the next raise
+    // through here settles the order.
     // mpv's film also holds its own band while these are up (`--ontop`, see `mpv_args`); a moved
     // band is placed without a raise (`pin_lifecycle::ensure_pinned_sibling_box`).
     //
@@ -1124,8 +1125,9 @@ pub(super) const VIDEO_PAUSE_KEY: (u32, u32) = (b'P' as u32, 0x19);
 /// CONTRACT: a hosted source returns `pin_film_thumbnail::the_source_window()`; otherwise
 /// `VIDEO_HWND` is used only if `IsWindow` and its owning pid equals `pid`.
 /// WHY pid check: a relaunch leaves two players alive (`retire_replaced_player`) and `VIDEO_HWND`
-/// names whichever window the monitor found last; posting a key through another pid's handle would
-/// toggle the retiring player.
+/// names whichever window the monitor found last; a key meant for the asking pid (e.g. the
+/// replacement) would otherwise be posted to another pid's window (e.g. the retiring player's)
+/// whenever `VIDEO_HWND` names that window.
 /// GOTCHA: this read clears a dead `VIDEO_HWND`; a player whose window was torn down and went on
 /// running must not keep receiving keys forever.
 pub(super) fn video_window_for(pid: u32) -> Option<HWND> {

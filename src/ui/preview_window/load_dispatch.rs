@@ -11,9 +11,10 @@ use super::*;
 /// (`Windows.Data.Pdf` destinations are DIPs, scaled by the display) is fitted back by
 /// `pdf_preview::fit_drawn_page`.
 ///
-/// `text_font_scale_percent`: `Some(percent)` overrides the configuration's Text Size for a pin's
-/// page (the reader's zoom, passed by `pin_media_load` from `reader_text_size`; see
-/// `step_pinned_text_size`); `None` uses the configuration's `text_font_scale_percent`.
+/// `text_font_scale_percent`: `Some(percent)` overrides the configuration's `Font Size` (tray
+/// `Text -> Font Size`) for a pin's page (the reader's zoom, passed by `pin_media_load` from
+/// `reader_text_size`; see `step_pinned_text_size`); `None` uses the configuration's
+/// `text_font_scale_percent`.
 /// UNIT: percent font scale (`1..=1000`, `sanitize_text_font_scale_percent`).
 ///
 /// Engine-drawn sources (SVG document, font specimen, engine-drawn HTML) have no frame of this
@@ -241,7 +242,8 @@ pub(super) fn load_media_of_kind(
                 Some(engine_svg_media())
             } else {
                 // A pinned page keeps its reader-set size; `None` (hover) uses the configuration's
-                // Text Size (`current_text_options`; see `load_media`).
+                // `Font Size` (`text_font_scale_percent`, tray `Text -> Font Size`;
+                // `current_text_options`; see `load_media`).
                 let mut options = current_text_options();
                 if let Some(percent) = text_font_scale_percent {
                     options.font_scale_percent = percent;
@@ -580,7 +582,8 @@ pub(super) fn spawn_load_worker(
                     request.preview_scale,
                     request.dpi,
                     request.screen_height,
-                    // Hover: no reader-sized page, use the configuration's Text Size (`load_media`).
+                    // Hover: no reader-sized page, use the configuration's `Font Size`
+                    // (`text_font_scale_percent`; `load_media`).
                     None,
                     Arc::clone(&request.cancel),
                     // Hover: begin at the file's first frame.

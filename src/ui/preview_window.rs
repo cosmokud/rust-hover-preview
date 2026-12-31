@@ -40,7 +40,7 @@
 //! - `requests` — what the rest of the crate asks of this window and the notices a render sends
 //!   back (`PreviewMessage` handlers such as `trim_caches`, `hide_preview`).
 //! - `tick` — wait durations, watchdogs, `PREVIEW_SENDER`/`PREVIEW_HWND`, `pump_window_messages`.
-//! - `message_utils` — small helpers shared by this window and the Explorer hook.
+//! - `message_utils` — small helpers shared by this window.
 //!
 //! A pin's life and state — entry `pin_window::pin_state` (`Mutex<PinState>`: `Down` /
 //! `Up(PinUp)` / `Ending(Reason)`; poisoned lock read as no pin):

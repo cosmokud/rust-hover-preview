@@ -421,8 +421,9 @@ pub(super) fn should_probe_preview_hover(
 /// (`src/ui/preview_window/pointer.rs::publish_pointer_item_box`), not a move-distance threshold:
 /// the threshold is deliberately coarse while the keyboard drives, so a pointer crossing to the
 /// row below — another file at the same distance — would leave the old preview on screen.
-/// A pointer inside the preview's hold regions (`pointer_hold`: text preview, engine page,
-/// waiting spinner) has not left, whatever the item box says.
+/// A pointer inside the preview's hold regions (`pointer_hold`: text preview and engine page
+/// regions published in `src/ui/preview_window/pointer.rs::preview_pointer_hold`; the waiting
+/// hold is the hover item box `POINTER_ITEM_BOX`) has not left, whatever the item box says.
 pub(super) fn pointer_moved_off_the_hovered_item(
     preview_active: bool,
     pointer_hold: bool,

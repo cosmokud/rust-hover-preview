@@ -193,8 +193,13 @@ impl MediaType {
     }
 
     /// Whether the engine draws this rather than this app holding a frame: `EngineSvg` (SVG or
-    /// engine-drawn HTML) or `EngineFont` (specimen). Preview/paint code asks this before reaching
-    /// for a frame (`event_loop.rs`, `paint.rs::render_layered_preview_at`, `pin_chrome_layout.rs`).
+    /// engine-drawn HTML) or `EngineFont` (specimen). Preview/paint/raise callers ask this before
+    /// reaching for a frame or a page window, e.g. `src/ui/preview_window/event_loop.rs`,
+    /// `src/ui/preview_window/paint.rs::render_layered_preview_at`,
+    /// `src/ui/preview_window/pin_chrome_layout.rs`, `src/ui/preview_window/pin_install.rs`,
+    /// `src/ui/preview_window/pin_lifecycle.rs::the_pins_page_is_on_the_screen`,
+    /// `src/ui/preview_window/pin_taskbar_mirror.rs`, and
+    /// `MediaType::draws_in_a_window_of_its_own` in this file.
     pub(super) fn is_engine(&self) -> bool {
         matches!(self, Self::EngineSvg | Self::EngineFont)
     }
@@ -453,9 +458,10 @@ pub(super) struct TextPreviewState {
     /// Document lines the preview can reach; the range the scrollbar maps and drags in.
     pub(super) scrollable_lines: usize,
     /// Scrollbar geometry painted into the frame, kept for drag hit-testing
-    /// (`pointer.rs::text_scroll_drag_target`).
+    /// (`src/ui/preview_window/pointer.rs::text_scroll_drag_target`).
     pub(super) scrollbar: Option<text_preview::ScrollBar>,
-    /// Whether the pointer is dragging the scrollbar thumb (`pointer.rs::is_text_scroll_dragging`).
+    /// Whether the pointer is dragging the scrollbar thumb
+    /// (`src/ui/preview_window/pointer.rs::is_text_scroll_dragging`).
     pub(super) dragging: bool,
     /// Painted rows (`text_preview::FrameLine`); each carries `source` = `(document line, char
     /// offset)` for the row's start, mapping a frame point back to a document place
@@ -490,7 +496,8 @@ pub(super) struct TextPreviewState {
     /// (`begin_text_selection`).
     pub(super) click_run: Option<(Instant, (i32, i32), u8)>,
     /// Last pointer point, in frame coordinates, while a selection drag runs; a drag carried past
-    /// the box edges scrolls and extends toward the edge (`pointer.rs::text_drag_step`).
+    /// the box edges scrolls and extends toward the edge
+    /// (`src/ui/preview_window/pointer.rs::text_drag_step`).
     pub(super) drag_pointer: Option<(i32, i32)>,
     /// Find bar state over the page (`FindState`, `text_find.rs`).
     pub(super) find: FindState,
@@ -561,7 +568,8 @@ pub(super) enum FindFocus {
 /// A find-bar step chevron held down: step direction (`delta`, ±1) and when the next repeat step
 /// is due. The initial press already queued one step (`FindEdit::Step`); `due` fires first after
 /// `HOLD_DELAY_MS` (350 ms), then every `HOLD_REPEAT_MS` (90 ms) (`text_find::take_the_press`,
-/// `text_find::step_the_hold`; cleared by `text_find::release`).
+/// `text_find::step_the_hold`; cleared by `text_find::release`, and by `text_find::take_settled`'s
+/// `Close` and empty-query `ClearOrClose` arms).
 pub(super) struct Hold {
     pub(super) delta: i32,
     pub(super) due: Instant,
@@ -739,8 +747,8 @@ impl DerivedSubtitles {
     }
 }
 
-/// A film's subtitle streams ordered as FFmpeg's `-sst s:<i>` counts them: 0-based among subtitle
-/// streams only, independent of the container's stream numbers (`video_probe.rs::parse_subtitle_streams`).
+/// A film's subtitle streams counted 0-based among subtitle streams only, independent of the
+/// container's stream numbers (`src/ui/preview_window/video_probe.rs::parse_subtitle_streams`).
 ///
 /// `count`: what a next-track press wraps within (0 or 1 stream -> press is a no-op).
 /// `first`: player's default subtitle stream (first marked default, else 0), recorded so a
@@ -868,8 +876,8 @@ impl AnimationPlayback {
 /// Frame hold in ms for one frame of a playing picture, from `source_delay_ms` (UNIT: ms).
 ///
 /// `AnimatedWebP` first clamps `source_delay_ms` up to the config floor
-/// `max(1000 / current_webp_playback_fps(), 1)` (`engine_render.rs`). Then `delay_scale()` scales
-/// it; if scale == 1.0 the clamped delay is returned. With a requested pace the result is floored
+/// `max(1000 / current_webp_playback_fps(), 1)` (`src/ui/preview_window/engine_render.rs`). Then
+/// `delay_scale()` scales it; if scale == 1.0 the clamped delay is returned. With a requested pace the result is floored
 /// at `min(1000 / wanted, source_delay_ms)`: never shorter than one frame at the requested pace
 /// (the FPS control overrides the WebP config floor), yet a frame authored shorter than that is
 /// not stretched past its own delay.

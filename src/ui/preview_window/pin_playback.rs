@@ -76,7 +76,7 @@ pub(super) fn pin_duration(transport: &PinTransport) -> Option<f64> {
 /// the bar with no total rather than asking every tick. A relaunch changes the pid and is asked
 /// again; a probe length or non-mpv route skips the ask. On an answer: fills `transport.duration`
 /// if still `None` and `video_hw::note_the_loop_length(pid, duration)`. Tick only
-/// (`event_loop.rs`), never paint.
+/// (`src/ui/preview_window/event_loop.rs`), never paint.
 pub(super) fn settle_pin_duration() {
     if current_media_type() != Some(MediaType::Video) {
         return;
@@ -1081,8 +1081,8 @@ pub(super) fn clear_pending_subtitles() {
     }
 }
 
-/// Answer a late subtitle copy for the pinned film (`event_loop.rs`, `PreviewMessage::
-/// VideoSubtitlesReady` arm).
+/// Answer a late subtitle copy for the pinned film (`src/ui/preview_window/event_loop.rs`,
+/// `PreviewMessage::VideoSubtitlesReady` arm).
 ///
 /// CONTRACT: `false` unless `current_media_type() == Some(MediaType::Video)` and the standing
 /// pin's path equals `path`. Then:
@@ -1130,7 +1130,8 @@ pub(super) fn reload_pinned_subtitles(path: &Path) -> bool {
 }
 
 /// Answer a ready subtitle copy for a pin that took up a player begun before the copy was ready;
-/// called right after the pin take-up (`event_loop.rs`, `PreviewMessage::Pin` arm).
+/// called right after the pin take-up (`src/ui/preview_window/event_loop.rs`,
+/// `PreviewMessage::Pin` arm).
 ///
 /// WHY: `reload_pinned_subtitles` handles a copy landing while the pin is up; a copy that landed
 /// with no pin up has already spent its one message, and the hover player the pin takes up as it
@@ -1710,8 +1711,9 @@ pub(super) fn clear_pending_pinned_relaunch() {
 /// clears the record and returns `None` — ending it would black the band until a decode (see
 /// `video_retire.rs::retire_replaced_player`). An unconfirmed kill stays pending for the next path
 /// to retry; `reconcile_swap_take_up` and `pin_lifecycle.rs::end_pin_beside_the_state` hand any
-/// leftover to `video_retire.rs::retire_orphaned_player` before clearing. Other callers:
-/// `relaunch_pinned_player`, `show_current_replacement`, `revalidate_shown_replacement`.
+/// leftover to `video_retire.rs::retire_orphaned_player` before clearing. Callers:
+/// `relaunch_pinned_player`, `reconcile_swap_take_up`, `show_current_replacement`,
+/// `revalidate_shown_replacement`, `pin_lifecycle.rs::end_pin_beside_the_state`.
 pub(super) fn reap_superseded_relaunch() -> Option<u32> {
     let stale = pending_pinned_relaunch()?;
     if pin_film_thumbnail::the_source_is_standing(stale.pid) {

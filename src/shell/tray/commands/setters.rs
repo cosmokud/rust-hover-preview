@@ -448,8 +448,10 @@ pub(in super::super) fn set_office_engine(engine: OfficeEngine) {
 /// `Engine → Office Engine` path row for an engine with a program of its own: `None` clears the
 /// manual path (empty string = detected program; see `sanitize_program_path`), `Some(path)` sets it.
 /// Guard accepts `LibreOffice`, `OnlyOffice`, `WordCraft`; the tray's `OFFICE_PATH_ENGINES` rows are
-/// LibreOffice and ONLYOFFICE (`ids.rs`), and WordCraft's path rows route through
-/// `set_artcraft_engine_path` (`src/shell/tray/submenus.rs::append_office_path_menu`).
+/// LibreOffice and ONLYOFFICE (`src/shell/tray/ids.rs::OFFICE_PATH_ENGINES`), built by
+/// `src/shell/tray/submenus.rs::append_office_path_menu`; WordCraft's path rows are built by
+/// `src/shell/tray/submenus.rs::append_artcraft_path_menu` and route through
+/// `set_artcraft_engine_path`.
 ///
 /// CONTRACT: also sets `office_engine = engine` (picking a path row picks the engine) and sends
 /// `PreviewMessage::StopEngines`; nothing on screen is rebuilt (see `set_office_engine`).
@@ -1141,8 +1143,9 @@ pub(in super::super) fn set_toggle_key_target(target: ToggleKeyTarget) {
 /// `Volume → Video` level: audio level for films (`video_volume`, one of `VOLUME_CHOICES`).
 ///
 /// CONTRACT: an out-of-range index is a no-op; sends `PreviewMessage::TrayVolume { audio: false }`
-/// (`pin_chrome_layout.rs::tray_volume_moved`) so a pin playing a film takes the new level now and a
-/// hover's mixer is updated; otherwise read at player start (`audio_engine.rs::current_video_volume`).
+/// (`src/ui/preview_window/pin_chrome_layout.rs::tray_volume_moved`) so a pin playing a film takes
+/// the new level now and a hover's mixer is updated; otherwise read at player start
+/// (`src/ui/preview_window/audio_engine.rs::current_video_volume`).
 pub(in super::super) fn set_video_volume(index: u16) {
     let Some(volume) = VOLUME_CHOICES.get(index as usize).copied() else {
         return;
@@ -1159,8 +1162,9 @@ pub(in super::super) fn set_video_volume(index: u16) {
 /// `Volume → Audio` level: audio level for sounds (`audio_volume`, one of `VOLUME_CHOICES`).
 ///
 /// CONTRACT: an out-of-range index is a no-op; sends `PreviewMessage::TrayVolume { audio: true }`
-/// (`pin_chrome_layout.rs::tray_volume_moved`) so a pin playing a sound takes the new level now;
-/// otherwise read at player start (`audio_engine.rs::current_audio_volume`).
+/// (`src/ui/preview_window/pin_chrome_layout.rs::tray_volume_moved`) so a pin playing a sound takes
+/// the new level now; otherwise read at player start
+/// (`src/ui/preview_window/audio_engine.rs::current_audio_volume`).
 pub(in super::super) fn set_audio_volume(index: u16) {
     let Some(volume) = VOLUME_CHOICES.get(index as usize).copied() else {
         return;
@@ -1304,11 +1308,13 @@ pub(in super::super) fn set_follow_cursor(follow: bool) {
     });
 }
 
-/// `Scaling → Bypass Placement`: flips `bypass_placement` — a custom preview takes the whole room on
-/// the cursor's free side whatever its preset scale asks.
+/// `Scaling → Bypass Placement`: flips `bypass_placement` — a custom preview skips Position and
+/// `Avoid`, is sized against the whole work area, and on mouse hovers is placed in the largest
+/// cursor-free half-plane (keyboard hovers centre it)
+/// (`src/ui/preview_window/layout.rs::{compute_mouse_layout, compute_keyboard_layout}`).
 ///
 /// CONTRACT: `commit_config` only; read live at custom preview placement
-/// (`custom_preview.rs::bypass_placement`).
+/// (`src/ui/preview_window/custom_preview.rs::bypass_placement`).
 pub(in super::super) fn toggle_bypass_placement() {
     commit_config(|config| {
         config.bypass_placement = !config.bypass_placement;
@@ -1566,9 +1572,10 @@ pub(in super::super) fn set_settling_delay(index: u16) {
     });
 }
 
-/// Open a URL (the `Components` rows' download pages via `submenus.rs::open_codec_page`) with the
-/// Shell's `open` verb through `app::hand_off::open` — the same road `updates::open_release_page`
-/// uses; nothing is fetched or run here.
+/// Open a URL (the `Components` rows' download pages via
+/// `src/shell/tray/submenus.rs::open_codec_page`) with the Shell's `open` verb through
+/// `app::hand_off::open` — the same road `updates::open_release_page` uses; nothing is fetched or
+/// run here.
 pub(in super::super) fn open_link(url: &str) {
     // Elevated run: `hand_off::open` starts the browser through the desktop Shell token, so the
     // page opens in the user's own browser rather than an administrator's (see

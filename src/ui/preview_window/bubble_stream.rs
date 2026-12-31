@@ -20,12 +20,15 @@
 //! itself (`stream_command` returns `paced`). Without that wait a few-minute film decodes in a
 //! fraction of a second and the bubble skips through it.
 //!
-//! Stream identity (`StreamKey`): film path + player run (`started` instant) + square side. A level
-//! change or seek on the FFmpeg route relaunches the player at a new second (`RestartReason::Volume`,
-//! `RestartReason::Seek`); an mpv seek rebases the transport onto the seek second
-//! (`pin_playback::seek_pinned_playback`, `pin_playback::restart_pinned_player`). Either way a new
-//! key means a new stream. A stream whose child has gone is refused for that key instead of
-//! respawned every tick; a player begun afresh is a new key and streams again.
+//! Stream identity (`StreamKey`): film path + player run (`started` instant) + square side. A seek
+//! on the FFmpeg route relaunches the player at a new second (`RestartReason::Seek`); a volume
+//! change relaunches nothing (`RestartReason::Volume` has no production producer) — an ffplay level
+//! settles on its mixer session (`pin_chrome_layout.rs::settle_pin_volume` ->
+//! `ffplay_window.rs::ask_the_ffplay_its_level`), an mpv level over its pipe, the engine live. An
+//! mpv seek rebases the transport onto the seek second (`pin_playback::seek_pinned_playback`,
+//! `pin_playback::restart_pinned_player`). Either way a new key means a new stream. A stream whose
+//! child has gone is refused for that key instead of respawned every tick; a player begun afresh is
+//! a new key and streams again.
 //!
 //! Nothing here is a frame the bubble must have: the collapse still (`pin_bubble::grab_bubble_frame`)
 //! stands until a frame lands and again wherever there is no frame to hold — stream cannot start, film

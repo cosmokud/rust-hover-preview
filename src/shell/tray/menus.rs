@@ -191,7 +191,7 @@ pub(super) unsafe fn populate_context_menu(
     crate::lang::sync_to(&snap.language);
 
     // Enable Preview: toggle-key switch state (`toggle_key_switch_is_on`); label names the
-    // toggle key (`submenus.rs::enable_preview_label`).
+    // toggle key (`src/shell/tray/submenus.rs::enable_preview_label`).
     let enable_preview_checked = snap.toggle_key_switch_is_on();
     let toggle_key = snap.toggle_key.as_str();
     let enable_flags = MF_STRING
@@ -444,7 +444,7 @@ pub(super) unsafe fn populate_context_menu(
     // Mode`, `Explorer Only`, `In-Focus Only` — default), separator, `Prioritize Shortcuts`
     // (default false: off keeps a file's own Space; on makes the pin key win and disables
     // conflicting shortcuts), then `Affect Always On Top` (default true). Label includes the pin
-    // key like `Pin Mode Only` (`submenus.rs::pin_shortcuts_menu_label`).
+    // key like `Pin Mode Only` (`src/shell/tray/submenus.rs::pin_shortcuts_menu_label`).
     append_pin_shortcuts_menu(
         pin_menu,
         pin_shortcuts_mode,
@@ -602,7 +602,7 @@ pub(super) unsafe fn populate_context_menu(
     // Taskbar` (app taskbar button) radios. Both collapse the pin and honor
     // `pin_pause_video` / `pin_pause_audio`. Pause on Minimize rows are not here: each lives
     // under `Preview Settings -> Video/Audio -> Pin Mode`
-    // (`submenus.rs::append_pause_minimized_item`).
+    // (`src/shell/tray/submenus.rs::append_pause_minimized_item`).
     let minimize_menu_guard = MenuGuard::new()?;
     let minimize_menu = minimize_menu_guard.handle();
     let minimize_flag = |candidate: PinMinimizeTo| {
@@ -713,7 +713,7 @@ pub(super) unsafe fn populate_context_menu(
     // (preview-location switches), Image, Video, Audio, Text, Document. Only kinds with settings
     // beyond the Preview Types gate appear. Volume levels are not here: both kinds share root
     // `Volume` (`volume_menu`). For a pinned kind, Pause on Minimize, Shuffle, End of File, Seek
-    // and Playlist live under that kind's `Pin Mode` (`submenus.rs::append_pin_mode_menu`).
+    // and Playlist live under that kind's `Pin Mode` (`src/shell/tray/submenus.rs::append_pin_mode_menu`).
     let video_volume = snap.video_volume;
     let audio_volume = snap.audio_volume;
     let audio_seek = snap.audio_seek;
@@ -1648,7 +1648,7 @@ pub(super) unsafe fn populate_context_menu(
     // Information submenu between Scaling and Background: `Verbosity` (`Hover Preview` and
     // `Pin Mode` halves), separator, hover chrome style (`Chrome Bar`, `Chrome Bar (Transparent)`,
     // `Info Panel` submenu with Persist in Pin Mode/Position/Columns, `None` default); see
-    // `submenus.rs::append_information_menu`, `HoverChromeBar`.
+    // `src/shell/tray/submenus.rs::append_information_menu`, `HoverChromeBar`.
     append_information_menu(
         menu,
         snap.pin_info_mode,
@@ -1851,7 +1851,7 @@ pub(super) unsafe fn populate_context_menu(
     // Memory submenu: RAM caches and ceilings — Respect Away Timer, separator, Decode Budget
     // (`decode_budget_gb`, default 1 GB: per-hover read/decode ceiling for one file; oversized
     // yields no preview), separator, Image (`image_cache_mb`, 128 MB), Animated Image
-    // (`animated_webp_budget_mb`, 512 MB: pinned animation frame run, `pin_index.rs::index_room`),
+    // (`animated_webp_budget_mb`, 512 MB: pinned animation frame run, `src/ui/preview_window/pin_index.rs::index_room`),
     // Others (`others_cache_mb`, 128 MB: parsed pages, archive listings, developed PNG).
     let decode_budget_gb = sanitize_decode_budget_gb(snap.decode_budget_gb);
     let animated_webp_budget_mb = sanitize_animated_webp_budget_mb(snap.animated_webp_budget_mb);

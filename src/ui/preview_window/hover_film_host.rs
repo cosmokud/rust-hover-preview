@@ -54,8 +54,8 @@ use crate::config::config::EngineIdle;
 
 /// Window class of the hover film host. Separate from the pin host's class: the two hosts are
 /// created with different styles/ex-styles — this one a disabled, no-activate, topmost,
-/// press-transparent `WS_EX_TOOLWINDOW` with no icon (`create`); the pin host an ordinary
-/// `WS_EX_APPWINDOW` popup carrying the app icon and the pair's taskbar button
+/// press-transparent `WS_EX_TOOLWINDOW` with no icon (`hover_film_host::create`); the pin host an
+/// ordinary `WS_EX_APPWINDOW` popup carrying the app icon and the pair's taskbar button
 /// (`pin_film_host::create_raw_host`) — while both window procedures route through
 /// `pin_film_host::answer_a_host` (see `the_default_answer`).
 const HOVER_FILM_HOST_CLASS: windows::core::PCWSTR = w!("RustHoverPreviewHoverFilmHost");
@@ -265,9 +265,11 @@ pub(super) unsafe fn place_the_hover_film_host(rect: ScreenRegion) {
         height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
-    // A composed picture follows its host's box: `the_band_was_placed` re-asks the thumbnail crop
-    // from the film's own source rectangle only (no player call, no source resize). A host with no
-    // picture has nothing to re-point.
+    // A composed picture follows its host's box: `the_band_was_placed` -> `settle_the_registration`
+    // re-asks the thumbnail crop and may do a bounded synchronous `mpv_ipc::get_property(pid,
+    // "osd-dimensions")` read (`the_pictures_area`) when the client changed or a cached answer is
+    // behind it, and post `move_the_source` (`SWP_NOSIZE | SWP_ASYNCWINDOWPOS`) to keep the crop
+    // on screen; the source is never resized. A host with no picture has nothing to re-point.
     pin_film_thumbnail::the_band_was_placed(host);
 }
 
@@ -702,8 +704,9 @@ unsafe fn create() -> Option<HWND> {
     // `video_playback::ensure_video_window_topmost` once `the_hover_picture_is_ready`.
     //
     // `WS_CLIPCHILDREN`, like `pin_real_window::real_pin_style`: the window procedure fills the band
-    // behind the film on every erase, and an erase not clipped to the area outside the player's
-    // window paints that fill over the film on every show/resize of the band.
+    // behind the film on every erase, and the clip keeps that fill off any child window's area (the
+    // film itself is the Shell's thumbnail composed over the host, not a child of it;
+    // `pin_film_thumbnail`).
     let host = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
         HOVER_FILM_HOST_CLASS,

@@ -337,9 +337,10 @@ pub struct AppConfig {
     /// (default `0.04`). GOTCHA: `sanitize_pin_zoom_bounce_power` reads values `> 1.0` as percent
     /// (`v / 100`), maps negative/non-finite to `0.0`, then clamps.
     pub pin_zoom_bounce_power: f32,
-    /// Vertical alignment offset for the audio card's mark beside the filename; UNIT: logical
-    /// pixels (default `0.0`; clamped `-100.0..=100.0` by `sanitize_audio_mark_offset_y`,
-    /// non-finite -> default).
+    /// Vertical alignment offset for the audio card's mark beside the filename; UNIT: physical px
+    /// added raw to the mark centre, not DPI-scaled
+    /// (`src/text/audio_preview/card.rs::AudioPreviewOptions`; default `0.0`; clamped
+    /// `-100.0..=100.0` by `sanitize_audio_mark_offset_y`, non-finite -> default).
     pub audio_mark_offset_y: f32,
     /// Playback cap for animated WebP; UNIT: frames/s, `1..=90`, `0` -> default `90`
     /// (`sanitize_webp_playback_fps`; hand-edited `config.ini`, no tray row).
@@ -423,8 +424,9 @@ pub struct AppConfig {
     /// change applies from the next hover
     /// (`src/ui/preview_window/audio_engine.rs::current_audio_seek`).
     pub audio_seek: AudioSeek,
-    /// Top of the beat band (Hz) a pinned sound card's ripples follow; bottom fixed at
-    /// `MIN_BEAT_HZ` (20), top clamped `20..=16000`, default `Top(250)`, or `Off` (`BeatHz`).
+    /// Top of the beat band (Hz) a sound card's ripples follow (hovered and pinned alike,
+    /// `src/ui/preview_window/audio_engine.rs::current_beat_hz`); bottom fixed at `MIN_BEAT_HZ`
+    /// (20), top clamped `20..=16000`, default `Top(250)`, or `Off` (`BeatHz`).
     pub beat_hz: BeatHz,
     /// Where a pinned sound starts: its own answer to `audio_seek` (default `Start`,
     /// `DEFAULT_PIN_MODE_AUDIO_SEEK`). Read at player start; a sound already playing is not moved
@@ -491,14 +493,15 @@ pub struct AppConfig {
     /// Card height follows its font.
     pub audio_scale: PreviewScale,
     /// Animated picture scale relative to its decoded-frame size, same answers as `preview_scale`;
-    /// default `Percent(100)`. Applies only to multi-frame GIF/APNG/WebP; a single-frame file uses
-    /// `preview_scale`. GOTCHA: when `animated_scale == preview_scale` the animation probe is
-    /// skipped (`src/ui/preview_window/preview_scale.rs::animated_scale_for`).
+    /// default `Percent(100)`. Applies to every moving picture (`PictureNature::moves` in
+    /// `src/formats/head.rs`: multi-frame GIF/APNG/WebP, HEIF/AVIF sequence, animated JXL, MNG);
+    /// a still file uses `preview_scale`. GOTCHA: when `animated_scale == preview_scale` the
+    /// animation probe is skipped (`src/ui/preview_window/preview_scale.rs::animated_scale_for`).
     pub animated_scale: PreviewScale,
-    /// PDF (`Ebook`) page scale as a share of display room; default `FitToScreen`. A vector page,
-    /// so `50%` halves the room (not the page) and percentages `>= 100` behave as `FitToScreen`
-    /// (`src/ui/preview_window/preview_scale.rs::fit_reduced`). Separate from `vector_scale`
-    /// because pages and drawings are sized differently.
+    /// PDF (`Ebook`) page and comic plate scale as a share of display room; default `FitToScreen`.
+    /// Both follow display room: `50%` halves the room (not the page/plate) and percentages
+    /// `>= 100` behave as `FitToScreen` (`src/ui/preview_window/preview_scale.rs::fit_reduced`).
+    /// Separate from `vector_scale` because pages and drawings are sized differently.
     pub ebook_scale: PreviewScale,
     /// Page scale for the `Document` kind (`PreviewType::Document`/`Libre`), as a share of
     /// the display room; default `FitToScreen`.
@@ -507,8 +510,9 @@ pub struct AppConfig {
     /// `Percent(>=100)` -> `FitToScreen`, an existing `FitToScreenReduced` is kept
     /// (`src/ui/preview_window/preview_scale.rs::fit_reduced`).
     /// GOTCHA: the workbook raster fallback (no page export) is not a page: it follows the
-    /// share of its own pixels and is never enlarged (`bitmap_at_display_scale`); a document
-    /// with no page yet is placed at `Percent(100)` (spinner).
+    /// share of its own pixels and is never enlarged past its own pixels unless a hand-edited
+    /// percent > 100 does, capped by `scale_in_room` (`bitmap_at_display_scale`); a document with
+    /// no page yet is placed at `Percent(100)` (spinner).
     pub document_scale: PreviewScale,
     /// Font-specimen scale as a share of the display room, same answers as the document
     /// scales; default `Percent(50)` (`DEFAULT_FONT_SCALE_PERCENT`); applied by
@@ -547,8 +551,9 @@ pub struct AppConfig {
     /// A page cannot name a face inside a collection, so the chosen face is extracted to a
     /// font file for the engine
     /// (`src/readers/font_preview/specimen.rs::browser_source`).
-    /// GOTCHA: `configured_face` subtracts 1 and reads the last face when the collection has
-    /// fewer; the specimen title shows `(<n> of <faces>)` only when `faces > 1`.
+    /// GOTCHA: `configured_face` only subtracts 1; clamping to the faces a collection holds is in
+    /// `src/readers/font_preview/font_tables.rs::{collection_tables,collection_face}`. The specimen
+    /// title shows `(<n> of <faces>)` only when `faces > 1`.
     pub ttc_face: u32,
     pub theme: TextTheme,
     /// UI language: `"system"` (default, `DEFAULT_LANGUAGE`; Windows UI language) or a locale
@@ -635,9 +640,10 @@ pub struct AppConfig {
     /// General`.
     /// Holds `<key>/sub<i>.<ext>` + `<key>/fonts/` per film
     /// (`src/ui/preview_window/subtitle_files.rs`) and `audio-track-<hash>` files
-    /// (`src/readers/audio_track/disk.rs`) under `%TEMP%\rust-hover-preview\general`,
-    /// evicted least-recently-used first; at `0` nothing is extracted and each sound is read
-    /// again.
+    /// (`src/readers/audio_track/disk.rs`) under `%TEMP%\rust-hover-preview\general`, evicted
+    /// oldest-written first (mtime;
+    /// `src/ui/preview_window/subtitle_files.rs::trim_folder`); at `0` nothing is extracted and
+    /// each sound is read again.
     /// WHY: an embedded-subtitle filter streams the whole film to reach the first subtitle
     /// (measured 14 904 ms / 1 423 MB on a cold 1.4 GB MKV vs 492 ms / 41 MB from the
     /// extracted `.ass`).
@@ -944,7 +950,7 @@ pub struct AppConfig {
     /// `pdf_preview`, and three comic containers (`cbc`, `cbr`, `cbz`) whose first plate is
     /// shown.
     /// One list for both readers because "is a book" is one question; extension/content
-    /// decides which reader (`ebook_formats::is_pdf_file_in_of`).
+    /// decides which reader (`src/readers/pdf_preview.rs::is_pdf_file_in_of`).
     pub ebook_extensions: Vec<String>,
     /// `[vector] extensions`: SVG and metafile drawings, normalized for lookup.
     pub vector_extensions: Vec<String>,

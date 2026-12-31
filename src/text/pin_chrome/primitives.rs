@@ -380,7 +380,7 @@ fn round_rect_coverage(x: i32, y: i32, rect: RECT, radius: f32) -> f32 {
 /// Fill a circle centred on `(center_x, center_y)` with a 1 px edge ramp (`radius` floored at 0.5).
 /// Used for the volume popup knob + collar
 /// (`src/text/pin_chrome/transport.rs::paint_volume_popup`), the FPS popup knob
-/// (`transport.rs::paint_fps_popup`), the audio card's beat dot
+/// (`src/text/pin_chrome/transport.rs::paint_fps_popup`), the audio card's beat dot
 /// (`src/text/audio_preview/page.rs::paint`), and the bubble's scrim disc behind a mark
 /// (`src/text/pin_chrome/bubble.rs::paint_bubble`).
 pub(crate) fn fill_disc(
@@ -454,7 +454,7 @@ pub(crate) fn fill_ring(
 ///
 /// Callers (every purely sloped chrome mark): transport play glyph
 /// (`src/text/pin_chrome/transport.rs::draw_play_glyph`), transport step triangles
-/// (`transport.rs::draw_track_step`), bubble play mark
+/// (`src/text/pin_chrome/transport.rs::draw_track_step`), bubble play mark
 /// (`src/text/pin_chrome/bubble.rs::paint_mark`).
 pub(super) fn fill_triangle(
     buffer: &mut [u8],

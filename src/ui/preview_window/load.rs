@@ -245,7 +245,7 @@ fn oriented_image(img: image::DynamicImage, orientation: u8) -> image::DynamicIm
 ///
 /// Cache key uses `metadata: 0` (no metadata settings consulted) and stores only when
 /// `remember`. Drawn over `design_background` and scaled by `design_scale` (already read by
-/// `effective_preview_scale`; see `src/ui/preview_window/preview_scale.rs::scale_of_kind`).
+/// `effective_preview_scale_of`; see `src/ui/preview_window/preview_scale.rs::scale_of_kind`).
 pub(super) fn load_design_preview(
     path: &Path,
     max_width: u32,
@@ -401,7 +401,7 @@ pub(super) fn load_book_page(
 /// `None` and the hover waits; the loop requests the page (`request_libre_render` /
 /// `libre_render_is_due` in `src/ui/preview_window/engine_render.rs`). Pages are keyed by the
 /// engine that drew them, so another engine's page is never read. Scale is the Document kind's
-/// whichever engine drew it (`effective_preview_scale` -> `preview_scale::scale_of_kind`).
+/// whichever engine drew it (`effective_preview_scale_of` -> `preview_scale::scale_of_kind`).
 pub(super) fn load_engine_page_for_office(
     path: &Path,
     max_width: u32,

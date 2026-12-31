@@ -46,8 +46,10 @@ pub enum Player {
 /// card is drawn with.
 ///
 /// Every fact but the player is optional and is left out rather than guessed: a container that
-/// does not state a length draws a card with no clock, and a codec with no friendly label falls
-/// back to the extension's name (`src/text/audio_preview/card.rs::facts_of`).
+/// does not state a length draws a card with no clock unless the running Native engine answers a
+/// duration (`src/ui/preview_window/audio_engine.rs::native_length`, `video_player::duration`),
+/// and a codec with no friendly label falls back to the extension's name
+/// (`src/text/audio_preview/card.rs::facts_of`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     pub player: Player,

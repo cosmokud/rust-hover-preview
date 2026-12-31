@@ -394,10 +394,13 @@ pub(super) fn pinned_window_frame() -> Option<(ScreenRegion, u32, PinFrame)> {
 /// Drag action for a press on the engine window over the pin's media band: `Resize` on an edge of
 /// the pin's frame, `Move` anywhere else.
 ///
-/// CONTRACT: same geometry as `pin_input::pinned_press_on` — edge first via `pin_resize_edge` (only
-/// when `frame != PinFrame::None`, using the pin window size and dpi), then `Move`. `point` is in
-/// screen coordinates; the pin window origin is subtracted. (The window procedure's press is
-/// `pinned_press_on`; `pinned_press` is its cfg(test) wrapper.)
+/// CONTRACT: the same edge-first rule as `pin_input::pinned_press_on` — edge via `pin_resize_edge`
+/// (only when `frame != PinFrame::None`), then `Move` — but resolved against the remembered pin
+/// window size and dpi, while `pinned_press_on` uses the live
+/// `pin_film_thumbnail::client_size(hwnd)` with the remembered size only as fallback; the two can
+/// disagree after a maximize, display change or swap-held box. `point` is in screen coordinates;
+/// the pin window origin is subtracted. (The window procedure's press is `pinned_press_on`;
+/// `pinned_press` is its cfg(test) wrapper.)
 pub(super) fn pinned_engine_press_action(
     window: ScreenRegion,
     dpi: u32,
@@ -416,11 +419,14 @@ pub(super) fn pinned_engine_press_action(
 
 /// Begin a drag for a left press: record the `PinDrag` in the pin state, then take the pointer.
 ///
-/// INVARIANT: `window.capture` is called only after `pin.dragging` is installed; if no pin state
-/// exists (poisoned lock or no pin), or the pin was taken down since the press was read, no capture
-/// is taken. Capture without a drag record would never be released by `finish_pin_drag`: every
-/// mouse message on the desktop would go to this window and the cursor would keep the last edge
-/// shape until another window captured the pointer.
+/// INVARIANT: `window.capture` is called only after `pin.dragging` is installed; when the install
+/// is refused (no pin state: poisoned lock or no pin; or the pin was taken down since the press
+/// was read), no capture is taken and `window.release_capture(hwnd)` lets go of any the window
+/// still holds
+/// (`src/ui/preview_window/tests/pin_keys.rs::a_press_takes_the_pointer_for_its_drag_and_a_drag_it_cannot_begin_lets_it_go`).
+/// Capture without a drag record would never be released by `finish_pin_drag`: every mouse message
+/// on the desktop would go to this window and the cursor would keep the last edge shape until
+/// another window captured the pointer.
 ///
 /// INVARIANT: a button-down arriving while `pin.dragging` is already `Some` is an echo (not a new
 /// gesture) when the button still reads down or this window still holds capture
@@ -513,10 +519,12 @@ pub(super) fn release_the_pointer(window: &dyn PinWindow, hwnd: isize) {
 /// Show or hide the desktop window holding a pinned film's player.
 ///
 /// The handle is the external player's window (`src/ui/preview_window/ffplay_window.rs::video_window_for`
-/// for `VIDEO_PID`) or, for a hosted film, the app's own film host. Current callers pass only `false`
-/// (hide): `hide_pinned_player_window` <- `pin_playback::revalidate_shown_replacement`, which
-/// un-shows a condemned replacement instead of placing it. A show belongs to the topmost road
-/// (`ensure_video_window_topmost`).
+/// for `VIDEO_PID`) or, for a hosted film, the app's own film host: for a hosted film `false` is a
+/// no-op and `true` shows the host (`pin_film_host::set_the_pin_film_host_visible(true)`). The only
+/// production caller is `hide_pinned_player_window` (`false`) <-
+/// `pin_playback::revalidate_shown_replacement`, which un-shows a condemned replacement instead of
+/// placing it. A show belongs to the topmost road, which reveals the host directly
+/// (`video_playback::ensure_video_window_topmost`).
 pub(super) fn set_pinned_player_window_visible(visible: bool) {
     // A film drawn into the pin's host has no desktop window to hide: the host is the picture's
     // window and the band is the hole it shows through. Hiding the host blanks the standing

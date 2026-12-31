@@ -8,7 +8,7 @@
 //!   What a counted press does is the loop's (`crate::app::seam::PIN_PRESSES`: a hover raises a
 //!   pin, a collapsed bubble brings it back).
 //! - Preview shortcut (`TOGGLE_CHORDS`): counted wherever pressed, never swallowed.
-//! - Keys of `PIN_KEY_COMMANDS` (arrows, `Esc`, `Space`, `T`, page/home/end, `F3`, `Return`): swallowed
+//! - Keys of `PIN_KEY_COMMANDS` (arrows, `Esc`, `Space`, `T`, `PageUp`, `PageDown`, `Home`, `End`, `F3`, `Return`): swallowed
 //!   and counted as commands only while the caret is in one of this pin's two windows
 //!   (`pin_owns_caret`) and no text field is up; elsewhere they are passed on and are the
 //!   foreground window's. A document window keeps its keys except the prioritized pin key

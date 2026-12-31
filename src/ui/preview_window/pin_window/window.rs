@@ -230,7 +230,7 @@ impl RecordedPinWindow {
     ///
     /// Only `PinWindow::foreground` reads it; `end_pin`'s keyboard-less arm asks it via
     /// `give_back_a_foreground_that_is_ours` (test:
-    /// `src/ui/preview_window/pin_window/tests.rs::the_keyboard_is_never_handed_to_a_window_that_is_gone_or_one_of_ours`).
+    /// `src/ui/preview_window/pin_window/tests.rs::a_close_with_no_claim_hands_back_a_foreground_that_is_one_of_ours`).
     pub(crate) fn with_the_window_in_front(mut self, front: isize) -> Self {
         self.front = front;
         self

@@ -84,9 +84,11 @@ pub(super) unsafe fn pin_take_focus(hwnd: HWND, window: &dyn PinWindow) {
 /// Give the pin the caret without taking the foreground: called from
 /// `src/ui/preview_window/pin_film_host.rs::answer_an_activation_of_the_host` on film-host activation.
 ///
-/// WHY no foreground: with `Pin Mode → Always On Top` off the Shell owns the taskbar button on the
-/// film host (it activates/minimizes host on click); making the pin foreground would take that away
-/// (`src/ui/preview_window/pin_film_host.rs::the_shell_put_the_host_down`). Caret is enough:
+/// WHY no foreground: the Shell owns the taskbar button on the film host under either `Always On
+/// Top` setting (`src/ui/preview_window/pin_film_host.rs::the_button_follows_the_setting`,
+/// `answer_an_activation_of_the_host`; it activates/minimizes the host on click); making the pin
+/// foreground would take that away (`src/ui/preview_window/pin_film_host.rs::the_shell_put_the_host_down`).
+/// Caret is enough:
 /// `GetFocus() == pin` routes keys to the pin's `WM_KEYDOWN`; the low-level key hook sees the host
 /// as foreground, gets no pin from `key_input::the_pin_of_the_window`, and passes the key on.
 /// CONTRACT: `behind` recorded as `GetForegroundWindow()` is this app's own host;
@@ -429,8 +431,11 @@ pub(super) struct PinnedPreview {
     /// `pin_frame == Shaped`, `None` -> false. Window box and media band derive from it.
     pub(super) overlay: bool,
     /// Pointer may ask this pin's chrome to show/hide; equals `overlay` (`pin_hides_chrome`).
-    /// At take-up `hides_chrome` starts `PinChrome::hidden()` (no timed arrival in production), other
-    /// kinds `PinChrome::always()`; test-only arrival window: `PinChrome::on_arrival`.
+    /// Starts `PinChrome::hidden()` for a `hides_chrome` kind (no timed arrival in production),
+    /// `PinChrome::always()` for other kinds — only on a first pin or a chrome-mode change; a
+    /// same-mode take-up carries the standing `PinChrome`
+    /// (`src/ui/preview_window/pin_install.rs::take_up_pinned_window_with_facts`). Test-only
+    /// arrival window: `PinChrome::on_arrival`.
     pub(super) hides_chrome: bool,
     /// Caption band height in px (`pinned_caption_height`), 0 for `Audio`; recomputed on DPI change
     /// (`src/ui/preview_window/pin_geometry.rs::replace_pinned_window`). Every hit test/band reads
@@ -581,7 +586,9 @@ pub(super) enum BubblePause {
 pub(super) struct PinTransport {
     pub(super) duration: Option<f64>,
     /// `(Instant::now(), second)` base of this app's playback clock (`transport_clock`):
-    /// `begun` sets it when a player is up, `released` rebases it, `player_gone` clears it.
+    /// `begun` sets it when a player is up, `released` rebases it, `player_gone` clears it;
+    /// `src/ui/preview_window/pin_playback.rs::seek_pinned_playback` (mpv in-place seek arm)
+    /// also writes it directly.
     pub(super) started: Option<(Instant, f64)>,
     /// Hold position in seconds; `Some` while playback is held/paused or the player is gone
     /// (`player_gone`), `None` while playing. `pin_playhead` answers it first and
@@ -725,8 +732,9 @@ pub(super) struct PinFps {
     /// `pin_frame_share` settles the picture (`pinned_transport_release`).
     pub(super) seeking: Option<f64>,
     /// Frame of the file `seeking` maps to (`pin_frame_share`), cached so a drag move inside the
-    /// same frame skips `show_the_frame_of_the_file`; also the frame printed beside the clock
-    /// during the drag (`paint.rs`).
+    /// same frame skips `show_the_frame_of_the_file`; also the frame printed over the track start
+    /// during the drag (`src/ui/preview_window/paint.rs`,
+    /// `src/text/pin_chrome/transport.rs::paint_frame_count`).
     pub(super) seeking_frame: Option<usize>,
     /// Whether the FPS slider knob is dragged: keeps `held` as the popup box (`pinned_fps_panel`)
     /// and marks the drag as owned until `pinned_fps_release`.

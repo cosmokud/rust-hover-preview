@@ -163,8 +163,9 @@ fn create_job() -> Option<usize> {
 /// pass only pids this app spawned.
 ///
 /// Adopted without a record: `src/app/viewer.rs` (the viewer child), and short-lived probes/helpers
-/// (`ffprobe`/cropdetect `ffmpeg` in `src/ui/preview_window/audio_engine.rs`, `magick` conversion in
-/// `src/engines/imagemagick_render.rs`, listing in `src/engines/peazip_render.rs`, bubble stream in
+/// (`ffprobe` and cropdetect `ffmpeg` in `src/ui/preview_window/video_probe.rs`; audio `ffprobe`
+/// and gain `ffmpeg` in `src/ui/preview_window/audio_engine.rs`; `magick` conversion in
+/// `src/engines/imagemagick_render.rs`; listing in `src/engines/peazip_render.rs`; bubble stream in
 /// `src/ui/preview_window/bubble_stream.rs`). Recording one would be a record written and struck
 /// off inside the same hover.
 pub fn adopt(pid: u32) -> bool {

@@ -72,13 +72,14 @@ pub(crate) fn paint_text_caret(
 }
 
 /// Read-only pill height in logical pixels (scaled via `text_paint::scaled`), used by
-/// `caption::caption_text_layout_with` and `read_only_pill_box`. Width is measured
+/// `src/text/pin_chrome/caption.rs::caption_text_layout_with` and `read_only_pill_box`. Width is measured
 /// (`read_only_pill_width_cached`); lateral gaps are `READ_ONLY_PILL_GAP_PIXELS`.
 pub(super) const READ_ONLY_PILL_PIXELS: f32 = 20.0;
 
 /// Logical-pixel gap the pill keeps from the caption buttons; reserved twice (button side + name
-/// side) in `caption::title_room_beside_pill[_with]` and applied between pill and button edge in
-/// `caption::caption_text_layout_with` / `read_only_pill_box`.
+/// side) in `src/text/pin_chrome/caption.rs::title_room_beside_pill[_with]` and applied between
+/// pill and button edge in `src/text/pin_chrome/caption.rs::caption_text_layout_with` /
+/// `read_only_pill_box`.
 pub(super) const READ_ONLY_PILL_GAP_PIXELS: f32 = 8.0;
 
 /// Localized pill label from `lang::tr!("pin.page.read_only")` (en-US "Read only"), read on every
@@ -143,7 +144,7 @@ pub(super) fn read_only_pill_width(surface: &DibSurface, dpi: u32) -> i32 {
 /// (`title_right` = left edge of the leftmost caption button), width =
 /// `read_only_pill_width(surface, dpi)`, vertically centred and clamped to the caption rect; may
 /// be empty (`right <= left`) when it does not fit. Same arithmetic as the pill branch of
-/// `caption::caption_text_layout_with` — keep both in sync.
+/// `src/text/pin_chrome/caption.rs::caption_text_layout_with` — keep both in sync.
 #[cfg(test)]
 pub(super) fn read_only_pill_box(
     surface: &DibSurface,
@@ -174,8 +175,8 @@ pub(super) fn read_only_pill_box(
 /// GOTCHA: padlock is primitives (`stroke_round_rect` body + `stroke_top_arc` shackle), not an
 /// emoji or icon font (font output varies by machine in size/colour; an icon font would need
 /// shipping).
-/// CONTRACT: GDI text leaves alpha 0; caller `caption::paint_caption` seals the whole strip after
-/// this returns, so nothing is sealed here.
+/// CONTRACT: GDI text leaves alpha 0; caller `src/text/pin_chrome/caption.rs::paint_caption` seals
+/// the whole strip after this returns, so nothing is sealed here.
 pub(super) fn paint_read_only_pill(
     surface: &DibSurface,
     palette: &ChromePalette,

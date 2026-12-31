@@ -470,7 +470,7 @@ impl HookSession {
     }
 
     /// Atomic reset when a pin closes (`take_pin_resumed` in `main_loop.rs`) and hovers resume.
-    /// `handed_off` (pin handed off to its own process): updates `last_cursor_pos` when `cursor_pos` is
+    /// `handed_off` (pin handed off to another program): updates `last_cursor_pos` when `cursor_pos` is
     /// given, sets `suspend_preview_until_user_input = true`, and clears `folder_change_time`.
     /// Always clears hover, focus baseline, suppression, folder-gate flags, scroll/drag, and custom
     /// guard.

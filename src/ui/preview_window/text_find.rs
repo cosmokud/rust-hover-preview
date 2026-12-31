@@ -39,9 +39,11 @@ const HOLD_CATCH_UP: usize = 3;
 const HISTORY_LIMIT: usize = 50;
 
 /// Queries this run has searched, newest first: the history `↑`/`↓` walk (`step_the_history`).
-/// WHY run-global (`Lazy<Mutex<Vec<String>>>`), not page state: `keep_text_place`
-/// (`src/ui/preview_window/pin_install.rs`) deliberately drops `FindState` when media changes, so
-/// page-local history would empty on every file step; an editor's find widget keeps one per session.
+/// WHY run-global (`Lazy<Mutex<Vec<String>>>`), not page state: the next page's
+/// `TextPreviewState` starts with `FindState::default()`, and
+/// `src/ui/preview_window/pin_install.rs::keep_text_place` copies only
+/// `first_line`/`selection`/`font_scale_percent` when media changes, so page-local history would
+/// empty on every file step; an editor's find widget keeps one per session.
 static SEARCHED: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 /// Clear the run-shared `SEARCHED` history; `#[cfg(test)]` only, so history tests start clean.
@@ -480,8 +482,9 @@ fn take_the_press(part: Option<pin_chrome::FindBarPart>) {
 /// can drive a clock; production caller is `settle` (each tick, and the pin menu's Find press).
 /// ORDER: runs first in `settle`, before queued edits are drained, so repeats take the same
 /// `FindEdit::Step` road as keys/presses. The pinned loop's wait while the bar is open is capped at
-/// `STATIC_PIN_WAIT_MS` (`src/ui/preview_window/tick.rs`; `the_pin_asks_the_pointer`), which bounds
-/// repeat jitter.
+/// `STATIC_PIN_WAIT_MS` (`src/ui/preview_window/tick.rs`) through `the_pin_asks_the_pointer`
+/// (`src/ui/preview_window/pin_chrome_layout.rs::the_pin_asks_the_pointer`, which consults
+/// `text_find::is_open()`), which bounds repeat jitter.
 pub(super) fn step_the_hold(now: Instant) {
     let Ok(mut media) = CURRENT_MEDIA.lock() else {
         return;
@@ -809,9 +812,10 @@ struct Settled {
     query: String,
     case_sensitive: bool,
     whole_word: bool,
-    /// Text to put on the clipboard in `settle` (a copy's selection or a cut's text). Clipboard is
-    /// opened in the tick on its window, outside `CURRENT_MEDIA` lock: `text_selection::copy_text_preview`
-    /// takes that lock before writing, and `std::sync::Mutex` is not reentrant.
+    /// Text to put on the clipboard in `settle` (a copy's selection or a cut's text), written
+    /// directly through `text_selection::write_clipboard_text` (no `CURRENT_MEDIA` lock) outside the
+    /// page lock. Only the `copy_page` road runs `text_selection::copy_text_preview`, whose
+    /// `text_preview_clipboard_text` locks `CURRENT_MEDIA`; `std::sync::Mutex` is not reentrant.
     copy: Option<String>,
     /// `true` -> `settle` runs `text_selection::copy_text_preview` (page selection, or whole page when
     /// nothing is selected) instead of writing `copy`: set when `copy_target` picks `CopyTarget::Page`

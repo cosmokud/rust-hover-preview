@@ -243,8 +243,9 @@ pub(crate) struct NameScroll {
     /// Card name: engaged from creation (`NameScroll::of`). Facts: always true on a hover card;
     /// on a pin card only while the pointer rests on `facts_rect`
     /// (`src/ui/preview_window/pin_lifecycle.rs::audio_facts_line_engaged`). Playlist row:
-    /// engaged while the row is hovered (`src/ui/preview_window/pin_playlist.rs`). Disengaged
-    /// runs walk home to 0 and rest there.
+    /// engaged while the row is one of `set_the_marquee`'s four travelling rows (`hovered`,
+    /// `picked`, `showing`, `named`; `src/ui/preview_window/pin_playlist.rs::set_the_marquee`).
+    /// Disengaged runs walk home to 0 and rest there.
     engaged: bool,
 }
 

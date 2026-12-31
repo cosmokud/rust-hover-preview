@@ -1402,11 +1402,14 @@ pub(crate) enum PreviewMessage {
     /// box; `Details` -> all text pieces the item draws (`ItemText::all`); falls back to item
     /// bounds when the view reports no text. Also `None` when no item is resolved at the cursor,
     /// or a loop-synthesized hover (cold-pin promotion / repin) passes `None`.
-    /// GOTCHA: `column` is true only for a column mode in a view drawing columns; a column is
-    /// cleared only by its two side steps (over/under only if no side room), item text by the
-    /// nearest of four ways (mouse hovers prefer a way keeping the pointer off it), resizing into
-    /// the roomiest way if all fail (see `src/ui/preview_window/pointer.rs::AvoidRegion`,
-    /// `src/ui/preview_window/layout.rs::avoiding_text`).
+    /// GOTCHA: `column` is true only for a column mode in a view drawing columns; a column spans
+    /// every row, so side steps are clear by construction and over/under steps count as clear only
+    /// while their span stays outside the column. Candidates rank by (1) clear of cursor (mouse
+    /// hovers prefer a way keeping the pointer off it), (2) clear of column, (3) largest preview
+    /// area, (4) shortest Manhattan step; no usable candidate returns the input layout unchanged
+    /// (no resize).
+    /// XREF: `src/ui/preview_window/pointer.rs::AvoidRegion`,
+    /// `src/ui/preview_window/layout.rs::avoiding_text`.
     Show(PathBuf, i32, i32, Option<AvoidRegion>),
     /// Keyboard hover of the focused item: item box `(left, top, right, bottom)` on screen, avoid
     /// region, and `columns` (`src/shell/explorer_hook/views.rs::HoveredItem::draws_columns` from
@@ -1515,7 +1518,7 @@ pub(crate) enum PreviewMessage {
     /// CONTRACT: sent by `src/ui/preview_window/requests.rs::update_pinned_preview` (or the pin's
     /// own playlist via `show_pinned_file`) only when a pin is up anywhere, the path is not already
     /// showing and not in flight; `update_pinned_preview` also requires `pin_update_enabled()`.
-    /// Loop keeps the newest pick, raises the pin if `Move To Top` is on, and swaps media into the
+    /// Loop keeps the newest pick, raises the pin if `Move to Top` is on, and swaps media into the
     /// pin's existing box with the new file fitted, keeping place/size; stale pick answers are
     /// matched against `pin_awaiting_box`.
     PinUpdate(PathBuf),
@@ -1546,7 +1549,7 @@ pub(crate) enum PreviewMessage {
     },
     /// Pin gate/mode or `Always on Top` setting changed: a standing pin must be re-evaluated.
     ///
-    /// CONTRACT: if pinned, the loop clears `PIN_FRONT_OWED` when topmost is on or `Move To Top` is
+    /// CONTRACT: if pinned, the loop clears `PIN_FRONT_OWED` when topmost is on or `Move to Top` is
     /// off; ends the pin (`Reason::SwitchedOff`) when `!pin_invocation_allowed()` and not
     /// detached; otherwise re-applies the `Always on Top` setting (`apply_pin_topmost_change`).
     /// A detached window spends the message without ending. Sent via
@@ -1680,7 +1683,9 @@ pub(crate) enum PreviewMessage {
     /// updates the walk's playlist). Sent by `src/ui/preview_window/pin_playlist.rs::toggle` (band
     /// open/close narrows a sound walk to folder sounds or restores setting order) and
     /// `src/ui/preview_window/pin_menu.rs::toggle_pin_audio_shuffle` (when band open). WHY as a
-    /// message: the sender holds the pin's own lock.
+    /// message: `pin_playlist::toggle` runs inside `with_pin` (holds `PIN_STATE`) and the ask
+    /// re-locks it; `pin_menu::toggle_pin_audio_shuffle` is called from `card_menu_press` after
+    /// the pin guard is dropped, so it may send without the lock.
     PinWalkAgain,
     /// Tray `Restore Pin Mode` row clicked: bring the pin back over everything and give it the
     /// keyboard, whatever state it is in.
@@ -3632,10 +3637,11 @@ pub(crate) fn note_a_pin_click(line: String) {
 ///
 /// CONTRACT: written `true` into every asked block by `ask_the_pin_to_come_down`
 /// (`src/ui/preview_window/requests.rs::request_pin_end` from the Explorer hook when
-/// `!pin_may_stand`, the pin's own close/OpenWith roads, and the `WM_POWERBROADCAST` resume in
-/// `src/ui/preview_window/window_proc.rs`). The preview loop swaps it to `false` and ends the pin
-/// with `end_pin_state(Reason::Asked)` — the caption close button's own road
-/// (`src/ui/preview_window/event_loop.rs`, `src/ui/preview_window/pin_lifecycle.rs`).
+/// `!pin_may_stand`, the pin's own hand-over/OpenWith roads, and Shell close/`WM_POWERBROADCAST`
+/// resume via `src/ui/preview_window/window_proc.rs::close_asked_of_the_window`). The preview loop
+/// swaps it to `false` and ends the pin with `end_pin_state(Reason::Asked)`
+/// (`src/ui/preview_window/event_loop.rs`, `src/ui/preview_window/pin_lifecycle.rs`); the caption
+/// cross is separate (`PinCommand::Close` -> `Reason::Closed`).
 /// GOTCHA: a detached window consumes the flag and ignores it; its own close arrives as
 /// `ask_pin(PinCommand::Close)` (`src/ui/preview_window/window_proc.rs::close_asked_of_the_window`).
 pub(crate) static PIN_END_REQUESTED: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_end_requested);
@@ -4266,10 +4272,11 @@ pub(crate) static PIN_FPS_REGION: PublishedRegion =
 pub(crate) static TEXT_SCROLL_REGION: PublishedRegion =
     PublishedRegion::of_wheel_region(|facts| &facts.text_scroll_region);
 
-/// Wheel region of a pinned text page that fits its box: the pinned window's box, published only
-/// while a pinned text preview is holding (`src/ui/preview_window/pointer.rs::publish_text_wheel_boxes`).
-/// WHY: no scroll exists there for Explorer to lose, so `Ctrl`+wheel is the page's own size rather
-/// than its place (`src/ui/preview_window/pointer.rs::text_size_after_notches`).
+/// Wheel region of a pinned text page: the pinned window's box, published for any text page with
+/// `holding && pinned` (`src/ui/preview_window/pointer.rs::publish_text_wheel_boxes`), scrollable
+/// or not. `src/shell/wheel_input.rs::wheel_hook_proc` checks `TEXT_SCROLL_REGION` first; `Ctrl`
+/// over either region feeds `PIN_TEXT_SIZE_DELTA`, the page's own size rather than its place
+/// (`src/ui/preview_window/pointer.rs::text_size_after_notches`).
 pub(crate) static TEXT_SIZE_REGION: PublishedRegion =
     PublishedRegion::of_wheel_region(|facts| &facts.text_size_region);
 

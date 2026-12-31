@@ -571,10 +571,11 @@ pub(super) unsafe extern "system" fn window_proc(
 
             // A Shell minimize of this window (either `SC_MINIMIZE` or `WM_SIZE`/`SIZE_MINIMIZED`) is
             // the pair being put down when this is the chrome of a film-host pin: the chrome is
-            // unowned and not a tool window, so the Shell may list it beside its film host and a
-            // real click has been seen driving it. Queue the pin's own `MinimizeTo(Taskbar)` and do
-            // not call `DefWindowProcW`: a native minimize would take the window down while pin
-            // state still believes it is up (`pin_film_host::the_shell_put_the_chrome_down`).
+            // owned by the film host when one is up (`pin_film_host::own_the_pin_window`) and never
+            // a tool window, so the Shell may list it beside that host and a real click has been
+            // seen driving it. Queue the pin's own `MinimizeTo(Taskbar)` and do not call
+            // `DefWindowProcW`: a native minimize would take the window down while pin state still
+            // believes it is up (`pin_film_host::the_shell_put_the_chrome_down`).
             if pin_film_host::the_shell_put_the_chrome_down(msg, wparam) {
                 note_pin_trace!(
                     "pin decision the shell's minimize of the chrome: the taskbar minimize is queued"

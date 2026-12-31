@@ -149,10 +149,12 @@ pub(super) fn launch(
         into_a_host as u8,
     );
 
-    // Style before show: `note_a_player_about_to_show` lets the monitor put
-    // `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` (`ffplay_window::eager_ex_style`) on the window the moment it
-    // exists, before f3d can show it active or listed. f3d's window is unowned and not a tool window, so
-    // otherwise it takes foreground and adds a taskbar button; a hover must never activate or be listed.
+    // Marker for the eager style before show (`ffplay_window::eager_ex_style`): the class filter
+    // matches only `mpv`/`SDL_app`, so a model viewer's marker expires unread (its window is
+    // `vtkOpenGL`). A non-hosted f3d window is styled, raised and shown by `show_the_window` ->
+    // `ffplay_window::apply_noactivate_to_hwnd`; f3d's window is unowned and not a tool window,
+    // so otherwise it takes foreground and adds a taskbar button; a hover must never activate or
+    // be listed.
     ffplay_window::note_a_player_about_to_show(pid, for_a_hover);
 
     // Record the host's player before the window exists: a hosted picture's wait must target this
@@ -990,7 +992,8 @@ pub(super) fn the_press_over_a_model_is_the_engines() -> bool {
 /// Whether the button level of the active turn's button (`MODEL_BUTTON` -> `BAND_BUTTONS` VK;
 /// fallback `VK_LBUTTON`) is down: `GetAsyncKeyState(vk) & 0x8000 != 0`. Reads the level, never the
 /// low press bit, which is consumed by any reader and belongs to the Explorer hook
-/// (`pin_drag::left_button_down` publishes that state). Test override first (`a_tests_own_button`).
+/// (`pin_drag::publish_pin_media_press` publishes that state). Test override first
+/// (`a_tests_own_button`).
 /// The button is the one that began the drag, not always left: middle pans, right is f3d's menu.
 fn the_drags_button_is_down() -> bool {
     #[cfg(test)]

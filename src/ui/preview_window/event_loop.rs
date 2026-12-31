@@ -75,8 +75,11 @@ pub fn run_preview_window() {
         RegisterClassExW(&bubble_class);
 
         // Class for the taskbar stand-in a pin leaves when put away into the taskbar rather than
-        // the bubble: borderless top-level, 1x1 and off screen, an icon and a title only, shown
-        // minimized so the Shell draws a taskbar button (`pin_taskbar::PIN_TASKBAR_CLASS`).
+        // the bubble: borderless top-level, icon and title only, no frame/caption. Two forms
+        // (`pin_taskbar.rs`): on-screen pin -> un-minimized and DWM-mirrored
+        // (`show_pin_taskbar_mirroring`); put-away pin -> minimized with the app's still bitmap
+        // forced (`show_pin_taskbar`); kept 1x1 at `TASKBAR_OFFSCREEN` as stand-in state
+        // (`pin_taskbar::PIN_TASKBAR_CLASS`).
         //
         // A window class takes its icon once at RegisterClassExW time, so the app's own icon is
         // registered here (`crate::app::app_icon::app_icon`); the Shell draws the button with it.
@@ -518,8 +521,9 @@ pub fn run_preview_window() {
                 || first_frame_wait.is_some();
             let tick_generation = current_generation;
             let tick_pinned = pinned();
-            // Tray's pin-end ask: spent either way (`swap(false)`), but ends the pin only when not
-            // detached - a detached window ends only by its own roads (`crate::app::detach`).
+            // Pin-end ask: spent either way (`swap(false)`), but ends the pin only when not
+            // detached - a detached window ends only by its own roads (`crate::app::detach`;
+            // writers listed at `crate::app::seam::PIN_END_REQUESTED`).
             if PIN_END_REQUESTED.swap(false, Ordering::AcqRel) && !crate::app::detach::is_detached()
             {
                 pin_request = Some(end_pin_state(Reason::Asked));
@@ -1247,7 +1251,8 @@ pub fn run_preview_window() {
                 settle_pinned_audio_volume();
 
                 // `settle_bubble_playback`: holds playback on collapse, restores on restore; read
-                // every tick from the two `Pin Mode -> Pause on Minimize` switches.
+                // every tick from the two `Preview Settings → Video|Audio → Pin Mode → Pause on
+                // Minimize` switches (`pin_lifecycle.rs::pin_pause_video`/`pin_pause_audio`).
                 settle_bubble_playback(&mut audio_started, &mut audio_start_offset);
 
                 // Bubble repaint (`pin_is_collapsed()`): paint when any of:
@@ -2675,7 +2680,7 @@ pub fn run_preview_window() {
                     open_pin_fps(pinned_window());
                 }
             } else if let Some(pace) = pin_fps_pace() {
-                // No wheel delta this tick: the pace moved outside the wheel (drag/tray) -> re-base
+                // No wheel delta this tick: the pace moved outside the wheel (drag/press) -> re-base
                 // `fps_wheel_units` on it, mirroring `fps_wheel_base_units`; skipped while
                 // `pin_fps_is_moving` (unread notch or glide target pending), where the carry is
                 // the wheel's destination.
@@ -3014,7 +3019,7 @@ pub fn run_preview_window() {
                     // down is this thread's to answer; a pin left standing by a switch turned off
                     // is a window nothing would take down - it ends by its own close-button road
                     // (`end_pin_state(Reason::SwitchedOff)`). A standing pin with `Always On Top`
-                    // on or `Move To Top` off clears `PIN_FRONT_OWED`.
+                    // on or `Move to Top` off clears `PIN_FRONT_OWED`.
                     PreviewMessage::PinChanged => {
                         if pinned() {
                             if pin_always_on_top() || !pin_update_move_to_top() {
@@ -3064,7 +3069,7 @@ pub fn run_preview_window() {
                         session.clear_pin_awaiting_box();
                         pin_pick = Some(path);
 
-                        // Update brings the pin forward (`Move To Top`; `arm_pin_to_the_front` sets
+                        // Update brings the pin forward (`Move to Top`; `arm_pin_to_the_front` sets
                         // `PIN_FRONT_OWED` when a non-topmost, non-collapsed pin may hold the
                         // front): raise here, not at install, so the pin answers the pick at once
                         // with the wait drawn in it. Keep the band when a press's front debt exists
@@ -3099,9 +3104,12 @@ pub fn run_preview_window() {
                         arm_pin_to_the_front();
                         raise_pinned_preview(pinned_window(), true);
                         // Both clocks start at the press's read: `until` = pick grace
-                        // (`PIN_RAISE_GRACE`), `band_until` = band hold. Only `until` is extended
-                        // by a late file (`extend_pin_front_owed`); a live arrival hold keeps its
-                        // longer `until` (`the_picks_press_debt_at`, `PinFrontOwed`).
+                        // (`PIN_RAISE_GRACE`), `band_until` = band hold. `extend_pin_front_owed`
+                        // only extends `until` for a late file, and a pick never shortens `until`
+                        // (a live arrival hold keeps its longer one, `the_picks_press_debt_at`,
+                        // `PinFrontOwed`); each later tick while the pin key is held during an
+                        // arrival hold pushes `band_until` forward (`the_pin_key_is_down`,
+                        // `a_pin_is_still_arriving`).
                         let pressed = Instant::now();
                         pin_front_owed = Some(the_picks_press_debt_at(
                             pressed,
@@ -3722,7 +3730,7 @@ pub fn run_preview_window() {
                 // (`pin_return_owed`).
                 pin_return_owed = false;
                 // Clear file-in-flight: the duplicate-pick proof belongs to the closed pin's
-                // window (`THE_FILE_IN_FLIGHT`, `note_the_pin_file_in_flight`).
+                // window (`pin_install::pin_file_in_flight()`, `note_the_pin_file_in_flight`).
                 note_the_pin_file_in_flight(None);
             }
 
@@ -3756,7 +3764,7 @@ pub fn run_preview_window() {
                 // Collapsed pin (bubble): a listing pick is held for the key (`pin_bubble_pick`)
                 // rather than swapped in; a walk step IS swapped in while collapsed so automatic
                 // advance keeps playing.
-                // Exception: `Pin Mode -> Update Preview -> Move To Top` on -> update brings the
+                // Exception: `Pin Mode -> Update Preview -> Move to Top` on -> update brings the
                 // pin back (`an_update_brings_a_put_away_pin_back`); the pick becomes the file
                 // it returns on (`pin_return_owed`). Requires no walk step and
                 // `pending_load.is_none()` (same rule as the key's restore: a load in hand has
@@ -3833,7 +3841,9 @@ pub fn run_preview_window() {
                                         pin_box_wait = Some(PinArc::new());
                                     }
                                     // File awaiting a box is also the file in flight: a second
-                                    // press on it is not a new pick (`THE_FILE_IN_FLIGHT`).
+                                    // press on it is not a new pick
+                                    // (`pin_install::pin_file_in_flight()`,
+                                    // `src/app/seam.rs::PIN_FILE_IN_FLIGHT`).
                                     note_the_pin_file_in_flight(Some(&path));
                                     note_the_pick(
                                         if walk.is_some() {
@@ -3881,7 +3891,7 @@ pub fn run_preview_window() {
                             // Load runs off-thread (`PinLoad`); spinner/arc is painted over the
                             // current file. File is recorded as in flight before load start so
                             // a repeat press is a duplicate, and pick road is noted
-                            // (`THE_FILE_IN_FLIGHT`, `note_the_pick`).
+                            // (`pin_install::note_the_pin_file_in_flight`, `note_the_pick`).
                             let road = if walk.is_some() {
                                 PickRoad::Walk
                             } else {
@@ -3965,9 +3975,12 @@ pub fn run_preview_window() {
                     // load's arc keeps turning over the standing file; loop's per-tick media
                     // take stays off it until the frame lands (`PinSwapHold`).
                     PinSwap::Holding(hold) => pin_swap_hold = Some(hold),
-                    // Refused: unreadable/cloud-only file, player failed to start, or wait gave
-                    // up. Walk moves to next file; if walk exhausted, show failure mark
+                    // Refused: unreadable/cloud-only file, or player failed to start. Walk moves to
+                    // next file; if walk exhausted, show failure mark
                     // (`refuse_pinned_media` -> `pin_step_off`, `show_pin_failure`).
+                    // Not a held swap whose wait gave up: an abandoned hold settles
+                    // `PinSwap::Ready`, and `pin_media_failed_before_a_frame` handles a player
+                    // that never drew.
                     // Collapsed pin stays collapsed: file never reached the window, mark is not
                     // a file (`pin_failure_plan` None when collapsed); walk's first showable
                     // file brings it back (`pin_return_owed`).
@@ -4128,13 +4141,14 @@ pub fn run_preview_window() {
 
             // Band repair: a pin with no front owed (`!pin_holds_the_front`) and Always-On-Top off
             // that still sits in the topmost band gets HWND_NOTOPMOST here (`band_place` asks the
-            // same at placement). With Always-On-Top off nothing else returns the band on its own,
-            // so without this it would stay over every app until the next press (one click late).
+            // same at placement). A debt ending on its clock returns the band through
+            // `give_the_band_back` (`keep_pin_at_the_front`), and a following band through
+            // `settle_the_following_band`; this repair covers a debt ended by a road other than
+            // its clock (a press on the pin's chrome, the setting turned off), where nothing else
+            // is ticking to notice and the pin would stay over every app until the next press.
             // Covers the loop's window, the pin's window, the host that holds a pair's band and the
-            // engine's page window; the pin's own window is the case that matters, since a debt can
-            // end by a road other than its clock (a press on the pin's chrome, the setting turned
-            // off) and nothing else is ticking to notice (see `PinFrontOwed`,
-            // `give_the_band_back`).
+            // engine's page window; the pin's own window is the case that matters (see
+            // `PinFrontOwed`, `give_the_band_back`).
             if pinned()
                 && the_band_is_nobodys(pin_front_owed, tick_now)
                 && !pin_always_on_top()
@@ -4871,9 +4885,9 @@ pub fn run_preview_window() {
                                 // Animation is the kind whose hover media may not be playable
                                 // as-is: decoded under the hover's room and box, drawn in the pin's
                                 // band at the pin's budget. `take_up_pinned_picture` keeps the
-                                // hover frames for scrubbing, builds the indexed run at the pin's
-                                // size, and re-decodes only if the run stopped short, was released,
-                                // or is smaller than the band.
+                                // hover frames for scrubbing, builds the indexed run at the hover
+                                // media's held frame size, and re-decodes only if the run stopped
+                                // short, was released, or is smaller than the band.
                                 pin_relayout = take_up_pinned_picture(&path, content, dpi);
                             }
                         }
@@ -5245,7 +5259,8 @@ pub fn run_preview_window() {
                             show_dpi,
                             show_screen_height,
                             // Hover load: no reader-sized page, so `text_font_scale_percent = None`
-                            // -> configuration's Text Size (see `load_media`).
+                            // -> configuration's `Font Size` (`text_font_scale_percent`, tray
+                            // `Text -> Font Size`) (see `load_media`).
                             None,
                             no_cancel,
                             // `resume_at = 0`: begin at the file's first frame.
@@ -5513,7 +5528,7 @@ pub fn run_preview_window() {
             // Ctrl+C copies the selection: persistent Info Panel first (its selection is the most
             // recent the reader made), else the text preview. Polled because the preview never
             // takes focus; the `GetAsyncKeyState` just-pressed bit is read once, so the first ask
-            // consumes it. Select All is a menu item, not a chord.
+            // consumes it. Select All is also a chord (`Ctrl`+`A`, polled above) and a menu item.
             if pin_info_panel::copy_requested() {
                 pin_info_panel::copy_selection();
             } else if text_preview_copy_requested() {

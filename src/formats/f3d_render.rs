@@ -75,8 +75,9 @@ pub fn background_argument(backdrop: TransparentBackground) -> String {
 ///
 /// `--position` is the decorated window origin and `--resolution` its client size (verified on
 /// 4.0.1). The frame is stripped after launch (`src/ui/preview_window/f3d_player.rs`); the
-/// window starts parked off every display and moves to the box once this app holds it
-/// (`f3d_player::the_parking_origin`, `f3d_player::note_the_box`). CONTRACT: only `box_.2` and
+/// window starts parked off every display (`f3d_player::the_parking_origin`) and moves to the box
+/// in `f3d_player::show_the_window` -> `place_the_window` (`note_the_box` only records `(w, h)`).
+/// CONTRACT: only `box_.2` and
 /// `box_.3` are read, as `(width, height)` clamped to >= 1 (`box_.0`/`box_.1` ignored);
 /// `position` supplies `--position`; path is the last argv. GOTCHA: `f3d_player.rs::launch`
 /// forwards its `ScreenRegion` `(left, top, right, bottom)` here, so production currently

@@ -127,7 +127,9 @@ pub(crate) struct PlaylistBand<'a> {
     /// Row index a right-click named while the card's context menu is up: washed
     /// `palette.hover(ROW_NAMED_WASH)` (half `ROW_WASH`) so the file the menu's three hand-off rows
     /// (Open in Default App / Open With... / Open Path) target stays visible. Cleared when the menu
-    /// closes (`src/ui/preview_window/pin_playlist.rs::name_the_row_a_menu_is_over`).
+    /// closes (`src/ui/preview_window/pin_playlist.rs::forget_the_row_a_menu_named`, called from
+    /// `pin_menu` close/dismiss/hand-off exits; `name_the_row_a_menu_is_over` calls it only on a
+    /// miss).
     pub(crate) named: Option<usize>,
     /// `(row_index, offset_px)` names currently scrolled: `offset_px` is how far the name shifts left
     /// (`origin = box.left - offset`). Covers the four rows `set_the_marquee` travels (hovered, picked,

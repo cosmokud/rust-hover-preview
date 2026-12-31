@@ -105,8 +105,9 @@ fn office_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // Probe load: `None` text scale (configuration's Text Size, no reader override),
-            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
+            // Probe load: `None` text scale (configuration's `Font Size`,
+            // `text_font_scale_percent`, no reader override), `resume_at = 0` (first frame),
+            // `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,
@@ -275,8 +276,9 @@ fn libre_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // Probe load: `None` text scale (configuration's Text Size, no reader override),
-            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
+            // Probe load: `None` text scale (configuration's `Font Size`,
+            // `text_font_scale_percent`, no reader override), `resume_at = 0` (first frame),
+            // `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,
@@ -450,8 +452,9 @@ fn peazip_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // Probe load: `None` text scale (configuration's Text Size, no reader override),
-            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
+            // Probe load: `None` text scale (configuration's `Font Size`,
+            // `text_font_scale_percent`, no reader override), `resume_at = 0` (first frame),
+            // `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,
@@ -584,8 +587,9 @@ fn comic_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // Probe load: `None` text scale (configuration's Text Size, no reader override),
-            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
+            // Probe load: `None` text scale (configuration's `Font Size`,
+            // `text_font_scale_percent`, no reader override), `resume_at = 0` (first frame),
+            // `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,
@@ -759,8 +763,9 @@ fn calibre_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // Probe load: `None` text scale (configuration's Text Size, no reader override),
-            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
+            // Probe load: `None` text scale (configuration's `Font Size`,
+            // `text_font_scale_percent`, no reader override), `resume_at = 0` (first frame),
+            // `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,

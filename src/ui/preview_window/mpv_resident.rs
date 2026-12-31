@@ -17,11 +17,15 @@
 //!
 //! The resident's window is never on screen at its parked size and never takes the keyboard: begun
 //! at `-32000,-32000,1x1` with `--force-window=yes`, off every display, with the launch's
-//! `--focus-on*` switch where the build has one, and noted as a hover about to show before mpv shows
-//! it so the monitor's eager pass gives it `WS_EX_NOACTIVATE`
-//! (`ffplay_window::note_a_player_about_to_show`). A hover that shows it places it (over the
-//! preview) or thumbnails it (in the hover host) at the hover's box, a resize mpv answers like any
-//! other; `serve` sizes the window to the placement's box before handing the file over.
+//! `--focus-on*` switch where the build has one. It is noted as a hover about to show
+//! (`ffplay_window::note_a_player_about_to_show`), but its birth calls neither
+//! `note_player_process` nor `note_player_started`, so `video_process_image_for(pid)` is `None`
+//! and the monitor's eager class search falls back to the latest image's class; the eager pass
+//! adds `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` (`ffplay_window::eager_ex_style`). GOTCHA: the unlist
+//! road for its `No file` window is `ffplay_window::note_a_window_to_unlist` (the launch comment
+//! below covers it). A hover that shows it places it (over the preview) or thumbnails it (in the
+//! hover host) at the hover's box, a resize mpv answers like any other; `serve` sizes the window to
+//! the placement's box before handing the file over.
 //!
 //! What ends a hover does not end the resident: `video_playback::kill_player_process` asks
 //! `finish(pid)`, which sends `stop` (mpv goes idle, window up) instead of killing; every other pid

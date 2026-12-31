@@ -445,10 +445,12 @@ pub(crate) enum PinCommand {
     /// caption/sound-card Minimize and `Win`+Down (`window_proc.rs::hook_pin_win_chord`).
     Minimize,
     /// Collapse into `target` anchored on the minimize button's box (`collapse_pin_to(target)`)
-    /// instead of `pin_minimize_to()`'s setting. Asker: right-click menu `To Taskbar`
-    /// (`MinimizeTo(Taskbar)`, `pin_menu.rs::shared_menu_press`); `To Bubble` on a standing pin
-    /// uses `MinimizeToAt`. (The bubble menu passes `MinimizeTo(Bubble)` through
-    /// `shared_menu_row_press`, unused there: `To Bubble` is standing-only.)
+    /// instead of `pin_minimize_to()`'s setting. Askers: right-click menu `To Taskbar` on a card
+    /// (`MinimizeTo(Taskbar)`, `src/ui/preview_window/pin_menu.rs::card_menu_press`) and on a
+    /// non-card pinned window (`src/ui/preview_window/pin_menu.rs::shared_menu_press`);
+    /// `To Bubble` on a standing pin uses `MinimizeToAt`. (The bubble menu passes
+    /// `MinimizeTo(Bubble)` through `shared_menu_row_press`, unused there: `To Bubble` is
+    /// standing-only.)
     MinimizeTo(PinMinimizeTo),
     /// Collapse into `target` with the bubble centred on screen point `(x, y)` instead of the
     /// minimize button's box (`collapse_pin_to_at(target, Some(point))`); asked by the
@@ -511,7 +513,7 @@ pub(crate) enum PinCommand {
     /// number written down); if that fails or on FFmpeg's route: `next_subtitle` wraps the
     /// subtitle-relative index, writes `PinTransport::subtitle = Some(next)` BEFORE
     /// `restart_pinned_player(RestartReason::Subtitle)`, so the choice survives every relaunch
-    /// (seek, level, subtitle, end, engine, sound — never a resize or gesture; `RestartReason`).
+    /// (seek, subtitle, end, engine, sound — never a resize or gesture; `RestartReason`).
     NextSubtitle,
     /// `Page Up`: one screenful back in a focused text page (`text_caret::command_move` ->
     /// `ScreenUp`), else previous file (`step_pinned_file(-1)`).
@@ -1199,8 +1201,9 @@ unsafe fn take_the_band_and_give_it_back(hwnd: HWND, why: &str) {
         }
         return;
     }
-    // Pair band, not this window's: `place_the_pin_in_the_band` moves the host that holds the band
-    // and Windows carries the owned chrome with it (`pin_film_host::place_the_pin_in_the_band`).
+    // Pair band, not this window's: `place_the_pin_in_the_band` moves both the host that holds
+    // the band and the owned chrome, each placed and traced explicitly via
+    // `place_pair_in_band_atomic` (`pin_film_host::place_the_pin_in_the_band`).
     unsafe {
         pin_film_host::place_the_pin_in_the_band(hwnd, HWND_TOPMOST);
         pin_film_host::place_the_pin_in_the_band(hwnd, HWND_NOTOPMOST);
@@ -1900,10 +1903,12 @@ impl PinWindow for Win32PinWindow {
 
     fn hide_pin_bubble(&self) {
         // Hide the bubble and, when `!a_button_is_owed()`, the taskbar stand-in (`hide_minimized_pin`).
-        // Then destroy the stand-in: `hide_pin_taskbar` only calls `ShowWindow(SW_HIDE)`, leaving a
-        // hidden window with its Shell taskbar registration/button alive for a pin that is ending.
-        // `close_pin_taskbar` destroys it, stops the mirror and forgets the picture/toolbar; the next
-        // pin creates a fresh one (`pin_taskbar::pin_taskbar_window`).
+        // Then destroy the stand-in: `hide_pin_taskbar` stops the DWM mirror
+        // (`pin_taskbar_mirror::stop_pin_mirror`) and only hides the window
+        // (`ShowWindow(SW_HIDE)`), leaving a hidden window with its Shell taskbar
+        // registration/button alive for a pin that is ending. `close_pin_taskbar` destroys it,
+        // stops the mirror and forgets the picture/toolbar; the next pin creates a fresh one
+        // (`pin_taskbar::pin_taskbar_window`).
         hide_minimized_pin();
         // SAFETY: `close_pin_taskbar` destroys this app's own taskbar stand-in window
         // (`PIN_TASKBAR_HWND`) on its owner thread (the loop).
@@ -2866,9 +2871,11 @@ pub(super) fn the_band_is_nobodys(debt: Option<PinFrontOwed>, now: Instant) -> b
 ///
 /// GOTCHA: a listing that is one of the pair's own windows must answer `true`
 /// (`the_listing_a_take_up_was_pressed_in` names the pin when the foreground is empty or ours).
-/// The host stands above the chrome it owns, so walking from the host for the chrome would say
-/// the pair never came over its listing and chase every tick, each chase flipping the topmost
-/// band over the desktop.
+/// Windows keeps the owned chrome above the host it owns (`pin_film_host::own_the_pin_window`;
+/// `place_pair_in_band_atomic` puts the host directly behind the chrome), so the host-over-listing
+/// walk for a listing that is the chrome (`pin_stands_over(band_holder, hwnd)`) reads false;
+/// without the early `true` the pair would chase every tick, each chase flipping the topmost band
+/// over the desktop.
 pub(super) unsafe fn the_pair_stands_over(hwnd: HWND, window: HWND) -> bool {
     let band_holder = pin_film_host::the_pin_window_that_holds_the_band(hwnd);
     if window == hwnd || window == band_holder {
@@ -3178,7 +3185,7 @@ fn note_the_place(hwnd: HWND, what: &str) {
 ///
 /// Left alone: a collapsed pin (no band), an `Always On Top` pin (its band is the setting's), a
 /// window equal to the pin itself (a press on the pin is not a press in the listing), and a pin
-/// already behind `window` when it holds no band. `Move To Top` is not asked: that row governs
+/// already behind `window` when it holds no band. `Move to Top` is not asked: that row governs
 /// whether an update raises the pin, and a pin with it off still goes behind the press's window
 /// (see `a_pin_follows_the_listings_picks` for the press road's use of the same setting).
 ///
@@ -3198,7 +3205,7 @@ pub(super) unsafe fn lower_pinned_preview(hwnd: HWND, window: HWND) {
     // the listing the user is working in is what the setting must never mean. `Always On Top`
     // keeps its setting band (early return above); `PIN_FOLLOWING_BAND` is cleared below and the
     // tick gives the following band back on the press's own clock (`settle_the_following_band`).
-    // `Move To Top` is not asked here: the press road keeps a file press in a followed listing
+    // `Move to Top` is not asked here: the press road keeps a file press in a followed listing
     // from lowering (`PIN_FOLLOWS_THE_LISTING` in `src/app/seam.rs` is about `Update Preview`),
     // while a press that named no file or landed outside that listing lowers an ordinary pin
     // whatever the row says (see `a_pin_follows_the_listings_picks`).
@@ -3583,7 +3590,7 @@ fn where_the_band_goes_back(foreground: HWND, listing: HWND) -> HWND {
 /// all the same — a band left held would stay over every program until the tick's band repair
 /// (`src/ui/preview_window/event_loop.rs`).
 ///
-/// `Move To Top` is not asked: a held band is over every program whatever the setting says, and
+/// `Move to Top` is not asked: a held band is over every program whatever the setting says, and
 /// the setting being turned off is one more reason to release it. `Always On Top` pins keep
 /// their band (the setting's). Where the pin lands after release is `lower_pinned_preview`'s
 /// question.
@@ -3631,7 +3638,7 @@ unsafe fn give_the_band_back(hwnd: HWND, behind: HWND) {
 /// Whether the pin stands over `window` in the z-order right now: walking up via `GW_HWNDPREV`
 /// from `window` reaches `hwnd`. Used by the pick grace (`keep_pin_at_the_front`) and tests.
 ///
-/// CONTRACT: true when the pin is collapsed or `Move To Top` is off (nothing owed), and true for
+/// CONTRACT: true when the pin is collapsed or `Move to Top` is off (nothing owed), and true for
 /// an invalid `window` or `window == hwnd` (nothing to walk) — callers relying on false for a
 /// dead listing must check `IsWindow` themselves (see `keep_pin_at_the_front`).
 ///
@@ -4490,8 +4497,9 @@ pub(super) fn audio_facts_line_engaged() -> bool {
 /// `audio_preview::window_button_span` (leftmost/rightmost button plus the hand margin). The band
 /// alone spans the whole window width, so either axis alone accepts too much of the card.
 ///
-/// `(x, y)` are window-local, which for a sound card are card coordinates (no caption or
-/// transport). GOTCHA: a failed layout returns band 0 / span `(0, 0)`, disabling the buttons.
+/// `(x, y)` are window-local, which for a sound card are card-local coordinates (no caption or
+/// transport; a playlist band below the card is outside this test). GOTCHA: a failed layout
+/// returns band 0 / span `(0, 0)`, disabling the buttons.
 pub(super) fn pin_audio_window_buttons_at(pin: &PinnedPreview, x: i32, y: i32) -> bool {
     if y >= audio_preview::window_button_band(pin.dpi, pinned_audio_options(pin)) {
         return false;

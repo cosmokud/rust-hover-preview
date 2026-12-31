@@ -106,7 +106,8 @@ pub(super) fn refresh_pin_taskbar_title() {
 /// Show the stand-in in the form the pin asks for, or hide it when no button is owed.
 ///
 /// CONTRACT: `!a_button_is_owed()` -> `hide_pin_taskbar()` and return (no pin, bubble-collapsed
-/// or own-window pins owe no stand-in; `event_loop.rs::apply_pin_topmost_change` is a road that
+/// or own-window pins owe no stand-in;
+/// `src/ui/preview_window/event_loop.rs::apply_pin_topmost_change` is a road that
 /// cannot tell which collapse a pin had). Else ensures the window (`pin_taskbar_window`), writes the
 /// current title, then for a collapsed pin forces the app's own still
 /// (`the_buttons_still_is_the_apps_own(hwnd, true)`) and asks `minimized_form(hwnd)` through

@@ -192,8 +192,9 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
     };
 
     // Keep only the extraction for this file: a running pass for the outgoing film is marked
-    // dropped (killed within `subtitle_files::EXTRACTION_POLL_MS`), while a running extraction for
-    // this same file stays (a pin taken up over a hover's own extraction relies on it).
+    // dropped (killed within one extraction poll, private `EXTRACTION_POLL_MS` in
+    // `src/ui/preview_window/subtitle_files.rs`), while a running extraction for this same file
+    // stays (a pin taken up over a hover's own extraction relies on it).
     subtitle_files::keep_extraction_for(Some(&file.path));
 
     // How the standing media is replaced depends on whether an external player is started for
@@ -670,8 +671,10 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
             pin.path = path.clone();
             pin.info = info;
             // Publish the visible pin's path for cross-process readers
-            // (`seam::publish_the_pinned_path`); done here because a swap never passes through
-            // `take_up_pinned_window`.
+            // (`seam::publish_the_pinned_path`); done here because `install_pinned_media`
+            // mutates `pin.path` before the queued `PreviewMessage::Pin` take-up runs
+            // (`take_up_pinned_window_with_facts`, queued in
+            // `src/ui/preview_window/event_loop.rs`), so the publish must happen now.
             crate::app::seam::publish_the_pinned_path(Some(pin.path.as_path()));
         }
     }
@@ -1077,8 +1080,8 @@ pub(super) fn pin_media_load(
 /// screen.
 ///
 /// CONTRACT: reads `CURRENT_MEDIA` -> `text_state.options.font_scale_percent`; `None` when no
-/// text page is installed. `pin_media_load` passes it to `load_media` so a walk step or relayout
-/// box keeps the reader's size; `step_pinned_text_size` (Ctrl+wheel) steps it and
+/// text page is installed. `pin_media_load` passes it to `load_media` so a walk step or take-up
+/// keeps the reader's size; `step_pinned_text_size` (Ctrl+wheel) steps it and
 /// `redraw_pinned_page` overrides it from the tray's `Font Size` row (see `keep_text_place`).
 pub(super) fn reader_text_size() -> Option<u32> {
     CURRENT_MEDIA.lock().ok().and_then(|media| {

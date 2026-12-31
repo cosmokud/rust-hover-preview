@@ -15,7 +15,7 @@
 //! Deliberately NOT in here: pin geometry and press handling (`pin_geometry.rs`, `pin_input.rs`);
 //! the planner's in-flight walk, whose lock is held across a `Condvar::wait_timeout` (folding it
 //! in would put `PIN_STATE` on a wait path); the loop liveness clock, an atomic because the
-//! watchdog reads it from a thread that must not block on the loop's lock (`tick.rs::note_pin_alive`);
+//! watchdog reads it from a thread that must not block on the loop's lock (`src/ui/preview_window/tick.rs::note_pin_alive`);
 //! and what the Explorer hook asks each tick (`PIN_UP`, `PIN_RESUMED`, `PIN_HANDED_OFF`), published
 //! in `crate::app::seam` because a hook blocked behind a stopped preview thread stops answering
 //! Explorer.
@@ -53,7 +53,7 @@ pub(super) use window::{PinWindowCall, RecordedPinWindow};
 /// GOTCHA: posted, never sent — the watchdog must not wait on the loop it gave up on; the handler
 /// (`src/ui/preview_window/window_proc.rs`) calls `release_pin_capture` when the loop comes back,
 /// because a window that returns still holding capture leaves a desktop nothing can be clicked on
-/// (see `tick.rs::spawn_pin_watchdog`).
+/// (see `src/ui/preview_window/tick.rs::spawn_pin_watchdog`).
 pub(super) const WM_PIN_RELEASE_POINTER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 4;
 
 /// Which of the two ends is taking a pin down, and therefore what it may ask of the window.
@@ -88,8 +88,9 @@ impl PinExit {
 /// loop's own tick, and only the watchdog passes `Hung`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Reason {
-    /// Pin's own close: caption cross (`PinCommand::Close`), a close sent to the window, the pin
-    /// key's second press, or `Esc`. Answered by the loop, which owns the window, player and page.
+    /// Pin's own close: caption cross (`PinCommand::Close`), a close sent to a detached window
+    /// (`src/ui/preview_window/window_proc.rs::close_asked_of_the_window`), the pin key's second
+    /// press, or `Esc`. Answered by the loop, which owns the window, player and page.
     Closed,
     /// Asked from outside the loop: previews turned off, trigger key holding them back, pin gate
     /// closed, a repin ask, a hand-over road, or the machine resumed from sleep. The request is not
@@ -269,8 +270,8 @@ pub(super) fn pin_presses_at_take_up() -> u64 {
 /// process's block reads as a pin up to the hook's pin gates (`the_pin_is_up`), dropping every
 /// cold press for the rest of the run.
 /// ORDER: `PIN_UP_HERE.swap` first, and its old value is the transition source. Any transition
-/// calls `tick.rs::wake_pin_watchdog`; `false -> true` also resets the stall bound
-/// (`tick.rs::note_pin_alive`) and wakes the Explorer hook (`app::seam::wake_tray`). A swap into a
+/// calls `src/ui/preview_window/tick.rs::wake_pin_watchdog`; `false -> true` also resets the stall bound
+/// (`src/ui/preview_window/tick.rs::note_pin_alive`) and wakes the Explorer hook (`app::seam::wake_tray`). A swap into a
 /// standing pin (`true -> true`) wakes nothing.
 fn publish_pin_up(up: bool) {
     let was_up = PIN_UP_HERE.swap(up, Ordering::AcqRel);
@@ -385,7 +386,7 @@ pub(crate) fn take_pin_handed_off() -> bool {
 ///
 /// INVARIANT: state is written before it is published and before `install` returns — `PinState`
 /// first, then `PIN_PRESSES_AT_TAKE_UP`/`PIN_TAKE_UPS` (first take-up only), `PIN_INSTALLED`
-/// (every call) and `publish_pin_up(true)` — so a reader that sees `PIN_UP`/`pin_is_up` true can
+/// (every call) and `publish_pin_up(true)` — so a reader that sees `PIN_UP`/`pin_is_up_here` true can
 /// lock `PIN_STATE` and find the pin.
 /// CONTRACT for a swap over a standing pin (same window showing another file): `commands` carry
 /// over (`std::mem::take` from the old `Up` — presses on the same window's caption); `walk`
@@ -537,8 +538,9 @@ impl PinState {
     /// Put back commands a tick did not answer, ahead of the queue and in their original order.
     ///
     /// CONTRACT: each command goes to the front in reverse, so the batch keeps its order and stays
-    /// older than commands queued since; bounded to `PIN_COMMANDS_MAX` by dropping the oldest
-    /// (back) when full. No-op unless `PinState::Up`.
+    /// older than commands queued since; bounded to `PIN_COMMANDS_MAX` by dropping the newest
+    /// (back) when full (the queue is oldest-first: `ask_pin` pushes back and drops the front).
+    /// No-op unless `PinState::Up`.
     /// WHY: `src/ui/preview_window/pin_geometry.rs::pin_command_request` answers at most one
     /// non-caret command per tick and returns the rest, so two `Next` presses walk two files over
     /// two ticks.

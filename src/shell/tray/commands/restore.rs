@@ -23,7 +23,7 @@ use crate::app::seam::{send_preview, PreviewMessage};
 /// (the tray window can lose the foreground between the menu closing and the message landing)
 /// and `restore_the_pin_from_the_tray` answers it with the band instead.
 pub(in super::super) fn restore_pin_mode() {
-    // Safety: asks the desktop to allow a process of this run to take the foreground — the grant
+    // SAFETY: asks the desktop to allow a process of this run to take the foreground — the grant
     // the press that opened the menu earned; touches no memory.
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);

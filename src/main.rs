@@ -359,10 +359,11 @@ fn sync_startup_setting(trace: &mut StartupTrace) {
     }
 
     // Repair an existing startup entry that names another copy (portable copy, older install, moved
-    // folder): only touches an entry already present — never creates one when absent, and never
-    // removes one — by rewriting/re-enabling it to this copy when no task is present. Whether the
-    // app starts at all is `honour_the_configuration`'s answer above
-    // (`src/app/startup.rs::repair_startup_entry`).
+    // folder): only touches an entry already present — never creates one when absent — by rewriting/
+    // re-enabling it to this copy when no task is present; it removes the entry only when
+    // `elevated_start_wanted()` routes `enable_startup` to `enable_the_task`, which deletes the
+    // `Run` value and registers the task. Whether the app starts at all is
+    // `honour_the_configuration`'s answer above (`src/app/startup.rs::repair_startup_entry`).
     if app::startup::repair_startup_entry() {
         trace.step("startup entry repaired");
     }
@@ -454,9 +455,11 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     let wheel_handle = shell::wheel_input::spawn_wheel_watcher();
     trace.step("threads");
 
-    // End this viewer when the tray exits: watches the tray process handle and triggers the graceful
-    // stop (`RUNNING` false + viewer-exit wake) via `app::detach::watch_the_process`; the tray's job
-    // object (`KILL_ON_JOB_CLOSE`) is the fallback when job adoption failed.
+    // End this viewer when the tray exits: always installed, because the tray job's
+    // `KILL_ON_JOB_CLOSE` is best-effort (`src/app/engine_processes.rs::adopt` can refuse a viewer
+    // already in a non-nestable job) — when adoption fails the job kill never happens and this
+    // watcher is the only exit path. Watches the tray process handle and triggers the graceful stop
+    // (`RUNNING` false + viewer-exit wake) via `app::detach::watch_the_process`.
     app::detach::watch_the_process(tray);
 
     while RUNNING.load(Ordering::Acquire) && !app::seam::shutdown_requested() {

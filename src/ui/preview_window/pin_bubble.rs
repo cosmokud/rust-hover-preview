@@ -834,9 +834,10 @@ pub(super) fn the_pin_is_being_put_down() -> bool {
 /// `pin_film_host::keep_the_pins_picture_for_the_taskbar` (stills out of date + button holds the
 /// app's own bitmap; `take_the_pins_picture` no-ops on a down window).
 unsafe fn put_the_pins_window_in_the_taskbar() {
-    // Take the button's still before the pin leaves the screen, of the host itself: a picture of a
-    // window already off screen is nothing, and a host's film is composed over its rows rather
-    // than in them (`pin_film_host::keep_the_pins_picture_for_the_taskbar`).
+    // Take the button's still before the pin leaves the screen, of the film's thumbnail source
+    // window via `PrintWindow` (fallback: host, then in-memory media): a picture of a window
+    // already off screen is nothing, and a host's film is composed over its rows rather than in
+    // them (`pin_film_host::keep_the_pins_picture_for_the_taskbar`).
     if let Some(host) = pin_film_host::film_host() {
         unsafe { pin_film_host::keep_the_pins_picture_for_the_taskbar(host) };
     } else if pin_is_its_own_window() {
@@ -1323,8 +1324,11 @@ pub(super) fn grab_a_frame(
 /// Screen box of the pin's minimize button — the anchor `collapse_pin_to_at` centres the bubble on.
 ///
 /// Audio card (`pin_lifecycle.rs::pin_shows_an_audio_card`): the card's Minimize window button in
-/// its top margin (`audio_preview::control_box`); its hit box reaches the window's top edge, so the
-/// bubble lands in the top-right corner. Other pins: the caption's `CaptionButton::Minimize` box
+/// its top margin (`audio_preview::control_box`); its hit box reaches the window's top edge, but
+/// its centre lies in the right/top halves rather than the corner — the card packs buttons from
+/// the right as Close, Minimize, Detach, Always On Top
+/// (`src/text/audio_preview/page.rs::window_button_boxes`), so Close holds the corner. Other pins:
+/// the caption's `CaptionButton::Minimize` box
 /// from `pin_chrome::button_boxes` (strip height `pin.caption`), not the window corner — buttons are
 /// packed from the right as Close, Maximize, Minimize, so the corner is Close and a non-maximizable
 /// pin shifts Minimize right. Falls back to `pin.window_box()` when the caption is too narrow to
@@ -1389,7 +1393,7 @@ pub(super) enum PinRestore {
     /// Pin key pressed while the listing holds the keyboard: restore without taking focus; the
     /// held listing pick (`pin_bubble_pick` in `event_loop.rs`) is swapped in after the restore.
     Key,
-    /// `Pin Mode → Update Preview → Move To Top` update named a file: restore on it without touching
+    /// `Pin Mode → Update Preview → Move to Top` update named a file: restore on it without touching
     /// focus (the user is walking the listing); `bring_a_put_away_pin_back` asks the raise afterwards
     /// (`raise_pinned_preview`).
     Update,
@@ -2132,9 +2136,12 @@ pub(super) unsafe fn pin_bubble_window() -> Option<HWND> {
     .ok()?;
 
     PIN_BUBBLE_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    // A drop on the bubble asks the pin back on that file (`DroppedOn::put_away` in `pin_drop.rs`).
-    // GOTCHA: without `DragAcceptFiles` the Shell refuses drops with no cursor change and no
-    // `WM_DROPFILES`; the call is idempotent and runs on create and reuse paths.
+    // GOTCHA: the bubble asks for drops (`DragAcceptFiles`; idempotent, runs on create and reuse
+    // paths, and without it the Shell refuses drops with no cursor change and no `WM_DROPFILES`),
+    // but `pin_bubble_proc` has no `WM_DROPFILES` arm and `src/ui/preview_window/window_proc.rs`
+    // serves only `PREVIEW_CLASS`/`REAL_PIN_CLASS` while pinned: a drop on the collapsed bubble is
+    // armed only, the handler is missing (code gap; `DroppedOn::put_away` in `pin_drop.rs` expects
+    // one).
     super::pin_drop::take_files_dropped_on(hwnd);
     Some(hwnd)
 }

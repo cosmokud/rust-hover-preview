@@ -346,7 +346,8 @@ pub(crate) fn take_the_band_repaint() -> bool {
 /// `ANY_VIEWER_ARRIVING`), same pass and order as `publish_the_live_owners`; raises the band
 /// repaint debt when the list changed.
 /// WHY: `is_arriving_for` makes the preview loop republish a box on every tick while a viewer is
-/// arriving (`event_loop` -> `place_pinned_siblings`), so reveal uses the pin's current band.
+/// arriving (`src/ui/preview_window/event_loop.rs::place_pinned_siblings`), so reveal uses the
+/// pin's current band.
 fn publish_the_arriving_owners(owners: Vec<isize>) {
     let arriving = !owners.is_empty();
 
@@ -1388,8 +1389,9 @@ fn pin_always_on_top() -> bool {
 /// Whether a pinned viewer takes the caret on reveal and resume (`Preview Settings → Document →
 /// Pin Mode → Get Focused`; default `true`, `DEFAULT_PDF_AUTOFOCUS`).
 ///
-/// CONTRACT: read live only by `Host::take_the_caret` (called from `reveal` and `wake`); a row
-/// moved while a viewer stands applies at the next reveal/resume. Poisoned `CONFIG` -> `true`.
+/// CONTRACT: read live by `Host::take_the_caret` (called from `reveal` and `wake`) and by
+/// `src/ui/preview_window/pin_chrome_layout.rs::pin_ask_keyboard_back`; a row moved while a viewer
+/// stands applies at the next reveal/resume. Poisoned `CONFIG` -> `true`.
 pub(crate) fn pdf_autofocus() -> bool {
     crate::CONFIG
         .lock()
@@ -1426,7 +1428,7 @@ pub(crate) fn a_walk_between_documents_keeps_the_viewer(
 /// non-ranged (`ONLYOFFICE`) -> `engine_page_for` (its single conversion); LibreOffice's own list
 /// (`libre_formats::engine_page_kind == Some(PreviewType::Libre)`) -> `whole_page_for(LibreOffice)`;
 /// Calibre (`calibre_formats::is_engine_ebook`) -> `calibre_render::rendered_page` only when
-/// `pdf_preview::page_dimensions` parses it.
+/// `src/readers/pdf_preview.rs::page_dimensions` opens it through `Windows.Data.Pdf`.
 ///
 /// GOTCHA: the cache key includes the engine name, so another engine's artifact never opens as
 /// this engine's work (Microsoft Office reads only its own `-full` key). GOTCHA: a ranged engine's

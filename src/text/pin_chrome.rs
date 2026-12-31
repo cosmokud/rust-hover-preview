@@ -14,9 +14,8 @@
 //! `bubble` (tooltip panel, collapse bubble, failure mark), `menu` (right-click popup),
 //! `find_bar` (find card over a pinned page), `info_panel` (columns info panel layout/paint,
 //! single-line text lines, selection wash), `playlist` (band under a pinned sound's card),
-//! `page_marks` (caret and
-//! Read-only pill), `lucide` (Lucide path icons), `primitives` (palette, pixel ops, shapes, text
-//! measuring, DpiScale).
+//! `page_marks` (caret and Read-only pill), `lucide` (Lucide path icons), `primitives` (palette,
+//! pixel ops, shapes, text measuring, DpiScale).
 //!
 //! The `pub(crate) use` re-exports below are the crate-facing `pin_chrome::` surface; the
 //! `#[cfg(test)]` imports feed `tests.rs` and

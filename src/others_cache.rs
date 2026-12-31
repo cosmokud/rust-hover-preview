@@ -86,8 +86,10 @@ fn drop_one_from_each() -> usize {
         + crate::engines::imagemagick_render::drop_the_developed_picture().unwrap_or(0)
 }
 
-/// Empty every cache: parsed documents (also clears listing texts and syntax progress through
-/// `clear_documents`), archive listings, and the developed picture.
+/// Empty every cache: parsed documents (also clears listing texts and this thread's syntax
+/// progress through `clear_documents`), archive listings, and the developed picture.
+/// GOTCHA: `SYNTAX_PROGRESS` is thread-local (`src/text/text_preview/document.rs::SYNTAX_PROGRESS`),
+/// so only the calling thread's map is cleared.
 ///
 /// Called by the away timer (`crate::app::away_flush::flush_the_caches`) and on pin detach
 /// (`crate::ui::preview_window::pin_detach::detach_the_pinned_window`). Nothing on screen is

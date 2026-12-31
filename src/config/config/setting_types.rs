@@ -22,10 +22,13 @@ use super::defaults::{
 
 /// How a preview is sized: a display-room fit or a percentage.
 /// UNIT: percent; `sanitize_preview_scale_percent` maps `0` -> `100` and clamps `1..=1000`.
-/// GOTCHA: the basis depends on the kind, not the variant: bitmaps (pictures, video, animated)
-/// treat a percentage as own pixels (`src/ui/preview_window/preview_scale.rs::bitmap_at_display_scale`);
-/// pages, drawings, documents, fonts, audio and models treat it as display room (`fit_reduced`
-/// in the same file); `text_scale` treats it as the work-area measure ceiling.
+/// GOTCHA: the basis depends on the kind and its call site, not the variant.
+/// `src/ui/preview_window/preview_scale.rs::scale_of_kind` applies `Percent(n)` raw as own pixels
+/// for pictures/video/animated (`scales.picture`/`scales.video`) and routes only the `Document`
+/// workbook-raster fallback through `bitmap_at_display_scale`; pages, drawings, documents, fonts
+/// and models go through `fit_reduced` (display room). Sound cards take `audio_scale` as a
+/// work-area share in `src/ui/preview_window/dimensions.rs::audio_box_room`; `text_scale` is the
+/// work-area measure ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewScale {
     /// Fit the available display room.
@@ -1164,8 +1167,9 @@ pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 ///
 /// `Global`: any foreground window. `ExplorerOnly`: only while a supported listing is in front
 /// (`src/shell/window_classes.rs::the_foreground_is_explorer` -> `a_listing_is_previewed`:
-/// Explorer folder window, Common Item Dialog, Everything, Q-Dir, GPU-drawn managers, each gated
-/// by its own preview switch). `InFocusOnly` (default): a listing must also be followed
+/// Explorer folder window, desktop icon view, Common Item Dialog, Everything, Q-Dir, Arke,
+/// rustyfiles, other GPUI apps; Explorer folder and desktop have no switch, the rest are each
+/// gated by their own preview switch). `InFocusOnly` (default): a listing must also be followed
 /// (`pin_update_enabled`) and have a focused item in its file view — toolbar, navigation pane,
 /// address/search bar, title bar and an empty folder do not count
 /// (`app::seam::PIN_LISTING_ITEM_FOCUSED`) — in `Pin Mode Only` and `Both Mode` alike.
@@ -1216,8 +1220,11 @@ pub const DEFAULT_PIN_SHORTCUTS_MODE: PinShortcutsMode = PinShortcutsMode::InFoc
 
 /// Default `false`: legacy `Global Mode` mirror (tray `Pin Mode → Shortcuts → Global Mode`). On,
 /// the pin key closes a standing pin or restores a bubble from anywhere, in `Pin Mode Only` and
-/// `Both Mode` alike, subject to detached/always-on-top bounds (`pin_key_closes_the_pin`,
-/// `pin_key_restores_bubble`).
+/// `Both Mode` alike. Detached/always-on-top bounds apply only to the `shortcut_reach` half
+/// (`src/ui/preview_window/pin_lifecycle.rs::shortcut_reaches_the_pin`, the whole reach of
+/// `pin_key_closes_the_pin`); `pin_key_restores_bubble`'s `listing_reaches`
+/// (`mode != InFocusOnly && explorer_focused`) is true even for a detached window or an
+/// always-on-top pin with `Affect Always On Top` off.
 /// GOTCHA: `AppConfig::pin_shortcuts_mode_in_force` ORs this bool in, so a hand-edited `true`
 /// forces `Global` over `pin_shortcuts_mode` (`src/config/config/app_config.rs`).
 pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = false;
@@ -1250,11 +1257,12 @@ pub const DEFAULT_PIN_SHORTCUTS_PRIORITIZE: bool = false;
 /// (`src/formats/routing.rs::nav_category`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PinNavFileTypes {
-    /// Every file `kind_of` claims in the folder, whatever kind
-    /// (`src/formats/routing.rs::kind_of`).
+    /// Every file `kind_of_name` claims in the folder, whatever kind
+    /// (`src/formats/routing.rs::kind_of_name`: name-only `Asked::Name`, no video content probe;
+    /// `.ts`/`.mts` claimed as `Videos` by list membership).
     All,
-    /// Only files whose `NavCategory` equals the anchor's (images, video, audio, documents,
-    /// archives, text, fonts, design).
+    /// Only files whose `src/formats/routing.rs::nav_category` equals the anchor's (images, video,
+    /// audio, documents, archives, text, fonts, design).
     Category,
 }
 
@@ -1913,8 +1921,9 @@ pub const DEFAULT_PIN_MODE_VIDEO_SHUFFLE: bool = false;
 /// before a reshuffle (`pin_walk`). Tray: `Preview Settings → Audio → Pin Mode → Shuffle`.
 pub const DEFAULT_PIN_MODE_AUDIO_SHUFFLE: bool = false;
 /// Default `true`: a pinned sound's playlist band scrolls to the row the walk stepped onto
-/// (`Next`, `Previous`, end-of-file `Continue`); hand/listing picks do not move it. Off, band
-/// scroll stays where the hand left it (`src/ui/preview_window/pin_playlist.rs::the_camera_follows_a_seek`).
+/// (`Next`, `Previous`, end-of-file `Continue`); hand/listing picks do not move it. Off: no camera
+/// centring; the band still minimally scrolls the row into view (`keep_the_selection_in_sight`;
+/// `src/ui/preview_window/pin_playlist.rs::the_camera_follows_a_seek`).
 /// Tray: `Preview Settings → Audio → Pin Mode → Playlist → Camera Follows on Seek`.
 pub const DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS: bool = true;
 /// Default `false`: a sound taken up pinned leaves the playlist band as the previous pin left
