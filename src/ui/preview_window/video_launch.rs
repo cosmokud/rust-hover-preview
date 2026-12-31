@@ -1,47 +1,33 @@
-//! How a video is asked of FFmpeg's player, as arguments rather than as a process.
+//! How a video is asked of a player: launch arguments and the pure rules behind them.
 //!
-//! Everything here is a question with an answer that does not need a player to be running, which
-//! is what makes these the seam the six video faults were fixed at. Three of them are faults in
-//! *which arguments are passed* and no amount of window handling would have answered them:
+//! All decisions here need no running player, so the launch argv is testable.
 //!
-//! - The loop. `ffplay`'s own `-loop 0` and an input-side `-ss` cannot both be asked for. Measured
-//!   on FFmpeg 9.0.2: `-loop 0` alone wraps an eight-second clip from `0` back to `0`, while
-//!   `-loop 0 -ss 6` wraps it from `5.208` back to `5.208` — so the last two and a half seconds of
-//!   the film A-B for ever and the first six are never seen. The seek is what breaks the loop, not
-//!   where the seek is written: putting `-ss` after the input behaves the same way. So a player
-//!   begun at a second is not given a loop at all, and the rewind is this app's own (see
-//!   `loop_is_ours` and `rewind_due`).
+//! GOTCHA (loop): ffplay `-loop 0` and an input-side `-ss` cannot coexist. Measured FFmpeg 9.0.2:
+//! `-loop 0` alone wraps an 8 s clip 0 -> 0; `-loop 0 -ss 6` wraps 5.208 -> 5.208 (last ~2.5 s
+//! A-B forever, first 6 s never shown); `-ss` after the input behaves the same. A seeked player
+//! gets no loop; the rewind is the app's (`loop_is_ours`, `rewind_due`, `rewind_launch_seconds`).
 //!
-//! - Hardware acceleration, which is deliberately *not* among these arguments. `-hwaccel` names a
-//!   *device* rather than asking for a decoder, and ffplay brings up its Vulkan renderer the moment
-//!   the flag is present: measured here on FFmpeg 9.0.2, `dxva2`, `d3d11va`, `qsv` and `cuda` each
-//!   die of an access violation in the graphics driver with no picture at all, while the same
-//!   command without the flag plays the file through in software. So the switch is mpv's alone,
-//!   where the safe list and the software fallback are the player's own (see
-//!   `video_hw_accel_wanted`).
+//! GOTCHA (hw accel): `-hwaccel` names a device, not a decoder, and ffplay brings up its Vulkan
+//! renderer as soon as the flag is present. Measured FFmpeg 9.0.2: `dxva2`, `d3d11va`, `qsv` and
+//! `cuda` each die of a graphics-driver access violation with no picture; the same command without
+//! the flag plays in software. So the switch is mpv's alone (`video_hw.rs::video_hw_accel_wanted`).
 //!
-//! - Subtitles. `-sst` is inert on this build: the subtitle stream is demuxed, no subtitle filter
-//!   is put in the graph, and nothing is drawn. The route that works is `-vf subtitles=<file>`, which
-//!   initialises libass — and which has three sharp edges, all measured rather than assumed. The
-//!   filter's own argument is colon-separated, so a Windows drive letter is read as an option
-//!   (`subtitles=D:/x.srt` fails with `Unable to parse "original_size" option value`) and has to be
-//!   escaped inside a quoted value. And an input-side `-ss` makes the filter draw *nothing at
-//!   all*: measured on a clip with a cue over 0.5s–3.0s, `-ss 2.0` before the input leaves the frame
-//!   byte-identical to the same frame without the filter, while the same `-ss` after the input
-//!   changes it. The third is the file it is pointed at: the filter draws text subtitles and refuses
-//!   everything else, and a file it refuses — or one that is not there — is a filtergraph that fails
-//!   to build, which takes the player down with it rather than falling back to no subtitles (see
-//!   `subtitle_filter`, and `subtitle_files` for what it is therefore named).
+//! GOTCHA (subtitles): `-sst` is inert on this build (stream demuxed, no filter in graph, nothing
+//! drawn). The working route is `-vf subtitles=<file>` (libass), with three measured edges: the
+//! filter's argument is colon-separated, so a drive letter reads as an option
+//! (`subtitles=D:/x.srt` fails `Unable to parse "original_size" option value`) and the path must be
+//! escaped and single-quoted; an input-side `-ss` makes the filter draw nothing (cue 0.5s-3.0s:
+//! `-ss 2.0` before the input leaves the frame byte-identical to no filter, after the input it
+//! changes it); only text subtitles draw, and a refused or missing file fails filtergraph
+//! construction and takes the player down instead of falling back to no subtitles
+//! (`subtitle_filter`; `subtitle_files.rs` for what is named).
 //!
-//! **And the filter is measured here to be nearly free, which is worth saying because it is the
-//! obvious suspect for a slow start.** Timed on this machine at first window: a 1080p MKV with an
-//! external sidecar came up in 303ms against 300ms for the same file with no filter at all, and a
-//! 2160p HEVC MKV with its own embedded track came up in 346ms against 342ms — noise, at both sizes,
-//! and the same for the bare spelling as for the `filename=` one, which are byte-identical frames.
-//! Subtitles are a per-frame cost, not a per-start one.
+//! Measured: the filter is nearly free at start — 1080p MKV + external sidecar 303 ms vs 300 ms
+//! without, 2160p HEVC + embedded track 346 ms vs 342 ms; bare and `filename=` spellings give
+//! byte-identical frames. Subtitles are a per-frame cost, not a per-start one.
 //!
-//! - The loop's rewind. FFmpeg's player has no key that goes to the beginning of a file, so a loop
-//!   this app gives cannot be given by posting one (see `rewind_due`).
+//! GOTCHA (rewind): ffplay has no key to the start of a file, so the app's loop cannot be a posted
+//! key (`rewind_due`, `rewind_launch_seconds`).
 
 use super::media_types::DerivedSubtitles;
 use super::subtitles_wanted;
@@ -51,25 +37,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-/// The one binding an mpv video is given, which is the key this app already pauses a film with.
+/// The one mpv binding written to `--input-conf`: `p cycle pause`.
 ///
-/// It is needed at all because of what mpv has *baked in*: `MBTN_LEFT_DBL` cycles fullscreen and
-/// the wheel moves the volume, and a hover overlay must have neither — while `p cycle pause` does
-/// have to be there, because the pin pauses an external player by posting that key (see
-/// `video_key_pause`). `--input-conf` alone does not remove the built-ins, so the file is paired
-/// with `--no-input-default-bindings` and the pair is dropped together where the file cannot be
-/// written: a player with a live mouse beats a player that cannot be paused.
+/// WHY: mpv's built-in bindings (`MBTN_LEFT_DBL` fullscreen, wheel volume) must not be live on a
+/// hover overlay, and `--input-conf` alone does not remove them — hence the pair with
+/// `--no-input-default-bindings`. Both flags are dropped together when the file cannot be written
+/// (`mpv_args`): a player with a live mouse beats one that cannot be paused. `p` is the key the
+/// pin posts to pause any player (`XREF: ffplay_window.rs::video_key_pause`, `VIDEO_PAUSE_KEY`).
 pub(super) const MPV_PAUSE_BINDING: &str = "p cycle pause\n";
 
-/// The binding file written for a run of the app, if it could be written, and nothing where it
-/// could not.
+/// `--input-conf` path (`MPV_INPUT_CONF_NAME` under `document_cache::temp_folder()`), cached for
+/// the run by `OnceLock`, or `None` if the write failed (then `mpv_args` drops both input flags).
 ///
-/// It is written once per run rather than once per launch — it is one line and nothing about it
-/// changes — and it goes where the app puts every file it derives, under the temp folder
-/// (`subtitle_files`' own two files are `general`, and the pages are `document`), which is the
-/// folder a run's leftovers are cleared from at the next start (see
-/// `document_cache::discard_leftovers`). A file left behind by a run that was killed is therefore
-/// not read by the next one: both flags are dropped with this answer, so a stale file is not used.
+/// GOTCHA: a loose file directly under `temp_folder()`, so `document_cache::discard_leftovers`
+/// (startup housekeeping thread, racing `run_preview_window`) sweeps it; cache subfolders
+/// (`general` for `subtitle_files.rs`, `document` for pages) are untouched. A killed run's leftover
+/// is overwritten on this run's first launch, or the write fails and the answer is `None`, so stale
+/// content is never read.
 static MPV_INPUT_CONF: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 pub(super) fn mpv_input_conf() -> Option<&'static Path> {
@@ -81,50 +65,48 @@ pub(super) fn mpv_input_conf() -> Option<&'static Path> {
         .as_deref()
 }
 
-/// The name the binding file is written under.
+/// Name of the binding file written under `document_cache::temp_folder()`.
 const MPV_INPUT_CONF_NAME: &str = "mpv-input.conf";
 
-/// Write the one binding out, answering whether it landed.
+/// Write `MPV_PAUSE_BINDING` to `file`; `true` iff the write landed.
 ///
-/// A write that cannot be made is not a failure worth announcing and not one worth stopping for:
-/// what it costs is the pair of input flags, and what stands instead is mpv's own bindings with a
-/// pause key that still works (see `MPV_PAUSE_BINDING`).
+/// CONTRACT: a failed write is not announced or fatal — it costs only the pair of input flags
+/// (`mpv_args` gets `input_conf: None`; mpv's own bindings stand, see `MPV_PAUSE_BINDING`).
 fn write_input_conf(file: &Path) -> bool {
     std::fs::write(file, MPV_PAUSE_BINDING).is_ok()
 }
 
-/// Whether a launch at `volume` on `engine` is given no audio at all rather than a level of zero,
-/// which is mpv's `--aid=no` and nothing else — no track at all, so the decoder is saved the whole
-/// soundtrack.
+/// Whether a launch at `volume` on `engine` gets no audio track at all rather than a zero level:
+/// `true` only for `Engine::Mpv` at `volume == 0` (`--aid=no`; decoder skips the whole soundtrack).
+/// UNIT: `volume` percent 0..=100.
 ///
-/// **FFmpeg's player is never begun without its track**: its level is applied to the session Windows
-/// gives the player (see `audio_session::ask_the_mixer`), so a level of zero is a session at zero and
-/// not a film with nothing to hear.
+/// CONTRACT: FFmpeg's player is never begun without its track — its level is applied to the
+/// Windows mixer session (`audio_session.rs::ask_the_mixer`), so level 0 is a session at 0.
 pub(super) fn launched_without_audio(engine: Engine, volume: u32) -> bool {
     engine == Engine::Mpv && volume == 0
 }
 
-/// The same rule for the route that has only the one player, mpv: `--aid=no` at a level of zero.
+/// `launched_without_audio(Engine::Mpv, volume)`: mpv's no-track rule (`--aid=no` at level 0).
 ///
-/// It is asked by the pipe's own writes and by the resident's serves, which are mpv's every one of
-/// them, and by the engine's read-back (see `mpv_ipc::set_volume`, `mpv_resident` and
-/// `playback_trace::EngineAnswers::verdict`).
+/// XREF callers: `video_playback.rs::start_mpv_video_playback` (stored as `audio_off` via
+/// `mpv_ipc.rs::remember_pipe`), `mpv_resident.rs` (begun/serve),
+/// `playback_trace.rs::EngineAnswers::verdict`.
 pub(super) fn mpv_launched_without_audio(volume: u32) -> bool {
     launched_without_audio(Engine::Mpv, volume)
 }
 
-/// Which of the two players a launch begins: the fact a line about a launch names first, and the
-/// one thing that makes the two spellings of a film's sound one decision (see `AudioForm`).
+/// Which player a launch begins: named first on a launch/trace line and the key `AudioForm` uses
+/// to spell a film's sound per engine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Engine {
-    /// mpv, the player this app can talk to while it runs (see `mpv_ipc`).
+    /// mpv: controllable while it runs over its named IPC pipe (`mpv_ipc.rs`).
     Mpv,
-    /// FFmpeg's `ffplay`, the player nothing can be told once it is going.
+    /// FFmpeg's `ffplay`: no IPC; only posted window keys (`ffplay_window.rs::video_key_pause`).
     Ffplay,
 }
 
 impl Engine {
-    /// The word a line about a launch names the engine by.
+    /// Engine name as written in trace lines (`"mpv"` / `"ffplay"`).
     pub(super) fn word(self) -> &'static str {
         match self {
             Self::Mpv => "mpv",
@@ -133,28 +115,29 @@ impl Engine {
     }
 }
 
-/// The sound a launch gives its film: one decision, spelled the way each player spells it.
+/// The sound a launch gives its film: one decision, spelled per engine.
 ///
-/// **A film at a level of nothing on mpv is given no track at all** rather than a level of nothing,
-/// which is `--aid=no` — the decoder is saved the whole soundtrack, and `aid` is what a later level is
-/// asked back through (see `launched_without_audio` and `mpv_ipc::set_volume`). FFmpeg's player keeps
-/// its track at every level and is turned down at the mixer (see `AudioForm::ffplay_filter`).
+/// Level 0 on mpv is `NoTrack` (`--aid=no`; decoder skips the soundtrack; a later level > 0 asks
+/// `aid` back to `auto` via `mpv_ipc.rs::set_volume` -> `ask_for_a_track`). FFmpeg's player keeps
+/// its track at every level; its level is the mixer's (`audio_session.rs::ask_the_mixer`).
 ///
-/// It is one value that both launches are built from, so that the two cannot disagree about what a
-/// level of nothing means — and so that the line a traced launch writes cannot say one thing while
-/// the player was handed another (see `playback_trace`). Which of the two *did* happen is the
-/// engine's own answer, and it is read separately for exactly that reason.
+/// INVARIANT: both launch routes and the trace line are built from this one value, so they cannot
+/// disagree on what level 0 means; what the player actually did is read separately from
+/// `playback_trace.rs::EngineAnswers::verdict`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum AudioForm {
-    /// No audio track is selected at all: `--aid=no` on mpv, `-an` on FFmpeg's player.
+    /// No audio track selected: `--aid=no` on mpv; `word(Ffplay)` spells `-an`.
+    /// GOTCHA: `AudioForm::of` yields this only for `Engine::Mpv` at level 0, so the ffplay arms
+    /// (`word`, the `-an` branch in `video_playback.rs`) are defensive and unreachable via `of`.
     NoTrack,
-    /// The level the film plays at, 0–100, and the gain the file's own loudness was measured to.
+    /// Playing at `level` (UNIT: percent 0..=100) with measured loudness `gain` (linear volume
+    /// factor; `None` = unmeasured, no filter).
     Level { level: u32, gain: Option<f64> },
 }
 
 impl AudioForm {
-    /// The form a launch at `volume` with `gain` in hand takes on `engine` — the whole of the rule,
-    /// which both routes' arguments and the trace's own line are read from.
+    /// The rule: `NoTrack` iff `launched_without_audio(engine, volume)`, else `Level` with
+    /// `volume`/`gain` unchanged.
     pub(super) fn of(engine: Engine, volume: u32, gain: Option<f64>) -> Self {
         if launched_without_audio(engine, volume) {
             Self::NoTrack
@@ -166,17 +149,16 @@ impl AudioForm {
         }
     }
 
-    /// This form in the words a traced launch writes: the flag the player is actually given, or the
-    /// level and the gain it is given instead — the two facts a silent film is read against.
+    /// Trace/guard word for this form on `engine`: `aid=no` / `-an`, or `volume=<level>` /
+    /// `mixer=<level>` plus `gain=<f64:.4>` or `gain=none`.
     pub(super) fn word(self, engine: Engine) -> String {
         match self {
             Self::NoTrack => match engine {
                 Engine::Mpv => "aid=no".to_string(),
                 Engine::Ffplay => "-an".to_string(),
             },
-            // mpv takes the level as its own percent; FFmpeg's player takes none in its arguments
-            // and is turned down at the mixer, so its line names the mixer instead (see
-            // `audio_session::ask_the_mixer`).
+            // mpv takes the level as its own percent; ffplay takes none in argv and is turned
+            // down at the mixer, so its word names `mixer=` (`audio_session.rs::ask_the_mixer`).
             Self::Level { level, gain } => {
                 let level = match engine {
                     Engine::Mpv => format!("volume={level}"),
@@ -190,9 +172,9 @@ impl AudioForm {
         }
     }
 
-    /// The filter FFmpeg's player is given for this form, and nothing where it is given none: **the
-    /// measured gain and never the app's level**, which is the mixer's (see `audio_session`). A file
-    /// nothing has measured is played as the file holds it.
+    /// The `-af` filter for FFmpeg's player, or `None`: only the measured `gain`
+    /// (`volume=<gain:.4>`), never the app's level (the mixer's job,
+    /// `audio_session.rs::ask_the_mixer`). `NoTrack` or unmeasured `gain` -> `None`.
     pub(super) fn ffplay_filter(self) -> Option<String> {
         match self {
             Self::NoTrack => None,
@@ -201,32 +183,22 @@ impl AudioForm {
     }
 }
 
-/// The arguments an mpv video is begun with, which is the command line the spec settles on. A video
-/// output is named, which it was not for years — why is on the flag itself (see below).
+/// Argument vector for an mpv launch; callers append focus/resident extras afterwards.
 ///
-/// **No `--focus-on*` is among them**, which is not an omission: this list is the launch every road
-/// gets, and a `--focus-on` is a hard start failure on a build old enough not to have it. What a
-/// *hover* is told about the foreground is asked of the installed build once and appended after this
-/// list, where nothing of a pin's launch can see it (see `hover_focus_switch` and
-/// `the_focus_on_support`).
+/// No `--focus-on*` flag here: an option an older mpv cannot parse fails the launch. Launches that
+/// must not activate append `hover_focus_switch(the_focus_on_support())` after this list
+/// (`video_playback.rs::start_mpv_video_playback` when `must_not_activate`; `mpv_resident.rs`).
 ///
-/// The switches are passed in rather than read here, because reading one at a hover's beginning
-/// reads it for the *next* hover: a film already playing was launched with the answer that stood
-/// then and is kept playing with it (see `video_hw_accel_wanted`).
+/// Switches are arguments, not read here: the caller reads config/env once at launch and tests pin
+/// the argv (`video_hw.rs::video_hw_accel_wanted`, `video_probe.rs::subtitles_wanted`).
 ///
-/// **A muted film on mpv is given no audio rather than a level of zero**, which saves the decoder the
-/// whole soundtrack — FFmpeg's player is the other way round, keeping its track and being turned down
-/// at the mixer (see `AudioForm`); and **a film with no measured gain is given
-/// no filter at all**, because none has measured one yet and what measures it is a read on a
-/// thread of its own (see `spawn_gain_scan`). What that first half leaves for a later hand is
-/// `mpv_launched_without_audio`, which the launch records beside the pipe as well (see
-/// `mpv_ipc::set_volume`).
+/// Sound: mpv level 0 is `NoTrack` (`--aid=no`; `AudioForm`); ffplay keeps its track and is turned
+/// down at the mixer. Unmeasured gain (`None`) emits no `--af`; the measurement runs on its own
+/// thread (`audio_engine.rs::spawn_gain_scan`). The no-audio choice is recorded beside the pipe
+/// (`mpv_launched_without_audio`, `mpv_ipc.rs::remember_pipe`).
 ///
-/// **`traced` is the one thing the playback trace adds to a launch**, and it is passed in rather
-/// than read here for the reason every other switch is: an ordinary launch builds exactly the
-/// command line this app had before there was a trace — no `--terminal`, no `--msg-level` — and a
-/// run that asks for the trace gets the two flags that make the player's own log readable (see
-/// `playback_trace::asked`).
+/// Trace: `traced` adds exactly `--terminal=yes` + `--msg-level=all=warn,ao=v,audio=v`; an untraced
+/// launch is byte-for-byte the pre-trace argv (`playback_trace.rs::asked`).
 #[allow(clippy::too_many_arguments)] // Each one is a fact about the launch, and a struct of them would be a type for one call.
 pub(super) fn mpv_args(
     path: &Path,
@@ -247,41 +219,30 @@ pub(super) fn mpv_args(
     traced: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
-        // Read before the configuration and before any file the user has: the app's own command
-        // line is the whole of what an mpv video is launched with, so a user's `mpv.conf` cannot
-        // turn on an OSC or a mouse binding for a preview that is meant to have neither.
+        // Positional film path first, then `--no-config`: a user `mpv.conf` cannot enable OSC or
+        // mouse bindings; the flags below are the whole launch policy.
         path.to_string_lossy().into_owned(),
         "--no-config".to_string(),
     ];
 
-    // **The two flags that make the player's own log readable, and only where a trace asks for
-    // them.** `--terminal=yes` asks mpv to write its log lines whether or not it has a console to
-    // write them on, and on Windows that is the standard *output*: measured on mpv 0.41 with both
-    // streams redirected, a missing file printed `[file] Cannot open file '…': Invalid argument`
-    // into the standard output (134 bytes) and nothing into the standard error (0 bytes), with
-    // `--terminal=yes` and with the default alike — which is why the pipe a traced launch drains is
-    // the standard output (see `player_logs`). `all=warn` is the level every module's lines are
-    // written at and the ceiling on how many of them a player produces: `info` is a line per track,
-    // per filter and per device, and most of it is about nothing that went wrong.
+    // Traced launches only: `--terminal=yes` makes mpv log without a console, and on Windows the
+    // log goes to stdout (measured mpv 0.41: missing file -> 134 bytes stdout, 0 bytes stderr, with
+    // or without the flag) — the drained pipe is stdout (`player_logs.rs::drain_a_player_log`).
+    // `all=warn` caps module verbosity (`info` is a line per track/filter/device).
     //
-    // **Two modules are widened past that ceiling, and they are the two that name a device.** mpv
-    // reports an audio output that will not initialise, that retries, that falls back to `null` or
-    // that is invalidated at `ao` and `audio` verbosity and nowhere else — `all=warn` above those
-    // two modules is a launch that plays silently with nothing at all in the log, which is what three
-    // captured traced runs of this fault left behind: the answers, and no reason. `v` is the level
-    // they are raised to, so the driver's own HRESULT is in the drained stream beside the read-back
-    // that gave up on it (see `playback_trace` and `audio_guard`).
+    // GOTCHA: `ao` and `audio` are raised to `v` because a refused/retried/`null`/invalidated audio
+    // output is reported only there — `all=warn` leaves a silent launch with no reason in the log
+    // (three captured traces). `v` puts the driver HRESULT next to the read-back that gave up
+    // (`playback_trace.rs`, `audio_guard.rs`).
     //
-    // An ordinary launch is given neither flag, which is the command line this app had before there
-    // was a trace — the widening is the trace's alone, and its argv is byte for byte what it was.
+    // Untraced launch gets neither flag: argv stays byte-identical to the pre-trace line.
     if traced {
         args.push("--terminal=yes".to_string());
         args.push("--msg-level=all=warn,ao=v,audio=v".to_string());
     }
 
-    // The mouse: mpv's own bindings are what a hover overlay must not have, and they survive
-    // `--input-conf` on their own — see `MPV_PAUSE_BINDING`, which is where both flags are
-    // explained and where they are dropped together.
+    // ORDER: `--no-input-default-bindings` and `--input-conf` are emitted together or not at all
+    // (`MPV_PAUSE_BINDING`: built-ins must go, `p` must stay).
     if let Some(input_conf) = input_conf {
         args.push("--no-input-default-bindings".to_string());
         args.push(format!("--input-conf={}", input_conf.to_string_lossy()));
@@ -289,72 +250,41 @@ pub(super) fn mpv_args(
 
     args.push("--no-osc".to_string());
     args.push("--no-border".to_string());
-    // **And its window is not mpv's to drag, whatever happens to be over it.** mpv moves its own
-    // window with the left button by default, and this app carries the pin — so a press that ever
-    // reached mpv's window is a film dragged out of the hand and put back by the tick, the magnet
-    // the film's own borders were reported as. The pin's window is the drag handle for every film
-    // this app shows (see `pinned_press`), and it takes the press there because its band is the
-    // pin's own pixel — which is a fact about where the two windows stand. This refusal is not.
+    // `--window-dragging=no`: mpv's default left-button window drag must never fight the pin's
+    // drag handle (`pin_input.rs::press_the_pin`), or the tick snaps the film back ("magnet"
+    // borders). The pin band's hit-test fact is separate; this refusal is unconditional.
     args.push("--window-dragging=no".to_string());
-    // **And mpv holds its own window above everything from the frame it is born on**, which is the
-    // half of the raise this app cannot answer for: the film it draws under a pin is *seen* through
-    // the pin's own band rather than being a window of this app's, and a window left in the
-    // ordinary band is covered by Explorer the moment the user clicks into it — while the band goes
-    // on taking the press (see `player_order`). The app's own raise is the other half, and it is
-    // asked for on every tick and on every monitor pass (see `place_player_window`): what makes
-    // the two halves two rather than one is that this side holds the window up before this app has
-    // ever found its handle, which is what the first frames of a pinned film are drawn under.
+    // `--ontop` when the launch wants a topmost band: mpv holds its window above others from its
+    // first frame, before this app has found the handle; the app's half is the periodic raise
+    // (`video_playback.rs::player_order`, `place_player_window`). Without the flag the film is
+    // covered by Explorer on click while the pin band keeps taking presses.
     //
-    // **The order the player is held up in, where it is to hold one.** A top-level film is a
-    // window of the desktop's that has to stay over whatever the pin stands in front of; a film
-    // the pin shows through a DWM thumbnail is one that has to stay *behind* the window it is
-    // seen in, so its launch asks for no band at all (see `pin_film_thumbnail`).
+    // Host/thumbnail road passes `ontop=false`: the player window is shown behind/through a DWM
+    // thumbnail (`pin_film_thumbnail.rs`).
     if ontop {
         args.push("--ontop".to_string());
     }
-    // The size and the position, always both, and always written `+x+y` whether x and y are
-    // negative or not: a box on a monitor left of or above the primary one has a negative
-    // coordinate, and `+-2160` is how that coordinate is spelled for a geometry whose offsets
-    // are introduced by a sign — a bare `-2160` is a distance from the far edge instead, so the
-    // film would be put somewhere other than the box. Measured on mpv 0.41.0, on a primary
-    // display 3440x1440 with a second one at (3440,-2160), preview box (3540,-2060):
-    // `+3540+-2060` puts the window on the second display, and the size alone centres it on the
-    // primary at (1520,570).
+    // `--geometry=<w>x<h>+x+y`, explicit `+` signs even for negatives: mpv reads `+-2160` as a
+    // coordinate, a bare `-2160` as an offset from the far edge. Measured mpv 0.41.0, primary
+    // 3440x1440 + second display at (3440,-2160): `+3540+-2060` lands on the second display; size
+    // alone centres on the primary at (1520,570).
     args.push(format!("--geometry={width}x{height}+{x}+{y}"));
-    // **`--vo=gpu-next` is being measured here, not chosen.** It is libplacebo's renderer rather than
-    // `vo=gpu`'s, with its own swapchain and its own present path, and what it is being tried for is
-    // the two things the bitblt swapchain below has not settled: a band that goes black while a grown
-    // host waits for the player to redraw its child at the new size, and a picture that judders inside
-    // a box that is otherwise standing still. `--gpu-api=d3d11` and `--d3d11-flip=no` apply to it as
-    // they did to `vo=gpu`. One flag, reverted by deleting it; what
-    // a run of it wants looked at is the resize, the colours and the scale against `vo=gpu`, HDR files,
-    // and `--hwdec=auto`.
+    // `--vo=gpu-next` (libplacebo renderer) is being measured, not permanently chosen: tried for
+    // black band / redraw and judder symptoms; `--gpu-api=d3d11` and `--d3d11-flip=*` apply to it
+    // as to `vo=gpu`. Revert by deleting; A/B looks at resize, colour, scale, HDR files and
+    // `--hwdec=auto`.
     args.push("--vo=gpu-next".to_string());
     args.push("--gpu-api=d3d11".to_string());
-    // **And the swapchain is the bitblt model rather than the flip one**: a flip-model swapchain
-    // re-derives its buffers for a new size — a `ResizeBuffers` and a drain of the present queue,
-    // at a cost proportional to the buffer's size — and a pin is resized on every pointer move, so
-    // that re-derivation is a hitch on every step in a child window this app does not own (see
-    // `pin_film_host`). The bitblt model presents by copying at the window's current size and has
-    // no such queue to drain, which is the classic cure for resize shimmer in an embedded child
-    // window. What it gives up is the independent flip the compositor hands straight to the
-    // display: a film here costs a copy per frame and can sit a step behind a moving pin.
+    // `--d3d11-flip`: default `no` (bitblt). `flip=true` asks for the flip model only on the
+    // thumbnail road via the `RHP_THUMBNAIL_FLIP=1` knob (`the_thumbnail_swapchain_flip`,
+    // `video_playback.rs::start_mpv_video_playback`): the compositor scales a flip buffer to the
+    // client area by construction instead of relying on mpv catching `WM_SIZE`; a bitblt buffer a
+    // size behind presents 1:1 (cropped or small in black, `pin_film_thumbnail.rs`). No conflict
+    // with `--gpu-api=d3d11`, `--vo=gpu-next` or `--hwdec=auto` d3d11va interop.
     //
-    // **Except on the thumbnail road, where `flip` asks for the other model as an experiment.**
-    // There the player makes a top-level window of its own and the pin shows it through a DWM
-    // thumbnail, and a flip-model swapchain has a property the bitblt one does not: the compositor
-    // scales the buffer to the window's client area, so the picture fills the window *by
-    // construction* rather than because mpv caught a `WM_SIZE` and resized its buffer. With the
-    // bitblt model a buffer that is a size behind the window is presented 1:1 — cropped where it is
-    // larger, a small picture in black where it is smaller (see `pin_film_thumbnail`). It is asked
-    // for by the knob and never by default. No other flag conflicts: `--gpu-api=d3d11` is the
-    // context the flag names,
-    // `--vo=gpu-next` presents through the same DXGI swapchain, and `--hwdec=auto`'s d3d11va
-    // interop is what a flip model is designed for.
-    //
-    // **And never on a window made invisible either**: a layered window cannot have a flip-model
-    // swapchain, so `flip` is `false` there by the caller's own decision and the launch says the knob
-    // was overruled rather than dropping it (see `the_thumbnail_swapchain_flip`).
+    // GOTCHA: an invisible (layered) source cannot have a flip-model swapchain, so the caller
+    // passes `flip=false` and traces the knob as read-and-overruled.
+    // GOTCHA: the resident always passes `flip=false` (`mpv_resident.rs`).
     args.push(
         if flip {
             "--d3d11-flip=yes"
@@ -364,20 +294,17 @@ pub(super) fn mpv_args(
         .to_string(),
     );
 
-    // mpv decodes on the card by its own safe list with its own software fallback, so the switch
-    // is the whole of the answer here: there is no device for this side to measure and none to
-    // name (see `video_hw_accel_wanted`, which is mpv's switch alone).
+    // `--hwdec=auto` / `no`: mpv's own safe list + software fallback; no device is measured or
+    // named here (`video_hw.rs::video_hw_accel_wanted` is mpv's switch alone).
     args.push(if hw_accel {
         "--hwdec=auto".to_string()
     } else {
         "--hwdec=no".to_string()
     });
 
-    // Subtitles are mpv's own to find and choose — its own tracks and the sidecars beside the
-    // film — so the `Subtitles` switch is answered by turning them off rather than by naming a
-    // track: with it off the film must show none, or the tray row is a lie for every user who has
-    // mpv. `--sub-auto=no` is what stops mpv loading the sidecars as tracks at all, and `--sid=no`
-    // is what stops it selecting one of the film's own.
+    // Subtitles on: `--sub-auto=fuzzy` (mpv's sidecar discovery, explicit) and mpv picks tracks.
+    // Off: `--sid=no` (select none of the film's own) + `--sub-auto=no` (load no sidecars) — the
+    // tray row must not lie for mpv users.
     if subtitles {
         args.push("--sub-auto=fuzzy".to_string());
     } else {
@@ -385,133 +312,111 @@ pub(super) fn mpv_args(
         args.push("--sub-auto=no".to_string());
     }
 
-    // The film stops on its last frame rather than exiting, which is what the app's own loop is
-    // for: nothing this app can observe would say a pass had ended otherwise, so the tick that
-    // measures the film off its own clock is what begins it again (see `video_loop_tick`).
+    // `--keep-open=yes`: stop on the last frame instead of exiting — the app's loop clock watches
+    // it and begins the next pass (`video_hw.rs::video_loop_tick`); an exited player would end
+    // the pass unobserved.
     args.push("--keep-open=yes".to_string());
 
-    // **And it *stops* there rather than pausing there.** mpv's default end of file sets `pause`,
-    // which makes the press that plays a finished film again a seek *and* an unpause: the seek is
-    // answered against a player that is paused, and the picture blinks out for the moment the
-    // restart takes before the film is playing again. That is the one visible difference between
-    // that press and the loop's wrap, which seeks a film that is playing (see
-    // `toggle_pinned_playback` and `video_loop_tick`). A film that is stopped and not paused is
-    // resumed by the seek alone — mpv's own answer for this option — and the end of a pass is read
-    // off this app's clock either way, so nothing here wants the player paused (see `pass_ended`).
+    // `--keep-open-pause=no`: stop at EOF without setting `pause`. With mpv's default (`pause`
+    // set), replaying a finished film is a seek + unpause against a paused player and the picture
+    // blinks out; a stopped player resumes from the seek alone, matching the loop wrap
+    // (`pin_playback.rs::toggle_pinned_playback`, `video_hw.rs::video_loop_tick`). Pass end is
+    // read off the app clock either way (`video_retire.rs::pass_ended`).
     args.push("--keep-open-pause=no".to_string());
 
-    // **The playback cache and the decoder's thread pool are bounded.** mpv's demuxer cache
-    // defaults are larger than a preview needs and grow with what is read ahead, and lavc
-    // otherwise picks a decode thread count from the machine's cores: a preview is one small
-    // box, so the forward cache is held to 64 MiB, the back cache seeking may return to is
-    // held to 16 MiB, and software decoding to four threads.
+    // Bounded preview budget: demuxer forward cache 64 MiB, back cache 16 MiB (seek return), lavc
+    // software decode 4 threads (defaults grow with read-ahead and core count).
     args.push("--demuxer-max-bytes=64MiB".to_string());
     args.push("--demuxer-max-back-bytes=16MiB".to_string());
     args.push("--vd-lavc-threads=4".to_string());
 
-    // A player begun at the beginning is given no `--start` rather than `--start=0`, so that
-    // nothing is asked for that would be answered with the position it is already at.
+    // `--start` only when > 0 (no `--start=0`); UNIT: seconds, 3 decimals.
     if start > 0.0 {
         args.push(format!("--start={start:.3}"));
     }
 
-    // **A player begun on a frame another player is showing is begun standing on it.** A pin taken
-    // up from a hover begins its own player at the exact second the hover was frozen on, and the
-    // hover's frame is the picture on screen until that player can show the same one — so the seek
-    // is exact rather than to the keyframe before the second, and the player is paused, because a
-    // player begun playing would have advanced off the frame by the time the handover asks for it
-    // (see `pin_film_host::settle_pin_handover`). Both are per-file options, which is why they are
-    // written beside `--start` and not at the top of this list.
+    // Hold handover (`hold`): start paused (`--pause`) on an exact seek (`--hr-seek=yes`) to the
+    // second a hover froze on, so the pin's player stands on that frame until
+    // `pin_film_host.rs::settle_pin_handover` releases it; a playing start would advance past it.
     if hold {
         args.push("--hr-seek=yes".to_string());
         args.push("--pause".to_string());
     }
 
-    // The sound, in whichever of its two forms this launch takes (see `AudioForm`, which is the
-    // same rule FFmpeg's player is given its filter from).
+    // Sound per `AudioForm` (the same rule the ffplay route's args are built from).
     match AudioForm::of(Engine::Mpv, volume, gain) {
         AudioForm::NoTrack => args.push("--aid=no".to_string()),
         AudioForm::Level { level, gain } => {
             args.push(format!("--volume={level}"));
 
-            // The measured gain, as the same libavfilter `volume` filter the ffplay route applies it
-            // with — named through mpv's bridge to libavfilter, which is the documented spelling of a
-            // libavfilter graph: the bare `--af=volume=` reaches the same filter, but only through
-            // mpv's automatic bridge for a name it has no filter of its own for, and the manual says
-            // that bridge neither verifies its arguments nor answers for them (see `--vf`'s `lavfi`).
-            // A muted film is not normalised, since there is nothing to hear.
+            // Measured gain via mpv's documented `lavfi=[volume=<gain>]` bridge: bare
+            // `--af=volume=` reaches the filter only through mpv's automatic bridge, which the
+            // manual says neither verifies arguments nor supports help output. `NoTrack` adds no
+            // filter.
             if let Some(gain) = gain {
                 args.push(format!("--af=lavfi=[volume={gain:.4}]"));
             }
         }
     }
 
-    // The pipe this player is told things on while it runs, which is the whole of what makes the
-    // mpv route not FFmpeg's: a volume, a seek, a pause and a track step are written down it rather
-    // than paid for with a player ended and begun again (see `mpv_ipc`). The name is unique to this
-    // launch, so two previews can never be told things on one pipe.
+    // Named IPC pipe (mpv-only): volume, seek, pause and subtitle step go down it instead of
+    // restarting the player (`mpv_ipc.rs`); the name is unique per launch (`next_pipe_name`).
     args.push(format!(r#"--input-ipc-server=\\.\pipe\{ipc}"#));
 
     args
 }
 
-/// **A prototype's knob, and not a setting: `RHP_THUMBNAIL_FLIP=1`.**
+/// Prototype knob (not a setting): `RHP_THUMBNAIL_FLIP=1` asks the thumbnail-road mpv launch for
+/// a flip-model swapchain instead of bitblt, so the compositor scales the buffer to the client
+/// area (picture fills the window without catching `WM_SIZE`; see `mpv_args`).
 ///
-/// The thumbnail road asks mpv for a flip-model swapchain instead of the bitblt one (see `mpv_args`),
-/// which makes the picture fill its window by construction rather than by catching a `WM_SIZE`: the
-/// compositor scales the buffer to the client area. The value is exactly `1`, because this is an A/B
-/// of two runs and anything else must be the default road — a run that spells it otherwise is a run
-/// whose flags did not change, which is a wasted measurement and not a surprise to be discovered
-/// later.
+/// CONTRACT: only the exact value `1` is on; anything else/unset is the default road (an A/B of
+/// two runs). The resident always passes `flip=false`.
 const THUMBNAIL_FLIP_VARIABLE: &str = "RHP_THUMBNAIL_FLIP";
 
-/// Whether the machine asked for the flip-model swapchain on the thumbnail road (see
-/// [`THUMBNAIL_FLIP_VARIABLE`]). Read once per launch, which is the moment the answer is true for:
-/// a player already begun keeps the model it was begun with.
+/// Reads `RHP_THUMBNAIL_FLIP` (`THUMBNAIL_FLIP_VARIABLE`) at launch time; a running player keeps
+/// the model it was begun with.
 pub(super) fn the_thumbnail_flip_knob() -> bool {
     thumbnail_flip_from(std::env::var_os(THUMBNAIL_FLIP_VARIABLE).as_deref())
 }
 
-/// The knob's answer for one value: `1` is on and every other value — including none — is off.
+/// Knob parser: `true` only for exactly `1`; `None` and every other value are `false`.
 fn thumbnail_flip_from(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| value == std::ffi::OsStr::new("1"))
 }
 
-/// **The swapchain a thumbnail road's player is really asked for**, which is the knob *unless* the source
-/// is made invisible.
+/// Effective flip-model choice on the thumbnail road: the knob, unless the source is invisible.
 ///
-/// A flip-model swapchain is not a thing a layered window can have: DXGI creates a flip-model swapchain
-/// for the window and the compositor hands it straight to the display, which is the arrangement
-/// `WS_EX_LAYERED`'s own blending is the opposite of. So where the invisible road is on
-/// (`RHP_THUMBNAIL_INVISIBLE`, see `pin_film_thumbnail`) the bitblt swapchain is asked for whatever
-/// `RHP_THUMBNAIL_FLIP` says, and the launch traces that the knob was read and overruled rather than
-/// dropping it on the floor (see `video_playback::start_mpv_video_playback`).
+/// GOTCHA: a layered window (`WS_EX_LAYERED`, invisible road `RHP_THUMBNAIL_INVISIBLE`, see
+/// `pin_film_thumbnail.rs::the_source_is_invisible`) cannot have a flip-model swapchain, so it
+/// always gets bitblt whatever the knob says; `video_playback.rs::start_mpv_video_playback` traces
+/// the knob as read-and-overruled when ignored.
 pub(super) fn the_thumbnail_swapchain_flip(asked: bool, invisible: bool) -> bool {
     asked && !invisible
 }
 
-/// Which of the two spells for "do not take the foreground" the installed mpv recognises.
-///
-/// **It is a measurement of the build on this machine rather than of any documented option set.**
-/// `--focus-on` is the current spelling (its `never` is one of its choices), and `--focus-on-open`
-/// is the older one mpv now lists as removed — a build may still reject it, and this machine's does
-/// (see `the_builds_focus_on_answer`).
+/// Which "do not take the foreground" spelling the installed mpv parses — measured per build, not
+/// a documented option set: `--focus-on=never` (current) or `--focus-on-open=no` (removed older
+/// spelling; some builds may still accept it, this machine's mpv 0.41.0 rejects it). See
+/// `the_builds_focus_on_answer`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum FocusOnSupport {
-    /// The installed mpv accepted `--focus-on=never`.
+    /// `--focus-on=never` parsed.
     Never,
-    /// It refused that and accepted the old `--focus-on-open=no`.
+    /// `--focus-on=never` refused, `--focus-on-open=no` parsed.
     OpenOnly,
-    /// It refused both: a hover's launch asks for nothing.
+    /// Both refused: `hover_focus_switch` returns `None`.
     Neither,
 }
 
-/// The one switch a hover's mpv launch names for the foreground, or nothing where this build
-/// recognises neither spelling (see `FocusOnSupport`).
+/// The `--focus-on*` switch appended to an mpv launch that must not activate, or `None` when the
+/// build parses neither spelling (`FocusOnSupport`).
 ///
-/// Hover-only, and a pure answer about the build so that what the launch appends is a value a test
-/// can hold: a pin's launch is the command line every road had before this existed
-/// (see `video_playback::start_mpv_video_playback`).
+/// CONTRACT: pure lookup so tests can pin it; `mpv_args` never emits it.
+/// `video_playback.rs::start_mpv_video_playback` appends it when `must_not_activate` (all three
+/// callers pass `true`: hover, pin, hover fallback) and `mpv_resident.rs` appends it too — not
+/// hover-only despite the name. GOTCHA: an unknown `--focus-on*` flag fails mpv's start, so
+/// `Neither` must append nothing.
 pub(super) fn hover_focus_switch(support: FocusOnSupport) -> Option<&'static str> {
     match support {
         FocusOnSupport::Never => Some("--focus-on=never"),
@@ -520,24 +425,22 @@ pub(super) fn hover_focus_switch(support: FocusOnSupport) -> Option<&'static str
     }
 }
 
-/// What the installed build answered when it was asked once, or nothing while it is being asked (see
-/// `probe_focus_on_once`).
+/// Probe result; `None` until `probe_focus_on_once` writes it (stays `None` if no mpv resolved).
 static FOCUS_ON_SUPPORT: Mutex<Option<FocusOnSupport>> = Mutex::new(None);
 
-/// Whether the one question has been asked, so a launch can never start a second probe.
+/// Set before the probe thread spawns (`swap`), so only one probe ever runs; a failed or no-mpv
+/// probe still leaves it true (no retry this run).
 static FOCUS_ON_ASKED: AtomicBool = AtomicBool::new(false);
 
-/// Ask the installed mpv, once, which `--focus-on*` switch it recognises, and keep the answer.
+/// Ask the installed mpv once, on a spawned thread, which `--focus-on*` switch it parses and store
+/// it in `FOCUS_ON_SUPPORT`.
 ///
-/// **It is asked off every hover's road** — the answer is the same for the whole run, and a preview
-/// has no time to spend on a question about the player it is about to begin. It is asked at the
-/// preview window's start, and it finds the player on a thread of its own there, so that by the time
-/// a hand is over a film the answer is standing (see `event_loop::run_preview_window`); a launch that
-/// finds no answer yet adds nothing, which is the command line this app always had.
+/// WHY thread: the answer is run-wide and a hover must not wait on it; called at preview-window
+/// start (`event_loop.rs::run_preview_window`). A launch before the answer exists sees `Neither`
+/// and appends nothing.
 ///
-/// shortcut: the answer is kept for the run whatever build it was measured on, so a machine that
-/// swaps `mpv.exe` mid-run keeps the old build's answer; re-probe when the setting can change while
-/// the app runs.
+/// shortcut: the answer is kept for the run even if the mpv path or binary changes; re-probe when
+/// the mpv path setting changes.
 pub(super) fn probe_focus_on_once() {
     if FOCUS_ON_ASKED.swap(true, Ordering::AcqRel) {
         return;
@@ -558,8 +461,7 @@ pub(super) fn probe_focus_on_once() {
     });
 }
 
-/// The answer the installed build gave, or `Neither` while it is still being asked (see
-/// `probe_focus_on_once`).
+/// Cached probe answer; `Neither` when unanswered (`None`), lock poisoned, or no mpv resolved.
 pub(super) fn the_focus_on_support() -> FocusOnSupport {
     FOCUS_ON_SUPPORT
         .lock()
@@ -568,8 +470,7 @@ pub(super) fn the_focus_on_support() -> FocusOnSupport {
         .unwrap_or(FocusOnSupport::Neither)
 }
 
-/// Stand the cached answer where a test needs it, without beginning a player (see
-/// `the_focus_on_support`).
+/// Test-only: seed the cache and set `FOCUS_ON_ASKED` so no real probe can overwrite it.
 #[cfg(test)]
 pub(super) fn pretend_the_build_answers(support: FocusOnSupport) {
     FOCUS_ON_ASKED.store(true, Ordering::Release);
@@ -578,15 +479,12 @@ pub(super) fn pretend_the_build_answers(support: FocusOnSupport) {
     }
 }
 
-/// The build's own answer, asked with the switch on a command line it has to parse.
+/// Probe the build: `--focus-on=never`, else `--focus-on-open=no`, else `Neither`.
 ///
-/// **`--version` is no use as the probe**: measured on this machine's mpv 0.41.0, `--version`
-/// short-circuits before the option parser, so `mpv --no-config --version --focus-on=never` and the
-/// same line with a `--focus-on-open=no` this build does not have both exit 0. `--input-test` parses
-/// the options and then ends, which is the run that answers the question: measured here, that line
-/// with `--focus-on=never` exits 0, and with `--focus-on-open=no` — and with any option this build
-/// does not know — exits 1. It is a start of the player and nothing else, so it costs about a tenth
-/// of a second and decodes nothing.
+/// GOTCHA: `--version` is useless as a probe — measured mpv 0.41.0: it short-circuits before option
+/// parsing, so `--version --focus-on=never` and `--version --focus-on-open=no` both exit 0.
+/// `--input-test` parses options and exits: measured exit 0 for `--focus-on=never`, exit 1 for
+/// `--focus-on-open=no` or any unknown option. Costs ~0.1 s, decodes nothing.
 fn the_builds_focus_on_answer(program: &Path) -> FocusOnSupport {
     if mpv_accepts_the_switch(program, "--focus-on=never") {
         FocusOnSupport::Never
@@ -597,8 +495,8 @@ fn the_builds_focus_on_answer(program: &Path) -> FocusOnSupport {
     }
 }
 
-/// Whether the player at `program` parsed `switch` rather than refusing it: the run ends cleanly when
-/// the option exists and fails when it does not (see `the_builds_focus_on_answer`).
+/// `true` iff `mpv --no-config --no-terminal --input-test <switch>` exits success; spawn failure
+/// is `false`.
 fn mpv_accepts_the_switch(program: &Path, switch: &str) -> bool {
     super::engine_processes::hidden_command(program)
         .args(["--no-config", "--no-terminal", "--input-test", switch])
@@ -610,37 +508,26 @@ fn mpv_accepts_the_switch(program: &Path, switch: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The size a film's box is asked for, so that the window the film is drawn in is that box.
+/// mpv `--geometry` size, in primary-display units, for a box of `width` x `height` on a display
+/// at `display_dpi` (primary at `primary_dpi`).
 ///
-/// **A window is asked for on the primary display's scale, and Windows rescales it to the display
-/// it is moved to — so the size mpv is told is not the size the window ends up.** mpv creates its
-/// window at `CW_USEDEFAULT`, which is the primary whatever display the film is watched on, and
-/// applies the geometry exactly there; a window crossing to a display of another scale then gets
-/// `WM_DPICHANGED` from Windows with a suggested rectangle that keeps the window's *logical* size,
-/// and mpv's handler takes that rectangle as it stands (`w32->windowrc = *rc;` under
-/// `case WM_DPICHANGED` in `video/out/w32_common.c` — it does not put the geometry back, and no
-/// option of that version makes it). The window therefore comes out at the size asked for times
-/// the display's scale over the primary's, which is the film at 200% of the preview box.
+/// WHY: mpv creates its window on the primary (`CW_USEDEFAULT`) and applies the geometry there;
+/// crossing to a display of another scale, Windows sends `WM_DPICHANGED` with a rect preserving
+/// logical size and mpv takes it verbatim (`w32->windowrc = *rc;` under `case WM_DPICHANGED` in
+/// `video/out/w32_common.c`) — so the window comes out at asked size x display_dpi/primary_dpi.
+/// Measured mpv 0.41.0, primary 3440x1440 @96 DPI, second 3840x2160 @192 DPI at (3440,-2160),
+/// `GetWindowRect` every 1 ms: `--geometry=2864x1611+4416+-2160` visible at 5728x3222 (twice the
+/// box, wider than the display); `--geometry=480x270+4160+-1755` visible at 960x540. Asked at
+/// primary scale: 1432x805 opens 2864x1610, 240x135 opens 480x270, same box on primary opens
+/// unchanged. `--hidpi-window-scale=yes`, `--force-window-position=yes`, `--auto-window-resize=no`
+/// each leave it doubled; `--screen=1` moves offsets only.
 ///
-/// Measured on mpv 0.41.0 with the primary display 3440x1440 at 96 DPI and a second one 3840x2160
-/// at 192 DPI at (3440,-2160), reading `GetWindowRect` every millisecond from a per-monitor-v2
-/// process with the pointer on the second display: `--geometry=2864x1611+4416+-2160` is *visible*
-/// at 5728x3222 and stays there — twice the box, wider than the display, and the wrong size is the
-/// one shown, never a frame of the right one — and `--geometry=480x270+4160+-1755` is visible at
-/// 960x540. Asked for on the primary's scale the window is the box from the first frame it is
-/// visible: 1432x805 opens at 2864x1610, 240x135 at 480x270 exactly, and the same box on the
-/// primary display opens at the box unchanged. The three flags that look like they should matter —
-/// `--hidpi-window-scale=yes`, `--force-window-position=yes`, `--auto-window-resize=no` — each
-/// leave it doubled (one run each), and `--screen=1` moves the offsets onto that display's origin
-/// without touching the scale.
-///
-/// shortcut: the divisor is the ratio of the two displays' DPIs and nothing finer, so a box whose
-/// size does not halve evenly lands a pixel out until the tick asserts the box (see
-/// `ensure_video_window_topmost`); a display drawn at the primary's scale — the primary itself
-/// among them — is asked for its box as it stands, which is every box on a machine of one scale;
-/// and this rests on mpv's window being created on the primary display, which is the one thing
-/// here that is mpv's to change. Upgrade when mpv re-applies the geometry after a DPI change, or
-/// when Windows stops suggesting a rescaled rectangle.
+/// CONTRACT: equal DPIs -> unchanged; else each axis is
+/// `(v * primary_dpi / display_dpi).round().max(1)`.
+/// GOTCHA: non-exact ratios land a pixel out until the tick asserts the box
+/// (`video_playback.rs::ensure_video_window_topmost`). shortcut: DPI ratio only, nothing finer;
+/// assumes mpv creates its window on the primary. Revisit if mpv re-applies geometry after a DPI
+/// change.
 pub(super) fn mpv_box_size(
     width: i32,
     height: i32,
@@ -659,61 +546,37 @@ pub(super) fn mpv_box_size(
     )
 }
 
-/// The extensions a sidecar subtitle file is looked for under, in the order they are tried.
-///
-/// SubRip first because it is what a sidecar is nearly always, and `.ass`/`.ssa` after it because
-/// an anime release brought its own styles alongside the video is the case where a sidecar is
-/// written in them. The order is a preference and not a requirement: at most one of the three is
-/// present for any given name, and where two are, the SubRip one is the plainer of the two.
+/// Sidecar subtitle extensions, preferred in this order by the plain-stem swap (`srt`, `ass`,
+/// `ssa`); the language-tagged fallback accepts any of the three (ties settled by path sort).
 const SIDECAR_EXTENSIONS: [&str; 3] = ["srt", "ass", "ssa"];
 
-/// The subtitle file a video is shown with, if it has one at all.
+/// Subtitle filter value (`subtitles='<escaped>'[:fontsdir='<escaped>']`) for a video, or `None`
+/// (play without subtitles).
 ///
-/// **Two sources, and only ever small files: a sidecar beside the film, or a track this app
-/// copied out of it** (see `subtitle_files`). The first of the two that exists wins, and where
-/// neither exists the answer is nothing — a film played without subtitles.
+/// CONTRACT precedence: present + spellable sidecar > present + spellable copied track > `None`.
+/// Never names the film's own stream: a `subtitles` filter on the film streams the whole container
+/// before its first subtitle — measured cold 1.4 GB MKV 14 904 ms / 1 423 MB vs 492 ms / 41 MB
+/// from the 30 KB `.ass` copy — beyond `video_playback.rs::VIDEO_START_WAIT_SECS` (10 s), so the
+/// preview is killed and, with the failure cached in the geometry entry, stays broken until that
+/// entry is dropped. Pending copy, failed copy, and no small form all return `None`.
 ///
-/// **The film's own stream is never named, and that is a refusal with a measurement behind it.**
-/// A `subtitles` filter pointed at the film opens it a second time and streams the whole
-/// container to its first subtitle before the first frame is drawn: measured, a cold 1.4 GB MKV
-/// took 14 904 ms and read 1 423 MB that way, against 492 ms and 41 MB drawn from the 30 KB
-/// `.ass` copied out of it. The player's start is waited for under `VIDEO_START_WAIT_SECS` (see
-/// `player_wait`), so a format that costs fifteen seconds before its first frame is a player
-/// this app gives up on and kills — a preview that never appears, every time the film is
-/// hovered, and — the failure being cached — permanently. A copy that is not there yet, a copy
-/// that has failed and a film whose only track has no small form are all answered with no
-/// subtitles: the fast hover is the user's own choice, and no subtitle is worth the picture.
+/// Only libass-drawable text files are named (`AV_CODEC_PROP_TEXT_SUB`; a refused file fails
+/// filtergraph construction and the player exits with no window): sidecar via `SIDECAR_EXTENSIONS`
+/// (`sidecar_for`), copy via `subtitle_files.rs::resolve` (`drawable_copy`).
 ///
-/// **And only a file libass can draw is ever named.** The filter renders text subtitles and
-/// refuses every other kind outright (its own check is `AV_CODEC_PROP_TEXT_SUB`, logged as "Only
-/// text based subtitles are currently supported"), and a filter that refuses the file it was
-/// given is a filtergraph that fails to build: the player exits without ever putting a window
-/// up, which is this same no-preview fault by a second road. Both sources are therefore gated on
-/// a name the filter can read — the sidecar by the extensions it is looked for under (see
-/// `sidecar_for`), and the copy by the extensions the pass writes (see `subtitle_files::resolve`).
+/// GOTCHA: every named path is `is_file()`-checked at call time (a sidecar renamed away leaves a
+/// stale cached answer; a filter on a missing file fails the launch); a stat only, no directory
+/// read. A `fontsdir` is added only when the dumped fonts folder `is_dir()` and is spellable.
 ///
-/// **The named file is checked before it is named**, and that check is not the folder walk the
-/// cached answer exists to save: a sidecar renamed away beside an unchanged film leaves a cached
-/// answer that names a file no longer there, and a filter naming a missing file fails to load —
-/// the player exits without a window, which is the preview that never appears. A stat of a named
-/// path is the whole of the check; it opens no directory and reads no file.
-///
-/// The index handed over is the *subtitle-relative* one, counted from zero among subtitle
-/// streams (see `SubtitleStreams`), and it chooses which copied file is named rather than a `si=`
-/// specifier: a copied track is a whole file with no streams of its own, exactly as a sidecar is.
-/// An index the answer does not carry — a track that was never copied, or a number the cache
-/// remembers from before the film changed — falls back to the first copy rather than to nothing,
-/// because the choice is worth less than the subtitles (see
-/// `a_track_the_answer_does_not_carry_is_answered_with_the_first_copy_rather_than_with_nothing`
-/// in the tests).
+/// `track` is the subtitle-relative 0-based index (`media_types.rs::SubtitleStreams`) selecting a
+/// copied file (copies are whole files, no `si=`). Out-of-range or `None` clamps to index 0;
+/// GOTCHA: index 0, not the first copied slot — slot 0 `None` yields `None`.
 pub fn subtitle_filter(
     sidecar: Option<&Path>,
     derived: Option<&DerivedSubtitles>,
     track: Option<usize>,
 ) -> Option<String> {
-    // A sidecar carries no streams of its own for a track to name: the whole of that file is the
-    // subtitle, which is why the filter beside it has no `si=` at all. It is named only where it
-    // is still there, which is the check the rename fault is closed with (see the note above).
+    // Sidecar: whole file, no `si=`; named only while present (`is_file`) and spellable.
     if let Some(sidecar) = sidecar
         .filter(|sidecar| sidecar.is_file())
         .and_then(spelled)
@@ -721,11 +584,8 @@ pub fn subtitle_filter(
         return Some(format!("subtitles='{sidecar}'"));
     }
 
-    // The track this app copied out of the film, where the extraction wrote one and it is still
-    // there. Like a sidecar it is a whole file with no streams of its own, so it carries no
-    // `si=`; unlike a sidecar, the container's own fonts are drawn with it out of the folder the
-    // same pass dumped them into, because the styles an embedded track is written in name faces
-    // the film carries and the machine may not have (see `subtitle_files`).
+    // Copied track: whole file, no `si=`; `fontsdir=` added when the extraction's fonts folder is
+    // present and spellable (embedded styles name faces the film carries, not the machine's).
     let derived = derived?;
     let track = track
         .filter(|track| *track < derived.tracks.len())
@@ -747,41 +607,24 @@ pub fn subtitle_filter(
     })
 }
 
-/// The sidecar beside `path` that carries subtitles, if one does.
+/// Sidecar subtitle file beside `path`, if any: the plain `<stem>.<ext>` swap first, else one
+/// `read_dir` of the film's folder for a language-tagged `<stem>.<tag>.<ext>`.
 ///
-/// The extension is swapped rather than the name appended: a video called `episode.mkv` beside
-/// `episode.srt` is the arrangement every player and every tool on this machine reads, and one
-/// beside `episode.mkv.srt` is not read by any of them. The video's own extension is put back
-/// first, so `a.b.mkv` looks for `a.b.srt` rather than for `a.srt` beside `b.mkv`.
+/// The extension is swapped (`path.with_extension("")`, then each of `SIDECAR_EXTENSIONS`), never
+/// appended: `a.b.mkv` -> `a.b.srt`; `episode.mkv.srt` is read by no player and is refused because
+/// its tag equals the video's own extension (`mkv`).
 ///
-/// **Where the swap finds nothing, the folder is read once for a sidecar carrying a language in its
-/// own name** — `episode.en.srt`, `episode.eng.ass` — because that is the spelling a release
-/// actually ships and the plain swap never once looked at one. A release writes the language into
-/// the file precisely because there is more than one language in the folder, and a folder written
-/// that way was answered with the container's own track at best and with nothing at all where the
-/// container held none: a subtitle file sitting right there, spelled correctly, never opened.
+/// Language-tagged fallback: any non-empty `<tag>`, no code table (codes are unbounded); case-blind
+/// like Windows path lookup. Reached only when the plain swap misses; one folder read (measured
+/// 1.9 ms over 1200 files vs ~300 ms launch), no recursion — another film's sidecar is not this
+/// film's.
 ///
-/// The language is read off the name rather than off a list of codes, because the codes are
-/// unbounded — a release that writes `episode.en.srt` will as happily write `episode.eng.srt`, and
-/// both are the same arrangement — so guessing at a table would be a rule that quietly does not
-/// apply to the next folder. One read of the video's own folder is the whole of it, measured at
-/// 1.9ms over a folder of 1200 files against a player launch that costs 300ms, and it is reached
-/// only once the plain swap has already found nothing. There is no walk: a hover must not cost a
-/// tree, and a sidecar beside some *other* film is not this film's subtitles.
-///
-/// The appended spelling is refused even though it has the very shape this rule matches, and the
-/// video's own extension after the dot is what tells the two apart: `episode.mkv.srt` is read by no
-/// player, so drawing it would be drawing a file the user did not mean.
-///
-/// It is asked of the probe thread and held with the geometry rather than asked of at every launch
-/// (see `probe_video_geometry`), which is the only change made to it: the walk itself is a
-/// `read_dir` of one folder, and what it costs is the size of that folder rather than anything
-/// about the film.
+/// CONTRACT: gated by `subtitles_wanted()` (`video_probe.rs::subtitles_wanted`), `None` when off.
+/// Production caller is `video_probe.rs::probe_video_geometry`, which caches the answer with the
+/// geometry; unit tests call it directly.
 pub(super) fn sidecar_for(path: &Path) -> Option<std::path::PathBuf> {
-    // The gate: the probe is this function's only caller and asks it only where
-    // subtitles are wanted (see `probe_video_geometry`), and the answer is kept
-    // honest here as well, so that the walk of the film's folder is one no other
-    // road can start for a file nothing will draw beside the film.
+    // Gate: `video_probe.rs::probe_video_geometry` asks only when subtitles are wanted; re-checked
+    // here so no caller can start the folder `read_dir` while the switch is off.
     if !subtitles_wanted() {
         return None;
     }
@@ -796,9 +639,8 @@ pub(super) fn sidecar_for(path: &Path) -> Option<std::path::PathBuf> {
         return Some(sidecar);
     }
 
-    // Case-blind throughout, because a Windows path opens the file either way and a rule that only
-    // held for one spelling of a name would be a rule that stopped working when a folder was
-    // re-saved by something that title-cased it.
+    // Case-blind (lowercased prefix/stem/extension): Windows opens either case, and a title-cased
+    // folder must match the same rule.
     let own_extension = path
         .extension()
         .map(|extension| extension.to_string_lossy().to_lowercase());
@@ -829,55 +671,34 @@ pub(super) fn sidecar_for(path: &Path) -> Option<std::path::PathBuf> {
         })
         .collect();
 
-    // Sorted, because a folder holding `episode.de.srt` and `episode.en.srt` has two right answers
-    // and no preference to choose between them: nothing here reads a language off a track, so the
-    // order is the one that does not change when the folder is read again.
+    // Deterministic pick: `read_dir` order is unspecified and `episode.de.srt` + `episode.en.srt` are
+    // equally valid (no language preference is read from tracks), so sort for a stable answer.
     named.sort();
     named.into_iter().next()
 }
 
-/// The characters of a path that the filtergraph reads as its own punctuation, and which therefore
-/// have to be escaped in one.
+/// Path characters the `subtitles` filtergraph reads as punctuation and that must be backslash-escaped.
 ///
-/// The set is measured rather than assembled from the grammar, and it was measured by the one
-/// instrument that settles the question: `vf_subtitles` logs the filename it was handed, verbatim,
-/// when it cannot open it. So each of these was put in a path and read back out of that log. A
-/// colon, a comma, a semicolon, a bracket, an equals sign and a percent all come back as themselves
-/// once backslash-escaped, and so do a space, an ampersand, a hash and a plus — the last four are
-/// named here because a Windows path may hold any of them and none of them means anything here,
-/// which is worth knowing rather than assuming.
-///
-/// The percent is the one whose escaping is belt and braces: measured on this build it survives
-/// either way, because the expansion a timeline expression gets is not applied to a value inside
-/// single quotes. It is escaped anyway, because `%` is the filtergraph's own expansion character
-/// and a lone one is not a spelling worth depending on.
-///
-/// **The apostrophe is missing from this list on purpose.** It is the eighth character the two
-/// parsers read as punctuation and the only one of them that cannot be spelled — see
-/// `escape_filter_path`, which is where that is settled, and `spelled`, which is what refuses.
+/// UNIT: measured set, not derived from a grammar — FFmpeg 9.0.2 `vf_subtitles` logs the filename it
+/// was handed verbatim when it cannot open it, and each char was read back as itself once escaped.
+/// GOTCHA: `%` is escaped although it also survives unescaped inside single quotes (expansion is not
+/// applied there); kept because `%` is the filtergraph's own expansion character.
+/// GOTCHA: apostrophe is deliberately absent — it is the eighth punctuation char and the only one
+/// that cannot be escaped through both parsers; `spelled` refuses such a path (see
+/// `escape_filter_path`). Space, `&`, `#`, `+`, `(`, `)` need no escape and are pinned by the test.
 const FILTERGRAPH_PUNCTUATION: [char; 7] = [':', ',', ';', '[', ']', '=', '%'];
 
-/// A path as the `subtitles` filter's argument has to have it: escaped, and not quoted.
+/// Escape `path` for the `subtitles` filter argument; unquoted — `subtitle_filter` adds `'...'`.
 ///
-/// The escaping is the filter's own rather than the shell's, and there are two of them stacked: the
-/// filtergraph parser reads the chain and strips the quotes, and the filter's own option parser
-/// then reads what is left — where the quotes are gone and a bare `\` is an escape again. So the
-/// backslash put in here is spent by the second parser rather than by the first, which is exactly
-/// why the value is worth quoting and why the two spellings do not behave alike: `subtitles='D\:/x.srt'`
-/// draws and `subtitles=D\:/x.srt` fails with `Unable to parse "original_size" option value`
-/// (measured on FFmpeg 9.0.2), because outside quotes the first parser consumes the backslash as
-/// its own escape and hands the second parser a bare colon to read as the option separator.
-///
-/// Separators become forward slashes rather than being escaped: a Windows path opens with a
-/// backslash, every path API on Windows takes a forward one, and a backslash left in the value would
-/// be spent as an escape by the second parser rather than read as part of a name.
-///
-/// **An apostrophe comes back out of here as a backslash followed by nothing this can fix**, and
-/// that is not a formality: inside the quotes a `\` is literal, so a `\'` ends the quoted run and
-/// leaves a bare apostrophe behind, and a bare apostrophe is what the second parser then reads as
-/// the start of another quoted run. Measured, the outcome is worse than a failure — `it's.mkv`
-/// arrives as `its.mkv`, so the filter does not complain, it opens a file that is not there. So this
-/// says nothing about how to escape one, and `spelled` is what refuses it.
+/// UNIT: filtergraph syntax, not shell. Two stacked parsers: the filtergraph strips the quotes, then
+/// the filter's option parser reads what is left. `\` -> `/` (a literal `\` would be spent as an
+/// escape by the option parser) and `FILTERGRAPH_PUNCTUATION` chars get a `\` prefix.
+/// GOTCHA: quoting is load-bearing — inside `'...'` a `\` is literal, so `subtitles='D\:/x.srt'`
+/// draws while unquoted `subtitles=D\:/x.srt` lets the filtergraph consume the `\` and fails
+/// (`Unable to parse "original_size" option value`, measured FFmpeg 9.0.2).
+/// GOTCHA: apostrophe is not handled here — inside quotes `\'` ends the quoted run and the option
+/// parser starts another; measured `it's.mkv` reaches the filter as `its.mkv` (wrong file, no error).
+/// `spelled` refuses such paths.
 pub fn escape_filter_path(path: &Path) -> String {
     let mut escaped = String::with_capacity(path.to_string_lossy().len());
 
@@ -895,78 +716,55 @@ pub fn escape_filter_path(path: &Path) -> String {
     escaped
 }
 
-/// A path as the filter's argument can be spelled, or nothing where it cannot.
-///
-/// The one refusal is the apostrophe (see `escape_filter_path`), and it is a refusal rather than a
-/// substitution because there is no second spelling to offer: a filter naming a file that is not
-/// there fails to load, and one naming a *different* file that is not there does the same while
-/// looking like it worked.
+/// `escape_filter_path(path)`, or `None` when `path` contains an apostrophe.
+/// CONTRACT: the sole refusal, never a substitution — a filter naming a missing file fails to load,
+/// and one naming a different missing file fails the same way while looking like success (see
+/// `escape_filter_path`).
 fn spelled(path: &Path) -> Option<String> {
     (!path.to_string_lossy().contains('\'')).then(|| escape_filter_path(path))
 }
 
-/// Whether the player this video is begun with has to be given its loop by this app.
+/// Whether the loop must be this app's own: true iff the launch passed a start second (`seeked`).
 ///
-/// True exactly when the launch named a second for it. `-loop 0` is correct on its own and is
-/// still asked for in that case, because a player that wraps itself never reaches its own end and
-/// so never exits out from under a hover — which is the ordinary case, a hover always starting at
-/// the beginning.
-///
-/// It is wrong the moment `-ss` is in the same command, and it is wrong *badly* rather than
-/// subtly: the wrap lands near the seek rather than at the beginning, so an eight-second clip begun
-/// at six plays its last two and a half seconds for ever. Nothing in FFmpeg's own options expresses
-/// "start at six, then loop the whole film", so the loop is taken away rather than corrected.
+/// CONTRACT: `false` keeps ffplay's `-loop 0` (a self-wrapping player never reaches EOF/exit under a
+/// hover, which starts at 0); `true` omits it.
+/// GOTCHA: ffplay `-loop 0` + input `-ss` wraps at the seek, not at 0 — measured FFmpeg 9.0.2: an 8 s
+/// clip with `-ss 6` wraps 5.208 -> 5.208, so the first ~6 s are never shown; the same with `-ss`
+/// after the input. No ffplay option gives "start at N, loop whole file", so the rewind is a relaunch
+/// (`rewind_due`).
 pub fn loop_is_ours(seeked: bool) -> bool {
     seeked
 }
 
-/// The second a loop this app gives is begun again at, which is the only second a loop can restart
-/// at and the whole of why the rewind is a relaunch rather than a key.
+/// Start second of a loop this app relaunches: always `0.0`.
 ///
-/// A relaunch, and nothing else, because FFmpeg's player has no key that goes to the beginning of
-/// a file. That is not an absence this app has to work around by guessing which key is nearest; it
-/// is the shape of the player's whole seek table, read out of its own source for the exact build on
-/// this machine (`fftools/ffplay.c`, tag `n9.0.2`, `event_loop`): every key bound to a seek is a
-/// *fixed increment* — `Left` and `Right` are ten seconds, `Up` and `Down` are sixty, `PageUp` and
-/// `PageDown` are six hundred or a chapter — and not one of them names a second. There is no `Home`,
-/// no `Ctrl`-home, nothing absolute at all.
-///
-/// So a rewind posted as a key is a step backwards, and how far backwards depends on the length of
-/// the file rather than on where in it the film is. `Down` on a clip shorter than a minute clamps to
-/// the start and looks exactly like the go-to-start everyone expects it to be; on a film of ten
-/// minutes it is a seek to nine minutes, and the pass after that is a seek to eight, so the film
-/// walks backwards a minute at a time and never plays the first nine minutes again — while this
-/// app's own clock, having been zeroed, says it is at the beginning the whole time. A bar that
-/// disagrees with the picture by nine minutes is worse than no bar.
-///
-/// So the film is begun again, at zero, with no `-ss` — which is the launch a hover already gets and
-/// the one FFmpeg's own `-loop 0` cannot be given beside a seek (see `loop_is_ours`). It costs a
-/// window coming down and going up once per pass, which is a gap in the loop on a large file. That
-/// cost is paid on purpose: it is one gap per pass in exchange for the pass being the whole film,
-/// and a gap is at least honest about where the picture is.
+/// WHY a relaunch rather than a key: ffplay has no absolute seek key (`fftools/ffplay.c` tag
+/// `n9.0.2`, `event_loop`) — every seek key is a fixed increment (Left/Right 10 s, Up/Down 60 s,
+/// `PageUp`/`PageDown` 600 s or a chapter), no Home/Ctrl-home. `Down` clamps to 0 on a clip under 60 s
+/// and looks like go-to-start, but on a 10-min film it steps 10 -> 9 -> 8 min while the zeroed app
+/// clock still reads 0. A relaunch at 0 with no `-ss` (the launch a hover already gets; cannot be
+/// combined with ffplay `-loop 0`, see `loop_is_ours`) costs one window teardown/raise per pass, in
+/// exchange for each pass being the whole film.
+/// XREF: `video_hw.rs::video_loop_action`, `pin_playback.rs::restart_pinned_player`.
 pub fn rewind_launch_seconds() -> f64 {
     0.0
 }
 
-/// How far before the end of the file the rewind is posted, in seconds.
+/// How long before the measured end the rewind fires, in seconds.
 ///
-/// A rewind is a relaunch, and a relaunch is begun rather than posted — but it is begun *early*, for
-/// the reason that holds however it is done: a player begun at the last frame of a file has already
-/// closed its window by the time anything could be told, so a rewind at the end is not a rewind but
-/// a relaunch of a player that has exited. A tenth of a second is wide enough to cover a tick of
-/// this app's own loop and narrow enough that the film is not visibly cut short on a loop a user is
-/// watching: at the cadence the pinned window is kept in step at, that margin is several ticks.
+/// UNIT: seconds; `0.1` — wide enough to span several app ticks (`DEFAULT_TICK_MS` = 15 ms) and
+/// narrow enough not to visibly cut a watched loop short.
+/// WHY early: at end-of-file the player window has already closed, so a rewind "at the end" would
+/// relaunch an exited player (the rewind is a relaunch, see `rewind_launch_seconds`).
 pub const REWIND_MARGIN_SECS: f64 = 0.1;
 
-/// Whether the player should be sent back to the beginning now.
+/// Whether the loop rewind is due now.
 ///
-/// The four facts are the whole of the question, and three of them are refusals rather than
-/// permissions. A player that is not playing is not rewound, because a held film that jumps to its
-/// beginning on the tick is a film the user's hold did nothing to. A file whose length nothing has
-/// read cannot be rewound, because the whole question is "how near the end is it" and a film of
-/// unknown length has no end to be near — and a player begun at zero of such a file has nothing to
-/// be saved from. And a file shorter than the margin is never rewound at all, because every second
-/// of it is inside the margin and the player would be sent back the instant it began.
+/// CONTRACT: `false` unless all hold: `playing`; `duration` is `Some(d)` with `d > REWIND_MARGIN_SECS`;
+/// `position >= d - REWIND_MARGIN_SECS`.
+/// WHY each refusal: a held film must not jump to 0; an unmeasured duration has no end to be near
+/// (and a launch at 0 has nothing to be saved from); `d <= REWIND_MARGIN_SECS` puts every second
+/// inside the margin (would rewind the instant it began). UNIT: seconds.
 pub fn rewind_due(playing: bool, duration: Option<f64>, position: f64) -> bool {
     if !playing {
         return false;
@@ -985,14 +783,11 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// The pipe name every `mpv_args` call below is handed, and the flag that name becomes — the
-    /// one flag the mpv route has that FFmpeg's player has never been given.
+    /// Test pipe name, and the `--input-ipc-server` flag it becomes (mpv-only; ffplay has no IPC).
     const IPC: &str = "test-pipe";
     const IPC_ARG: &str = r"--input-ipc-server=\\.\pipe\test-pipe";
 
-    /// A Windows path survives the filter that reads it, which is a statement about the escaping
-    /// rather than about the filter: the drive letter is a colon, and the filter's own separator is
-    /// a colon.
+    /// Windows drive colon and separators are escaped: `\` -> `/`, `:` -> `\:`.
     #[test]
     fn a_windows_path_is_escaped_for_the_filter_that_reads_it() {
         assert_eq!(
@@ -1002,21 +797,14 @@ mod tests {
         );
     }
 
-    /// Every character of the filtergraph's own punctuation survives the escaping, and every other
-    /// character a Windows path may hold is left exactly as it was.
+    /// Every `FILTERGRAPH_PUNCTUATION` char is escaped; six chars a Windows path may hold are left
+    /// plain.
     ///
-    /// This is the regression test for a path that quietly stops working. The drive colon was the
-    /// only one that had been handled, on the reasoning that a Windows path opens with a colon and
-    /// the filter's own separator is a colon — which is true, and is not the whole of it. A
-    /// filtergraph reads a comma as the end of a chain, a semicolon as the end of a chain, a bracket
-    /// as a filter's label, an equals sign as a filter's label, and a percent as its own expansion
-    /// character, and a path holding any of them takes the whole chain down with it.
-    ///
-    /// Every one of these was measured against FFmpeg 9.0.2 by the filename the filter logs when it
-    /// cannot open it, which is the only reading of the question that is not a guess: each character
-    /// was put in a path and read back out of that log, and each came back as itself. The four in
-    /// the second half were measured the same way and are asserted here because a Windows path may
-    /// hold any of them and they must be left alone.
+    /// Regression: once only the drive colon was escaped. Unescaped `,`/`;` end the chain, `[`/`]`
+    /// are filter labels, `=` separates a filter's options, `%` is the expansion char — any one takes
+    /// the whole chain down. Measured FFmpeg 9.0.2 via `vf_subtitles`' open-failure log: every char
+    /// came back as itself. The second half pins ` `, `&`, `#`, `+`, `(`, `)` untouched (escaping
+    /// would name a file that is not there).
     #[test]
     fn every_character_the_filtergraph_reads_as_punctuation_survives_the_escaping() {
         for (character, escaped) in [
@@ -1050,16 +838,12 @@ mod tests {
         }
     }
 
-    /// A subtitle file with an apostrophe in it is refused rather than spelled, which is the whole
-    /// of what an unspellable path gets.
+    /// Apostrophe in a path is refused (`None`), not spelled: `it's.mkv` reaches the filter as
+    /// `its.mkv` (FFmpeg 9.0.2) — opens a different file silently.
     ///
-    /// This is the one character of the seven that cannot be escaped, and the reason is that there
-    /// are two parsers and the apostrophe is punctuation for both. Inside the quotes a backslash is
-    /// literal, so escaping one ends the quoted run and hands the second parser a bare `'` to read
-    /// as the start of another one — and the result is not an error. Measured against FFmpeg 9.0.2,
-    /// `it's.mkv` arrives at the filter as `its.mkv`, so it opens a different file and says nothing
-    /// about it. A filter that draws the wrong file is worse than no filter, which is why this
-    /// refuses the path rather than looking for a second spelling.
+    /// GOTCHA: apostrophe is the eighth punctuation char and absent from
+    /// `FILTERGRAPH_PUNCTUATION`; it is punctuation to both stacked parsers, so escaping it inside
+    /// quotes leaves a bare `'`. Refusing beats drawing the wrong file.
     #[test]
     fn a_path_that_cannot_be_spelled_is_refused_rather_than_silently_changed() {
         let dir = std::env::temp_dir().join(format!("hl-apostrophe-{}", std::process::id()));
@@ -1084,12 +868,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A subtitle file is named inside quotes, which is not decoration but the difference between
-    /// the two ways of escaping a drive letter working and one of them silently not.
-    ///
-    /// Measured against FFmpeg 9.0.2: `subtitles='D\:/dir/x.srt'` draws and `subtitles=D\:/dir/x.srt`
-    /// does not. Outside quotes the filtergraph parser consumes the backslash as its own escape and
-    /// hands the option parser the bare colon, which is then read as the separator.
+    /// The filter value is single-quoted; unquoted, the filtergraph eats the colon escape.
+    /// Measured FFmpeg 9.0.2: `subtitles='D\:/dir/x.srt'` draws, `subtitles=D\:/dir/x.srt` does not
+    /// (a bare `:` reaches the option parser as its separator).
     #[test]
     fn a_sidecar_is_named_inside_quotes_so_the_escape_survives() {
         let dir = std::env::temp_dir().join(format!("hl-quoted-{}", std::process::id()));
@@ -1109,8 +890,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A video with a sidecar beside it is shown with the sidecar, and the sidecar's own name is
-    /// the one asked for rather than the video's.
+    /// A sidecar beside the film is named by its own path, ignoring the caller's `track` (no `si=`).
     #[test]
     fn a_sidecar_beside_the_video_is_preferred_over_the_files_own_tracks() {
         let dir = std::env::temp_dir().join(format!("hl-sidecar-{}", std::process::id()));
@@ -1118,9 +898,8 @@ mod tests {
         let sidecar = dir.join("episode.srt");
         std::fs::write(&sidecar, b"1\n").expect("a stand-in sidecar is writable");
 
-        // The sidecar is the probe's answer now, handed in rather than looked for — which is
-        // what the finding of it is, and it is found and cached once per file version (see
-        // `probe_video_geometry`). This is the filter's half of that arrangement.
+        // The sidecar is the probe's cached answer, handed in rather than looked up here (see
+        // `video_probe.rs::probe_video_geometry`); this pins the filter's half of the arrangement.
         let filter = subtitle_filter(Some(&sidecar), None, Some(2))
             .expect("a sidecar is a subtitle file to show");
 
@@ -1137,20 +916,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A sidecar whose name cannot be spelled falls through to the copy made out of the film
-    /// rather than to the film itself.
-    ///
-    /// The sidecar wins over the copy beneath it wherever it can be named, so refusing it must not
-    /// mean refusing the subtitles too: the copy is the *next source down*, not another attempt at
-    /// the same one. And where there is no copy either, the answer is no subtitles at all — the
-    /// film's own track is never named (see `the_films_own_track_is_never_named`).
+    /// An unspellable sidecar falls through to the derived copy, never to the film itself.
+    /// CONTRACT: spellable sidecar (present on disk) > derived copy for `track` > `None`; no copy ->
+    /// `None` (see `the_films_own_track_is_never_named`).
     #[test]
     fn a_sidecar_that_cannot_be_spelled_falls_through_to_the_copy_of_the_films_own_track() {
         let dir = std::env::temp_dir().join(format!("hl-sidecar-fall-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the scratch folder for this test is creatable");
 
-        // A sidecar whose own name cannot be spelled: the copy beneath it answers, and the
-        // sidecar is not silently renamed into something else.
+        // Unspellable sidecar: the copy beneath it answers (no silent rename).
         let cut = dir.join("episode's cut.srt");
         std::fs::write(&cut, b"1\n").expect("a stand-in sidecar is writable");
         let copy = dir.join("sub1.ass");
@@ -1173,16 +947,14 @@ mod tests {
             "and the copy made out of the film is what answers instead: {filter}"
         );
 
-        // With no copy beneath it, the same sidecar is a film played without subtitles rather
-        // than a filter naming the film.
+        // No copy beneath it: no subtitles at all, never a filter naming the film.
         assert_eq!(
             subtitle_filter(Some(&cut), None, None),
             None,
             "an unspellable sidecar with nothing under it is no subtitles rather than the film"
         );
 
-        // A sidecar that can be spelled is still preferred over the copy, which is what makes the
-        // fall-through above the second answer rather than the first.
+        // A spellable sidecar still outranks the copy — the fall-through is second choice.
         let plain = dir.join("plain.srt");
         std::fs::write(&plain, b"1\n").expect("a stand-in sidecar is writable");
 
@@ -1197,15 +969,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The track the caller names is the copy that is drawn, which is the whole of what a track
-    /// choice is worth to a relaunch.
+    /// `track` selects which derived copy is named.
     ///
-    /// A player reports nothing about what it did with the number, and every relaunch — a seek, a
-    /// resize, a change of track — begins a player again, so this is the only place a choice survives
-    /// one: the copy the filter is given is the one the bar's next-track press landed on.
-    ///
-    /// The index is the subtitle-relative one, counted from zero among subtitle streams, which is
-    /// the numbering the copies were written under (see `subtitle_files`).
+    /// WHY it survives: the player reports nothing about the track it chose, and every relaunch
+    /// (seek, resize, track change) starts a new player, so this copy choice is the only place a
+    /// track survives. UNIT: subtitle-relative index (0-based among subtitle streams) — the numbering
+    /// the copies were written under (`subtitle_files.rs::extraction_args`).
     #[test]
     fn the_track_the_caller_names_is_the_copy_the_filter_is_given() {
         let dir = std::env::temp_dir().join(format!("hl-track-{}", std::process::id()));
@@ -1234,12 +1003,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A track the answer does not carry is answered with the first copy rather than with nothing.
+    /// Out-of-range `track` falls back to track index 0, not to `None`.
     ///
-    /// A number with no copy behind it is a stale cache entry rather than a user's choice — the
-    /// probe's answer is per file and version — so the fallback costs the choice and not the
-    /// subtitles, which is the asymmetry worth having: the subtitles are what the user asked for,
-    /// and which track among them is the smaller of the two facts.
+    /// WHY: an out-of-range number is a stale cache value (probe answer is per file version), not a
+    /// user choice; losing the chosen track beats losing subtitles.
+    /// GOTCHA: fallback is index 0, not the first copied slot — slot 0 with no copy yields `None`.
     #[test]
     fn a_track_the_answer_does_not_carry_is_answered_with_the_first_copy_rather_than_with_nothing()
     {
@@ -1262,8 +1030,9 @@ mod tests {
             );
         }
 
-        // A caller that has chosen nothing is the same answer, because the player's own first
-        // stream is what a pin writes down for itself (see `SubtitleStreams::chosen`).
+        // `track: None` takes the same index-0 path; `video_playback.rs` passes
+        // `subtitle.or(streams.chosen())`, where `SubtitleStreams::chosen` is `Some(first)` only
+        // when the file has subtitle streams.
         let filter =
             subtitle_filter(None, Some(&copied), None).expect("a film with a copy has a filter");
         assert!(
@@ -1274,16 +1043,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **The film's own track is never named, whatever the state of the copy** — the regression
-    /// this refusal exists for.
+    /// The film itself is never named as a subtitle source, whatever the copy's state.
     ///
-    /// A `subtitles` filter pointed at the film opens it and streams the whole container before the
-    /// first frame is drawn — measured at 14 904 ms and 1 423 MB on a cold 1.4 GB MKV — while the
-    /// player's start is waited for under `VIDEO_START_WAIT_SECS`. So naming the film is not a slow
-    /// preview but a preview the loop abandons and kills: a spinner that ends in nothing, every
-    /// time the film is hovered, and — the answer being cached — permanently. A copy that is
-    /// still coming, a copy that has failed and a film nothing can copy are all a film played
-    /// without subtitles.
+    /// GOTCHA: a `subtitles` filter pointed at the film streams the whole container before the first
+    /// frame — measured 14 904 ms / 1 423 MB on a cold 1.4 GB MKV — against `VIDEO_START_WAIT_SECS`
+    /// (10 s), so the preview is killed and (answer cached) stays broken. Copy still coming, copy
+    /// failed, and no copy at all all mean no filter.
     #[test]
     fn the_films_own_track_is_never_named() {
         for (streams, track) in [(1usize, Some(0)), (2, Some(1)), (3, Some(2))] {
@@ -1296,8 +1061,7 @@ mod tests {
             );
         }
 
-        // And a caller that chose nothing is the same answer: a film with no small file and no
-        // sidecar has no filter at all, however the extraction ended.
+        // Nothing chosen (`None`) with no sidecar or copy is likewise no filter.
         assert_eq!(
             subtitle_filter(None, None, None),
             None,
@@ -1305,26 +1069,16 @@ mod tests {
         );
     }
 
-    /// A sidecar named for the language it is in is drawn, which is the naming a release actually
-    /// ships and the one this used to walk straight past.
+    /// A language-suffixed sidecar (`episode.en.srt`, `episode.eng.ass`) is found by `sidecar_for`
+    /// and named by `subtitle_filter`.
     ///
-    /// `episode.en.srt` beside `episode.mkv` is how an anime release writes an external track: the
-    /// language is in the name because there is more than one of them, and the file beside it that
-    /// carries the picture says nothing about which language the words are in. This looked for
-    /// `episode.srt` and stopped there, so a folder written that way was answered with the
-    /// container's own track at best and with nothing at all where the container had none — which is
-    /// a sidecar sitting right there, spelled correctly, never once looked at.
-    ///
-    /// The directory is read rather than a list of language codes guessed at, because the codes are
-    /// unbounded and a release that writes `episode.en.srt` will as happily write `episode.eng.srt`
-    /// or a code this has never heard of. One read of the video's own folder is the whole of it:
-    /// measured at 1.9ms over a folder of 1200 files, against a player launch that costs 300ms, and
-    /// it is reached only once the plain swap has already found nothing.
+    /// CONTRACT: `<stem>.<tag>.<ext>` with any tag length, matched only after the plain swap misses;
+    /// codes are read off the filename, not a table (release codes are unbounded).
+    /// WHY one folder read: measured 1.9 ms over 1200 files vs ~300 ms player launch; no tree walk.
     #[test]
     fn a_sidecar_named_for_its_language_is_drawn_rather_than_walked_past() {
-        // The switch on: these are the answers the walk has always given,
-        // which is the answer under the setting a film's subtitles are
-        // wanted for (see `VideoSubtitlesSetting`).
+        // `sidecar_for` gates on `subtitles_wanted()`; switch on so the folder read runs
+        // (`VideoSubtitlesSetting` restores it on drop).
         let _setting = VideoSubtitlesSetting::stood_at(true);
         let dir = std::env::temp_dir().join(format!("hl-lang-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the scratch folder for this test is creatable");
@@ -1342,9 +1096,8 @@ mod tests {
             found
         );
 
-        // And it has to reach the filter as that answer does: the probe asks once and the launch
-        // is handed it (see `probe_video_geometry`), so the drawing of it is a separate half and
-        // is checked here rather than assumed from the finding above.
+        // The probe caches the sidecar answer and hands it to the launch
+        // (`video_probe.rs::probe_video_geometry`); this pins the filter half separately.
         let filter = subtitle_filter(found.as_deref(), None, None)
             .expect("a sidecar carrying the language in its own name is still a sidecar");
 
@@ -1358,8 +1111,7 @@ mod tests {
              {filter}"
         );
 
-        // The longer code is the same arrangement, and pinning it here is what stops a fix for
-        // `en` from quietly being a fix for two letters only.
+        // Three-letter code (`eng`): pins that the match is not hard-coded to two letters.
         let video = dir.join("other.mkv");
         std::fs::write(&video, b"stand-in").expect("a stand-in file is writable");
         let longer = dir.join("other.eng.ass");
@@ -1384,16 +1136,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The plain swap still wins over the named one, because it is the arrangement every tool reads.
-    ///
-    /// A folder can hold both, and the one every player would pick is `episode.srt` — so a second
-    /// rule added underneath must not take the first answer away, or the file that has worked for
-    /// years starts depending on which other files happen to be beside it.
+    /// Plain `episode.srt` outranks `episode.en.srt` when both exist — the file every player reads;
+    /// its answer must not depend on what else sits in the folder.
     #[test]
     fn the_plain_sidecar_still_wins_over_one_named_for_its_language() {
-        // The switch on, as the test beside this one stands it: the answers
-        // here are the ones the walk has always given (see
-        // `VideoSubtitlesSetting`).
+        // Gate on (`subtitles_wanted()`): the folder walk runs only with the switch on.
         let _setting = VideoSubtitlesSetting::stood_at(true);
         let dir = std::env::temp_dir().join(format!("hl-lang-priority-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the scratch folder for this test is creatable");
@@ -1421,26 +1168,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A sidecar that is not beside the video is not a sidecar, and a video's own name with an
-    /// extension appended is not one either — the two boundaries a broader rule has to keep.
+    /// `sidecar_for` boundaries: a sidecar in another folder is not this film's, and
+    /// `episode.mkv.srt` (appended extension) is not a sidecar.
     ///
-    /// Both are pins on `sidecar_for` having been widened from three stats into a read of the
-    /// folder, which is the change that could plausibly have swallowed either: the folder of a film
-    /// is full of other films' subtitles, and `episode.mkv.srt` sits in the very shape the wider
-    /// rule matches. No player reads the appended form, so drawing it would be drawing a file the
-    /// user did not mean.
+    /// GOTCHA: `episode.mkv.srt` has the wider rule's shape but its tag `mkv` equals the video's own
+    /// extension, so it is rejected (no player reads the appended form); no tree walk either.
     #[test]
     fn a_sidecar_is_only_the_one_beside_the_video_and_never_the_video_s_own_name_appended() {
-        // The switch on, so the walk these boundaries pin is the one that runs
-        // rather than the gate answering the question before it is asked (see
-        // `VideoSubtitlesSetting`).
+        // Gate on (`subtitles_wanted()`): the folder walk runs only with the switch on.
         let _setting = VideoSubtitlesSetting::stood_at(true);
         let dir = std::env::temp_dir().join(format!("hl-lang-bounds-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the scratch folder for this test is creatable");
         let elsewhere = dir.join("other-folder");
         std::fs::create_dir_all(&elsewhere).expect("a scratch folder is creatable");
 
-        // `episode.mkv.srt`: the appended spelling, in the very shape the wider rule matches.
+        // Appended spelling `episode.mkv.srt`: same shape as `<stem>.<tag>.<ext>`, must be rejected.
         let video = dir.join("episode.mkv");
         std::fs::write(&video, b"stand-in").expect("a stand-in file is writable");
         std::fs::write(dir.join("episode.mkv.srt"), b"1\n")
@@ -1459,8 +1201,8 @@ mod tests {
             "and with nothing found and no streams of its own, the film is drawn without subtitles"
         );
 
-        // A sidecar in another folder, named for this video exactly. No walk: a hover must not
-        // cost a tree, and a sidecar beside some *other* film is not this film's subtitles.
+        // Sidecar in another folder, exactly named: not found, and no recursive walk (a hover must
+        // not cost a tree; another film's sidecar is not this film's subtitles).
         let video = dir.join("lonely.mkv");
         std::fs::write(&video, b"stand-in").expect("a stand-in file is writable");
         std::fs::write(elsewhere.join("lonely.en.srt"), b"1\n").expect("a sidecar is writable");
@@ -1481,13 +1223,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A video with no subtitles of its own and none beside it is played without a filter, which is
-    /// the whole of what "no subtitles" asks for.
+    /// No sidecar and no derived copy -> `subtitle_filter` returns `None` (film plays unfiltered).
     #[test]
     fn a_video_with_no_subtitles_anywhere_is_given_no_subtitle_filter() {
-        // The switch on, so the walk runs and answers nothing, rather than the
-        // gate answering the question before the walk is asked (see
-        // `VideoSubtitlesSetting`).
+        // Gate on (`subtitles_wanted()`): the folder walk runs and answers nothing.
         let _setting = VideoSubtitlesSetting::stood_at(true);
         let dir = std::env::temp_dir().join(format!("hl-none-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the scratch folder for this test is creatable");
@@ -1503,15 +1242,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A film whose own tracks are still being copied is drawn without subtitles for that hover,
-    /// which is the whole of the fault this arrangement was built for.
+    /// While own-track copies are still being written, `subtitle_filter` returns `None` (fast hover,
+    /// no subtitles) rather than naming the film.
     ///
-    /// The user chose this against the alternative of drawing the slow ones: the first hover of
-    /// a film whose subtitles are embedded is fast and has none, and every hover after the one
-    /// copying pass finishes draws the small files it wrote (see `subtitle_files`). Before this,
-    /// the filter named the film itself, and the player streamed the whole container to the
-    /// track's first packet before drawing a frame — measured cold, 14 904 ms and 1 423 MB read
-    /// on a 1.4 GB episode.
+    /// WHY: naming the film streamed the whole container before the first frame — measured cold
+    /// 14 904 ms / 1 423 MB on a 1.4 GB episode, over `VIDEO_START_WAIT_SECS`. The first hover after
+    /// the one pass finishes draws the copies (`subtitle_files.rs`).
     #[test]
     fn a_film_whose_own_tracks_are_still_being_copied_is_drawn_without_subtitles() {
         assert_eq!(
@@ -1522,15 +1258,13 @@ mod tests {
         );
     }
 
-    /// Once the one copying pass has failed, the film is still drawn without subtitles rather than
-    /// from its own track: a slow hover is not what a failure buys, a broken preview is.
+    /// After the one copy pass fails, the film still plays without subtitles — never from its own
+    /// track.
     ///
-    /// This is the other half of the regression `the_films_own_track_is_never_named` is written
-    /// for. The failure is remembered in the probe's answer — the film is not asked for a copy
-    /// again until the next run — and what that remembered failure must not become is the
-    /// whole-container read: that route overruns the ten-second wait a player's start is given,
-    /// so the preview is killed and every later hover repeats it. No subtitles and a fast film is
-    /// the answer, and the film never stops being previewable for it.
+    /// The failure is recorded in the probe answer (`subtitle_extraction_failed`): no second request
+    /// until the next run, and never the whole-container read — 14 904 ms overruns
+    /// `VIDEO_START_WAIT_SECS` (10 s), killing the preview on every hover.
+    /// XREF: `the_films_own_track_is_never_named`.
     #[test]
     fn a_film_whose_copy_has_failed_is_still_drawn_without_subtitles() {
         assert_eq!(
@@ -1542,9 +1276,8 @@ mod tests {
         );
     }
 
-    /// A track this app copied out of the film is drawn like a sidecar — a whole file, no track
-    /// number — with the container's own fonts beside it, which is what keeps an embedded
-    /// track's styling exactly as it was while the film itself is never opened.
+    /// A derived copy is drawn as a whole file (no `si=`), with `fontsdir=` when the container's own
+    /// fonts were dumped beside it — keeps embedded-track styling without opening the film.
     #[test]
     fn a_copied_track_is_drawn_with_its_fonts_and_no_track_number() {
         let dir = std::env::temp_dir().join(format!("hl-copied-{}", std::process::id()));
@@ -1577,7 +1310,7 @@ mod tests {
              {filter}"
         );
 
-        // A copy whose container attached no fonts is named alone.
+        // No dumped container fonts: no `fontsdir=`.
         let copied = DerivedSubtitles {
             tracks: vec![Some(ass)],
             fonts: None,
@@ -1594,15 +1327,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A sidecar renamed away after the probe answered is not named again — the cached answer is
-    /// stale, and a filter naming a file that is not there fails to load, which takes the
-    /// preview down with it. This is the fault a renamed sidecar used to brick a preview with.
+    /// A sidecar that vanished after the probe is not named (`is_file()` check in `subtitle_filter`);
+    /// a derived copy answers, else `None`.
+    /// GOTCHA: a filter naming a missing file fails to load and takes the preview down with it.
     #[test]
     fn a_sidecar_that_went_away_is_not_named() {
         let dir = std::env::temp_dir().join(format!("hl-stale-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the scratch folder for this test is creatable");
 
-        // The sidecar the probe saw is gone; a copy of the film's own track answers instead.
+        // Probe saw `episode.srt`; it is now gone, so `sub0.ass` answers instead.
         let missing = dir.join("episode.srt");
         let ass = dir.join("sub0.ass");
         std::fs::write(&ass, b"[Script Info]\n").expect("a stand-in copy is writable");
@@ -1623,8 +1356,8 @@ mod tests {
              load and the preview never appears: {filter}"
         );
 
-        // Gone with nothing else to draw: no filter at all rather than the missing file, and
-        // never the film's own track (see `the_films_own_track_is_never_named`).
+        // Gone with nothing else to draw: `None`, never the film (see
+        // `the_films_own_track_is_never_named`).
         assert_eq!(
             subtitle_filter(Some(&missing), None, Some(0)),
             None,
@@ -1635,13 +1368,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The whole command line an mpv video is begun with, asserted in one piece: an edit to any
-    /// flag in it is then a failing test rather than a surprise in a preview nobody on this
-    /// machine can run (there is no mpv here — see the report on this ticket).
+    /// `hover_focus_switch`: `--focus-on=never` if parsed, else `--focus-on-open=no`, else `None`.
     ///
-    /// **And no `--focus-on*` is among them**: the switch a hover is asked for the foreground with is
-    /// appended by the hover's launch alone, so that a pin's command line is the one every road had
-    /// (see `hover_focus_switch` and `video_playback::start_mpv_video_playback`).
+    /// GOTCHA: an unknown `--focus-on*` flag fails mpv's start, so a build parsing neither must be
+    /// asked for nothing.
     #[test]
     fn a_hover_asks_for_the_focus_switch_the_build_parses_and_nothing_where_it_parses_neither() {
         assert_eq!(
@@ -1662,9 +1392,9 @@ mod tests {
         );
     }
 
-    /// **The command line the spec settles on, and the command line this app had before there was a
-    /// playback trace** — the two are the same list, which is the acceptance for an untraced run: no
-    /// `--terminal`, no `--msg-level`, and nothing else that a trace would have added.
+    /// Full untraced `mpv_args` argv: byte-for-byte the pre-trace command line (no `--terminal`, no
+    /// `--msg-level`, no `--start` at 0, no `--focus-on*` — that switch is appended after `mpv_args`
+    /// by `video_playback.rs::start_mpv_video_playback` / `mpv_resident.rs`).
     #[test]
     fn the_mpv_route_is_launched_with_the_command_line_the_spec_settles_on() {
         assert_eq!(
@@ -1718,10 +1448,9 @@ mod tests {
         );
     }
 
-    /// **The whole of what a trace adds to a launch is the two flags that make the player's own log
-    /// readable**, and they are the same argv in the same order with those two lines inserted. The
-    /// untraced list is asserted above, in full, so the pair pins both halves: a run that does not
-    /// ask for the trace pays one cached atomic and hands its player exactly what it always did.
+    /// Tracing adds exactly two flags after `--no-config`: `--terminal=yes` and
+    /// `--msg-level=all=warn,ao=v,audio=v`; the rest is the untraced argv in the same order (pinned by
+    /// the test above; `playback_trace::asked` is one cached atomic read).
     #[test]
     fn a_traced_launch_is_the_untraced_command_line_plus_the_two_log_flags() {
         let launch = |traced| {
@@ -1764,12 +1493,10 @@ mod tests {
         );
     }
 
-    /// **The level a traced launch reads its player's own lines at, and the two modules raised past it**:
-    /// a device that refuses is reported at `ao` and `audio` verbosity and nowhere else, so `all=warn`
-    /// alone is a traced run with no line about the sound in it at all — which is what three captured
-    /// traced runs of the silent-film fault left behind, the state and no reason. The spelling is mpv's
-    /// own: a comma-separated list of `module=level`, with the ceiling still beside the two raised
-    /// modules for everything else the player has to say.
+    /// Traced `--msg-level` is `all=warn,ao=v,audio=v`: a refused audio device is reported only at
+    /// `ao` and `audio` verbosity (three captured silent-film traces had the state and no reason);
+    /// `all=warn` stays as the ceiling for every other module.
+    /// UNIT: mpv syntax, comma-separated `module=level`; exactly one `--msg-level` argument.
     #[test]
     fn a_traced_launch_asks_the_audio_output_and_the_audio_filter_what_would_not_open() {
         let traced = mpv_args(
@@ -1811,11 +1538,11 @@ mod tests {
         );
     }
 
-    /// **The flip-model swapchain is the thumbnail road's, and the knob is the only thing that asks
-    /// for it.** A pinned mpv whose window is a window of the desktop's is the one place a flip-model
-    /// swapchain fixes what the bitblt model gets wrong: the compositor scales the buffer to the
-    /// window's client area, so the picture fills the window by construction rather than by mpv
-    /// catching a `WM_SIZE` (see `mpv_args` and `pin_film_thumbnail`).
+    /// `flip=true` (thumbnail road) emits `--d3d11-flip=yes`; the knob is the only caller that asks
+    /// for it (bitblt is the default, see `mpv_args`).
+    /// WHY only there: a top-level player window shown via a DWM thumbnail has its buffer scaled to
+    /// the client area by the compositor, so the picture fills the window without relying on mpv
+    /// catching `WM_SIZE` (`pin_film_thumbnail.rs`).
     #[test]
     fn the_flip_model_swapchain_is_asked_for_only_on_the_thumbnail_road() {
         let with_flip = mpv_args(
@@ -1843,9 +1570,7 @@ mod tests {
         );
     }
 
-    /// The flip knob is exactly `1`: the A/B is two runs, and a value that is not the one named must
-    /// be the default road rather than a third one nobody wrote down (see
-    /// `RHP_THUMBNAIL_FLIP`).
+    /// `RHP_THUMBNAIL_FLIP` knob: exactly `"1"` is on; any other value or unset is the default road.
     #[test]
     fn the_flip_knob_is_on_for_one_and_off_for_everything_else() {
         assert_eq!(THUMBNAIL_FLIP_VARIABLE, "RHP_THUMBNAIL_FLIP");
@@ -1856,11 +1581,10 @@ mod tests {
         assert!(!thumbnail_flip_from(Some(std::ffi::OsStr::new(""))));
     }
 
-    /// **A flip-model swapchain is not a thing a layered window can have**, so the invisible road asks
-    /// for the bitblt one whatever the knob says — and the knob is overruled out loud, in the launch's
-    /// own trace, rather than dropped on the floor (see `the_thumbnail_swapchain_flip`). A knob nobody
-    /// can read back is a run nobody can compare, and this is the one case where the run's flag is not
-    /// the one asked for.
+    /// `the_thumbnail_swapchain_flip(asked, invisible) == asked && !invisible`.
+    /// GOTCHA: a layered window cannot have a flip-model swapchain, so the invisible road forces
+    /// bitblt whatever the knob says; `video_playback.rs::start_mpv_video_playback` traces the knob
+    /// as overruled (a knob nobody can read back is a run nobody can compare).
     #[test]
     fn a_layered_source_is_never_asked_for_the_flip_model_whatever_the_knob_says() {
         assert!(!the_thumbnail_swapchain_flip(false, true));
@@ -1875,18 +1599,13 @@ mod tests {
         );
     }
 
-    /// **The one flag the drag story rests on without anything else**: mpv is launched told not to
-    /// move its own window.
+    /// `--window-dragging=no` is always present, even when the input flags are dropped.
     ///
-    /// `--window-dragging` defaults to yes, and a player that moves its own window while this app
-    /// carries the pin is two things writing one position — which is the film being pulled out of
-    /// the hand and put back every tick. Whatever keeps a press off mpv's window (the pin's own
-    /// band, its chrome, the click-through style) is a fact about where that window happens to be,
-    /// and the refusal here is not.
-    ///
-    /// It is asserted apart from the whole-list test because it has to hold with the input flags
-    /// *dropped* as well: those two go together where the generated binding file cannot be written,
-    /// and this one is not part of that pair.
+    /// WHY: mpv defaults `--window-dragging=yes`, so it would move its own window with the left
+    /// button while this app carries the pin — two writers of one position (the "magnet" borders).
+    /// The pin band/click-through is about where mpv's window happens to be; this refusal is not.
+    /// Asserted apart from the full-argv test because the two input flags drop together when the
+    /// binding file cannot be written (see `MPV_PAUSE_BINDING`).
     #[test]
     fn an_mpv_player_is_launched_told_not_to_drag_its_own_window() {
         let args = mpv_args(
@@ -1916,9 +1635,8 @@ mod tests {
         );
     }
 
-    /// Subtitles are the tray's `Subtitles` row, and with it off the film is asked for none at all:
-    /// the row is answered by mpv as it is by the ffplay route, rather than left to a player that
-    /// would find and select the film's own track whatever the row says.
+    /// `video_subtitles` off: mpv gets `--sid=no` + `--sub-auto=no` (selects nothing, loads no
+    /// sidecars) rather than being left to pick the film's own track.
     #[test]
     fn an_mpv_video_is_shown_without_subtitles_where_the_row_is_off() {
         assert_eq!(
@@ -1968,8 +1686,8 @@ mod tests {
         );
     }
 
-    /// The switch under `Performance → Hardware Acceleration` is the whole of what mpv is told
-    /// about decoding, and its off position asks for a core.
+    /// `hw_accel=false` -> `--hwdec=no` (software/core); `true` -> `--hwdec=auto` (mpv's own safe
+    /// list + fallback; see `video_hw_accel_wanted`).
     #[test]
     fn an_mpv_video_is_decoded_on_the_card_only_where_the_switch_says_so() {
         assert_eq!(
@@ -2018,8 +1736,8 @@ mod tests {
         );
     }
 
-    /// A level of zero is a film with no audio rather than a film played at nothing, which is the
-    /// ffplay route's `-an` — and a film with nothing to hear is not normalised either.
+    /// Volume 0 on mpv -> `--aid=no` (no audio track; decoder saved the soundtrack) and no `--af`
+    /// even with a measured gain; matches ffplay's `-an` form (see `AudioForm`).
     #[test]
     fn a_muted_mpv_video_is_given_no_audio_and_no_filter() {
         assert_eq!(
@@ -2068,17 +1786,12 @@ mod tests {
         );
     }
 
-    /// A measured gain with `Normalize` on reaches mpv as the same libavfilter `volume` filter the
-    /// ffplay route applies, through mpv's own bridge to libavfilter.
+    /// Measured gain with `Normalize` on reaches mpv as `--af=lavfi=[volume=2.5000]`, the same
+    /// libavfilter `volume` filter ffplay applies, beside `--volume=100` (the two multiply).
     ///
-    /// **The bridge is not a preference, it is the spelling the manual gives.** The gain is
-    /// libavfilter's `volume` filter, and mpv reaches a libavfilter filter through its `lavfi`
-    /// bridge: `lavfi=[volume=…]` is what the manual's `--af` syntax asks for and what mpv's own
-    /// `--af=help` example prints for the audio bridge, where a bare `--af=volume=` reaches the
-    /// same filter only by the automatic bridge mpv falls back on for a name it has no filter of
-    /// its own for — one the manual says neither verifies arguments nor supports help output, so
-    /// the graph is named rather than left to the fallback (checked against mpv's manual and
-    /// `filters/f_lavfi.c` — see the report on this ticket).
+    /// WHY named through `lavfi=`: `--af=volume=` reaches the filter only via mpv's automatic bridge,
+    /// which the manual says neither verifies arguments nor supports help output; `lavfi=[volume=…]`
+    /// is the manual's documented spelling (checked against mpv's manual and `filters/f_lavfi.c`).
     #[test]
     fn a_measured_gain_reaches_mpv_as_the_libavfilter_volume_filter() {
         assert_eq!(
@@ -2127,7 +1840,7 @@ mod tests {
         );
     }
 
-    /// A film begun at a second is asked for that second, in the spelling the manual gives.
+    /// `start > 0` -> `--start=<secs:.3>` (3-decimal precision, same as the ffplay route).
     #[test]
     fn an_mpv_video_begun_at_a_second_is_asked_for_that_second() {
         assert_eq!(
@@ -2176,11 +1889,9 @@ mod tests {
         );
     }
 
-    /// **A player begun on a frame another player is showing is begun standing on it**: the seek is
-    /// exact rather than to the keyframe before the second, and the player is paused so that the frame
-    /// it presents is that one and stays that one until the handover lets it go (see
-    /// `pin_film_host::settle_pin_handover`). A player begun any other way is given neither flag, and
-    /// an ordinary launch is unchanged by this.
+    /// `hold=true` (pin handover from a frozen hover frame) adds `--hr-seek=yes` and `--pause`:
+    /// exact seek, then stands on that frame until `pin_film_host.rs::settle_pin_handover` releases
+    /// it. `hold=false` adds neither; ordinary launches are unchanged.
     #[test]
     fn a_player_begun_on_a_frozen_frame_is_held_there_and_seeks_to_it_exactly() {
         let held = mpv_args(
@@ -2242,17 +1953,11 @@ mod tests {
         );
     }
 
-    /// A preview box on a monitor left of or above the primary one has a negative coordinate, and
-    /// that coordinate is passed on as `+-100`: the geometry's offsets are introduced by a sign, so
-    /// a negative one is `+-100` rather than `-100` — which mpv reads as a distance from the right
-    /// or bottom edge of the display instead of a coordinate on the desktop, and which on a machine
-    /// whose second display sits above the primary puts the film on the primary display every time.
-    ///
-    /// Measured against mpv 0.41.0 on a primary display 3440x1440 with a second one at
-    /// (3440,-2160), for the preview box (3540,-2060): `--geometry=400x300+3540+-2060` puts the
-    /// window on the second display, and `--geometry=400x300` centres it on the primary at
-    /// (1520,570) — which is the fault this is the regression test for, since the box the app
-    /// asked for was on the second display.
+    /// Negative coordinates are passed as `+{x}+{y}` keeping the sign (`+-100`, never `-100`): mpv
+    /// reads a bare `-100` as a distance from the right/bottom display edge.
+    /// Measured mpv 0.41.0, primary 3440x1440, second at (3440,-2160), box (3540,-2060):
+    /// `--geometry=400x300+3540+-2060` lands on the second display; `--geometry=400x300` centres on
+    /// the primary at (1520,570) — the regression this pins.
     #[test]
     fn an_mpv_video_on_a_monitor_left_of_the_primary_one_is_asked_for_its_own_box() {
         for (x, y, which) in [(-100, 20, "left of the primary"), (20, -100, "above it")] {
@@ -2301,8 +2006,7 @@ mod tests {
             );
         }
 
-        // And a position both of whose coordinates are non-negative is spelled the same way, so
-        // there is one spelling of a box rather than two: `+0+0` is the primary display's origin.
+        // Non-negative coords use the same `+x+y` spelling (`+0+0` = primary origin); one format.
         assert!(
             mpv_args(
                 Path::new("a.mkv"),
@@ -2327,26 +2031,16 @@ mod tests {
         );
     }
 
-    /// **The size a film's box is asked for on a display whose scale is not the primary's**, which
-    /// is the regression test for the window that came up at twice the box and was put right a
-    /// second later by the tick — the fault a hover on the second display shows and a hover on the
-    /// primary one cannot.
+    /// `mpv_box_size` on a display whose scale is not the primary's, and the argv it produces.
     ///
-    /// The measurement the division rests on is written out over `mpv_box_size`. What is pinned
-    /// here is the answer this machine's second display gives it together with the command line
-    /// that answer reaches mpv as, because a size asked for wrongly is a command line right up to
-    /// the preview — and there is no preview on a machine of one scale that can fail.
-    ///
-    /// **The trace the answer rests on is not and cannot be a test**: it reads `GetWindowRect` off
-    /// a player's window on a second display, so a suite holding it would need that display, a
-    /// player window on it and a pointer there, and what it measured would be this machine's two
-    /// displays rather than the code. The window itself was read, and the readings are in the note
-    /// over `mpv_box_size` and in the report on this ticket.
+    /// Regression: a window born on the primary's scale and moved to a 200% display is rescaled by
+    /// Windows (`WM_DPICHANGED`, mpv takes the suggested rect) to 2x the box; the tick corrected it
+    /// a moment later. Measurements behind the division are in `mpv_box_size`'s doc — the
+    /// `GetWindowRect` trace cannot be a test (needs a second display, player window and pointer).
     #[test]
     fn a_box_on_a_scaled_display_is_asked_for_on_the_scale_of_the_display_the_window_is_born_on() {
-        // The fit a hover of a 3840x2160 room gives beside the pointer on a display drawn at 200%,
-        // beside a 96 DPI primary: the box is what the layout placed, and mpv is told that box on
-        // the primary's scale, which is the size Windows doubles on its way to the second display.
+        // Hover fit of a 3840x2160 room beside the pointer on a 200% display + 96 DPI primary:
+        // layout places 2864x1611; mpv is told that box in primary-scale units.
         let (asked_w, asked_h) = mpv_box_size(2864, 1611, 192, 96);
         assert_eq!(
             (asked_w, asked_h),
@@ -2399,31 +2093,24 @@ mod tests {
              window's top-left corner where a DPI change finds it (measured)"
         );
 
-        // Every box on a machine of one scale, and every box on a display drawn at the primary's
-        // scale, is asked for exactly as it stands — which is the whole of the common case, and it
-        // cannot be made worse by this: two displays at 100% are two displays at one scale.
+        // Same-scale displays pass the box through unchanged (every one-scale machine).
         assert_eq!(mpv_box_size(1720, 967, 96, 96), (1720, 967));
         assert_eq!(mpv_box_size(480, 270, 144, 144), (480, 270));
 
-        // A display scaled *below* the primary's is the same division the other way, because the
-        // window would come out smaller than the box there rather than larger.
+        // Display scaled below the primary (96 vs 192): the division runs the other way (the window
+        // would come out smaller than the box).
         assert_eq!(mpv_box_size(960, 540, 96, 192), (1920, 1080));
 
-        // And a box that does not halve evenly is a pixel out rather than a window twice the size:
-        // 967 is the fit this machine's second display gives a 3840x2160 room and it is odd, which
-        // is the trade `mpv_box_size`'s note names — the tick asserts the box itself a moment
-        // later (see `ensure_video_window_topmost`).
+        // Odd sizes land a pixel out by rounding (`967 -> 484`); the tick later asserts the box
+        // itself (`video_playback.rs::ensure_video_window_topmost`) — the trade `mpv_box_size` notes.
         assert_eq!(mpv_box_size(1720, 967, 192, 96), (860, 484));
         assert_eq!(mpv_box_size(480, 270, 192, 96), (240, 135));
     }
 
-    /// The two input flags are dropped together where the binding file could not be written, so a
-    /// player is never given half of the arrangement.
+    /// `input_conf=None` (binding file could not be written) drops both input flags.
     ///
-    /// `--input-conf` alone does not remove mpv's baked-in mouse bindings, and
-    /// `--no-input-default-bindings` alone takes `p` away with them — so a launch holding one of
-    /// the two is either a hover with a live mouse or a film the pin cannot pause. Both flags or
-    /// neither is the whole of the answer.
+    /// `--input-conf` alone leaves mpv's built-in mouse bindings (hover gets a live mouse);
+    /// `--no-input-default-bindings` alone removes `p` (pin cannot pause). Both or neither.
     #[test]
     fn a_binding_file_that_could_not_be_written_drops_both_input_flags() {
         assert_eq!(
@@ -2471,8 +2158,8 @@ mod tests {
         );
     }
 
-    /// The binding file holds the one line that pauses the film, written where the app puts what
-    /// it derives — and a write that cannot be made answers so rather than pretending.
+    /// `write_input_conf`: `false` when the folder is missing; on success the file is exactly
+    /// `MPV_PAUSE_BINDING` (`p cycle pause\n`, the key `VIDEO_PAUSE_KEY` posts).
     #[test]
     fn the_binding_file_holds_the_one_binding_and_a_write_that_fails_says_so() {
         let dir = std::env::temp_dir().join(format!("hl-mpv-conf-{}", std::process::id()));
@@ -2505,20 +2192,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A loop is begun again at zero whatever the length of the file, which is the whole of why the
-    /// rewind is a relaunch rather than a key.
+    /// `rewind_launch_seconds()` is `0.0` at every file length, and `rewind_due` fires within the
+    /// margin at 8 s, 61 s, 600 s and 7200 s.
     ///
-    /// FFmpeg's player has no key that goes to the beginning: every seek key it binds is a *fixed
-    /// increment*, so `Down` is sixty seconds back and `Left` is ten, and the mistake is invisible on
-    /// a clip shorter than a step because a step past the start clamps to the start. On a film of
-    /// ten minutes the same key is a seek to nine minutes, then to eight — the film walks backwards a
-    /// minute a pass and never plays its first nine minutes again, while this app's own clock, having
-    /// been zeroed, says it is at the beginning throughout. A bar nine minutes out with the picture
-    /// is worse than no bar.
-    ///
-    /// So the answer is a second rather than a key, and it is the beginning for every file. That
-    /// `rewind_due` says a film of any length is due still says nothing about *where* it goes, which
-    /// is why this is the other half of the decision and the half that has to be pinned down too.
+    /// WHY: ffplay seek keys are fixed increments (Down 60 s, Left 10 s) that clamp to 0 on a short
+    /// clip (hiding the bug) but walk a 10-min film 10 -> 9 -> 8 min while the zeroed app clock reads
+    /// 0; a bar 9 min off the picture is worse than none. See `rewind_launch_seconds`.
     #[test]
     fn a_loop_is_begun_again_at_the_beginning_whatever_the_length_of_the_file() {
         assert_eq!(
@@ -2529,8 +2208,8 @@ mod tests {
              than a repeat"
         );
 
-        // The step that made the mistake invisible on a short clip, asserted here so the reason the
-        // key was rejected is on the record rather than only in the note above.
+        // Same start at every duration: pins that the answer is not a key step that happens to clamp
+        // at 8 s.
         for duration in [8.0, 61.0, 600.0, 7_200.0] {
             let position = duration - REWIND_MARGIN_SECS / 2.0;
 
@@ -2548,9 +2227,8 @@ mod tests {
         }
     }
 
-    /// A player begun at a second of the file is given its loop by this app, and one begun at the
-    /// beginning is left to loop itself — which is the whole of the arrangement, and the difference
-    /// between a film that repeats and a film that repeats its last two seconds.
+    /// `loop_is_ours`: false at start 0 (ffplay `-loop 0` wraps itself), true when seeked (the loop
+    /// must be taken away from ffplay, which would otherwise repeat from the seek point).
     #[test]
     fn only_a_player_was_seeked_is_the_loop_this_apps_to_give() {
         assert!(
@@ -2563,8 +2241,8 @@ mod tests {
         );
     }
 
-    /// The rewind is posted before the end rather than at it, and never for a file nothing has
-    /// measured — the three answers that decide whether a player is asked for one.
+    /// `rewind_due`: fires within `REWIND_MARGIN_SECS` of a measured end; refuses mid-file, not
+    /// playing, unmeasured duration, and duration <= margin (0.05 s).
     #[test]
     fn the_rewind_is_posted_short_of_the_end_and_only_for_a_file_that_has_one() {
         assert!(

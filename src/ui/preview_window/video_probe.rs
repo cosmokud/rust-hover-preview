@@ -1,50 +1,54 @@
-//! What a film is asked of FFprobe: its size and length, the subtitle streams it holds, and
-//! the crop the picture is really drawn in.
+//! Video geometry probing for the preview: header answers (frame shape, pixel aspect, duration,
+//! subtitle streams, codec/fps, subtitle/attachment codec lists) and the cropdetect pass.
 //!
-//! The first three of those are one pass over one header rather than a pass each, which is what
-//! `probe_video_header` is for; the crop is a pass of its own because it decodes frames, and is
-//! the leg a hover waits for.
+//! Header answers come from one FFprobe pass (`probe_video_header`) on the FFmpeg route, or
+//! from the media stack (`video_player::header`) on the native/mpv routes (FFprobe is mpv's
+//! fallback). Cropdetect is FFmpeg-only and decodes frames, so it is its own child process.
 
 use super::*;
 
+// UNIT: cropdetect `limit` luma threshold (0..=255).
 pub(super) const VIDEO_CROPDETECT_LIMIT: &str = "24";
-// 8, not 16: 480/720/1080/1440/2160 are all multiples of 8, so a whole frame floors to itself
-// and the full-frame refusal below catches it. Round 16 floored 1080 to 1072 and was accepted.
+// 8, not 16: common frame sizes (480/720/1080/1440/2160) are multiples of 8, so a whole frame
+// floors to itself and `validate_detected_crop`'s zero-trim refusal rejects it. Round 16 floored
+// 1080 to 1072; `VIDEO_CROP_MIN_AXIS_TRIM_PX` now rejects that too, but round 8 keeps the floor
+// exact for whole frames in the first place.
 pub(super) const VIDEO_CROPDETECT_ROUND: &str = "8";
+// UNIT: frames decoded by the cropdetect pass (`-frames:v`).
 pub(super) const VIDEO_CROPDETECT_FRAMES: &str = "48";
+// UNIT: fraction of each source axis; a trim above 10% on either axis is rejected (e.g. a
+// 2.40:1 letterbox's ~26% trim).
 pub(super) const VIDEO_CROP_MAX_AXIS_TRIM_RATIO: f32 = 0.10;
+// UNIT: raw frame pixels; max |left - right| and |top - bottom| trim asymmetry (off-centre
+// tolerance).
 pub(super) const VIDEO_CROP_MAX_ASYMMETRY_PX: i32 = 12;
-// Under one detector grid step off both axes is codec padding (H.264 pads 1080 to 1088) or
-// rounding, not a letterbox.
+// Trims below 16 px on both axes are codec padding (H.264 pads 1080 to 1088) or rounding, not a
+// letterbox; at least one axis must be trimmed this much.
 pub(super) const VIDEO_CROP_MIN_AXIS_TRIM_PX: u32 = 16;
 
-/// How long either of a video's two probes is given before it is killed and the file is
-/// answered as one that could not be measured.
+/// Timeout for each FFprobe/cropdetect child waited under `wait_bounded`; a timed-out child is
+/// killed and treated as no answer.
 ///
-/// The wait this bounds is the one wait in the preview that nothing else ends: the hover is
-/// in a `PendingLoad` that is not waiting on an engine, so the cap a page is waited for under
-/// is not standing behind it, and a file no probe ever answers for is a spinner that stands
-/// at the pointer until the pointer moves. Ten seconds is what a player's own start is given
-/// (`VIDEO_START_WAIT_SECS`) and the same order as the work — forty-eight decoded frames of a
-/// 4K file is the slow case — and what a file slower than this is answered with is a video
-/// placed without its crop, which is what a file `ffprobe` could not read has always been
-/// given. If a file of the user's turns out to be slower than this, it is one constant.
+/// UNIT: seconds (10), matching `src/ui/preview_window/video_playback.rs::VIDEO_START_WAIT_SECS`
+/// and the same order as cropdetect's `VIDEO_CROPDETECT_FRAMES` decoded 4K frames.
+///
+/// WHY: the video-probe `PendingLoad` is marked `awaiting_engine`, so
+/// `src/ui/preview_window/media_data.rs::OFFICE_RENDER_WAIT_SECS` (25 s) is only a second line
+/// behind this one; this bound keeps a hung probe from holding the hover/spinner for 25 s.
+/// A timed-out header falls back to `engine_header` (`video_player::header`) on non-native
+/// routes, else `Unmeasurable`; a timed-out cropdetect pass leaves the video placed without crop.
 pub(super) const VIDEO_PROBE_TIMEOUT_SECS: u64 = 10;
 
-/// Wait for one of a probe's children, giving up after `timeout`, and answer with what it
-/// wrote or with nothing at all.
+/// Wait for `child` up to `timeout`: its `Output` on normal exit, `None` at the deadline.
 ///
-/// A child that is still running at the deadline is killed *before* anything is read of it,
-/// because what is being stopped is not the answer but the work: a cropdetect pass over a
-/// file whose frames it cannot keep up with runs until the file ends, and a hover that has
-/// given up on it is a hover that must not leave it running. The wait that follows the kill
-/// is what reaps it, and the output a killed child leaves behind is a partial line — which
-/// is the answer arm both callers already have for a probe that answered nothing.
+/// CONTRACT: on `WAIT_TIMEOUT` the child is killed and reaped (`kill`, then `wait`) before
+/// returning `None`; nothing is read from it. A cropdetect pass over a file whose frames it
+/// cannot keep up with runs to EOF, so a hover that gave up must not leave it running.
+/// On normal exit `wait_with_output` drains the pipes and reaps the child.
 ///
-/// A child that has finished needs no kill and no second wait: `wait_with_output` drains the
-/// pipes and is what closes them, and the handle being signalled is what says there is
-/// something to drain. Nothing here is recorded to strike off — the probes are adopted and
-/// never written down, a process of a few dozen milliseconds having no file to leave.
+/// GOTCHA: callers fold empty/partial output (a killed child leaves a partial line) into
+/// their no-answer arm. Callers adopt their children into the job object
+/// (`engine_processes::adopt`) without disk records, so nothing here has a record to strike off.
 pub(super) fn wait_bounded(mut child: Child, timeout: Duration) -> Option<Output> {
     let handle = HANDLE(child.as_raw_handle());
     let waited = unsafe { WaitForSingleObject(handle, timeout.as_millis() as u32) };
@@ -58,48 +62,52 @@ pub(super) fn wait_bounded(mut child: Child, timeout: Duration) -> Option<Output
     child.wait_with_output().ok()
 }
 
-/// What one read of a file's header answers: the shape of its first picture, how long it plays,
-/// and what subtitle streams it holds.
+/// One probe pass's header answer: frame shape/pixel aspect, duration, subtitle streams,
+/// codec/fps, and subtitle/attachment codec lists.
 ///
-/// The three are one read rather than three because they are all in the same header, and a read
-/// of a header is paid for twice over once it has a process of its own: a spawn to begin with,
-/// the file opened and its streams walked again, and a deadline of its own standing on the hover
-/// that waits for it. **Measured on this machine, two `ffprobe` passes run beside each other cost
-/// 34–61 ms against 31–51 ms for one pass carrying all three answers** — and the reason the two
-/// were ever apart was not one that survives being written down: each was asking for every
-/// stream, so neither could be narrowed, and two passes over one header is two walks of it.
+/// WHY one `ffprobe` pass rather than separate shape/duration/subtitle reads: every pass pays
+/// spawn, file open and its own hover deadline. Measured: two `ffprobe` passes side by side
+/// 34–61 ms vs 31–51 ms for one carrying all three; neither could narrow streams (shape wants
+/// video, subtitles want subtitle streams), so both walked the whole header.
 ///
-/// So one `ffprobe`, no stream selection, asking for every field any of the three wants.
+/// `probe_video_header` fills this from FFprobe (no `-select_streams`, all needed fields);
+/// `video_player::header` fills the native/mpv arms.
 pub(super) struct VideoHeader {
-    /// The **frame** size, in the file's own pixels: not the shape it is displayed at, which is
-    /// `displayed_shape`'s business (see `aspect`).
+    /// Width in pixels. CONTRACT: raw frame width on the FFprobe/mpv arms (apply `aspect` via
+    /// `displayed_shape`); already the displayed shape on the native arm (`engine_header`,
+    /// aspect pre-applied and forced to `(1, 1)`).
     pub(super) width: u32,
     pub(super) height: u32,
-    /// The shape of one pixel as the file states it, which is what makes a 1080 x 1080 frame a
-    /// 9:16 picture. `(1, 1)` where the file says nothing usable, which is the square pixel.
+    /// Pixel aspect `(n, d)` stated by the file; `(1, 1)` when absent/unusable or on the native
+    /// arm (which pre-applies it). A square-pixel file makes width/height the displayed shape.
     pub(super) aspect: (u32, u32),
+    /// Playback length in seconds from the container/format; `None` when unstated.
     pub(super) duration: Option<f64>,
+    /// Subtitle stream count + player-default subtitle-relative index; zeroed by
+    /// `probe_the_geometry` when `subtitles_wanted()` is false; `SubtitleStreams::default()`
+    /// (0/0) on the native/mpv arms.
     pub(super) subtitles: SubtitleStreams,
-    /// The codec name of every subtitle stream, by subtitle-relative index, which is what the
-    /// extraction command is built from: one output per codec that has a small form, at the
-    /// index `-map 0:s:<i>` masks (see `subtitle_files::extraction_args`).
+    /// Codec name per subtitle stream by subtitle-relative index, feeding
+    /// `subtitle_files::extraction_args` (`-map 0:s:<i>`); one output per codec with a small
+    /// form; empty on the native/mpv arms.
     pub(super) subtitle_codecs: Vec<String>,
-    /// The codec name of every attachment stream, in the order the container holds them, which
-    /// is the order the extraction's dump specifier counts in — the container's fonts are only
-    /// dumped, and a cover image is not, so the index has to be the container's own rather than
-    /// one this app renumbered.
+    /// Codec name per container attachment in container attachment order, the index
+    /// `-dump_attachment:t:<n>` counts in. Keeps every attachment in place (cover image
+    /// included) so font indices stay the container's own; only `ttf`/`otf` are dumped
+    /// (`subtitle_files::extraction_args`). Empty on the native/mpv arms.
     pub(super) attachment_codecs: Vec<String>,
-    /// The codec the first picture stream is in, where ffprobe named one — the name every caption's
-    /// verbose facts say, read out of the same pass that answered the shape
-    /// (`parse_video_stream_facts`).
+    /// Display codec label of the first picture stream (`parse_video_stream_facts` on the
+    /// FFprobe route, `video_player::header` on native/mpv), read by verbose caption facts
+    /// (`pin_info.rs::PinInfo::capture_verbose` via `cached_video_stream_facts`).
     pub(super) codec: Option<String>,
-    /// Frames a second the first picture stream plays at, where ffprobe stated a pace for it.
+    /// Frames per second of the first picture stream (average preferred, nominal fallback);
+    /// `None` when unstated or `0/0`.
     pub(super) fps: Option<f64>,
 }
 
-/// Whether a film's subtitle tracks are wanted at all, which is the `Preview Settings → Video
-/// → Subtitles` setting's own answer: off where the app starts, so a probe
-/// names no subtitle stream, a launch copies none out and a player draws none.
+/// Whether a film's subtitle tracks are wanted: `config.video_subtitles` (`Preview Settings →
+/// Video → Subtitles`, default false via `DEFAULT_VIDEO_SUBTITLES`; poisoned lock -> default).
+/// Off: probe omits subtitle-only entries, launch copies nothing out, player draws none.
 pub(super) fn subtitles_wanted() -> bool {
     CONFIG
         .lock()
@@ -107,15 +115,16 @@ pub(super) fn subtitles_wanted() -> bool {
         .unwrap_or(DEFAULT_VIDEO_SUBTITLES)
 }
 
-/// Read all three of a file's header answers with one pass over it: the shape of its first
-/// picture, its length, and its subtitle streams.
+/// Read the header answers with one FFprobe pass: frame shape/aspect, duration, subtitle
+/// streams, codec/fps, subtitle/attachment codec lists.
+///
+/// CONTRACT: `None` on spawn failure, `VIDEO_PROBE_TIMEOUT_SECS` timeout, or no parseable
+/// first video stream (`parse_video_picture`).
+/// ORDER: spawn, `engine_processes::adopt` into the job, then `wait_bounded`.
 pub(super) fn probe_video_header(path: &PathBuf) -> Option<VideoHeader> {
-    // Spawned rather than run through `Command::output`, which is these two calls
-    // under one name, so that the probe is in the job before it is waited on: a
-    // probe left behind by a crash would otherwise go on reading a file that nobody
-    // is waiting for. The wait that follows is bounded rather than the plain one, so
-    // that a file this probe cannot finish with is answered rather than waited on
-    // (see `wait_bounded`).
+    // Spawn first and adopt before waiting, unlike `Command::output` (which waits before a
+    // caller can adopt): a probe left behind by a crash would otherwise keep reading a file
+    // nobody waits for. `wait_bounded` kills at `VIDEO_PROBE_TIMEOUT_SECS`. stderr discarded.
     let child = engine_processes::hidden_command(
         codecs::ffprobe_program().unwrap_or_else(|| PathBuf::from("ffprobe")),
     )
@@ -126,31 +135,20 @@ pub(super) fn probe_video_header(path: &PathBuf) -> Option<VideoHeader> {
             "ignore_err",
             "-fflags",
             "+genpts+discardcorrupt+igndts",
-            // No `-select_streams`, because the streams wanted are two kinds of stream and a
-            // selection names one of them: `v:0` is the picture on its own and `s` would be the
-            // subtitles on their own, so the one selection that could carry both does not exist.
-            // Asking for the whole header and reading the two kinds out of it is what makes this
-            // one pass rather than two (see `VideoHeader`).
+            // No `-select_streams`: the pass wants two stream kinds (first video + subtitles)
+            // and no ffprobe selector unions `v` and `s`; reading both from a whole-header dump
+            // keeps it one pass (see `VideoHeader`).
             //
-            // `width` and `height` are asked of every stream rather than only of a picture, which
-            // is what puts a `width=N/A` in the output for every subtitle stream — see
-            // `parse_video_picture`, where that line is the reason the picture is read off the
-            // first video stream rather than off whichever line came last. `codec_name` rides
-            // along for the same shape of reason: it is the one field the extraction needs and
-            // the header already holds, so asking for it here saves the second read of the file
-            // the extraction's command would otherwise be built from (see `parse_stream_codecs`).
+            // `width`/`height` print for every stream, so non-video streams emit `width=N/A`;
+            // `parse_video_picture` therefore reads the first video stream, never the last pair.
+            // `codec_name` rides along for extraction (`parse_stream_codecs`) and codec/fps
+            // facts (`parse_video_stream_facts`), avoiding a second header read.
+            // `sample_aspect_ratio` likewise prints `N/A` on non-video streams;
+            // `parse_pixel_aspect` reads the first video stream's value.
             //
-            // `sample_aspect_ratio` is asked of every stream too, and prints `N/A` for a stream
-            // that is not a picture — the ratio is the other half of the shape the header answers
-            // (see `parse_pixel_aspect` and `displayed_shape`).
-            //
-            // Both of those, and `stream_disposition=default` (which is what marks the player's
-            // own first choice, see `parse_subtitle_streams`), exist in the list for the
-            // subtitle answers alone — so where the `Subtitles` switch is off they are
-            // asked for not at all, and the header pass never names a subtitle stream. The
-            // parsers tolerate their absence: they key off lines that are simply not printed
-            // (see `probe_video_geometry`, which zeroes the answers anyway, because
-            // `codec_type=subtitle` is still asked of every stream and so still prints).
+            // `stream_disposition=default` is the only subtitle-only entry, so `subtitles_wanted()`
+            // gates just that. When off, `codec_type=subtitle` still prints for every stream, so
+            // `probe_the_geometry` zeroes the subtitle answers itself (see `parse_subtitle_streams`).
             "-show_entries",
             if subtitles_wanted() {
                 "stream=index,codec_type,codec_name,width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate:stream_disposition=default:format=duration"
@@ -178,8 +176,8 @@ pub(super) fn probe_video_header(path: &PathBuf) -> Option<VideoHeader> {
     Some(VideoHeader {
         width,
         height,
-        // The frame pair above and the ratio here are the two halves of the displayed shape,
-        // and the ratio is read off the same first video stream rather than of any stream.
+        // Frame pair + ratio make the displayed shape; the ratio is read off the first video
+        // stream only (`(1, 1)` = square pixel when unstated).
         aspect: parse_pixel_aspect(&output_str).unwrap_or((1, 1)),
         duration,
         subtitles: parse_subtitle_streams(&output_str),
@@ -190,31 +188,23 @@ pub(super) fn probe_video_header(path: &PathBuf) -> Option<VideoHeader> {
     })
 }
 
-/// The **frame** of the first picture a probe's flat answer describes, and how long the file is.
+/// Frame size of the first video stream and the format duration from a flat FFprobe answer.
 ///
-/// The shape answered here is the frame's own, in the file's pixels — the shape it is *displayed*
-/// at is that frame corrected by the file's pixel aspect, which `parse_pixel_aspect` reads beside
-/// this and `displayed_shape` applies (see `probe_video_geometry`).
+/// CONTRACT: `width`/`height` are the raw frame's pixels (pixel aspect is `parse_pixel_aspect`'s
+/// answer, applied later by `displayed_shape`); `None` unless the first video stream's width
+/// and height both parse. `duration` is the format's `duration` line, `None` when unparseable,
+/// `<= 0` or non-finite.
 ///
-/// **Only the first video stream is read, and that is the whole of what this half of the parser
-/// is for.** Asking for the whole header means every stream prints its own `width` and `height`,
-/// and a stream that is not a picture prints `N/A` for both — so a parser that took the last pair
-/// it saw, which is all the shape needed when `-select_streams v:0` meant no other stream ever
-/// printed one, reads a subtitled file as a container with no picture in it and answers it
-/// `Unmeasurable` (see `probe_video_geometry`). Keying off `codec_type` and taking the first
-/// video stream instead is what makes the two answers the same answer.
-///
-/// The length is the format's own rather than a stream's, because a stream with no length of its
-/// own — a live capture, a container that does not say — answers `N/A`, which is the same answer
-/// as nothing at all here.
+/// GOTCHA: every stream prints `width`/`height` (`N/A` for non-video), so only the first
+/// `codec_type=video` stream is read. A last-pair parser would let a trailing subtitle's `N/A`
+/// erase the picture and yield `Unmeasurable` (see `probe_the_geometry`).
 pub(super) fn parse_video_picture(probe: &str) -> Option<(u32, u32, Option<f64>)> {
     let mut picture = None;
     let mut duration = None;
 
-    // Whether the stream being read is the picture, and whether one has been taken already — the two
-    // kept apart because a file may hold more than one video stream and only the first is its
-    // shape. A stream that is not a picture is read for neither, which is what keeps a subtitle
-    // stream's `N/A` pair out of the answer.
+    // `wants_picture`: current stream is the first video stream; `seen_video`: one video stream
+    // already passed. Kept apart so a second video stream is never read, and non-video streams'
+    // `N/A` width/height never become the shape or erase a captured one.
     let mut wants_picture = false;
     let mut seen_video = false;
     let mut width = None;
@@ -227,9 +217,9 @@ pub(super) fn parse_video_picture(probe: &str) -> Option<(u32, u32, Option<f64>)
         let value = value.trim();
 
         match key.trim() {
-            // A stream begins here, so what the one before it said is finished with — and only a
-            // video stream is one whose numbers were taken, so a subtitle stream's `N/A` pair can
-            // neither become the shape nor erase one.
+            // Stream boundary: flush a completed first-video pair before resetting width/height.
+            // Only a video stream's numbers were taken, so a subtitle's `N/A` pair neither
+            // becomes the shape nor erases one.
             "codec_type" => {
                 if wants_picture && width.is_some() && height.is_some() {
                     picture = Some((width?, height?));
@@ -261,14 +251,12 @@ pub(super) fn parse_video_picture(probe: &str) -> Option<(u32, u32, Option<f64>)
     Some((width, height, duration))
 }
 
-/// The shape of one pixel as the first video stream of a probe's flat answer states it, or
-/// `None` where the file says nothing usable about it.
+/// Pixel aspect `(n, d)` stated by the first video stream of a flat FFprobe answer, or `None`
+/// when unstated/`N/A`/unparseable or either part is `0`.
 ///
-/// `sample_aspect_ratio` is printed for every stream, so it is read the same way the frame pair
-/// is — off the first video stream alone — and a stream that is not a picture prints `N/A`, which
-/// parses to nothing here rather than to a ratio. A file that states `0:1` is stated as nothing
-/// too: a pixel of no width is not a shape. `(1, 1)` — the square pixel — is the caller's default,
-/// because a ratio the file never stated is a file that shows its frame as it holds it.
+/// `sample_aspect_ratio` prints for every stream (`N/A` for non-video); only the first video
+/// stream's line is read (`seen_video` rule). Caller defaults `None` to `(1, 1)` (square pixel:
+/// frame shown as held).
 pub(super) fn parse_pixel_aspect(probe: &str) -> Option<(u32, u32)> {
     let mut aspect = None;
     let mut wants_picture = false;
@@ -280,8 +268,8 @@ pub(super) fn parse_pixel_aspect(probe: &str) -> Option<(u32, u32)> {
         };
 
         match key.trim() {
-            // The same first-video-stream rule the frame pair is read with: a subtitle stream
-            // printing `N/A` here is not an answer about the picture.
+            // Same first-video-stream rule as the frame pair: a subtitle's `N/A` is not an
+            // answer about the picture.
             "codec_type" => {
                 wants_picture = value.trim() == "video" && !seen_video;
                 seen_video |= value.trim() == "video";
@@ -299,17 +287,11 @@ pub(super) fn parse_pixel_aspect(probe: &str) -> Option<(u32, u32)> {
     aspect
 }
 
-/// The subtitle streams of a probe's flat answer: how many there are and which the player would
-/// pick by itself.
+/// Subtitle stream count and player-default track from a flat FFprobe answer.
 ///
-/// The player's own choice is the first stream the container marks as the default one, and the
-/// first subtitle stream at all where the container marks none — which is how FFmpeg resolves
-/// it, and reproducing the rule here is the whole of what makes an unchosen track survive a
-/// relaunch unchanged rather than becoming whatever this app happened to guess was first.
-///
-/// The count is taken before the default is settled rather than by counting the parsed list
-/// afterwards, so that a container which marks no default still has its first subtitle stream as
-/// `first` rather than as a stream that was never looked for.
+/// CONTRACT: `first` is the subtitle-relative index of the first stream with
+/// `DISPOSITION:default=1`, else 0, clamped to `count - 1` (0 when `count == 0`). Mirrors
+/// FFmpeg's default-track resolution so an unchosen track survives a relaunch unchanged.
 pub(super) fn parse_subtitle_streams(probe: &str) -> SubtitleStreams {
     let mut count = 0usize;
     let mut default = None;
@@ -321,18 +303,16 @@ pub(super) fn parse_subtitle_streams(probe: &str) -> SubtitleStreams {
         };
         match key.trim() {
             "codec_type" => {
-                // A stream begins here, so the disposition read for the previous one is finished
-                // with. Keying off the codec type rather than off the index is what keeps the two
-                // in step for a container that has chosen not to number its streams.
+                // Stream boundary: previous disposition is done. Counting `codec_type=subtitle`
+                // lines yields the subtitle-relative index without relying on container `index`.
                 last_is_subtitle = value.trim() == "subtitle";
                 if last_is_subtitle {
                     count += 1;
                 }
             }
-            // The disposition belongs to the stream just above it, so it is only allowed to name
-            // a default while that stream is a subtitle one — otherwise the default *video*
-            // stream would be taken for a default subtitle track, which is the mistake a file
-            // with no subtitles at all would otherwise produce.
+            // Disposition belongs to the stream above it: only a subtitle stream may set the
+            // default, or a default video stream would name a subtitle track in a file with no
+            // subtitles.
             "DISPOSITION:default" if last_is_subtitle && value.trim() == "1" => {
                 default = default.or(Some(count - 1));
             }
@@ -346,20 +326,18 @@ pub(super) fn parse_subtitle_streams(probe: &str) -> SubtitleStreams {
     }
 }
 
-/// The codec name of every subtitle stream and every attachment in a probe's flat answer.
+/// Subtitle codec names (subtitle-relative order) and attachment codec names (container
+/// attachment order) from a flat FFprobe answer.
 ///
-/// The subtitle names are held by subtitle-relative index, because that is the index every other
-/// subtitle question here counts in — `-sst s:<i>`, the filter's `si=`, and the extraction's
-/// `-map 0:s:<i>` — while the attachment names are held in the container's own stream order,
-/// because that is what the extraction's `-dump_attachment:t:<n>` specifier counts in. Both are
-/// read out of the same pass that answered the shape and the streams, rather than out of a
-/// second look at the file: what each of them is for is building one command, and the command
-/// is built once per film (see `subtitle_files::extraction_args`).
+/// Subtitle-relative index is what `subtitle_files::extraction_args` (`-map 0:s:<i>`),
+/// `DerivedSubtitles::track` and `video_launch::subtitle_filter`'s track selection count in.
+/// Attachment order is what `-dump_attachment:t:<n>` counts in: cover-image and other
+/// attachments keep their slots so font indices stay the container's own; only `ttf`/`otf` are
+/// dumped (`subtitle_files::extraction_args`). Both lists come from the same pass as the shape.
 ///
-/// The name belongs to the stream *above* it in FFprobe's flat output — `codec_name` is printed
-/// before `codec_type` — so it is held until the type line says which list it goes into, the
-/// same shape the disposition above is read with. A stream of any other kind is not a name
-/// either list wants.
+/// GOTCHA: `codec_name` prints before its `codec_type` line, so it is held until that line
+/// routes it; any other stream kind discards it. A subtitle/attachment with no `codec_name`
+/// yields an empty string.
 pub(super) fn parse_stream_codecs(probe: &str) -> (Vec<String>, Vec<String>) {
     let mut subtitles = Vec::new();
     let mut attachments = Vec::new();
@@ -387,14 +365,12 @@ pub(super) fn parse_stream_codecs(probe: &str) -> (Vec<String>, Vec<String>) {
     (subtitles, attachments)
 }
 
-/// The codec and pace of a probe's flat answer's **first picture stream**: the codec's own name
-/// (`H.264`, `H.265`, `VP9`, `AV1` and the rest of `video_codec_label`'s table) and the frames a
-/// second it plays at, where the stream states one.
+/// Display codec label and frame rate of the first video stream from a flat FFprobe answer.
 ///
-/// It is read off the same first-video-stream rule the shape is: `codec_name` is printed ahead of
-/// the `codec_type` line that says which stream it belongs to, and the two pace lines after it —
-/// `avg_frame_rate` first as the average a person means by "fps", `r_frame_rate` where the file
-/// states no average. A stream printing `0/0` states nothing, which is no pace rather than a zero.
+/// CONTRACT: `codec` = `video_codec_label(codec_name)` of the first `codec_type=video` stream
+/// (`None` if missing/empty); `fps` = `avg_frame_rate` else `r_frame_rate` via
+/// `parse_frame_rate` (`0/0`/`N/A` -> `None`). Rate lines are read only inside the first video
+/// stream. GOTCHA: `codec_name` prints before `codec_type`; held until that line routes it.
 pub(super) fn parse_video_stream_facts(probe: &str) -> (Option<String>, Option<f64>) {
     let mut held_codec = None;
     let mut codec = None;
@@ -431,8 +407,8 @@ pub(super) fn parse_video_stream_facts(probe: &str) -> (Option<String>, Option<f
     (codec, avg_rate.or(r_rate))
 }
 
-/// A frame rate as FFprobe writes one — `24000/1001` — turned into the pace it names, or `None`
-/// for a ratio that names none (`0/0` and `N/A` are both that).
+/// Parse an FFprobe frame rate (`24000/1001` or bare `30`) into frames per second; `None` for
+/// unparseable/`N/A`/`0/0`, non-positive parts, or a non-finite result.
 pub(super) fn parse_frame_rate(value: &str) -> Option<f64> {
     let (numerator, denominator) = match value.split_once('/') {
         Some((numerator, denominator)) => (
@@ -448,8 +424,9 @@ pub(super) fn parse_frame_rate(value: &str) -> Option<f64> {
     (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
-/// What a video codec is called, by the name FFmpeg writes it under: the words a person reads on a
-/// caption, and the name in capitals where the table has no friendly spelling for it.
+/// Human-readable label for an FFmpeg `codec_name` (`h264` -> `H.264`, `hevc`/`h265` -> `H.265`,
+/// `mpeg4` -> `MPEG-4`, ...); unknown names are returned ASCII-uppercased (`weird_codec` ->
+/// `WEIRD_CODEC`).
 pub(super) fn video_codec_label(name: &str) -> String {
     match name {
         "h264" => "H.264".to_string(),
@@ -471,6 +448,10 @@ pub(super) fn video_codec_label(name: &str) -> String {
     }
 }
 
+/// Parse the last `crop=W:H:X:Y` token of one cropdetect log line into a `VideoCrop`.
+///
+/// UNIT: pixels. CONTRACT: requires exactly four `u32` fields; `None` if the token is absent,
+/// short, non-numeric or carries extra fields. `rfind` takes the last token on the line.
 pub(super) fn parse_cropdetect_line(line: &str) -> Option<VideoCrop> {
     let idx = line.rfind("crop=")?;
     let token = line[idx + 5..]
@@ -494,6 +475,13 @@ pub(super) fn parse_cropdetect_line(line: &str) -> Option<VideoCrop> {
     })
 }
 
+/// Whether a detected crop is a plausible letterbox/pillarbox inside a `src_w x src_h` frame.
+///
+/// CONTRACT: true only when all hold: non-zero size inside the source (`x + w <= src_w`,
+/// `y + h <= src_h`); not the full frame (`trim_x > 0 || trim_y > 0`); each axis trimmed by at
+/// most `VIDEO_CROP_MAX_AXIS_TRIM_RATIO` of that axis; at least one axis trimmed by
+/// `VIDEO_CROP_MIN_AXIS_TRIM_PX` or more; left/right and top/bottom trims each within
+/// `VIDEO_CROP_MAX_ASYMMETRY_PX` of each other. UNIT: raw frame pixels.
 pub(super) fn validate_detected_crop(crop: VideoCrop, src_w: u32, src_h: u32) -> bool {
     if crop.width == 0 || crop.height == 0 || crop.width > src_w || crop.height > src_h {
         return false;
@@ -532,7 +520,8 @@ pub(super) fn validate_detected_crop(crop: VideoCrop, src_w: u32, src_h: u32) ->
         && (trim_top - trim_bottom).abs() <= VIDEO_CROP_MAX_ASYMMETRY_PX
 }
 
-/// The detector's filter string, which is what the round it floors to is asked of.
+/// FFmpeg cropdetect filter args `cropdetect=<limit>:<round>:0` (`reset=0`).
+/// UNIT: `round=8` px floors width/height; `limit=24` is the luma black threshold.
 pub(super) fn video_cropdetect_filter() -> String {
     format!(
         "cropdetect={}:{}:0",
@@ -540,15 +529,17 @@ pub(super) fn video_cropdetect_filter() -> String {
     )
 }
 
-/// Every crop rectangle ffmpeg's detector reported for the file, with the number
-/// of frames that reported it. The source dimensions are not needed to collect
-/// them, which is what lets this run alongside the probe that reads them.
+/// Run FFmpeg cropdetect over up to `VIDEO_CROPDETECT_FRAMES` frames and count reported crop
+/// rectangles: `(width, height, x, y)` -> number of stderr lines reporting it.
+///
+/// CONTRACT: empty map on spawn failure or `VIDEO_PROBE_TIMEOUT_SECS` timeout. Needs no source
+/// dimensions, so it runs beside `probe_video_header` in `probe_the_geometry`'s scope.
+/// UNIT: raw frame pixels parsed from cropdetect's `-v info` stderr.
 pub(super) fn collect_video_crop_candidates(path: &PathBuf) -> HashMap<(u32, u32, u32, u32), u32> {
     let filter = video_cropdetect_filter();
 
-    // Spawned rather than run through `Command::output` for the same reason the
-    // ffprobe next to it is: a probe that is in the job is one a crash cannot leave
-    // reading a file with nobody waiting for it.
+    // Spawn then `engine_processes::adopt` before waiting (unlike `Command::output`): a crash
+    // cannot leave the probe reading a file with nobody waiting for it.
     let child = match engine_processes::hidden_command(
         codecs::ffmpeg_program().unwrap_or_else(|| PathBuf::from("ffmpeg")),
     )
@@ -599,8 +590,9 @@ pub(super) fn collect_video_crop_candidates(path: &PathBuf) -> HashMap<(u32, u32
     counts
 }
 
-/// The crop the detector was most sure of, among those that hold up against the
-/// source dimensions.
+/// Highest-count candidate in `counts` that passes `validate_detected_crop`; ties go to the
+/// larger `width * height` area, `None` if none is valid. Equal count and area resolve
+/// arbitrarily (HashMap iteration order).
 pub(super) fn best_valid_crop(
     counts: HashMap<(u32, u32, u32, u32), u32>,
     src_w: u32,
@@ -635,12 +627,11 @@ pub(super) fn best_valid_crop(
     best.map(|(crop, _)| crop)
 }
 
-/// The geometry a video has already been probed for, when it has been probed at all: the
-/// answer the probe gave, read from the cache and nothing else.
+/// Cached probe answer for `path`'s current `file_version` (mtime + len), or `None` if unprobed.
 ///
-/// This is the lookup the preview thread is allowed to make — it is a mutex and a hash,
-/// not two external processes — and it is what tells a hover whether its file has been
-/// measured yet (see `video_probe_due`).
+/// Cache-only lookup (cache mutex + one `file_version` metadata read, no external processes),
+/// safe on the preview thread; `dimensions::video_probe_due` treats both `Measured` and
+/// `Unmeasurable` as answered.
 pub(super) fn cached_video_geometry(path: &Path) -> Option<ProbedGeometry> {
     let key = VideoGeometryKey {
         path: path.to_path_buf(),
@@ -650,11 +641,11 @@ pub(super) fn cached_video_geometry(path: &Path) -> Option<ProbedGeometry> {
     video_geometry_cache().get(&key).cloned()
 }
 
-/// The total pixels of the film `path`, where the probe has measured it: the whole frame the file
-/// holds rather than the crop the picture is drawn in, because what the hybrid weighs is what there
-/// is to decode. It is read without cloning the geometry, since all the route wants is the one
-/// number, and `None` where the file has not been measured — which the hybrid reads as a film to
-/// hand over where FFmpeg's player is installed (see `video_hw::resolve_video_engine`).
+/// `frame_width * frame_height` of the measured film (whole raw frame, not crop), or `None` when
+/// unprobed/`Unmeasurable`.
+///
+/// UNIT: pixels (`u64`). Cache-only read, borrowed without cloning. `video_hw::resolve_video_engine`
+/// reads `None` as a film to hand over: prefers `Ffmpeg` where installed.
 pub(super) fn cached_video_source_pixels(path: &Path) -> Option<u64> {
     let key = VideoGeometryKey {
         path: path.to_path_buf(),
@@ -669,17 +660,17 @@ pub(super) fn cached_video_source_pixels(path: &Path) -> Option<u64> {
     }
 }
 
-/// Give up every probed geometry: the engine choice moved, and a geometry read by FFprobe is not
-/// the geometry a media-engine preview wants (or the reverse), so the next hover probes again.
+/// Clear all cached video geometry and `VIDEO_STREAM_FACTS`; the next hover probes again.
 ///
-/// It is given up where the choice is *read* rather than where it is written in the tray: a row
-/// moved while a preview is up is not one that reaches it, so the geometry that preview is being
-/// placed by has to stand until the next one begins (see `latch_engines_for_the_preview`). The
-/// rows that reach it for settings that are not an engine — a film's subtitles — still give it
-/// up on the click.
+/// Engine-choice moves clear it at the next preview build
+/// (`src/ui/preview_window/video_hw.rs::latch_engines_for_the_preview` -> `config::latch_engines`),
+/// not when the tray row is written, so a preview on screen keeps its geometry. Non-engine rows
+/// that change probe facts — the Subtitles toggle
+/// (`src/shell/tray/commands/toggles.rs::toggle_video_subtitles`) — send
+/// `PreviewMessage::ForgetVideoGeometry` on click.
 ///
-/// It is `pub` because the tray reaches it through the re-export `preview_window` makes, and a
-/// re-export cannot be wider than what it names.
+/// `pub` (not `pub(super)`) so `src/ui/preview_window.rs` can `pub(crate) use` it; the module
+/// itself is private.
 pub fn forget_video_geometry() {
     video_geometry_cache().clear();
     if let Ok(mut facts) = VIDEO_STREAM_FACTS.lock() {
@@ -687,18 +678,15 @@ pub fn forget_video_geometry() {
     }
 }
 
-/// Whether the geometry probe runs FFmpeg's passes for a film.
+/// Whether FFmpeg's geometry passes run: `!engine_alone && ffplay_installed`, where
+/// `engine_alone = choice == VideoEngine::Native && (!fallback || engine_takes_the_film())`.
 ///
-/// It does for every choice that may reach FFmpeg's player — `Best` and `Hybrid`, which hand a big
-/// film over, and an explicit `Ffmpeg` — and not for an explicit `Native` with nothing to hand the
-/// film on: the engine alone answers there, and FFmpeg's passes would be work for a player nobody
-/// hands it to. An explicit `Native` with the fallback on is the engine alone too *where the engine
-/// will take the film*; a film it will not take is handed on, so the passes run and the player that
-/// gets it is given a geometry rather than a bare window (see `VideoEngine` and
-/// `probe_video_geometry`).
-///
-/// `engine_takes_the_film` is asked only where the answer matters, which is what keeps the file
-/// from being opened for a choice that does not consult it.
+/// CONTRACT: non-`Native` choices (`Best`, `Hybrid`, `Ffmpeg`, `Mpv`) return `ffplay_installed`;
+/// `probe_the_geometry` still routes an installed mpv to its header-only arm before the FFmpeg
+/// passes. Explicit `Native` without fallback returns false without calling
+/// `engine_takes_the_film`; `Native` with fallback on calls it once (which may open the file via
+/// `named_for_the_media_engine` -> `video_player::plays`) and runs the passes only when the
+/// engine declines the film, which is the one it hands on (see `probe_the_geometry`).
 pub(super) fn probe_runs_ffmpeg(
     choice: VideoEngine,
     fallback: bool,
@@ -709,17 +697,16 @@ pub(super) fn probe_runs_ffmpeg(
     !engine_alone && ffplay_installed
 }
 
-/// Probe a video's geometry, from the cache when the file and its version have been
-/// probed before.
+/// Probe `path`'s geometry: cached answer if present, else `probe_the_geometry`.
 ///
-/// This is the one caller that may run the two external processes, so it is only ever
-/// called from a thread whose waiting does not matter: the load worker, and the probe a
-/// hover is waiting on (see `video_probe_due` in the preview loop). What it answers is
-/// held — the failure included — so the next hover of the file is a lookup.
-/// **A file read from cold is the one wait a pin's first seconds are made of**, and the trace says
-/// whether what was slow was this or the window: a probe that was already answered is the arithmetic
-/// below, and a cold one is two external processes for FFmpeg's arm or a header read for mpv's — the
-/// answer a box, a swap and a caption's arrival are all held for (see `pin_trace`).
+/// Runs external processes on the FFmpeg arm, so callers must be off the preview thread:
+/// `load.rs::load_video_thumbnail` (load worker) and `requests.rs::spawn_video_probe` (hover
+/// probe thread). Answers are cached per path+version, `Unmeasurable` included, so a repeat
+/// hover is a lookup.
+///
+/// Cold probes are traced to `pin_trace` (`probe cold ... asked` / `probe ... answered after
+/// Nms`, file name only via `pin_trace::path_name`): one wait behind a box, a swap and a
+/// caption's arrival.
 pub(super) fn probe_video_geometry(path: &PathBuf) -> ProbedGeometry {
     let cold = cached_video_geometry(path).is_none();
     let asked_at = std::time::Instant::now();
@@ -741,8 +728,8 @@ pub(super) fn probe_video_geometry(path: &PathBuf) -> ProbedGeometry {
     answer
 }
 
-/// The probe itself: the cache first, and the passes where the file has not been measured (see
-/// `probe_video_geometry`, which is the only caller and the one that writes the wait down).
+/// `probe_video_geometry`'s uncached body (its only caller): cache lookup, arm selection
+/// (`native` / `mpv` / FFmpeg passes), geometry build and cache insert.
 fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
     let key = VideoGeometryKey {
         path: path.clone(),
@@ -753,80 +740,60 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
         return cached.clone();
     }
 
-    // Two external processes, and the detector is the one that decodes frames: neither needs
-    // the other's answer until the crop is validated, so they run at once and the hover waits
-    // for the slower one rather than for both in turn.
+    // FFmpeg arm: `probe_video_header` + `collect_video_crop_candidates` run concurrently in
+    // `std::thread::scope`, plus a sidecar `read_dir` leg when subtitles are wanted; the hover
+    // waits for the slowest leg rather than each in turn.
     //
-    // **A file's subtitle streams used to be a third of them**, run beside these two on the
-    // reasoning that a header read does not wait on a decode — which was true, and left a hover
-    // paying a third spawn and a third deadline for a read that shares a header with the shape
-    // and the length anyway. It is the same pass now (see `probe_video_header`), so the count is
-    // still in hand before the hover's player is launched and the hover waits for two processes
-    // rather than three.
+    // WHY concurrent: cropdetect decodes up to `VIDEO_CROPDETECT_FRAMES` frames and is the slow
+    // leg; neither child needs the other's answer until the crop is validated. Subtitles share
+    // the header pass (`probe_video_header`), so this is two child processes, not three.
     //
-    // **A read of the film's own folder is a third leg, and it is here rather than at the launch
-    // for the same reason the gain scan above was moved off the other thread.** Finding the
-    // sidecar beside a film is a `read_dir` of that folder (see `video_launch::sidecar_for`), and
-    // it was being walked from inside `start_video_playback` — which is the preview thread, the one
-    // thread that must not wait, and which every seek, resize, volume change and track change goes
-    // back through. It was also the only cold-sensitive piece of the whole path: the subtitle
-    // filter itself costs ~40-120ms even on a 4K file carrying 120 000 subtitle events, so a hover
-    // is slow cold and fast warm because of the walk and not because of libass.
+    // WHY sidecar walk here, not at launch: `video_launch::sidecar_for` is a `read_dir` of the
+    // film's folder and used to run inside `start_video_playback` on the preview thread (which
+    // every seek, resize, volume and track change re-enters). It is cached per file+version so a
+    // relaunch never walks the folder again; it adds no spawn or deadline and runs behind the two
+    // processes it would usually be faster than. Measured: the subtitle filter itself costs
+    // ~40-120 ms even on a 4K file with 120 000 subtitle events, so cold-vs-warm hover latency
+    // was the folder walk, not libass.
     //
-    // A third leg is nearly free here, which is the whole of what moving it buys. It is a
-    // `read_dir` rather than a process, so it costs no spawn and adds no deadline, and the hover
-    // waits for the slowest of the three legs rather than for all of them in turn — so the walk is
-    // now behind the two processes it was very likely to be slower than anyway. And it is asked
-    // once per file and version rather than once per launch, so a resize no longer pays it again.
-    // A native choice asks the engine alone where the engine will take the film and nothing will
-    // hand it on: the shape is the engine's own, and there is no crop to detect, no subtitle stream
-    // to copy, no sidecar to find and no gain to measure for a player that renders frames and
-    // nothing else. Every other case may reach FFmpeg's player, and it is this probe that reads the
-    // size the hybrid decides on — so FFmpeg's passes run for it, exactly as the default did before
-    // the engine was a setting (see `VideoEngine::Hybrid`). An explicit native choice with the
-    // fallback on runs them for a film the engine will not take, which is the one it hands on, so
-    // the player that gets it is given a geometry rather than a bare window.
+    // `native` arm (`!probe_runs_ffmpeg`): explicit `Native` alone with the engine, or any choice
+    // when FFmpeg's player is not installed (`ffplay_installed == false`). `engine_header` only:
+    // no cropdetect, sidecar, subtitle resolve or gain scan, because the media engine renders
+    // frames with no filter chain.
     //
-    // **mpv is the case between the two: it wants a header and neither of FFmpeg's passes.**
-    // mpv draws the picture uncropped and finds its own sidecars, so `collect_video_crop_candidates`
-    // decodes frames and `sidecar_for` walks the folder for answers mpv never reads — while the
-    // shape the box is placed at and the length the loop and the pin read are one read of the file's
-    // own header. **That read is the media stack's rather than FFprobe's**, which is the whole of
-    // what keeps mpv independent of FFmpeg: a container's shape is in a source reader's media type
-    // and its length in the media source's presentation attribute, so a machine with no FFmpeg on it
-    // at all can still answer both (see `video_player::header`). FFprobe's pass is the
-    // fall-through for a container the stack will not open, not the road.
+    // `mpv` arm: mpv draws uncropped and handles its own subtitles (Subtitles on:
+    // `--sub-auto=fuzzy`; off: `--sid=no --sub-auto=no`, see `mpv_args`), so it wants a header and
+    // neither FFmpeg pass. Media stack (`video_player::header`) gives shape and container duration
+    // without FFmpeg; `probe_video_header` is only the fallback for a container the stack will not
+    // open, keeping mpv independent of FFmpeg installs.
     let native = {
-        // The choice the preview being probed for was built under rather than the setting of
-        // now, which is the same read `video_route` makes: a probe run under one engine and a
-        // preview placed by another is a geometry neither of them wants (see
-        // `video_engine_in_effect`).
+        // Latched choice for the preview being built, not the live setting: same read
+        // `video_hw::engine_choice` / `video_route` make
+        // (`crate::config::config::video_engine_in_effect`). A probe under one engine and a
+        // preview placed by another is a geometry neither wants.
         let (choice, fallback) = crate::config::config::video_engine_in_effect();
         !probe_runs_ffmpeg(choice, fallback, VideoEngine::Ffmpeg.installed(), || {
             named_for_the_media_engine(path)
         })
     };
 
-    // The mpv route is asked of the rule that owns it rather than restated here. Its install is
-    // not the whole of the answer — `Best` reaches mpv, an explicit `Mpv` is the engine alone, and
-    // the fall-through of every other choice deliberately does not reach it — so a second
-    // statement of the rule here would be a copy that drifts (see `resolve_video_engine`).
+    // Ask `video_route` for the mpv decision rather than restating the engine rule here (see
+    // `video_hw::resolve_video_engine`): `Best` prefers mpv when installed; an explicit `Mpv` is
+    // alone with fallback off and falls through to `Native`/`Ffmpeg` with it on; other choices'
+    // fall-through never includes mpv.
     //
-    // It is safe to ask from here: `video_route` locks the configuration itself and no lock of
-    // this one is held across the call above, and it never comes back through this probe — it
-    // reads the geometry cache, the install and the media engine's own per-file answer, and asks
-    // neither FFprobe nor the detector (see `video_route`).
+    // Safe here: no lock is held across this call (`video_route` takes `CONFIG` itself) and it
+    // never re-enters this probe — it reads the geometry cache, installs and the media engine's
+    // per-file answer (`video_player::plays`), asking neither FFprobe nor cropdetect.
     let mpv = video_route(path) == VideoRoute::Mpv;
 
-    // What the media engine's own read of the file answers with: the shape, and the length the
-    // container states (see `video_player::header`). No subtitle streams, because the read that
-    // names them is FFprobe's and this one never asks (see `video_player`).
+    // Media-stack header (`src/readers/video_player/playback.rs::header`): frame size + aspect,
+    // container duration, codec, fps. No subtitle/attachment stream lists (those are FFprobe's).
     let engine_header = || {
-        // `header` answers the frame's own size and the ratio beside it, so the displayed shape is
-        // made here — nothing below may re-apply a ratio. An engine frame is delivered without a
-        // filter chain in front of it (see `probe_video_geometry`'s crop note), so the proportion is
-        // the engine's own and has already been taken; only FFmpeg's player, which is handed the raw
-        // frame, is told about a pixel aspect (see the `vf` chain in `start_video_playback_where`).
+        // `header` gives raw frame + aspect; pre-apply `displayed_shape` here and force aspect to
+        // `(1, 1)` so nothing later re-applies it. The media engine gets no filter chain (frames
+        // are handed over as-is); only FFmpeg's player is told the ratio via
+        // `video_playback::the_video_chain`.
         video_player::header(path).map(|header| {
             let (width, height) = video_player::displayed_shape(
                 header.frame_width,
@@ -837,13 +804,14 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
                 width,
                 height,
                 aspect: (1, 1),
-                // **The length the container states rather than nothing.** The engine does not know
-                // one until the file is playing, but the *container* does, and that is what a pinned
-                // film's bar is drawn against (see `pin_duration`).
+                // Container-stated length (`presentation_duration`, `None` when unstated) rather
+                // than nothing: the engine does not know its length until playing, but a pinned
+                // film's bar is drawn against this (`pin_playback::pin_duration` ->
+                // `PinTransport::duration`).
                 duration: header.duration,
                 subtitles: SubtitleStreams::default(),
-                // Nothing read the streams, so nothing knows a codec name — which is the same
-                // answer the extraction takes as "no track to copy" (see `extraction_due`).
+                // No subtitle/attachment stream names from this read; empty lists keep
+                // `subtitle_files::extraction_due` false ("no track to copy").
                 subtitle_codecs: Vec::new(),
                 attachment_codecs: Vec::new(),
                 codec: header.codec.map(str::to_string),
@@ -855,16 +823,16 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
     let (header, candidates, sidecar) = if native {
         (engine_header(), Default::default(), None)
     } else if mpv {
-        // The media stack's own read first, because it is this app's and needs nothing installed;
-        // FFprobe's pass only where the container is one the stack will not open, which is the file
-        // that would otherwise be placed with no box and given no length at all.
+        // Media stack first (needs nothing installed); `probe_video_header` only for a container
+        // the stack will not open, else the file gets no box and no length.
         (
             video_player::header(path)
                 .map(|header| VideoHeader {
                     width: header.frame_width,
                     height: header.frame_height,
-                    // The ratio is stated rather than applied, because FFmpeg's player is the one
-                    // told about a pixel aspect while mpv applies the file's own (see `mpv_args`).
+                    // Raw frame + stated ratio: `probe_the_geometry` applies `displayed_shape`
+                    // for the box (`VideoGeometry.width/height`); mpv renders with the file's
+                    // own SAR.
                     aspect: header.aspect,
                     duration: header.duration,
                     subtitles: SubtitleStreams::default(),
@@ -881,10 +849,8 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
         std::thread::scope(|scope| {
             let header = scope.spawn(|| probe_video_header(path));
             let candidates = scope.spawn(|| collect_video_crop_candidates(path));
-            // The sidecar leg runs only where subtitles are wanted: it is a walk of
-            // the film's folder for a file nothing would ever draw beside the film
-            // otherwise, and the walk is paid whether it answers or not (see
-            // `video_launch::sidecar_for`, which holds the gate itself too).
+            // Sidecar leg only when subtitles are wanted: a folder `read_dir` paid whether or
+            // not it finds a file; `video_launch::sidecar_for` re-checks the same gate.
             let sidecar = if subtitles_wanted() {
                 Some(scope.spawn(|| video_launch::sidecar_for(path)))
             } else {
@@ -899,14 +865,11 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
         })
     };
 
-    // A file FFmpeg is not there for — or one its own probe could not read — is asked of
-    // the media engine Windows has, which is also the engine that would play it. That is
-    // the whole of the fallback's geometry: there is no crop to detect, because cropdetect
-    // is an FFmpeg filter and the engine is handed the frame as the file holds it. It is
-    // also the whole of what is known of such a file's subtitles, which is nothing: the
-    // engine answers with a shape, and the read that would have said what else the file
-    // holds is the one that could not read it (see `video_subtitles`). A native route has
-    // already taken this answer above, so the fallback is the FFmpeg arm's alone.
+    // Non-native fallback: if the FFprobe header failed (or on the mpv arm both earlier header
+    // reads failed), try the media stack (`engine_header`) — shape/duration/codec/fps only, no
+    // subtitle streams (FFprobe is the only reader of those). The native arm already took
+    // `engine_header` above, so this `or_else` serves the non-native arms. GOTCHA: on the FFmpeg
+    // arm cropdetect candidates can still be present when only the FFprobe header failed.
     let header = if native {
         header
     } else {
@@ -914,14 +877,11 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
     };
 
     let Some(header) = header else {
-        // No picture in the file at all — which leaves two answers, and the one that matters
-        // is asked first. A container of a video's name whose streams hold a sound and no
-        // picture is a song: the sound is probed for, and a machine that can play it is
-        // answered as one from here on, because the router asks this verdict before it asks
-        // the video list — so the hover that is replayed for this probe is laid out as the
-        // card it is rather than dropped as a video with no shape (see
-        // `audio_formats::probed_audio_only`). What is left is a file nothing here can read,
-        // which is the answer this arm always gave it.
+        // No header/picture at all. Probe the sound first: a video-named container holding a
+        // playable audio stream and no picture is answered as audio from here on
+        // (`audio_formats::remember_audio_only`; `src/formats/routing.rs` checks this verdict
+        // before the video list, so the replayed hover lays out the audio card instead of a
+        // shapeless video). Otherwise cache `Unmeasurable` as before.
         let playable = audio_track::ask(path, || probe_audio_track(path)).is_some();
 
         if playable {
@@ -946,9 +906,9 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
         fps,
     } = header;
 
-    // The codec and pace are kept beside the geometry, for the facts a caption's verbose mode
-    // says: written before the geometry is inserted, so a lookup that finds the geometry finds
-    // the pair that came with it.
+    // Codec/fps for verbose caption facts (`pin_info::PinInfo::capture_verbose` via
+    // `cached_video_stream_facts`); stored only when either is `Some` and before the geometry
+    // insert, so a geometry lookup finds the facts that came with it.
     if codec.is_some() || fps.is_some() {
         if let Ok(mut facts) = VIDEO_STREAM_FACTS.lock() {
             facts.insert(
@@ -961,72 +921,43 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
         }
     }
 
-    // The gate is answered here rather than left to the parsers: the header pass names
-    // no subtitle stream where the switch is off (see `probe_video_header`), but it
-    // still prints a `codec_type=subtitle` line for every subtitle stream the file
-    // holds, so the parsers would still count a stream nothing may draw. The three
-    // answers are zeroed whatever the header said, which is what turns every
-    // subtitle path off for this file — the pin's track rows, `extraction_due` and
-    // the filter all read them out of the geometry entry below.
+    // Enforce the Subtitles switch here, not in the parsers: with the switch off the header pass
+    // still prints `codec_type=subtitle` for every stream (that field is always requested), so
+    // `parse_subtitle_streams`/`parse_stream_codecs` would still report streams. Zero all three
+    // subtitle answers in the cached geometry; pin track rows, `extraction_due` and
+    // `subtitle_filter` read them from there.
     let (subtitles, subtitle_codecs, attachment_codecs) = if subtitles_wanted() {
         (subtitles, subtitle_codecs, attachment_codecs)
     } else {
         (SubtitleStreams::default(), Vec::new(), Vec::new())
     };
 
-    // The film's soundtrack is measured beside its geometry where `Normalize` is on for videos —
-    // but on a thread of its own, and that is the whole of the change.
-    //
-    // **A gain measurement decodes every sample of the file, so its cost is the length of the
-    // film rather than anything about the film.** Measured: 828ms for a twenty-second 2160p HEVC
-    // clip, against 238ms for the cropdetect pass beside it and 31ms for the header read — and the
-    // clip is the short case, because the decoder is what is being waited on and a full-length
-    // episode is two orders of magnitude longer than that. It was being waited on *here*, on the
-    // thread the hover is waiting on, so a user who had turned `Normalize` on for videos paid a
-    // decode of the whole film before the first frame of it was asked for.
-    //
-    // Nothing is lost by moving it. `start_video_playback` already asks for the gain, and where
-    // nothing has measured it yet it starts the scan itself and plays the film as the file holds
-    // it — so this was a second measurement of the same thing, on the one thread that must not be
-    // waiting, for a gain the very next launch already knows how to do without.
-    //
-    // At the setting's own start (`Normalize` is off for videos) this is nothing at all, and it
-    // stays nothing at every setting — which is what "no full-file decode on the way to a first
-    // frame" has to mean to be worth anything. The gate is the setting's own — the one the
-    // launch reads too (see `normalizing_video` and `start_video_playback`) — and not ffmpeg's
-    // presence, which is all `spawn_gain_scan` asks of its own: a machine that could measure
-    // but a user who has not asked it to is a machine that measures nothing here. Nothing
-    // tests the gate: the spawn sits behind probes that need FFmpeg, and the one observable
-    // that tells a spawned scan from an unspawed one is the gain it leaves behind — readable
-    // only once the whole-file decode the scan is has run, which is a wall-clock assertion
-    // rather than a seam.
-    // A native route measures nothing, and the reason is the launch rather than this thread: the
-    // gain is applied by FFmpeg's player's own filter, and a media-engine video is drawn from the
-    // engine's frames with nothing in front of them. Asking FFmpeg to decode the whole film for a
-    // gain nothing will use is the same leak the two probes above were spared here.
+    // Gain scan: `Normalize` for videos on (`normalizing_video` = `config.normalize_video_volume`
+    // && `codecs::normalize_available()`), spawned on its own thread (`spawn_gain_scan`) so the
+    // probe never waits on a full-file decode. A gain measurement decodes every sample: measured
+    // 828 ms for a 20 s 2160p HEVC clip vs 238 ms cropdetect and 31 ms header, and a full episode
+    // is orders of magnitude longer. `video_playback::start_video_playback_where` already asks
+    // `audio_track::gain` at launch and starts the scan itself/plays unnormalized while unmeasured,
+    // so moving it here loses nothing and keeps whole-file decode off the first-frame path.
+    // `spawn_gain_scan` itself only checks an already-measured gain and the in-flight claim
+    // (`MEASURING_GAIN`); the native arm skips the scan because the media engine applies no gain
+    // filter. No direct test of the gate: the spawn sits behind FFmpeg probes and the only
+    // observable is the gain after a full decode.
     if !native && normalizing_video() {
         spawn_gain_scan(path);
     }
 
-    // **What is already copied out of the film is read here, once, and the copy of what is not
-    // there yet is asked for by the launch rather than by this probe.** The pass that makes one
-    // is a whole read of the film (see `subtitle_files`), and asking for it here would ask for
-    // it on behalf of a hover the pointer may only be passing over — so the ask is placed where
-    // a film is actually put on screen (see `subtitle_files::request_extraction`), and what a
-    // *dropped* copy costs is the read of a film nobody is watching.
-    //
-    // What this probe leaves for that launch is the answer itself: the small files a pass before
-    // it left, the sidecar beside the film, and the codec names the pass's own command is built
-    // from, all held together in the geometry entry below.
+    // `subtitle_files::resolve` only reads back what a finished extraction pass already left
+    // (`sub<i>` files); it never spawns the pass. The pass is a whole-film read and is asked at
+    // launch (`subtitle_files::request_extraction` from
+    // `video_playback::start_video_playback_where`) so a hover the pointer merely passes over
+    // never pays it. The geometry carries `derived`, `sidecar` and the codec lists so the launch
+    // needs one lookup.
     let derived = if native || mpv || !subtitles_wanted() {
-        // A player that shows no subtitles has nothing to draw from a copied track, so the folder
-        // is not read for one either (see `subtitle_files` and `video_player`); the switch off is
-        // that same answer for the whole of the file, and `resolve` holds it too.
-        //
-        // **mpv is the second player that reads nothing this app writes**: it draws the film's
-        // own tracks and the sidecars beside it by itself, so a copy of a track is a file nothing
-        // will open — and the launch does not ask for one on that route either (see
-        // `start_video_playback`, which is where the ask is placed).
+        // Native/mpv or Subtitles off: no folder read for copied tracks. Native draws no
+        // subtitles; mpv handles its own tracks/sidecars (`mpv_args`: `--sub-auto=fuzzy` when
+        // on, `--sid=no --sub-auto=no` when off) and its launch arm returns before
+        // `request_extraction`. `subtitle_files::resolve` re-checks `subtitles_wanted` too.
         None
     } else {
         subtitle_files::resolve(path, &subtitle_codecs)
@@ -1034,22 +965,15 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
 
     let crop = best_valid_crop(candidates, src_w, src_h);
 
-    // The frame is kept beside the crop rather than only in the shape, because the two players
-    // are told about a crop in different terms: FFmpeg's player in pixels, and the media engine
-    // as a share of the frame the rectangle was cut from (see `video_player::Crop`).
+    // `frame_width/frame_height` hold the raw frame while `width/height` hold the displayed
+    // shape (crop or full frame, `displayed_shape` with `aspect`): FFmpeg's player takes the
+    // crop in raw-frame pixels and squares via `video_playback::the_video_chain`, while the media
+    // engine gets the crop as a normalized share of the raw frame (`video_player::Crop`).
     //
-    // **The crop stays in the file's own pixels while the shape is the one it is displayed at**,
-    // which is the split `frame_width/frame_height` beside `width/height` carries: FFmpeg's player
-    // is told the rectangle in the frame's pixels and squares the pixels itself afterwards (see the
-    // `vf` chain in `start_video_playback_where`), and the engine is told the rectangle as a share
-    // of the raw frame while the destination is the displayed shape (see `Crop::frame_width`).
-    //
-    // The sidecar is held beside the shape rather than looked for again at the launch, which is
-    // the whole of what it is here for: `video_sidecar` reads it from this cache entry, so the
-    // launch draws a film beside a subtitle file without ever touching the folder again. The
-    // derived files are here for the same reason, and they are read off the disk *now* rather
-    // than when the extraction finishes, because both answers are one lookup for the launch and
-    // the folder is what the next probe would ask again anyway.
+    // `sidecar`/`derived` are cached here so the launch reads them off the geometry it already
+    // holds (`video_playback::start_video_playback_where`; `dimensions::video_sidecar` is a
+    // `#[cfg(test)]` accessor) and never walks the folder on the preview thread. `derived` is
+    // read from disk now (`subtitle_files::resolve`), not awaited from a running extraction.
     let geometry = if let Some(crop) = crop {
         let (width, height) = video_player::displayed_shape(crop.width, crop.height, src_aspect);
         VideoGeometry {
@@ -1062,13 +986,13 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
             subtitles,
             sidecar,
             derived,
-            // The names the extraction's own command is built from, held so the launch that asks
-            // for the pass needs no second read of the header (see `subtitle_codecs`).
+            // Extraction command's codec inputs, cached so `request_extraction` needs no second
+            // header read (see `VideoHeader::subtitle_codecs`).
             subtitle_codecs,
             attachment_codecs,
-            // Nothing has failed yet as far as this probe knows: a failure is written by the
-            // extraction thread into this very entry, and a probe that finds an entry answers
-            // from it instead of running again (see the cache lookup at the top).
+            // Fresh geometry entry: no extraction has failed yet. A failure is written into
+            // this cache entry by `subtitle_files::finish`; later probes hit the cache lookup at
+            // the top and do not re-probe.
             subtitle_extraction_failed: false,
         }
     } else {
@@ -1090,8 +1014,8 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
     };
 
     let mut cache = video_geometry_cache();
-    // Cloned rather than moved, which is the whole of what dropping `Copy` costs: one string
-    // copy per file, once, on the thread that was going to wait for two processes anyway.
+    // Cloned because `VideoGeometry` is not `Copy` (holds `Vec`s/`PathBuf`s): one clone per cold
+    // probe keeps a copy in the cache and hands one to the caller.
     cache.insert(key, ProbedGeometry::Measured(geometry.clone()));
 
     ProbedGeometry::Measured(geometry)
