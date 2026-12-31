@@ -1,8 +1,12 @@
 use super::*;
 
-/// **A step that grows is a step whose window has to be down before its film is**, and one that
-/// shrinks is the other way round (see `apply_pin_drag`). The direction is read off the box the step
-/// came from against the one it goes to, on either axis.
+/// Per-axis growth direction of a resize step (`src/ui/preview_window/pin_geometry.rs::a_resize_step_grows`).
+///
+/// CONTRACT: true iff either axis extent grew (`now` wider or taller than `was`); per axis, not by area
+/// or containment, so a box pulled wider while shorter still counts as growth. Equal extents -> false.
+/// ORDER: selects the commit order in `src/ui/preview_window/pin_geometry.rs::apply_pin_drag`: growth
+/// paints the pin (`render_pinned_preview_at`) before `place_pinned_siblings`; shrink (and equal, where
+/// both commits write the same box) places siblings first.
 #[test]
 fn a_resize_step_grows_where_either_side_of_it_is_pulled_out() {
     let at = (100, 100, 500, 400);
@@ -34,10 +38,9 @@ fn a_resize_step_grows_where_either_side_of_it_is_pulled_out() {
 
 #[test]
 fn a_resize_keeps_the_shape_of_what_is_pinned() {
-    // A media box 400 x 300, dragged by its right edge 200 to the right: the media grows by
-    // half in both directions rather than being stretched sideways, the edge that was not
-    // dragged stays where it was, and the window grows around the line it was on — which is
-    // what an image viewer does with a picture it is being made wider.
+    // 400x300 media dragged 200 px by its right edge: Shaped frame scales both axes by the same
+    // factor (600x450, 1.5x), keeps the undragged left edge (x=400), and grows around the old
+    // vertical centre line (y centre 450).
     let content = dragged(edge(false, false, true, false), 200, 0);
     assert_eq!(content, (400, 225, 1000, 675));
     assert_eq!(
@@ -46,14 +49,13 @@ fn a_resize_keeps_the_shape_of_what_is_pinned() {
         "the media keeps its shape"
     );
 
-    // And the same drag from the left edge grows it away to the left, with the right edge it
-    // did not drag the one that stays.
+    // Left edge, dx -200: grows leftward; undragged right edge stays at x=800.
     assert_eq!(
         dragged(edge(true, false, false, false), -200, 0),
         (200, 225, 800, 675)
     );
 
-    // A vertical edge keeps the horizontal line it was on for the same reason.
+    // Vertical edges keep the horizontal centre line; bottom/top edges pin the opposite edge.
     assert_eq!(
         dragged(edge(false, false, false, true), 0, 150),
         (300, 300, 900, 750)
@@ -63,13 +65,13 @@ fn a_resize_keeps_the_shape_of_what_is_pinned() {
         (300, 150, 900, 600)
     );
 
-    // A corner asks for both sides at once, and what the shape allows is one of the two
-    // answers: the nearer of them to what the hand asked for is the one the box takes.
+    // Corner: of the width-driven and height-driven aspect candidates, the one with smaller
+    // squared error to the wanted (600, 330) wins (before room clamps).
     assert_eq!(
         dragged(edge(false, false, true, true), 200, 30),
         (400, 300, 1000, 750)
     );
-    // And the corner opposite the one being dragged is the one that stays.
+    // Undragged corner (bottom-right, 800,600) stays fixed.
     assert_eq!(
         dragged(edge(true, true, false, false), 100, 75),
         (500, 375, 800, 600),
@@ -77,20 +79,17 @@ fn a_resize_keeps_the_shape_of_what_is_pinned() {
     );
 }
 
-/// A corner dragged against the room the media is kept inside moves the box with the hand the whole
-/// way, a pixel at a time, and stops at the room's edge rather than jumping to it.
+/// A corner dragged up against the room's edge follows the hand one pixel at a time and stops at the edge.
 ///
-/// This is the shape of the bug it was written for: the two answers a shape has for a corner — one
-/// worked out from the width the hand asked for, one from the height — were compared *after* each had
-/// been cut to the room, so the nearer of the two could be the box at the room's edge one step and a
-/// box a hundred pixels inside it the next, with the hand moving a pixel. A corner pulled along the
-/// top of the screen therefore leapt back and forth between those two boxes for as long as the drag
-/// lasted, which is the snapping a corner does at the edge of a display and nowhere else.
+/// GOTCHA (corner jump): `resize_pinned_content` (`src/ui/preview_window/pin_geometry.rs`) compares the
+/// width-driven and height-driven corner candidates BEFORE room clamps, then scales both sides by one
+/// uniform share (`min(ceiling/w, ceiling/h, 1)`). Comparing after clipping them to the room alternates
+/// between an edge box and a box well inside it while the hand moves a pixel - snapping seen only at a
+/// room edge.
 #[test]
 fn a_corner_dragged_against_the_room_stops_at_its_edge_and_never_jumps_to_it() {
-    // The pin of that bug, as the log of it had it: a media box 516 by 730 whose top right corner is
-    // pulled up and to the right until the room's own top and right are reached, which for this
-    // shape is the same box from both sides.
+    // Bug repro fixture: 516x730 media box at (1092,323)-(1608,1053), top-right corner dragged up
+    // and right (dx=+travel, dy=-travel) until the room's top (0) and right (1836) are reached.
     let press = (1092, 323, 1608, 1053);
     let aspect = (press.2 - press.0) as f64 / (press.3 - press.1) as f64;
     let space = |content| PinSpace {
@@ -108,7 +107,7 @@ fn a_corner_dragged_against_the_room_stops_at_its_edge_and_never_jumps_to_it() {
 
     let mut previous = press;
     for travel in 1..=400 {
-        // One pixel of hand on each edge, every step: the top going up and the right going right.
+        // One more pixel of hand on each edge per step: top up, right right.
         let (dx, dy) = (travel, -travel);
         let content = resize_pinned_content(
             space(press),
@@ -138,7 +137,7 @@ fn a_corner_dragged_against_the_room_stops_at_its_edge_and_never_jumps_to_it() {
         previous = content;
     }
 
-    // And it does reach the room, which is the whole of what the drag was for.
+    // The drag reaches the room's own top and right edges.
     assert_eq!(
         (previous.1, previous.2),
         (0, 1836),
@@ -146,14 +145,13 @@ fn a_corner_dragged_against_the_room_stops_at_its_edge_and_never_jumps_to_it() {
     );
 }
 
-/// A pin shown another file keeps the box it has: what the new file is given is the largest box
-/// of its own shape that the room can hold at the scale it is given, in the middle of it. So the
-/// window a swap comes out of stands where the window was and is no larger than the room,
-/// whatever the two files' shapes are, and what is drawn in it is the shape of the file that
-/// replaces the pin's rather than the shape of the file it replaces.
+/// `pin_update_box` contract: the arriving file gets the largest box of its own aspect fitting the
+/// room at the given scale, centred in it (never past the room, aspect within tolerance, centred
+/// within 1 px), so the drawn shape is the new file's rather than the outgoing file's.
+/// XREF: `src/ui/preview_window/pin_swap.rs::pin_update_box`, `src/ui/preview_window/pin_model.rs::pinned_media_box`.
 #[test]
 fn a_swap_fits_the_new_shape_into_the_box_the_pin_has() {
-    // A media box 800 by 500, with a window around it that is nobody's business here.
+    // Room 800x500 at (100,200)-(900,700); window chrome irrelevant here.
     let room = (100, 200, 900, 700);
 
     for shape in [
@@ -189,19 +187,14 @@ fn a_swap_fits_the_new_shape_into_the_box_the_pin_has() {
     }
 }
 
-/// The room a swap is fitted into is the bound the pin carries rather than the box the file
-/// before it left, so a pin that is shown file after file keeps the size it went up with: what
-/// fitting one shape into the box another came out of does is take a side off it, and a run of
-/// files whose proportions disagree would walk the window down to nothing one file at a time.
-///
-/// And the bound is a side rather than a box, so a shape the pin was never given still gets the
-/// whole of it: the tall file below is given 800 pixels of height — more than the box the pin
-/// went up with had — because 800 is the side the user's own hand accepted.
+/// A swap is fitted into the pin's bound (a longest-side square), not the previous file's box, so
+/// walking files of different shapes never shrinks the window step by step; the bound is one side, so
+/// a shape the pin was never given still gets the whole of it (the tall file gets 800 px of height).
+/// XREF: `src/ui/preview_window/pin_swap.rs::pin_swap_room`, `PinnedPreview::bound` (`src/ui/preview_window/pin_model.rs`).
 #[test]
 fn a_swap_is_fitted_into_the_bound_rather_than_the_box_the_last_file_left() {
-    // A pin that went up at 800 by 500, whose longest side is now what every file may use, and
-    // the box it stands in now: a swap may take the window down from the bound and never past
-    // it.
+    // Pin up at 800x500 with bound = Some(800) (its longest side); the current box (100,200)-
+    // (900,700) is kept as the swap centre.
     let bounds = ScreenBounds {
         left: 0,
         top: 0,
@@ -212,12 +205,10 @@ fn a_swap_is_fitted_into_the_bound_rather_than_the_box_the_last_file_left() {
     let mut current = (100, 200, 900, 700);
     let centre = ((current.0 + current.2) / 2, (current.1 + current.3) / 2);
 
-    // The shapes a listing holds, and the one setting that fills the bound whatever the file's
-    // own pixels are — the scale that shrinks fastest when the room is the last file's box.
+    // Mixed shapes; FitToScreen fills the bound square's long side whatever the file's own pixels.
     let shapes = [(1920u32, 1080u32), (1080, 1920), (4000, 400), (100, 100)];
 
-    // Twice round the same files: what the pin is given for one is the same answer in both
-    // passes, which is the whole of what the old box being the room had taken away.
+    // Two passes over the same files: every file's box must be identical in both passes.
     let mut passes: Vec<Vec<(i32, i32)>> = Vec::new();
     for _ in 0..2 {
         let mut sizes = Vec::new();
@@ -261,16 +252,12 @@ fn a_swap_is_fitted_into_the_bound_rather_than_the_box_the_last_file_left() {
     );
 }
 
-/// A maximized pin walks its files against the display's room, and not against the box the
-/// file before each one left.
+/// A maximized pin fits every file it walks to against the display's room, not the previous file's box.
 ///
-/// This is the same rule the bound keeps above, in the one place it was not kept: a
-/// maximized window is the one that fills its display, so every file it walks to is fitted
-/// to the room afresh. Measured against the last file's box instead, each step is fitted
-/// into a box the step before shrank — 16:9 into 16:9, then 4:3 into that, then 1:1 into
-/// that — so a window walked far enough shrinks to the smallest shape in the folder and
-/// keeps shrinking, while the caption goes on drawing the restore glyph the whole way,
-/// because the maximize is a state about the room and was never given up.
+/// GOTCHA: measuring a maximized swap against the box the last file left ratchets the window down on
+/// every step (16:9 into 16:9, then 9:16 into that, then 1:1 into that, ...) while the caption keeps
+/// drawing the restore glyph, because the maximize is a state about the room and was never given up.
+/// XREF: `src/ui/preview_window/pin_swap.rs::pin_update_content_measured` maximized arm.
 #[test]
 fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
     let _room = the_room_to_itself();
@@ -285,13 +272,11 @@ fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
         bottom: 1080,
     };
 
-    // The room a maximized window's media is laid out in: the display's own, less the
-    // caption above it (see `pinned_room`).
+    // Room the maximized pin lays out in: display 1920x1080 less the 30 px caption
+    // (`src/ui/preview_window/pin_model.rs::pinned_room`, non-overlay).
     let room = pinned_room(bounds, 96, false, false, pinned_caption_height(96, None));
 
-    // Five files of real shapes, walked in an order that makes the ratchet visible: a wide
-    // one, a tall one, a square, a strip, and the wide one again. What a user hammering
-    // next through a mixed folder actually does.
+    // Wide, tall, square, strip, wide again: the shape order that exposes the ratchet.
     let shapes = [
         (1920u32, 1080u32),
         (1080, 1920),
@@ -300,8 +285,8 @@ fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
         (1920, 1080),
     ];
 
-    // A file per shape, each a real picture of that size, so that the measure is an answer
-    // and the swap a laying out rather than a wait (see `pin_swap_awaits`).
+    // One real PNG per shape so the measure answers a size rather than the WAITING_BOX wait
+    // (`src/ui/preview_window/pin_swap.rs::pin_swap_awaits`, `src/ui/preview_window/dimensions.rs::picture_box`).
     let files: Vec<PathBuf> = shapes
         .iter()
         .map(|(width, height)| {
@@ -314,9 +299,9 @@ fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
                 image::ExtendedColorType::Rgb8,
             )
             .expect("a written picture");
-            // The picture's own box, held where the measure would leave it: what a swap lays
-            // out is the answer to a measure read off the preview thread, and a test has no
-            // thread to wait for (see `picture_box`).
+            // Hold the picture's own box under MeasureScope::File so picture_box answers at once:
+            // a real off-thread measure would return (WAITING_BOX, WAITING_BOX) first
+            // (`src/ui/preview_window/dimensions.rs::picture_box`).
             hold_box(
                 &path,
                 &file_version(&path),
@@ -327,16 +312,12 @@ fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
         })
         .collect();
 
-    // Walk the folder, carrying the box each file was laid out in as the box the next one
-    // is swapped into. That carrying is the whole of the bug, and it is why the walk has to
-    // be continuous rather than restarted: a maximized swap that measures the new file
-    // against the box the last one left makes every step a smaller step, so the window
-    // shrinks a little on every keypress and never comes back. A walk restarted from the
-    // room each time would ratchet identically on every lap and look perfectly stable,
-    // which is why the box is carried through rather than reset.
-    //
-    // Three laps is enough to see it, and not so many that the test is slow: each step is
-    // one fit of one shape.
+    // Walk the folder carrying each laid-out box into the next `current` (as production
+    // `pin_swap_space` reads pin.content), across laps too: a maximized swap measuring against
+    // the last box shrinks every step and every lap, which is the bug.
+    // INVARIANT: a walk restarted from the room each lap would ratchet identically per lap and
+    // look stable, so `current` is carried through rather than reset.
+    // Three laps is enough to see the ratchet; each step is one fit of one shape.
     let mut current = room_bounds_as_region(room);
     let mut laps: Vec<Vec<(i32, i32)>> = Vec::new();
 
@@ -351,9 +332,8 @@ fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
                 overlay: false,
                 caption: pinned_caption_height(96, None),
                 maximized: true,
-                // The room the production reader builds, caption and all, and not the bare
-                // display: a test that laid its files out against a room nothing lays out
-                // against is a test of its own fixture.
+                // Same room production builds (`pin_swap_space_for` -> pinned_room: display
+                // less caption), not the bare display, or the test fits its own fixture.
                 room: pinned_room(bounds, 96, false, false, pinned_caption_height(96, None)),
             };
             let Some(PinBox::Measured(laid_out)) =
@@ -369,11 +349,8 @@ fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
         laps.push(sizes);
     }
 
-    // Every lap of the same five files is the same as every other. A window measured
-    // against the last file's box cannot be: each lap comes back smaller than the one
-    // before, which is the window shrinking away under a caption still drawing the restore
-    // glyph — because nothing ever gave the maximize up, so nothing said it had stopped
-    // being one.
+    // Every lap of the same five files must match; under the ratchet each lap comes back
+    // smaller, shrinking away under a caption that still draws the restore glyph.
     assert_eq!(
         laps[0], laps[1],
         "a maximized window was given a different box the second time a file was shown"
@@ -383,13 +360,8 @@ fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
         "a maximized window kept shrinking over a third lap of the same files"
     );
 
-    // And a file that fills the room still fills it, so "maximized" is a window of the
-    // room's size and not a name for no larger a box than before.
-    //
-    // The room is 1920 by 1050 — the display's own 1080 less the caption. A 16:9 file
-    // fitted to it fills the height and is 1867 wide, since 16:9 of 1050 is 1866.67: the
-    // picture's own shape at the room's own height, which is the largest this display has
-    // to give it. Under the ratchet the same file came back 105 by 59.
+    // A 16:9 file fills the room's height: room is 1920x1050 (display 1080 less the 30 px
+    // caption), and 16:9 of 1050 = 1866.67 -> 1867 wide (`scale_dimensions` rounds up to the room edge).
     assert_eq!(
         laps[0][0],
         (1867, 1050),
@@ -399,16 +371,12 @@ fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A maximized window walks onto a file smaller than the room, and the file
-/// is drawn as large as the display can show it.
+/// A maximized pin fits a file smaller than the room UP to the room, not at its hover percentage.
 ///
-/// The maximize itself fits the file to the room — up as well as down (see
-/// `pinned_media_box`) — and the walk a maximized window takes is laid out by
-/// the same rule, because the maximize is a state about the room and never
-/// stopped being one. A swap that kept the percentage the hover scale names
-/// instead would draw a small file at its own size while the caption went on
-/// drawing the restore glyph: the button would say maximized and the preview
-/// would not be, which is the one thing a maximize is not.
+/// CONTRACT: the maximize fit scales up as well as down (`src/ui/preview_window/pin_model.rs::pinned_media_box`
+/// with `FitToScreen`) and a maximized swap lays out by the same rule. A kept Percentage would draw a
+/// 400x300 file at 400x300 while the caption still draws the restore glyph: maximized button,
+/// unmaximized preview.
 #[test]
 fn a_maximized_pin_fits_a_file_smaller_than_the_room_to_the_room() {
     let _room = the_room_to_itself();
@@ -423,13 +391,12 @@ fn a_maximized_pin_fits_a_file_smaller_than_the_room_to_the_room() {
         bottom: 1080,
     };
 
-    // The room a maximized window's media is laid out in: the display's own,
-    // less the caption above it (see `pinned_room`).
+    // Room the maximized pin lays out in: display less the caption
+    // (`src/ui/preview_window/pin_model.rs::pinned_room`, non-overlay).
     let room = pinned_room(bounds, 96, false, false, pinned_caption_height(96, None));
 
-    // A picture smaller than the room in both directions — the one shape a
-    // percentage of its own size and a fit to the room disagree about, and so
-    // the one a wrong scale is shown by.
+    // 400x300 is smaller than the room in both directions: the one case where a percentage of
+    // its own size and a fit to the room disagree.
     let path = folder.join("400x300.png");
     image::save_buffer(
         &path,
@@ -440,8 +407,8 @@ fn a_maximized_pin_fits_a_file_smaller_than_the_room_to_the_room() {
     )
     .expect("a written picture");
 
-    // And the box the picture is measured at, held where the measure would leave it (see
-    // `picture_box`).
+    // Hold the picture's own box under MeasureScope::File so `picture_box` answers at once
+    // instead of WAITING_BOX from an off-thread measure.
     hold_box(
         &path,
         &file_version(&path),
@@ -465,10 +432,8 @@ fn a_maximized_pin_fits_a_file_smaller_than_the_room_to_the_room() {
         panic!("a measured picture was not laid out");
     };
 
-    // The room is 1920 by 1050. A 4:3 picture fitted to it is height-bound —
-    // 1050 of height, and 4:3 of that is 1400 of width — which is the box the
-    // maximize the window is in gives it, and not the 400 by 300 a percentage
-    // of its own size would.
+    // Room 1920x1050; a 4:3 picture is height-bound: 1050 high, 4:3 of that = 1400 wide
+    // (not the 400x300 of its own-pixel percentage).
     assert_eq!(
         (laid_out.2 - laid_out.0, laid_out.3 - laid_out.1),
         (1400, 1050),
@@ -478,16 +443,13 @@ fn a_maximized_pin_fits_a_file_smaller_than_the_room_to_the_room() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A double-click that asks for the window's size back is the whole of what a fresh take-up of the
-/// file would have been given: the file measured as its kind is measured, fitted into the room the
-/// pin's own chrome leaves at the share the scaling setting names for that kind, and put in the
-/// middle of that room — the size a hand pulled the window to replaced by this box as the bound the
-/// files after it are fitted into, and a maximize given up with it.
+/// `PinCommand::ResetSize` (`src/ui/preview_window/pin_geometry.rs::reset_pinned_size`) gives the window
+/// what a fresh take-up of the file would get at current settings: the file measured as its kind is
+/// measured, fitted into the pin's chrome-inset room at the kind's configured share, centred; writes
+/// `pin.bound` = longest side of that box (ceiling for files swapped in later) and clears `pin.restore`.
 ///
-/// The size comes from the *setting* rather than from the box the window is standing in, and both
-/// ways it can be wrong are asked of: a window pulled down to 200 by 150 comes back 400 by 300 at
-/// the picture's own `100%`, and one pulled out to 800 by 600 comes back down to 200 by 150 at
-/// `50%`.
+/// The size comes from the scaling SETTING, not the current window box: 200x150 pulled box -> 400x300
+/// at `Percent(100)`, 800x600 pulled box -> 200x150 at `Percent(50)`.
 #[test]
 fn a_window_the_hand_sized_is_put_back_to_the_size_the_setting_asks_for() {
     let _room = the_room_to_itself();
@@ -507,8 +469,8 @@ fn a_window_the_hand_sized_is_put_back_to_the_size_the_setting_asks_for() {
     )
     .expect("a written picture");
 
-    // And the picture's own box, held where the measure read off the preview thread would leave
-    // it (see `picture_box`).
+    // Hold the picture's own box under MeasureScope::File so `picture_box` answers at once
+    // instead of WAITING_BOX from an off-thread measure.
     hold_box(
         &path,
         &file_version(&path),
@@ -516,25 +478,27 @@ fn a_window_the_hand_sized_is_put_back_to_the_size_the_setting_asks_for() {
         Some((400, 300)),
     );
 
-    // A pin showing that picture, with its window pulled by hand to a size of its own: a box in the
-    // corner of the screen it stands on, the bound such a drag leaves behind written down with it
-    // (see `overlay_pin`), and a maximize standing that the reset has to give up.
+    // Pin showing the picture, pulled by hand to a box in the work area's corner (loop over both
+    // pulled sizes below); `overlay_pin` sets `bound` to the box's longest side as a resize drag
+    // would, and `restore: Some(..)` = maximized, which the reset must clear
+    // (`src/ui/preview_window/tests.rs::overlay_pin`).
     let room = work_area_at(0, 0);
     let pulled_small = (room.left, room.top, room.left + 200, room.top + 150);
     let pulled_wide = (room.left, room.top, room.left + 800, room.top + 600);
 
-    // The media behind the window, so that the tick this asks is a tick with a pin still standing:
-    // a pin whose media reads as gone is taken down rather than given a box (see
-    // `pin_media_is_alive`).
+    // Media behind the pin so `pin_media_is_alive` answers true: a None `CURRENT_MEDIA` ends the pin
+    // with `Reason::MediaGone` and overwrites the reset's PinBox request
+    // (`src/ui/preview_window/pin_lifecycle.rs::pin_media_is_alive`).
     let mut media = create_loading_media(400, 300);
     media.media_type = MediaType::StaticImage;
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(media);
     }
 
-    // One reset through the loop's own drain, which is where a double-click's own reset is answered:
-    // the pair itself is what asks for it, and a press is a procedure this test has no window for
-    // (see `press_carries_the_pin`).
+    // One reset through the loop's own command drain (`pin_command_request`), where a double-click's
+    // `ask_pin(PinCommand::ResetSize)` is answered
+    // (`src/ui/preview_window/pin_input.rs::press_carries_the_pin`,
+    // `src/ui/preview_window/pin_geometry.rs::pin_command_request`).
     let reset = || {
         let mut request = None;
         let mut wait = None;
@@ -578,9 +542,8 @@ fn a_window_the_hand_sized_is_put_back_to_the_size_the_setting_asks_for() {
             "the window is not the size a picture of 400 by 300 is given at {setting:?}"
         );
 
-        // The room the pin leaves its media is the screen's own work area, this pin's chrome being
-        // drawn over its media: what the box is put in the middle of is asked as the rule rather
-        // than as a number, the display being the machine's own.
+        // Pin is overlay chrome (`overlay_pin` -> for_test overlay: true), so pinned_room leaves the
+        // room = work area; margins are asserted against `work_area_at(0, 0)` rather than hard-coded.
         let (left, right) = (reset_box.0 - room.left, room.right - reset_box.2);
         assert!(
             (left - right).abs() <= 1,
@@ -619,27 +582,27 @@ fn a_window_the_hand_sized_is_put_back_to_the_size_the_setting_asks_for() {
     }
 }
 
-/// A reset's box is a box chosen for the whole of the window, so it is the bound the files picked
-/// in afterwards are fitted into, as a pulled edge's box and a maximize's are: the size a hand pulled
-/// the window to is replaced by the reset box rather than left standing (see `reset_pinned_size`).
+/// `reset_pinned_size` writes `pin.bound` = longest side of the reset box (as `apply_pin_drag` does for
+/// a resize and `toggle_pin_maximized` for a maximize), replacing the old bound and `pin.restore`;
+/// files swapped in afterwards are fitted into that bound.
+/// XREF: `src/ui/preview_window/pin_geometry.rs::reset_pinned_size`.
 #[test]
 fn a_reset_box_is_the_bound_the_files_after_it_are_fitted_into() {
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
 
-    // The media behind the window, so that the tick this asks is a tick with a pin still standing: a
-    // pin whose media reads as gone is taken down rather than given a box (see `pin_media_is_alive`).
+    // Media behind the pin so `pin_media_is_alive` stays true and keeps the reset's PinBox request
+    // (a None `CURRENT_MEDIA` ends the pin with `Reason::MediaGone`).
     let mut media = create_loading_media(200, 150);
     media.media_type = MediaType::Audio;
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(media);
     }
 
-    // A pin a hand pulled to a size of its own, with a bound of another size standing and a maximize
-    // that the reset gives up along with it: the box the reset lands in is asked to replace both. The
-    // kind is one with no size to be measured, so the box the reset keeps is this test's own
-    // arithmetic rather than a decode's (see `reset_pinned_size`).
+    // Pin pulled to 200x150 with an unrelated `bound = Some(800)` and `restore = Some(..)` standing:
+    // the reset must replace both. `PinFrame::None` (sound card) skips the measure in
+    // `reset_pinned_size`, so the kept box is the current content size (200x150), centred.
     let room = work_area_at(0, 0);
     let pulled = (room.left, room.top, room.left + 200, room.top + 150);
     let mut pin = overlay_pin(pulled, PinChrome::always());
@@ -683,7 +646,7 @@ fn a_reset_box_is_the_bound_the_files_after_it_are_fitted_into() {
         "the reset box is the ceiling the files after it are fitted into"
     );
 
-    // And a file picked into the pin fills that square: its longer side is the bound.
+    // A 16:9 file swapped in afterwards fills the bound square: its long side = bound.
     let bounds = work_area_at(space.current.0, space.current.1);
     let swapped = pin_update_box(
         pin_swap_room(space, bounds, dpi),
@@ -702,19 +665,17 @@ fn a_reset_box_is_the_bound_the_files_after_it_are_fitted_into() {
     }
 }
 
-/// A sound's card is the one kind a pair hands no size back to: a card is framed by nothing — no
-/// hand can pull one to another size — so the size it has is the size its setting asked for, and
-/// what a double-click owes it is the middle. The measure goes with it, so a card is never measured
-/// again at a scale the pin was not taken up at (see `reset_pinned_size`).
+/// A sound card (`PinFrame::None`) keeps its current content size on reset and is only re-centred
+/// (`reset_pinned_size` skips the measure for `PinFrame::None`); bound/restore are written as for any
+/// reset. A card is never re-measured at a scale it was not taken up at.
 #[test]
 fn a_card_is_given_the_middle_and_keeps_the_size_it_is_drawn_at() {
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
 
-    // A card at a size of its own, in the corner of the screen it stands on, showing a sound no
-    // machine has ever seen: a measure taken for this file would be a wait rather than a size, and
-    // the whole of what is asked here is that none is taken at all.
+    // Card at 320x96 in the work area's corner, on a temp path that does not exist: any measure
+    // would yield a wait (WAITING_BOX) rather than a size, so the reset must take none.
     let room = work_area_at(0, 0);
     let content = (room.left, room.top, room.left + 320, room.top + 96);
     let mut pin = PinnedPreview {
@@ -778,10 +739,9 @@ fn room_bounds_as_region(room: ScreenBounds) -> ScreenRegion {
     (room.left, room.top, room.right, room.bottom)
 }
 
-/// A pair puts the *window* in the middle of the display rather than the card alone: with the band up
-/// the room the card is fitted into gives up the band's rows, so the card sits that half-row higher
-/// and the band under it lands on the display the way the card alone used to (see
-/// `reset_pinned_size`).
+/// Reset centres the whole window, not the card: `reset_pinned_size` subtracts `playlist_rows` from
+/// `room.bottom`, so the card sits half the band's height higher and the window (card + band) is
+/// centred in the work area.
 #[test]
 fn a_pair_counts_the_band_under_a_card_when_it_puts_the_window_in_the_middle() {
     let _room = the_room_to_itself();
@@ -792,8 +752,9 @@ fn a_pair_counts_the_band_under_a_card_when_it_puts_the_window_in_the_middle() {
     let content = (room.left, room.top, room.left + 320, room.top + 96);
     let mut pin = sound_pin();
     pin.content = content;
-    // A card carries no caption above it and no transport below it, so the window it stands in is the
-    // card and the band under it and nothing else (see `pin_shows_an_audio_card`).
+    // Sound pin: caption 0 and no transport band
+    // (`src/ui/preview_window/pin_lifecycle.rs::pin_shows_an_audio_card`), so window_box is card +
+    // playlist band only.
     pin.caption = 0;
     pin.path = std::env::temp_dir().join("a-card-with-a-band-under.flac");
     stand_pin(Some(pin));
@@ -804,7 +765,8 @@ fn a_pair_counts_the_band_under_a_card_when_it_puts_the_window_in_the_middle() {
         *current = Some(media);
     }
 
-    // The band up over the card, at the height a band opens at, and so a window taller than the card.
+    // Raise the playlist band (`pin_playlist::toggle`; OPEN is process-global); the window grows
+    // taller than the card by the band's rows.
     pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     let band = pin_state()
         .and_then(|pinned| pinned.pin().map(pin_playlist::playlist_rows))
@@ -842,7 +804,7 @@ fn a_pair_counts_the_band_under_a_card_when_it_puts_the_window_in_the_middle() {
         "a card keeps the size it is drawn at"
     );
 
-    // What the pair puts in the middle is the window, which is the card with the band under it.
+    // The centred unit is the window (= card + band); its top/bottom margins must match.
     let window = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.window_box()))
         .expect("a pin up");
@@ -858,7 +820,7 @@ fn a_pair_counts_the_band_under_a_card_when_it_puts_the_window_in_the_middle() {
          {above} rows above it against {below} under it, {window:?} in {room:?}"
     );
 
-    // And the band down for the tests beside this one.
+    // Close the band again: OPEN/HEIGHT are process-global state shared with sibling tests.
     pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     stand_pin(previous_pin);
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
@@ -866,15 +828,16 @@ fn a_pair_counts_the_band_under_a_card_when_it_puts_the_window_in_the_middle() {
     }
 }
 
-/// The maximize button is a toggle, and both of its presses change the pin.
+/// `pin_maximize_decided` is a toggle: both presses change the state.
 ///
-/// A window with no restore put aside is maximized to the room and remembers the box it had;
-/// a window with one is put back to it and gives it up. Which of the two it is has to be
-/// read from the restore that came *in* — the two answers are never the same value, so a
-/// button that checks its answer against the state it is writing silently does nothing at
-/// all, in both directions, forever. That is what a check written against the outgoing
-/// value does, and it is invisible from the tests below unless the decision itself is
-/// asked directly.
+/// CONTRACT: `restore == None` -> maximize to the room and remember the old box (`Some(content)`);
+/// `restore == Some(prev)` -> restore (fit current shape into `prev`, centred in room) and give the
+/// box up (`None`). Incoming and outgoing `restore` never agree for the same press.
+///
+/// GOTCHA: a compare-and-write guard must compare against the INCOMING restore (`toggle_pin_maximized`
+/// snapshots `maximize = restore`); guarding on the outgoing value never matches, so the button
+/// silently does nothing in both directions.
+/// XREF: `src/ui/preview_window/pin_geometry.rs::{pin_maximize_decided, toggle_pin_maximized}`.
 #[test]
 fn a_maximize_button_answers_in_both_directions() {
     let room = ScreenBounds {
@@ -886,8 +849,7 @@ fn a_maximize_button_answers_in_both_directions() {
     let standing_in = (700, 400, 1700, 1000);
     let wide = (1920u32, 1080u32);
 
-    // The first press: nothing is maximized, so the file is fitted to the room and the box
-    // it stood in is put aside for the way back.
+    // First press (restore None): 16:9 fitted to the 1920x1050 room (1867x1050), old box remembered.
     let (maximized, remembered) = pin_maximize_decided(PinMaximize {
         frame: PinFrame::Shaped,
         content: standing_in,
@@ -908,8 +870,7 @@ fn a_maximize_button_answers_in_both_directions() {
         "a maximize is not the file fitted to the room"
     );
 
-    // The second press, on the state the first left: the box comes back and the maximize is
-    // given up, so a third press maximizes again rather than restoring a second time.
+    // Second press on the state the first wrote (restore Some): box restored, restore cleared (None).
     let (restored, given_up) = pin_maximize_decided(PinMaximize {
         frame: PinFrame::Shaped,
         content: maximized,
@@ -920,12 +881,9 @@ fn a_maximize_button_answers_in_both_directions() {
 
     assert_eq!(given_up, None, "a restore left a maximize behind");
 
-    // The whole of the button in one property: what a press decides is never the state it
-    // was handed. A maximize remembers a box and a restore gives it up, so the two can
-    // never agree — which is what makes it safe to guard the write on the state that was
-    // read, and unsafe to guard it on the value being written, since that could never
-    // match. A button that did the latter does nothing at all, in both directions, and
-    // nothing else about the pin would say so.
+    // Property: restore_in != restore_out for both press directions (None -> Some, Some -> None),
+    // which is what makes a guard on the outgoing value dead code and a guard on the incoming
+    // state meaningful (`toggle_pin_maximized`).
     for (restore_in, restore_out) in [(None, remembered), (remembered, given_up)] {
         assert_ne!(
             restore_in, restore_out,
@@ -933,10 +891,8 @@ fn a_maximize_button_answers_in_both_directions() {
         );
     }
 
-    // The box that comes back is the box that file wants rather than the one the maximize
-    // filled the room with — a window put back into the maximized box would be a 16:9
-    // picture in a 1867-wide box it can never grow out of, which is the stretch the button
-    // was fixed for. And it is the same box every time, so a restore is not a reshuffle.
+    // Restore re-fits the current file's shape into the user's pre-maximize box (`pin_restored_box`),
+    // never returns the maximized box, and is deterministic for the same file and box.
     let (restored_again, _) = pin_maximize_decided(PinMaximize {
         frame: PinFrame::Shaped,
         content: restored,
@@ -958,8 +914,7 @@ fn a_maximize_button_answers_in_both_directions() {
         "a restore grew the window past the box the user had: {restored:?}"
     );
 
-    // And the state the first press wrote is what the second one reads: a toggle that took
-    // its answer from anywhere else would get this wrong.
+    // Third press reads the restore the second wrote (None) and maximizes again -> same box.
     let (again, _) = pin_maximize_decided(PinMaximize {
         frame: PinFrame::Shaped,
         content: restored,
@@ -969,8 +924,7 @@ fn a_maximize_button_answers_in_both_directions() {
     });
     assert_eq!(again, maximized, "the button is not a toggle");
 
-    // A kind laid out to whatever box it is given has no shape to fit, and the room is the
-    // whole of what maximizing means for it.
+    // PinFrame::Free has no shape to fit: maximize = the whole room (1920x1050).
     let (free, remembered) = pin_maximize_decided(PinMaximize {
         frame: PinFrame::Free,
         content: standing_in,
@@ -986,14 +940,13 @@ fn a_maximize_button_answers_in_both_directions() {
     assert_eq!(remembered, Some(standing_in));
 }
 
-/// A restore down gives the file on screen a box of *its own* shape, at the size the user
-/// had the window at.
+/// `pin_restored_box` gives the file on screen on restore down a box of ITS OWN shape, bounded by
+/// the user's pre-maximize box and centred in the current room.
 ///
-/// The box put aside belongs to whatever was on screen when the maximize was pressed. A
-/// window that has since walked along the pin to a file of another shape and then restores
-/// down is put into a box sized and shaped for the old file — which is a stretched window,
-/// and a walk through shapes is the surest way to arrive at one. The size stays the user's,
-/// because a restore undoes a maximize and does not resize; only the shape is the file's.
+/// The stored restore box belongs to whatever was on screen at maximize time; a pin that walked to
+/// another shape and then restores would be stretched into the old shape's box if the box were
+/// replayed verbatim. The size stays bounded by the user's box; only the aspect is the current file's.
+/// XREF: `src/ui/preview_window/pin_geometry.rs::pin_restored_box`.
 #[test]
 fn a_restore_down_gives_the_file_on_screen_a_box_of_its_own_shape() {
     let room = ScreenBounds {
@@ -1003,18 +956,16 @@ fn a_restore_down_gives_the_file_on_screen_a_box_of_its_own_shape() {
         bottom: 1080,
     };
 
-    // The box a 16:9 window was left at before it was maximized, and the file that was in
-    // it: its own shape, fitted to that box, which is where it was before the maximize and
-    // is where a restore puts it back.
+    // User's pre-maximize box 1000x600 and the 16:9 file that was in it; `fitted_before` is the
+    // file's shape fitted into that box (1000x563).
     let chosen = (700, 400, 1700, 1000);
     let before = (1920u32, 1080u32);
 
-    // The file the walk has since landed on. Its shape is nothing like the box's, and the
-    // aspect of what comes back has to follow the file rather than the box.
+    // File walked to since: 9:16 portrait, nothing like the box's shape; the restored aspect must
+    // follow the file, not the box.
     let after = (1080u32, 1920u32);
 
-    // A restore of the file the box belongs to is that box again, to the pixel: a restore
-    // undoes a maximize and does not resize, so the box the user had is the answer.
+    // Idempotent: restoring the same file into the box it was fitted to returns that box unchanged.
     let fitted_before = pin_restored_box(before, chosen, room);
     assert_eq!(
         pin_restored_box(before, fitted_before, room),
@@ -1025,24 +976,22 @@ fn a_restore_down_gives_the_file_on_screen_a_box_of_its_own_shape() {
     let restored = pin_restored_box(after, chosen, room);
     let (width, height) = (restored.2 - restored.0, restored.3 - restored.1);
 
-    // The aspect is the file's, which is the whole of what a stretched window is not. Had
-    // the box been put back as it stood, this would be 1000 by 600 — a 1.67 ratio for a
-    // 0.56 file, drawn 3× too wide.
+    // Rounded aspect ratio must equal the file's (1080/1920 = 0.56 -> 1): a verbatim 1000x600 box
+    // would give 1.67, ~3x too wide.
     assert_eq!(
         (width as f32 / height as f32).round(),
         (after.0 as f32 / after.1 as f32).round(),
         "a tall file was restored into a wide box and would be drawn stretched"
     );
 
-    // And the box is never larger than the one the user chose: the file is fitted into
-    // their size rather than replacing it, so a restore takes nothing away.
+    // Fitted inside the user's pre-maximize size per axis (pin_restored_box contract).
     assert!(
         width <= chosen.2 - chosen.0 && height <= chosen.3 - chosen.1,
         "a restore grew the window past the size the user had: {restored:?}"
     );
 
-    // A file whose shape *is* the box's shape comes back at that size, in the middle of the
-    // room, which is what makes the rule above a fit and not a guess at a smaller box.
+    // A 600x600 square in a 600x600 restore box returns exactly that size, centred in room
+    // (0,30,1920,1080) -> (660,255,1260,855).
     let square = (600u32, 600u32);
     assert_eq!(
         pin_restored_box(square, (0, 0, 600, 600), room),
@@ -1051,9 +1000,9 @@ fn a_restore_down_gives_the_file_on_screen_a_box_of_its_own_shape() {
     );
 }
 
-/// A pin taken up as a portrait leaves the whole of its longest side for the files that follow
-/// it: the widescreen file below is given 2000 pixels of width, where the box the pin went up in
-/// would have given it 1000 and shown it at a third of the size (see `PinnedPreview::bound`).
+/// A portrait pin's bound (longest side, 2000) is left whole for later files: a 16:9 file gets
+/// 2000x1125, where fitting it into the pin's 1000x2000 box would give 1000x563 (half the side).
+/// XREF: `PinnedPreview::bound` (`src/ui/preview_window/pin_model.rs`), `src/ui/preview_window/pin_swap.rs::pin_swap_room`.
 #[test]
 fn a_tall_pin_leaves_its_side_for_the_widescreen_file_that_follows_it() {
     let bounds = ScreenBounds {
@@ -1062,7 +1011,7 @@ fn a_tall_pin_leaves_its_side_for_the_widescreen_file_that_follows_it() {
         right: 3840,
         bottom: 2160,
     };
-    // A pin that went up as a 1000 by 2000 portrait, whose longest side is 2000.
+    // Portrait pin 1000x2000 at (1000,100)-(2000,2100); bound = 2000.
     let space = PinSwapSpace {
         current: (1000, 100, 2000, 2100),
         bound: Some(2000),
@@ -1075,23 +1024,22 @@ fn a_tall_pin_leaves_its_side_for_the_widescreen_file_that_follows_it() {
     let room = pin_swap_room(space, bounds, 96);
     assert_eq!(room, (500, 100, 2500, 2100));
 
-    // The 16:9 file that follows uses all of it: 2000 by 1125, in the middle of the room.
+    // 16:9 file fills the bound square: 2000x1125, centred on the pin's centre (1500,1100).
     assert_eq!(
         pin_update_box(room, (1920, 1080), PreviewScale::FitToScreen),
         (500, 538, 2500, 1663)
     );
 
-    // And a portrait that follows a landscape gets the same answer from its own side of it.
+    // 9:16 file is height-bound by the bound: 1125x2000, centred on the same point.
     assert_eq!(
         pin_update_box(room, (1080, 1920), PreviewScale::FitToScreen),
         (938, 100, 2063, 2100)
     );
 }
 
-/// The scale the tray names decides the box inside the bound: a percentage takes the file's own
-/// size, reduced only where the bound cannot hold it, and fit-to-screen fills the bound's side
-/// — and the bound is the ceiling for both, so a file can be shown smaller than it, and never
-/// larger.
+/// The tray scale decides the box inside the bound: `Percent(n)` = n% of the file's own pixels
+/// capped at fit; `FitToScreen` fills the bound's side. The bound is the ceiling for both: a file
+/// can be shown smaller than the bound, never larger.
 #[test]
 fn a_swap_takes_the_scale_setting_and_the_bound_is_its_ceiling() {
     let bounds = ScreenBounds {
@@ -1111,35 +1059,32 @@ fn a_swap_takes_the_scale_setting_and_the_bound_is_its_ceiling() {
     };
     let room = pin_swap_room(space, bounds, 96);
 
-    // The room is the bound in both directions, in the middle of the box the pin stands in: a
-    // file of any shape may use the whole of the side the user gave the pin.
+    // pin_swap_room gives an 800x800 bound square centred on the pin's current box centre
+    // (500,450): (100,50)-(900,850).
     assert_eq!(room, (100, 50, 900, 850));
 
-    // A small file at a percentage is its own size, in the middle of that room: what the setting
-    // asks for is the file's pixels, not the room's.
+    // 400x250 at Percent(100): own pixels, centred in the room -> (300,325)-(700,575).
     assert_eq!(
         pin_update_box(room, (400, 250), PreviewScale::Percent(100)),
         (300, 325, 700, 575)
     );
 
-    // The same file at fit-to-screen fills the bound's side, its own shape deciding the other.
+    // Same file at FitToScreen fills the bound's side: 800x500, centred -> (100,200)-(900,700).
     assert_eq!(
         pin_update_box(room, (400, 250), PreviewScale::FitToScreen),
         (100, 200, 900, 700)
     );
 
-    // And a file larger than the bound, at the same percentage, is reduced to it rather than
-    // drawn at its own pixels.
+    // 2000x1000 at Percent(100) is capped at fit: 800x400, centred -> (100,250)-(900,650).
     assert_eq!(
         pin_update_box(room, (2000, 1000), PreviewScale::Percent(100)),
         (100, 250, 900, 650)
     );
 }
 
-/// A bound outlives the display it was measured on: a window carried to a smaller display, or
-/// one the desktop was rearranged under, is fitted into the room that is there rather than into
-/// the room the bound was given, so a swap cannot put a window back up that the display has no
-/// room to show.
+/// `pin_swap_room` caps the bound per axis by the display room it stands on now, so a bound that
+/// outlives its display (carry to a smaller or rearranged display) cannot place a window larger than
+/// that room.
 #[test]
 fn a_bound_larger_than_the_display_is_capped_by_the_room_it_is_on() {
     let bounds = ScreenBounds {
@@ -1158,14 +1103,12 @@ fn a_bound_larger_than_the_display_is_capped_by_the_room_it_is_on() {
         room: bounds,
     };
 
-    // The room of a kind with bands is the work area less the caption and the transport bar,
-    // and what stands in the middle of the box the window has now is the bound cut to it — a
-    // side longer than the display's own room is bounded by the room.
+    // Bands kind: pinned_room = work area (1280x800) less caption 30 top and transport 30 bottom
+    // = 1280x740; bound 3000 is cut to that per axis, centred on the pin's box centre (1000,1500).
     let room = pin_swap_room(space, bounds, 96);
     assert_eq!((room.2 - room.0, room.3 - room.1), (1280, 800 - 30 - 30));
 
-    // And what is fitted into it stays inside it: a tall file the size of the bound is taken
-    // down to the display rather than standing 3000 pixels tall on an 800 pixel screen.
+    // 2000x3000 at Percent(100) capped at fit -> stays inside 1280x740 (493x740).
     let content = pin_update_box(room, (2000, 3000), PreviewScale::Percent(100));
     assert!(
         content.2 - content.0 <= 1280 && content.3 - content.1 <= 800 - 30 - 30,
@@ -1173,11 +1116,10 @@ fn a_bound_larger_than_the_display_is_capped_by_the_room_it_is_on() {
     );
 }
 
-/// A pin that went up on a file drawn to its own box — a page of text, a listing, a sound's card
-/// — has no bound yet, and the file that follows it is laid out against the whole of the room
-/// the display has rather than inside a square of that box: a box the file was *drawn* to is no
-/// size to fit anything into, and it is the scale its kind names that decides what comes of it
-/// (see `pin_swap_room` and `PinnedPreview::bound`).
+/// A pin with `bound == None` (keeps-its-box kinds: text, archive/Peazip listing, sound card;
+/// `pin_bound_after` derives no bound for them) lays the next file out in the whole display room,
+/// not a square of its drawn box; the arriving kind's own scale still applies.
+/// XREF: `src/ui/preview_window/pin_swap.rs::{pin_swap_room, pin_bound_after}`.
 #[test]
 fn a_pin_with_no_bound_is_fitted_into_the_room_the_display_has() {
     let bounds = ScreenBounds {
@@ -1187,8 +1129,7 @@ fn a_pin_with_no_bound_is_fitted_into_the_room_the_display_has() {
         bottom: 1080,
     };
 
-    // A kind whose chrome is drawn over its media: the room is the whole display, wherever the
-    // small window the pin went up in stands.
+    // Overlay kind: pinned_room returns the work area unchanged -> room is the whole 1920x1080 display.
     let space = PinSwapSpace {
         current: (760, 440, 1160, 640),
         bound: None,
@@ -1201,21 +1142,19 @@ fn a_pin_with_no_bound_is_fitted_into_the_room_the_display_has() {
     let room = pin_swap_room(space, bounds, 96);
     assert_eq!(room, (0, 0, 1920, 1080));
 
-    // A 16:9 file at fit-to-screen fills it — where the box the card left would have shown it
-    // at a fraction of the size.
+    // 16:9 at FitToScreen fills the room: (0,0)-(1920,1080).
     assert_eq!(
         pin_update_box(room, (1920, 1080), PreviewScale::FitToScreen),
         (0, 0, 1920, 1080)
     );
 
-    // And a percentage is the file's own pixels, inside that room.
+    // Percent(400) of 400x250 = 1600x1000 (fits), centred -> (160,40)-(1760,1040).
     assert_eq!(
         pin_update_box(room, (400, 250), PreviewScale::Percent(400)),
         (160, 40, 1760, 1040)
     );
 
-    // A kind with bands is given the room those leave: the display's work area less the caption
-    // and the transport bar.
+    // Bands kind: pinned_room = work area less caption 30 and transport bar 30 -> (0,30)-(1920,1050).
     let banded = PinSwapSpace {
         current: (760, 440, 1160, 640),
         bound: None,
@@ -1236,7 +1175,7 @@ fn pin_swap_with_fit_to_screen_reduced_does_not_shrink_bound_or_compound() {
         right: 1920,
         bottom: 1080,
     };
-    // Initial 1920x1080 video pinned at 50% of screen -> 960x540, bound = Some(960).
+    // 960x540 pin centred at (960,540), bound = Some(960) (its longest side).
     let mut current = (480, 270, 1440, 810);
     let bound = Some(960);
 
@@ -1245,7 +1184,8 @@ fn pin_swap_with_fit_to_screen_reduced_does_not_shrink_bound_or_compound() {
         PreviewScale::FitToScreenReduced(75),
         PreviewScale::FitToScreen,
     ] {
-        // Big -> low-res -> big -> portrait -> square -> big: never shrinks below bound.
+        // small -> big -> portrait -> square -> low-res -> big: longest side stays 960 at every
+        // step because pin_swap_scale maps FitToScreenReduced -> FitToScreen when bound is Some.
         let shapes = [
             (640, 360),
             (1920, 1080),
@@ -1277,7 +1217,7 @@ fn pin_swap_with_fit_to_screen_reduced_does_not_shrink_bound_or_compound() {
         assert_eq!((last.2 - last.0, last.3 - last.1), (960, 540));
     }
 
-    // Percent(100) still honors own pixels inside bound without upscaling small files.
+    // Percent(100) honours own pixels inside the bound: 400x250 stays 400x250 (never upscaled).
     let space = PinSwapSpace {
         current,
         bound,
@@ -1305,7 +1245,7 @@ fn pin_scaling_mode_until_resized_vs_use_scaling_settings() {
         bottom: 1080,
     };
     let mut pin = PinnedPreview::for_test();
-    // Simulate manual resize to 400x225 -> bound = Some(400).
+    // Simulated manual resize box 400x225 with bound Some(400) (longest side).
     pin.content = (760, 427, 1160, 652);
     pin.bound = Some(400);
     pin.transport_bar = false;
@@ -1313,7 +1253,8 @@ fn pin_scaling_mode_until_resized_vs_use_scaling_settings() {
     pin.caption = pinned_caption_height(96, None);
     pin.restore = None;
 
-    // UntilResized keeps the manual bound of 400.
+    // UntilResized keeps pin.bound (400): 16:9 at FitToScreenReduced(50) -> pin_swap_scale -> FitToScreen
+    // -> 400x225 inside the 400x400 room.
     let until_space = pin_swap_space_for(&pin, PinScalingMode::UntilResized);
     assert_eq!(until_space.bound, Some(400));
     let until_room = pin_swap_room(until_space, bounds, 96);
@@ -1327,7 +1268,7 @@ fn pin_scaling_mode_until_resized_vs_use_scaling_settings() {
         (400, 225)
     );
 
-    // UseScalingSettings ignores prior bound and recomputes fresh from display room at 50%.
+    // UseScalingSettings passes bound None: room = whole display, FitToScreenReduced(50) -> 960x540.
     let fresh_space = pin_swap_space_for(&pin, PinScalingMode::UseScalingSettings);
     assert_eq!(fresh_space.bound, None);
     let fresh_room = pin_swap_room(fresh_space, bounds, 96);
@@ -1341,30 +1282,32 @@ fn pin_scaling_mode_until_resized_vs_use_scaling_settings() {
         (960, 540)
     );
 
-    // Maximized state is preserved even under UseScalingSettings.
+    // maximized = restore.is_some() is kept under UseScalingSettings; bound stays None.
     pin.restore = Some((760, 427, 1160, 652));
     let max_space = pin_swap_space_for(&pin, PinScalingMode::UseScalingSettings);
     assert!(max_space.maximized);
     assert_eq!(max_space.bound, None);
 }
 
-/// A box change that the pin's own frame already covers owes it no decode, and the kinds a box lays
-/// out again rather than scales are owed one whatever the frame's size is. A page is the first of
-/// those as much as a picture is: what the box decides about a PDF, a slide or a book's page is how
-/// many pixels the page is drawn at, not what is on it.
+/// `box_is_covered` (`src/ui/preview_window/pin_install.rs`): a BoxChange for a scaled/rasterized
+/// kind whose held frame already covers the new box owes no decode. Kinds laid out to the box rather
+/// than scaled (Text, Archive/Peazip, Audio) are excluded from `box_is_covered`; Archive/Peazip with
+/// no text page yet (`text_state: None`) therefore falls through to a BoxChange decode whatever the
+/// held frame's size.
 ///
-/// This is the rule the window a user drags small and opens again lives or dies by. The band is the
-/// pin's own box and the frame in the media is stretched into it, so a frame decoded for a bigger
-/// box is every pixel the smaller box would have been given: decoding the smaller size replaces it,
-/// and a window shut small and opened again is then soft from a thumbnail until a whole decode of
-/// the file lands. What the frame answers is asked of the frame rather than of the cache, so it holds
-/// however many hovers have gone through the cache since (see `box_is_covered`).
+/// CONTRACT: covered kinds = all animated kinds, StaticImage, Dds, Design, Magick, Pdf, Office, Libre,
+/// Calibre, Comic; only BoxChange/Zoom (never TakeUp: CURRENT_MEDIA still holds the file being left);
+/// held width/height >= requested. Rasterized pages count as pictures here: the box decides the pixel
+/// size they are drawn at, not their content.
 ///
-/// A page of text is the other side of it, and the side that keeps the rule honest: text is drawn at
-/// a fixed size, so half the box is half the lines rather than the same page smaller, and a frame of
-/// it stretched into a box it was not laid out for is a different pageful rather than a soft one. It
-/// is not owed a read for that box either — its own seat has already drawn it — and the listing is
-/// the kind left below that is (see `a_page_of_text_answers_its_own_box`).
+/// WHY: the band stretches the held frame into the pin's box (`src/ui/preview_window/paint.rs::compose_media_into_band`),
+/// so a frame decoded for a bigger box is every pixel a smaller box would be decoded to; decoding the
+/// small box would replace it with a thumbnail that later enlargement stretches soft. Asked of the
+/// frame (CURRENT_MEDIA), not of any cache, so it holds regardless of later hovers.
+///
+/// Text and paged Archive/Peazip skip BoxChange for a different reason:
+/// `src/ui/preview_window/pointer.rs::relayout_text_for_the_box` re-renders them in place
+/// (`relayout_pinned_media` returns None); see `a_page_of_text_answers_its_own_box`.
 #[test]
 fn a_box_the_frames_pixels_already_cover_owes_the_pin_no_decode() {
     let _room = the_room_to_itself();
@@ -1388,7 +1331,8 @@ fn a_box_the_frames_pixels_already_cover_owes_the_pin_no_decode() {
         relayout_pinned_media(path, box_, 96, None, road).is_some()
     };
 
-    // A picture whose frame was decoded for a box the size of a display, dragged small.
+    // Held StaticImage frame 1600x1200 (display-sized box): a 400x300 box change is covered, a
+    // 1800x1425 box is not; TakeUp is never covered.
     held(MediaType::StaticImage, 1600, 1200);
     assert!(
         !owed(&path, (100, 100, 500, 400), PinRelayoutRoad::BoxChange),
@@ -1406,8 +1350,7 @@ fn a_box_the_frames_pixels_already_cover_owes_the_pin_no_decode() {
              the size of its frame says nothing about the file arriving"
     );
 
-    // Every raster kind this app draws is covered alike, and a page is one of them: the two differ
-    // in what rasterized them and in nothing a box change asks.
+    // Every rasterized kind is covered alike, pages included (box_is_covered's scaled-kind list).
     for kind in [
         MediaType::Dds,
         MediaType::Design,
@@ -1427,9 +1370,8 @@ fn a_box_the_frames_pixels_already_cover_owes_the_pin_no_decode() {
         );
     }
 
-    // And the kinds a box lays out again rather than scales are owed one whatever the frame's size
-    // is: half the box is half the lines at the same size, and that smaller pageful is what a frame
-    // of such a kind would have been drawn as.
+    // Archive/Peazip (painted-tree listing, text_state None) are laid out to the box, not scaled:
+    // excluded from box_is_covered, so BoxChange decodes even with a bigger held frame.
     for kind in [MediaType::Archive, MediaType::Peazip] {
         held(kind, 1600, 1200);
         assert!(
@@ -1444,17 +1386,14 @@ fn a_box_the_frames_pixels_already_cover_owes_the_pin_no_decode() {
     }
 }
 
-/// **A wheel notch never puts a playing animation back at its first frame**, whatever box the picture
-/// has been taken out to: a decode begins the file at its opening frame, so the frame a relayout
-/// installs over a GIF is the GIF started again — and where it had got to is the whole of what it was
-/// showing. A wheel turned a notch at a time would put it back at the start on every notch it settled
-/// at, rather than growing a picture that plays on.
+/// A Zoom road never decodes an animation, so a wheel notch cannot restart a playing GIF at frame 0.
 ///
-/// The band stretches the frame the pin already holds into the box the picture is drawn at, which is
-/// the answer a picture that fills its window is given (see `compose_media_into_band`), so the zoom
-/// still arrives; what it does not do is re-read the file for it. A box change is the other side of
-/// it and is left as it was: a pin put into a box of another size is one the hand asked to be shown
-/// at that size, and a take-up has no frame of this file to keep at all.
+/// `relayout_pinned_media` returns None for animation + Zoom before any decode (Zoom passes resume
+/// place 0); the band stretches the held frame into the zoom box (`compose_media_into_band`), so the
+/// zoom still renders without re-reading the file.
+/// CONTRACT: BoxChange still decodes when the held frame does not cover the new box (it carries the
+/// playhead: `keep_animation_place`); TakeUp always decodes (new file, no held frame of it).
+/// XREF: `src/ui/preview_window/pin_install.rs::relayout_pinned_media`.
 #[test]
 fn a_zoom_does_not_begin_a_playing_animation_again() {
     let _room = the_room_to_itself();
@@ -1470,7 +1409,8 @@ fn a_zoom_does_not_begin_a_playing_animation_again() {
                 )),
                 kind,
             );
-            // A playhead part-way through the file, which is what a relayout must not spend.
+            // Marker playhead (current_frame 2, out of range of the single-frame run): relayout must
+            // not install over the media, so it stays 2.
             frame.current_frame = 2;
             *media = Some(frame);
         }
@@ -1485,8 +1425,8 @@ fn a_zoom_does_not_begin_a_playing_animation_again() {
         MediaType::AnimatedHeif,
         MediaType::AnimatedJxl,
     ] {
-        // A picture wheel has taken past its window is drawn larger than the frame it holds, and
-        // one taken back to the fit is drawn smaller: neither is a read of the file.
+        // Zoomed in (800x675 > 400x300 frame) and zoomed back (400x300 < 1600x1200 frame): neither
+        // is a decode.
         held(kind, 400, 300);
         assert!(
             !owed((100, 100, 900, 775), PinRelayoutRoad::Zoom),
@@ -1498,7 +1438,7 @@ fn a_zoom_does_not_begin_a_playing_animation_again() {
             !owed((100, 100, 500, 400), PinRelayoutRoad::Zoom),
             "and {kind:?} zoomed back in with a bigger frame in hand is the same question"
         );
-        // And the pin still holds the frame it was playing: nothing was installed over it.
+        // CURRENT_MEDIA untouched: (media_type, current_frame) still (kind, 2).
         let playing = CURRENT_MEDIA.lock().ok().and_then(|media| {
             media
                 .as_ref()
@@ -1509,9 +1449,7 @@ fn a_zoom_does_not_begin_a_playing_animation_again() {
             Some((kind, 2)),
             "{kind:?} keeps playing from where it was, rather than being begun again"
         );
-        // A box change and a take-up are not this: both still owe the read. A box change lays the
-        // pin out at the size the hand asked for, and a take-up is the pin built whole for a file
-        // it has not stood on.
+        // BoxChange (1800x1425 > held frame) and TakeUp are both still owed a decode.
         assert!(
             owed((100, 100, 1900, 1525), PinRelayoutRoad::BoxChange),
             "{kind:?} in a box bigger than its frame is decoded for that box"
@@ -1526,23 +1464,22 @@ fn a_zoom_does_not_begin_a_playing_animation_again() {
     }
 }
 
-/// **A page of text answers its own box, and the read a box change starts for every other kind is one
-/// it is not owed.** The seat of the box change draws the page again at the reader's line, keeping
-/// what is selected and the size they put it to (see `relayout_text_for_the_box`), so a read behind it
-/// would be the same screenful from the top — and the line `keep_text_place` then carries back onto
-/// that frame is the one the next notch scrolls from, which is the jump (see
-/// `relayout_pinned_media`).
+/// Text + BoxChange owes no decode: `relayout_text_for_the_box` re-renders the page in place at
+/// `first_line`, keeping selection and font scale, so `relayout_pinned_media` returns None.
 ///
-/// A take-up is the other side of it: the pin is being built whole for a file it has not stood on, and
-/// the page is drawn in full mode with the gutter only by that read (see `PinRelayoutRoad`).
+/// WHY: a load here renders from line 0 (`first_line` is not a load input); `keep_text_place` then
+/// copies `first_line` onto that frame, so the next scroll jumps from the first-drawn line.
+///
+/// TakeUp still decodes: the pin is built whole for a new file, and only that load produces the
+/// full-mode page with the line-number gutter (`current_text_options().full_mode = pinned()`).
+/// XREF: `src/ui/preview_window/pin_install.rs::{relayout_pinned_media, keep_text_place}`, `PinRelayoutRoad`.
 #[test]
 fn a_page_of_text_answers_its_own_box() {
     let _room = the_room_to_itself();
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
 
-    // A real page rather than a kind stood on a picture, because what the box change is asked about
-    // is the media on screen. It is drawn in full mode with a place in it, which is the state a
-    // reader's line is held on.
+    // Real 60-line text page loaded full_mode (text_state Some), then first_line = 20: the reader's
+    // line the BoxChange skip must not lose.
     let folder = std::env::temp_dir().join("rust-hover-preview-pin-resize");
     std::fs::create_dir_all(&folder).expect("a test folder");
     let path = folder.join("a-page-under-a-hand.txt");
@@ -1598,9 +1535,9 @@ fn a_page_of_text_answers_its_own_box() {
     }
 }
 
-/// **The temporary `RHP_RESIZE_TRACE` diagnostic measures a step only where the machine named it**,
-/// which is the whole of what makes it safe to leave in the tree: a run with it unset opens no step,
-/// writes no line, and a step that is opened is one a test can read back (see `pin_resize_probe`).
+/// `RHP_RESIZE_TRACE` gate (`src/ui/preview_window/pin_resize_probe.rs`): the diagnostic opens a
+/// step and writes a trace line only when the env var is present (`ASKED`, read once), or a test
+/// overrides the gate on its thread via `stand_the_trace_in`.
 #[test]
 fn a_resize_step_is_measured_only_where_the_diagnostic_asked_for_it() {
     pin_resize_probe::stand_the_trace_in(Some(false));
@@ -1621,9 +1558,8 @@ fn a_resize_step_is_measured_only_where_the_diagnostic_asked_for_it() {
     pin_resize_probe::stand_the_trace_in(None);
 }
 
-/// **A step's line carries the box the pointer asked for, the direction the step went in, and each
-/// cost the step paid** — the numbers a future agent reads to see where a step's time went. A cost
-/// written as a dash is one nothing measured.
+/// `a_step_line` format: `resize step box {left},{top},{W}x{H} {grew|shrank} paint {cost} host {cost}`.
+/// A cost the step did not measure prints as `-`; measured costs print `{:.3}ms`.
 #[test]
 fn a_resize_step_writes_its_box_its_direction_and_the_costs_it_paid() {
     let took = |ms: u64| Some(Duration::from_micros(ms * 1000));
@@ -1641,8 +1577,7 @@ fn a_resize_step_writes_its_box_its_direction_and_the_costs_it_paid() {
         assert!(line.contains(field), "{field} is in the line: {line}");
     }
 
-    // A step that paid none of them says so rather than printing a zero, and one that shrank says
-    // that: the two are what a line is read against.
+    // grew=false -> "shrank"; unmeasured paint prints '-' (not 0) while host stays 1.000ms.
     let mut bare = pin_resize_probe::a_step_at((100, 200, 400, 600), false);
     bare.host = took(1);
     let line = pin_resize_probe::a_step_line(&bare);
@@ -1650,17 +1585,13 @@ fn a_resize_step_writes_its_box_its_direction_and_the_costs_it_paid() {
     assert!(line.contains("paint - host 1.000ms"), "{line}");
 }
 
-/// A pin put back on the display it landed on keeps the pixel box the hand left it in, and a
-/// maximized pin is maximized again there rather than given up.
-///
-/// Crossing two displays of different scales is what this is for, and the two ways it can go are
-/// the two assertions first below: a room that has the box shows it exactly as it went in, since
-/// nothing here is rescaled by the ratio of the two displays' DPIs, and a room that has not is
-/// fitted down to what it does have. A maximized pin is the one case whose box is not the hand's,
-/// and its box is its file fitted to the new room rather than the old display's box left standing.
+/// `pin_replaced_box` on display/DPI change: an unmaximized pin keeps its top-left and pixel size,
+/// fitted down proportionally only when the new room is smaller (no DPI-ratio rescale); a maximized
+/// pin re-runs maximize on the new room (`pin_maximize_decided`, `restore: None`) so its box is the
+/// file fitted to the new room, not the old display's box.
 #[test]
 fn a_pin_put_back_on_another_display_keeps_its_box_and_a_maximized_one_refits_to_the_room() {
-    // A media box carried across, in the pixels the hand left it in: 600 by 400.
+    // Media box carried across in the hand's pixels: 600x400 at (2000,200).
     let carried = (2000, 200, 2600, 600);
     let big = ScreenBounds {
         left: 1920,
@@ -1680,8 +1611,8 @@ fn a_pin_put_back_on_another_display_keeps_its_box_and_a_maximized_one_refits_to
         carried,
         "a box the new display has room for was resized by the crossing"
     );
-    // Same box landing on display with no room for it: fitted down to that room, and left where
-    // it stands — the clamp after this is what pulls one back inside the work area.
+    // Target room 400x370 cannot hold 600x400: fitted down proportionally (400x267) keeping the
+    // top-left; the caller (`replace_pinned_window`) clamps the position afterwards.
     let small = ScreenBounds {
         left: 1920,
         top: 0,
@@ -1706,8 +1637,8 @@ fn a_pin_put_back_on_another_display_keeps_its_box_and_a_maximized_one_refits_to
         (400, 267),
         "{cut_down:?} is not the box fitted into room the new display has"
     );
-    // And a maximized pin, whose box is the room's fit of the file rather than a size the hand
-    // chose — it is still maximized on the display it landed on.
+    // Maximized pin (`restore: Some(..)`): re-maximized on the new room -> 1867x1050 for 16:9,
+    // not the hand's 1000x600 standing box.
     let display = ScreenBounds {
         left: 0,
         top: 0,
@@ -1734,15 +1665,14 @@ fn a_pin_put_back_on_another_display_keeps_its_box_and_a_maximized_one_refits_to
     );
 }
 
-/// **A frame the hand's own message has already painted is not painted again by the tick that
-/// follows it**, which is what keeps a resize to one paint a frame.
+/// `the_pin_owes_a_paint` (`src/ui/preview_window/tick.rs`): a frame already painted by the hand's own
+/// message is not repainted by the tick that follows - one resize paint per display frame.
 ///
-/// A resize commits its step in the message that carried the pointer — the new box, the picture
-/// sampled into it and the window's own size are one `UpdateLayeredWindow` (`apply_pin_drag`) — and
-/// for a playing picture the tick after it advances a frame and would paint the same window again: two
-/// bands of a display's worth of pixels for one of the display's frames, on the one thread that has to
-/// advance the animation too. What the tick has to add is a frame the step has not drawn, and one
-/// frame of delay spends the hand over an edge cheaper than that.
+/// A resize paints in the pointer message: new box, sampled band and window size in one
+/// `UpdateLayeredWindow` (`src/ui/preview_window/pin_geometry.rs::apply_pin_drag`), which bumps
+/// `PIN_PAINTS`. For a playing picture the next tick advances a frame and would paint the same window
+/// again (two display-sized bands on the thread that also advances the animation).
+/// CONTRACT: `needs_repaint && !the_reveal_is_this_paint && PIN_PAINTS == paints_before_the_pump`.
 #[test]
 fn a_pin_the_pointer_has_already_painted_is_not_painted_again_by_the_tick() {
     let paints = PIN_PAINTS.load(Ordering::Relaxed);
@@ -1766,18 +1696,19 @@ fn a_pin_the_pointer_has_already_painted_is_not_painted_again_by_the_tick() {
     );
 }
 
-/// **A box a playing frame already covers is no read of the file, and the frame keeps playing.** The
-/// frames of a GIF or an animated WebP are decoded at a box as a picture's are, so the frames a smaller
-/// box would be given are frames the pin already has — and every later enlargement is stretched from
-/// those, which is a pin dragged small and opened again played back out of a thumbnail for as long as
-/// it stands. A decode would also spend more than sharpness: it begins the file at its first frame
-/// (see `keep_animation_place`).
+/// A BoxChange box already covered by a playing frame's pixels owes no decode, and the frame keeps playing.
+///
+/// `box_is_covered` includes all five animated kinds, so a smaller box returns None from
+/// `relayout_pinned_media`; the band stretches the held frames, preserving the bigger pixels a later
+/// enlargement draws from (decoding the small box would leave a thumbnail). A decode would also read
+/// the file from frame 0 up to the resume place (`src/ui/preview_window/animated.rs::load_animated_gif`)
+/// and land a new run over the playing one.
 #[test]
 fn a_box_a_playing_frame_already_covers_owes_the_resize_no_decode() {
     let _room = the_room_to_itself();
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
 
-    // A pin part-way through its file, holding frames decoded at a box the size of a display.
+    // Pin at current_frame 1 of a 2-frame 1600x1200 run (display-sized box).
     let held = |kind: MediaType, width: u32, height: u32| {
         let frame = |width: u32, height: u32| {
             Arc::new(ImageFrame::new(
@@ -1828,9 +1759,7 @@ fn a_box_a_playing_frame_already_covers_owes_the_resize_no_decode() {
             Some((kind, 1)),
             "and the frame it was playing is the one still in hand: no decode was asked for it"
         );
-        // A box they do not cover is the read that carries the playhead across rather than one that
-        // begins the file again (see `keep_animation_place`), and a take-up is the pin built whole
-        // for a file it has not stood on.
+        // Box 1800x1425 exceeds the 1600x1200 frames: not covered, so BoxChange decodes.
         assert!(
             relayout_pinned_media(
                 &path,
@@ -1849,13 +1778,15 @@ fn a_box_a_playing_frame_already_covers_owes_the_resize_no_decode() {
     }
 }
 
-/// **The frame a box change lands on is the one its answer carries the place on**, and the place is
-/// the index a frame carries from the file's first frame rather than the index it has among the frames
-/// in hand. A decode asked for by a box change begins at the place the pin is at, so its answer is
-/// `ANIMATION_STARTUP_FRAMES` frames from there (see `load_animated_gif`) — counting from the front of
-/// that answer lands on the place's *number* rather than on the frame the place names, which is the
-/// file's first frame of it. And the wait the frame had already served carries with it, or the frame
-/// the pin was showing is held for one more of its own delays: a beat of the animation shown twice.
+/// A box change lands on the frame carrying the pin's place; the place is `ImageFrame::file_index`
+/// (from the file's first frame), not the frame's index among `frames` (a part-way decode or a released
+/// run shifts that).
+///
+/// A BoxChange decode begins at the pin's place (`resume_at`), so its answer holds
+/// `ANIMATION_STARTUP_FRAMES` frames from there (`src/ui/preview_window/animated.rs::load_animated_gif`);
+/// `keep_animation_place` merges the old run with the answer by `file_index` (`merge_the_run`) and
+/// puts `current_frame` on the first frame with `file_index >= wanted`, and carries `last_frame_time`
+/// minus the wait already served so the frame is not held one extra delay (a beat shown twice).
 #[test]
 fn a_box_change_that_lands_carries_the_place_a_playing_frame_had_got_to() {
     let _room = the_room_to_itself();
@@ -1867,15 +1798,14 @@ fn a_box_change_that_lands_carries_the_place_a_playing_frame_had_got_to() {
         frame.file_index = file_index;
         Arc::new(frame)
     };
-    // What a streaming loader answers a decode begun at `from` with: the frames from there onward, each
-    // carrying where it is in the file.
+    // Shape of a streaming loader answer begun at `from`: ANIMATION_STARTUP_FRAMES frames from
+    // `from` onward, each carrying its file_index.
     let answered = |width: u32, height: u32, from: usize| {
         (from..from + ANIMATION_STARTUP_FRAMES)
             .map(|file_index| frame(width, height, file_index))
             .collect::<Vec<_>>()
     };
-    // The pin put back on frames it was already showing, at the place among them it is at and with the
-    // wait that place has served.
+    // Stand a playing run: frames as given, playhead at index `place`, wait already served `served_ms`.
     let play_to = |frames: Vec<Arc<ImageFrame>>, place: usize, served_ms: u64| {
         let mut playing = static_image_media(Arc::clone(&frames[0]), MediaType::AnimatedGif);
         playing.frames = frames;
@@ -1891,8 +1821,8 @@ fn a_box_change_that_lands_carries_the_place_a_playing_frame_had_got_to() {
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The decode the box change asked for is answered at the box it was asked at and installed over the
-    // pin's own file: what comes back is where it landed.
+    // Send a decode answer and install it over the pin's own file (pinned_path matches), returning
+    // where it landed: (current_frame, file place, frame size, elapsed wait).
     let install = |frames: Vec<Arc<ImageFrame>>| {
         let (answer, answers) = channel();
         let mut decoded = static_image_media(Arc::clone(&frames[0]), MediaType::AnimatedGif);
@@ -1922,7 +1852,8 @@ fn a_box_change_that_lands_carries_the_place_a_playing_frame_had_got_to() {
         })
     };
 
-    // The pin is on the file's fourth frame, 40 ms into a 100 ms delay, and the answer begins there.
+    // Pin at file_index 3 (5-frame run 0..5, current_frame 3) with 40 ms of its frame wait served;
+    // the answer begins at file_index 3.
     play_to((0..5).map(|index| frame(400, 300, index)).collect(), 3, 40);
     let Some((landed, place, size, served)) = install(answered(800, 600, 3)) else {
         panic!("a frame was installed over the pin's own media");
@@ -1945,8 +1876,8 @@ fn a_box_change_that_lands_carries_the_place_a_playing_frame_had_got_to() {
          not shown twice"
     );
 
-    // The pin kept playing while the decode was out, so by the time the answer lands the place is one
-    // frame on from the one the decode was asked to begin at — and that frame is in hand.
+    // Pin played on to file_index 4 while the decode (begun at 3, answer holds 3..5) was out: the
+    // answer still holds that place.
     play_to((0..5).map(|index| frame(400, 300, index)).collect(), 4, 10);
     let Some((landed, place, _, _)) = install(answered(800, 600, 3)) else {
         panic!("a frame was installed over the pin's own media");
@@ -1957,10 +1888,9 @@ fn a_box_change_that_lands_carries_the_place_a_playing_frame_had_got_to() {
         "the frame carrying the place the pin reached while the decode was out"
     );
 
-    // And a pin whose stream has run on past every frame the answer holds is one the answer waits
-    // for: the place the picture has played to is a frame the decode has not reached, and installing
-    // the answer's first frame instead would be the picture put back by however long the decode
-    // took — which is what the tick after this one is for (see `take_pin_relayout`).
+    // Pin at file_index 11 (12-frame run) vs an answer holding 3..5: `take_pin_relayout` holds it
+    // (not caught up) rather than installing the answer's first frame and rewinding the picture by
+    // the decode's duration.
     play_to(
         (0..12).map(|index| frame(400, 300, index)).collect(),
         11,
@@ -1969,8 +1899,8 @@ fn a_box_change_that_lands_carries_the_place_a_playing_frame_had_got_to() {
     let (answer, answers) = channel();
     let mut behind = static_image_media(frame(800, 600, 3), MediaType::AnimatedGif);
     behind.frames = answered(800, 600, 3);
-    // A decode still reading the file: what it answered is not the file entire, and its own stream has
-    // not reached the place the pin has played to yet (see `load_animated_gif`).
+    // Decode still streaming: all_frames_loaded false, shared_frames queue empty and finished false
+    // (`load_animated_gif`).
     behind.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
     behind.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
         queue: VecDeque::new(),
@@ -2011,12 +1941,13 @@ fn a_box_change_that_lands_carries_the_place_a_playing_frame_had_got_to() {
     stand_pin(previous_pin);
 }
 
-/// **A box change's answer is installed when it holds the place the pin has played to**, not when it
-/// answers: the decode is asked for at the place the box changed and lands a tick or more later, so
-/// the frame it begins with is the frame the pin *was* on, and installing that the moment it arrived
-/// put the picture back by however long the decode took — the loop of a few frames seen on every box
-/// the frames in hand did not cover (see `take_pin_relayout`). What the pin shows meanwhile is the
-/// frame drawn for the box, stretched.
+/// A box change's answer installs only once it holds the place the pin has played to, not when it
+/// answers: the decode is begun at the place the box changed and lands ticks later, so its first
+/// frame is where the pin *was*; installing it at once rewound the picture by the decode's duration
+/// (a loop of a few frames on every box the held frames did not cover).
+///
+/// Meanwhile the pin shows the held frame stretched into the new box (`compose_media_into_band`).
+/// XREF: `src/ui/preview_window/pin_install.rs::take_pin_relayout`.
 #[test]
 fn a_box_change_waits_for_its_answer_to_reach_the_place_the_pin_has_played_to() {
     let _room = the_room_to_itself();
@@ -2041,7 +1972,8 @@ fn a_box_change_waits_for_its_answer_to_reach_the_place_the_pin_has_played_to() 
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The pin has played on to the file's eighth frame while the decode begun at its sixth was out.
+    // Pin at file_index 7 (frames 5..9, current_frame 2) while the decode begun at file_index 5
+    // was out.
     let mut playing = static_image_media(frame(5), MediaType::AnimatedGif);
     playing.frames = (5..9).map(frame).collect();
     playing.current_frame = 2;
@@ -2051,9 +1983,8 @@ fn a_box_change_waits_for_its_answer_to_reach_the_place_the_pin_has_played_to() 
 
     let answer_from = |from: usize, to: usize| {
         let (answer, answers) = channel();
-        // The answer is decoded for the box the window has been taken to, which is what a box change
-        // asks a picture for: one no bigger than the frame in hand is dropped rather than installed
-        // (see `take_pin_relayout`).
+        // Decode answer at a bigger box (80x60 > 40x30 held frame), so `take_pin_relayout`'s
+        // adds_nothing does not drop it (an answer no bigger than the held frame is dropped).
         let wider = |file_index: usize| {
             let mut frame = ImageFrame::new(vec![0u8; (80 * 60 * 4) as usize], 80, 60, 0);
             frame.file_index = file_index;
@@ -2061,8 +1992,7 @@ fn a_box_change_waits_for_its_answer_to_reach_the_place_the_pin_has_played_to() 
         };
         let mut decoded = static_image_media(wider(from), MediaType::AnimatedGif);
         decoded.frames = (from..to).map(wider).collect();
-        // The decode has answered its startup frames and its stream is still walking the file, which is
-        // what a decode behind the picture's own place is (see `load_animated_gif`).
+        // Startup frames answered, stream still walking: all_frames_loaded false, finished false.
         decoded.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
         decoded.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
             queue: VecDeque::new(),
@@ -2075,8 +2005,7 @@ fn a_box_change_waits_for_its_answer_to_reach_the_place_the_pin_has_played_to() 
         answers
     };
 
-    // Short of the place, the answer is held: a frame that plays is not installed behind the picture
-    // it is drawn over, whatever box it was decoded for.
+    // Short of the place (answer holds 5..7, pin is at 7): held in `relayout.decoded`, not installed.
     let mut relayout = Some(PinRelayout {
         path: path.clone(),
         cancel: Some(Arc::new(AtomicBool::new(false))),
@@ -2097,7 +2026,7 @@ fn a_box_change_waits_for_its_answer_to_reach_the_place_the_pin_has_played_to() 
         "and the pin goes on showing the frame it had, which is the place the answer is short of"
     );
 
-    // Its own stream decodes its way up to that place, and then it is the frame installed.
+    // Answer now holds the pin's place (frames 5..9): installed on the frame with file_index 7.
     let mut relayout = Some(PinRelayout {
         path: path.clone(),
         cancel: Some(Arc::new(AtomicBool::new(false))),
@@ -2121,12 +2050,10 @@ fn a_box_change_waits_for_its_answer_to_reach_the_place_the_pin_has_played_to() 
     stand_pin(previous_pin);
 }
 
-/// **A place is carried exactly from a pin whose player has given frames back.** The frames behind the
-/// playhead are given back to keep a long animation inside its memory window and the file is decoded
-/// again from its first frame to loop it (see `release_played_frames`), so the index a frame has among
-/// the frames in hand is not where it is in the file — and a resize of such a pin used to give the
-/// place up as unreadable rather than carry it. The frame carries its own index, so the place is the
-/// same number whichever decode made it.
+/// A place is carried exactly from a released run too: `ImageFrame::file_index` is the file place
+/// whichever decode made the frame, while the index in `frames` is not (released runs dropped frames
+/// from the front and the decoder replays from frame 0; `MediaData::release_played_frames`).
+/// XREF: `MediaData::current_frame_of_file`, `src/ui/preview_window/pin_install.rs::keep_animation_place`.
 #[test]
 fn a_released_playhead_is_carried_as_exactly_as_a_held_one() {
     let _room = the_room_to_itself();
@@ -2144,9 +2071,8 @@ fn a_released_playhead_is_carried_as_exactly_as_a_held_one() {
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The pin is on the file's twelfth frame, the frames behind it have been given back, and what is in
-    // hand begins at the file's tenth: the playhead's index among them is its own file's index minus
-    // ten.
+    // Pin on file_index 12, frames behind released; run in hand starts at file_index 10, so
+    // current_frame = 2 (= 12 - 10). Wait served: 40 ms.
     let mut playing = static_image_media(frame(400, 300, 10), MediaType::AnimatedGif);
     playing.frames = (10..15).map(|index| frame(400, 300, index)).collect();
     playing.current_frame = 2;
@@ -2166,8 +2092,8 @@ fn a_released_playhead_is_carried_as_exactly_as_a_held_one() {
         *media = Some(playing);
     }
 
-    // The decode the box change asked for answers from the place it was told, and the answer is
-    // installed as it is.
+    // Answer from file_index 12 (resume place). Installed because all_frames_loaded None is
+    // is_fully_loaded; `held_is_short` (released run) bypasses `adds_nothing`.
     let (answer, answers) = channel();
     let mut decoded = static_image_media(frame(800, 600, 12), MediaType::AnimatedGif);
     decoded.frames = (12..14).map(|index| frame(800, 600, index)).collect();
@@ -2214,15 +2140,17 @@ fn a_released_playhead_is_carried_as_exactly_as_a_held_one() {
     stand_pin(previous_pin);
 }
 
-/// **A box change that asks for a decode no bigger than the frame the pin is already showing is
-/// asked for and dropped rather than installed.** A playing frame is laid out at the file's own
-/// pixels, so a window taken past those pixels — maximized, or carried to the other display — is a
-/// box the frames in hand already fill: what comes back is the same file's frames at the same size,
-/// decoded from the place the change was made as it always is, and landing them put the picture back
-/// to that place and started the stream over from there. That is the snap back a few frames, and the
-/// stall while the stream decodes up to where it was, seen the first time a pin was maximized on
-/// either display. The band stretches the frame already playing into the box, as it does for every
-/// other step of a resize (see `take_pin_relayout`).
+/// A BoxChange whose animation answer is no bigger than the held frame is dropped, not installed.
+///
+/// Animations decode at `Percent(100)` (`the_scale_a_road_lays_out_at`), so a box past the file's own
+/// pixels (maximize, display carry) asks for frames the same size as the held ones. Installing them
+/// rewinds playback to the decode's start place and restarts the stream from there -> snap back a few
+/// frames plus a stall until the stream reaches the old place. The band stretches the playing frame
+/// instead (`compose_media_into_band`).
+///
+/// GOTCHA: `take_pin_relayout`'s `adds_nothing` drops such an answer only when the held run is long
+/// (`!held_is_short`); a stopped-short or released run installs it regardless.
+/// XREF: `src/ui/preview_window/pin_install.rs::take_pin_relayout`.
 #[test]
 fn a_box_change_whose_decode_is_no_bigger_than_the_frame_in_hand_is_dropped() {
     let _room = the_room_to_itself();
@@ -2247,7 +2175,7 @@ fn a_box_change_whose_decode_is_no_bigger_than_the_frame_in_hand_is_dropped() {
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The pin is playing a file decoded at its own pixels, part-way through it.
+    // Pin playing 800x600 frames (its own pixels), current_frame 1 of 3 (file_index 4).
     let mut playing = static_image_media(frame(800, 600, 3), MediaType::AnimatedGif);
     playing.frames = (3..6).map(|index| frame(800, 600, index)).collect();
     playing.current_frame = 1;
@@ -2255,7 +2183,7 @@ fn a_box_change_whose_decode_is_no_bigger_than_the_frame_in_hand_is_dropped() {
         *media = Some(playing);
     }
 
-    // The answer a box change asks for: the same file's frames, at the same size.
+    // Box-change answer: same 800x600 size, file_index 4..7.
     let (answer, answers) = channel();
     let mut decoded = static_image_media(frame(800, 600, 4), MediaType::AnimatedGif);
     decoded.frames = (4..7).map(|index| frame(800, 600, index)).collect();
@@ -2288,20 +2216,17 @@ fn a_box_change_whose_decode_is_no_bigger_than_the_frame_in_hand_is_dropped() {
     stand_pin(previous_pin);
 }
 
-/// **A Win+Shift arrow carries the window and never resizes it**, and the display it is carried to may
-/// refuse: a box wider or taller than the display it is going to is left where it is rather than pulled to
-/// fit, because the pin's media is drawn at the box it was laid out at and a box another display made it is
-/// a picture, a page or a card re-laid-out by a key that was asked to carry it.
+/// `carried_pin_box` is move-only: same pixel size, never resized; a box wider or taller than the
+/// target work area is refused (`None`), not fitted.
 ///
-/// Where it arrives is where it stood: the same offset from the middle of the display it came from, applied
-/// to the middle of the one it goes to — and an offset that puts the box past the target's own edges is slid
-/// along them, which is the only thing a move may do to a place.
+/// Placement: the window centre's offset from the source work-area centre applied to the target
+/// work-area centre, clamped (slid) inside the target work area. No display on that side -> `None`.
+/// XREF: `src/ui/preview_window/pin_geometry.rs::carried_pin_box`.
 #[test]
 fn a_window_is_carried_to_the_display_beside_it_at_the_size_it_has() {
     let desk = RecordedDisplays::desk_of(&[bounds(), right_of_bounds()], 96);
 
-    // A window 400 by 300 in the middle of the first display: the middle of the second is where it lands,
-    // at the size it had, which is the whole of what a carry is.
+    // 400x300 centred in display 1 (1000x800 at origin) lands centred in display 2 (1000..2000).
     let centred = (300, 250, 700, 550);
     assert_eq!(
         carried_pin_box(&desk, centred, PinSide::Right),
@@ -2314,15 +2239,15 @@ fn a_window_is_carried_to_the_display_beside_it_at_the_size_it_has() {
         "and the same the other way round, which is what a carry that changed nothing could not say"
     );
 
-    // An offset that does not fit the target's own room is slid along its edges rather than shrunk against
-    // them: a window against the first display's top-left corner arrives against the second's.
+    // Offset past the target's edges is clamped (slid), not shrunk: top-left corner maps to
+    // top-left corner of display 2.
     assert_eq!(
         carried_pin_box(&desk, (0, 0, 400, 300), PinSide::Right),
         Some((1000, 0, 1400, 300)),
         "a window in the corner of one display arrives in the same corner of the next"
     );
 
-    // A window the display it is carried to has no room for stays where it is.
+    // 1200 wide > target 1000: refused (None).
     let too_wide = (0, 0, 1200, 300);
     assert_eq!(
         carried_pin_box(&desk, too_wide, PinSide::Right),
@@ -2330,7 +2255,7 @@ fn a_window_is_carried_to_the_display_beside_it_at_the_size_it_has() {
         "a display narrower than the window refuses the move rather than fitting it"
     );
 
-    // And a desk with no display on that side refuses it too.
+    // Single-display desk: no display on that side -> None.
     let one_display = RecordedDisplays::one_display(bounds(), 96);
     assert_eq!(
         carried_pin_box(&one_display, centred, PinSide::Right),
@@ -2339,8 +2264,13 @@ fn a_window_is_carried_to_the_display_beside_it_at_the_size_it_has() {
     );
 }
 
-/// A maximize is given up by a carry exactly as it is by a hand's own move, and put back by neither: the
-/// window the button arranged is no longer the window that is standing there (see `pin_restore_box`).
+/// `pin_restore_box` contract: a changed box (`dragged_from != dragged_to`) drops `restore`; only an
+/// unchanged box keeps it (hand move/resize, `centre_pinned_window`).
+///
+/// GOTCHA: production carry of a MAXIMIZED pin does not go through this path: it re-maximizes on the
+/// target display and keeps a translated restore (`carry_pinned_window_to_the_display_beside_with`;
+/// next test). This test only pins `pin_restore_box`'s drop rule via `carried_pin_box`.
+/// XREF: `src/ui/preview_window/pin_geometry.rs::pin_restore_box`.
 #[test]
 fn a_maximized_pin_carried_to_another_display_comes_out_unmaximized() {
     let desk = RecordedDisplays::desk_of(&[bounds(), right_of_bounds()], 96);
@@ -2358,6 +2288,9 @@ fn a_maximized_pin_carried_to_another_display_comes_out_unmaximized() {
     );
 }
 
+/// `translate_restore_rect` contract: width, height and centre offset scale by `to_dpi / from_dpi`
+/// only when both DPIs are nonzero and differ (i64 truncating); dims clamp to the target room and the
+/// result clamps inside the target work area.
 #[test]
 fn translate_restore_rect_preserves_relative_position_and_scales_with_dpi() {
     let from = ScreenBounds {
@@ -2374,11 +2307,12 @@ fn translate_restore_rect_preserves_relative_position_and_scales_with_dpi() {
     };
     let prev = (200, 100, 600, 500);
 
-    // Same DPI (96 -> 96)
+    // Same DPI 96 -> 96: 400x400 size kept; centre offset (400-960, 300-540) = (-560,-240) applied to
+    // target centre (2880,540) -> (2120,100)-(2520,500).
     let translated = translate_restore_rect(prev, from, to, 96, 96);
     assert_eq!(translated, (2120, 100, 2520, 500));
 
-    // Scaling to higher DPI (96 -> 144 = 1.5x)
+    // 96 -> 144 (1.5x): width/height and centre offset scale by 1.5 -> 600x600.
     let to_144 = ScreenBounds {
         left: 1920,
         top: 0,
@@ -2390,6 +2324,9 @@ fn translate_restore_rect_preserves_relative_position_and_scales_with_dpi() {
     assert_eq!(translated_dpi.3 - translated_dpi.1, 600);
 }
 
+/// Maximized carry (`carry_pinned_window_to_the_display_beside_with` maximized branch): refits the
+/// file to the target room via `pin_maximize_decided(restore: None)`, translates `restore` with
+/// `translate_restore_rect`, KEEPS `restore` Some (still maximized), and requests `PinBox(new_content)`.
 #[test]
 fn a_maximized_pin_carried_to_the_display_beside_re_maximizes_and_translates_restore() {
     let desk = RecordedDisplays::desk_of(&[bounds(), right_of_bounds()], 96);
@@ -2443,7 +2380,7 @@ fn a_maximized_pin_carried_to_the_display_beside_re_maximizes_and_translates_res
     stand_pin(None);
 }
 
-/// The second display of the two these tests stand on: the same room, to the right of the first.
+/// Second test display: same 1000x800 room as `bounds()`, immediately to its right (1000..2000).
 fn right_of_bounds() -> ScreenBounds {
     let first = bounds();
 
@@ -2455,14 +2392,14 @@ fn right_of_bounds() -> ScreenBounds {
     }
 }
 
-/// **The answer a box change installs is a run still being filled, and the flag its decode is
-/// stopped by is the flag its stream reads.** A relayout is dropped the moment its answer is taken
-/// out of it, and `pin_media_load` hands one arc to the decode thread *and* into the media it
-/// answers with as that media's `stream_cancel` — so a stop flag left set on the way out told the
-/// media just installed to stop where it stood. What that left on the window was a run holding
-/// nothing but its startup frames and marking itself fully loaded with the file's head never
-/// among them: a picture that never wraps and never leaves the frame the box change found it on
-/// (see `frame_of_file_start` and `advance_frame`).
+/// An installed answer's run keeps streaming: the relayout's `cancel` arc is taken before the
+/// relayout is dropped, because `pin_media_load` hands the same Arc to the decode thread and to the
+/// installed media as `stream_cancel` (`PinRelayout::cancel`, `take_pin_relayout`).
+///
+/// GOTCHA: a `cancel` left in `PinRelayout` at drop sets the flag on the just-installed media, so its
+/// stream stops at once: the run keeps only its startup frames (file head absent ->
+/// `frame_of_file_start` None) and `advance_frame` holds its last frame instead of wrapping.
+/// XREF: `src/ui/preview_window/pin_install.rs::{take_pin_relayout, pin_media_load}`.
 #[test]
 fn an_installed_answer_leaves_the_stream_it_brought_running() {
     let _room = the_room_to_itself();
@@ -2481,17 +2418,16 @@ fn an_installed_answer_leaves_the_stream_it_brought_running() {
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The pin is part-way through its file, on frames a box the window no longer has was decoded for.
+    // Pin part-way through its file: 400x300 frames 40..42, current_frame 0 (file_index 40).
     let mut playing = static_image_media(frame(400, 300, 40), MediaType::AnimatedGif);
     playing.frames = (40..42).map(|index| frame(400, 300, index)).collect();
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         *media = Some(playing);
     }
 
-    // The answer, and the stop flag its decode holds — the same arc the media it answers with
-    // carries, which is what `pin_media_load` hands both of them. It is a decode of a bigger box, so
-    // it carries pixels the frame in hand does not and is installed rather than dropped (see
-    // `take_pin_relayout`).
+    // Answer plus the same cancel arc on both the relayout and media.stream_cancel (as
+    // `pin_media_load` wires them). Bigger box (800x600 > 400x300 held frame), so it is installed
+    // rather than dropped by `adds_nothing`.
     let cancel = Arc::new(AtomicBool::new(false));
     let (answer, answers) = channel();
     let mut decoded = static_image_media(frame(800, 600, 41), MediaType::AnimatedGif);
@@ -2540,14 +2476,13 @@ fn an_installed_answer_leaves_the_stream_it_brought_running() {
     stand_pin(previous_pin);
 }
 
-/// **A place a hand names after a resize is the place the picture goes to.** A box change asks for a
-/// decode at the box the window now has, and that decode answers `ANIMATION_STARTUP_FRAMES` frames
-/// from the place the pin was at — a picture whose run begins four frames past where the file does
-/// and stops there until the rest of it arrives. Taken as the whole of the run, every place the file
-/// has but that little run does not is a place a hand cannot reach: a click on the track names one,
-/// and the picture is left standing on the nearest frame of a run that is a thumbnail of the file's
-/// middle. So the run the pin was playing is kept around the answer, and the answer's own frames
-/// take the places in it they name (see `keep_animation_place` and `MediaData::sync_shared_frames`).
+/// A place a hand names after a resize (track click -> `show_the_frame_of`) is a place the run still holds.
+///
+/// A BoxChange decode answers only `ANIMATION_STARTUP_FRAMES` (2) frames from the resume place; taken
+/// as the whole run, every other file place would be unreachable and a track click would land on the
+/// nearest frame of a thumbnail of the file's middle. `keep_animation_place` keeps the old run around
+/// the answer and the answer's frames take the places they name by `file_index`.
+/// XREF: `src/ui/preview_window/pin_install.rs::keep_animation_place`, `MediaData::sync_shared_frames`.
 #[test]
 fn a_place_a_hand_names_after_a_resize_is_the_place_the_picture_goes_to() {
     let _room = the_room_to_itself();
@@ -2565,7 +2500,7 @@ fn a_place_a_hand_names_after_a_resize_is_the_place_the_picture_goes_to() {
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The pin had played to the file's 140th frame, out of the whole of a run it was decoding.
+    // Full 300-frame run (file_index 0..300) with playhead at file_index 140.
     let mut playing = static_image_media(frame(400, 300, 0), MediaType::AnimatedGif);
     playing.frames = (0..300).map(|index| frame(400, 300, index)).collect();
     playing.current_frame = 140;
@@ -2573,8 +2508,7 @@ fn a_place_a_hand_names_after_a_resize_is_the_place_the_picture_goes_to() {
         *media = Some(playing);
     }
 
-    // The answer the box change's own decode brings: the file's frames from the 140th onward, at the
-    // box the window has now.
+    // Box-change answer: 2 frames from file_index 140 at the new 800x600 box.
     let (answer, answers) = channel();
     let mut decoded = static_image_media(frame(800, 600, 140), MediaType::AnimatedGif);
     decoded.frames = (140..142).map(|index| frame(800, 600, index)).collect();
@@ -2591,11 +2525,11 @@ fn a_place_a_hand_names_after_a_resize_is_the_place_the_picture_goes_to() {
         "the answer of a relayout standing on the pin's own file is installed"
     );
 
-    // Every place the file has is a place the run holds, so a hand that names one is shown it rather
-    // than the nearest frame of the little run the answer brought.
+    // Every file place is held: show_the_frame_of lands exactly, at the held frame's own size
+    // (400x300 old frames, 800x600 answer frames).
     let place = |target: usize| {
-        // Asked first, and the lock taken only for what it left: `show_the_frame_of` takes the
-        // media's own lock itself, and a lock held across it is one this thread already owns.
+        // CALL `show_the_frame_of` BEFORE locking CURRENT_MEDIA: it takes that lock itself, and
+        // std::sync::Mutex is not reentrant.
         let exact = show_the_frame_of(&path, target);
         let mut current = CURRENT_MEDIA.lock().expect("media");
         let media = current.as_mut().expect("a media");
@@ -2637,11 +2571,10 @@ fn a_place_a_hand_names_after_a_resize_is_the_place_the_picture_goes_to() {
     stand_pin(previous_pin);
 }
 
-/// **And every place after a resize is a place the playhead can be put down on by the stream that is
-/// still filling the run.** The decode answers the frames from the place it was asked to begin at and
-/// then goes on down the file — so a frame that lands takes the place it names rather than being
-/// pushed beside the one already there, which is what keeps a hand's place among the frames the box
-/// drew for and not among duplicates of them (see `MediaData::sync_shared_frames`).
+/// Frames the still-running stream lands after a resize take the place they name in the run instead of
+/// being pushed beside an existing frame: `MediaData::sync_shared_frames` matches by `file_index` and
+/// replaces in place on an unreleased run, so the run keeps one frame per file place and the playhead
+/// stays on its place.
 #[test]
 fn a_frame_the_stream_answers_after_a_resize_takes_its_place_in_the_run() {
     let _room = the_room_to_itself();
@@ -2721,16 +2654,16 @@ fn a_frame_the_stream_answers_after_a_resize_takes_its_place_in_the_run() {
     stand_pin(previous_pin);
 }
 
-/// **A box change no longer decodes a playing frame above the file's own pixels**, which is what an
-/// animation maximized on a large display showed as slow motion: a `.webp` pinned on one display,
-/// dragged to a bigger one, maximized — the decoder asked for millions of invented pixels a frame
-/// could not keep up with its own authored delay, and the playhead advanced at the decode's rate.
-/// A zoom is the other road that reads its own pixels, and the answer there was already this one;
-/// and a take-up reads them too, because a pin taken up on a picture that plays is the same run of
-/// held frames (see `the_scale_a_road_lays_out_at` and `compose_media_into_band`).
+/// `the_scale_a_road_lays_out_at` (`src/ui/preview_window/pin_install.rs`): all five animated kinds
+/// decode at `Percent(100)` on EVERY road (TakeUp, BoxChange, Zoom); every other kind uses
+/// `FitToScreen` for TakeUp/BoxChange and `Percent(100)` for Zoom.
 ///
-/// The kinds are the ones a box gives another *size* to and a frame of which is not composited by
-/// somebody else: a film is a player's window whatever its box, so no scale here reaches it.
+/// WHY: a maximized animation on a large display otherwise asks the decoder for millions of invented
+/// pixels per frame, which cannot keep up with the authored delay (slow motion); the band stretches
+/// the held frames instead (`compose_media_into_band`).
+///
+/// Only app-decoded frame streams are in scope: Video/EngineSvg/EngineFont are host/player drawn
+/// (relayout returns None before decoding) and still answer FitToScreen for BoxChange.
 #[test]
 fn a_road_lays_an_animation_out_at_its_own_pixels_and_a_page_out_at_its_box() {
     let animations = [
@@ -2789,8 +2722,8 @@ fn a_road_lays_an_animation_out_at_its_own_pixels_and_a_page_out_at_its_box() {
         );
     }
 
-    // And a film is placed by its player rather than decoded here at all, so the scale is never asked
-    // of it — the two kinds the browser draws answer the same for the same reason.
+    // Video and the two WebView2-drawn kinds are host/player placed (relayout returns None before
+    // decoding), so the pure fn's FitToScreen answer is unused in production.
     for kind in [
         MediaType::Video,
         MediaType::EngineSvg,
@@ -2803,8 +2736,7 @@ fn a_road_lays_an_animation_out_at_its_own_pixels_and_a_page_out_at_its_box() {
         );
     }
 
-    // A zoom reads its own pixels whatever the road is asked of, which is the rule a box change has
-    // now been brought into line with for the one kind a decode is paid per frame for.
+    // Zoom -> Percent(100) for every laid-out kind; BoxChange matches that only for animations.
     for kind in laid_out_for_the_box {
         assert_eq!(
             the_scale_a_road_lays_out_at(PinRelayoutRoad::Zoom, Some(kind)),
@@ -2813,7 +2745,7 @@ fn a_road_lays_an_animation_out_at_its_own_pixels_and_a_page_out_at_its_box() {
         );
     }
 
-    // No media at all is a pin that has nothing on screen yet: the room is the only answer there is.
+    // kind None (no media on screen yet): FitToScreen for both TakeUp and BoxChange.
     for road in [PinRelayoutRoad::TakeUp, PinRelayoutRoad::BoxChange] {
         assert_eq!(
             the_scale_a_road_lays_out_at(road, None),

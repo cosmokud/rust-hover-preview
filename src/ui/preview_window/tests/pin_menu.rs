@@ -1,12 +1,12 @@
 use super::*;
-// The one question this file asks the desktop rather than the pin: what is under a point of the
-// screen, which is how the Explorer hook reads a press.
+// Desktop query (not pin state): `WindowFromPoint` answers which window is under a screen point,
+// the same read the Explorer hook makes (`src/shell/explorer_hook/hover_location.rs::PointerTick::of`).
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, WindowFromPoint};
 
-/// The three settings the card's menu holds, put where a test
-/// asks and put back when the guard is dropped, so a test beside
-/// this one is answered with the machine's own (the house
-/// pattern: `SeekSettings` in `pin_audio_seek`).
+/// Guard for `CONFIG.pin_mode_audio_seek` / `pin_mode_audio_end_of_file` / `pin_mode_audio_shuffle`:
+/// `put(seek, end_of_file, shuffle)` writes all three and `Drop` restores them (same pattern as
+/// `SeekSettings` in `src/ui/preview_window/tests/pin_audio_seek.rs`), so neighbouring tests see the
+/// machine's own values.
 struct MenuSettings {
     seek: AudioSeek,
     end_of_file: PinEndOfFile,
@@ -39,8 +39,10 @@ impl Drop for MenuSettings {
     }
 }
 
-/// The two settings the persistent `Info Panel`'s own menu page reads — whether it persists and
-/// the hover verbosity it is in — put where a test asks and put back when the guard is dropped.
+/// Guard for the three `CONFIG` fields the persistent `Info Panel`'s menu page reads:
+/// `hover_info_panel_persist_in_pin_mode`, `hover_chrome_bar`, `hover_info_mode`. `put(mode)` sets
+/// `hover_info_panel_persist_in_pin_mode = true`, `hover_chrome_bar = HoverChromeBar::InfoPanel` and
+/// `hover_info_mode = mode`; `Drop` restores all three.
 struct InfoPanelPutBack {
     persist: bool,
     bar: crate::config::config::HoverChromeBar,
@@ -72,16 +74,17 @@ impl Drop for InfoPanelPutBack {
     }
 }
 
-/// `Document → Pin Mode → Full Mode`, put where a test asks and put back when the guard is
-/// dropped: whether a pinned document is handed whole to Chromium's viewer or stays the
-/// one page this app draws itself (see `pdf_viewer::chromium_draws`).
+/// Guard for `Preview Settings → Document → Pin Mode → Full Mode`: writes `CONFIG.pdf_full_mode`
+/// (start mode for new pins) and the standing pin's own mode (`set_the_pins_document_full`, read by
+/// `the_pinned_document_is_full`); a full document is handed to Chromium's viewer when
+/// `src/engines/pdf_viewer.rs::chromium_draws` holds. `Drop` restores both.
 struct FullModePutBack(bool, bool);
 
 impl FullModePutBack {
     fn put(on: bool) -> Self {
-        // Both layers, as `PdfFullMode` stands them: the setting and the standing pin's own
-        // mode, which is the one a pin already up is asked by (see
-        // `the_pinned_document_is_full`).
+        // Both layers, like `PdfFullMode::stood_at` in `src/ui/preview_window/tests.rs`: the setting
+        // new pins read, and the standing pin's mode (`PIN_DOCUMENT_FULL`) returned by
+        // `the_pinned_document_is_full`.
         let pin_was = the_pinned_document_is_full();
         set_the_pins_document_full(on);
         let mut config = CONFIG.lock().expect("the configuration");
@@ -100,13 +103,10 @@ impl Drop for FullModePutBack {
     }
 }
 
-/// The app's own configuration file while a test has it: a folder of the test's own holding
-/// it, taken away when the guard is dropped. A press on a menu's check row writes the
-/// configuration the way every setting this app's own menus write is, and the machine's own
-/// file is the one a run of the app watches every second and takes what it finds in — so a
-/// test that pressed a row over the machine's own would change what that run had
-/// (`ConfigFolderOfItsOwn`). The file is one file, so the guard holds the turn to have it
-/// until the test is done.
+/// Test guard owning a private config folder + `config.ini` for its thread
+/// (`src/config/config/settings_io.rs::ConfigFolderOfItsOwn`): serializes guarded tests on
+/// `FILE_TURN`, clears `HELD_FOLDER` and deletes the folder on drop. Keeps menu-row saves out of
+/// the real config file a running app's watcher reloads (`src/main.rs::watch_the_configuration`).
 struct ConfigFilePutBack {
     _folder: crate::config::config::ConfigFolderOfItsOwn,
 }
@@ -119,10 +119,10 @@ impl ConfigFilePutBack {
     }
 }
 
-/// The media slot stood at a kind for the length of a test and put back when the guard is
-/// dropped. A pinned window's menu holds the rows its kind has — the hold and the switch are
-/// a film's or a sound's — and the kind is read off the slot rather than off the pin (see
-/// `bubble_menu_rows`), so a test of them has to say which kind is on screen.
+/// Guard for the `CURRENT_MEDIA` slot (`src/ui/preview_window/media_data.rs::CURRENT_MEDIA`):
+/// `put(kind)` takes the old media and stores a 1x1 `static_image_media` of `kind`; `Drop` restores.
+/// Menu row sets read the kind from the slot via `current_media_type()` (`pinned_menu_paint`,
+/// `a_sound_is_playing`), not from the pin, so a menu test must stand its kind here.
 struct MediaKindPutBack {
     was: Option<MediaData>,
 }
@@ -147,10 +147,10 @@ impl Drop for MediaKindPutBack {
     }
 }
 
-/// Whether a text preview is on screen, stood where a test asks and put back when the guard is
-/// dropped: the one fact that tells a pinned page's own `Select All` / `Copy` menu from the
-/// window's, and a fact the preview loop publishes rather than a test's to leave standing (see
-/// `TEXT_PREVIEW_HOLDING`).
+/// Guard for `TEXT_PREVIEW_HOLDING` (`src/app/seam.rs::TEXT_PREVIEW_HOLDING`), the process-wide
+/// `Fact<AtomicBool>` written by `src/ui/preview_window/pointer.rs::publish_pointer_hold` /
+/// `clear_pointer_hold`: tells a pinned text/archive page's `Text` menu from the window's
+/// (`pin_right_click_page`). `put(holding)` swaps it; `Drop` stores the old value.
 struct TextHoldingPutBack(bool);
 
 impl TextHoldingPutBack {
@@ -165,10 +165,9 @@ impl Drop for TextHoldingPutBack {
     }
 }
 
-/// A pin stood up for a test and whatever was there before it put
-/// back when the test is done — even when it is done by panicking —
-/// because a test that leaves a pin up is a test every test after it
-/// is standing inside (see `stand_pin`).
+/// Guard for a test's standing pin: holds the pin `take_pin_for_a_test` removed and calls
+/// `stand_pin` with it on drop (panic-safe), so a test never leaves a pin up for the next one
+/// (`src/ui/preview_window/pin_window.rs::stand_pin`).
 struct PutBack(Option<PinnedPreview>);
 impl Drop for PutBack {
     fn drop(&mut self) {
@@ -176,8 +175,9 @@ impl Drop for PutBack {
     }
 }
 
-/// A process declared a window of its own for the length of a test, putting the flip back when
-/// the guard is dropped, including when a body panics.
+/// Guard for `crate::app::detach::this_window_is_its_own()`: drop calls
+/// `forget_this_window_is_its_own()` (test-only reset of the detached flag, remembered
+/// always-on-top and volume latches), even on panic.
 struct DetachedForTheTest;
 
 impl Drop for DetachedForTheTest {
@@ -186,10 +186,9 @@ impl Drop for DetachedForTheTest {
     }
 }
 
-/// The bubble a collapsed pin leaves, put up where a test asks and taken away again when the
-/// guard is dropped: its handle and the menu it holds are slots for the whole process, and a
-/// test that leaves either filled is a test every test after it stands inside (see
-/// `PIN_BUBBLE_HWND` and `BUBBLE_MENU`).
+/// Guard for the process-wide bubble slots: `put(hwnd)` writes `PIN_BUBBLE_HWND`
+/// (`src/app/seam.rs::PIN_BUBBLE_HWND`); `Drop` stores 0 and clears
+/// `src/ui/preview_window/pin_bubble.rs::BUBBLE_MENU`, so no later test inherits either.
 struct BubblePutBack;
 
 impl BubblePutBack {
@@ -208,21 +207,19 @@ impl Drop for BubblePutBack {
     }
 }
 
-/// A pin showing a picture this app draws itself, big enough that a right-click on it leaves the
-/// whole of its menu's room on the screen beside it — the kind that shares its menu with a
-/// bubble, which a sound's card does not (see `pin_shows_an_audio_card`).
+/// `PinnedPreview::for_test()` with content box `(100,100)-(500,420)` and the default
+/// `PinFrame::Shaped`/`overlay: true` pin fields, so `pin_shows_an_audio_card` is false: it uses
+/// the bubble-shared window menu rather than the sound card's `PIN_MENU_ROWS`.
 fn a_picture_whose_menu_fits_the_screen() -> PinnedPreview {
     let mut pin = PinnedPreview::for_test();
     pin.content = (100, 100, 500, 420);
     pin
 }
 
-/// A pin stood up for a test showing a sound's card big enough that a right-click on it
-/// leaves the whole of the menu's room on the screen beside it: the panel is placed against
-/// the display's own work area rather than against the card's box, so the card is no longer
-/// asked to be tall enough to hold its own menu — and these tests keep a card that would
-/// have been, which is the shape a card on a real machine has (see
-/// `pin_chrome::menu_popup_from_point`).
+/// `sound_pin()` with content box `(100,100)-(500,420)`: big enough to leave the menu its room.
+/// Panel placement uses the display work area of the click point, not the card box
+/// (`src/ui/preview_window/pin_menu.rs::pinned_menu_paint` via
+/// `pin_chrome::menu_popup_from_point`), so the menu may be taller than the card.
 fn a_sound_card_whose_menu_fits_the_screen() -> PinnedPreview {
     PinnedPreview {
         content: (100, 100, 500, 420),
@@ -230,16 +227,13 @@ fn a_sound_card_whose_menu_fits_the_screen() -> PinnedPreview {
     }
 }
 
-/// The rows the menu holds are the settings it is the face of, and what
-/// the pin does with them: the band the card can grow under itself and
-/// its rule, the two ways out of the pin,
-/// the rule, the playback of the file in it, the rule again,
-/// and then the settings — the two doors, neither carrying
-/// a mark and both carrying the arrow a door carries — with the shuffle
-/// between them carrying the check it is the face of, the end-of-file
-/// flyout is the three ends with the one the pin plays by carrying its disc,
-/// and the seek flyout is the four choices, in the order the tray
-/// lists them in, with the one the pin plays by carrying its disc.
+/// Sound card menu rows and marks match `PIN_MENU_ROWS` (`src/ui/preview_window/pin_menu.rs`):
+/// `Playlist` (Check) | rule | `Detach Window` (disabled only when detached), `To Bubble`,
+/// `To Taskbar`, `Close` | rule | hold row (`Play`/`Pause`), `Next File`, `Previous File` | rule |
+/// `Shuffle` (Check), `End of File`, `Hover Seek`, `Pin Mode Seek` (Door) | rule |
+/// `Open in Default App`, `Open With...`, `Open Path`, `Details...`.
+/// Flyouts: `END_OF_FILE_CHOICES` `["Pause", "Loop", "Jump"]`, `SEEK_CHOICES` `["Remember",
+/// "From the Start", "From the Middle", "Random"]`; `Bullet` on the in-force `CONFIG` value.
 #[test]
 fn the_menu_holds_the_settings_it_is_the_face_of() {
     let _room = the_room_to_itself();
@@ -338,10 +332,9 @@ fn the_menu_holds_the_settings_it_is_the_face_of() {
         "the pin plays from the middle, so that choice is the one marked"
     );
 
-    // A configuration that names the defaults is a menu that
-    // marks the defaults: a loop at the end of a file, the walk in
-    // the folder's own order, and the
-    // beginning the way a pinned sound starts.
+    // Defaults (`DEFAULT_PIN_MODE_AUDIO_SEEK` = Start, `DEFAULT_PIN_MODE_AUDIO_END_OF_FILE` =
+    // Loop, `DEFAULT_PIN_MODE_AUDIO_SHUFFLE` = false) mark From the Start, Loop and Shuffle
+    // unchecked.
     let _settings = MenuSettings::put(
         DEFAULT_PIN_MODE_AUDIO_SEEK,
         DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
@@ -375,22 +368,20 @@ fn the_menu_holds_the_settings_it_is_the_face_of() {
     );
 }
 
-/// The hold row is named for what it will do rather than for what the row already does,
-/// the way the bubble's own hold is: `Pause` while the sound behind the card is playing
-/// and `Play` while it is held — the same answer the card's own play button gives, and
-/// the row holds its place in the menu whichever of the two it says (see `menu_rows` and
-/// `a_sound_is_playing`).
+/// Sound card hold row (`PinMenuRow::Pause`) is labelled for the action: `Pause` while
+/// `a_sound_is_playing()`, else `Play` (same convention as `bubble_menu_row_label`); the row index
+/// in `PIN_MENU_ROWS`/`menu_rows` is fixed whatever the label says.
 ///
-/// The media slot is the one place the answer is read from, so it is taken for the length
-/// of the test and put back what it was: a player of this app's is the process in it, and
-/// a test notes one rather than beginning one (see `PlayerProcess::Noted`).
+/// `a_sound_is_playing()` reads `CURRENT_MEDIA.video_process` or the engine route
+/// (`video_player::is_playing() && !is_paused()`); the test takes/restores the `CURRENT_MEDIA` slot
+/// and stands a `PlayerProcess::Noted(4)` in for a running player (test runs spawn none).
 #[test]
 fn the_hold_row_is_named_for_what_it_will_do() {
     let _room = the_room_to_itself();
 
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
 
-    // Nothing behind the card: the row offers to set the sound going.
+    // No media in the slot: hold row labelled `Play`.
     let rows = menu_rows(false);
     assert_eq!(
         rows[row_at(&rows, "Play")].label,
@@ -402,8 +393,7 @@ fn the_hold_row_is_named_for_what_it_will_do() {
         "and no row of it is a pause"
     );
 
-    // A player of this app's behind the sound: the row offers to hold it, in the same
-    // place it sat before — only what it says moves.
+    // `video_process = Some(PlayerProcess::Noted(4))`: label flips to `Pause` at the same index.
     let mut media = static_image_media(
         Arc::new(ImageFrame::new(vec![0u8; 4], 1, 1, 0)),
         MediaType::Audio,
@@ -424,11 +414,11 @@ fn the_hold_row_is_named_for_what_it_will_do() {
     }
 }
 
-/// A right-click on an audio pin opens the card's menu at the point it
-/// landed — with no panel before the press and the panel there the moment
-/// it has landed, which is no animation — and a second right-click while
-/// the panel is up moves it to the new point rather than putting it away.
-/// A point near the window's own corner is held inside the window.
+/// Right-click on a sound card opens its menu at the click point immediately: `open_pin_menu` sets
+/// `pin.menu.open`/`point` (no animation), so `pinned_menu_geometry` is `None` before the press
+/// and `Some` with `popup.panel.left/top == (x, y)` right after. A second open while up moves the
+/// panel to the new point instead of closing it. Placement clamps into `work_area_at(point)`
+/// (`pin_chrome::menu_popup_from_point`), not the card box.
 #[test]
 fn a_right_click_opens_the_menu_at_the_point_on_an_audio_pin() {
     let _room = the_room_to_itself();
@@ -444,8 +434,7 @@ fn a_right_click_opens_the_menu_at_the_point_on_an_audio_pin() {
 
     let hwnd = HWND(0x1000 as *mut _);
 
-    // A point that leaves the panel room: the panel's own top-left is the
-    // point itself, the moment the press has landed.
+    // Point with room: panel top-left == the click point (no clamp).
     let (x, y) = on_screen((20, 20));
     unsafe { open_pin_menu(hwnd, x, y, PinMenuPage::Chrome) };
     let Some(paint) = pinned_menu_geometry() else {
@@ -457,8 +446,8 @@ fn a_right_click_opens_the_menu_at_the_point_on_an_audio_pin() {
         "the panel's top-left is the point the right-click landed"
     );
 
-    // It opens on its main page: the ways out of the pin, the rule, the playback, the rule
-    // again, and the Shuffle check between the two doors.
+    // Chrome page rows: `PIN_MENU_ROWS` order (Playlist | rule | exits | rule | hold/walk | rule |
+    // Shuffle + three doors | rule | file rows).
     let labels: Vec<&str> = paint.rows.iter().map(|row| row.label.as_str()).collect();
     assert_eq!(
         labels,
@@ -518,8 +507,7 @@ fn a_right_click_opens_the_menu_at_the_point_on_an_audio_pin() {
         "the main page is the menu's own rows"
     );
 
-    // A second right-click moves the panel to the new point, and the menu
-    // stays up.
+    // Second open at a new point moves the panel; the menu stays up.
     let (x, y) = on_screen((30, 40));
     unsafe { open_pin_menu(hwnd, x, y, PinMenuPage::Chrome) };
     let Some(paint) = pinned_menu_geometry() else {
@@ -531,10 +519,9 @@ fn a_right_click_opens_the_menu_at_the_point_on_an_audio_pin() {
         "a second right-click moves the panel to the new point"
     );
 
-    // A right-click near the far corner of the screen would put the panel off
-    // it, so the placement holds it inside: the room a panel is held in is the
-    // display's own work area and not the card's box, which is what lets a menu
-    // taller than the card keep every one of its rows (see `pin_menu_window`).
+    // Corner click: placement clamps the panel into `work_area_at(point)` (not the card box), so a
+    // menu taller than the card keeps every row on screen
+    // (`src/ui/preview_window/pin_menu_window.rs::render_pin_menu`).
     let screen = work_area_at(x, y);
     unsafe {
         open_pin_menu(
@@ -557,18 +544,20 @@ fn a_right_click_opens_the_menu_at_the_point_on_an_audio_pin() {
     );
 }
 
-/// A right-click on a pin that is not showing a sound's card opens the window's own menu from its
-/// title bar: the same rows a bubble's menu holds, settings and all, and no panel beside it,
-/// because nothing on it is a setting a flyout hangs off (see `bubble_menu_rows` and
-/// `pinned_menu_paint`).
+/// Right-click (`PinMenuPage::Chrome`) on a non-sound pin opens the window menu built from
+/// `bubble_menu_rows(kind, standing=true, settings=true)` (`src/ui/preview_window/pin_bubble.rs`):
+/// walk, rule, `Maximize`, rule, `Minimize to Bubble`/`Minimize to Taskbar` picks, rule,
+/// `Detach Window`, `To Bubble`, `To Taskbar`, `Close`. `flyout` is `None`: only a sound card
+/// builds one (`src/ui/preview_window/pin_menu.rs::pinned_menu_paint`).
 #[test]
 fn a_right_click_on_a_pin_that_is_not_a_sound_opens_the_window_menu() {
     let _room = the_room_to_itself();
 
     let _put_back = PutBack(take_pin_for_a_test());
     let _kind = MediaKindPutBack::put(MediaType::StaticImage);
-    // A framed card is not a sound's own card: the two menus are told apart by the
-    // pin's own three facts rather than by the media's kind (see `pin_shows_an_audio_card`).
+    // A `for_test()` picture pin (frame `Shaped`, overlay true) fails `pin_shows_an_audio_card`:
+    // that predicate reads four pin fields (`collapsed`, `transport_bar`, `overlay`, `frame`), not
+    // the media kind (`src/ui/preview_window/pin_lifecycle.rs::pin_shows_an_audio_card`).
     stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
 
     unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::Chrome) };
@@ -600,9 +589,9 @@ fn a_right_click_on_a_pin_that_is_not_a_sound_opens_the_window_menu() {
     );
 }
 
-/// A right-click on the caption's written line — its name or the facts after it — holds the
-/// three copy commands above the window's rows, with a rule between them and the rows the
-/// window itself offers (see `PinMenuPage::CaptionText`).
+/// Right-click on the caption's written line (`PinMenuPage::CaptionText`) prepends
+/// `CAPTION_COPY_ROWS` (`Copy Path`, `Copy Filename`, `Copy Details`, rule) above the
+/// `bubble_menu_rows` window rows; `CaptionText` keeps `settings` true.
 #[test]
 fn a_right_click_on_the_caption_text_holds_the_copy_rows_above_the_windows_rows() {
     let _room = the_room_to_itself();
@@ -665,16 +654,18 @@ fn a_right_click_on_the_caption_text_holds_the_copy_rows_above_the_windows_rows(
     );
 }
 
-/// An empty `Copy Details` has nothing to put on the clipboard and answers nothing, through the
-/// one copy road the caption's row and the persistent Info Panel's menu command share.
+/// `copy_details_text(hwnd, "")` returns `false` and leaves the clipboard untouched
+/// (`src/ui/preview_window/pin_menu.rs::copy_details_text`); `copy_details_row_press` is the one
+/// road the caption's `Copy Details` row and the Info Panel's row share.
 #[test]
 fn copy_details_with_nothing_to_say_answers_nothing() {
     assert!(!unsafe { copy_details_text(HWND(0x1000 as *mut _), "") });
 }
 
-/// A right-click on the persistent `Info Panel` opens the pin's own themed menu on its page:
-/// `Copy Details` stands above a rule and the pin's own rows, offered when the panel has facts
-/// to copy, drawn and answered by the same menu the pin window's own right-clicks use.
+/// Right-click on the persistent Info Panel opens `PinMenuPage::InfoPanel` through the same
+/// `open_pin_menu`/`pinned_menu_paint` as the pin window's right-clicks: `INFO_PANEL_MENU_ROWS`
+/// (`Copy Details`, rule) above the window rows; `Copy Details` is disabled when
+/// `pin_info_panel::details_for(pin)` is empty.
 #[test]
 fn a_right_click_on_the_info_panel_holds_copy_details_above_the_pins_rows() {
     let _room = the_room_to_itself();
@@ -730,8 +721,9 @@ fn a_right_click_on_the_info_panel_holds_copy_details_above_the_pins_rows() {
     );
 }
 
-/// `Copy Path` writes the path the way Explorer's own `Copy as path` does: the Shell's verbatim
-/// prefix off and the path in double quotes, so a pasted name holding spaces stays one name.
+/// `caption_copy_path` mirrors Explorer's `Copy as path`: `src/paths.rs::plain_path` strips the
+/// `\\?\` prefix (`\\?\UNC\` -> `\\`) and the result is wrapped in double quotes, so spaces stay
+/// one name.
 #[test]
 fn copy_path_quotes_the_plain_path() {
     assert_eq!(
@@ -748,8 +740,8 @@ fn copy_path_quotes_the_plain_path() {
     );
 }
 
-/// A point on the facts after the name is the caption's detail run, and the copy rows it opens
-/// keep `Copy Details` offered because there is a run to copy (see `pin_chrome::CaptionTextLayout`).
+/// A click on the caption's detail run (`CaptionTextPart::Detail`) opens `PinMenuPage::CaptionText`;
+/// `Copy Details` stays enabled because `pin.info.detail_in(current_pin_info_mode())` is non-empty.
 #[test]
 fn a_right_click_on_the_caption_facts_is_the_detail_run_and_offers_copy_details() {
     let _room = the_room_to_itself();
@@ -798,10 +790,12 @@ fn a_right_click_on_the_caption_facts_is_the_detail_run_and_offers_copy_details(
     let _ = std::fs::remove_dir(&folder);
 }
 
-/// The caption's text tooltip says the whole line the strip had to leave off: the name's tooltip
-/// names the file and then its facts, while the facts' own tooltip says the facts alone. A
-/// caption narrowed past even its name draws no run, and its empty title room answers the pointer
-/// with the whole line (see `caption_tooltip_text` and `CaptionTextLayout::tooltip_part_at`).
+/// Caption tooltip restores what the strip omitted
+/// (`src/text/pin_chrome/caption.rs::caption_tooltip_text`): `CaptionTextPart::Filename` ->
+/// `title · detail` (whichever exists), `Detail` -> detail alone. A caption narrowed past its name
+/// draws no runs, yet its empty title room (`0..name_right`, `line_present`) still answers
+/// `Filename`; the name tooltip exists only while `!detail_complete`
+/// (`CaptionTextLayout::tooltip_part_at`).
 #[test]
 fn a_caption_text_tooltip_says_the_whole_line_where_the_strip_left_it_off() {
     let _room = the_room_to_itself();
@@ -864,9 +858,9 @@ fn a_caption_text_tooltip_says_the_whole_line_where_the_strip_left_it_off() {
     let _ = std::fs::remove_dir(&folder);
 }
 
-/// And a right-click out on the media opens the same panel without the rows that write a setting:
-/// the actions on the file and the ways out, which is the menu a picture's own body is answered
-/// with (see `PinMenuPage::Body`).
+/// Right-click on a non-card pin's media opens `PinMenuPage::Body`:
+/// `bubble_menu_rows(kind, standing=true, settings=false)` -> `Next File`, `Previous File`, rule,
+/// `Maximize`, rule, `Detach Window`, `To Bubble`, `To Taskbar`, `Close`; no Check/Bullet marks.
 #[test]
 fn a_right_click_on_the_media_holds_no_setting_rows() {
     let _room = the_room_to_itself();
@@ -904,16 +898,17 @@ fn a_right_click_on_the_media_holds_no_setting_rows() {
     assert!(!marks_a_setting, "nothing on it carries a setting's mark");
 }
 
-/// A standing window's menu opens on the walk, with the maximize its caption carries under the
-/// rule and named for what it will do: `Maximize` on a window at its own box and `Restore` on one
-/// that is maximized. The hold is glued under the maximize where the kind behind it plays — while a
-/// bubble's own menu opens on the hold, a collapsed pin having no window to maximize (see
-/// `bubble_menu_rows`).
+/// Standing window menu (`bubble_menu_rows(kind, standing=true, settings=false)`): walk, rule,
+/// `Maximize`, `Toggle` under it when `bubble_space_toggles(kind)` (`Video`/`NativeVideo`/`Audio`),
+/// rule, `Detach`, `To Bubble`, `To Taskbar`, `Close`. A bubble (`standing=false`) opens on `Toggle`
+/// instead when the kind plays and has no `Maximize`/`To Bubble`. `maximized`
+/// (`pin.restore.is_some()`) renames `Maximize` to `Restore`; the command is
+/// `PinCommand::Maximize` either way.
 #[test]
 fn a_standing_menu_opens_on_the_walk_and_the_maximize_under_it() {
     let _room = the_room_to_itself();
 
-    // A film still standing: the walk, the maximize, and the hold glued under it.
+    // Video pin: walk, Maximize, Toggle glued under it, then the exits.
     assert_eq!(
         bubble_menu_rows(Some(MediaType::Video), true, false),
         vec![
@@ -931,7 +926,7 @@ fn a_standing_menu_opens_on_the_walk_and_the_maximize_under_it() {
         "a film's menu opens on the walk and the maximize, and the ways out are under their rule"
     );
 
-    // A kind with nothing to hold: the maximize alone under the walk's rule.
+    // StaticImage (no Toggle): Maximize alone under the walk's rule.
     assert_eq!(
         bubble_menu_rows(Some(MediaType::StaticImage), true, false),
         vec![
@@ -948,8 +943,8 @@ fn a_standing_menu_opens_on_the_walk_and_the_maximize_under_it() {
         "a picture's menu opens on the walk and the maximize"
     );
 
-    // And what that row says about a window that is already maximized — the way back, which is the
-    // caption's own button's ask all the same.
+    // Maximized (`pin.restore = Some`): row labelled `Restore`, still `PinCommand::Maximize` (the
+    // caption button's ask).
     let _put_back = PutBack(take_pin_for_a_test());
     let _kind = MediaKindPutBack::put(MediaType::StaticImage);
     stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
@@ -978,11 +973,12 @@ fn a_standing_menu_opens_on_the_walk_and_the_maximize_under_it() {
     );
 }
 
-/// A standing document pin's menu opens on the document's mode — named for the other one, over
-/// a rule — from its chrome and from its frame alike, and a press on it asks for the pin to be
-/// taken up again on its file through a hover in the other mode, **for that pin alone**: the
-/// setting it started from is left standing either way (see `BubbleMenuRow::FullMode` and
-/// `pin_bubble::switch_document_mode`).
+/// Standing document pin (`BubbleMenuRow::FullMode`, `src/ui/preview_window/pin_bubble.rs`) opens
+/// on the document's mode: first row over a rule on every page (`Chrome` and `Body` alike),
+/// labelled for the mode a press switches to (`Preview Mode` while `the_pinned_document_is_full()`,
+/// else `Full Mode`). A press is a per-pin repin ask, not a setting: `switch_document_mode` ->
+/// `ask_for_a_repin(path, !full)`; `CONFIG.pdf_full_mode`, its file, snapshot, generation and
+/// `PREVIEW_SENDER` stay untouched.
 #[test]
 fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() {
     let _room = the_room_to_itself();
@@ -1001,11 +997,10 @@ fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() 
             .unwrap_or(false)
     };
 
-    // The setting's own file, seeded at on in this test's own folder: a press or a take-up
-    // that went through the road the tray's `Document → Pin Mode → Full Mode` takes
-    // (`commit_config`) would rewrite it, bump the configuration generation and publish
-    // `ConfigChanged` — so the file's bytes, the tray's snapshot, the generation and the
-    // preview channel are all read around every press and take-up below, and none may move.
+    // Config seeded at on in the test's own folder: a `commit_config` road (tray
+    // `Preview Settings → Document → Pin Mode → Full Mode`) would rewrite the file, bump
+    // `config_generation` and publish `ConfigChanged`; the test reads file bytes, `snapshot()`,
+    // generation and `PREVIEW_SENDER` around every press/take-up and none may move.
     let config_file = crate::config::config::AppConfig::config_path()
         .expect("the test's own config folder names a file");
     {
@@ -1029,8 +1024,8 @@ fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() 
         );
     };
 
-    // From the chrome: `Preview Mode` over a rule, and the press asks for the page — with the
-    // setting itself left standing at on.
+    // Chrome page: row 0 `Preview Mode` over a rule; the press asks for the page and leaves the
+    // setting on.
     unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::Chrome) };
     let Some(paint) = pinned_menu_geometry() else {
         panic!("a document pin's chrome menu is up")
@@ -1079,10 +1074,10 @@ fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() 
         "and the pin was asked to be taken up again on its file through a hover, starting as the page, never converted where it stands"
     );
 
-    // The take-up that ask makes, as the loop makes it: the mode the ask carries is noted
-    // and the take-up beginning consumes it into the pin's own mode (see
-    // `begin_a_take_up`), leaving the setting where it stood. It is the pin the frame's
-    // press below is made on.
+    // Take-up the repin ask makes, as the loop does it: `note_the_next_pins_document_mode` then
+    // `begin_a_take_up` consumes `PIN_FULL_MODE_NEXT` into `PIN_DOCUMENT_FULL`
+    // (`the_pinned_document_is_full`), config untouched. The pin now stands as the page for the
+    // frame press below.
     let generation_before = crate::app::seam::config_generation();
     note_the_next_pins_document_mode(false);
     begin_a_take_up();
@@ -1097,8 +1092,9 @@ fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() 
     );
     assert_setting_untouched("from the chrome, taken up again");
 
-    // From the frame: the media's page carries the row too, though it holds no other setting,
-    // and now names the viewer a press switches back to.
+    // Frame (`Body`) page: `FullMode` leads here too (it is about the document, not a setting row);
+    // the pin is now the page, so the label is `Full Mode`, and no setting row (`Minimize to
+    // Bubble`) is present.
     unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::Body) };
     let Some(paint) = pinned_menu_geometry() else {
         panic!("a document pin's frame menu is up")
@@ -1145,9 +1141,8 @@ fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() 
         "and the pin was asked to be taken up again on its file through a hover, starting whole"
     );
 
-    // That take-up, as the loop makes it: noted, begun, and begun in the mode the ask
-    // carried — with the setting, its file, its generation and its snapshot where the
-    // press found them (see `begin_a_take_up`).
+    // Second take-up as the loop makes it: noted true + `begin_a_take_up` -> pin whole, with
+    // config, file, snapshot and generation unchanged.
     let generation_before = crate::app::seam::config_generation();
     note_the_next_pins_document_mode(true);
     begin_a_take_up();
@@ -1163,17 +1158,14 @@ fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() 
     assert_setting_untouched("from the frame, taken up again");
 }
 
-/// The same press with the setting off, on a document pin and on every other kind that
-/// carries the row: a pin standing as the page names **Full Mode** on its chrome and its
-/// frame alike, and a press asks for the pin to come back whole — for that pin alone, with
-/// the setting still off in the configuration, the tray's snapshot, the file on disk and
-/// the generation. The take-up that ask makes stands the pin whole however the setting
-/// stands, and a take-up with no ask noted stands it as the page the setting says.
-///
-/// The row is the kind's rather than the file's (see `bubble_menu_rows`), so the kinds are
-/// stood here one by one — a page, an Office document, a render-engine document and a
-/// book — while the extensions behind them (`docx`, `pptx`, `xlsx` the among them) are the
-/// matrix in `engines::pdf_viewer`'s own tests.
+/// Same mode-row press with `CONFIG.pdf_full_mode` off: the `FullMode` row leads on `Chrome` and
+/// `Body` for `Pdf`, `Office`, `Libre` and `Calibre` (`a_document_kind` in
+/// `src/ui/preview_window/pin_bubble.rs`; extension matrix in `src/engines/pdf_viewer.rs` tests).
+/// A press queues `ask_for_a_repin(path, true)`; `pdf_full_mode`, `crate::config::snapshot()`,
+/// the config file bytes and `config_generation` stay untouched.
+/// Take-up (`begin_a_take_up`): noted ask wins; else a standing pin keeps its `PIN_DOCUMENT_FULL`
+/// (a swap's second take-up, see `install_pinned_media`); else `a_new_pins_document_is_full()`
+/// (the setting) — so a take-up with no pin standing and no note starts as the page here.
 #[test]
 fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
     let _room = the_room_to_itself();
@@ -1185,8 +1177,7 @@ fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
     stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
     let path = pinned_path().expect("the pin is standing on a file");
 
-    // The setting's own file, seeded at off in this test's own folder: read around every
-    // press and take-up below, and none of it may move (see the test above).
+    // Config file seeded at off: read around every press/take-up below; bytes never change.
     let config_file = crate::config::config::AppConfig::config_path()
         .expect("the test's own config folder names a file");
     {
@@ -1195,8 +1186,8 @@ fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
     }
     let config_on_disk = std::fs::read(&config_file).expect("the seeded configuration was written");
     let assert_setting_off_untouched = |place: &str| {
-        // Read and let go before anything is asserted, as `full_mode` above does: an
-        // assertion that failed with the lock in hand would poison it for every test after.
+        // Compute then drop the `CONFIG` guard before asserting (as `full_mode` above does): a
+        // failed assert holding the lock would poison it for later tests.
         let setting_off = !CONFIG
             .lock()
             .map(|config| config.pdf_full_mode)
@@ -1216,8 +1207,8 @@ fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
         );
     };
 
-    // A press on the mode row of the page named, with the generation and the preview
-    // channel read around it: the menu's own, and no `ConfigChanged` published for it.
+    // Press the mode row on `page`: menu-owned, no `ConfigChanged`, generation unchanged, menu
+    // closed.
     let press_the_mode_row = |page: PinMenuPage| {
         unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, page) };
         let Some(paint) = pinned_menu_geometry() else {
@@ -1263,9 +1254,8 @@ fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
         assert_setting_off_untouched("at the setting off");
     }
 
-    // Every other kind that carries the row, from the frame: an Office document (Microsoft
-    // Office's among them, which no viewer will ever take — the flag and the row are still
-    // the pin's to turn over), a render-engine document and a book.
+    // Other kinds carrying the row, from `Body`: Office, Libre (LibreOffice engine) and Calibre
+    // (book); each asks repin true and leaves setting, snapshot and file untouched.
     for kind in [MediaType::Office, MediaType::Libre, MediaType::Calibre] {
         let _kind = MediaKindPutBack::put(kind);
         press_the_mode_row(PinMenuPage::Body);
@@ -1277,12 +1267,9 @@ fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
         assert_setting_off_untouched("at the setting off");
     }
 
-    // The take-up that ask makes, as the loop makes it: noted, begun, and begun whole with
-    // the setting where it stood — and a second take-up with no ask noted, over the pin
-    // still standing, keeps the mode that take-up began in (a swap's install queues exactly
-    // such a second take-up, see `begin_a_take_up`); only once the pin is down does a
-    // take-up with no ask noted begin as the page again, which is the setting's own mode
-    // where no pin stands and no repin asked for one.
+    // Take-up: noted true + `begin_a_take_up` -> pin whole, config untouched. A second take-up with
+    // no note over the still-standing pin keeps the pin's mode (a swap's second take-up,
+    // `begin_a_take_up`); after `stand_pin(None)`, no note -> the setting's mode (page).
     let generation_before = crate::app::seam::config_generation();
     note_the_next_pins_document_mode(true);
     begin_a_take_up();
@@ -1315,9 +1302,10 @@ fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
     assert_setting_off_untouched("taken up plain at the setting off");
 }
 
-/// A detached window's own menu carries the same document mode row live: its own process repins
-/// its pin on the same file and in the other mode, with the setting it started from and the
-/// detached state itself left as they stand — no other window is asked to change.
+/// Detached window (`crate::app::detach::this_window_is_its_own()`): its own `Chrome` menu carries
+/// the same live `FullMode` row (`Preview Mode`, enabled; `Detach Window` disabled). A press queues
+/// `ask_for_a_repin(path, false)` for this process; `pdf_full_mode`, the config file bytes and
+/// `is_detached()` stay as they stand — no other window is asked to change.
 #[test]
 fn a_press_on_the_mode_row_turns_full_mode_over_in_a_detached_window() {
     let _room = the_room_to_itself();
@@ -1387,15 +1375,14 @@ fn a_press_on_the_mode_row_turns_full_mode_over_in_a_detached_window() {
     );
 }
 
-/// A swap's install queues a second take-up for the file it has just installed onto the pin
-/// that is up (`install_pinned_media`'s `PreviewMessage::Pin`), and that second take-up
-/// begins with nothing noted: the repin's ask was taken by the take-up that began the swap
-/// (see `begin_a_take_up`). The second take-up must therefore keep the mode the first began
-/// in — however the setting stands — or a pin forced whole at the setting off comes back as
-/// the page under the transparent media its load answered (the band's checkerboard), and one
-/// forced back to the page at the setting on comes back whole under its raster. The pin
-/// being stood here is what makes the second take-up a swap's rather than a new pin's: with
-/// no pin standing, a take-up with nothing noted starts in the setting's mode, either way.
+/// Swap's second take-up keeps the standing pin's document mode:
+/// `src/ui/preview_window/pin_install.rs::install_pinned_media` queues a second
+/// `PreviewMessage::Pin` for the installed file with `PIN_FULL_MODE_NEXT` empty (the repin
+/// ask was consumed by the first take-up). `begin_a_take_up` order: noted ask, else a standing
+/// pin's `the_pinned_document_is_full()`, else `a_new_pins_document_is_full()` (the setting).
+/// WHY: a pin forced whole at setting off would come back as the page under its 1x1
+/// `a_documents_media` placeholder and one forced to the page at setting on would come back whole
+/// under its raster. With no pin standing, a take-up with nothing noted starts in the setting's mode.
 #[test]
 fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
     let _room = the_room_to_itself();
@@ -1410,8 +1397,8 @@ fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
         "the pin this test stands its second take-ups over is up"
     );
 
-    // The setting alone, moved without the pin's fact: `FullModePutBack::put` stands both,
-    // and it is the setting standing apart from the pin's mode that this test is about.
+    // The setting alone, moved without the pin's fact: `FullModePutBack::put` stands both, and
+    // this test is about the setting standing apart from `PIN_DOCUMENT_FULL`.
     let set_setting = |on: bool| {
         if let Ok(mut config) = CONFIG.lock() {
             config.pdf_full_mode = on;
@@ -1424,8 +1411,8 @@ fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
             .unwrap_or(false)
     };
 
-    // At the setting off: a forced-whole take-up, then the swap's second take-up over the
-    // standing pin with nothing noted, which keeps the pin whole.
+    // Setting off: forced-whole take-up, then the swap's second take-up over the standing pin
+    // with no note -> keeps the pin whole.
     note_the_next_pins_document_mode(true);
     begin_a_take_up();
     assert!(
@@ -1440,8 +1427,8 @@ fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
          setting stands"
     );
 
-    // A pin whose own mode is the page — its own menu switched it back — keeps that page
-    // across a take-up over the pin still standing with nothing noted.
+    // Pin whose own mode is the page (its menu switched it back): keeps the page across a take-up
+    // over the standing pin with no note.
     set_the_pins_document_full(false);
     begin_a_take_up();
     assert!(
@@ -1449,8 +1436,8 @@ fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
         "and a standing pin whose own mode is the page keeps the page on its next take-up"
     );
 
-    // Symmetrically at the setting on: a forced-page take-up, then the swap's second
-    // take-up over the standing pin with nothing noted, which keeps the pin as the page.
+    // Symmetrically at setting on: forced-page take-up, then the swap's second take-up over the
+    // standing pin with no note -> keeps the pin as the page.
     set_setting(true);
     note_the_next_pins_document_mode(false);
     begin_a_take_up();
@@ -1466,9 +1453,8 @@ fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
          the setting stands"
     );
 
-    // With no pin standing there is no pin's own mode to keep: a take-up with nothing noted
-    // starts in the setting's mode, at either standing of the setting — the fact left behind
-    // by the pin that stood here (the page, above) is not carried into it.
+    // No pin standing: no pin mode to keep; a take-up with no note starts in the setting's mode at
+    // either standing of the setting (the page fact left by the pin above is not carried over).
     stand_pin(None);
     assert!(!pinned(), "and now no pin stands");
     begin_a_take_up();
@@ -1485,11 +1471,10 @@ fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
     );
 }
 
-/// Which page of its own menu a right-click asks a pinned window for: the window's rows on a
-/// sound's card and on the title bar of a picture; the window's rows without the settings on the
-/// body of a picture and on the media of a film; the page's own commands over the text of a
-/// pinned page; and nothing at all on the transport bar of a film, which is the player's own
-/// strip along the bottom (see `pin_right_click_page`).
+/// `pin_right_click_page(y)` (window client px) picks the menu page a right-click asks for:
+/// sound card -> `Chrome` on every row; film transport bar (`bar.wanted && y >= bar.top`) -> `None`;
+/// `y < pin.caption` -> `Chrome`; `TEXT_PREVIEW_HOLDING` -> `Text`; else `Body`.
+/// `Chrome`/`CaptionText`/`InfoPanel` keep settings rows; `Body`/`Text` do not.
 #[test]
 fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
     let _room = the_room_to_itself();
@@ -1497,8 +1482,7 @@ fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
     let _put_back = PutBack(take_pin_for_a_test());
     let _no_page = TextHoldingPutBack::put(false);
 
-    // A sound's card is all of it: no caption above the card and no bar under it, so
-    // every row of the window is the menu's.
+    // Sound card: `pin_shows_an_audio_card` -> `Chrome` on every row (no caption or bar).
     stand_pin(Some(sound_pin()));
     assert_eq!(
         pin_right_click_page(0),
@@ -1511,8 +1495,7 @@ fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
         "and so is a row well down it"
     );
 
-    // A picture: the title bar above its media is the window's, with the settings on it, and the
-    // picture under it is the window's to draw without them.
+    // Picture: title bar (`y < caption`) -> `Chrome` (with settings); media below -> `Body`.
     let picture = PinnedPreview::for_test();
     let caption = picture.caption;
     stand_pin(Some(picture));
@@ -1527,8 +1510,7 @@ fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
         "and the picture under it asks for the rows without the settings"
     );
 
-    // A film's transport bar, which is the strip along the bottom of its window: the bar's own,
-    // with the picture above it the window's.
+    // Film: transport bar rows -> `None` (the player's); row above it -> `Body`.
     let mut film = PinnedPreview::for_test();
     film.transport_bar = true;
     film.transport_live = true;
@@ -1550,8 +1532,8 @@ fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
         "while the row above the bar is the window's own, without its settings"
     );
 
-    // A page of text, with a text preview on screen: the text asks for the page's own page —
-    // its two commands above the window's rows — and the title bar above it for the window's.
+    // Pinned text (`TEXT_PREVIEW_HOLDING`): title bar -> `Chrome`; text -> `Text` (four commands
+    // plus rule above the window rows).
     let _page = TextHoldingPutBack::put(true);
     let mut page = PinnedPreview::for_test();
     page.caption = pinned_caption_height(96, Some(MediaType::Text));
@@ -1574,10 +1556,12 @@ fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
     );
 }
 
-/// The `QoL` right-click navigation (`Pin Mode -> QoL`): a plain right-click walks or
-/// toggles the maximize in the media, `Ctrl`+right-click asks for the menu the press would
-/// have had, and the chrome — a caption, a sound's whole card, a film's transport bar —
-/// and a pinned page of text are never navigation's (see `pin_right_click_answer`).
+/// `Plain Right Click Navigates` (`CONFIG.pin_ctrl_right_click_menu`, `Pin Mode → QoL`): with the
+/// switch off `pin_right_click_answer` always returns `Menu(pin_right_click_page(y))`. With it on:
+/// plain right-click on `Body` -> `Command(pin_right_click_zone(x, width))` (walk/maximize),
+/// `Ctrl`+right-click -> `Menu(page)`; `Chrome` (caption, whole sound card), `Text`, and a full
+/// document handed to the viewer stay `Menu`; transport bar stays `None`. Model bands go to f3d
+/// before this (`pin_band_is_the_models`).
 #[test]
 fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
     let _room = the_room_to_itself();
@@ -1585,7 +1569,8 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
     let _put_back = PutBack(take_pin_for_a_test());
     let _no_page = TextHoldingPutBack::put(false);
 
-    // The zones themselves: ninths of the width apiece, the middle everything between them.
+    // Zones: `side = width / 9`; `x < side` -> PreviousFile, `x > width - side` -> NextFile, else
+    // Maximize; width < 9 -> side 0 -> Maximize always.
     assert_eq!(
         pin_right_click_zone(0, 900),
         PinCommand::PreviousFile,
@@ -1622,9 +1607,8 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         "a frame too narrow for a ninth has no zones to miss with, and answers as its middle"
     );
 
-    // A picture: the caption is the menu's whatever the switch says, and the media under it
-    // navigates plain and asks plain with `Ctrl` held — and asks, as it always did, with the
-    // switch off.
+    // Picture: switch off -> media press is `Menu(Body)`; with it on: caption -> `Menu(Chrome)`,
+    // media plain -> zone `Command`, `Ctrl`+right -> `Menu(Body)`.
     let picture = PinnedPreview::for_test();
     let caption = picture.caption;
     stand_pin(Some(picture));
@@ -1660,8 +1644,8 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         "`Ctrl`+right-click is the menu's again, on the page the press is on"
     );
 
-    // A film's transport bar: the seek bar's own press, prioritized over navigation — a
-    // right-click there asks for nothing in either answer, as it did before the switch.
+    // Film transport bar: `pin_right_click_page` returns `None` first, so both plain and
+    // `Ctrl`+right-click answer `None` (the seek bar's press), as before the switch.
     let mut film = PinnedPreview::for_test();
     film.transport_bar = true;
     film.transport_live = true;
@@ -1678,10 +1662,9 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         "while the row above the bar navigates as the media does"
     );
 
-    // A sound's card: every row of it asks for the menu — its title rows, the card
-    // between them and its command row (the seek bar and the buttons on it) alike —
-    // and so does a row below the command row, where the playlist band stands when
-    // it is open (its rows are named for the menu by the press, see `open_pin_menu`).
+    // Sound card: every row answers `Menu(Chrome)` with the switch on — title rows, the body, the
+    // command band (`pin_audio_command_bar_band`, widened by `AUDIO_COMMAND_BAR_REVEAL_PIXELS`),
+    // below it (playlist band) and left/right ninths alike; `open_pin_menu` names the band row.
     let sound = sound_pin();
     let command_row =
         pin_audio_command_bar_band(&sound).expect("a sound's card carries its command row");
@@ -1730,10 +1713,9 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         "and `Ctrl`+right-click there is the card's menu again"
     );
 
-    // A page of text: the text is the menu's plain — the page's own rows, as an
-    // editor's right-click is — in every zone, and asks for the same with
-    // `Ctrl` held. The walk is the chevrons' and the arrows' (where the caret
-    // does not hold them), never a right-click in the page.
+    // Text page: `Menu(Text)` in every zone with the switch on or off and with `Ctrl` held — the
+    // walk is the chevrons'/arrows' (`PinCommand::Previous`/`Next`, caret-aware in
+    // `pin_geometry::pin_command_request`), never a right-click in the page.
     let _page = TextHoldingPutBack::put(true);
     let mut page = PinnedPreview::for_test();
     page.caption = pinned_caption_height(96, Some(MediaType::Text));
@@ -1765,10 +1747,9 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         "and with the switch off it is the page's own menu, as it always was"
     );
 
-    // An archive's listing pinned is that same page: worked in as text, its right-click
-    // asks for the page's own menu in every zone, under either archive kind, and the
-    // menu page a panel opened on it keeps over those kinds (see `PinMenuPage::over`).
-    // (The holding fact is stood as the tick publishes it for a page with state.)
+    // Archive listing (`MediaType::Archive`): `TEXT_PREVIEW_HOLDING` still true from `_page`, so
+    // `pin_right_click_page` -> `Text`; `PinMenuPage::over` keeps `Text` over Text|Archive|Peazip in
+    // every zone.
     let _archive = MediaKindPutBack::put(MediaType::Archive);
     let archive_pin = PinnedPreview::for_test();
     let caption = archive_pin.caption;
@@ -1779,11 +1760,11 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         "a plain right-click in a pinned archive's listing is the page's menu, not a walk"
     );
 
-    // A document handed whole to the PDF viewer: the band is the menu's in every zone,
-    // because the document is worked in there — and the same file as the one page this
-    // app draws itself (Full Mode off) navigates as a picture does. A Microsoft Office
-    // page never resolves to a viewer file, so it navigates with Full Mode on too: it is
-    // literally just an image.
+    // Full-mode PDF (`FullModePutBack::put(true)`, path `document.pdf`):
+    // `src/engines/pdf_viewer.rs::viewer_pdf_for` is `Some` -> `pin_right_click_answer` returns
+    // `Menu(Body)` in every zone. With Full Mode off the same
+    // file is this app's page and navigates. The `document.docx` fixture has no landed whole
+    // artifact, so `viewer_pdf_for` is `None` and it navigates even with Full Mode on.
     let _full = FullModePutBack::put(true);
     let _no_text = TextHoldingPutBack::put(false);
     let _kind = MediaKindPutBack::put(MediaType::Pdf);
@@ -1826,9 +1807,10 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
     );
 }
 
-/// **A model's band is the engine's, and its caption the window's**: f3d holds every press on the
-/// picture — its own menu on a right press and its own pan on a middle one — so the window's menu is
-/// the strip above it and nothing else (see `pin_band_is_the_models`).
+/// Model band (`MediaType::Model`): the picture is f3d's, the caption strip is the window's.
+/// `pin_band_is_the_models(y)` is `kind == Model && pinned && !collapsed && y >= pin.caption`;
+/// `window_proc` forwards right/middle presses there to `f3d_player::press_the_models_band_with`
+/// (right -> f3d's own menu, middle -> f3d's pan), so the window menu exists only above it.
 #[test]
 fn a_models_band_belongs_to_the_engine_and_its_caption_to_the_window() {
     let _room = the_room_to_itself();
@@ -1853,8 +1835,8 @@ fn a_models_band_belongs_to_the_engine_and_its_caption_to_the_window() {
         "wherever in the picture the hand is"
     );
 
-    // And a kind that is not a scene is no band of the engine's at all: its right press is the
-    // window's own menu and its middle one the window's own nothing.
+    // Non-Model kind: `pin_band_is_the_models` is false; right press is the window menu, middle
+    // falls to `DefWindowProcW`.
     let _picture = MediaKindPutBack::put(MediaType::StaticImage);
     assert!(
         !pin_band_is_the_models(caption + 40),
@@ -1862,9 +1844,9 @@ fn a_models_band_belongs_to_the_engine_and_its_caption_to_the_window() {
     );
 }
 
-/// A right-click in the text of a pinned page opens the window's own menu with the page's own
-/// commands above the rows the pin shares with a bubble, in the same panel and the same design
-/// (see `PinMenuPage` and `bubble_menu_rows`).
+/// Right-click in the text of a pinned page opens `PinMenuPage::Text` through the window's own
+/// menu: `TEXT_MENU_ROWS` (`Select All`, `Copy`, `Find`, `Find Next`, rule) above the
+/// `bubble_menu_rows(kind, standing=true, settings=false)` rows (same `pinned_menu_paint` panel).
 #[test]
 fn a_pinned_page_holds_its_own_commands_above_the_windows_rows() {
     let _room = the_room_to_itself();
@@ -1910,16 +1892,16 @@ fn a_pinned_page_holds_its_own_commands_above_the_windows_rows() {
     );
 }
 
-/// A page's own commands belong to the page that was under the right-click rather than to the
-/// panel: a walk that takes the pin from a page of text to a picture leaves the panel standing
-/// over a file whose `Select All` and `Copy` are not there to be answered, so the panel holds the
-/// rows every kind holds and a press on the first of them is that row's (see `PinMenuPage::over`).
+/// Page-own commands belong to the page under the right-click, not to the panel:
+/// `PinMenuPage::over` keeps `Text` only over `Text|Archive|Peazip` and drops to `Body` otherwise,
+/// so after a walk to a picture the panel holds `bubble_menu_rows(kind, true, false)` and a press
+/// on row 0 is that row (`Next File` -> `PinCommand::NextFile`).
 #[test]
 fn a_walk_off_the_page_leaves_the_panel_the_windows_own_rows() {
     let _room = the_room_to_itself();
 
     let _put_back = PutBack(take_pin_for_a_test());
-    // A picture under a panel a right-click in the text of a page opened.
+    // Picture under a panel opened as `PinMenuPage::Text`.
     let _kind = MediaKindPutBack::put(MediaType::StaticImage);
     stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
 
@@ -1944,7 +1926,7 @@ fn a_walk_off_the_page_leaves_the_panel_the_windows_own_rows() {
         "a picture's panel holds the rows the media asks for and none of the page's"
     );
 
-    // And a press where the page's `Select All` stood is the row drawn there now.
+    // Press where the page's `Select All` stood: now the picture's row 0 (`Next File`).
     take_pin_command();
     let (x, y) = menu_row_point(&paint, 0);
     assert!(
@@ -1958,10 +1940,11 @@ fn a_walk_off_the_page_leaves_the_panel_the_windows_own_rows() {
     );
 }
 
-/// A key that reaches a pinned window puts the card's menu away before it is answered: the panel
-/// is drawn over the card, and a hand that has gone back to the keyboard has left it. Escape — a
-/// close everywhere else — is the menu's while it is up, as it is the bubble's own, so it puts the
-/// panel away rather than the pin under it (see `close_pin_menu` and `pin_bubble`).
+/// A non-modifier key reaching a pinned window closes the card menu first (`close_pin_menu`,
+/// `src/ui/preview_window/window_proc.rs` `WM_KEYDOWN`): the panel is drawn over the card and the
+/// hand is back on the keyboard. `Esc` with the menu up is swallowed there (closes the menu, not
+/// the pin; `src/ui/preview_window/pin_bubble.rs::pin_bubble_proc` does the same), so the next `Esc`
+/// with no menu up ends the pin.
 #[test]
 fn a_key_puts_the_menu_away_and_escape_leaves_the_pin_standing() {
     let _room = the_room_to_itself();
@@ -1979,7 +1962,7 @@ fn a_key_puts_the_menu_away_and_escape_leaves_the_pin_standing() {
         take_pin_command();
     };
 
-    // An arrow with the panel up is the walk it always was, and the panel goes with it.
+    // Arrow with the panel up: `PinCommand::Next` queued as usual and panel closed first.
     open();
     unsafe { window_proc(hwnd, WM_KEYDOWN, WPARAM(VK_RIGHT.0 as usize), LPARAM(0)) };
     assert_eq!(
@@ -1992,8 +1975,7 @@ fn a_key_puts_the_menu_away_and_escape_leaves_the_pin_standing() {
         "and the panel is put away rather than carried along"
     );
 
-    // Escape is the menu's while it is up: the panel goes, and the close it is everywhere else is
-    // left for the next Escape there is no menu to answer.
+    // Escape with the panel up: swallowed after `close_pin_menu`, no `PinCommand` queued.
     open();
     unsafe { window_proc(hwnd, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0)) };
     assert!(
@@ -2007,10 +1989,11 @@ fn a_key_puts_the_menu_away_and_escape_leaves_the_pin_standing() {
     );
 }
 
-/// A held modifier key does not put the card's menu away: `Ctrl` is the chord the menu is asked
-/// with where `Plain Right Click Navigates` is on, and while it is held Windows repeats its
-/// key-down. Those repeats are the chord's own key rather than a hand that has gone back to the
-/// keyboard, so the panel stands with the hand still on it (see `window_proc`).
+/// Modifier keys never close the card menu (`src/ui/preview_window/window_proc.rs`, `WM_KEYDOWN`
+/// arm skips `close_pin_menu` for Ctrl/Shift/Alt and their left/right variants): `Ctrl` is the chord
+/// for `Ctrl`+right-click when
+/// `Plain Right Click Navigates` is on, and Windows repeats its key-down while held. Both the first
+/// press and the repeat (`lparam & KEY_REPEAT`) leave the panel up and queue nothing.
 #[test]
 fn holding_ctrl_does_not_put_the_menu_away() {
     let _room = the_room_to_itself();
@@ -2026,8 +2009,8 @@ fn holding_ctrl_does_not_put_the_menu_away() {
     });
     take_pin_command();
 
-    // The first press of a modifier and its auto-repeats alike: either is the key that opened the
-    // menu being held, and neither is a key that has come to answer the menu.
+    // First press and auto-repeat (`KEY_REPEAT`) of each modifier: neither closes the menu nor asks
+    // the pin for anything.
     for key in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL] {
         for lparam in [LPARAM(0), LPARAM(KEY_REPEAT)] {
             unsafe { window_proc(hwnd, WM_KEYDOWN, WPARAM(key.0 as usize), lparam) };
@@ -2052,12 +2035,12 @@ fn holding_ctrl_does_not_put_the_menu_away() {
     );
 }
 
-/// A press on a row a pinned window's menu shares with the bubble's leaves the ask that row
-/// leaves there: the two walks and the close the same; `To Bubble`, which only a pin still
-/// standing has, putting this pin away into a bubble centred where the row was pressed; and
-/// `To Taskbar` — the row the two menus walk differently — putting it away into the app's own
-/// place in the taskbar from the window it is standing in (see `shared_menu_row_press` and
-/// `PinCommand::MinimizeToAt`).
+/// Press on a row shared with the bubble (`shared_menu_row_press`): `Next File`/`Previous File`/
+/// `Close` queue the same `PinCommand`s; `To Bubble` (standing-only) queues
+/// `PinCommand::MinimizeToAt(Bubble, (x, y))` centred on the press point; `To Taskbar` queues
+/// `PinCommand::MinimizeTo(Taskbar)` here (`shared_menu_press` injects both roads; the bubble menu
+/// passes `bubble_to_taskbar` instead). The picks (`Minimize to Bubble`/`Taskbar`) write the
+/// setting; the collapse rows move the pin.
 #[test]
 fn a_press_on_a_row_a_pin_shares_with_a_bubble_leaves_its_ask() {
     let _room = the_room_to_itself();
@@ -2066,7 +2049,7 @@ fn a_press_on_a_row_a_pin_shares_with_a_bubble_leaves_its_ask() {
     let _kind = MediaKindPutBack::put(MediaType::StaticImage);
     stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
 
-    // What each row is for, as the ask it leaves behind with the loop.
+    // Row -> queued `PinCommand`, as the loop sees it.
     let asks = [
         ("Next File", PinCommand::NextFile),
         ("Previous File", PinCommand::PreviousFile),
@@ -2080,7 +2063,7 @@ fn a_press_on_a_row_a_pin_shares_with_a_bubble_leaves_its_ask() {
             pin.menu.open = true;
             pin.menu.point = on_screen((20, 20));
         });
-        // The queue is emptied first, so what is read is the ask this press left.
+        // Clear the queue so the read shows only this press's ask.
         take_pin_command();
         let paint = pinned_menu_geometry().expect("the menu is up");
         let (x, y) = menu_row_point(&paint, row_at(&paint.rows, label));
@@ -2088,9 +2071,9 @@ fn a_press_on_a_row_a_pin_shares_with_a_bubble_leaves_its_ask() {
             unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
             "a hand on the {label} row is the menu's own"
         );
-        // The bubble a `To Bubble` press leaves stands on the place the hand pressed rather
-        // than on the minimize button it would otherwise take the place of (see
-        // `collapse_pin_to_at`).
+        // `To Bubble` -> `MinimizeToAt(Bubble, (x, y))`: bubble centred on the press point, not the
+        // minimize button box (`src/ui/preview_window/pin_bubble.rs::collapse_pin_to_at` with
+        // `Some(point)`).
         let expected = match command {
             PinCommand::MinimizeTo(PinMinimizeTo::Bubble) => {
                 PinCommand::MinimizeToAt(PinMinimizeTo::Bubble, (x, y))
@@ -2109,10 +2092,10 @@ fn a_press_on_a_row_a_pin_shares_with_a_bubble_leaves_its_ask() {
     }
 }
 
-/// A press on either of the two places a minimize can put a pin writes the setting the tray's
-/// own `Pin Mode → Minimize` writes, for the pin that is up as much as for a bubble: the row is
-/// the setting's face rather than an ask, so nothing is left with the loop and the menu goes
-/// away with the pick (see `shared_menu_row_press`).
+/// Press on either minimize-place pick (`Minimize to Bubble`/`Minimize to Taskbar`) writes
+/// `CONFIG.pin_minimize_to` via `set_pin_minimize_to` (`shared_menu_row_press`, same setting the
+/// tray's `Pin Mode → Minimize` writes), for a standing pin as for a bubble; it is a setting row,
+/// not an ask: no `PinCommand` is queued and the menu closes.
 #[test]
 fn a_press_on_a_minimize_pick_writes_the_setting_the_tray_writes() {
     let _room = the_room_to_itself();
@@ -2150,10 +2133,10 @@ fn a_press_on_a_minimize_pick_writes_the_setting_the_tray_writes() {
     );
 }
 
-/// The switch a pinned window's menu shares with the bubble's is turned over where it is pressed
-/// and the panel stays up with the mark it now carries — there is nothing to pick from and the
-/// mark is the answer (see `shared_menu_row_press`). A film's menu holds the switch because a
-/// film is a kind with playback for it to hold back.
+/// Pressing the shared `Pause on Minimize` check row toggles the kind's switch and keeps the panel
+/// up with the new mark; no `PinCommand` is queued (handler: `shared_menu_row_press` in
+/// `src/ui/preview_window/pin_bubble.rs`). The row exists only for kinds `bubble_pause_on_minimize`
+/// maps to a switch (`Video`/`NativeVideo`/`Audio`), here a film.
 #[test]
 fn the_switch_a_pin_shares_with_a_bubble_stays_up_with_its_mark() {
     let _room = the_room_to_itself();
@@ -2162,8 +2145,8 @@ fn the_switch_a_pin_shares_with_a_bubble_stays_up_with_its_mark() {
     let _put_back = PutBack(take_pin_for_a_test());
     let _kind = MediaKindPutBack::put(MediaType::Video);
     let mut film = a_picture_whose_menu_fits_the_screen();
-    // A film held where it stands, so that the hold row says the same thing on every machine
-    // (see `bubble_is_playing`).
+    // `paused_at` set -> `pin_is_playing` false -> `bubble_is_playing` false -> the Toggle row
+    // labels `Play` (not `Pause`) regardless of the machine's playback state.
     film.transport.paused_at = Some(0.0);
     stand_pin(Some(film));
 
@@ -2195,9 +2178,9 @@ fn the_switch_a_pin_shares_with_a_bubble_stays_up_with_its_mark() {
     );
 }
 
-/// A row of the panel that reaches across the window's own title bar is the row's: the panel is
-/// over the chrome, so the press is answered the way the same row is answered lower down rather
-/// than beginning the drag a title bar begins (see `pinned_press`).
+/// A press on a menu row that falls inside the pin's caption band is answered by the row: in
+/// `src/ui/preview_window/pin_input.rs::pinned_press_on` the `pinned_menu_press` arm precedes the
+/// caption band arm, so `Next File` answers `PinCommand::NextFile` instead of `press_carries_the_pin`.
 #[test]
 fn a_press_on_a_row_over_the_title_bar_is_the_rows_own() {
     let _room = the_room_to_itself();
@@ -2211,8 +2194,8 @@ fn a_press_on_a_row_over_the_title_bar_is_the_rows_own() {
 
     with_pin(|pin| {
         pin.menu.open = true;
-        // A panel at the window's own top-left corner, which is where a right-click in the
-        // title bar there would have put it: its first rows lie in the title bar itself.
+        // Menu point (0, 0) = the pin's own top-left corner (`content` starts at (0, 0)); the first
+        // row band (`Next File`) lands inside the 30 px caption band.
         pin.menu.point = (0, 0);
     });
     take_pin_command();
@@ -2238,10 +2221,9 @@ fn a_press_on_a_row_over_the_title_bar_is_the_rows_own() {
     );
 }
 
-/// A row of the panel that lies outside the pin's own window is the row's: the panel floats in a
-/// window of its own over the screen, and a press on it arrives at the pin's window from a place
-/// beyond the pin's box — which is not an edge of the pin to resize from, but a row of the menu
-/// to answer (see `pinned_press` and `pin_resize_edge`).
+/// A press on a menu row at a point outside the pin's own box is the row's: the panel floats in its
+/// own window over the screen, and `pin_resize_edge` returns `None` beyond the box
+/// (`x < 0 || y < 0 || x >= width || y >= height`), so the `Close` row answers, not a resize.
 #[test]
 fn a_press_on_a_row_outside_the_window_is_the_rows_own() {
     let _room = the_room_to_itself();
@@ -2279,12 +2261,11 @@ fn a_press_on_a_row_outside_the_window_is_the_rows_own() {
     );
 }
 
-/// The painted menu carries the Seek row's arrow with the flyout
-/// down — the arrow is a property of the main menu's panel, the
-/// one placement answering it whether the flyout is up or not —
-/// and the flyout's own panel and rows are carried only while the
-/// flyout is up: the paint carries no flyout at all until it is,
-/// which is what keeps the row's door sign up without its room.
+/// CONTRACT: `PinMenuPaint::popup.arrow` is set from `menu_popup_from_point` ->
+/// `pin_chrome::menu_flyout_tier` even with `flyout: None`, so a door row shows its arrow before
+/// the flyout is up; `PinMenuPaint::flyout` (panel, rows, hover) exists only while one of
+/// `PinMenu::{end_of_file,hover_seek,pin_mode_seek}` is set. Here: Pin Mode Seek flyout, rows
+/// `SEEK_CHOICES`, arrow unchanged by opening and matching the flyout's side.
 #[test]
 fn the_menu_carries_its_arrow_with_the_flyout_down() {
     let _room = the_room_to_itself();
@@ -2298,24 +2279,20 @@ fn the_menu_carries_its_arrow_with_the_flyout_down() {
         panic!("a menu that is up is painted");
     };
 
-    // The arrow, carried while the flyout is down: not nothing,
-    // the side the flyout opens on.
+    // Flyout down: arrow already names the side the flyout will open on (not `MenuArrow::None`).
     assert_ne!(
         paint.popup.arrow,
         pin_chrome::MenuArrow::None,
         "the Seek row carries its arrow with the flyout down"
     );
 
-    // The flyout's panel and rows are absent until the flyout
-    // is up.
+    // No flyout flag set -> `PinMenuPaint::flyout` is `None` (no panel, no rows).
     assert!(
         paint.flyout.is_none(),
         "the flyout's panel is carried only while the flyout is up"
     );
 
-    // And when the flyout is up, its rows are carried and the
-    // arrow is the side its panel is on — the same arrow the
-    // menu carried without it.
+    // Flyout up: its rows are carried; arrow is still the one the closed menu had and names its side.
     let arrow = paint.popup.arrow;
     with_pin(|pin| pin.menu.pin_mode_seek = true);
     let Some(paint) = pinned_menu_geometry() else {
@@ -2348,10 +2325,10 @@ fn the_menu_carries_its_arrow_with_the_flyout_down() {
     }
 }
 
-/// A press on the Jump row is the door its flyout comes through: the
-/// flyout opens beside the menu, and the menu itself stays up, its
-/// two rows still showing. A hand that has come to press rather than
-/// wait for the hover does not have to.
+/// A press on the `End of File` door row opens its flyout without closing the menu: the flyout sits
+/// at `popup.panel.right + MENU_PANEL_GAP_PIXELS` (4 px at 96 dpi), top-aligned with the door row's
+/// band, and the main panel keeps all its rows. GOTCHA: the test name says "Jump" (a choice inside
+/// the flyout); the press lands on the door row.
 #[test]
 fn a_press_on_the_jump_row_opens_its_flyout_and_keeps_the_menu_up() {
     let _room = the_room_to_itself();
@@ -2366,15 +2343,14 @@ fn a_press_on_the_jump_row_opens_its_flyout_and_keeps_the_menu_up() {
     };
     assert!(paint.flyout.is_none(), "the menu opens on its main page");
 
-    // The middle of the End of File row, named rather than numbered: the dialogue's door.
+    // Middle of the End of File door row, looked up by label (`menu_row_point`).
     let (x, y) = menu_row_point(&paint, row_at(&paint.rows, "End of File"));
     assert!(
         unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
         "a hand on the End of File row is the menu's own"
     );
 
-    // The menu is still up, on its rows, with the flyout up beside it and hung on
-    // the row the press landed on.
+    // Door press returned `true`: panel stays up, flyout hangs from the pressed row's band top.
     let Some(paint) = pinned_menu_geometry() else {
         panic!("the menu is still up")
     };
@@ -2424,12 +2400,11 @@ fn a_press_on_the_jump_row_opens_its_flyout_and_keeps_the_menu_up() {
     );
 }
 
-/// A press on the `Shuffle` row turns the check it carries over, writes it down, and
-/// leaves the panel up showing it: the row is a check toggle with no flyout of its own,
-/// so it is the one row of this menu a press answers without putting the menu away — and
-/// what the check now says is the row's own answer. The setting is written to `config.ini`
-/// the way every setting this app's own menus write is, which is why the file the press
-/// writes is put back what it was when the test is done.
+/// A press on the `Shuffle` check row flips `pin_mode_audio_shuffle` (`toggle_pin_audio_shuffle`
+/// writes `CONFIG` and calls `save()`), queues no `PinCommand`, and keeps the panel up so the next
+/// paint shows the new `MenuMark::Check`. Doors, `Playlist`, rules and the disabled `Detach` also
+/// keep the panel up (`card_menu_press`); `ConfigFilePutBack` gives the press a private config
+/// folder so the machine's own config.ini is untouched.
 #[test]
 fn a_press_on_the_shuffle_row_turns_it_over_and_writes_it_down() {
     let _room = the_room_to_itself();
@@ -2444,15 +2419,14 @@ fn a_press_on_the_shuffle_row_turns_it_over_and_writes_it_down() {
         panic!("a menu that is up is painted");
     };
 
-    // The middle of the Shuffle row, the check between the two doors.
+    // Middle of the Shuffle check row (after the playback rule, before the three door rows).
     let (x, y) = menu_row_point(&paint, row_at(&paint.rows, "Shuffle"));
     assert!(
         unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
         "a hand on the Shuffle row is the menu's own"
     );
 
-    // The setting is the opposite of what it was, in the
-    // configuration the press holds...
+    // CONFIG holds the flipped setting (MenuSettings::put stood it at false).
     assert!(
         CONFIG
             .lock()
@@ -2460,10 +2434,8 @@ fn a_press_on_the_shuffle_row_turns_it_over_and_writes_it_down() {
             .pin_mode_audio_shuffle,
         "the walk was in the folder's own order, so the press turned the shuffle on"
     );
-    // ... and in the file the press wrote it down to, which
-    // is what a read of the configuration from where it
-    // lives answers, where there is a file to write to at
-    // all.
+    // And the saved file agrees: `AppConfig::load()` reads the path `ConfigFilePutBack`'s private
+    // folder gave the press (only when a config path exists).
     if crate::config::config::AppConfig::config_path().is_some() {
         assert!(
             crate::config::config::AppConfig::load().pin_mode_audio_shuffle,
@@ -2471,7 +2443,7 @@ fn a_press_on_the_shuffle_row_turns_it_over_and_writes_it_down() {
         );
     }
 
-    // The rows show the setting as it now is: the check row is ticked.
+    // `menu_rows` reads `pin_audio_shuffle` live -> Shuffle row is now `Check(true)`.
     let rows = menu_rows(false);
     assert!(
         matches!(
@@ -2481,8 +2453,7 @@ fn a_press_on_the_shuffle_row_turns_it_over_and_writes_it_down() {
         "the Shuffle row is ticked now"
     );
 
-    // And the panel is still up, because the row answers where it stands rather
-    // than opening anything: the mark it carries is the answer.
+    // Panel stayed up (`card_menu_press` Shuffle arm returns `true`) and opened no flyout.
     let Some(paint) = pinned_menu_geometry() else {
         panic!("the panel is left up by the press that answered it")
     };
@@ -2492,11 +2463,10 @@ fn a_press_on_the_shuffle_row_turns_it_over_and_writes_it_down() {
     );
 }
 
-/// A menu standing with the whole screen to its right opens its flyout to the right of
-/// it, and one asked for at the screen's own right edge opens it to the left: the room a
-/// flyout is placed in is the display's own work area and not the card's box, so what
-/// says which side it opens on is where the menu stands on the screen — which is also why
-/// a card no wider than the menu still has a flyout to open (see `pinned_menu_paint`).
+/// Flyout side comes from where the menu panel stands in the display work area, not the card box:
+/// `pinned_menu_paint` places in `work_area_at(point)` and `pin_chrome::menu_flyout_tier` picks the
+/// side. A menu opened at (120, 120) opens its flyout right (`MenuArrow::Right`); one at the work
+/// area's right edge is clamped and flips left (`MenuArrow::Left`), staying inside the screen.
 #[test]
 fn the_flyout_opens_right_of_the_menu_unless_the_screens_right_edge_says_otherwise() {
     let _room = the_room_to_itself();
@@ -2508,8 +2478,7 @@ fn the_flyout_opens_right_of_the_menu_unless_the_screens_right_edge_says_otherwi
     let hwnd = HWND(0x1000 as *mut _);
     let screen = work_area_at(0, 0);
 
-    // With the screen open to the right of it, the flyout is placed right of the menu it
-    // came from.
+    // Open at (120, 120): work area to the right -> arrow Right, flyout right of the menu.
     unsafe { open_pin_menu(hwnd, 120, 120, PinMenuPage::Chrome) };
     let paint = pinned_menu_geometry().expect("the menu is up");
     let (x, y) = menu_row_point(&paint, row_at(&paint.rows, "Pin Mode Seek"));
@@ -2529,8 +2498,8 @@ fn the_flyout_opens_right_of_the_menu_unless_the_screens_right_edge_says_otherwi
         "and the flyout stands right of the menu it came from"
     );
 
-    // Asked for at the screen's own right edge, it flips to the menu's left — the standard
-    // Windows behaviour — with the menu itself left where the click put it.
+    // Open at screen.right - 2: no right room -> arrow Left, flyout left; menu stays clamped at
+    // the right edge.
     unsafe { open_pin_menu(hwnd, screen.right - 2, screen.top + 20, PinMenuPage::Chrome) };
     let paint = pinned_menu_geometry().expect("the menu is up");
     let (x, y) = menu_row_point(&paint, row_at(&paint.rows, "Pin Mode Seek"));
@@ -2555,9 +2524,10 @@ fn the_flyout_opens_right_of_the_menu_unless_the_screens_right_edge_says_otherwi
     );
 }
 
-/// A press on one of the end-of-file flyout's choice rows makes that end of file the one
-/// the pin plays by from then on, and the menu goes away with the answer — the same bargain
-/// the seek flyout's rows make (see `the_flyout_s_rows_answer_presses`).
+/// A press on an End of File flyout row writes that choice (`set_pin_audio_end_of_file` ->
+/// `pin_mode_audio_end_of_file` in `CONFIG` + config.ini) and closes both panels: same contract as
+/// `the_flyout_s_rows_answer_presses` for the seek flyout. Here `Loop` was in force, so `Jump`
+/// (`PinEndOfFile::Continue`) is chosen and the `Bullet` moves to it.
 #[test]
 fn a_press_on_an_end_of_file_choice_sets_it_and_puts_the_menu_away() {
     let _room = the_room_to_itself();
@@ -2578,10 +2548,8 @@ fn a_press_on_an_end_of_file_choice_sets_it_and_puts_the_menu_away() {
         panic!("the end-of-file flyout is up")
     };
 
-    // The middle of the flyout's `Jump` row, which is the end the pin is not
-    // playing by: Loop is on, so the press chooses Jump. The row is named by what it
-    // says, and the band it is aimed with is the one it was laid out in (see
-    // `flyout_row_point`).
+    // Row looked up by label (`Jump` = Continue; `Loop` is in force); point from its laid-out
+    // band via `flyout_row_point`.
     let jump_row = flyout
         .rows
         .iter()
@@ -2626,10 +2594,9 @@ fn a_press_on_an_end_of_file_choice_sets_it_and_puts_the_menu_away() {
     );
 }
 
-/// A press anywhere outside the panel puts it away: the panel
-/// is over the card, and a hand that has come for what is
-/// under it is a hand that has left the menu. The point is
-/// one the panel does not hold.
+/// A press on a screen point outside both menu panels closes the menu: `menu_row_at` finds no row,
+/// the press handler returns `false`, and `pinned_menu_press` clears `pin.menu.open` (the press is
+/// still consumed). Panel pads count as outside.
 #[test]
 fn a_press_outside_the_panel_puts_it_away() {
     let _room = the_room_to_itself();
@@ -2643,8 +2610,7 @@ fn a_press_outside_the_panel_puts_it_away() {
         panic!("a menu that is up is painted");
     };
 
-    // A point left of the panel, in the row of its first row: not the
-    // panel, and not a row of any of the menu's.
+    // Point 10 px left of the panel at the first row's band height: no panel, no row.
     let x = paint.popup.panel.left - 10;
     let y = paint.popup.rows_top + paint.popup.row_height / 2;
     assert!(
@@ -2654,10 +2620,10 @@ fn a_press_outside_the_panel_puts_it_away() {
     assert!(pinned_menu_geometry().is_none(), "so the panel is put away");
 }
 
-/// The rows that do something rather than answer a question leave their ask with the
-/// preview loop, and put the menu away with it: the two ways out say where the pin goes, the
-/// close takes it down, and the three playback rows ask for the same the card's own buttons
-/// and the arrow keys do (see `PinCommand`).
+/// Menu rows that act on the pin queue a `PinCommand` for the preview loop and close the menu:
+/// `To Bubble` -> `MinimizeToAt(Bubble, press point)`, `To Taskbar` -> `MinimizeTo(Taskbar)`,
+/// `Close` -> `Close`, `Play` -> `TogglePlayback`, `Next File`/`Previous File` ->
+/// `NextFile`/`PreviousFile` (always-walk, see `src/ui/preview_window/pin_lifecycle.rs::PinCommand`).
 #[test]
 fn the_rows_that_do_something_leave_their_ask_with_the_loop() {
     let _room = the_room_to_itself();
@@ -2666,7 +2632,7 @@ fn the_rows_that_do_something_leave_their_ask_with_the_loop() {
     let _put_back = PutBack(take_pin_for_a_test());
     stand_pin(Some(a_sound_card_whose_menu_fits_the_screen()));
 
-    // What each row is for, as the ask it leaves behind with the loop.
+    // Row label -> queued PinCommand (To Bubble's point form is built after the press).
     let asks = [
         ("To Bubble", PinCommand::MinimizeTo(PinMinimizeTo::Bubble)),
         ("To Taskbar", PinCommand::MinimizeTo(PinMinimizeTo::Taskbar)),
@@ -2681,7 +2647,7 @@ fn the_rows_that_do_something_leave_their_ask_with_the_loop() {
             pin.menu.open = true;
             pin.menu.point = on_screen((20, 20));
         });
-        // The queue is emptied first, so what is read is the ask this press left.
+        // Drain the queue first so take_pin_command reads only this press's ask.
         take_pin_command();
         let paint = pinned_menu_geometry().expect("the menu is up");
         let (x, y) = menu_row_point(&paint, row_at(&paint.rows, label));
@@ -2689,8 +2655,8 @@ fn the_rows_that_do_something_leave_their_ask_with_the_loop() {
             unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
             "a hand on the {label} row is the menu's own"
         );
-        // The bubble a `To Bubble` press leaves stands where the row was pressed (see
-        // `collapse_pin_to_at`).
+        // To Bubble carries the press point: card_menu_press queues MinimizeToAt(Bubble, (x, y))
+        // and collapse_pin_to_at centres the bubble on it (`src/ui/preview_window/pin_bubble.rs`).
         let expected = match command {
             PinCommand::MinimizeTo(PinMinimizeTo::Bubble) => {
                 PinCommand::MinimizeToAt(PinMinimizeTo::Bubble, (x, y))
@@ -2709,8 +2675,8 @@ fn the_rows_that_do_something_leave_their_ask_with_the_loop() {
     }
 }
 
-/// A rule is not a row a hand answers, so a press on one is nothing at all: no ask is left
-/// behind and the menu stays exactly where it is.
+/// A rule row (`Separator`) is not actionable: a press queues no `PinCommand` and keeps the menu
+/// up (`card_menu_press` maps `PinMenuRow::Separator` to `true`).
 #[test]
 fn a_press_on_a_rule_is_nothing_at_all() {
     let _room = the_room_to_itself();
@@ -2725,7 +2691,8 @@ fn a_press_on_a_rule_is_nothing_at_all() {
     });
     take_pin_command();
     let paint = pinned_menu_geometry().expect("the menu is up");
-    // The first rule of the menu, between the ways out of the pin and the playback.
+    // First empty-label row = PIN_MENU_ROWS[1] (`Separator` after `Playlist`, before `Detach`), not
+    // the rule between the ways out and playback.
     let rule = paint
         .rows
         .iter()
@@ -2747,14 +2714,10 @@ fn a_press_on_a_rule_is_nothing_at_all() {
     );
 }
 
-/// The Seek row opens its flyout beside the menu: the
-/// flyout's panel is right of the main menu's own
-/// right edge, a small gap off it, and top-aligned
-/// with the Seek row, so the menu the flyout came
-/// from stays wholly visible beside it — and the
-/// flyout holds the four seek choices, in the order
-/// the tray lists them in, with the one the pin
-/// plays by carrying its disc.
+/// The `Pin Mode Seek` flyout is placed beside the main panel: left = `popup.panel.right + 4`
+/// (`MENU_PANEL_GAP_PIXELS` at 96 dpi), top = the `Pin Mode Seek` row's band top, both inside the
+/// work area. Rows are `SEEK_CHOICES` in tray order (Remember, From the Start, From the Middle,
+/// Random); the in-force choice (`pin_mode_audio_seek` = Middle) carries `MenuMark::Bullet`.
 #[test]
 fn the_seek_row_opens_its_flyout_beside_the_menu() {
     let _room = the_room_to_itself();
@@ -2775,12 +2738,8 @@ fn the_seek_row_opens_its_flyout_beside_the_menu() {
         panic!("the Pin Mode Seek row puts the flyout up")
     };
 
-    // The flyout is beside the main menu, not over it:
-    // its panel starts a small gap right of the main
-    // menu's own right edge — the gap a panel is held
-    // off the panel beside it — and its top is
-    // the Pin Mode Seek row's own top, the row the flyout is
-    // hung from.
+    // Flyout sits right of the main panel (`MENU_PANEL_GAP_PIXELS` gap) and hangs from the
+    // `Pin Mode Seek` row's band top (`menu_flyout_from_menu` hang_row).
     assert_eq!(
         flyout.popup.panel.left,
         paint.popup.panel.right + 4,
@@ -2792,13 +2751,9 @@ fn the_seek_row_opens_its_flyout_beside_the_menu() {
         "the flyout is top-aligned with the Pin Mode Seek row"
     );
 
-    // The main menu is still inside the screen and
-    // uncovered, and the flyout is inside the screen,
-    // which is what keeps it reachable: the room a
-    // panel is held in is the display's own work area
-    // and not the card's box, which is what lets a
-    // menu taller than the card keep every row (see
-    // `pinned_menu_paint`).
+    // Both panels stay inside the work area of `pin.menu.point`: placement box is
+    // `work_area_at`, not the card box, so a menu taller than the card keeps every row
+    // (`src/ui/preview_window/pin_menu.rs::pinned_menu_paint`).
     let screen = work_area_at(0, 0);
     assert!(
         paint.popup.panel.left >= screen.left,
@@ -2817,9 +2772,7 @@ fn the_seek_row_opens_its_flyout_beside_the_menu() {
         "and so is its bottom"
     );
 
-    // The flyout holds the four seek choices, in the
-    // order the tray lists them in, with the one the
-    // pin plays by carrying its disc.
+    // `SEEK_CHOICES` order; `Bullet` marks the current `pin_mode_audio_seek` (Middle -> index 2).
     let labels: Vec<&str> = flyout.rows.iter().map(|row| row.label.as_str()).collect();
     assert_eq!(
         labels,
@@ -2836,11 +2789,9 @@ fn the_seek_row_opens_its_flyout_beside_the_menu() {
     );
 }
 
-/// The flyout's rows answer a press each as its own
-/// choice: a press on any row of the flyout is that
-/// row's own — the choice pressed is the one the pin
-/// plays by from then on, and the menu goes away with
-/// the answer — rather than a press outside the menu.
+/// Each flyout row answers a press as its own choice: the pressed row's `SEEK_CHOICES` value is
+/// written to `pin_mode_audio_seek` (`set_pin_mode_audio_seek` saves) and both panels close. The
+/// row index is the choice index directly (flyouts carry no separator, see `card_menu_press`).
 #[test]
 fn the_flyout_s_rows_answer_presses() {
     let _room = the_room_to_itself();
@@ -2849,8 +2800,7 @@ fn the_flyout_s_rows_answer_presses() {
     let _put_back = PutBack(take_pin_for_a_test());
     stand_pin(Some(a_sound_card_whose_menu_fits_the_screen()));
 
-    // The four choices, in the order the flyout lists
-    // them in.
+    // `SEEK_CHOICES` order = the flyout's row order.
     let choices = [
         AudioSeek::Remember,
         AudioSeek::Start,
@@ -2870,8 +2820,7 @@ fn the_flyout_s_rows_answer_presses() {
             panic!("the flyout is up")
         };
 
-        // The middle of the flyout's own row, which is
-        // the row the choice is the face of.
+        // Row `index` centre: flyout rows are uniform (`row_height`, no separators).
         let x = (flyout.popup.panel.left + flyout.popup.panel.right) / 2;
         let y = flyout.popup.rows_top
             + index as i32 * flyout.popup.row_height
@@ -2896,13 +2845,9 @@ fn the_flyout_s_rows_answer_presses() {
     }
 }
 
-/// A choice made in the flyout is written down, and
-/// the whole menu goes away with it — both panels,
-/// because the flyout is the menu's own. The choice
-/// is written to `config.ini` the way every setting
-/// this app's own menus write is, which is why the
-/// file the press writes is put back what it was when
-/// the test is done.
+/// A flyout choice is persisted: `set_pin_mode_audio_seek` writes `CONFIG` and calls `save()` into
+/// the private config folder `ConfigFilePutBack` provides, so `AppConfig::load()` sees `Random`;
+/// the press closes both panels (the flyout is part of the menu, not a separate popup).
 #[test]
 fn a_choice_made_in_the_flyout_is_written_down_and_puts_the_whole_menu_away() {
     let _room = the_room_to_itself();
@@ -2923,8 +2868,7 @@ fn a_choice_made_in_the_flyout_is_written_down_and_puts_the_whole_menu_away() {
         panic!("the flyout is up")
     };
 
-    // The middle of the flyout's last row, which is
-    // the Random choice.
+    // Flyout row 3 centre = Random.
     let x = (flyout.popup.panel.left + flyout.popup.panel.right) / 2;
     let y = flyout.popup.rows_top + 3 * flyout.popup.row_height + flyout.popup.row_height / 2;
     assert!(
@@ -2932,8 +2876,7 @@ fn a_choice_made_in_the_flyout_is_written_down_and_puts_the_whole_menu_away() {
         "a hand on a row of the flyout is the menu's own"
     );
 
-    // The choice is the one the pin plays by from then
-    // on, in the configuration the press holds...
+    // CONFIG.pin_mode_audio_seek now holds the pressed choice...
     assert_eq!(
         CONFIG
             .lock()
@@ -2942,10 +2885,7 @@ fn a_choice_made_in_the_flyout_is_written_down_and_puts_the_whole_menu_away() {
         AudioSeek::Random,
         "the pin played from the start, so the press chose Random"
     );
-    // ... and in the file the press wrote it down to,
-    // which is what a read of the configuration from
-    // where it lives answers, where there is a file to
-    // write to at all.
+    // ...and so does the saved file read back through `AppConfig::load()` when a config path exists.
     if crate::config::config::AppConfig::config_path().is_some() {
         assert_eq!(
             crate::config::config::AppConfig::load().pin_mode_audio_seek,
@@ -2954,8 +2894,7 @@ fn a_choice_made_in_the_flyout_is_written_down_and_puts_the_whole_menu_away() {
         );
     }
 
-    // And the whole menu is away — both panels, because
-    // the flyout is the menu's own.
+    // Both panels closed: `pinned_menu_geometry()` is `None`.
     assert!(
         pinned_menu_geometry().is_none(),
         "the whole menu goes away with the choice"
@@ -2985,7 +2924,7 @@ fn a_choice_made_in_the_hover_seek_flyout_sets_hover_audio_seek() {
         panic!("the flyout is up")
     };
 
-    // The middle of the flyout's last row, which is the Random choice.
+    // Flyout row 3 centre = Random (hover seek rows share `SEEK_CHOICES` order).
     let x = (flyout.popup.panel.left + flyout.popup.panel.right) / 2;
     let y = flyout.popup.rows_top + 3 * flyout.popup.row_height + flyout.popup.row_height / 2;
     assert!(
@@ -3004,10 +2943,9 @@ fn a_choice_made_in_the_hover_seek_flyout_sets_hover_audio_seek() {
     );
 }
 
-/// A press on the Seek row is the door the flyout comes through: the
-/// flyout opens beside the menu, and the menu itself stays up, its
-/// two rows still showing. A hand that has come to press rather than
-/// wait for the hover does not have to.
+/// A press on the `Pin Mode Seek` door row opens its flyout and keeps the main panel up on all its
+/// rows (the full label list is asserted); unlike the hover road, no rest delay is involved
+/// (`card_menu_press` door arms set the flag and return `true`).
 #[test]
 fn a_press_on_the_seek_row_opens_its_flyout_and_keeps_the_menu_up() {
     let _room = the_room_to_itself();
@@ -3022,15 +2960,14 @@ fn a_press_on_the_seek_row_opens_its_flyout_and_keeps_the_menu_up() {
     };
     assert!(paint.flyout.is_none(), "the menu opens on its main page");
 
-    // The middle of the Pin Mode Seek row, the last of the menu's own settings rows.
+    // Middle of the Pin Mode Seek row: last of `PIN_MENU_ROWS`' settings (door) rows.
     let (x, y) = menu_row_point(&paint, row_at(&paint.rows, "Pin Mode Seek"));
     assert!(
         unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
         "a hand on the Pin Mode Seek row is the menu's own"
     );
 
-    // The menu is still up, on its own rows, with the flyout up
-    // beside it.
+    // Main panel still up with all rows; flyout is up beside it.
     let Some(paint) = pinned_menu_geometry() else {
         panic!("the menu is still up")
     };
@@ -3094,11 +3031,10 @@ fn a_press_on_the_hover_seek_row_opens_its_flyout_and_keeps_the_menu_up() {
     );
 }
 
-/// The menu's three file rows are armed on the press and made on the release that follows it: the
-/// press takes the menu away and leaves the pin standing, and the hand-off waits for the button to be
-/// let go of, so the program, the Shell's list or Explorer's own folder window is not raised under a
-/// mouse button that is still down — which is the click the window it raised would otherwise have been
-/// given (see `pin_menu_hand_off_release`).
+/// The three file rows (`Open in Default App`, `Open With...`, `Open Path`) only arm
+/// `pin.menu.hand_off` on press: the menu closes, the pin stays, and no `PIN_END_REQUESTED` is
+/// raised yet. The hand-off itself runs on release (`pin_menu_hand_off_release`) so no window is
+/// raised under a still-down mouse button that would take the release as its own click.
 #[test]
 fn a_press_on_any_of_the_three_file_rows_waits_for_the_release() {
     let _room = the_room_to_itself();
@@ -3145,12 +3081,9 @@ fn a_press_on_any_of_the_three_file_rows_waits_for_the_release() {
     PIN_END_REQUESTED.store(previous_end, Ordering::SeqCst);
 }
 
-/// A press outside both panels puts the whole menu
-/// away: the panels are over the card, and a hand that
-/// has come for what is under them is a hand that has
-/// left the menu — whether the press lands left of the
-/// main menu, in the gap between the two panels, or
-/// below the flyout.
+/// With a flyout up, a press outside both panels closes the whole menu: left of the main panel, in
+/// the gap between the panels (`menu.panel.right + 2`, inside the 4 px gap), and below the flyout
+/// are all outside `menu_row_at`, so `pinned_menu_press` clears `pin.menu.open`.
 #[test]
 fn a_press_outside_both_panels_puts_the_whole_menu_away() {
     let _room = the_room_to_itself();
@@ -3170,10 +3103,8 @@ fn a_press_outside_both_panels_puts_the_whole_menu_away() {
         panic!("the flyout is up")
     };
 
-    // Three points neither panel holds, in the row of
-    // the menu's first row, in the gap between the two
-    // panels, or below the flyout: a hand off both
-    // panels has left the menu.
+    // Three points outside both panels: left of the menu (first-row height), in the gap
+    // (`panel.right + 2 < flyout.left`), below the flyout.
     let first_row = paint.popup.rows_top + paint.popup.row_height / 2;
     let presses = [
         (paint.popup.panel.left - 10, first_row),
@@ -3199,20 +3130,18 @@ fn a_press_outside_both_panels_puts_the_whole_menu_away() {
     }
 }
 
-/// The screen point a point of these tests' sound card is: the card's own box begins at
-/// (100, 100), so a right-click on it at a point of its own is a point on the screen the
-/// way the window's procedure takes one (see `client_to_screen`). What a panel is read
-/// back as is already on the screen, because that is where it is drawn — in a window of
-/// its own over the screen rather than inside the card (`pin_menu_window`).
+/// Screen point for a point inside the sound-card pin: `a_sound_card_whose_menu_fits_the_screen`
+/// sets `content` to `(100, 100, 500, 420)`, so its box starts at (100, 100). `client_to_screen`
+/// is the app's conversion; test HWNDs fall back to identity. Panels are painted in screen
+/// coordinates in their own window (`src/ui/preview_window/pin_menu_window.rs`).
 fn on_screen(point: (i32, i32)) -> (i32, i32) {
     (100 + point.0, 100 + point.1)
 }
 
-/// The middle of a row of the main menu, taken from the band the panel laid
-/// the row out in rather than from arithmetic on the row height: a rule between two groups of
-/// rows takes half of one, so the row under one is not a row's height further down (see
-/// `pin_chrome::MenuRowBand`). It is a point on the screen, because that is where the
-/// panel is drawn (see `pin_menu_window`).
+/// Centre of row `index` of the main panel, read from the laid-out band (`MenuRowBand::answers`,
+/// `band.top + band.height / 2`) instead of `rows_top + index * row_height`: separator bands are
+/// half height, so arithmetic drifts after every rule. UNIT: screen px (panel space, see
+/// `pinned_menu_paint`).
 fn menu_row_point(paint: &PinMenuPaint, index: usize) -> (i32, i32) {
     let band = paint
         .popup
@@ -3227,20 +3156,14 @@ fn menu_row_point(paint: &PinMenuPaint, index: usize) -> (i32, i32) {
     )
 }
 
-/// Where a row of a menu sits in it, counted by what it says: the rows a hand counts are the
-/// rows themselves, and the number one of them sits at moves the moment another is put above
-/// it (see `pin_menu::PIN_MENU_ROWS`).
-/// The row that hands the window to a process of its own is a road a pin has and a window of its own
-/// has spent: it is still listed — it is where the road out of being a pin stood — and it is listed
-/// faded, in the card's own menu and in the menu a bubble and a standing window share, alike (see
-/// `pin_chrome::MenuRow::disabled` and `app::detach`).
+/// `Detach Window` stays listed but faded (`MenuRow::disabled`) once the window is a detached
+/// window of its own: it keeps its row index in both row sets (the card's `menu_rows` and the
+/// shared `bubble_menu_rows` list), with `disabled` set only on that row (see
+/// `pin_chrome::MenuRow::disabled`, `crate::app::detach`).
 #[test]
 fn a_detached_window_lists_its_own_hand_off_faded() {
-    // The rows only, and no pin: what is asked here is the words and the marks a menu is drawn with,
-    // and the one row of them that a window of its own gives up (see `menu_rows`).
-    //
-    // A pin's own menu and the one a window of its own draws: the same rows in the same order, with
-    // the hand-off the one row the second no longer offers.
+    // Card row list (`menu_rows(detached)`): same labels in order; `Detach Window` is the only row
+    // whose `disabled` flips with `detached`.
     let of_a_pin = menu_rows(false);
     let of_a_window_of_its_own = menu_rows(true);
     assert!(
@@ -3260,8 +3183,9 @@ fn a_detached_window_lists_its_own_hand_off_faded() {
         );
     }
 
-    // And the same in the menu a bubble's or a standing window's right-click opens, which is the one
-    // every kind that is not a sound is drawn with.
+    // Same property in the shared `bubble_menu_chrome_rows` list (bubble menus and non-card pinned
+    // windows: `src/ui/preview_window/pin_bubble.rs::bubble_menu_chrome_rows`), here for an `Audio`
+    // bubble.
     let bubble_of_a_pin =
         bubble_menu_chrome_rows(Some(MediaType::Audio), false, false, true, false, false);
     let bubble_of_an_own =
@@ -3284,16 +3208,18 @@ fn a_detached_window_lists_its_own_hand_off_faded() {
     }
 }
 
+/// Index of the row whose label is `label` in `rows`; panics if absent. Rows are looked up by
+/// label because a painted index shifts when another row is added above it (order comes from
+/// `src/ui/preview_window/pin_menu.rs::PIN_MENU_ROWS` or `bubble_menu_rows`).
 fn row_at(rows: &[pin_chrome::MenuRow], label: &str) -> usize {
     rows.iter()
         .position(|row| row.label == label)
         .unwrap_or_else(|| panic!("the menu holds the {label} row"))
 }
 
-/// The middle of a row of a flyout: what
-/// a press or a hover on that row is aimed with. It is taken from the band the panel laid
-/// the row out in rather than from arithmetic on the row height (see
-/// `pin_chrome::MenuRowBand`), and it is a point on the screen with it.
+/// Centre of row `index` of a flyout panel, read from its laid-out band (`band.answers`) rather
+/// than row-height arithmetic. UNIT: screen px, like `menu_row_point` (aims presses/hover at
+/// flyout rows).
 fn flyout_row_point(flyout: &PinMenuFlyout, index: usize) -> (i32, i32) {
     let band = flyout
         .popup
@@ -3308,9 +3234,9 @@ fn flyout_row_point(flyout: &PinMenuFlyout, index: usize) -> (i32, i32) {
     )
 }
 
-/// The middle of a row of the bubble's own menu, taken from the band the panel laid the row out
-/// in — the same answer `menu_row_point` gives for a pinned window's panel (see
-/// `pin_chrome::MenuRowBand`).
+/// Centre of row `index` of the bubble's menu, read from `BUBBLE_MENU`'s laid-out band
+/// (`MenuRowBand::answers`; same lookup as `menu_row_point`). UNIT: bubble-window px, not screen
+/// px: `bubble_menu_press` hit-tests `menu.popup` in window coordinates.
 fn bubble_row_point(index: usize) -> (i32, i32) {
     let menu = BUBBLE_MENU.lock().expect("the bubble's menu");
     let menu = menu.as_ref().expect("the bubble's menu is up");
@@ -3327,8 +3253,8 @@ fn bubble_row_point(index: usize) -> (i32, i32) {
     )
 }
 
-/// Ask the chrome tick about a screen point, for the pin that is up,
-/// answering whether anything changed.
+/// Advance the pin chrome tick at screen cursor `cursor` / `now` (`refresh_pin_chrome` ->
+/// `refresh_pin_menu`); returns whether any menu state changed (repaint owed).
 fn tick(cursor: Option<(i32, i32)>, now: Instant) -> bool {
     pin_state()
         .and_then(|mut pinned| {
@@ -3338,17 +3264,16 @@ fn tick(cursor: Option<(i32, i32)>, now: Instant) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the pin that is up has its Pin Mode Seek flyout up.
+/// Whether the standing pin's `Pin Mode Seek` flyout flag is set (`pin.menu.pin_mode_seek`).
 fn flyout_is_up() -> bool {
     pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.menu.pin_mode_seek))
         .unwrap_or(false)
 }
 
-/// Hovering the Seek row opens its flyout after a short delay, and not
-/// before: the first tick starts the timer, the flyout waits while the
-/// pointer has not rested long enough, and it opens on the tick that
-/// finds the delay elapsed.
+/// Hovering the `Pin Mode Seek` door row opens its flyout only after `PIN_MENU_HOVER_DELAY`
+/// (150 ms): the first tick records `pin_mode_seek_since`, ticks before the delay keep it closed,
+/// and the tick at/past the delay opens it and reports a repaint-worthy change.
 #[test]
 fn hovering_the_seek_row_opens_the_flyout_after_a_short_delay() {
     let _room = the_room_to_itself();
@@ -3366,9 +3291,7 @@ fn hovering_the_seek_row_opens_the_flyout_after_a_short_delay() {
 
     let t0 = Instant::now();
 
-    // The first tick the pointer is on the Seek row starts the timer;
-    // the flyout is not up yet, however many ticks pass before the
-    // delay is reached.
+    // First tick on the row starts the timer; +100 ms is still under the 150 ms delay -> closed.
     tick(Some(seek), t0);
     assert!(!flyout_is_up(), "the flyout waits for the hover delay");
     tick(Some(seek), t0 + Duration::from_millis(100));
@@ -3377,7 +3300,7 @@ fn hovering_the_seek_row_opens_the_flyout_after_a_short_delay() {
         "the flyout is not up before the delay has elapsed"
     );
 
-    // Once the pointer has rested there for the delay, it opens.
+    // +200 ms >= 150 ms: opens and returns true (state changed).
     assert!(
         tick(Some(seek), t0 + Duration::from_millis(200)),
         "the flyout opening is a change worth a repaint"
@@ -3385,9 +3308,10 @@ fn hovering_the_seek_row_opens_the_flyout_after_a_short_delay() {
     assert!(flyout_is_up(), "the flyout opens after the delay");
 }
 
-/// Leaving the Seek row before the delay has elapsed cancels the timer:
-/// a hand crossing the row on its way somewhere else opens nothing, and
-/// waiting there afterwards does not open it either.
+/// Leaving the door row before the delay clears its timer (`pin_mode_seek_since = None`): a passing
+/// hand opens nothing. GOTCHA: the end-of-file door row has its own timer, so resting on it past
+/// the delay opens the End of File flyout while `pin_mode_seek` stays false (the flag
+/// `flyout_is_up` reads).
 #[test]
 fn leaving_the_seek_row_before_the_delay_cancels_its_flyout() {
     let _room = the_room_to_itself();
@@ -3406,11 +3330,11 @@ fn leaving_the_seek_row_before_the_delay_cancels_its_flyout() {
 
     let t0 = Instant::now();
     tick(Some(seek), t0);
-    // The pointer leaves the row before the delay: the timer is cleared.
+    // Pointer moves to End of File at +50 ms: Pin Mode Seek timer cleared, flyout not up.
     tick(Some(end_of_file), t0 + Duration::from_millis(50));
     assert!(!flyout_is_up(), "it did not open before the delay");
 
-    // And it never opens on this rest, however long it lasts.
+    // +400 ms resting on End of File: Pin Mode Seek stays down (its timer was cancelled, not paused).
     tick(Some(end_of_file), t0 + Duration::from_millis(400));
     assert!(
         !flyout_is_up(),
@@ -3418,9 +3342,9 @@ fn leaving_the_seek_row_before_the_delay_cancels_its_flyout() {
     );
 }
 
-/// A flyout that is up stays up while the pointer is over the Seek row,
-/// the gap between the panels, or the flyout itself, and goes when the
-/// pointer hovers another main-menu row or leaves the menu entirely.
+/// An open flyout is kept while the pointer is on its door row, on the flyout's own rows, or in the
+/// gap corridor between the panels (`src/text/pin_chrome/menu.rs::menu_flyout_gap_holds`); hovering
+/// another main row or moving off the menu entirely closes it (`refresh_pin_menu`).
 #[test]
 fn the_flyout_stays_up_across_the_gap_and_hides_on_another_row() {
     let _room = the_room_to_itself();
@@ -3434,7 +3358,7 @@ fn the_flyout_stays_up_across_the_gap_and_hides_on_another_row() {
         pin.menu.point = on_screen((20, 20));
     });
 
-    // Open the flyout by resting on the Seek row past the delay.
+    // Open via rest on the Pin Mode Seek row: tick at t0 starts timer, +200 ms opens.
     let paint = pinned_menu_geometry().expect("the menu is up");
     let seek = menu_row_point(&paint, row_at(&paint.rows, "Pin Mode Seek"));
     let t0 = Instant::now();
@@ -3442,7 +3366,7 @@ fn the_flyout_stays_up_across_the_gap_and_hides_on_another_row() {
     tick(Some(seek), t0 + Duration::from_millis(200));
     assert!(flyout_is_up(), "the flyout opened");
 
-    // Over the flyout itself: it stays.
+    // On a flyout row: hover_flyout keeps the flyout up.
     let paint = pinned_menu_geometry().expect("the menu is up");
     let flyout = paint.flyout.as_ref().expect("the flyout is up");
     let on_flyout = (
@@ -3452,8 +3376,7 @@ fn the_flyout_stays_up_across_the_gap_and_hides_on_another_row() {
     tick(Some(on_flyout), t0 + Duration::from_millis(300));
     assert!(flyout_is_up(), "the flyout stays up under the pointer");
 
-    // In the gap between the two panels, at the Seek row's own height:
-    // it stays up across it.
+    // In the gap between panels, at the door row's height: gap corridor keeps it up.
     let paint = pinned_menu_geometry().expect("the menu is up");
     let flyout = paint.flyout.as_ref().expect("the flyout is up");
     let gap = (
@@ -3466,7 +3389,7 @@ fn the_flyout_stays_up_across_the_gap_and_hides_on_another_row() {
         "the flyout stays up while the pointer crosses the gap"
     );
 
-    // On the End of File row: it hides.
+    // On another main row (End of File): closes and reports the change.
     let end_of_file = menu_row_point(&paint, row_at(&paint.rows, "End of File"));
     assert!(
         tick(Some(end_of_file), t0 + Duration::from_millis(500)),
@@ -3477,7 +3400,7 @@ fn the_flyout_stays_up_across_the_gap_and_hides_on_another_row() {
         "the flyout hides when the pointer hovers another row"
     );
 
-    // Opened again, then the pointer leaves the menu entirely: it hides.
+    // Re-opened, then pointer at (-1000, -1000): off the menu closes it.
     let seek = menu_row_point(&paint, row_at(&paint.rows, "Pin Mode Seek"));
     tick(Some(seek), t0 + Duration::from_millis(600));
     tick(Some(seek), t0 + Duration::from_millis(800));
@@ -3489,9 +3412,8 @@ fn the_flyout_stays_up_across_the_gap_and_hides_on_another_row() {
     );
 }
 
-/// The row under the pointer is the row the paint washes: the main
-/// menu's own row where the pointer is on the main menu, and the
-/// flyout's row where it is on the flyout.
+/// The hover wash row follows the pointer: `refresh_pin_menu` sets `hover_main` from `menu_row_at`
+/// on the main panel and `hover_flyout` from the flyout's panel, each `None` off rows.
 #[test]
 fn the_row_under_the_pointer_is_the_row_that_is_washed() {
     let _room = the_room_to_itself();
@@ -3523,7 +3445,7 @@ fn the_row_under_the_pointer_is_the_row_that_is_washed() {
         "the flyout is down on the main page"
     );
 
-    // And on the flyout: its own row is the one washed.
+    // With the flyout up, a tick over its third row sets flyout.hover = Some(2).
     with_pin(|pin| pin.menu.pin_mode_seek = true);
     let paint = pinned_menu_geometry().expect("the menu is up");
     let flyout = paint.flyout.as_ref().expect("the flyout is up");
@@ -3540,10 +3462,10 @@ fn the_row_under_the_pointer_is_the_row_that_is_washed() {
     );
 }
 
-/// A press that landed on another window is closed from the hook side: the ask the
-/// Explorer hook publishes is taken by the loop's own tick, which puts the whole menu
-/// away — both panels — and leaves the pin standing. A tick with no such ask leaves a
-/// menu that is up exactly where it is.
+/// The Explorer hook's dismiss ask (`request_pin_menu_dismiss` -> `PIN_MENU_DISMISS_REQUESTED`)
+/// is taken on the preview loop tick by `take_pin_menu_dismiss`: it closes the whole menu (both
+/// panels) and leaves the pin standing. With no ask set it returns `false` and leaves an open menu
+/// untouched.
 #[test]
 fn the_loop_takes_a_foreign_press_ask_and_puts_the_menu_away() {
     let _room = the_room_to_itself();
@@ -3552,24 +3474,24 @@ fn the_loop_takes_a_foreign_press_ask_and_puts_the_menu_away() {
     let _put_back = PutBack(take_pin_for_a_test());
     stand_pin(Some(a_sound_card_whose_menu_fits_the_screen()));
 
-    // Any ask another test left behind is taken before this one asks its own.
+    // Drain any stale ask left by an earlier test.
     take_pin_menu_dismiss();
 
-    // A menu that is up with its flyout beside it: both panels are what the ask puts away.
+    // Menu up with its flyout: both panels must go when the ask is taken.
     with_pin(|pin| {
         pin.menu.open = true;
         pin.menu.pin_mode_seek = true;
     });
     assert!(pinned_menu_geometry().is_some(), "the menu is up");
 
-    // A tick that no press reached leaves it where it is.
+    // No ask set: take_pin_menu_dismiss returns false; menu stays.
     assert!(
         !take_pin_menu_dismiss(),
         "with no ask there is nothing for the loop to close"
     );
     assert!(pinned_menu_geometry().is_some(), "so the menu stays up");
 
-    // The hook's ask for a press on another window, taken on the loop's tick.
+    // Publish the hook ask (request_pin_menu_dismiss): the next take closes it.
     request_pin_menu_dismiss();
     assert!(
         take_pin_menu_dismiss(),
@@ -3579,11 +3501,11 @@ fn the_loop_takes_a_foreign_press_ask_and_puts_the_menu_away() {
     assert!(pinned(), "and the pin that was standing is left standing");
 }
 
-/// The same ask puts the bubble's own menu away: with the pin's window hidden the bubble is
-/// the pin's own window, so a press the hook read on the browser beneath it — or on the
-/// desktop — landed outside the bubble as surely as it landed outside the card's, and the
-/// bubble's window never saw it to answer it (see `bubble_window_is_at` and
-/// `close_pin_bubble_menu`).
+/// `take_pin_menu_dismiss` also closes the bubble's own menu: after clearing the card menu it calls
+/// `close_pin_bubble_menu`. WHY: a press the hook reads on another window (browser, desktop) is
+/// outside the bubble too (`pin_menu_dismiss_ask` in
+/// `src/shell/explorer_hook/window_state.rs`), and the bubble window never receives it to dismiss
+/// itself.
 #[test]
 fn the_same_ask_puts_the_bubbles_menu_away() {
     let _room = the_room_to_itself();
@@ -3592,9 +3514,9 @@ fn the_same_ask_puts_the_bubbles_menu_away() {
     let _put_back = PutBack(take_pin_for_a_test());
     stand_pin(Some(a_sound_card_whose_menu_fits_the_screen()));
 
-    // The bubble's own menu up in the circle a collapsed pin left, with the bubble's handle
-    // in the slot the loop's tick reads it from — a window nobody has to put on a screen
-    // for a menu to be stood up in a slot (see `open_bubble_menu`).
+    // Stand BUBBLE_MENU directly (the shape `open_bubble_menu` builds: rows, popup at (0, 44),
+    // dpi 96) and put the fake handle in PIN_BUBBLE_HWND via BubblePutBack; no real window is
+    // needed because `close_pin_bubble_menu` reads the slot and takes the menu.
     let _bubble = BubblePutBack::put(HWND(0x2000 as *mut _));
     let rows = bubble_menu_chrome_rows(Some(MediaType::Audio), true, false, true, false, false);
     let popup = bubble_menu_popup((0, 44), 400, 400, 96, &rows);
@@ -3608,7 +3530,7 @@ fn the_same_ask_puts_the_bubbles_menu_away() {
     }
     assert!(bubble_menu_is_open(), "the bubble's menu is up");
 
-    // The hook's ask for a press that landed on another window, taken on the loop's tick.
+    // Publish the hook ask: the take closes BUBBLE_MENU while the card menu flag stays clear.
     request_pin_menu_dismiss();
     assert!(
         take_pin_menu_dismiss(),
@@ -3619,21 +3541,24 @@ fn the_same_ask_puts_the_bubbles_menu_away() {
     assert!(pinned(), "while the pin that was standing is left standing");
 }
 
-/// A press on the bubble's `Pause on Minimize` row turns the kind's own switch over and leaves
-/// the panel up with the check it now carries: the one row of a bubble's menu that answers where
-/// it stands, the way the card's own `Shuffle` row answers (see `bubble_menu_press`).
+/// Pressing the bubble menu's `Pause on Minimize` row toggles the kind's switch
+/// (`toggle_pause_on_minimize`), rebuilds `BUBBLE_MENU.rows`, repaints, and keeps the panel up with
+/// the new `MenuMark::Check` (`src/ui/preview_window/pin_bubble.rs::bubble_menu_press`). It is the
+/// only active bubble-menu row answered in place; a rule also stays up but is a no-op.
 #[test]
 fn a_press_on_the_bubbles_pause_switch_turns_it_over() {
     let _room = the_room_to_itself();
 
-    // Both switches on, so the press below has one of them to turn off, and a pin whose card
-    // the standing menu is read against.
+    // Both pause switches on (`pin_pause_video`, `pin_pause_audio`) so the press turns one off. The
+    // pin stands because `bubble_menu_press` rebuilds rows via `bubble_is_playing()` (reads
+    // `pin_state()` + `pin.transport`).
     let _switches = PausePreviewSettings::stood_at(true, true);
     let _put_back = PutBack(take_pin_for_a_test());
     stand_pin(Some(a_sound_card_whose_menu_fits_the_screen()));
 
-    // A sound behind the bubble: the switch the menu's row carries is the sound's own half of
-    // the pair, and a kind with no playback has no row to press at all (see `pin_pause_audio`).
+    // CURRENT_MEDIA = Audio: `bubble_pause_on_minimize(Audio)` = `Some(pin_pause_audio())` (the
+    // sound's switch); kinds with no mapping get no `Pause on Minimize` row at all
+    // (`src/ui/preview_window/pin_lifecycle.rs::pin_pause_audio`).
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
         let mut media = create_loading_media(8, 4);
@@ -3641,8 +3566,8 @@ fn a_press_on_the_bubbles_pause_switch_turns_it_over() {
         *slot = Some(media);
     }
 
-    // The bubble's own menu up in the circle a collapsed pin left, stood in the slot the loop's
-    // tick reads it from, the way the dismiss test above stands it (see `open_bubble_menu`).
+    // Stand BUBBLE_MENU in PIN_BUBBLE_HWND as the dismiss test above does; `open_bubble_menu`
+    // builds the same shape (rows, popup at (0, 44), dpi 96).
     let hwnd = HWND(0x2000 as *mut _);
     let _bubble = BubblePutBack::put(hwnd);
     let rows = bubble_menu_chrome_rows(Some(MediaType::Audio), true, false, true, false, false);
@@ -3656,8 +3581,8 @@ fn a_press_on_the_bubbles_pause_switch_turns_it_over() {
         });
     }
 
-    // The middle of the switch's own band, named by what the row says rather than by the number
-    // it happens to sit at.
+    // Row index resolved by label (`row_at` on rebuilt `bubble_menu_chrome_rows`); point from the
+    // stored popup's laid-out band via `bubble_row_point`.
     let index = row_at(
         &bubble_menu_chrome_rows(Some(MediaType::Audio), true, false, true, false, false),
         "Pause on Minimize",
@@ -3687,10 +3612,10 @@ fn a_press_on_the_bubbles_pause_switch_turns_it_over() {
     }
 }
 
-/// A press on one of the bubble's two minimize picks writes the setting the tray's own
-/// `Pin Mode → Minimize` writes and puts the panel away with it: the two rows are one group
-/// rather than two switches, so a press on one is a choice made and not a mark turned over (see
-/// `shared_menu_row_press`).
+/// A minimize pick (`Minimize to Bubble`/`Minimize to Taskbar`) writes `config.pin_minimize_to`
+/// (`set_pin_minimize_to`, same field as the tray's `Pin Mode → Minimize`) and closes the panel:
+/// the pair is one radio group answered via `shared_menu_row_press` (`MinimizeTo*` arms return
+/// `false`), not a toggle that stays up.
 #[test]
 fn a_press_on_the_bubbles_minimize_pick_writes_the_setting() {
     let _room = the_room_to_itself();
@@ -3700,7 +3625,7 @@ fn a_press_on_the_bubbles_minimize_pick_writes_the_setting() {
     let _target = PinMinimizeToPutBack::put(PinMinimizeTo::Bubble);
     stand_pin(Some(a_sound_card_whose_menu_fits_the_screen()));
 
-    // A sound behind the bubble, which is the kind the bubble's rows are read from.
+    // CURRENT_MEDIA = Audio: the bubble rows are built for Some(MediaType::Audio).
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
         let mut media = create_loading_media(8, 4);
@@ -3708,8 +3633,7 @@ fn a_press_on_the_bubbles_minimize_pick_writes_the_setting() {
         *slot = Some(media);
     }
 
-    // The bubble's own menu up in the circle a collapsed pin left, the way the switch's own test
-    // stands it (see `open_bubble_menu`).
+    // Same manual BUBBLE_MENU + PIN_BUBBLE_HWND stand-up as the pause-switch test above.
     let hwnd = HWND(0x2000 as *mut _);
     let _bubble = BubblePutBack::put(hwnd);
     let rows = bubble_menu_chrome_rows(Some(MediaType::Audio), true, false, true, false, false);
@@ -3744,9 +3668,9 @@ fn a_press_on_the_bubbles_minimize_pick_writes_the_setting() {
     }
 }
 
-/// Closing the menu from the window side puts both panels away and leaves
-/// the pin standing: the answer a captured outside press gets, rather than
-/// the hook's ask a tick later.
+/// `close_pin_menu` from the pin window's side closes both panels and leaves the pin standing: same
+/// teardown as the captured outside press in `window_proc` (WM_LBUTTONDOWN/WM_RBUTTONDOWN off the
+/// rows), not the hook's ask a tick later; returns whether a menu was open.
 #[test]
 fn closing_the_menu_from_the_window_side_puts_both_panels_away() {
     let _room = the_room_to_itself();
@@ -3774,11 +3698,9 @@ fn closing_the_menu_from_the_window_side_puts_both_panels_away() {
     );
 }
 
-/// A point on neither of the card's menu's panels is outside it, and a point on
-/// a row is not: what a captured press aimed at another app or the taskbar is
-/// told apart by. The panels are drawn in a window of their own over the screen,
-/// so the point is a place on the screen and what says it is on the menu is a
-/// panel's own rows (see `pin_menu_point_is_outside`).
+/// `pin_menu_point_is_outside` is true on neither panel's rows and false on a row: `window_proc`
+/// uses it to tell a captured press on another app/taskbar (close the menu, swallow the press) from
+/// one on a row. Input is screen px; the test is `menu_row_at` over both panels, not panel rects.
 #[test]
 fn a_point_off_both_panels_is_outside_and_one_on_a_row_is_not() {
     let _room = the_room_to_itself();
@@ -3790,15 +3712,14 @@ fn a_point_off_both_panels_is_outside_and_one_on_a_row_is_not() {
     unsafe { open_pin_menu(HWND(0x1000 as *mut _), 120, 120, PinMenuPage::Chrome) };
     let paint = pinned_menu_geometry().expect("the menu is up");
 
-    // The middle of the Shuffle row, which is a row the menu holds.
+    // Shuffle is a real row on the sound-card menu: not outside.
     let (x, y) = menu_row_point(&paint, row_at(&paint.rows, "Shuffle"));
     assert!(
         !pin_menu_point_is_outside(x, y),
         "a press on a row of the menu is on the menu"
     );
 
-    // A point beside the panel, in the row of its first row: not the panel, and not
-    // a row of any of the menu's.
+    // 10 px left of the panel at first-row height: outside both panels' rows.
     let x = paint.popup.panel.left - 10;
     let y = paint.popup.rows_top + paint.popup.row_height / 2;
     assert!(
@@ -3806,22 +3727,22 @@ fn a_point_off_both_panels_is_outside_and_one_on_a_row_is_not() {
         "a press off the panel is outside"
     );
 
-    // And a press that landed on another window or on the desktop.
+    // Far off the menu (-1000, -1000): outside, like a press on another window.
     assert!(
         pin_menu_point_is_outside(-1_000, -1_000),
         "a press from another window is outside"
     );
 }
 
-/// Register the class the card's menu window is made from, once for the run, with the styles the
-/// app registers it with: the real registration is the preview loop's own, at its start (see
-/// `run_preview_window`), and a menu standing in a window of its own is the only road here that
-/// asks for one.
+/// Register `PIN_MENU_CLASS` once per test process with the same WNDCLASSEXW fields the app
+/// registers at preview-loop start (`src/ui/preview_window/event_loop.rs::run_preview_window`:
+/// `CS_HREDRAW | CS_VREDRAW`, `pin_menu_proc`, `IDC_ARROW`). Only `a_standing_menu` needs it:
+/// `render_pin_menu` creates the real menu window once `PREVIEW_HWND` is a test stand-in.
 fn register_the_menu_window_class() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
-        // Safety: a class of this process's own, registered once, with the window procedure the app
-        // creates the card's menu window with.
+        // Safety: class name, hInstance and wndproc are this process's own; `Once` registers once,
+        // and the class outlives every window the tests create from it.
         unsafe {
             let hinstance = GetModuleHandleW(None).expect("the module's own handle");
             let class = WNDCLASSEXW {
@@ -3838,25 +3759,24 @@ fn register_the_menu_window_class() {
     });
 }
 
-/// The pin's own menu, standing in a window of its own over the desk, and the screen put back when
-/// the guard is dropped.
-///
-/// The card's window is a stand-in for the pin's own — the menu window is its sibling, and
-/// `open_pin_menu` takes the pointer on the card and paints both — because what is asked here is
-/// about the menu's window rather than about the card's (see `pin_menu_window`).
+/// Guard for a menu standing in the app's real menu window (`PIN_MENU_HWND`) over a card stand-in
+/// (`PREVIEW_HWND` slot), restoring both slots and pointer capture on drop. The card's window is
+/// only a stand-in: the menu window is its sibling, and `open_pin_menu` takes capture on the card
+/// and paints both (`src/ui/preview_window/pin_menu_window.rs`).
 struct AStandingMenu {
     menu: HWND,
     stand_in: HWND,
     preview: isize,
 }
 
-/// Put the pin's own menu up by the road a right-click puts it up with, ready to be asked about.
+/// Stand the pin's own menu up the way a right-click does (`open_pin_menu` on the card stand-in)
+/// with the menu window left layered at 1/255 alpha, ready for `WindowFromPoint`.
 fn a_standing_menu() -> AStandingMenu {
     register_the_menu_window_class();
 
-    // Safety: a window of this test's own, standing where a card's would — and composited as nothing,
-    // because a card's window is the desktop's and the user is typing somewhere while this runs (see
-    // `a_window_of_the_suite`). It is never shown here: what the menu's roads ask of it is its box.
+    // Safety: this test's own window via `a_window_of_the_suite_kept_back` (hidden, layered alpha
+    // 0, NOACTIVATE, in the room's ledger); it stands in for the card's window and is never shown
+    // on the user's desktop. The menu's roads only need its box as capture/playlist-naming target.
     let stand_in = unsafe {
         a_window_of_the_suite_kept_back(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -3866,8 +3786,8 @@ fn a_standing_menu() -> AStandingMenu {
         )
     };
     let preview = PREVIEW_HWND.swap(stand_in.0 as isize, Ordering::SeqCst);
-    // Made before anything can panic, so that the two slots and the mouse are put back whichever
-    // assertion fails (see `AStandingMenu`).
+    // Guard built before the calls that can panic, so `Drop` restores PIN_MENU_HWND, PREVIEW_HWND
+    // and releases capture even on a failed assertion (`AStandingMenu`).
     let mut menu = AStandingMenu {
         menu: HWND::default(),
         stand_in,
@@ -3875,23 +3795,19 @@ fn a_standing_menu() -> AStandingMenu {
     };
 
     stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
-    // Safety: the card's stand-in is the window the press that opened the menu came to, and a
-    // right-click on its caption is the window's own page.
+    // Safety: `open_pin_menu` takes capture on the card stand-in and paints both windows; it is the
+    // same road `window_proc`'s right-click arm runs (`PinRightClickAnswer::Menu` -> `open_pin_menu`).
     unsafe { open_pin_menu(stand_in, 300, 300, PinMenuPage::Chrome) };
     menu.menu = HWND(PIN_MENU_HWND.load(Ordering::SeqCst) as *mut _);
 
-    // **The menu's own window is the app's, and it is put up over the desk by the road a right-click
-    // takes** — so what is asked of it here is the one thing a test may ask of a window that is not
-    // its own: that the pixels the app painted be composited at no alpha, which leaves the panel
-    // exactly where it stands for `WindowFromPoint` and draws none of it on the user's screen (see
-    // `a_window_of_the_suite`). A window's alpha is its own and is not inherited from a window beside
-    // it, so the card's stand-in being layered is no part of this: the menu is a sibling of it.
-    //
-    // **One of 255 and not 0, measured**: a layered window at alpha 0 is skipped by the hit test, so
-    // `WindowFromPoint` answers with whatever stands behind the panel — which is the very fault this
-    // test is about, and it fails on it. One step of alpha is composited rather than absent (the same
-    // step the Shell's thumbnail of a source is kept at, see `pin_film_thumbnail::INVISIBLE_ALPHA`),
-    // so the panel is still the window under the hand and none of it reaches the user's eye.
+    // The menu window is created by `render_pin_menu` -> `pin_menu_window` (app's own, no
+    // WS_EX_TRANSPARENT) and shown topmost by `open_pin_menu`; the test may only change its alpha so
+    // the panel draws nothing on the user's screen while hit-testing unchanged.
+    // GOTCHA: alpha must be 1/255, not 0: a layered window at alpha 0 is skipped by the hit test and
+    // `WindowFromPoint` answers with the window behind the panel (the very fault this test covers).
+    // Alpha 1 is still composited, not absent (same step as `pin_film_thumbnail::INVISIBLE_ALPHA`).
+    // A window's alpha is its own (not inherited from the layered card stand-in): the menu is a
+    // sibling of it.
     unsafe { SetLayeredWindowAttributes(menu.menu, COLORREF(0), 1, LWA_ALPHA) }
         .expect("the menu's own window, at no alpha");
 
@@ -3900,19 +3816,17 @@ fn a_standing_menu() -> AStandingMenu {
 
 impl Drop for AStandingMenu {
     fn drop(&mut self) {
-        // Safety: the windows are this test's own, the pointer is let go of the card's stand-in, and
-        // the two handles the app holds are put back the way they were found — the menu window's is
-        // a slot for the whole process, and a test that left it filled is a test every test after it
-        // stands inside (see `PIN_MENU_HWND`).
+        // Safety: all handles are this test's own; releases the capture `open_pin_menu` took on the
+        // stand-in, destroys the menu window, puts the stand-in away through the ledger, and
+        // restores the process-wide slots `PIN_MENU_HWND` (0) and `PREVIEW_HWND` (saved).
         unsafe {
             hide_pin_menu_window();
             let _ = ReleaseCapture();
             if !self.menu.is_invalid() {
                 let _ = DestroyWindow(self.menu);
             }
-            // The card's stand-in is a window of the suite's own, and it is put away down the road
-            // that also takes it out of the count the room's tripwire reads (see
-            // `put_away_a_window_of_the_suite`).
+            // Put the stand-in away through the ledger: `put_away_a_window_of_the_suite` destroys it
+            // and removes it from `THE_WINDOWS_OF_THE_SUITE`, which the room's tripwire reads.
             put_away_a_window_of_the_suite(self.stand_in);
         }
         PIN_MENU_HWND.store(0, Ordering::SeqCst);
@@ -3920,15 +3834,13 @@ impl Drop for AStandingMenu {
     }
 }
 
-/// The hand on a row of the pin's own menu is on the menu, and not on the listing the panel floats
-/// over.
-///
-/// The fault this is a regression test for: the menu window was created transparent to the mouse, so
-/// a press on one of its rows was read as a press on whatever stood behind the panel. The Explorer
-/// hook asks Windows which window is under the pointer to know what a press picked (see
-/// `PointerTick::of`), and a window the pointer passes through answers with the listing underneath —
-/// so a press on **Minimize to Bubble** put the pin away and then handed the file behind that row
-/// to it, which brought the window back showing that file.
+/// Regression: a press on a row of the pin's own menu hits the menu window, not the listing under
+/// it (`WindowFromPoint` at the row's point == `PIN_MENU_HWND`).
+/// WHY: the menu window is created without `WS_EX_TRANSPARENT`
+/// (`src/ui/preview_window/pin_menu_window.rs`): the Explorer hook reads the window under the
+/// pointer (`PointerTick::of` -> `the_window_under_the_point`), and a click-through menu would
+/// answer with the listing behind it, so pressing `Minimize to Bubble` would put the pin away and
+/// re-hover the file behind that row (`pin_lifecycle::bring_a_put_away_pin_back`).
 #[test]
 fn the_hand_on_a_row_of_the_menu_is_on_the_menu() {
     let _room = the_room_to_itself();
@@ -3941,7 +3853,8 @@ fn the_hand_on_a_row_of_the_menu_is_on_the_menu() {
     let paint = pinned_menu_geometry().expect("the menu is up");
     let (x, y) = menu_row_point(&paint, row_at(&paint.rows, "Minimize to Bubble"));
 
-    // Safety: one question of the desktop, which is what the hook asks while the menu is up.
+    // Safety: `WindowFromPoint` only queries the desktop's z-order at a screen point; no handles
+    // are dereferenced (same query the Explorer hook makes via `PointerTick::of`).
     let under = unsafe { WindowFromPoint(POINT { x, y }) };
     assert_eq!(
         under, menu.menu,

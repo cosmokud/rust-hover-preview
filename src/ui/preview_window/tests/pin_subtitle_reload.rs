@@ -1,9 +1,10 @@
 use super::super::subtitle_files::VideoSubtitlesSetting;
 use super::*;
 
-/// A video behind the pin, as the reload's own guard reads it: the kind this app plays with
-/// FFmpeg, taken away and handed back by the test that stands one — the same shape `ws_j` uses
-/// for the same question.
+/// Swap `CURRENT_MEDIA` for a bare `MediaType::Video` (`create_loading_media(320, 240)`, no
+/// player process): the `current_media_type() == Some(MediaType::Video)` answer the reload
+/// guards (`reload_pinned_subtitles`, `reload_adopted_subtitles`) ask for. Returns the previous
+/// media for `restore_media`.
 fn stand_video_media() -> Option<MediaData> {
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let mut video = create_loading_media(320, 240);
@@ -20,9 +21,9 @@ fn restore_media(previous: Option<MediaData>) {
     }
 }
 
-/// A pin standing on `film` at a box, playing from the thirtieth second — the state a hover
-/// leaves behind when it is pinned. No player is begun here; every question below is about the
-/// relaunch being asked for, not about the process it would leave behind.
+/// A standing pin on `film` at `content`, playing from 30 s (`PinTransport::begun(30.0, true,
+/// false)`), duration 200 s, subtitle track 0, volume 40. No player process is begun: the tests
+/// below ask what subtitle reload/step/relaunch decides, not what a player draws.
 fn a_pin_playing(film: &Path, content: ScreenRegion) -> PinnedPreview {
     let mut pin = overlay_pin(content, PinChrome::always());
     pin.path = film.to_path_buf();
@@ -34,14 +35,12 @@ fn a_pin_playing(film: &Path, content: ScreenRegion) -> PinnedPreview {
     pin
 }
 
-/// A pin showing the film whose subtitles have just been copied: **mpv is simply handed the file** and
-/// draws it without the player, its window or its picture moving, and **FFmpeg's player is begun for
-/// nothing at all** — the copy is preloaded for the next relaunch, which draws it out of the film's own
-/// geometry (see `reload_pinned_subtitles` and `preload_the_subtitles_for_the_next_relaunch`).
-///
-/// This is the pin-only answer the user asked for: a pinned window has its film on screen already, and
-/// a copy landing in the background must not swap the picture for it; a hover is deliberately never
-/// begun again for one.
+/// Late subtitle copy for a pinned film (`pin_playback.rs::reload_pinned_subtitles`), both routes:
+/// mpv receives `sub-add <copy> "select"` over its pipe in place (same pid, no relaunch); the
+/// FFmpeg route cannot be told and only marks the copy pending for the next relaunch
+/// (`preload_the_subtitles_for_the_next_relaunch`), whose `-vf` chain names the cached copy
+/// (`video_launch::subtitle_filter`). No player is begun for a copy; a hover is never relaunched
+/// for one (the next hover draws the copy).
 #[test]
 fn a_pin_hands_its_late_copied_subtitles_to_mpv_and_preloads_them_for_ffplays_next_relaunch() {
     let _room = the_room_to_itself();
@@ -56,8 +55,8 @@ fn a_pin_hands_its_late_copied_subtitles_to_mpv_and_preloads_them_for_ffplays_ne
     stand_pin(Some(a_pin_playing(&film, (100, 80, 420, 320))));
     clear_restart_count();
 
-    // **mpv draws it from the file it is handed**: the player this app holds is the one it was, and
-    // nothing is begun again for the copy.
+    // mpv route: the copy is handed to the running player (pid 101) over its pipe; nothing is
+    // begun again, so restart count stays 0 and `VIDEO_PID` is unchanged.
     stand_mpv_in(Some(true));
     stand_ffplay_in(Some(false));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
@@ -98,8 +97,8 @@ fn a_pin_hands_its_late_copied_subtitles_to_mpv_and_preloads_them_for_ffplays_ne
         "and the run says the copy cost no restart"
     );
 
-    // **FFmpeg's player can be told nothing, so the copy waits for the next relaunch** — and the
-    // picture on screen is not changed hands, nor the film decoded a second time, for it.
+    // FFmpeg route: the player can be told nothing, so the copy is only preloaded for the next
+    // relaunch — no restart, no restart reason, no decode now.
     clear_restart_count();
     mpv_ipc::forget_pipe(101);
     stand_mpv_in(Some(false));
@@ -129,9 +128,8 @@ fn a_pin_hands_its_late_copied_subtitles_to_mpv_and_preloads_them_for_ffplays_ne
         pin_trace::noted_lines()
     );
 
-    // The relaunch the user asks for next is where it is activated: the launch's own `-vf` chain names
-    // the copy the film's geometry holds, and one line says it is carrying it (see
-    // `preload_the_subtitles_for_the_next_relaunch`).
+    // Next relaunch activates it: the launch's `-vf` chain names the cached copy
+    // (`video_launch::subtitle_filter`) and `take_the_pending_subtitles` writes the carry trace.
     pin_trace::clear_noted();
     restart_pinned_player(&film, (100, 80, 420, 320), 30.0, false, RestartReason::Seek);
     let launched = take_last_spawned_command().expect("a player begun for the seek");
@@ -150,16 +148,15 @@ fn a_pin_hands_its_late_copied_subtitles_to_mpv_and_preloads_them_for_ffplays_ne
         pin_trace::noted_lines()
     );
 
-    // The same answer about another film is not this pin's to act on: a copy landing for a file
-    // the pin is not showing is a file the pin has nothing to preload for.
+    // Another film's copy is dropped at the pinned-path check: nothing to preload for, no restart.
     assert!(
         !reload_pinned_subtitles(&PathBuf::from("pin-subtitle-reload-other.mkv")),
         "an answer about another film is dropped"
     );
     assert_eq!(restart_count(), 1, "and nothing is begun for it");
 
-    // A video the engine draws is not this app's to reload: no extraction runs for one, and the
-    // engine shows no subtitles at all for a copy to reach.
+    // `MediaType::NativeVideo` fails the `MediaType::Video` guard: the media engine has no
+    // subtitle path, so nothing is reloaded or begun.
     let mut engine_video = create_loading_media(320, 240);
     engine_video.media_type = MediaType::NativeVideo;
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
@@ -171,7 +168,7 @@ fn a_pin_hands_its_late_copied_subtitles_to_mpv_and_preloads_them_for_ffplays_ne
     );
     assert_eq!(restart_count(), 1, "and it begins nothing either");
 
-    // And a pin with no file up is no window to reload.
+    // No standing pin (`pinned_playback_state` -> None) is refused too.
     stand_pin(None);
     assert!(
         !reload_pinned_subtitles(&film),
@@ -192,9 +189,10 @@ fn a_pin_hands_its_late_copied_subtitles_to_mpv_and_preloads_them_for_ffplays_ne
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A geometry answer for `film` carrying a ready copy, as the probe would have left it once the
-/// extraction finished — and a real file for it, because a copy is only handed to a player that has one
-/// to open. Answers the folder the test removes (see `video_copy_ready` and `video_subtitle_copy`).
+/// Cache a `ProbedGeometry::Measured` for `film` with a derived subtitle copy at track 0, plus a
+/// real `sub0.ass` file in a temp folder (returned for the test to remove). `video_copy_ready`
+/// answers true (switch on, derived is `Some`); `video_subtitle_copy` only returns an existing
+/// file (`dimensions.rs`).
 fn a_copied_track(film: &Path, name: &Path) -> PathBuf {
     let folder = std::env::temp_dir().join(format!(
         "preview-subtitle-copy-{}",
@@ -231,8 +229,9 @@ fn a_copied_track(film: &Path, name: &Path) -> PathBuf {
     folder
 }
 
-/// A geometry answer for `film` carrying `count` subtitle streams and nothing else, as the probe
-/// would have left it: what `video_subtitles` reads the pin's next track out of.
+/// Cache a `ProbedGeometry::Measured` for `film` with `subtitles: SubtitleStreams { count, first:
+/// 0 }` and no derived copies: the answer `video_subtitles` reads for `step_pinned_subtitle`'s
+/// `next_subtitle`.
 fn stand_subtitle_streams(film: &Path, count: usize) {
     video_geometry_cache().insert(
         VideoGeometryKey {
@@ -256,12 +255,13 @@ fn stand_subtitle_streams(film: &Path, count: usize) {
     );
 }
 
-/// The `T` key steps a film's tracks both ways there are: FFmpeg's player is told a track by being
-/// begun again with one, and mpv is told `cycle sub` down the pipe it listens on (see
-/// `step_pinned_subtitle` and `mpv_ipc`).
+/// `T` (`PinCommand::NextSubtitle` -> `step_pinned_subtitle`) on both routes: FFmpeg steps by
+/// relaunching with the next track (`next_subtitle`, `PinTransport::subtitle` written before the
+/// relaunch); mpv receives `{"command":["cycle","sub"],"async":true}` over its pipe
+/// (`mpv_ipc::cycle_subtitles`) with no relaunch and no app-side index write.
 ///
-/// Both routes are stood in rather than read off the machine: with mpv installed the default
-/// engine would pick it, and each half of this is the answer one route gives.
+/// Both routes are stood in (installed-player and engine-choice slots), never read from the
+/// machine (`stand_mpv_in`, `stand_ffplay_in`, `stand_video_engine_in`).
 #[test]
 fn a_pinned_film_steps_its_subtitles_by_a_relaunch_on_ffplay_and_by_a_command_on_mpv() {
     let _room = the_room_to_itself();
@@ -276,9 +276,8 @@ fn a_pinned_film_steps_its_subtitles_by_a_relaunch_on_ffplay_and_by_a_command_on
     stand_pin(Some(a_pin_playing(&film, (100, 80, 420, 320))));
     clear_restart_count();
 
-    // FFmpeg's player is told a track by being begun again with one, so the key is a relaunch.
-    // mpv is stood out first, because with mpv installed the default engine would pick it and the
-    // key would answer the mpv route before this test asked about the FFmpeg one (see `stand_mpv_in`).
+    // FFmpeg route: stepping begins the player again with the next track (restart count 1) and
+    // writes the chosen index. mpv is stood out so only the FFmpeg arm can answer.
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
@@ -294,15 +293,15 @@ fn a_pinned_film_steps_its_subtitles_by_a_relaunch_on_ffplay_and_by_a_command_on
         "and the choice is written down, as it is for every relaunch this one survives"
     );
 
-    // mpv draws its own tracks and reports nothing back, so there is no number here to write
-    // down: the step is `cycle sub` down the pipe the player listens on, and nothing is begun.
+    // mpv route: mpv owns its track list and reports no index back; the step is `cycle sub` down
+    // the pipe, nothing begun, and `PinTransport::subtitle` keeps the value the FFmpeg half set.
     clear_restart_count();
     mpv_ipc::clear_noted();
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
-    // The FFmpeg half above began a player, which wrote its own pid down: this half is about the
-    // player this app was holding before that.
+    // Restore pid 101 and its pipe: the FFmpeg half's noted relaunch overwrote `VIDEO_PID` and
+    // forgot the old pipe (`relaunch_pinned_player`).
     VIDEO_PID.store(101, Ordering::SeqCst);
     mpv_ipc::remember_pipe(101, "test-pipe", false);
     step_pinned_subtitle();
@@ -336,21 +335,18 @@ fn a_pinned_film_steps_its_subtitles_by_a_relaunch_on_ffplay_and_by_a_command_on
     clear_restart_count();
 }
 
-/// A pin taken up on a player that was begun before the copy existed is corrected here, where
-/// the copy is ready by the time the pin is made — the corner the ready-message cannot reach
-/// because it has already been and gone (see `reload_adopted_subtitles`).
-///
-/// **mpv is handed the copy and FFmpeg's player is given the copy to carry**, and the difference is the
-/// whole of what a player that can be spoken to is worth here: the same corner costs a film mpv plays
-/// nothing, and the one it draws is not begun again for a subtitle either (see
-/// `preload_the_subtitles_for_the_next_relaunch`).
+/// Adopted hover player that predates its film's ready subtitle copy (`pin_playback.rs::
+/// reload_adopted_subtitles`, called after take-up): `VideoSubtitlesReady` already fired while no
+/// pin stood, so this is the only correction point. mpv gets the copy over the pipe in place
+/// (`add_the_subtitles_to_the_player`); a non-mpv player is checked with `player_draws_subtitles`
+/// (already drawing -> refused) and otherwise preloads the copy for its next relaunch without
+/// restarting.
 #[test]
 fn an_adopted_pin_is_handed_the_copy_it_predates_without_a_relaunch() {
     let _room = the_room_to_itself();
 
-    // The switch on: this is the take-up's answer with the setting a film's
-    // subtitles are wanted for, which is the answer it has always given (see
-    // `VideoSubtitlesSetting`).
+    // Subtitles switch on for the test (`VideoSubtitlesSetting::stood_at(true)`): sets
+    // `config.video_subtitles` and holds `SUBTITLE_SWITCH_TESTS` until drop.
     let _setting = VideoSubtitlesSetting::stood_at(true);
     let previous_pid = VIDEO_PID.swap(101, Ordering::SeqCst);
     let previous_pin = take_pin_for_a_test();
@@ -360,14 +356,13 @@ fn an_adopted_pin_is_handed_the_copy_it_predates_without_a_relaunch() {
     let folder = a_copied_track(&film, &PathBuf::from("sub0.ass"));
     stand_pin(Some(a_pin_playing(&film, (100, 80, 420, 320))));
 
-    // The hover this pin was taken up on was begun while the copy was still coming — the state
-    // every launch writes down (see `note_player_subtitles`) — so the adopted player is drawing
-    // no subtitles and there is a ready copy to hand it.
+    // The adopted player is recorded as drawing no subtitles (`note_player_subtitles`, the
+    // ffplay launch record when no subtitle filter was named). The copy is already cached/on disk.
     note_player_subtitles(&film, false);
     clear_restart_count();
 
-    // **mpv is handed the file**: the player adopted by the take-up is left running, which is the
-    // second decode the take-up exists to avoid.
+    // mpv route: the adopted player (pid 101) is left running and handed `sub-add ... "select"`
+    // over its pipe — the second decode a relaunch would cost is avoided.
     stand_mpv_in(Some(true));
     stand_ffplay_in(Some(false));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
@@ -384,8 +379,8 @@ fn an_adopted_pin_is_handed_the_copy_it_predates_without_a_relaunch() {
         "the copy is the one command the adopted player is sent"
     );
 
-    // **FFmpeg's player is begun for nothing at all**: the copy is preloaded, and the relaunch the user
-    // asks for next is what draws it (see `preload_the_subtitles_for_the_next_relaunch`).
+    // FFmpeg route: copy preloaded for the next relaunch only; no restart (restart count 0) and
+    // the preload trace line is written.
     clear_restart_count();
     mpv_ipc::forget_pipe(101);
     stand_mpv_in(Some(false));
@@ -408,8 +403,8 @@ fn an_adopted_pin_is_handed_the_copy_it_predates_without_a_relaunch() {
         pin_trace::noted_lines()
     );
 
-    // A player begun with its subtitles — the copies themselves, a sidecar, or the film's own
-    // track — is left alone: there is nothing on screen to correct.
+    // Recorded as drawing subtitles (`note_player_subtitles(&film, true)`): the non-mpv route
+    // refuses (nothing on screen to correct, nothing to preload).
     note_player_subtitles(&film, true);
     assert!(
         !reload_adopted_subtitles(&film),
@@ -417,8 +412,8 @@ fn an_adopted_pin_is_handed_the_copy_it_predates_without_a_relaunch() {
     );
     assert_eq!(restart_count(), 0, "and nothing is begun for one");
 
-    // And a film with no copy ready is not this either, whatever its player drew: what is
-    // missing is the thing there would be something to reload for.
+    // No copy in the geometry cache for `other`: `video_copy_ready` fails first, whatever the
+    // player draws (`note_player_subtitles(&other, false)`).
     let other = PathBuf::from("pin-subtitle-reload-adopted-none.mkv");
     stand_pin(Some(a_pin_playing(&other, (100, 80, 420, 320))));
     note_player_subtitles(&other, false);
@@ -428,14 +423,14 @@ fn an_adopted_pin_is_handed_the_copy_it_predates_without_a_relaunch() {
     );
     assert_eq!(restart_count(), 0, "and nothing is begun");
 
-    // **A hosted hover's moved player is not begun again either**: it was moved into the pin rather
-    // than launched there, and the copy rides the next relaunch the user asks for.
+    // A hosted hover player moved into the pin (ffplay route, not drawing subtitles): still no
+    // relaunch — preload only, same answer as the plain FFmpeg route above.
     stand_pin(Some(a_pin_playing(&film, (100, 80, 420, 320))));
     let host = unsafe { hover_film_host::take_up_the_hover_film_host((100, 80, 420, 320)) }
         .expect("a host standing in for the moved hover");
-    // The take-up places the host on the desktop, and a host an earlier test left on screen is a black
-    // rectangle of the app's over it: it is composited as nothing for the whole of this test (see
-    // `keep_a_window_of_the_suite_unseen`).
+    // `take_up_the_hover_film_host` reuses or creates the hover host (created hidden off-display)
+    // and places it at the box; `keep_a_window_of_the_suite_unseen` layers it at alpha 0 so no
+    // visible host rectangle reaches the desktop for the test.
     unsafe { keep_a_window_of_the_suite_unseen(host) };
     hover_film_host::note_hover_film_host_player(101, &film);
     note_player_subtitles(&film, false);

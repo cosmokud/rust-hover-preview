@@ -1,22 +1,16 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-// The loop for the ffplay jigsaw: one pick from a portrait film to a
-// landscape one, driven through the real swap while the real ffplay plays
-// both, screenshotting what is on screen at every step.
+// Env-gated repro loop for the ffplay portrait->landscape pick (native-engine sibling:
+// `src/ui/preview_window/tests/pin_swap_ffplay_native.rs`): drives the real swap between two
+// real ffplay players and screenshots the desktop every tick, to see the tiled/scrambled
+// picture the fast case leaves where the two shapes disagree.
 //
-// What it is for is seeing the scramble the fast case leaves — a single
-// window whose picture is in tiles, only where the two shapes disagree, gone
-// by the time the new film is playing — rather than reasoning about which
-// window it could be. The log beside the pictures is the boxes every window
-// standing in the switch has, read off the desktop: the pin's, the outgoing
-// player's while its kill goes through, and the incoming one's from the
-// moment the monitor names it.
-//
-// Env-gated like the native repro beside it: `RHP_REPRO_JIGSAW` names a
-// folder holding `portrait.mp4` (a portrait film) and `landscape.mp4` (a
-// landscape one). Without it the test reports what to set and returns. Make
-// the pair with straight FFmpeg:
+// Stderr log (`jigsaw ...`): `hold_out`, `VIDEO_PID`/`VIDEO_HWND`, and every visible top-level
+// window of player A (outgoing) and B (incoming) read off the desktop (`EnumWindows`), largest
+// first. Shots: `std::env::temp_dir()/jigsaw/jigsaw_<tag>.bmp` (`shoot`). `RHP_REPRO_JIGSAW`
+// names a folder holding `portrait.mp4` and `landscape.mp4`; without it the test prints what to
+// set and returns. Build the pair with straight FFmpeg:
 //
 //   ffmpeg -f lavfi -i testsrc2=size=240x320:rate=30:duration=4 -pix_fmt yuv420p portrait.mp4
 //   ffmpeg -f lavfi -i testsrc2=size=640x360:rate=30:duration=4 -pix_fmt yuv420p landscape.mp4
@@ -27,18 +21,17 @@ fn jigsaw_files() -> Option<(PathBuf, PathBuf)> {
     (portrait.is_file() && landscape.is_file()).then_some((portrait, landscape))
 }
 
-/// The film boxes the switch is driven with: the portrait film standing where
-/// a layout would put it, the landscape one at the same anchor — the way two
-/// picks out of one listing land — so the two shapes overlap the way they do
-/// on the desktop rather than side by side.
+/// Film boxes `(left, top, right, bottom)` in screen pixels, both anchored at `(100, 80)` the way
+/// two picks out of one listing land: portrait 360x480, landscape 960x540, so the two overlap.
 const PORTRAIT_BOX: (i32, i32, i32, i32) = (100, 80, 460, 560);
 const LANDSCAPE_BOX: (i32, i32, i32, i32) = (100, 80, 1060, 620);
 
-/// What the screenshots cover: both boxes with a margin for whatever stands
-/// outside them.
+/// Screenshot crop `(x, y, width, height)` in screen pixels: both boxes with 40 px margin on the
+/// left/top and 60 px on the right/bottom (x 60..1120, y 40..680).
 const SHOT: (i32, i32, i32, i32) = (60, 40, 1060, 640);
 
-/// A visible top-level window of `pid`, hwnd and box, read off the desktop.
+/// One visible unowned top-level window found on the desktop: its `hwnd` as `isize` and its
+/// `(left, top, right, bottom)` rect.
 struct SeenWindow {
     hwnd: isize,
     rect: (i32, i32, i32, i32),
@@ -49,8 +42,9 @@ struct Collect {
     found: Vec<SeenWindow>,
 }
 
-/// The `EnumWindows` callback the log reads the desktop with: every visible
-/// top-level window the pid owns, largest first.
+/// `EnumWindows` callback for `visible_windows_for_pid`: pushes every visible, unowned, non-empty
+/// top-level window owned by `collect.pid`; never stops the walk (`BOOL(1)`). Sorting is the
+/// caller's (`visible_windows_for_pid`, largest area first).
 unsafe extern "system" fn collect_windows(
     hwnd: HWND,
     lparam: LPARAM,
@@ -84,6 +78,7 @@ unsafe extern "system" fn collect_windows(
     BOOL(1)
 }
 
+/// Visible unowned top-level windows of `pid` (`0` -> empty), largest area first.
 fn visible_windows_for_pid(pid: u32) -> Vec<SeenWindow> {
     if pid == 0 {
         return Vec::new();
@@ -104,6 +99,9 @@ fn visible_windows_for_pid(pid: u32) -> Vec<SeenWindow> {
     collect.found
 }
 
+/// Print one `jigsaw <tag>` line: `hold_out`, published `VIDEO_PID`/`VIDEO_HWND`, and every visible
+/// window of `pid_a` (A) and the published pid (B) with rects; a non-zero pid with no window prints
+/// `[no visible window]`.
 fn log_switch(tag: &str, pid_a: u32, hold_out: bool) {
     let pid_b = VIDEO_PID.load(Ordering::SeqCst);
     let hwnd = VIDEO_HWND.load(Ordering::SeqCst);
@@ -121,9 +119,10 @@ fn log_switch(tag: &str, pid_a: u32, hold_out: bool) {
     eprintln!("{line}");
 }
 
-/// A screenshot of the switch, written beside the log so the boxes above can
-/// be seen rather than imagined. BMP, bottom-up, the one encoding that needs
-/// no crate: the desktop straight off the screen DC.
+/// Write a 32-bit BMP screenshot of `SHOT` to `std::env::temp_dir()/jigsaw/jigsaw_<tag>.bmp`
+/// and print its path; reads the desktop straight off the screen DC with GDI `BitBlt`/`GetDIBits`
+/// (no crate). File header height is positive (bottom-up BMP); the DIB is requested top-down
+/// (`biHeight = -height`) and the row copy reverses it to bottom-up BGRX (X = unused alpha byte).
 fn shoot(tag: &str) {
     let (x, y, width, height) = SHOT;
     let path = std::env::temp_dir()
@@ -177,8 +176,8 @@ fn shoot(tag: &str) {
             eprintln!("jigsaw shot {tag}: the desktop would not be read");
             return;
         }
-        // Bottom-up rows, BGRX order: the bytes GDI hands back are what a
-        // viewer wants with the rows flipped.
+        // GDI hands back top-down rows (`biHeight = -height`); write them reversed so the BMP's
+        // positive height and bottom-up row order match, BGRX as returned (alpha byte unused).
         let stride = (width as usize) * 4;
         let mut file = vec![0u8; 54 + bits.len()];
         file[0] = b'B';
@@ -204,10 +203,10 @@ fn shoot(tag: &str) {
     }
 }
 
-/// The monitor's own role, played on cue rather than on its thread: find the
-/// player's window by its id and style it the way the pass that found it
-/// would, so `VIDEO_HWND` names what the app would have named and the window
-/// stands in the order the app would have put it in.
+/// Play the no-activate monitor's pass by hand (`ffplay_window.rs::try_apply_noactivate_style`):
+/// test builds keep no monitor thread (`ensure_noactivate_monitor` returns immediately), so a
+/// test must call this to style the player's window, return its foreground, publish `VIDEO_HWND`
+/// and place it in the pin's order (`apply_noactivate_to_hwnd`).
 fn monitor_pass(pid: u32) {
     if pid == 0 {
         return;
@@ -217,6 +216,8 @@ fn monitor_pass(pid: u32) {
     }
 }
 
+/// Poll `visible_windows_for_pid(pid)` every 50 ms until a window appears or `deadline` passes;
+/// logs `jigsaw: NO window ...` on timeout and returns whether the window came up.
 fn wait_for_player_window(pid: u32, what: &str, deadline: Duration) -> bool {
     let started = Instant::now();
     while started.elapsed() < deadline {
@@ -232,6 +233,9 @@ fn wait_for_player_window(pid: u32, what: &str, deadline: Duration) -> bool {
     false
 }
 
+/// Env-gated portrait->landscape ffplay pick: real `swap_pinned_media`/`settle_pin_swap` ticks with
+/// desktop logs and screenshots under `std::env::temp_dir()/jigsaw/`; returns early without
+/// `RHP_REPRO_JIGSAW`.
 #[test]
 fn a_portrait_to_landscape_pick_on_ffplay() {
     let Some((portrait, landscape)) = jigsaw_files() else {
@@ -249,14 +253,14 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
     stand_ffplay_in(Some(true));
     stand_mpv_in(Some(false));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
-    // Real players, really spawned: the noting every other test runs on begins
-    // nothing, and a loop watching windows come and go cannot run on noted ones.
+    // `spawn_real_player(true)`: test builds otherwise only note the launch command
+    // (`video_playback.rs::spawn_player`); this loop needs real ffplay processes and windows.
     spawn_real_player(true);
 
     let mut failure: Option<String> = None;
 
-    // The probe the launch reads its box and its crop out of, the way a
-    // hover's pass primes it before any pick exists.
+    // Prime the geometry cache for both films (`probe_video_geometry`): the player launches and
+    // host placement read box/crop/subtitle facts off the cached `ProbedGeometry`.
     match probe_video_geometry(&portrait) {
         ProbedGeometry::Measured(g) => {
             eprintln!("jigsaw: portrait probe measured {}x{}", g.width, g.height)
@@ -270,9 +274,9 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
         ProbedGeometry::Unmeasurable => eprintln!("jigsaw: landscape probe UNMEASURABLE"),
     }
 
-    // The pin standing on the portrait film, and the portrait film playing
-    // in it: the player begun the way the take-up begins one, at the box the
-    // layout put the film in, silent the way a test is.
+    // Overlay pin on the portrait film (no film host registered, `PIN_IS_ITS_OWN_WINDOW` default),
+    // and the film's player launched directly with `start_video_playback` at `PORTRAIT_BOX`
+    // (start 0.0, no hold, volume 0, no subtitle, kind `None`).
     let (ax, ay, ar, ab) = PORTRAIT_BOX;
     stand_pin(Some(overlay_pin((ax, ay, ar, ab), PinChrome::always())));
     let mut standing = create_loading_media(360, 480);
@@ -306,17 +310,18 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
             failure = Some("the portrait player never put a window up".to_string());
         } else {
             monitor_pass(pid_a);
-            // The first frame takes a decode: what the shot shows before it
-            // is the window ffplay opens, and after it the film.
+            // 800 ms for the first frame decode: the shot catches ffplay's bare window before it
+            // and the film after.
             std::thread::sleep(Duration::from_millis(800));
             log_switch("a_playing", pid_a, false);
             shoot("a_playing");
         }
     }
 
-    // The pick: the landscape file through the real swap — the cover over
-    // the outgoing frame, the take-down, the kill, the launch, and the
-    // hold for the incoming window.
+    // The pick: `swap_pinned_media` on the landscape file at `LANDSCAPE_BOX` (ffplay route stood
+    // in; no film host registered). Current `swap_pinned_media` returns `Holding` only when
+    // `pin_film_host::the_picture_stands_to_keep()` (a film host is standing); with none it takes
+    // the take-down + launch road and returns `Ready`, which this test records as a failure.
     if failure.is_none() {
         let (bx, by, br, bb) = LANDSCAPE_BOX;
         let mut media = create_loading_media((br - bx) as u32, (bb - by) as u32);
@@ -352,9 +357,10 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
         log_switch("after_pick", pid_a, true);
         shoot("after_pick");
 
-        // The ticks the switch lives through: the monitor's pass and the
-        // hold's, with the desktop read after every one — until the file is
-        // installed or the switch runs out of reasons to go on.
+        // Tick loop (50 ms, 8 s cap): `monitor_pass` on the published pid,
+        // `ensure_pinned_sibling_box(LANDSCAPE_BOX)` once installed, `settle_pin_swap`, then log +
+        // shot each pass; stops after 5 post-install ticks or on `Refused`. `load` stays `None`, so
+        // only the hold can settle.
         let mut load = None;
         let settled = Instant::now();
         let mut shot = 0;
@@ -362,9 +368,9 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
         let mut after_install = 0;
         while settled.elapsed() < Duration::from_secs(8) {
             monitor_pass(VIDEO_PID.load(Ordering::SeqCst));
-            // The tick's own place for a film whose band has moved: the handover tick puts
-            // the window at the box the pin stood at, and this is what carries it to the
-            // file's own on the ticks after (see `ensure_pinned_sibling_box`).
+            // Once installed, place the sibling window at `LANDSCAPE_BOX` each tick
+            // (`pin_lifecycle.rs::ensure_pinned_sibling_box`): a hosted player moves the film host,
+            // an unhosted one moves the ffplay window (`ensure_video_window_topmost`).
             if installed {
                 ensure_pinned_sibling_box(LANDSCAPE_BOX);
             }
@@ -386,9 +392,9 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
             shoot(&format!("settle_{shot:02}"));
             if installed {
                 after_install += 1;
-                // The install the tick performs before the park is settled: the pin takes up
-                // the incoming file's box, so the handover below puts the window where the
-                // file stands rather than where the film it replaces stood.
+                // Mimic the install's pin-state write: the test drives `swap_pinned_media`
+                // directly, so the loop's own write of the answer's box never ran; set
+                // `pin.content = LANDSCAPE_BOX` on the first installed tick.
                 if after_install == 1 {
                     if let Some(mut pinned) = pin_state() {
                         if let Some(pin) = pinned.pin_mut() {
@@ -411,9 +417,9 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
         }
     }
 
-    // Whatever is still standing is ended the way the sweep ends it, by id
-    // and under the name it was begun with — and the globals go back to
-    // what the next test walked into.
+    // Teardown: terminate any live A/B player (`is_player_pid_alive` then `terminate_player_pid`,
+    // image-checked against `video_process_image_for`), clear the pending pinned relaunch, restore
+    // globals, media and stand-ins, then assert no failure.
     for pid in [pid_a, pid_b] {
         if pid != 0 && is_player_pid_alive(pid) {
             terminate_player_pid(pid);

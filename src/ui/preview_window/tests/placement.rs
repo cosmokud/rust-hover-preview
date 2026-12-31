@@ -1,7 +1,7 @@
 use super::*;
 
-/// A display to the right of `bounds()`, so the two can be told apart by the answer
-/// rather than by their position.
+/// Second work area `1000..2000` x `0..800`, disjoint from `bounds()` (`0..1000`), so a clamp
+/// answer names which display it used.
 fn the_second_display() -> ScreenBounds {
     ScreenBounds {
         left: 1000,
@@ -11,27 +11,25 @@ fn the_second_display() -> ScreenBounds {
     }
 }
 
-/// How much of a pinned window is left on the display it is kept on, in the pixels of a
-/// 100% display: a caption's worth, which is the band the buttons that close the pin are
-/// drawn in (see `PIN_KEEP_ON_SCREEN_PIXELS`).
+/// Keep distance `clamp_pinned_box` leaves on a 96 DPI display:
+/// `logical_px(TEST_DPI, PIN_KEEP_ON_SCREEN_PIXELS).max(8)` = 64 px (more than the 30 px caption
+/// band, so the caption buttons stay reachable). `pin_geometry.rs::PIN_KEEP_ON_SCREEN_PIXELS`.
 fn a_captions_worth() -> i32 {
     logical_px(TEST_DPI, PIN_KEEP_ON_SCREEN_PIXELS).max(8)
 }
 
-/// A locked window, a caption's worth of it left on the display.
-///
-/// The two failures this states are the ones the clamp exists for: a window dragged past
-/// an edge keeps a caption on screen, so its buttons can still be pressed, and one
-/// dragged wholly off is put back. Both were unreachable to a test, because the clamp
-/// worked the display out for itself — the reader is `displays`, which is what this
-/// passes in (see `clamp_pinned_box`).
+/// CONTRACT (`layout.rs::clamp_pinned_box`): at least `keep = logical_px(dpi,
+/// PIN_KEEP_ON_SCREEN_PIXELS).max(8)` px (capped at the box's own width/height) of the box stays
+/// inside the work area of the display its middle resolves to (`displays.rs::display_at`), and
+/// only the position moves — width/height are preserved. Tested by injecting displays through
+/// `RecordedDisplays` (`&dyn Displays`); `bounds()` is 0..1000 x 0..800 at `TEST_DPI` 96.
 #[test]
 fn a_locked_window_keeps_a_caption_on_the_display_it_is_kept_on() {
     let desk = RecordedDisplays::one_display(bounds(), TEST_DPI);
     let keep = a_captions_worth();
 
-    // Past the right edge: the caption's worth comes back, and the window keeps the size
-    // the hand pulled it to rather than being squeezed into the room that is left.
+    // Past the right edge: left is pulled to bounds.right - keep (936); the 400x400 size is
+    // unchanged (position only, never squeezed into the remaining room).
     let dragged_right = clamp_pinned_box((1000, 300, 1400, 700), TEST_DPI, &desk);
     assert_eq!(
         dragged_right.0,
@@ -47,7 +45,7 @@ fn a_locked_window_keeps_a_caption_on_the_display_it_is_kept_on() {
         "and it is moved, not resized: the size a hand pulled it to is the size it keeps"
     );
 
-    // Wholly off the right, and it is put back rather than kept as a caption on nothing.
+    // Wholly off the right: middle (1800, 500) resolves to the only display -> left = 1000 - 64.
     let dragged_away = clamp_pinned_box((1600, 300, 2000, 700), TEST_DPI, &desk);
     assert_eq!(
         dragged_away.0,
@@ -63,8 +61,7 @@ fn a_locked_window_keeps_a_caption_on_the_display_it_is_kept_on() {
         "at the size it was dragged to, which is what the pin's own bound is later read from"
     );
 
-    // And the same at each of the other three edges, because a caption is on whichever side
-    // the window was carried to and the four are four arms of the same decision.
+    // Bottom edge: top = bounds.bottom - keep (736), same rule as the right edge.
     let past_bottom = clamp_pinned_box((300, 780, 700, 1180), TEST_DPI, &desk);
     assert_eq!(
         past_bottom.1,
@@ -72,9 +69,8 @@ fn a_locked_window_keeps_a_caption_on_the_display_it_is_kept_on() {
         "and at the bottom, from the other direction"
     );
 
-    // The top edge is the same rule as the other three: the window may be carried past the
-    // top border, leaving a caption's worth of its bottom on the display so it can be dragged
-    // back rather than stopping at the border.
+    // Top edge, `allow_past_top = true`: the box may sit above the work area, and
+    // top >= bounds.top - height + keep leaves `keep` px of its bottom on screen.
     let past_top = clamp_pinned_box((300, -400, 700, 0), TEST_DPI, &desk);
     assert_eq!(
         past_top.1,
@@ -100,20 +96,17 @@ fn a_locked_window_keeps_a_caption_on_the_display_it_is_kept_on() {
     );
 }
 
-/// A window wholly off a display is kept on the one its middle is on, which is the one
-/// the caption is nearest — and for a box wider than the gap between two displays that is
-/// the only thing there is to go on.
-///
-/// The anchor is the box's own middle and not its left edge, and the two disagree exactly
-/// where this defect lives: a window carried from one display to the next has its left edge
-/// over the display it came from, so a clamp that asked about the left edge would put the
-/// user's window back on the monitor they dragged it off.
+/// `clamp_pinned_box_by` anchors on the box's middle (`left + width/2`, `top + height/2`) via
+/// `displays.rs::display_at` -> `Displays::nearest`, not its left edge: a box straddling two
+/// displays has its left edge over the old one and its middle over the new one, so a left-edge
+/// anchor would pull it back onto the wrong monitor. `RecordedDisplays::one_display(
+/// the_second_display())` makes the anchor observable.
 #[test]
 fn a_locked_window_is_kept_on_the_display_its_middle_is_on() {
     let desk = RecordedDisplays::one_display(the_second_display(), TEST_DPI);
 
-    // The left edge is over the first display and the middle is over the second, which is
-    // the only case where the two disagree.
+    // Left edge 900 is over the first display (not in `every`); middle (1100, 500) is over the
+    // second -> anchor 1000..2000, box unchanged.
     let straddling = clamp_pinned_box((900, 300, 1300, 700), TEST_DPI, &desk);
     assert_eq!(
         straddling,
@@ -122,8 +115,8 @@ fn a_locked_window_is_kept_on_the_display_its_middle_is_on() {
              its left edge is over"
     );
 
-    // And the point the clamp asked about is the middle, which a test can read back rather
-    // than infer from the box that came out.
+    // `RecordedDisplays::points_asked_about` shows the exact point `nearest` was asked: the box
+    // middle (500, 500).
     let fresh = RecordedDisplays::one_display(bounds(), TEST_DPI);
     clamp_pinned_box((300, 300, 700, 700), TEST_DPI, &fresh);
     assert_eq!(
@@ -133,12 +126,9 @@ fn a_locked_window_is_kept_on_the_display_its_middle_is_on() {
     );
 }
 
-/// The caption's worth is a distance under a hand, so it grows with the display it is
-/// measured on — and a window on a 200% display is kept back further than the same window
-/// on a 100% one.
-///
-/// The alternative is a caption left half the width a hand can hit, on the one display
-/// where the pixels are twice as big and the window is being read from further away.
+/// Keep distance is DPI-scaled: `logical_px(192, PIN_KEEP_ON_SCREEN_PIXELS).max(8)` = 128 px at
+/// 200% vs 64 px at 100% (`logical_px` rounds `logical * dpi / 96`), so the same drag is clamped
+/// to `bounds.right - 128`.
 #[test]
 fn the_room_a_caption_is_given_grows_with_the_display_it_is_measured_on() {
     let desk = RecordedDisplays::one_display(bounds(), 192);
@@ -151,18 +141,15 @@ fn the_room_a_caption_is_given_grows_with_the_display_it_is_measured_on() {
     );
 }
 
-/// A window kept on a display whose scale could not be read is kept on the primary one
-/// rather than on the union of them.
-///
-/// The machine this stands in for is the one a display-change arrives on, and it is the
-/// only caller of this clamp that could not previously be reached at all: the fallback was
-/// inside the function that did the Win32 call, so a test could not give it a machine that
-/// refuses (see `displays::display_at`).
+/// Fallback path `displays.rs::display_at`: when `Displays::nearest` answers `None`,
+/// `displays.primary()` is used (one display's work area, at `BASELINE_DPI`), not a union of all
+/// displays. `RecordedDisplays::no_display_to_name` stands in that machine (`nearest` -> `None`,
+/// `every` empty, `primary` -> `bounds()`).
 #[test]
 fn a_window_on_a_display_that_cannot_be_named_is_kept_on_the_primary_one() {
-    // The same drag, against a machine that can name a display and against one that cannot. The
-    // second answers the primary's right edge, which is a rectangle covering one display and
-    // not the union of them — a union would leave the window where the hand left it.
+    // Same drag on both machines: `named` resolves the middle to `the_second_display()` and
+    // leaves the box at (1000, 300, 1400, 700); `unnamed` falls back to `primary` = `bounds()` ->
+    // left = bounds.right - keep (936).
     let dragged = (1000, 300, 1400, 700);
     let named = RecordedDisplays::one_display(the_second_display(), TEST_DPI);
     let unnamed = RecordedDisplays::no_display_to_name(bounds());
@@ -181,8 +168,8 @@ fn a_window_on_a_display_that_cannot_be_named_is_kept_on_the_primary_one() {
 
 #[test]
 fn leaves_a_placement_that_is_already_clear_of_the_text() {
-    // The name is drawn to the left of the cursor's column, so the preview beside
-    // the cursor is already off it.
+    // Name (100..400) ends before the preview's left edge (420): `covers_text` false, layout
+    // returned unchanged.
     let name = (100, 300, 400, 320);
     let placement = placed(layout(420, 300, 300, 300), (300, 300), name, None, bounds());
 
@@ -191,10 +178,9 @@ fn leaves_a_placement_that_is_already_clear_of_the_text() {
 
 #[test]
 fn moves_a_preview_out_of_the_name_it_covers() {
-    // A row of a Details view: the pointer's item draws its name in a band twenty
-    // pixels tall, and the preview came out beside the cursor with its top inside
-    // that band. Down is the shortest way out, so it ends up just under the name,
-    // where its own column already was.
+    // Name band (100, 300, 400, 320) is 20 px tall; preview (120, 300, 300, 300) overlaps it.
+    // Under (anchor 340) and past-right (420) both keep 300x300; under wins on step (40 vs 300),
+    // while left/over shrink the preview. Gap = `logical_px(TEST_DPI, POINTER_STANDOFF_PIXELS)` = 20.
     let name = (100, 300, 400, 320);
     let placement = placed(layout(120, 300, 300, 300), (300, 300), name, None, bounds());
 
@@ -202,23 +188,21 @@ fn moves_a_preview_out_of_the_name_it_covers() {
     assert_eq!((placement.preview_w, placement.preview_h), (300, 300));
 }
 
-/// A column of the view — the `Name` column at `Avoid Filename Column`, the columns
-/// a row writes beside its name at `Avoid Details` — is not the text of the one item
-/// the hover is about: every row draws its text in it, so a preview stepped off the
-/// item's own row and left at the column's width covers the rows beside it, which is
-/// exactly what the setting keeps a preview off. The ways out of a column are the two
-/// to its sides, however much room the ways under and over it offer — see
-/// `AvoidRegion` and `avoiding_text`.
+/// `AvoidRegion::column` (set for `AvoidMode::FilenameColumn` at `Avoid Filename Column` and
+/// `AvoidMode::Details` at `Avoid Details` in a view that draws columns, `views.rs::
+/// HoveredItem::avoid_box`) spans the whole work area vertically: every row draws text in it, so
+/// an over/under step that keeps `pos_x` covers other rows. `avoiding_text` ranks
+/// `(clear_of_cursor, clear_of_column, area, step)`, so among cursor-clear candidates a usable
+/// side step (`pos_x` outside the column) beats over/under; a side step that would shrink below
+/// `MIN_AVOID_ROOM_PIXELS` is skipped.
 #[test]
 fn steps_a_preview_off_a_column_to_the_side_and_not_under_the_row() {
-    // The `Name` column the name above is drawn in — the same region, as the way of
-    // avoiding that keeps the whole column off measures it.
+    // The name region read as a column (`AvoidRegion::column`): same box, vertical span = whole
+    // work area.
     let column = AvoidRegion::column((100, 300, 400, 320));
 
-    // The placement the text of one item is stepped *under* the row by — see
-    // `moves_a_preview_out_of_the_name_it_covers` — is taken past the column's right
-    // edge instead: the name the preview came out over is the one of the item's own
-    // row, and the step leaves every row's name readable.
+    // Same layout as `moves_a_preview_out_of_the_name_it_covers`: item-text avoidance would step
+    // under to (120, 340); with the column, past-right (420, 300) wins on `clear_of_column`.
     let placement = placed_off(
         layout(120, 300, 300, 300),
         (300, 300),
@@ -229,9 +213,8 @@ fn steps_a_preview_off_a_column_to_the_side_and_not_under_the_row() {
     assert_eq!((placement.pos_x, placement.pos_y), (420, 300));
     assert_eq!((placement.preview_w, placement.preview_h), (300, 300));
 
-    // A preview that came out *below* the row is off the column's width as well,
-    // rather than off the row's own line: what the last row of the display draws in
-    // the column is covered by a preview the row's own step would clear.
+    // Same for a preview starting lower (500): the side step (420, 500) beats over/under because
+    // they share the column's x span and fail `clear_of_column`.
     let placement = placed_off(
         layout(120, 500, 300, 300),
         (300, 300),
@@ -242,9 +225,9 @@ fn steps_a_preview_off_a_column_to_the_side_and_not_under_the_row() {
     assert_eq!((placement.pos_x, placement.pos_y), (420, 500));
 }
 
-/// A preview beside the column is left where the position mode put it, above or
-/// below the item's own row: what a column is kept off is the column, and a preview
-/// clear of it across covers no row's text wherever it sits.
+/// A preview horizontally clear of the column (`pos_x >= column.right`) does not overlap it:
+/// `covers_text` is false and `avoiding_text` returns the input layout unchanged, whatever the
+/// vertical position (500 or 0).
 #[test]
 fn leaves_a_placement_beside_a_column_where_it_is() {
     let column = AvoidRegion::column((100, 300, 400, 320));
@@ -262,16 +245,13 @@ fn leaves_a_placement_beside_a_column_where_it_is() {
     assert_eq!((above.pos_x, above.pos_y), (420, 0));
 }
 
-/// Where the display has no room beside a column, the ways out of the item's own
-/// text are the ones left: a preview over the neighbours' names is then the lesser
-/// thing, because the item the preview describes is the one it would cover instead.
-/// The ways under and over a column are read off the row the column was measured at
-/// for exactly this — see `avoiding_text`.
+/// When neither side is usable (both `room <= 0`), `avoiding_text` falls back to over/under,
+/// anchored on the measured row's own top/bottom (`text_top - gap`, `text_bottom + gap`) even
+/// though those spans cross the column's x range; under wins on area when it keeps its size.
 #[test]
 fn steps_a_preview_under_the_row_where_the_display_leaves_no_room_beside_a_column() {
-    // A column reaching both edges of the display, so neither side of it is a way
-    // out: the room past its right edge and the room before its left one are both
-    // nothing.
+    // Column spanning (0..1000): past-right (1020) and before-left (-20) have room 0; under lands
+    // at (120, 340).
     let column = AvoidRegion::column((0, 300, 1000, 320));
     let placement = placed_off(
         layout(120, 300, 300, 300),
@@ -285,21 +265,19 @@ fn steps_a_preview_under_the_row_where_the_display_leaves_no_room_beside_a_colum
     assert_eq!((placement.preview_w, placement.preview_h), (300, 300));
 }
 
-/// A way out that would put the preview over the pointer is not one a mouse hover
-/// can use. A mouse preview is dismissed the moment the cursor touches it, so one
-/// placed over the cursor is dismissed the instant it appears — and put back the
-/// same way a moment later, for as long as the pointer sits there, which is a
-/// preview that blinks at the hand rather than one that is read. The tile figures
-/// are the case that reaches it: the pointer is on a thumbnail with the label below
-/// it, and the step that clears the label by rising over it is the thumbnail the
-/// pointer is standing on — see `avoiding_text`.
+/// Mouse previews are dismissed when the cursor touches them unless a hold region covers it
+/// (`layout.rs::Clearance::cursor` GOTCHA), so a way out containing the pointer blinks at the
+/// hand. `avoiding_text` ranks
+/// `clear_of_cursor` first: the tile fixture has the pointer on a thumbnail (500, 450) with the
+/// label (400, 600, 700, 620) below it — over-the-label (420, 280) contains the pointer, so with
+/// `cursor` set the preview takes before-the-label (80, 400) instead.
 #[test]
 fn keeps_a_placement_off_the_pointer_it_is_for() {
     let label = (400, 600, 700, 620);
     let thumbnail = (500, 450);
 
-    // With nothing said about the pointer, the shortest step that clears the label
-    // is the one over it — which lands on the thumbnail the pointer is on.
+    // No cursor given: over (420, 280) ties before-left on area (300x300) and wins on step
+    // (under shrinks to 180x180); its box (420..720, 280..580) contains the thumbnail (500, 450).
     let blind = placed(
         layout(420, 400, 300, 300),
         (300, 300),
@@ -322,8 +300,8 @@ fn keeps_a_placement_off_the_pointer_it_is_for() {
         "the step over the label is the thumbnail the pointer is on"
     );
 
-    // Held to the pointer, the same hover takes the way out that clears both: the
-    // room before the label, which the thumbnail's own column has.
+    // With cursor (500, 450): over covers the cursor; before-left (80, 400, 380, 700) is
+    // cursor-clear at 300x300 and wins, still clear of the label.
     let placement = placed(
         layout(420, 400, 300, 300),
         (300, 300),
@@ -353,9 +331,8 @@ fn keeps_a_placement_off_the_pointer_it_is_for() {
 
 #[test]
 fn takes_the_side_when_the_display_has_no_room_under_the_name() {
-    // The same placement on a display that ends below it: the preview cannot drop
-    // under the name at its own size, so it goes past the name's right edge, which
-    // the display has room for.
+    // Same layout with work-area bottom 500: under room is 160 (160x160, area 25600), over 280
+    // (280x280, 78400), past-right 580 (300x300, 90000) -> (420, 300).
     let name = (100, 300, 400, 320);
     let short = ScreenBounds {
         bottom: 500,
@@ -369,25 +346,24 @@ fn takes_the_side_when_the_display_has_no_room_under_the_name() {
 
 #[test]
 fn resizes_a_preview_too_large_to_get_off_the_name() {
-    // A preview as large as the display allows, beside a row whose name spans most
-    // of it: no way out holds the preview as it stands, so the size is what gives
-    // and the roomiest way out is taken. Under the name, that is the full width the
-    // mode allowed and the height the display leaves below the row.
+    // Media 1000x800 in a 1000x800 room, name (100, 300, 700, 320): every way out shrinks the
+    // preview; the roomiest is under (max_width 1000, max_height 800 - 340 = 460), where
+    // `scale_dimensions` at `Percent(100)` yields 575x460 at (0, 340) (pos_x keeps layout.pos_x).
     let name = (100, 300, 700, 320);
     let placement = placed(layout(0, 0, 1000, 800), (1000, 800), name, None, bounds());
 
     assert_eq!((placement.pos_x, placement.pos_y), (0, 340));
     assert_eq!((placement.preview_w, placement.preview_h), (575, 460));
-    // The name it was moved off is clear of it: the top edge is the row's bottom
-    // plus the gap the claim above was measured with.
+    // Clear of the row: top 340 >= row bottom 320 + gap 20 (`logical_px(TEST_DPI,
+    // POINTER_STANDOFF_PIXELS)`).
     assert!(placement.pos_y >= 320 + 20);
 }
 
 #[test]
 fn leaves_a_preview_alone_when_every_way_out_is_a_sliver() {
-    // A display with no room worth having on any side of the name: the placement is
-    // what the mode chose, since a preview squeezed into a sliver says less than the
-    // one left over the name.
+    // Tight 400x180 display: every way out has room < MIN_AVOID_ROOM_PIXELS (64 logical px at 96
+    // DPI: 20/20/60/60) and would shrink the 200x90 preview, so all are skipped and the input
+    // (150, 80) stands.
     let name = (40, 80, 360, 100);
     let tight = ScreenBounds {
         left: 0,
@@ -402,9 +378,8 @@ fn leaves_a_preview_alone_when_every_way_out_is_a_sliver() {
 
 #[test]
 fn keeps_the_preview_inside_the_display_it_moves_on() {
-    // Clearing the name to the right falls short of what the preview needs here, so
-    // the step under the name is taken instead — resized into the room it leaves
-    // when even that is not enough for it as it stands.
+    // Narrow display (right 900): past-right (720..900 = 180 px) shrinks the 200x300 preview to
+    // 180x270 (48600); under at (690, 340) keeps 200x300 (60000) and wins.
     let name = (100, 300, 700, 320);
     let narrow = ScreenBounds {
         right: 900,
@@ -412,15 +387,15 @@ fn keeps_the_preview_inside_the_display_it_moves_on() {
     };
     let placement = placed(layout(690, 100, 200, 300), (200, 300), name, None, narrow);
 
-    // 720 is the name's right edge plus the gap, and 720 + 200 leaves the display;
-    // 340 is its bottom plus the gap, and 340 + 300 does not.
+    // 720 = name.right 700 + gap 20, and 720 + 200 = 920 > 900; 340 = name.bottom 320 + gap 20,
+    // and 340 + 300 = 640 <= 800.
     assert_eq!((placement.pos_x, placement.pos_y), (690, 340));
 }
 
-/// The room the display has is its whole work area: the largest box anything shown on
-/// it can be drawn in, and the box an engine that has to draw a preview before the file
-/// can be measured is asked for (see `PendingLoad::room`). A work area with no room in
-/// it is a pixel rather than nothing, because a box of nothing is an engine asked to
+/// `ScreenBounds::room` (`layout.rs`) = work area `(width, height)` in physical px, each `>= 1`:
+/// the ceiling every placement's room is taken from, and the render room
+/// `load_dispatch.rs::PendingLoad::room` gives an engine that must draw before the file is
+/// measured. A zero-size work area answers `(1, 1)` because a zero box would ask an engine to
 /// write nothing.
 #[test]
 fn a_display_room_is_the_whole_of_its_work_area() {
@@ -451,9 +426,9 @@ fn a_display_room_is_the_whole_of_its_work_area() {
     );
 }
 
-/// A planned preview is inside the display it was planned for: the box it takes is
-/// within the room it was given, that room is within the room the display itself has,
-/// and the whole of it — place and size, both axes — is within that display's work area.
+/// INVARIANT for every placed `PreviewLayout`: `preview_w/h <= max_width/max_height` (the room
+/// the layout was given), `max_width/max_height <= ScreenBounds::room(bounds)`, and
+/// `(pos_x, pos_y, pos_x + preview_w, pos_y + preview_h)` lies inside `bounds`.
 fn assert_inside_the_display(layout: PreviewLayout, bounds: ScreenBounds) {
     assert!(
         layout.preview_w <= layout.max_width && layout.preview_h <= layout.max_height,
@@ -464,12 +439,10 @@ fn assert_inside_the_display(layout: PreviewLayout, bounds: ScreenBounds) {
         layout.max_height
     );
 
-    // The room a placement hands its preview is taken out of the display — the side of
-    // the pointer it goes beside, the quadrant it grows into, the room left past a name —
-    // so the display's own room bounds every one of them. That is what makes it the box
-    // to ask an engine for when the file cannot be measured before it is drawn: a picture
-    // developed into a smaller box than this could never be drawn at the size a layout
-    // asks for (see `PendingLoad::room`).
+    // Every placement's room is taken out of the display (pointer side, quadrant, room past an
+    // `Avoid` region), so `bounds.room()` bounds all of them — the box an engine gets when the
+    // file cannot be measured first (`PendingLoad::room`); a smaller box would cap a developed
+    // picture for good.
     let room = bounds.room();
     assert!(
         layout.max_width <= room.0 && layout.max_height <= room.1,
@@ -497,23 +470,22 @@ fn assert_inside_the_display(layout: PreviewLayout, bounds: ScreenBounds) {
     );
 }
 
-/// A display and the scale it is drawn at, which is one case for a placement test.
+/// `(bounds, dpi)` pair: one display at one scale for the placement matrices.
 type ScaledDisplay = (ScreenBounds, u32);
 
-/// What the placement matrices are made of.
+/// Matrix inputs: `displays` (bounds, dpi), `media` (orig width/height), `scales`.
 struct PlacementCases {
     displays: Vec<ScaledDisplay>,
     media: [(u32, u32); 7],
     scales: [PreviewScale; 4],
 }
 
-/// The displays, the display scales and the media every placement test is run
-/// over: a 1080p display, a 4K one, a 4K one that is the second display rather than
-/// the first, and a portrait one — each at 100%, 150% and 200%, because the margins
-/// a placement is written around are scaled by the display it is on and the ones
-/// that came apart at a scale are what the scaling is for — against the shapes media
-/// comes in: pages both ways up, a slide, the waiting spinner, a picture, and things
-/// far wider and far taller than any display.
+/// Displays x media x scales the placement matrices run over. Displays: 1080p work area
+/// (1920x1040), 4K (3840x2090), 4K as second display (1920..5760), portrait (1440x2500); each at
+/// `TEST_DPI` 96, 144 (150%) and 192 (200%) because margins are DPI-scaled. Media: A4 page both
+/// ways ((794, 1123), (1123, 794)), slide (1920x1080), spinner (36, 36), picture (100, 100),
+/// 8000x120 and 120x8000. Scales: `FitToScreen`, `FitToScreenReduced(50)`, `Percent(100)`,
+/// `Percent(400)`.
 fn placement_cases() -> PlacementCases {
     let geometries = [
         ScreenBounds {
@@ -556,9 +528,8 @@ fn placement_cases() -> PlacementCases {
         PreviewScale::Percent(100),
         PreviewScale::Percent(400),
     ];
-    // Every display at every scale, as one list: the margins a placement is
-    // written around are scaled by the display it is on, so a display at 150% is
-    // not the display at 100%, and the pair is what a case is.
+    // Flatten `geometries x [96, 144, 192]` dpi into `(bounds, dpi)` cases: a placement at 150%
+    // is not the same case as at 100%.
     let displays = geometries
         .iter()
         .flat_map(|bounds| [TEST_DPI, 144, 192].map(|dpi| (*bounds, dpi)))
@@ -571,13 +542,12 @@ fn placement_cases() -> PlacementCases {
     }
 }
 
-/// The one thing a hovered preview may never do: leave the display it was planned
-/// for. Every position mode, every scale, every shape of media, anchored at each
-/// corner of the display and at its middle, with a name under the pointer and with a
-/// row across the display's top to be kept off — each as the text one item draws and
-/// as a column the view draws every row in — because a preview that grows past its
-/// display takes an edge and a room that disagree to find, and the ones that
-/// disagree are not the ones anyone hovers over on purpose.
+/// INVARIANT: a mouse-hover preview never leaves the display it was planned for. Matrix: 12
+/// `(bounds, dpi)` displays x 5 cursor points (4 corners + middle) x 7 media x 4 scales x 2
+/// position modes (`follow_cursor`) x 5 `avoid` regions (none, item name, top row; each as
+/// `AvoidRegion::text` and `AvoidRegion::column`) = 16,800 `compute_mouse_layout` calls, every
+/// non-`None` layout checked by `assert_inside_the_display`. `at_the_pointer_corner` is set
+/// only for the 36x36 spinner; `bypass_placement` is always false.
 #[test]
 fn places_every_hover_inside_its_display() {
     let PlacementCases {
@@ -605,25 +575,24 @@ fn places_every_hover_inside_its_display() {
                     for (cursor_x, cursor_y) in points {
                         let regions = [
                             None,
-                            // The name of the item the pointer is on.
+                            // Item text under the pointer: name box 200x16 centred on the cursor.
                             Some(AvoidRegion::text((
                                 cursor_x - 100,
                                 cursor_y - 8,
                                 cursor_x + 100,
                                 cursor_y + 8,
                             ))),
-                            // A row's text across the whole display's top, which a
-                            // preview above the middle of the display covers.
+                            // A row across the display's top 40 px: covers a preview placed above
+                            // the middle.
                             Some(AvoidRegion::text((
                                 bounds.left,
                                 bounds.top,
                                 bounds.right,
                                 bounds.top + 40,
                             ))),
-                            // The same two regions read as columns of the view — as
-                            // `Avoid Filename Column` and `Avoid Details` measure
-                            // them — which a placement is kept off to the side (see
-                            // `AvoidRegion`).
+                            // Same two boxes as view columns (`AvoidRegion::column`;
+                            // `Avoid Filename Column` / `Avoid Details`): vertical span is the whole
+                            // work area, so placement keeps to the side.
                             Some(AvoidRegion::column((
                                 cursor_x - 100,
                                 cursor_y - 8,
@@ -645,8 +614,8 @@ fn places_every_hover_inside_its_display() {
                                 follow_cursor,
                                 bypass_placement: false,
                                 preview_scale,
-                                // Only the waiting spinner is placed at the
-                                // pointer's own corner, and only it is ever that size.
+                                // Only the 36x36 waiting spinner sets `at_the_pointer_corner`
+                                // (returns before `avoiding_text`).
                                 at_the_pointer_corner: (orig_width, orig_height) == (36, 36),
                             };
 
@@ -665,18 +634,19 @@ fn places_every_hover_inside_its_display() {
         }
     }
 
-    // A matrix that answers nothing checks nothing: nearly every combination of
-    // point, media, scale and setting has a layout to check.
+    // Guard the matrix: at least 3000 of the 16,800 combinations must produce a layout.
     assert!(
         placed >= 3000,
         "{placed} of the matrix's layouts were placed, which is too few to have checked the rest"
     );
 }
 
-/// The same promise for the preview a keyboard hover raises, which is placed from
-/// the item rather than from the pointer: a row of a list, a box item, and an item
-/// the display has scrolled half off its top and half off its bottom — the cases
-/// where the room beside an item and the item's own edges disagree.
+/// INVARIANT: same promise for keyboard hovers (`compute_keyboard_layout`, placed from the
+/// focused item, not the pointer). Items: a full-width row at mid-height, a 120x120 box item, and
+/// a full-width row 20 px past the top and another 20 px past the bottom (scrolled half off).
+/// Matrix: 12 `(bounds, dpi)` displays x 4 items x 7 media x 4 scales x 2 `follow_cursor` x 3
+/// `avoid` regions (none, name at left, whole row) x 2 `columns` = 16,128 calls; `columns` feeds
+/// `row_shaped = columns && item_width >= item_height * 4`.
 #[test]
 fn places_every_keyboard_hover_inside_its_display() {
     let PlacementCases {
@@ -688,23 +658,23 @@ fn places_every_keyboard_hover_inside_its_display() {
 
     for (bounds, dpi) in displays {
         let items = [
-            // A row of a list, drawn across the view at its middle.
+            // Full-width row at the display's vertical middle (40 px tall).
             (
                 bounds.left,
                 (bounds.top + bounds.bottom) / 2,
                 bounds.right,
                 (bounds.top + bounds.bottom) / 2 + 40,
             ),
-            // A box item, the way an icon view draws one.
+            // 120x120 box item at +100,+100 (icon-view shape; not row-shaped).
             (
                 bounds.left + 100,
                 bounds.top + 100,
                 bounds.left + 220,
                 bounds.top + 220,
             ),
-            // The first row of a scrolled list, half off the display's top.
+            // Full-width row scrolled 20 px above the top (40 px tall: half off).
             (bounds.left, bounds.top - 20, bounds.right, bounds.top + 20),
-            // And the last one, half off its bottom.
+            // Full-width row scrolled 20 px below the bottom.
             (
                 bounds.left,
                 bounds.bottom - 20,
@@ -719,22 +689,20 @@ fn places_every_keyboard_hover_inside_its_display() {
                     for follow_cursor in [true, false] {
                         let avoids = [
                             None,
-                            // The name the row is listed under, at its left end.
+                            // Drawn name box at the row's left end (item_left + 8 .. item_left + 220).
                             Some((
                                 item_left + 8,
                                 item_top + 8,
                                 item_left + 220,
                                 item_bottom - 8,
                             )),
-                            // And the row's whole width, as `Avoid Details` reads it.
+                            // Whole-row avoid box (what `Avoid Details` measures).
                             Some((item_left, item_top, item_right, item_bottom)),
                         ];
 
-                        // Read as a row of the view and as a box item, since what
-                        // the item draws beside its name decides which of the two
-                        // placements it gets and both are promises of their own:
-                        // the item is placed from the region it is kept off or
-                        // from its own edges, whichever its text says it is.
+                        // Both `columns` answers: `true` (`ItemText::columns`, text beside the
+                        // name) makes wide items row-shaped so they anchor past `avoid.right` when
+                        // it has a tail; `false` uses box/middle anchors.
                         for columns in [true, false] {
                             for avoid in avoids {
                                 let Some(layout) = compute_keyboard_layout(
@@ -763,6 +731,7 @@ fn places_every_keyboard_hover_inside_its_display() {
         }
     }
 
+    // Guard the matrix: at least 2000 of the 16,128 combinations must produce a layout.
     assert!(
         placed >= 2000,
         "{placed} of the matrix's layouts were placed, which is too few to have checked the rest"

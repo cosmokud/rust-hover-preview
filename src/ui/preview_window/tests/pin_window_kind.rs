@@ -1,16 +1,26 @@
-//! Which window a taken-up pin stands in: every kind stands in the pin's own window, and what
-//! another process draws — a film's window or the browser's page — is placed in that pin's band.
+//! Which window a taken-up pin stands in (`pin_lifecycle.rs::pin_should_stand_in_its_own_window`):
+//! every concrete kind is the pin's own window except `MediaType::Video`, which reads the live
+//! `video_hw.rs::video_route` (`Mpv`/`Ffplay` -> own window; a `MediaEngine` film is
+//! `NativeVideo`); placeholder kinds (`Loading`, `Unplayable`, `None`) ask the file's route
+//! (`a_pin_of_this_file_stands_in_its_own_window`: `DrawnBy::MediaEngine` -> true only for
+//! `MediaEngine | Mpv | Ffplay`, `NoPreview` -> false; every other `DrawnBy` -> true).
+//!
+//! CONTRACT: a hosted film draws in a `WS_POPUP` window of this app's under the pin's own window
+//! (`pin_film_host.rs`, shown through a DWM thumbnail of the player's own window); an engine page
+//! (`EngineSvg`, `EngineFont`) is a top-level WebView2 window of this app's placed in the pin's
+//! band (`place_pinned_siblings`). Both keep the pin's own window as the listable frame.
 
 use super::*;
 
-/// Every kind stands in the pin's own window — the browser's two included, whose page is a window
-/// of this app's placed at the pin's content box rather than a picture the preview window is
-/// blended around (see `place_pinned_siblings`). Only a film's route decides otherwise, because a
-/// film a player of its own draws is a window of the desktop's standing under the band.
+/// Every concrete non-`Video` kind is the pin's own window, `EngineSvg` (SVG and engine-drawn
+/// HTML) and `EngineFont` included: their page is a WebView2 top-level window of this app's
+/// placed in the pin's band, while the pin's own window is the frame around it
+/// (`place_pinned_siblings`, `pin_lifecycle.rs::pin_should_stand_in_its_own_window`).
 ///
-/// The kinds a pin draws itself are the ones Windows may activate, list in Alt+Tab and give a
-/// taskbar button to; a document and a specimen get that button for the same reason, with their
-/// page standing in the band the pin's window frames.
+/// WHY own window: it is the window Windows may activate, lists in Alt+Tab and gives a taskbar
+/// button to (`pin_lifecycle.rs::pin_is_its_own_window`); the preview window is a tool window
+/// that takes no focus. A film is the one kind whose answer depends on the live route
+/// (`a_film_stands_in_the_pins_own_window_whichever_player_draws_it`).
 #[test]
 fn every_kind_the_pin_draws_whole_stands_in_the_pins_own_window() {
     for kind in [
@@ -50,10 +60,10 @@ fn every_kind_the_pin_draws_whole_stands_in_the_pins_own_window() {
     }
 }
 
-/// The three the browser draws are the pin's own window, and the page of HTML the switch hands to
-/// the engine is one of them: its pin media is the engine's document kind, so the kind the
-/// placement and the lowering match is the one a document's is, and there is no separate arm to
-/// forget.
+/// The browser-drawn kinds are the pin's own window, and an engine-drawn HTML page is carried
+/// under the same kind: `engine_svg_media().media_type == MediaType::EngineSvg`, what
+/// `media_data.rs::pinned_engine_media` hands a `PreviewType::Text` (or `Vector`) engine file, so
+/// placement/thumbnail arms matching `EngineSvg` need no separate HTML arm (`place_pinned_siblings`).
 #[test]
 fn every_page_the_browser_draws_stands_in_the_pins_own_window() {
     assert_eq!(
@@ -78,9 +88,9 @@ fn every_page_the_browser_draws_stands_in_the_pins_own_window() {
         }
     }
 
-    // And the page of HTML is the browser's by its route even with nothing in the slot, whatever
-    // the switch says: the route names the page, and the switch is what decides whether the engine
-    // draws it (see `HoverFacts::html_drawn_by_the_engine`).
+    // Route check: `.html` is `DrawnBy::WebView(WebPage::Html)` whatever the `Render HTML` switch
+    // says; `HoverFacts::html_drawn_by_the_engine` decides whether the engine actually draws it
+    // (off -> the app's text preview), but the route-based placeholder answer is true either way.
     let page = Path::new("a page.html");
     assert!(
         matches!(
@@ -91,10 +101,14 @@ fn every_page_the_browser_draws_stands_in_the_pins_own_window() {
     );
 }
 
-/// A film is drawn into a host this app owns under the pin's own window, whichever player draws
-/// it: mpv through `--wid`, FFmpeg's player adopted as a disabled child after it makes its own
-/// window. So a pin of one stands in the pin's own window. The kind on screen and the file's own
-/// route answer the same way, placeholder or not (see `pin_film_host`).
+/// A pinned film is drawn in the pin's film host — a top-level `WS_POPUP` window of this app's
+/// that owns the pin's chrome (`own_the_pin_window`) and shows the film behind it
+/// (`pin_film_host.rs`). Neither player embeds:
+/// mpv launches with no `--wid` and ffplay has no embed switch, so each makes its own top-level
+/// window and the host shows it through a DWM thumbnail (`pin_film_thumbnail.rs`). Both live
+/// routes (`VideoRoute::Mpv`, `VideoRoute::Ffplay`) answer true for `Some(MediaType::Video)`;
+/// placeholder kinds (`Loading`, `Unplayable`, `None`) take the file's route and answer the same
+/// way.
 #[test]
 fn a_film_stands_in_the_pins_own_window_whichever_player_draws_it() {
     let _room = the_room_to_itself();
@@ -125,9 +139,10 @@ fn a_film_stands_in_the_pins_own_window_whichever_player_draws_it() {
     stand_video_engine_in(None);
 }
 
-/// A drag parks the window behind the band, and a film drawn into the pin's own host leaves no
-/// window of the desktop's behind it to park, whichever player draws it (see
-/// `MediaType::draws_in_a_window_of_its_own`).
+/// `MediaType::draws_in_a_window_of_its_own` answers whether the band's picture is another
+/// window's (`pin_taskbar_mirror.rs::mirror_source` chooses the mirror source from it): with
+/// `pin_is_its_own_window()` true and route `Mpv`/`Ffplay`, a hosted film answers false for both
+/// players; `NativeVideo` (media engine) draws a frame in this window and is false too.
 #[test]
 fn a_hosted_film_leaves_nothing_for_a_drag_to_park() {
     let _room = the_room_to_itself();
@@ -164,9 +179,10 @@ fn a_hosted_film_leaves_nothing_for_a_drag_to_park() {
     stand_pin(previous_pin);
 }
 
-/// A film's answer about a window of its own is the same whichever player the route names now: an
-/// engine row can change under a pin that is already up, and both players draw into the pin's own
-/// host (see `MediaType::draws_in_a_window_of_its_own`).
+/// `draws_in_a_window_of_its_own` reads `video_route` live: swapping the engine row from Mpv to
+/// FFmpeg under an already standing pin (`pin_is_its_own_window()` was written at take-up and is
+/// not re-asked) keeps the film off the desktop-window road — both routes answer false and
+/// `pin_should_stand_in_its_own_window` still answers true.
 #[test]
 fn a_pins_film_is_drawn_in_its_host_whichever_route_it_is_drawn_by_now() {
     let _room = the_room_to_itself();
@@ -190,8 +206,8 @@ fn a_pins_film_is_drawn_in_its_host_whichever_route_it_is_drawn_by_now() {
         path
     ));
 
-    // The engine row changes to FFmpeg's player under the same pin: the film is adopted into the
-    // same host, not left as a window of the desktop's.
+    // Engine row changes to FFmpeg's player under the same pin: route is now `Ffplay`, the
+    // stored own-window answer is untouched, and the film still answers as hosted (false).
     stand_mpv_in(Some(false));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
     assert_eq!(video_route(path), VideoRoute::Ffplay);
@@ -215,10 +231,9 @@ fn a_pins_film_is_drawn_in_its_host_whichever_route_it_is_drawn_by_now() {
     stand_pin(previous_pin);
 }
 
-/// The kind on screen is the answer where there is one, and the file's name is not asked again:
-/// a picture is the pin's own window whatever it is called, and a film FFmpeg's player draws is
-/// hosted like every other film even under a picture's name (see
-/// `pin_should_stand_in_its_own_window`).
+/// `pin_should_stand_in_its_own_window` trusts a concrete `kind` and does not re-read the path:
+/// `Some(StaticImage)` on `a.svg` is true; `Some(Video)` on `a.png` reads the live route
+/// (`Ffplay`) and is true — the file name is consulted only for placeholder kinds.
 #[test]
 fn a_known_kind_is_not_re_read_from_the_path() {
     let _room = the_room_to_itself();
@@ -240,11 +255,11 @@ fn a_known_kind_is_not_re_read_from_the_path() {
     stand_video_engine_in(None);
 }
 
-/// A pin whose media is a placeholder — the spinner before a file is read, or the cross a failed
-/// file leaves — is still a pin of the file under it, so the file's own route says whose window
-/// the band is: a picture, a page, a card and a film the media engine draws are this app's to
-/// host, and so is a document, a specimen or a page of HTML the browser draws — that page is a
-/// window placed in the pin's band, so a placeholder pin of one is the pin's own window too.
+/// Placeholder pins (`None`, `Loading`, `Unplayable`) delegate to the file's route
+/// (`a_pin_of_this_file_stands_in_its_own_window`): every `DrawnBy` answers true except a
+/// `MediaEngine` route whose `video_route` is `NoPreview`. The first list is app-drawn / card /
+/// native paths; the second (`svg`, `ttf`, `html`) is `DrawnBy::WebView`, whose page window is
+/// placed in the pin's band (`place_pinned_siblings`), so the pin's own window is the frame.
 #[test]
 fn a_placeholder_pin_stands_where_its_files_route_says() {
     for path in [
@@ -259,11 +274,10 @@ fn a_placeholder_pin_stands_where_its_files_route_says() {
         }
     }
 
-    // A page of HTML is the browser's only while the browser is drawing it: with `Render HTML`
-    // off it is this app's own text preview, and a pin of it belongs in the pin's window with
-    // every other app-drawn kind. The route names the page either way, and a pin of a page the
-    // engine draws is the pin's own window like any other — the browser's window is placed in its
-    // band (see `place_pinned_siblings`).
+    // HTML: the route is `DrawnBy::WebView(WebPage::Html)` whether or not the `Render HTML`
+    // switch lets the engine draw it (`HoverFacts::html_drawn_by_the_engine`; off -> app text
+    // preview). Either way the placeholder answers true: a WebView page is a window placed in the
+    // pin's band (`place_pinned_siblings`), with the pin's own window as the frame.
     for path in ["a.svg", "a.ttf", "a page.html"] {
         for kind in [None, Some(MediaType::Loading), Some(MediaType::Unplayable)] {
             assert!(
@@ -275,8 +289,8 @@ fn a_placeholder_pin_stands_where_its_files_route_says() {
     }
 }
 
-/// A failed film is the cross, but it is a failed *film*: a player of its own is drawn in the pin's
-/// host like any film, so its pin is still the pin's own window.
+/// `Some(Unplayable)` over `a.mp4` is a placeholder: the file's route (`DrawnBy::MediaEngine`)
+/// asks `video_route`, which the stood-in FFmpeg engine answers `Ffplay` -> true.
 #[test]
 fn a_failed_film_a_player_draws_stands_in_the_pins_own_window() {
     let _room = the_room_to_itself();
@@ -295,8 +309,11 @@ fn a_failed_film_a_player_draws_stands_in_the_pins_own_window() {
     stand_video_engine_in(None);
 }
 
-/// A pinned FFmpeg video now stands in the pin's own window, while an audio pin is unchanged: its
-/// card keeps the pin's window and never a film host, and its Space stays the card's own toggle.
+/// An FFmpeg-route film is the pin's own window and `pin_film_host::the_film_is_shown_in_a_host`
+/// opens for it once `pin_is_its_own_window()` is set. An audio pin keeps the pin's own window:
+/// `MediaType::Audio::draws_in_a_window_of_its_own` is false, `the_film_is_shown_in_a_host`
+/// refuses it, and `take_up_the_pin_film_host` leaves no host (`film_host() == None`). Space on an
+/// audio pin routes to `PinToggle::Audio` -> `toggle_pinned_audio`, not the video transport.
 #[test]
 fn a_pinned_ffplay_film_stands_in_the_pins_own_window() {
     let _room = the_room_to_itself();
@@ -328,8 +345,9 @@ fn a_pinned_ffplay_film_stands_in_the_pins_own_window() {
         "and the film-host road is open for it"
     );
 
-    // A sound is the card this app paints: no host, and the film-host road refuses it even where
-    // the file's route names the same FFmpeg player (see `the_film_is_shown_in_a_host`).
+    // Audio is a card this app paints, never a host: the film-host road refuses it even though
+    // `.mp3` can route to the same FFmpeg player (`pin_film_host.rs::the_film_is_shown_in_a_host`
+    // matches only `Video`/`Model`).
     let sound = Path::new("a-sound.mp3");
     assert!(
         pin_should_stand_in_its_own_window(Some(MediaType::Audio), sound),
@@ -366,18 +384,14 @@ fn a_pinned_ffplay_film_stands_in_the_pins_own_window() {
     }
 }
 
-/// **A pin that arrives is never asked for the foreground.** The take-up and the show behind it are
-/// the whole of the road a pin arrives by, and nothing on that road asks Windows for the front.
+/// INVARIANT (`pin_lifecycle.rs::show_pinned_window`): the take-up + show arrival road never asks
+/// Windows for the foreground (`SetForegroundWindow`); the band placement is what puts a pin in
+/// front. `Always On Top` on -> `band_place()` is `HWND_TOPMOST`; off -> the appearing own-window
+/// pin flips to the topmost band and straight back (`showing_takes_the_band_to_appear`,
+/// `take_the_band_and_give_it_back`), so the next click puts it behind like any ordinary window.
 ///
-/// **What puts a pin in front is the band, and which band is the setting's to say.** A pin that is
-/// `Always On Top` is placed in the topmost band by the show every pin gets; a pin that is not has the
-/// topmost band taken and given straight back for the moment it appears, so the next click on another
-/// window puts it behind exactly as any window behaves (see `band_place`,
-/// `showing_takes_the_band_to_appear` and `take_the_band_and_give_it_back`). Nothing of the pin's
-/// arrival is a request for the keyboard, and nothing of this road may become one.
-///
-/// It is read off the road's own recorder rather than off the desktop: a take-up that asked for the
-/// front wrote that down, and the show's own line is what says this is the road that was read.
+/// Read from `pin_trace::noted_lines()`, not the desktop: the `show hwnd` line proves the
+/// take-up/show road ran; no trace line may contain `front`.
 #[test]
 fn a_pin_that_arrives_is_never_asked_for_the_foreground() {
     let _room = the_room_to_itself();
@@ -388,8 +402,9 @@ fn a_pin_that_arrives_is_never_asked_for_the_foreground() {
         config.pin_always_on_top = false;
     }
 
-    // A pin that arrives comes up with no pin standing behind it, which is the take-up whose state is
-    // written whole from the file the key asked for (see `take_up_pinned_window`).
+    // No pin standing behind this one; the test-only `take_up_pinned_window` delegates to
+    // `take_up_pinned_window_with_facts(path, rect, None)`, which builds the whole state from the
+    // file's `HoverFacts`.
     stand_pin(None);
     pin_trace::clear_noted();
 
@@ -397,8 +412,8 @@ fn a_pin_that_arrives_is_never_asked_for_the_foreground() {
         Path::new("a-pin-that-arrives.mkv"),
         film.box_,
     ));
-    // Safety: the window is the stand's own, and every global written here is put back when it is
-    // dropped.
+    // Safety: `film` is `StandingFilm`'s own pin window (`pin_film_host_window.rs`), whose `Drop`
+    // restores the pin state, `pin_is_its_own_window`, image/pipes, media and stand-in slots.
     unsafe { show_pinned_window(film.pin_hwnd) };
 
     assert!(
@@ -421,13 +436,12 @@ fn a_pin_that_arrives_is_never_asked_for_the_foreground() {
          in front by a request, which is the band's work (see `band_place`): {trace:?}"
     );
 
-    // **And the ask was never what put a pin in front.** With `Always On Top` on, the same show
-    // places the same window in the topmost band: the setting is the mechanism, and it is the only
-    // one.
+    // Same window with `Always On Top` on: `show_pinned_window` places it in the topmost band via
+    // `band_place()` — the setting is the only mechanism, never a foreground request.
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = true;
     }
-    // Safety: the window is the stand's own, as above.
+    // Safety: same stand window as above.
     unsafe { show_pinned_window(film.pin_hwnd) };
     assert!(
         unsafe { window_holds_the_topmost_band(film.pin_hwnd) },
@@ -440,11 +454,11 @@ fn a_pin_that_arrives_is_never_asked_for_the_foreground() {
     }
 }
 
-/// **An arriving pin's stand-in is placed in the topmost band on its first show.** The band hold the
-/// arrival takes is armed ahead of the window being shown, so `band_place` answers `HWND_TOPMOST` for
-/// that first placement — and the show keeps the band it was placed in rather than giving it back on
-/// the appearance, which would leave the stand-in's first frame in the ordinary band under the
-/// listing the press was made in (see `hold_the_band_for_the_arrival` and `show_pinned_window`).
+/// `pin_lifecycle.rs::hold_the_band_for_the_arrival` arms `PIN_BAND_HELD` before the show (needs
+/// `a_pin_may_hold_the_front`: pinned, `Always On Top` off, not collapsed, `Move to Top` on), so
+/// `band_place()` answers `HWND_TOPMOST` for the first placement. `show_pinned_window` sees
+/// `PIN_BAND_HELD` and keeps that band instead of calling `take_the_band_and_give_it_back` for
+/// the appearance — the first frame never lands in the ordinary band under the listing.
 #[test]
 fn an_arrivals_hold_puts_the_first_show_in_the_topmost_band() {
     use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST};
@@ -476,7 +490,8 @@ fn an_arrivals_hold_puts_the_first_show_in_the_topmost_band() {
         "with no hold taken the pin's placement is the ordinary band"
     );
 
-    // The hold the arrival takes before its window is shown.
+    // Arm `PIN_BAND_HELD` ahead of the show (`hold_the_band_for_the_arrival`): `band_place()`
+    // becomes topmost.
     hold_the_band_for_the_arrival();
     assert_eq!(
         band_place(),
@@ -484,7 +499,8 @@ fn an_arrivals_hold_puts_the_first_show_in_the_topmost_band() {
         "the arrival's hold is what the first placement is asked of"
     );
 
-    // Safety: the window is the stand's own, and every global written here is put back below.
+    // Safety: `film.pin_hwnd` is the stand's own window (`StandingFilm`); this test restores
+    // `PIN_BAND_HELD`, `PIN_FOLLOWING_BAND` and config below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     assert!(
         unsafe { window_holds_the_topmost_band(film.pin_hwnd) },
