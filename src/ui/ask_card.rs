@@ -694,32 +694,38 @@ fn fits(dc: HDC, font: HFONT, run: &str, width: i32) -> bool {
     measure(dc, font, run, scale(2000, 96).max(width), DT_SINGLELINE).0 <= width
 }
 
-/// Byte index where a word wider than `width` px is cut: the longest fitting prefix (`fitting`),
-/// min 1.
+/// Byte index where a word wider than `width` px is cut: the last fitting separator (`\`, `/`,
+/// `-`, `.`, `_`) when the fitting prefix contains one, else the longest fitting prefix; a word
+/// that already fits returns its full length. Never splits a UTF-8 character (falls back to the
+/// first character when not even one fits, so `wrap_run` always makes progress).
 ///
-/// GOTCHA: `next == word.len() || fits(...)` counts the final char unconditionally, so a word that
-/// only overflows at its last char returns `word.len()` (and `wrap_run` emits that line whole).
-/// `after_a_separator` never wins: `fitting` is set to the same `next` on every fitting iteration
-/// and only grows, so `max(after_a_separator, fitting) == fitting` and the cut lands mid-name; do
-/// not rely on separator-preferred breaking until that return expression changes.
+/// GOTCHA: every character, the last included, must satisfy `fits`; a word that overflows only at
+/// its last char returns the prefix before it, not `word.len()`, so `wrap_run` never emits an
+/// overflowing line. Separator preference picks the last separator inside the fitting prefix, so a
+/// leading separator can produce a one-char cut.
 fn break_at(dc: HDC, font: HFONT, word: &str, width: i32) -> usize {
     let mut fitting = 0;
     let mut after_a_separator = 0;
     for (index, unit) in word.char_indices() {
         let next = index + unit.len_utf8();
-        if next == word.len() || fits(dc, font, &word[..next], width) {
-            fitting = next;
-            if next == word.len() {
-                break;
-            }
-            if matches!(unit, '\\' | '/' | '-' | '.' | '_') {
-                after_a_separator = next;
-            }
-        } else {
+        if !fits(dc, font, &word[..next], width) {
             break;
         }
+        fitting = next;
+        if matches!(unit, '\\' | '/' | '-' | '.' | '_') {
+            after_a_separator = next;
+        }
     }
-    after_a_separator.max(fitting).max(1)
+    if fitting == word.len() {
+        return fitting;
+    }
+    if after_a_separator > 0 {
+        after_a_separator
+    } else if fitting > 0 {
+        fitting
+    } else {
+        word.chars().next().map_or(0, |unit| unit.len_utf8())
+    }
 }
 
 /// `(width, height)` of `run` drawn at `font` in a `width`-px box, from `DrawTextW` +
@@ -2093,6 +2099,71 @@ mod tests {
         let spaced = wrap_run(screen, fonts.body, "One\n\nTwo", width);
         let _ = unsafe { ReleaseDC(HWND::default(), screen) };
         assert!(spaced.contains("One\n\nTwo"), "{spaced:?}");
+    }
+
+    /// `break_at` cuts after the last separator inside the fitting prefix instead of mid-token
+    /// when the prefix holds one: `after_a_separator.max(fitting)` previously always returned
+    /// `fitting` because both grew together, so separator-preferred breaking never happened.
+    #[test]
+    fn a_word_too_wide_for_a_line_breaks_at_its_last_fitting_separator() {
+        let dpi = 96;
+        let fonts = Fonts::make(dpi);
+        let screen = unsafe { GetDC(HWND::default()) };
+        let word = "alpha-beta-gamma-WWWWWWWW";
+        let prefix = "alpha-beta-ga";
+        let width = measure(screen, fonts.body, prefix, scale(4000, dpi), DT_SINGLELINE).0;
+        let cut = break_at(screen, fonts.body, word, width);
+        let prefix_fits = fits(screen, fonts.body, prefix, width);
+        let cut_fits = fits(screen, fonts.body, &word[..cut], width);
+        let whole_fits = fits(screen, fonts.body, word, width);
+        let _ = unsafe { ReleaseDC(HWND::default(), screen) };
+
+        assert!(
+            prefix_fits,
+            "the measuring prefix does not fit its own width"
+        );
+        assert!(!whole_fits, "the fixture word already fits: {width}");
+        assert!(cut_fits, "the cut prefix overflows the width it was cut to");
+        assert_eq!(
+            cut,
+            "alpha-beta-".len(),
+            "the cut is {:?}, not the last fitting separator",
+            &word[..cut]
+        );
+    }
+
+    /// A word that fits up to its last character wraps before that character instead of being
+    /// emitted whole: every character, the last included, must satisfy `fits` (`break_at` used to
+    /// count `next == word.len()` as fitting unconditionally).
+    #[test]
+    fn a_word_that_overflows_only_at_its_last_character_wraps_before_it() {
+        let dpi = 96;
+        let fonts = Fonts::make(dpi);
+        let screen = unsafe { GetDC(HWND::default()) };
+        let word = "abcdefWWWW";
+        let fitting = "abcdefWWW";
+        let width = measure(screen, fonts.body, fitting, scale(4000, dpi), DT_SINGLELINE).0;
+        let cut = break_at(screen, fonts.body, word, width);
+        let wrapped = wrap_run(screen, fonts.body, word, width);
+        let widest = wrapped
+            .split('\n')
+            .map(|drawn| measure(screen, fonts.body, drawn, width, DT_SINGLELINE).0)
+            .max()
+            .unwrap_or(0);
+        let whole_fits = fits(screen, fonts.body, word, width);
+        let _ = unsafe { ReleaseDC(HWND::default(), screen) };
+
+        assert!(!whole_fits, "the fixture word already fits: {width}");
+        assert_eq!(
+            cut,
+            fitting.len(),
+            "the overflowing final character was counted as fitting"
+        );
+        assert!(
+            widest <= width,
+            "a wrapped line overflows the width: {widest} > {width} ({wrapped:?})"
+        );
+        assert_eq!(wrapped.replace('\n', ""), word, "the wrap changed the word");
     }
 
     #[test]

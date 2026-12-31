@@ -1061,6 +1061,8 @@ fn resolve_char_props(styles: &[Style], paragraph_base: &CharProps, direct: &[u8
 
 /// One embedded image in the minimal package; numbering is 1-based (`rIdImg{n}`,
 /// `image{n}.{ext}`, target `media/image{n}.{ext}`), matching `minimal::document_relationships`.
+/// Every emitted 0x01 anchor owns one entry (repeat Data offsets are not deduplicated), so its
+/// full byte copy is charged against `media_budget` in `picture_at`.
 struct EmbeddedImage {
     rel_id: String,
     target: String,
@@ -1074,7 +1076,8 @@ struct EmbeddedImage {
 /// INVARIANT: `field_stack` spans paragraph marks (fields can wrap paragraphs); each entry is
 /// false until its 0x14 separator, and any false entry suppresses text as field instruction.
 /// `pending` holds `(char, WordDocument byte FC)` for the open paragraph; `pictures` caches Data
-/// offset -> decoded picture or None (parse/budget failure) for the whole document.
+/// offset -> decoded picture or None (parse failure) so repeat anchors skip decoding, while
+/// `media_budget` is charged per emitted copy in `picture_at`, not per unique offset.
 struct DocBuilder<'a> {
     cfb: &'a mut CompoundFile,
     styles: &'a [Style],
@@ -1153,6 +1156,8 @@ impl DocBuilder<'_> {
             }
             // 0x01 = inline picture anchor; resolved sprmCPicLocation (0x6A03) gives the Data
             // offset. No sprm -> skipped; unresolved offset sets `failed` and aborts conversion.
+            // Every anchor emits a fresh media part, and `picture_at` charges its bytes even on
+            // a cached Data offset, so N repeats cost N copies of the budget.
             if ch == '\u{01}' {
                 flush_current_run(
                     &mut runs_xml,
@@ -1228,8 +1233,9 @@ impl DocBuilder<'_> {
                 .unwrap_or(paragraph_char_base.size);
             max_size = max_size.max(props_size);
 
-            // GOTCHA: the `ch if ch < ' '` arm below shadows the later `'\u{1E}'` arm, so 0x1E is
-            // dropped as a control char instead of emitting U+2011; 0x1F is dropped too.
+            // 0x1E (Word non-breaking hyphen) must stay above the `ch < ' '` control-char guard
+            // so it emits U+2011 instead of being dropped; 0x1F and other control chars fall
+            // through to the guard and are dropped.
             match ch {
                 '\u{0B}' => {
                     flush_text_into(&mut pending_text, &mut current_run.as_mut()?.2);
@@ -1245,12 +1251,11 @@ impl DocBuilder<'_> {
                     current_run.as_mut()?.2.push_str("<w:tab/>");
                     text_chars += 4;
                 }
-                '\u{1F}' => {}
-                ch if ch < ' ' => {}
                 '\u{1E}' => {
                     pending_text.push('\u{2011}');
                     text_chars += 1;
                 }
+                ch if ch < ' ' => {}
                 other => {
                     pending_text.push(other);
                     text_chars += 1;
@@ -1316,29 +1321,32 @@ impl DocBuilder<'_> {
         Some(())
     }
 
-    /// Decode/cache `Data` picture at byte offset; `media_budget` is charged once per unique
-    /// offset on first success (cache is `offset -> Option`). Repeat references reuse bytes
-    /// without recharging, though each 0x01 placeholder still emits its own media part.
-    /// Returns None if `Data` is absent, parsing fails, or budget would be exceeded.
+    /// Decode/cache `Data` picture at byte offset; the cache is `offset -> Option` and stores
+    /// only the parse result, so a cache hit skips re-parsing but not the budget charge.
+    /// CONTRACT: `media_budget` is charged on every call that returns `Some`, matching the
+    /// fresh `EmbeddedImage` media part emitted for each 0x01 anchor (repeated Data offsets
+    /// therefore pay for every copy); `None` if `Data` is absent, parsing fails, or the charge
+    /// would exceed `media_budget`.
     fn picture_at(&mut self, offset: u32) -> Option<PictureBytes> {
-        if let Some(cached) = self.pictures.get(&offset) {
-            return cached.clone();
-        }
-        let found = if self.cfb.stream_len("Data").is_some() {
-            read_picture(self.cfb, offset)
-        } else {
-            None
-        };
-        if let Some(picture) = &found {
-            let size = picture.bytes.len() as u64;
-            if self.media_used.saturating_add(size) > self.media_budget {
-                self.pictures.insert(offset, None);
-                return None;
+        let cached = self.pictures.get(&offset).cloned();
+        let picture = match cached {
+            Some(found) => found,
+            None => {
+                let found = if self.cfb.stream_len("Data").is_some() {
+                    read_picture(self.cfb, offset)
+                } else {
+                    None
+                };
+                self.pictures.insert(offset, found.clone());
+                found
             }
-            self.media_used += size;
+        }?;
+        let size = picture.bytes.len() as u64;
+        if self.media_used.saturating_add(size) > self.media_budget {
+            return None;
         }
-        self.pictures.insert(offset, found.clone());
-        found
+        self.media_used += size;
+        Some(picture)
     }
 }
 
@@ -1598,9 +1606,10 @@ struct StoryField {
 
 /// Render header/footer chars as one `<w:p>` (footer centered); strips paragraph/control marks,
 /// emits tabs, and interprets field begin 0x13 / separator 0x14 / end 0x15.
-/// GOTCHA: any field whose uppercased instruction contains "PAGE" (so NUMPAGES too) becomes a
-/// literal PAGE field with result 1; other fields emit trimmed result. All paragraph marks are
-/// dropped, collapsing a multi-paragraph story into one paragraph. None when no content.
+/// Only a field whose trimmed ASCII-uppercased instruction's first whitespace-separated token
+/// is exactly `PAGE` becomes a literal PAGE field with result 1; other fields (`NUMPAGES`,
+/// `PAGEREF`, `PAGENUM`) emit their trimmed result. All paragraph marks are dropped, collapsing
+/// a multi-paragraph story into one paragraph. None when no content.
 fn story_xml(chars: &[(char, u32)], centered: bool) -> Option<String> {
     let mut content = String::new();
     let mut pending_text = String::new();
@@ -1617,7 +1626,9 @@ fn story_xml(chars: &[(char, u32)], centered: bool) -> Option<String> {
                 '\u{14}' => field.in_result = true,
                 '\u{15}' => {
                     let field = fields.pop().expect("a field is open");
-                    if field.instruction.to_ascii_uppercase().contains("PAGE") {
+                    let instruction = field.instruction.to_ascii_uppercase();
+                    let is_page_field = instruction.split_whitespace().next() == Some("PAGE");
+                    if is_page_field {
                         content.push_str(
                             "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
                              <w:r><w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r>\
@@ -1673,11 +1684,52 @@ fn pending_text_for_content(pending_text: &mut String, content: &mut String) {
     pending_text.clear();
 }
 
+/// Advance the UTF-16LE surrogate state `pending` (a high surrogate carried from the previous
+/// code unit, with its own WordDocument byte FC) by one unit `unit` at byte FC `fc`. Returns up
+/// to two `(char, fc)` outputs and their count: a valid pair emits its scalar at the high unit's
+/// FC; a pending high followed by a non-low unit emits U+FFFD at the high FC and then decodes
+/// `unit`; a lone high is stored in `pending` with no output; a lone low emits U+FFFD at its own
+/// FC. Carrying `pending` across chunks keeps pairs split at the 16,384-unit chunk boundary.
+fn decode_utf16_unit(
+    pending: &mut Option<(u16, u32)>,
+    unit: u16,
+    fc: u32,
+) -> ([(char, u32); 2], usize) {
+    let mut out = [('\0', 0u32); 2];
+    let mut len = 0usize;
+    if let Some((high, high_fc)) = pending.take() {
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            let value = 0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
+            out[0] = (char::from_u32(value).unwrap_or('\u{FFFD}'), high_fc);
+            return (out, 1);
+        }
+        out[0] = ('\u{FFFD}', high_fc);
+        len = 1;
+    }
+    if (0xD800..=0xDBFF).contains(&unit) {
+        *pending = Some((unit, fc));
+    } else if (0xDC00..=0xDFFF).contains(&unit) {
+        out[len] = ('\u{FFFD}', fc);
+        len += 1;
+    } else {
+        out[len] = (char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'), fc);
+        len += 1;
+    }
+    (out, len)
+}
+
+/// Flush a high surrogate still pending at end of story as U+FFFD at its own FC.
+fn flush_pending_high(pending: &mut Option<(u16, u32)>) -> Option<(char, u32)> {
+    pending.take().map(|(_, fc)| ('\u{FFFD}', fc))
+}
+
 fn read_main_story(builder: &mut DocBuilder<'_>, pieces: &[Piece], ccp_text: u32) -> Option<()> {
     let mut next_piece = 0usize;
     let mut cursor_cp = 0u32;
     let mut cursor_fc_offset = 0usize;
     let mut current_piece: Option<(usize, Piece)> = None;
+    // High surrogate carried across chunk (or piece) boundaries until its low unit arrives.
+    let mut pending_high: Option<(u16, u32)> = None;
 
     loop {
         if builder.done || builder.failed {
@@ -1721,10 +1773,18 @@ fn read_main_story(builder: &mut DocBuilder<'_>, pieces: &[Piece], ccp_text: u32
             return None;
         }
 
-        // UNIT: `char_fc` is the WordDocument byte FC used for CHPX/PAPX lookup (surrogate pair
-        // uses high unit's FC). GOTCHA: chunks split at 16,384 code units, so a pair straddling
-        // the boundary becomes two U+FFFD; compressed pieces decode 1 byte/CP via cp1252.
+        // UNIT: `char_fc` is the WordDocument byte FC used for CHPX/PAPX lookup (a surrogate
+        // pair uses the high unit's FC). A high surrogate at a 16,384-unit chunk boundary stays
+        // in `pending_high` for the next chunk (or piece) so split pairs still assemble; a lone
+        // high left at story end is flushed as U+FFFD by `flush_pending_high`. Compressed pieces
+        // decode 1 byte/CP via cp1252, flushing any carried high surrogate first.
         if piece.compressed {
+            if let Some((ch, char_fc)) = flush_pending_high(&mut pending_high) {
+                feed_char(builder, ch, char_fc)?;
+                if builder.done || builder.failed {
+                    return Some(());
+                }
+            }
             for (index, &byte) in bytes.iter().enumerate().take(chunk_chars) {
                 let ch = windows_1252(byte);
                 let char_fc = (fc + index) as u32;
@@ -1734,29 +1794,17 @@ fn read_main_story(builder: &mut DocBuilder<'_>, pieces: &[Piece], ccp_text: u32
                 }
             }
         } else {
-            let mut index = 0usize;
-            while index < chunk_chars {
-                let unit = u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
-                let (ch, units) = if (0xD800..=0xDBFF).contains(&unit) && index + 1 < chunk_chars {
-                    let low =
-                        u16::from_le_bytes([bytes[(index + 1) * 2], bytes[(index + 1) * 2 + 1]]);
-                    if (0xDC00..=0xDFFF).contains(&low) {
-                        let value = 0x10000
-                            + ((u32::from(unit) - 0xD800) << 10)
-                            + (u32::from(low) - 0xDC00);
-                        (char::from_u32(value).unwrap_or('\u{FFFD}'), 2)
-                    } else {
-                        ('\u{FFFD}', 1)
+            // `bytes.len() == byte_len == chunk_chars * 2` after the length check above.
+            for (index, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                let unit = u16::from_le_bytes(*pair);
+                let unit_fc = (fc + index * 2) as u32;
+                let (decoded, count) = decode_utf16_unit(&mut pending_high, unit, unit_fc);
+                for &(ch, char_fc) in &decoded[..count] {
+                    feed_char(builder, ch, char_fc)?;
+                    if builder.done || builder.failed {
+                        return Some(());
                     }
-                } else {
-                    (char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'), 1)
-                };
-                let char_fc = (fc + index * 2) as u32;
-                feed_char(builder, ch, char_fc)?;
-                if builder.done || builder.failed {
-                    return Some(());
                 }
-                index += units;
             }
         }
 
@@ -1766,6 +1814,9 @@ fn read_main_story(builder: &mut DocBuilder<'_>, pieces: &[Piece], ccp_text: u32
             current_piece = None;
             next_piece = piece_index + 1;
         }
+    }
+    if let Some((ch, char_fc)) = flush_pending_high(&mut pending_high) {
+        feed_char(builder, ch, char_fc)?;
     }
     Some(())
 }

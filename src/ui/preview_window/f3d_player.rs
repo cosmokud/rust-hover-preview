@@ -990,11 +990,19 @@ pub(super) fn the_press_over_a_model_is_the_engines() -> bool {
 }
 
 /// Whether the button level of the active turn's button (`MODEL_BUTTON` -> `BAND_BUTTONS` VK;
-/// fallback `VK_LBUTTON`) is down: `GetAsyncKeyState(vk) & 0x8000 != 0`. Reads the level, never the
-/// low press bit, which is consumed by any reader and belongs to the Explorer hook
-/// (`pin_drag::publish_pin_media_press` publishes that state). Test override first
-/// (`a_tests_own_button`).
-/// The button is the one that began the drag, not always left: middle pans, right is f3d's menu.
+/// fallback `VK_LBUTTON`) is down.
+///
+/// CONTRACT: reads the level with `GetKeyState(vk)` (`& 0x8000`), NOT `GetAsyncKeyState`: the async
+/// call's press bit (bit 0) is spent by the first reader on any thread and belongs to the Explorer
+/// hook's single pass (`src/shell/explorer_hook/input.rs::pinned_mouse_buttons`; `seam.rs`
+/// publishes only the left button as `PIN_MEDIA_LEFT_DOWN`, so middle/right have no published
+/// level to read). `GetKeyState` is this thread's message-queue-synchronised level and spends
+/// nothing; the preview thread pumps its queue every tick and handles the band's own press
+/// message (`pin_drag::the_left_button_is_down_now` asks the left button the same way). GOTCHA: f3d
+/// takes capture on the posted down, so our queue sees no mouse moves/up while it holds capture; the
+/// queue's level stays down (never stale-up) and the first pointer move over the pair updates it
+/// and ends the turn in `answer_a_models_band`'s move arm (`end_the_models_drag`). Test override
+/// first (`a_tests_own_button`); without one, test builds answer up (no desktop hand).
 fn the_drags_button_is_down() -> bool {
     #[cfg(test)]
     if let Some(held) = a_tests_own_button() {
@@ -1004,7 +1012,15 @@ fn the_drags_button_is_down() -> bool {
     let vk = a_band_button_of(MODEL_BUTTON.load(Ordering::SeqCst))
         .map(|(_, _, _, vk)| vk)
         .unwrap_or(VK_LBUTTON.0 as i32);
-    unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
+    #[cfg(not(test))]
+    {
+        unsafe { GetKeyState(vk) as u16 & 0x8000 != 0 }
+    }
+    #[cfg(test)]
+    {
+        let _ = vk;
+        false
+    }
 }
 
 /// Test override for `the_drags_button_is_down`: 0 = none, 1 = up (`Some(false)`), 2 = down
@@ -1013,7 +1029,7 @@ fn the_drags_button_is_down() -> bool {
 static A_TESTS_OWN_BUTTON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Stand in for the physical button level in tests: `Some(true)` holds, `Some(false)` releases,
-/// `None` restores `GetAsyncKeyState` (`the_drags_button_is_down`).
+/// `None` restores the live level (`the_drags_button_is_down`: `GetKeyState`, or up in test builds).
 /// The button is not named: a test drives one drag at a time and `MODEL_BUTTON` carries the button.
 #[cfg(test)]
 pub(super) fn stand_a_button_for_a_test(held: Option<bool>) {

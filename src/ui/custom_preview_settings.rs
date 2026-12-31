@@ -1108,8 +1108,9 @@ pub(super) fn create_window() -> Option<HWND> {
         };
         RegisterClassExW(&class);
 
-        // Caption + painted titlebar (`paint_window`) both read `settings.title` (`Custom Preview
-        // Editor`); the tray row keeps the shorter `tray.custom_preview` (`Custom Preview`).
+        // Caption (also re-set from `settings.title` by `apply_text` on language change) + painted
+        // titlebar (`paint_window`) both read `settings.title` (`Custom Preview Editor`); the tray
+        // row keeps the shorter `tray.custom_preview` (`Custom Preview`).
         let title = wide(&crate::lang::tr!("settings.title"));
         let style = WS_OVERLAPPED
             | WS_CAPTION
@@ -1184,14 +1185,17 @@ unsafe fn apply_combo_list_theme(combo: HWND, dark: bool) {
     }
 }
 
-/// Re-reads the window's captions from `lang`: the label column (`editor_label`), the four button
+/// Re-reads the window's captions from `lang`: the native window caption (`SetWindowTextW` with
+/// `settings.title`, matching `create_window`), the label column (`editor_label`), the four button
 /// captions below, and every combo's list (refilled from `combo_choices` with the prior
 /// `CB_GETCURSEL` restored, so a language change keeps each row's choice).
 /// NOT re-read here: the painted title (`paint_window` reads `settings.title` fresh), toggle labels
-/// (`toggle_proc` reads `settings.toggle.*` fresh), the EDIT fields (user/preset text). GOTCHA: the
-/// native window caption (set once in `create_window`) is never re-set, and `ID_STATUS` keeps its
-/// current text until `set_status` next runs — both stay in the old language until then.
+/// (`toggle_proc` reads `settings.toggle.*` fresh), the EDIT fields (user/preset text). GOTCHA:
+/// `ID_STATUS` keeps its current text until `set_status` next runs — it stays in the old language
+/// until then.
 unsafe fn apply_text(state: &mut State) {
+    let title = wide(&crate::lang::tr!("settings.title"));
+    let _ = unsafe { SetWindowTextW(state.hwnd, PCWSTR(title.as_ptr())) };
     for index in 0..EDITOR_LABEL_KEYS.len() {
         unsafe {
             set_text(
@@ -5941,20 +5945,23 @@ fn tip_spot_at(state: &State, screen: POINT) -> Option<TipSpot> {
 
 /// The combo whose dropped list `named` is, where it is one of the editor's lists.
 ///
-/// GOTCHA: only the combos listed here are scanned (`ID_PATH_METHOD` and `ID_PICTURE_WINDOW` are
-/// absent, unlike `combo_id_of`), and `control_of(...)?` returns `None` for the whole call if any
-/// scanned combo is missing from the window.
+/// Scans the same nine combo ids as `combo_id_of` (`ID_PATH_METHOD` and `ID_PICTURE_WINDOW`
+/// included); a combo missing from the window is skipped rather than aborting the scan.
 fn combo_owning_list(state: &State, named: HWND) -> Option<HWND> {
     for id in [
+        ID_PATH_METHOD,
         ID_CAPTURE_TECHNIQUE,
         ID_CHILD_SCOPE,
         ID_SIBLING_WINDOWS,
+        ID_PICTURE_WINDOW,
         ID_PROMOTION_TECHNIQUE,
         ID_PLACEMENT,
         ID_WINDOW_MODE,
         ID_SCALING,
     ] {
-        let combo = control_of(state.hwnd, id)?;
+        let Some(combo) = control_of(state.hwnd, id) else {
+            continue;
+        };
         let mut info = COMBOBOXINFO {
             cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
             ..Default::default()
@@ -6405,9 +6412,6 @@ unsafe fn capture_technique_chosen(state: &mut State) {
             .position(|candidate| *candidate == show)
             .unwrap_or(0);
         unsafe { SendMessageW(combo, CB_SETCURSEL, WPARAM(index), LPARAM(0)) };
-        return;
-    }
-    if !capture_technique_selectable(technique, state.hook_dll) {
         return;
     }
     if let Some(preset) = state.presets.get_mut(index) {
@@ -9050,6 +9054,87 @@ pub(super) mod tests {
             // Ring perimeter (11,3) and diagonal handle (19,19) are stroked (non-background).
             assert_ne!(icon.pixels[3 * 24 + 11], bg_px);
             assert_ne!(icon.pixels[19 * 24 + 19], bg_px);
+        }
+    }
+
+    /// `apply_text` refreshes the native window caption from `settings.title` (the same key
+    /// `create_window` sets), so a language change does not leave the titlebar in the old language.
+    #[test]
+    fn a_language_refresh_resets_the_native_caption() {
+        let Some(hwnd) = create_window() else {
+            panic!("the window was never made");
+        };
+        unsafe {
+            let Some(state) = state_of(hwnd) else {
+                panic!("the window kept no state");
+            };
+            let stale = wide("stale caption");
+            let _ = SetWindowTextW(hwnd, PCWSTR(stale.as_ptr()));
+            apply_text(state);
+            let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+            let mut buffer = vec![0u16; length + 1];
+            let read = GetWindowTextW(hwnd, &mut buffer).max(0) as usize;
+            let caption = String::from_utf16_lossy(&buffer[..read]);
+            let _ = DestroyWindow(hwnd);
+            assert_eq!(
+                caption,
+                crate::lang::tr!("settings.title"),
+                "the native caption did not follow `settings.title`"
+            );
+        }
+    }
+
+    /// `COMBOBOXINFO.hwndList` of editor combo `id` on `hwnd`.
+    unsafe fn dropped_list_of(hwnd: HWND, id: i32) -> HWND {
+        let combo = unsafe { GetDlgItem(hwnd, id) }.unwrap_or_default();
+        let mut info = COMBOBOXINFO {
+            cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        assert!(
+            unsafe { GetComboBoxInfo(combo, &mut info) }.is_ok(),
+            "combo {id} has no COMBOBOXINFO"
+        );
+        info.hwndList
+    }
+
+    /// `combo_owning_list` recognizes the dropped lists of `ID_PATH_METHOD` and `ID_PICTURE_WINDOW`
+    /// (mirrors `combo_id_of`), and a combo missing from the window is skipped rather than aborting
+    /// the scan for the rest.
+    #[test]
+    fn every_editor_combo_owns_its_dropped_list_even_when_another_is_missing() {
+        let Some(hwnd) = create_window() else {
+            panic!("the window was never made");
+        };
+        unsafe {
+            let Some(state) = state_of(hwnd) else {
+                panic!("the window kept no state");
+            };
+
+            for id in [ID_PATH_METHOD, ID_PICTURE_WINDOW] {
+                let combo = GetDlgItem(hwnd, id).unwrap_or_default();
+                let list = dropped_list_of(hwnd, id);
+                assert!(!list.0.is_null(), "combo {id} has no dropped list");
+                assert_eq!(
+                    combo_owning_list(state, list),
+                    Some(combo),
+                    "combo {id}'s dropped list is not owned by its combo"
+                );
+            }
+
+            // Destroy an earlier-scanned combo: `control_of` then misses it, and the Picture
+            // Window list must still resolve instead of the whole scan returning `None`.
+            let missing = GetDlgItem(hwnd, ID_CAPTURE_TECHNIQUE).unwrap_or_default();
+            let _ = DestroyWindow(missing);
+            let picture = GetDlgItem(hwnd, ID_PICTURE_WINDOW).unwrap_or_default();
+            let picture_list = dropped_list_of(hwnd, ID_PICTURE_WINDOW);
+            assert_eq!(
+                combo_owning_list(state, picture_list),
+                Some(picture),
+                "a missing combo aborted the list scan"
+            );
+
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

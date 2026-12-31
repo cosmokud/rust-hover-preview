@@ -14,9 +14,9 @@
 //! into rendered pictures, or raw developer recipes; applying twice is wrong).
 //!
 //! CONTRACT: `front` reads only [`MAX_METADATA_BYTES`] (2 MiB) from offset 0; absolute offsets
-//! past that window are absent values, never I/O reads (camera raws can be hundreds of MB; see
-//! `parse_png` for unchecked in-chunk slices). Parsers fill every family found regardless of [`Settings`]; settings only
-//! gate [`Metadata::details`], [`Metadata::orientation`], [`Metadata::icc_profile`] and
+//! past that window are absent values, never I/O reads (camera raws can be hundreds of MB).
+//! Parsers fill every family found regardless of [`Settings`]; settings only gate
+//! [`Metadata::details`], [`Metadata::orientation`], [`Metadata::icc_profile`] and
 //! `MetadataKind::enabled`. EXIF defaults on (`Settings::default`) because orientation lives there.
 
 use once_cell::sync::Lazy;
@@ -606,8 +606,10 @@ fn parse_tiff(data: &[u8], metadata: &mut Metadata) {
 
 /// Walk PNG chunks: `eXIf` -> `parse_tiff`; `iCCP` -> zlib-inflated ICC; `iTXt`/`tEXt` keyword
 /// `XML:com.adobe.xmp` -> `parse_xmp`; `caBX` -> `parse_c2pa`. No CRC check; chunk past window stops.
-/// GOTCHA: unchecked slices `&chunk[nul + 2..]` (`iCCP`, panics if NUL last byte) and
-/// `&chunk[nul + 3..]` (`iTXt`, panics if <2 bytes follow NUL); compression flag/method unvalidated.
+/// CONTRACT: malformed or truncated chunk payloads are skipped, never slice-panicked: `iCCP`
+/// requires a name NUL, a compression-method byte of 0 (zlib) and a stream; `iTXt` requires the
+/// compression flag 0 (uncompressed; compressed text is not inflated) and method 0 after its
+/// keyword NUL (`png_xmp_text`). Inflate failure is ignored.
 fn parse_png(data: &[u8], metadata: &mut Metadata) {
     let mut offset = 8usize;
     while offset + 12 <= data.len() {
@@ -624,32 +626,19 @@ fn parse_png(data: &[u8], metadata: &mut Metadata) {
         match kind {
             b"eXIf" => parse_tiff(chunk, metadata),
             b"iCCP" => {
-                // UNIT: iCCP = name, NUL, compression-method byte, zlib stream; method unchecked, inflate failure ignored.
+                // UNIT: iCCP = name NUL, compression-method byte (0 = zlib), zlib stream.
+                // CONTRACT: missing method byte, method != 0 or missing stream -> ignored.
                 if let Some(nul) = chunk.iter().position(|&b| b == 0) {
-                    if let Some(profile) = inflate(&chunk[nul + 2..]) {
-                        take_icc(&profile, metadata);
+                    if chunk.get(nul + 1) == Some(&0) {
+                        if let Some(profile) = chunk.get(nul + 2..).and_then(inflate) {
+                            take_icc(&profile, metadata);
+                        }
                     }
                 }
             }
             b"iTXt" | b"tEXt" => {
-                if let Some(nul) = chunk.iter().position(|&b| b == 0) {
-                    let keyword = &chunk[..nul];
-                    if keyword == b"XML:com.adobe.xmp" {
-                        // UNIT: iTXt = keyword NUL, flag, method, language NUL, translated NUL, text;
-                        // code skips 2 NULs in `chunk[nul + 3..]`; compressed text not inflated.
-                        let text = if kind == b"iTXt" {
-                            let rest = &chunk[nul + 3..];
-                            rest.iter()
-                                .enumerate()
-                                .filter(|(_, &b)| b == 0)
-                                .nth(1)
-                                .and_then(|(index, _)| rest.get(index + 1..))
-                                .unwrap_or(rest)
-                        } else {
-                            &chunk[nul + 1..]
-                        };
-                        parse_xmp(text, metadata);
-                    }
+                if let Some(text) = png_xmp_text(chunk, kind) {
+                    parse_xmp(text, metadata);
                 }
             }
             b"caBX" => parse_c2pa(chunk, metadata),
@@ -658,6 +647,36 @@ fn parse_png(data: &[u8], metadata: &mut Metadata) {
 
         offset += 12 + length;
     }
+}
+
+/// Text of a PNG `tEXt`/`iTXt` chunk only when its keyword is `XML:com.adobe.xmp`; `None` for any
+/// other keyword or a chunk too short for the header its kind needs. Never panics on a truncated
+/// chunk (every read is `get`).
+/// CONTRACT: `tEXt` text follows the keyword NUL. `iTXt` needs the compression-flag byte
+/// (`nul + 1`) and method byte (`nul + 2`); both must be 0 (`uncompressed`, zlib), since compressed
+/// text is not inflated and is skipped. Text then follows the second of the two NULs after the
+/// flag/method pair (language tag NUL, translated keyword NUL), falling back to the remaining
+/// bytes when fewer than two NULs follow.
+fn png_xmp_text<'a>(chunk: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
+    let nul = chunk.iter().position(|&b| b == 0)?;
+    if chunk.get(..nul)? != b"XML:com.adobe.xmp" {
+        return None;
+    }
+    if kind == b"tEXt" {
+        return chunk.get(nul + 1..);
+    }
+    if *chunk.get(nul + 1)? != 0 || *chunk.get(nul + 2)? != 0 {
+        return None;
+    }
+    let rest = chunk.get(nul + 3..)?;
+    Some(
+        rest.iter()
+            .enumerate()
+            .filter(|(_, &b)| b == 0)
+            .nth(1)
+            .and_then(|(index, _)| rest.get(index + 1..))
+            .unwrap_or(rest),
+    )
 }
 
 /// Walk WebP RIFF chunks (`EXIF`, `XMP `, `ICCP`; odd lengths padded 1 byte): `EXIF` strips an
@@ -1687,3 +1706,115 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod png_chunk_tests {
+    use super::{parse_png, Metadata};
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    /// PNG signature + one chunk (`kind`, `payload`, zero CRC; `parse_png` does not verify CRCs).
+    fn png_with_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        data.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        data.extend_from_slice(kind);
+        data.extend_from_slice(payload);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        data
+    }
+
+    fn parse(data: &[u8]) -> Metadata {
+        let mut metadata = Metadata::default();
+        parse_png(data, &mut metadata);
+        metadata
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).expect("compress test payload");
+        encoder.finish().expect("finish test zlib stream")
+    }
+
+    const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
+
+    #[test]
+    fn truncated_iccp_chunks_are_skipped_without_panicking() {
+        // Name + NUL with no method byte, method != 0, and a missing zlib stream must all be
+        // ignored instead of slicing past the end of the chunk.
+        for payload in [
+            b"profile".as_slice(),
+            b"profile\0".as_slice(),
+            b"profile\0\0".as_slice(),
+            b"profile\0\x01x".as_slice(),
+            b"\0".as_slice(),
+        ] {
+            let metadata = parse(&png_with_chunk(b"iCCP", payload));
+            assert!(
+                metadata.icc.is_none(),
+                "no ICC from malformed iCCP {payload:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_iccp_chunk_with_method_zero_still_yields_its_icc_profile() {
+        let mut profile = vec![0u8; 132];
+        profile[0..4].copy_from_slice(&132u32.to_be_bytes());
+        profile[8..12].copy_from_slice(b"\x02\x10\x00\x00");
+        profile[12..16].copy_from_slice(b"mntr");
+        profile[16..20].copy_from_slice(b"RGB ");
+        let mut payload = b"icc\0\0".to_vec(); // name, NUL, method 0 (zlib)
+        payload.extend_from_slice(&zlib(&profile));
+
+        let metadata = parse(&png_with_chunk(b"iCCP", &payload));
+        let icc = metadata.icc.expect("ICC profile decoded");
+        assert_eq!(icc.bytes.as_slice(), profile.as_slice());
+    }
+
+    #[test]
+    fn truncated_itxt_chunks_are_skipped_without_panicking() {
+        for payload in [
+            b"XML:com.adobe.xmp".as_slice(),
+            b"XML:com.adobe.xmp\0".as_slice(),
+            b"XML:com.adobe.xmp\0\0".as_slice(),
+            b"XML:com.adobe.xmp\0\0\0".as_slice(),
+            b"XML:com.adobe.xmp\0\0\0\0".as_slice(),
+        ] {
+            let metadata = parse(&png_with_chunk(b"iTXt", payload));
+            assert!(
+                metadata.xmp.is_none(),
+                "no XMP from truncated iTXt {payload:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_or_mislabelled_itxt_is_not_parsed_as_xmp() {
+        let mut compressed = b"XML:com.adobe.xmp\0\x01\x00\0\0".to_vec();
+        compressed.extend_from_slice(&zlib(XMP.as_bytes()));
+        let mut bad_method = b"XML:com.adobe.xmp\0\x00\x01\0\0".to_vec();
+        bad_method.extend_from_slice(XMP.as_bytes());
+
+        for payload in [compressed, bad_method] {
+            let metadata = parse(&png_with_chunk(b"iTXt", &payload));
+            assert!(
+                metadata.xmp.is_none(),
+                "compressed/unknown-method iTXt is ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn uncompressed_itxt_xmp_is_still_parsed() {
+        let mut payload = b"XML:com.adobe.xmp\0\x00\x00\0\0".to_vec();
+        payload.extend_from_slice(XMP.as_bytes());
+
+        let metadata = parse(&png_with_chunk(b"iTXt", &payload));
+        let xmp = metadata.xmp.expect("XMP text parsed");
+        assert!(xmp
+            .rows
+            .iter()
+            .any(|(name, value)| name == "Rating" && value == "4"));
+    }
+}

@@ -54,8 +54,8 @@ use super::ids::{
     ID_TRAY_VIDEO_HW_ACCEL, ID_TRAY_VIDEO_LOOP, ID_TRAY_VIDEO_SCALE_BASE, ID_TRAY_VIDEO_SHUFFLE,
     ID_TRAY_VIDEO_SUBTITLES, ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE,
     ID_TRAY_WEBVIEW_PDF_IDLE_BASE, ID_TRAY_ZOOM_BACKGROUND_BASE, IMAGE_CACHE_SIZE_CHOICES_MB,
-    MAX_TRAY_CUSTOM_THEMES, OTHERS_CACHE_SIZE_CHOICES_MB, TRAY_CUSTOM_THEMES, TRAY_LANGUAGES,
-    ZOOM_BACKGROUND_CHOICES,
+    MAX_TRAY_CUSTOM_THEMES, MAX_TRAY_LANGUAGES, OTHERS_CACHE_SIZE_CHOICES_MB, TRAY_CUSTOM_THEMES,
+    TRAY_LANGUAGES, ZOOM_BACKGROUND_CHOICES,
 };
 use super::submenus::{
     animated_webp_budget_label, append_afk_timer_menu, append_audio_scale_menu, append_avoid_menu,
@@ -2414,20 +2414,24 @@ pub(super) unsafe fn populate_context_menu(
 /// Row name is the locale's own `_name` in its own script plus its code (`{name} ({code})`); an
 /// unreadable file keeps its row with the `row_file_error` label while the baked fallback
 /// answers. Radio mark comes from the locale in force (`lang::resolved`): `System Default` when
-/// setting is empty/`system`, else the resolved locale's row (unknown code falls back to index 0,
-/// English). Stores listed codes in `TRAY_LANGUAGES` for click lookup
-/// (`set_language_from_menu`); cap is `MAX_TRAY_LANGUAGES` (`ids.rs`).
+/// setting is empty/`system`, else the resolved locale's row (unknown code, or a locale past the
+/// `MAX_TRAY_LANGUAGES` cap, falls back to index 0, English). Stores listed codes in
+/// `TRAY_LANGUAGES` for click lookup (`set_language_from_menu`). The listed rows are truncated to
+/// `MAX_TRAY_LANGUAGES` (`ids.rs`) so `ID_TRAY_LANGUAGE_BASE + index` never spills into
+/// `ID_TRAY_LANGUAGE_OPEN_FOLDER`; the folder-file rows below still resolve against the full
+/// `locales` list.
 unsafe fn populate_language_menu(menu: HMENU) {
     let setting = crate::lang::setting();
     let resolved = crate::lang::resolved();
     let locales = crate::lang::locales();
+    let listed_locales = listed_languages(&locales);
 
     let system_chosen =
         setting.trim().is_empty() || setting.eq_ignore_ascii_case(crate::lang::SYSTEM);
     let checked_id = if system_chosen {
         ID_TRAY_LANGUAGE_SYSTEM
     } else {
-        let index = locales
+        let index = listed_locales
             .iter()
             .position(|locale| locale.code.eq_ignore_ascii_case(&resolved))
             .unwrap_or(0);
@@ -2442,8 +2446,8 @@ unsafe fn populate_language_menu(menu: HMENU) {
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    let mut listed = Vec::with_capacity(locales.len());
-    for (index, locale) in locales.iter().enumerate() {
+    let mut listed = Vec::with_capacity(listed_locales.len());
+    for (index, locale) in listed_locales.iter().enumerate() {
         let label = if locale.file_error {
             crate::lang::trf!(
                 "tray.language.row_file_error",
@@ -2467,7 +2471,7 @@ unsafe fn populate_language_menu(menu: HMENU) {
     let _ = CheckMenuRadioItem(
         menu,
         ID_TRAY_LANGUAGE_SYSTEM as u32,
-        (ID_TRAY_LANGUAGE_BASE + locales.len().saturating_sub(1) as u16) as u32,
+        (ID_TRAY_LANGUAGE_BASE + listed_locales.len().saturating_sub(1) as u16) as u32,
         checked_id as u32,
         MF_BYCOMMAND.0,
     );
@@ -2506,6 +2510,13 @@ unsafe fn populate_language_menu(menu: HMENU) {
     }
 }
 
+/// The slice of `locales` the `Language` submenu lists as radio rows: at most
+/// `MAX_TRAY_LANGUAGES` entries, so `ID_TRAY_LANGUAGE_BASE + index` stays inside the
+/// `ID_TRAY_LANGUAGE_BASE..ID_TRAY_LANGUAGE_OPEN_FOLDER` id span (`ids.rs`).
+fn listed_languages(locales: &[crate::lang::LocaleInfo]) -> &[crate::lang::LocaleInfo] {
+    &locales[..locales.len().min(MAX_TRAY_LANGUAGES)]
+}
+
 /// Label for the `Subtitles` row: `Subtitles (MPV)` when mpv will play (`engine == Mpv`, or
 /// `Best` with mpv installed) — mpv loads embedded tracks and nearby `.srt` itself, no
 /// extraction; `Subtitles (Expensive)` otherwise (app probes the film and copies a track out
@@ -2521,5 +2532,44 @@ pub(super) fn subtitles_label(engine: VideoEngine, mpv_installed: bool) -> Strin
         crate::lang::tr!("tray.subtitles_mpv")
     } else {
         crate::lang::tr!("tray.subtitles_expensive")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn locale(code: &str) -> crate::lang::LocaleInfo {
+        crate::lang::LocaleInfo {
+            code: code.to_string(),
+            name: code.to_string(),
+            has_user_file: false,
+            file_error: false,
+            missing: 0,
+        }
+    }
+
+    /// `listed_languages` caps the `Language` submenu rows at `MAX_TRAY_LANGUAGES`, so
+    /// `ID_TRAY_LANGUAGE_BASE + index` cannot spill into `ID_TRAY_LANGUAGE_OPEN_FOLDER`, and
+    /// keeps the order `lang::locales()` gave; fewer locales pass through unchanged.
+    #[test]
+    fn the_language_menu_lists_no_more_than_the_id_span_allows() {
+        let over: Vec<_> = (0..MAX_TRAY_LANGUAGES + 5)
+            .map(|index| locale(&format!("l{index}")))
+            .collect();
+        let listed = listed_languages(&over);
+        let last_code = format!("l{}", MAX_TRAY_LANGUAGES - 1);
+        assert_eq!(listed.len(), MAX_TRAY_LANGUAGES);
+        assert_eq!(listed.first().map(|entry| entry.code.as_str()), Some("l0"));
+        assert_eq!(
+            listed.last().map(|entry| entry.code.as_str()),
+            Some(last_code.as_str())
+        );
+
+        let exact: Vec<_> = (0..MAX_TRAY_LANGUAGES)
+            .map(|index| locale(&format!("l{index}")))
+            .collect();
+        assert_eq!(listed_languages(&exact).len(), MAX_TRAY_LANGUAGES);
+        assert!(listed_languages(&[]).is_empty());
     }
 }

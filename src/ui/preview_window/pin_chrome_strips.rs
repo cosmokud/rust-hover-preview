@@ -1022,9 +1022,8 @@ unsafe fn set_the_strip_at(
 /// ORDER: `pin_info_panel::sync()` -> `place_the_chrome_strips()` (place before carrying pixels, so a
 /// box the paint has not caught up with matches no surface size and the strip stays hidden until the
 /// next paint) -> read `the_strips_state()`.
-/// GOTCHA: the no-state branch hides caption/transport/volume strips and both popups but NOT
-/// `fps_strip()`; and the later `let (Some(transport), Some(volume))` / `let Some(fps)` early returns
-/// skip caption sync entirely when any strip handle is missing.
+/// GOTCHA: the later `let (Some(transport), Some(volume))` / `let Some(fps)` early returns skip
+/// caption sync entirely when any strip handle is missing.
 pub(super) unsafe fn sync_the_chrome_strips() {
     // Persistent Pin Mode Info Panel follows every chrome sync, including painted updates that just
     // changed the file the pin shows (`pin_info_panel::sync`).
@@ -1033,12 +1032,13 @@ pub(super) unsafe fn sync_the_chrome_strips() {
     place_the_chrome_strips();
 
     let Some(state) = the_strips_state() else {
-        // No pin or collapsed into bubble: hide caption/transport/volume strips and both popups
-        // (`fps_strip()` is not in this list; see GOTCHA above).
+        // No pin or collapsed into bubble: hide caption/transport/volume/fps strips and both popups
+        // (`fps_strip()` is in this list: a visible pace strip must not outlive the pin/collapse).
         for strip in [
             caption_strip(),
             transport_strip(),
             volume_strip(),
+            fps_strip(),
             caption_popup(),
             tooltip_popup(),
         ]

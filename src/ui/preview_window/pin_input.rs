@@ -1030,20 +1030,28 @@ pub(super) fn pin_point_is_fps_button(x: i32, y: i32) -> bool {
     })
 }
 
-/// FPS panel box for the installed pin (`pinned_fps_panel(pin)`): `None` only when no pin or
-/// `pinned_fps_button(pin)` is `None` (collapsed or not animated). GOTCHA: `PinFps::open` is not
-/// checked here -- paint gates on `paint.fps.open && fps_popup`, while `pinned_fps_press` /
-/// `pinned_fps_drag` hit-test the box as returned.
+/// FPS panel box for the installed pin: `Some` while `PinFps::open` and `pinned_fps_panel(pin)`
+/// returns a panel, else `None` (mirrors `pinned_volume_geometry`).
+/// CONTRACT: single answer shared by paint (`paint.rs` `paint.fps_popup`) and hit tests
+/// (`pinned_fps_press`/`pinned_fps_drag`), so the panel drawn is the panel answered. The
+/// `PinFps::open` gate is what keeps a press in the invisible panel box above the FPS button from
+/// capturing the pointer and changing the pace while the popup is closed; the button's own toggle
+/// (`pinned_transport_release` -> `toggle_pin_fps`) never goes through this box.
 /// XREF: panel placed by `pin_chrome::fps_popup_from_button` (same base panel as
 /// `volume_popup_from_button` plus the FPS readout top inset).
 pub(super) fn pinned_fps_geometry() -> Option<pin_chrome::VolumePopup> {
     let pinned = pin_state()?;
-    pinned_fps_panel(pinned.pin()?)
+    let pin = pinned.pin()?;
+
+    pin.fps.open.then(|| pinned_fps_panel(pin)).flatten()
 }
 
 /// FPS popup geometry for the pin in hand: the drag-held box while `PinFps::dragging`, else the
 /// panel laid out above `pinned_fps_button` by `pin_chrome::fps_popup_from_button` (see
 /// `pinned_fps_geometry`).
+/// CONTRACT: does not check `PinFps::open`; callers gate on open where it matters
+/// (`pinned_fps_geometry` for paint and hit tests, `publish_pin_fps_region`,
+/// `pin_chrome_strips::the_strips_state`).
 pub(super) fn pinned_fps_panel(pin: &PinnedPreview) -> Option<pin_chrome::VolumePopup> {
     // GOTCHA: while dragging, keep the box the drag began on (`PinFps::held`); a chrome/card
     // re-layout under the hand would otherwise move the groove out from under the knob.
@@ -1126,7 +1134,9 @@ pub(super) unsafe fn reset_pin_fps(hwnd: HWND) {
     render_layered_preview(hwnd);
 }
 
-/// Left press on the FPS popup: hit-tests `popup.panel`; a pair (`double_click`) resets the pace via
+/// Left press on the FPS popup: hit-tests `popup.panel` as `pinned_fps_geometry()` answers it
+/// (`None` while `PinFps::open` is false, so a press over the closed popup's box falls through to
+/// the other pin arms); a pair (`double_click`) resets the pace via
 /// `reset_pin_fps` (no capture, no drag); otherwise captures, sets `PinFps::dragging` and
 /// `PinFps::held`, and applies
 /// `set_pin_fps(pin_chrome::fps_at(y, popup.track, current_animated_fps_max()))`.

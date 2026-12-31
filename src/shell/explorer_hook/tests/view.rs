@@ -1,6 +1,6 @@
 use super::*;
 
-/// `sort_key_of` maps the four property keys whose column order the pin's previous/next can reproduce (`src/shell/explorer_hook/view_sort.rs::SortKey`: `PKEY_ITEM_NAME_DISPLAY`, `PKEY_DATE_MODIFIED`, `PKEY_SIZE`, and the app's pid-26 `PKEY_FILE_TYPE`) to their `SortKey`; the first three are `FMTID_Storage` System keys while `PKEY_FILE_TYPE` is suspect (not a defined Windows property key; see the `view_sort.rs` GOTCHA); keys are compared whole, never by localized column names.
+/// `sort_key_of` maps the four property keys whose column order the pin's previous/next can reproduce (`src/shell/explorer_hook/view_sort.rs::SortKey`: `PKEY_ITEM_NAME_DISPLAY`, `PKEY_DATE_MODIFIED`, `PKEY_SIZE`, and `PKEY_FILE_TYPE`) to their `SortKey`; all four are `FMTID_Storage` System keys matching Windows' own `PKEY_*` definitions (`PKEY_FILE_TYPE` is `PKEY_ItemTypeText`, pid 4, Explorer's `Type` sort column — see the `view_sort.rs` GOTCHA); keys are compared whole, never by localized column names.
 /// CONTRACT: any other `PROPERTYKEY` -> `None` (e.g. `Date created`, same fmtid pid 15); `src/shell/explorer_hook/view_sort.rs::note_view_sort` then removes the folder's remembered sort (`VIEW_SORT`) and `src/ui/preview_window/pin_navigation.rs` walks in name order.
 #[test]
 fn a_sort_column_is_told_apart_by_the_property_it_is_on() {

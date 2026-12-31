@@ -17,9 +17,10 @@ use super::*;
 /// rather than the key, which would spend the press bit (see `publish_pin_media_press`,
 /// `settle_pinned_engine_press`, `src/ui/preview_window/pin_drag.rs`).
 ///
-/// GOTCHA: the combined press-bit pass is here; `pin_drag::the_left_button_is_down_now` reads a
-/// `GetKeyState` level (spends nothing), but high-bit-only `GetAsyncKeyState` reads in
-/// `src/ui/preview_window/f3d_player.rs::the_drags_button_is_down` still touch the key's press bit.
+/// GOTCHA: the combined press-bit pass is the only `GetAsyncKeyState` reader of these buttons;
+/// `pin_drag::the_left_button_is_down_now` and
+/// `src/ui/preview_window/f3d_player.rs::the_drags_button_is_down` read `GetKeyState` levels
+/// (spends nothing, so they never steal the press bit this pass owns).
 #[derive(Clone, Copy, Default)]
 pub(super) struct MouseButtons {
     /// Whether any of the three is down (`0x8000`) or was just pressed; read by the page-drag hold

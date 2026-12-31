@@ -475,10 +475,10 @@ pub(super) fn clear_pointer_hold() {
 /// 1. `TEXT_PREVIEW_HOLDING` set: answer is `POINTER_HOLD_REGIONS.holds(x, y)` only (journey +
 ///    preview for a hover, pinned window box for a pin); engine/wait rules are skipped.
 /// 2. Running engine page: `ENGINE_PAGE_RUNS` set and `engine_page_holds` true for `(x, y)`,
-///    `preview_screen_rect().unwrap_or((0, 0, 0, 0))`, `true`, `ENGINE_PAGE_DRAG`. A running page
-///    is held through its engine rect and through a drag that began in it (the drag may orbit/pan
-///    outside); non-running engine docs (SVG, font specimen) are dismissed on pointer arrival as
-///    before.
+///    `crate::app::seam::preview_screen_rect().unwrap_or((0, 0, 0, 0))`, `true`, `ENGINE_PAGE_DRAG`.
+///    A running page is held through its engine rect and through a drag that began in it (the
+///    drag may orbit/pan outside); non-running engine docs (SVG, font specimen) are dismissed on
+///    pointer arrival as before.
 /// 3. Waiting spinner: `WAITING_PREVIEW_HOLDING` && the published `POINTER_ITEM_BOX` holds
 ///    `(x, y)`. No published item box is NOT a hold (reverse of the reveal rule): a hold makes the
 ///    hook leave the mouse alone, so it is taken only on an answer; dismissing an unread wait costs
@@ -492,18 +492,18 @@ pub fn preview_pointer_hold(x: i32, y: i32) -> bool {
         return POINTER_HOLD_REGIONS.holds(x, y);
     }
 
-    // Page rule: `ENGINE_PAGE_RUNS` is the published seam fact (loop-written); the rect comes from
-    // `preview_screen_rect()` = `src/ui/preview_window/requests.rs::preview_screen_rect` (local
-    // `webview_preview::screen_rect()` or a visible pin/preview/player window), NOT the published
-    // `crate::app::seam::PREVIEW_SCREEN_RECT`. GOTCHA: in a two-process run the hook's (tray) process
-    // has no local preview window or engine state, so this call yields `None` -> `(0, 0, 0, 0)` and
-    // only `ENGINE_PAGE_DRAG` holds; single-process/test sees the real rect. `ENGINE_PAGE_RUNS`
-    // gates first: a running page implies an engine window is shown.
+    // Page rule: `ENGINE_PAGE_RUNS` and `PREVIEW_SCREEN_RECT` are both published seam facts
+    // (loop-written, read through the serving block); the rect comes from
+    // `crate::app::seam::preview_screen_rect()` = `PREVIEW_SCREEN_RECT`, NOT the process-local
+    // `src/ui/preview_window/requests.rs::preview_screen_rect` (which asks this process's own
+    // engine/windows and is `None` in a two-process run's hook process). GOTCHA: the published rect
+    // can be up to one preview tick stale; `ENGINE_PAGE_RUNS` gates first, and a running page
+    // implies an engine window is shown, so a stale `None` only lasts until the next tick.
     if ENGINE_PAGE_RUNS.load(Ordering::Acquire)
         && engine_page_holds(
             x,
             y,
-            preview_screen_rect().unwrap_or((0, 0, 0, 0)),
+            crate::app::seam::preview_screen_rect().unwrap_or((0, 0, 0, 0)),
             true,
             ENGINE_PAGE_DRAG.load(Ordering::Acquire),
         )

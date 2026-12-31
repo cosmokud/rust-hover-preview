@@ -350,7 +350,7 @@ impl RestartReason {
 }
 
 /// Relaunch the pinned player at `seconds` without a hover handover
-/// (`relaunch_pinned_player(.., handover = false, reason)`).
+/// (`relaunch_pinned_player(.., handover = false, reason, kind = None)`).
 ///
 /// Callers and `holding` (new player starts held; `transport.begun(seconds, pid != 0, holding)`):
 /// - `Seek`: ffplay seek relaunch (`seek_pinned_playback`, `holding = pinned_is_held()`);
@@ -378,7 +378,7 @@ pub(super) fn restart_pinned_player(
     holding: bool,
     reason: RestartReason,
 ) {
-    relaunch_pinned_player(path, content, seconds, holding, false, reason);
+    relaunch_pinned_player(path, content, seconds, holding, false, reason, None);
 }
 
 /// Relaunch the pin's film because it has no sound at all: `audio_guard`'s last rung
@@ -436,11 +436,27 @@ pub(super) fn begin_the_pinned_film_at_the_hovers_frame(
     seconds: f64,
     holding: bool,
 ) {
-    relaunch_pinned_player(path, content, seconds, holding, true, RestartReason::Engine);
+    relaunch_pinned_player(
+        path,
+        content,
+        seconds,
+        holding,
+        true,
+        RestartReason::Engine,
+        None,
+    );
 }
 
-/// The relaunch both roads above are; `handover` marks a hover take-up
-/// (`begin_the_pinned_film_at_the_hovers_frame`).
+/// The relaunch `restart_pinned_player` and `begin_the_pinned_film_at_the_hovers_frame` share;
+/// `handover` marks a hover take-up (`begin_the_pinned_film_at_the_hovers_frame`).
+///
+/// CONTRACT: `kind` is the launching file's media kind where the caller knows it, forwarded to
+/// `start_video_playback`. Every video relaunch passes `None` (the host question then resolves
+/// `current_media_type`; only the model branch needs a literal kind, see the GOTCHA on
+/// `video_playback.rs::start_video_playback_where`). The Model arm of
+/// `begin_the_adopted_film_in_the_host` is the one caller that passes `Some(MediaType::Model)`:
+/// `restart_pinned_player` would hand `None` to `start_video_playback` and the model would fall
+/// into the mpv/ffplay road instead of `f3d_player::launch`.
 fn relaunch_pinned_player(
     path: &PathBuf,
     content: ScreenRegion,
@@ -448,6 +464,7 @@ fn relaunch_pinned_player(
     holding: bool,
     handover: bool,
     reason: RestartReason,
+    kind: Option<MediaType>,
 ) {
     #[cfg(test)]
     {
@@ -543,7 +560,7 @@ fn relaunch_pinned_player(
     mpv_ipc::forget_pipe(replaced);
 
     let process = start_video_playback(
-        path, content.0, content.1, width, height, seconds, handover, volume, subtitle, None,
+        path, content.0, content.1, width, height, seconds, handover, volume, subtitle, kind,
     );
     let pid = process.as_ref().map(|player| player.id()).unwrap_or(0);
     note_pin_trace!(
@@ -1231,7 +1248,9 @@ pub(super) fn adopt_the_hovered_film_in_the_host(host: HWND) -> bool {
 /// false (also requires `pin_is_its_own_window()`); no `film_host()`; or
 /// `the_pinned_player_was_begun_in_the_host()`.
 /// `MediaType::Model`: no frame to freeze or playhead to carry — restarts at `0.0` with
-/// `RestartReason::Engine` and returns `false` (even with `VIDEO_PID == 0`; `f3d_player`).
+/// `RestartReason::Engine` and `kind = Some(MediaType::Model)` (the explicit kind is what reaches
+/// `f3d_player::launch`; `restart_pinned_player` passes `None`) and returns `false` (even with
+/// `VIDEO_PID == 0`; `f3d_player`).
 /// Otherwise `VIDEO_PID == 0` returns `false` (film not started).
 /// `VideoRoute::Mpv`: `begin_the_pinned_film_at_the_hovers_frame(&path, content, seconds,
 /// holding)` (hover frozen in place, `time-pos` read back, new mpv launched `--pause` on that frame;
@@ -1254,8 +1273,20 @@ pub(super) fn begin_the_adopted_film_in_the_host() -> bool {
 
     // Model: no frame to freeze and no playhead to carry; a viewer that died with its hover is
     // pid 0, and the pin restarts it at the band with `seconds = 0.0` (`f3d_player`).
+    // GOTCHA: call `relaunch_pinned_player` with `Some(MediaType::Model)` directly —
+    // `restart_pinned_player` passes `None`, and `start_video_playback_where` tests
+    // `kind == Some(MediaType::Model)` literally, so `None` would launch the model through the
+    // mpv/ffplay road instead of f3d.
     if current_media_type() == Some(MediaType::Model) {
-        restart_pinned_player(&path, content, 0.0, false, RestartReason::Engine);
+        relaunch_pinned_player(
+            &path,
+            content,
+            0.0,
+            false,
+            false,
+            RestartReason::Engine,
+            Some(MediaType::Model),
+        );
         return false;
     }
 

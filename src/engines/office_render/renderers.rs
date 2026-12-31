@@ -47,9 +47,9 @@ const PICTURE_MAX_PIXELS_WIDTH: f64 = 900.0;
 const PICTURE_MAX_PIXELS_HEIGHT: f64 = 700.0;
 /// Minimum rows a picture window may be cut down to in `picture_range`.
 /// UNIT: cells (4).
-/// GOTCHA: `picture_range` clamps fitted size to `PICTURE_MIN_ROWS..=rows` after clamping the
-/// input to `1..=PICTURE_MAX_ROWS`; a used range with fewer than 4 rows (or 3 columns) that
-/// exceeds the pixel budget makes `i32::clamp(min > max)` panic. Not fixed in comments-only batch.
+/// CONTRACT: `picture_range` clamps a fitted size to `PICTURE_MIN_ROWS.min(rows)..=rows` (see
+/// `fitted_cells`), so a used range with fewer than 4 rows (or 3 columns) that exceeds the pixel
+/// budget stays at its own size instead of panicking in `i32::clamp(min > max)`.
 const PICTURE_MIN_ROWS: i32 = 4;
 /// Minimum columns a picture window may be cut down to in `picture_range`; see `PICTURE_MIN_ROWS`.
 /// UNIT: cells (3).
@@ -431,11 +431,10 @@ fn copy_used_range_picture(workbook: &Object, target: &RenderTarget) -> bool {
 /// until its `Width`/`Height` points fit `PICTURE_MAX_PIXELS_WIDTH` x `PICTURE_MAX_PIXELS_HEIGHT`.
 /// CONTRACT: reads only range measurements (`Width`, `Height`), never cells, so cost is
 /// independent of sheet size. Each cut scales rows/columns proportionally to the overage (not
-/// halving), clamped to `PICTURE_MIN_ROWS..=rows` / `PICTURE_MIN_COLUMNS..=columns`; stops early
-/// after `PICTURE_FIT_ATTEMPTS` or when either measurement is unavailable, returning the last range.
-/// GOTCHA: because the input clamp is `1..=MAX`, a used range under `PICTURE_MIN_ROWS` rows or
-/// `PICTURE_MIN_COLUMNS` columns that still exceeds the pixel budget hits `i32::clamp(min > max)`
-/// and panics; see `PICTURE_MIN_ROWS`.
+/// halving) via `fitted_cells`, clamped to `PICTURE_MIN_ROWS.min(rows)..=rows` /
+/// `PICTURE_MIN_COLUMNS.min(columns)..=columns` (a used range smaller than the minimum stays at
+/// its own size and never calls `clamp` with `min > max`); stops early after
+/// `PICTURE_FIT_ATTEMPTS` or when either measurement is unavailable, returning the last range.
 fn picture_range(used: &Object, rows: i32, columns: i32) -> Option<Object> {
     let mut rows = rows.clamp(1, PICTURE_MAX_ROWS);
     let mut columns = columns.clamp(1, PICTURE_MAX_COLUMNS);
@@ -451,27 +450,12 @@ fn picture_range(used: &Object, rows: i32, columns: i32) -> Option<Object> {
             break;
         };
 
-        let width_px = width * PICTURE_PIXELS_PER_POINT;
-        let height_px = height * PICTURE_PIXELS_PER_POINT;
-        if width_px <= PICTURE_MAX_PIXELS_WIDTH && height_px <= PICTURE_MAX_PIXELS_HEIGHT {
+        let Some((fitted_rows, fitted_columns)) = fitted_cells(rows, columns, width, height) else {
             break;
-        }
-
-        let fitted_rows = if height_px > PICTURE_MAX_PIXELS_HEIGHT {
-            (rows as f64 * PICTURE_MAX_PIXELS_HEIGHT / height_px).floor() as i32
-        } else {
-            rows
         };
-        let fitted_columns = if width_px > PICTURE_MAX_PIXELS_WIDTH {
-            (columns as f64 * PICTURE_MAX_PIXELS_WIDTH / width_px).floor() as i32
-        } else {
-            columns
-        };
-
-        let fitted_rows = fitted_rows.clamp(PICTURE_MIN_ROWS, rows);
-        let fitted_columns = fitted_columns.clamp(PICTURE_MIN_COLUMNS, columns);
         // CONTRACT: progress stops when clamping yields the same rows/columns (fitted budget
-        // below one cell); copy the current window as it stands.
+        // below one cell, or window already at its own minimum); copy the current window as it
+        // stands.
         if fitted_rows == rows && fitted_columns == columns {
             break;
         }
@@ -482,6 +466,38 @@ fn picture_range(used: &Object, rows: i32, columns: i32) -> Option<Object> {
     }
 
     range
+}
+
+/// Next `(rows, columns)` fit for a `rows` x `columns` window measured at `width` x `height`
+/// points: `None` when both scaled dimensions already fit `PICTURE_MAX_PIXELS_WIDTH` x
+/// `PICTURE_MAX_PIXELS_HEIGHT`. Each over-budget dimension is scaled proportionally to the
+/// overage and floored, then clamped to `PICTURE_MIN_ROWS.min(rows)..=rows` /
+/// `PICTURE_MIN_COLUMNS.min(columns)..=columns`.
+/// CONTRACT: the lower clamp bound is `min(current)` so a window smaller than `PICTURE_MIN_ROWS`
+/// / `PICTURE_MIN_COLUMNS` never reaches `i32::clamp` with `min > max`; it stays at its own size
+/// instead of panicking.
+fn fitted_cells(rows: i32, columns: i32, width: f64, height: f64) -> Option<(i32, i32)> {
+    let width_px = width * PICTURE_PIXELS_PER_POINT;
+    let height_px = height * PICTURE_PIXELS_PER_POINT;
+    if width_px <= PICTURE_MAX_PIXELS_WIDTH && height_px <= PICTURE_MAX_PIXELS_HEIGHT {
+        return None;
+    }
+
+    let fitted_rows = if height_px > PICTURE_MAX_PIXELS_HEIGHT {
+        (rows as f64 * PICTURE_MAX_PIXELS_HEIGHT / height_px).floor() as i32
+    } else {
+        rows
+    };
+    let fitted_columns = if width_px > PICTURE_MAX_PIXELS_WIDTH {
+        (columns as f64 * PICTURE_MAX_PIXELS_WIDTH / width_px).floor() as i32
+    } else {
+        columns
+    };
+
+    Some((
+        fitted_rows.clamp(PICTURE_MIN_ROWS.min(rows), rows),
+        fitted_columns.clamp(PICTURE_MIN_COLUMNS.min(columns), columns),
+    ))
 }
 
 /// Resize `range` to its top-left `rows` by `columns` cells via positional `Range.Resize`; `None`
@@ -613,9 +629,9 @@ fn picture_error(error: image::ImageError) -> std::io::Error {
 /// UNIT: byte offsets; little-endian `BITMAPINFOHEADER` fields read: `biSize` at 0..4 (must be
 /// `40..=dib.len()`), `biBitCount` u16 at 14..16, `biClrUsed` u32 at 32..36. Palette entries are
 /// `biClrUsed` when non-zero, else `1 << biBitCount` for `biBitCount <= 8`, else 0; 4 bytes each.
-/// CONTRACT: `None` when the DIB is too short for a field or `biSize` is outside `40..=len`.
-/// GOTCHA: `palette_entries * 4` is `u32` arithmetic and can overflow/panic on a hostile
-/// `biClrUsed` value (not guarded; comments-only batch).
+/// CONTRACT: `None` when the DIB is too short for a field, `biSize` is outside `40..=len`, the
+/// `14 + biSize + palette_entries * 4` arithmetic overflows `u32` (hostile `biClrUsed`), or the
+/// resulting offset lies past `dib.len()`; callers fall back to the 54-byte header (`write_png`).
 fn dib_pixel_offset(dib: &[u8]) -> Option<u32> {
     let header = u32::from_le_bytes(dib.get(0..4)?.try_into().ok()?) as usize;
     if header < 40 || header > dib.len() {
@@ -634,7 +650,10 @@ fn dib_pixel_offset(dib: &[u8]) -> Option<u32> {
         0
     };
 
-    Some((14 + header) as u32 + palette_entries * 4)
+    let header_offset = u32::try_from(header).ok()?.checked_add(14)?;
+    let palette_bytes = palette_entries.checked_mul(4)?;
+    let offset = header_offset.checked_add(palette_bytes)?;
+    (offset as usize <= dib.len()).then_some(offset)
 }
 
 /// Export slide 1 of a PowerPoint deck as `target.file("png")` at `slide_export_size`
@@ -940,4 +959,80 @@ pub(super) fn take_render(target: &RenderTarget) -> Option<(PageKind, Vec<u8>)> 
     let _ = std::fs::remove_file(target.file("png.writing"));
 
     taken
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::{dib_pixel_offset, fitted_cells};
+
+    /// Regression: a used range with fewer rows/columns than the picture minimums that still
+    /// exceeds the pixel budget must stay at its own size instead of panicking in `i32::clamp`
+    /// (`min > max`).
+    #[test]
+    fn small_over_budget_windows_never_panic_on_clamp() {
+        assert_eq!(fitted_cells(2, 2, 2000.0, 2000.0), Some((2, 2)));
+        assert_eq!(fitted_cells(1, 1, 4000.0, 4000.0), Some((1, 1)));
+        // Rows below the minimum (4); columns above the minimum (3).
+        assert_eq!(fitted_cells(2, 14, 4000.0, 3000.0), Some((2, 3)));
+        // Columns below the minimum (3); rows above the minimum (4).
+        assert_eq!(fitted_cells(10, 2, 4000.0, 400.0), Some((10, 2)));
+    }
+
+    /// A normal over-budget window still scales each dimension proportionally to the budget and
+    /// keeps the minimums.
+    #[test]
+    fn a_normal_window_scales_towards_the_pixel_budget() {
+        assert_eq!(fitted_cells(40, 14, 2000.0, 1400.0), Some((15, 4)));
+        assert_eq!(fitted_cells(40, 14, 4000.0, 10.0), Some((40, 3)));
+    }
+
+    #[test]
+    fn a_window_within_the_pixel_budget_needs_no_cut() {
+        assert_eq!(fitted_cells(4, 3, 100.0, 100.0), None);
+    }
+
+    fn dib(bit_count: u16, used_colors: u32) -> Vec<u8> {
+        let mut dib = vec![0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[14..16].copy_from_slice(&bit_count.to_le_bytes());
+        dib[32..36].copy_from_slice(&used_colors.to_le_bytes());
+        dib
+    }
+
+    /// Regression: a hostile `biClrUsed` must return `None`, not overflow `palette_entries * 4`
+    /// (debug panic / release wrap).
+    #[test]
+    fn hostile_palette_counts_return_none_instead_of_overflowing() {
+        for used in [0x4000_0000u32, 0x3FFF_FFFF, u32::MAX] {
+            let bytes = dib(8, used);
+            assert_eq!(
+                dib_pixel_offset(&bytes),
+                None,
+                "biClrUsed = {used:#x} must not overflow"
+            );
+        }
+    }
+
+    #[test]
+    fn a_well_formed_dib_reports_the_pixel_offset() {
+        // 8-bit with 16 palette entries: 14 + 40 + 16 * 4 = 118.
+        let mut bytes = dib(8, 16);
+        bytes.resize(118, 0);
+        assert_eq!(dib_pixel_offset(&bytes), Some(118));
+
+        // `biClrUsed == 0` falls back to `1 << biBitCount` (4-bit: 16 entries -> 118).
+        let mut defaulted = dib(4, 0);
+        defaulted.resize(118, 0);
+        assert_eq!(dib_pixel_offset(&defaulted), Some(118));
+
+        // 24-bit and above carry no palette: 14 + 40 = 54.
+        let mut true_color = dib(24, 0);
+        true_color.resize(54, 0);
+        assert_eq!(dib_pixel_offset(&true_color), Some(54));
+
+        // An offset past the DIB's own bytes is rejected.
+        assert_eq!(dib_pixel_offset(&dib(8, 16)), None);
+        // `biSize` outside `40..=len` is rejected.
+        assert_eq!(dib_pixel_offset(&[0; 39]), None);
+    }
 }

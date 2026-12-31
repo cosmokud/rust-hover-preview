@@ -45,9 +45,10 @@ pub(crate) const CURRENT_VERSION: u32 = 3;
 /// [`apply_pending`] — `Applied::whole_file = true`, both numbers stamped, no `Step` run.
 /// Equals [`BASE_VERSION`] (1), so only an explicit `config_version=0` takes it; a missing version
 /// reads as 1 and runs [`STEPS`].
-/// GOTCHA: `whole_file` currently only selects the `Applied::says_itself` message and marks the
-/// file touched; `AppConfig::load` does not replace the file's settings with recommended ones, it
-/// still applies the file through `apply_ini`.
+/// CONTRACT: `whole_file` only selects the `Applied::says_itself` message and marks the file
+/// touched; `AppConfig::load` does not replace the file's settings with recommended ones, it still
+/// applies the file through `apply_ini` (so the message says the file is stamped to the current
+/// shape and its settings are read with the current parser).
 /// WHY fixed cut-off: bumping it deliberately drops ancient shapes (cost noted in `CHANGELOG.md`)
 /// and is the only way old steps stop being reached, since this branch returns before [`STEPS`].
 pub(crate) const MIN_SUPPORTED_VERSION: u32 = BASE_VERSION;
@@ -100,8 +101,9 @@ pub(crate) struct Applied {
     /// `whole_file` changed.
     pub keys: Vec<&'static str>,
     /// Set when `stated.version < MIN_SUPPORTED_VERSION`: no step ran, both numbers were stamped.
-    /// GOTCHA: `AppConfig::load` does not reset settings to recommended from this flag today; it
-    /// still applies the file via `apply_ini`.
+    /// CONTRACT: `AppConfig::load` does not reset settings to recommended defaults from this flag;
+    /// it still applies the file via `apply_ini`, and `says_itself` reports exactly that (stamped
+    /// to the current shape, read with the current parser).
     pub whole_file: bool,
     /// Whether `apply_pending` wrote at least one of `config_version` / `min_reader` into `ini`
     /// (step stamps, the cut branch, or the final `stamp_numbers`). False for a file already at
@@ -119,16 +121,18 @@ impl Applied {
     }
 
     /// Caller-facing summary of what changed, or `None` if the file was already at this build's
-    /// shape. `whole_file` returns a fixed message; otherwise the `why` strings of the steps that
-    /// ran, joined with "; ". `AppConfig::load` prints it; it is not written to the file.
+    /// shape. `whole_file` returns a fixed message saying the file is stamped to the current
+    /// shape and its settings are read with the current parser (not that the settings were
+    /// replaced with recommended ones); otherwise the `why` strings of the steps that ran, joined
+    /// with "; ". `AppConfig::load` prints it; it is not written to the file.
     /// GOTCHA: reports every step selected by `stated.version`, even when its `apply` returned no
     /// keys (a version-1 file with a non-shipped `pin_key` still mentions the `pin_key` step).
     /// WHY: a silent migration looks like the app forgot the user's choice.
     pub(crate) fn says_itself(&self) -> Option<String> {
         if self.whole_file {
             return Some(
-                "config.ini is older than any shape this build reads: the recommended settings \
-                 are used and the file is written with them"
+                "config.ini is older than any shape this build reads: its settings are read with \
+                 the current parser and the file is stamped to the current shape"
                     .to_string(),
             );
         }
@@ -162,9 +166,10 @@ pub(crate) fn apply_pending(ini: &mut Ini, stated: Stated) -> Result<Applied, Ah
     let mut applied = Applied::default();
 
     if stated.version < MIN_SUPPORTED_VERSION {
-        // Below the cut: skip STEPS, mark whole_file, stamp both numbers. GOTCHA: the current
+        // Below the cut: skip STEPS, mark whole_file, stamp both numbers. CONTRACT: the current
         // caller (`AppConfig::load`) does not replace settings with recommended defaults from
-        // `whole_file`; it only drives `Applied::says_itself` / `touched_anything`.
+        // `whole_file`; it still reads the file via `apply_ini`, and the flag only drives
+        // `Applied::says_itself` / `touched_anything`.
         applied.whole_file = true;
         stamp_numbers(ini);
         applied.stamped = true;
@@ -340,4 +345,42 @@ fn stamp_numbers(ini: &mut Ini) {
         MIN_READER_KEY,
         Some(SELF_MIN_READER.to_string()),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Below the cut (`config_version < MIN_SUPPORTED_VERSION`), the file is stamped to the
+    /// current shape and still read with the current parser; the message must say so rather than
+    /// claim the recommended settings replaced the file.
+    #[test]
+    fn a_file_below_the_cut_says_it_is_stamped_and_read_as_it_stands() {
+        let mut ini = Ini::new();
+        ini.set(CONFIG_SECTION, "config_version", Some("0".to_string()));
+        ini.set(CONFIG_SECTION, "pin_key", Some("f7".to_string()));
+
+        let stated = Stated::of(&ini);
+        let applied = apply_pending(&mut ini, stated).expect("a file below the cut is readable");
+
+        assert!(applied.whole_file, "version 0 takes the whole-file branch");
+        assert!(applied.stamped, "both numbers are stamped");
+        assert_eq!(
+            ini.get(CONFIG_SECTION, "pin_key"),
+            Some("f7".to_string()),
+            "settings are left as they stand for `apply_ini` to read"
+        );
+        assert_eq!(
+            read_number(&ini, CURRENT_VERSION_KEY),
+            Some(CURRENT_VERSION)
+        );
+        assert_eq!(read_number(&ini, MIN_READER_KEY), Some(SELF_MIN_READER));
+        assert_eq!(
+            applied.says_itself().as_deref(),
+            Some(
+                "config.ini is older than any shape this build reads: its settings are read with \
+                 the current parser and the file is stamped to the current shape"
+            )
+        );
+    }
 }

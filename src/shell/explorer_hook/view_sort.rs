@@ -238,12 +238,11 @@ pub(super) fn sort_from_columns(
 /// CONTRACT: compared whole (GUID + PID), never by a locale-printed column name, so an
 /// unsupported column is rejected in every language.
 ///
-/// GOTCHA: `PKEY_ITEM_NAME_DISPLAY` (pid 10), `PKEY_SIZE` (pid 12), and `PKEY_DATE_MODIFIED`
-/// (pid 14) match Windows' `PKEY_ItemNameDisplay` / `PKEY_Size` / `PKEY_DateModified` in
-/// `FMTID_Storage` (`{B725F130-47EF-101A-A5F1-02608C9EEBAC}`). `PKEY_FILE_TYPE` uses pid 26, but
-/// Explorer's `Type` sort column reports `System.ItemTypeText` = `FMTID_Storage` pid 4
-/// (`PKEY_ItemTypeText`); `FMTID_Storage` pid 26 is not a defined Windows property key, so the
-/// pid-26 `FileType` mapping is suspect and likely a bug.
+/// GOTCHA: all four match Windows' own `PKEY_*` definitions in `FMTID_Storage`
+/// (`{B725F130-47EF-101A-A5F1-02608C9EEBAC}`): `PKEY_ItemNameDisplay` (pid 10), `PKEY_Size`
+/// (pid 12), `PKEY_DateModified` (pid 14), and `PKEY_ItemTypeText` (pid 4 — Explorer's `Type`
+/// sort column, `System.ItemTypeText`). Keep `PKEY_FILE_TYPE` on pid 4: pid 26 is not a defined
+/// Windows property key and left a `Type`-sorted listing unmapped to `SortKey::FileType`.
 pub(super) const PKEY_ITEM_NAME_DISPLAY: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
     pid: 10,
@@ -258,7 +257,7 @@ pub(super) const PKEY_DATE_MODIFIED: PROPERTYKEY = PROPERTYKEY {
 };
 pub(super) const PKEY_FILE_TYPE: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
-    pid: 26,
+    pid: 4,
 };
 
 /// Map a property key to the `SortKey` this app can reproduce, or `None` for any other column
@@ -340,4 +339,29 @@ pub fn note_explorer_restart() {
 /// the hook loop reads it each tick (`main_loop::run_explorer_hook`).
 pub(super) fn explorer_restart_count() -> u64 {
     EXPLORER_RESTARTS.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `PKEY_FILE_TYPE` is `PKEY_ItemTypeText` (`System.ItemTypeText`, the property key Explorer's
+    /// `Type` sort column sorts on): `FMTID_Storage` pid 4. Pid 26 is not a defined Windows
+    /// property key, so a listing sorted by `Type` never mapped to `SortKey::FileType`.
+    #[test]
+    fn the_file_type_column_is_the_item_type_text_property() {
+        assert_eq!(
+            PKEY_FILE_TYPE.pid, 4,
+            "Explorer's Type column is FMTID_Storage pid 4 (PKEY_ItemTypeText)"
+        );
+        assert_eq!(sort_key_of(&PKEY_FILE_TYPE), Some(SortKey::FileType));
+        assert_eq!(
+            sort_key_of(&PROPERTYKEY {
+                fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+                pid: 26,
+            }),
+            None,
+            "the old pid 26 is not a FileType column"
+        );
+    }
 }

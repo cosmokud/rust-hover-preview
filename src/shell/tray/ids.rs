@@ -60,9 +60,10 @@ pub(super) const ART_CRAFT_ENGINES: [OfficeEngine; 3] = [
 pub(super) const MAX_TRAY_CUSTOM_THEMES: usize = 200;
 /// ID width of the `Language` submenu radio range (`ID_TRAY_LANGUAGE_SYSTEM` first, then
 /// `ID_TRAY_LANGUAGE_BASE..+width`): every baked locale plus user `lang/*.json` files.
-/// INVARIANT: `lang::locales().len()` must stay `<= MAX_TRAY_LANGUAGES` — `populate_language_menu`
-/// (`src/shell/tray/menus.rs`) indexes `ID_TRAY_LANGUAGE_BASE + index` with no cap, so more locales
-/// would spill into `ID_TRAY_LANGUAGE_OPEN_FOLDER`.
+/// INVARIANT: `populate_language_menu` (`src/shell/tray/menus.rs`) caps its radio rows at
+/// `MAX_TRAY_LANGUAGES` via `listed_languages`, so `ID_TRAY_LANGUAGE_BASE + index` never spills
+/// into `ID_TRAY_LANGUAGE_OPEN_FOLDER` even when `lang::locales().len()` grows past this width
+/// (locales past the cap are simply not listed as radio rows; their folder actions still resolve).
 pub(super) const MAX_TRAY_LANGUAGES: usize = 64;
 
 pub(super) const VIDEO_ENGINE_CHOICES: [VideoEngine; 5] = [
