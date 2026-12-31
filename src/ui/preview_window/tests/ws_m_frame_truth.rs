@@ -2,22 +2,18 @@ use super::pin_input::{take_relayout_request, CapturingWindow};
 use super::*;
 use std::collections::BTreeMap;
 
-// WS-M: the frame truth. A pinned window is shown another file, and the state it
-// is left in is not the state the box-change road leaves it in — so the first
-// thing a hand does with it (a title-bar drag, a press of the volume button, a
-// play/pause, an edge) lands on a window whose own geometry and the geometry it
-// draws disagree, and a maximize followed by a restore — two box changes and
-// nothing else — puts it right.
+// WS-M frame-truth regression suite: a swap (the pin shown another file) must leave pin and
+// window state so a box change repairs nothing and the next hand action (caption button,
+// title-bar drag, transport press, resize edge) lands on geometry that agrees with what draws.
 //
-// The oracle is that round trip, so this file is written as a measurement
-// first: one dump of every piece of pin and window state, taken at three
-// points (a first take-up, a swap's take-up, and that swap followed by a
-// maximize and a restore), and the fields that differ between the second and
-// the third but not between the first and the second are the defect.
+// INVARIANT: the state dump (`pin_state_dump`) after a swap (B) equals the dump after that swap
+// followed by a maximize and a restore (C) — `difference(&b, &c)` is empty; `A vs B` is exactly
+// the swap-owned fields pinned in `a_swap_leaves_the_state_a_box_change_leaves`.
+// Harness: tests take `the_room_to_itself`, use `CapturingWindow`/`RecordedPinWindow` and
+// published-by-name pids; no real player is spawned.
 
-/// A point the dump reads nothing clock-like from: a transport's own start is
-/// an `Instant`, so it is reported as "running"/"none" rather than as a value
-/// that differs between every two readings.
+/// Reports `PinTransport::started` as `"running"`/`"none"`; it holds an `Instant` clock base
+/// (`Option<(Instant, f64)>`), so the dump must not print a value that differs on every reading.
 fn playing(transport: &PinTransport) -> &'static str {
     match transport.started {
         Some(_) => "running",
@@ -25,7 +21,8 @@ fn playing(transport: &PinTransport) -> &'static str {
     }
 }
 
-/// A level or a second, to the precision two runs can be compared at.
+/// `UNIT: seconds`; 3-decimal formatting for an optional transport time (`"none"` for `None`) so
+/// two dumps compare equal across runs.
 fn rounded(value: Option<f64>) -> String {
     value
         .map(|value| format!("{:.3}", value))
@@ -36,18 +33,17 @@ fn box_of(box_: ScreenRegion) -> String {
     format!("{:?}", box_)
 }
 
-/// Every piece of pin and window state that could differ between one take-up
-/// and the next, as a comparable map.
+/// Snapshot of the standing pin (`pin.*`) and process statics (`static.*`) as `name -> value`
+/// strings, sorted for a stable diff.
 ///
-/// It is a map rather than a struct so that a diff between two of them is a
-/// list of *names*, which is the whole of what a reader of a failing test wants:
-/// the field, not a wall of two structs to compare by eye.
+/// WHY map not struct: `difference` yields the disagreeing field names, not two structs to
+/// compare by eye.
 fn pin_state_dump() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
 
-    // The pin's own lock is let go of before any of the statics is read: some of
-    // them answer of the pin themselves (`pin_volume_open`), and a std lock is
-    // not re-entrant.
+    // ORDER: the PIN_STATE guard is scoped to this block and dropped before any `static.*` read;
+    // helpers such as `pin_volume_open` re-lock PIN_STATE and `std::sync::Mutex` is not
+    // re-entrant. The `pin.volume.*` fields above are read from the locked `pin` directly.
     {
         let pinned = pin_state();
         let pin = pinned.as_ref().and_then(|pinned| pinned.pin());
@@ -190,7 +186,8 @@ fn pin_state_dump() -> BTreeMap<String, String> {
     out
 }
 
-/// The fields two dumps disagree about, as `name: this | that`.
+/// Names present in both dumps with differing values, as `name: left | right`; keys present on
+/// only one side are ignored.
 fn difference(left: &BTreeMap<String, String>, right: &BTreeMap<String, String>) -> Vec<String> {
     left.iter()
         .filter_map(|(name, value)| match right.get(name) {
@@ -200,17 +197,20 @@ fn difference(left: &BTreeMap<String, String>, right: &BTreeMap<String, String>)
         .collect()
 }
 
-/// A video behind the pin, as the take-up reads the kind off the slot.
+/// Puts a loading `MediaType::Video` media at `width`x`height` in `CURRENT_MEDIA` (the kind slot
+/// `take_up_pinned_window_with_facts` reads) and returns the media it replaced.
 fn stand_a_video(width: u32, height: u32) -> Option<MediaData> {
     stand_a_kind(width, height, MediaType::Video)
 }
 
-/// A picture behind the pin: a kind whose window is its own media, so the box
-/// the take-up installs and the box the window stands at are one box.
+/// Puts a loading `MediaType::StaticImage` media in `CURRENT_MEDIA`; a shaped overlay kind, so
+/// its window box and media box are one (`pin_overlay_chrome`).
 fn stand_a_picture() -> Option<MediaData> {
     stand_a_kind(640, 480, MediaType::StaticImage)
 }
 
+/// Puts a loading `kind` media at `width`x`height` in `CURRENT_MEDIA` and returns the media it
+/// replaced (callers restore it at test end).
 fn stand_a_kind(width: u32, height: u32, kind: MediaType) -> Option<MediaData> {
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let mut media = create_loading_media(width, height);
@@ -221,8 +221,10 @@ fn stand_a_kind(width: u32, height: u32, kind: MediaType) -> Option<MediaData> {
     previous
 }
 
-/// Every piece of a road's bookkeeping put back to nothing, so one test's
-/// reads are not the next test's.
+/// Resets the test-visible globals around a case: pending pinned relaunch, restart count
+/// (`RESTART_COUNT`/`LAST_RESTART_REASON`), the standing pin (`stand_pin(None)`), `PIN_ARC`,
+/// `VIDEO_PID`, and one queued pin command (a no-op once no pin is up). Does not touch
+/// `CURRENT_MEDIA`, `VIDEO_HWND`, `PIN_BOX_REQUEST` or `PIN_PLAYER_GENERATION`.
 fn clean_slate() {
     clear_pending_pinned_relaunch();
     clear_restart_count();
@@ -232,19 +234,19 @@ fn clean_slate() {
     let _ = take_pin_command();
 }
 
-/// The pin taken up for the first file, at a box on the display.
+/// Takes up `ws-m-frame-truth-first.mkv` at box `(100, 80, 800, 320)` (700x240).
 ///
-/// It is wide on purpose: a caption gives its buttons up one at a time from the left, so
-/// a pin narrower than the row would answer no `Previous` and every question about a
-/// caption button would be about the ones a window keeps for itself.
+/// WHY wide: `src/text/pin_chrome/caption.rs::button_boxes` keeps a right-hand suffix and drops
+/// buttons from the left (`Previous`, then `Next`, ...), so a narrower caption could lose the
+/// asked button while the window-kept buttons (Minimize/Maximize/Close) remain.
 fn take_up_a_video_pin() {
     let first = PathBuf::from("ws-m-frame-truth-first.mkv");
     install(take_up_pinned_window(&first, (100, 80, 800, 320)));
 }
 
-/// The pin shown another file — what a caption's **Next** does — with the
-/// swap's own cover armed over the outgoing frame and carried onto the pin the
-/// incoming file is taken up in.
+/// Swaps the standing pin to `ws-m-frame-truth-second.mkv` (the road a caption Next starts):
+/// runs `reconcile_swap_take_up`, puts a 1280x720 loading video in `CURRENT_MEDIA`, and takes
+/// the pin up at the box `pin_swap_room` + `pin_update_box(.., (1280, 720), FitToScreen)` gives.
 fn step_the_pin_to_another_file() -> PathBuf {
     let (space, bounds, dpi) = pin_state()
         .and_then(|pinned| {
@@ -260,13 +262,11 @@ fn step_the_pin_to_another_file() -> PathBuf {
         PreviewScale::FitToScreen,
     );
 
-    // The outgoing player, published by name rather than begun: a test must not
-    // spawn one, and every question here is about the state a swap leaves
-    // rather than about the process it leaves behind.
+    // Both stores hit the single VIDEO_PID slot before any reader: 101 ("outgoing") is
+    // overwritten by 102 ("incoming") immediately, so only 102 is observable. Players are
+    // published by name rather than begun — a test must not spawn one, and every question here
+    // is about the state a swap leaves, not the process it leaves behind.
     VIDEO_PID.store(101, Ordering::SeqCst);
-    // The incoming player, published by name rather than begun: a test must not
-    // spawn one, and every question here is about the state a swap leaves
-    // rather than about the process it leaves behind.
     VIDEO_PID.store(102, Ordering::SeqCst);
     reconcile_swap_take_up();
 
@@ -281,19 +281,20 @@ fn step_the_pin_to_another_file() -> PathBuf {
     next
 }
 
-/// The box the pin's window is standing at, which is what the pin's own state
-/// says it is standing at — the two have to agree, and the test that says so is
-/// the one about the window a hand is aiming at.
+/// `PinnedPreview::window_box()` of the standing pin: the box `CapturingWindow` is stood at for
+/// press/release/drag roads.
 fn the_window_box() -> ScreenRegion {
     pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.window_box()))
         .expect("a pin up")
 }
 
-/// A point on a named button of the caption above the pin that is up, found by
-/// asking the caption rather than by reproducing its arithmetic — and filtered
-/// down to a point that is not also on a resize edge, because the frame is asked
-/// about before the caption is.
+/// First point (scanning y, then x) on the standing pin's caption where `pin_chrome::button_at`
+/// returns `kind` and `PinnedPreview::resize_edge` is `None`.
+///
+/// WHY the edge filter: `pin_input::pinned_press_on` asks the frame edge before the caption, so
+/// a point on both begins a resize instead of arming the button. Does not require
+/// `pin.chrome.caption`; `pinned_mouse_move` at that point asks the strip back.
 fn a_caption_button_point(kind: pin_chrome::CaptionButton) -> (i32, i32) {
     let caption = pinned_caption_geometry().expect("a pin with a caption above it");
     let framed = caption.frame != PinFrame::None;
@@ -319,9 +320,9 @@ fn a_caption_button_point(kind: pin_chrome::CaptionButton) -> (i32, i32) {
         .unwrap_or_else(|| panic!("this caption draws no {kind:?} a hand can reach"))
 }
 
-/// A point in the middle of the media band of the pin that is up, in the
-/// window's own coordinates: a hand on the picture, which is a handle for
-/// carrying the window and nothing else.
+/// Point `(width / 2, caption + (height - caption) / 2)` in window client px: below the caption
+/// band and inside the media. For overlay chrome the media covers the whole window, so the
+/// point is still the picture, not a caption button.
 fn a_point_in_the_media() -> (i32, i32) {
     let (width, height) = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.window_size()))
@@ -333,31 +334,34 @@ fn a_point_in_the_media() -> (i32, i32) {
     (width / 2, caption + (height - caption) / 2)
 }
 
-/// The button the caption's press armed, read out of the pin.
+/// `PinnedPreview::pressed` of the standing pin: the caption button its press armed, if any.
 fn the_pressed_button() -> Option<pin_chrome::CaptionButton> {
     pin_state().and_then(|pinned| pinned.pin().and_then(|pin| pin.pressed))
 }
 
+/// Measures the A/B/C dumps and prints what differs; asserts each `toggle_pin_maximized` queues
+/// a `PreviewMessage::PinBox`. The invariant itself is asserted in
+/// `a_swap_leaves_the_state_a_box_change_leaves`.
 #[test]
 fn a_dump_of_three_take_ups_is_comparable() {
     let _room = the_room_to_itself();
     let previous_media = stand_a_video(640, 360);
     clean_slate();
 
-    // **A** — the first take-up, for the first file.
+    // A: first take-up (first file).
     take_up_a_video_pin();
     let a = pin_state_dump();
 
-    // **B** — the same window shown another file.
+    // B: same window shown another file (swap take-up).
     VIDEO_PID.store(101, Ordering::SeqCst);
     step_the_pin_to_another_file();
     let b = pin_state_dump();
 
-    // **C** — the same window after a maximize and a restore: the two box
-    // changes the user's own hands found, and nothing else. The relayout a box
-    // change asks for is left out on purpose — it begins a player, and a test
-    // must not spawn one — so what is measured here is the half of the road
-    // that writes the pin's own state.
+    // C: same window after a maximize and a restore (two box changes, nothing else). Each
+    // PreviewMessage::PinBox request is asserted then dropped on purpose: the loop's PinBox arm
+    // (`src/ui/preview_window/event_loop.rs`) calls `show_pinned_window`, which can begin a film
+    // player; a test must not spawn one. Only the half that writes the pin's own state is
+    // measured here.
     let mut request = None;
     toggle_pin_maximized(&mut request);
     assert!(
@@ -390,13 +394,13 @@ fn a_dump_of_three_take_ups_is_comparable() {
     }
 }
 
-/// The user's own sequence: a video pinned, the next file, and then a hand on
-/// the window. Every one of those four steps has to leave a window that answers.
+/// Regression for WS-M: a video pin and its caption Next, the swap to the next file, a
+/// title-bar drag, then a picture press and another caption button (steps 1-4) — every step must
+/// leave a window that answers the hand.
 ///
-/// The step this file is about is the last of them, and it is the one that
-/// breaks for good: a title-bar drag on a window whose own geometry and the
-/// geometry it draws have come apart moves a window whose caption is somewhere
-/// else, and every press after it is answered by the wrong arm.
+/// GOTCHA: when the pin's remembered geometry and drawn geometry come apart, a title-bar drag
+/// moves the window while the caption stays elsewhere and later presses hit the wrong arm;
+/// steps 2-4 fail in that state.
 #[test]
 fn a_video_pin_is_still_usable_after_a_title_bar_drag_that_follows_a_swap() {
     let _room = the_room_to_itself();
@@ -404,9 +408,9 @@ fn a_video_pin_is_still_usable_after_a_title_bar_drag_that_follows_a_swap() {
     let previous_media = stand_a_video(640, 360);
     clean_slate();
 
-    // 1 — a pin up on a video, and a caption that answers once the hand asks for it: the
-    // chrome comes up hidden, and the move into the caption is what asks the strip out (see
-    // `PinChrome::hidden`).
+    // 1: take up a video pin and press caption Next. A video starts with hidden chrome
+    // (`src/ui/preview_window/pin_chrome_layout.rs::PinChrome::hidden`); the move into the
+    // caption is what asks the strip back (`pin_input::pinned_mouse_move`).
     take_up_a_video_pin();
     let window = CapturingWindow::around(a_window_at(the_window_box()));
     let (x, y) = a_caption_button_point(pin_chrome::CaptionButton::Next);
@@ -430,14 +434,15 @@ fn a_video_pin_is_still_usable_after_a_title_bar_drag_that_follows_a_swap() {
         "which walks the listing along"
     );
 
-    // 2 — the next file, which is the swap. Its park settles before a hand can reach the
-    // window, which is when the chrome comes back with the file that replaced the film.
+    // 2: the next file (the swap).
+    // `src/ui/preview_window/pin_install.rs::take_up_pinned_window_with_facts` carries the
+    // standing pin's chrome across a same-mode swap, so the caption shown by step 1 stays shown.
     step_the_pin_to_another_file();
     let window = CapturingWindow::around(a_window_at(the_window_box()));
     let (x, y) = a_caption_button_point(pin_chrome::CaptionButton::Close);
-    // The hand arrives before it presses: the step hid the chrome, and the move is what asks
-    // the strip back — a press on a strip that is not drawn is a press on the picture, which
-    // is a handle for moving the window (see `pinned_mouse_move`).
+    // Move before pressing: `pinned_mouse_move` refreshes hover and chrome for this cursor
+    // point (a hidden strip is not a hit-test region, and a press on the picture starts a carry
+    // instead; see `pin_input::pinned_mouse_move`).
     unsafe { pinned_mouse_move(HWND(0x1000 as *mut _), x, y) };
     assert!(
         unsafe { pinned_press(HWND(0x1000 as *mut _), x, y) },
@@ -453,8 +458,8 @@ fn a_video_pin_is_still_usable_after_a_title_bar_drag_that_follows_a_swap() {
         "which asks for its own command"
     );
 
-    // 3 — the title bar, dragged. The rest of the caption is a handle for
-    // carrying the window, so this is a move and nothing else.
+    // 3: drag the title bar. Any caption point that is not a button is a carry handle
+    // (`press_carries_the_pin`), modeled here as `begin_pin_drag(.., Move, true)`.
     let window = CapturingWindow::around(a_window_at(the_window_box()));
     let caption = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.caption))
@@ -469,9 +474,8 @@ fn a_video_pin_is_still_usable_after_a_title_bar_drag_that_follows_a_swap() {
         "and letting go of it ends the drag"
     );
 
-    // 4 — and the window is still a window a hand can use. The picture is the
-    // handle for carrying it, and a press there is the media's own: nothing is
-    // armed by it, because the caption's buttons are somewhere else entirely.
+    // 4: the window still answers a hand. A press in the picture is the media's own and arms
+    // no caption button; a caption button press then arms and releases NextFile as before.
     let (x, y) = a_point_in_the_media();
     assert!(
         unsafe { pinned_press(HWND(0x1000 as *mut _), x, y) },
@@ -512,8 +516,8 @@ fn a_video_pin_is_still_usable_after_a_title_bar_drag_that_follows_a_swap() {
     }
 }
 
-/// A point on a named part of the transport bar of the pin that is up, found by
-/// asking the bar rather than by reproducing its arithmetic.
+/// First point on the standing pin's transport bar (mid-height row, scanning x from 0) where
+/// `pin_chrome::transport_part_at` names `part`; panics if the bar draws none.
 fn a_transport_part_point(part: pin_chrome::TransportPart) -> (i32, i32) {
     let bar = pinned_transport_geometry().expect("a banded pin has a bar");
     let y = bar.top + bar.height / 2;
@@ -524,30 +528,30 @@ fn a_transport_part_point(part: pin_chrome::TransportPart) -> (i32, i32) {
         .unwrap_or_else(|| panic!("this bar draws no {part:?} to press"))
 }
 
-/// The part the bar's press armed, read out of the pin.
+/// `PinTransport::pressed` of the standing pin: the transport part its press armed, if any.
 fn the_pressed_part() -> Option<pin_chrome::TransportPart> {
     pin_state().and_then(|pinned| pinned.pin().and_then(|pin| pin.transport.pressed))
 }
 
-/// The second a scrub is aiming at, read out of the pin.
+/// `UNIT: seconds`; `PinTransport::seeking` of the standing pin: the scrub aim, if any.
 fn the_seek_aim() -> Option<f64> {
     pin_state().and_then(|pinned| pinned.pin().and_then(|pin| pin.transport.seeking))
 }
 
-/// A picture of a shape of its own, written where `media_dimensions` can read
-/// it — which is what makes the swap's own measurement the one under test
-/// rather than a piece of it stood in.
+/// Writes a real `width`x`height` RGB PNG at `path` so `file_version(path)` hashes a real file;
+/// callers pre-seed `hold_box` with the same size so `media_dimensions` answers off-tick.
 fn write_a_png_of_size(path: &Path, width: u32, height: u32) {
     image::RgbImage::new(width, height)
         .save(path)
         .expect("a written PNG");
 }
 
-/// A swapped pin answers the four other things a hand does with it: the level,
-/// the play/pause, the edge, and the seek track. They are one test because they
-/// are one report — a window that has stopped answering its caption has usually
-/// stopped answering its bar for the same reason, and a fix that answered only
-/// the caption would pass a test that asked about the caption.
+/// Regression for WS-M: a swapped pin answers the rest of the bar and the window frame — the
+/// Volume popup, Play/pause, the Seek track and the resize edge.
+///
+/// WHY one test: these are one report. A window whose post-swap geometry is broken usually stops
+/// answering caption and bar presses together, and a caption-only fix would pass a caption-only
+/// test.
 #[test]
 fn a_video_pin_is_still_usable_after_a_swap_that_is_followed_by_a_press_on_its_bar() {
     let _room = the_room_to_itself();
@@ -558,10 +562,10 @@ fn a_video_pin_is_still_usable_after_a_swap_that_is_followed_by_a_press_on_its_b
     take_up_a_video_pin();
     step_the_pin_to_another_file();
 
-    // The level, which is a button on the bar and a popup over the picture. The hand arrives
-    // first, for the same reason the caption's presses do: the step hid the bar with the rest
-    // of the chrome, and the settle of its park is what hands the strips back (see
-    // `pinned_mouse_move`).
+    // Volume: a bar button whose release toggles the popup. A video pin starts with hidden
+    // chrome and the swap carries it hidden, so this move is what asks the bar back
+    // (`pin_input::pinned_mouse_move` -> `refresh_pin_chrome` -> `pin_chrome_near`); without it
+    // `pinned_transport_press` declines on `bar.wanted == false`.
     let window = CapturingWindow::around(a_window_at(the_window_box()));
     let (x, y) = a_transport_part_point(pin_chrome::TransportPart::Volume);
     unsafe { pinned_mouse_move(HWND(0x1000 as *mut _), x, y) };
@@ -584,7 +588,8 @@ fn a_video_pin_is_still_usable_after_a_swap_that_is_followed_by_a_press_on_its_b
     );
     close_pin_volume();
 
-    // The play/pause, which is the same button with a different job.
+    // Play/pause: the bar is already wanted from the Volume move; press arms
+    // `TransportPart::Play`.
     let window = CapturingWindow::around(a_window_at(the_window_box()));
     let (x, y) = a_transport_part_point(pin_chrome::TransportPart::Play);
     assert!(
@@ -601,8 +606,9 @@ fn a_video_pin_is_still_usable_after_a_swap_that_is_followed_by_a_press_on_its_b
         "with its own release"
     );
 
-    // The seek track, which needs a length to aim at and so asks the pin's own
-    // transport for one rather than waiting for a probe.
+    // Seek: `pin_seconds_at` needs a duration; set it on the pin's transport instead of waiting
+    // for a video probe. The press arms `transport.seeking`; release hands it to
+    // `seek_pinned_playback`.
     with_pin(|pin| pin.transport.duration = Some(200.0));
     let bar = pinned_transport_geometry().expect("a banded pin has a bar");
     let (x, y) = (bar.width / 2, bar.top + bar.height / 2);
@@ -620,12 +626,11 @@ fn a_video_pin_is_still_usable_after_a_swap_that_is_followed_by_a_press_on_its_b
         "and its release ends the scrub"
     );
 
-    // The edge, which is the one drag that ends in a relayout: the drag is stood
-    // rather than begun, because a begun resize asks for the frame it hands the
-    // band back and spawns a player to render it, which a test must not do. Its
-    // end is the same arm either way (see `finish_pin_drag`) — as long as no
-    // cover is standing, or the end is a relaunch rather than
-    // the relayout this is about.
+    // Edge: the one drag that ends in a relayout. Stand the `PinDrag` record directly instead
+    // of calling `begin_pin_drag`: `pin_drag::finish_pin_drag` reads only `drag.action`
+    // (`Resize` writes `PIN_BOX_REQUEST`), releases capture through `window` and drops the drag;
+    // `carried` is the not-yet-moved sentinel `apply_pin_drag` expects. ORDER:
+    // `take_relayout_request()` below first clears any stale request left by another test.
     take_relayout_request();
     let window = CapturingWindow::around(a_window_at(the_window_box()));
     let (width, height) = pin_state()
@@ -640,10 +645,10 @@ fn a_video_pin_is_still_usable_after_a_swap_that_is_followed_by_a_press_on_its_b
         }),
         "and the corner of the window is on a resize edge"
     );
-    // The box is read out *before* the guard rather than inside it: `with_pin`
-    // holds the pin's own lock and the closure runs under it, so asking for
-    // the window box here would be asking for that same lock a second time —
-    // and a std lock is not re-entrant, so the test waits on itself forever.
+    // GOTCHA: read the box before `with_pin`
+    // (`src/ui/preview_window/pin_chrome_layout.rs::with_pin` holds the PIN_STATE guard while the
+    // closure runs). Asking for the window box inside the closure would re-lock `std::sync::Mutex`
+    // on the same thread and deadlock.
     let box_ = the_window_box();
     with_pin(move |pin| {
         pin.dragging = Some(PinDrag {
@@ -675,15 +680,13 @@ fn a_video_pin_is_still_usable_after_a_swap_that_is_followed_by_a_press_on_its_b
     }
 }
 
-/// The oracle, stated as the invariant it is: a swap leaves a window in the
-/// state a box change would have left it in, so the round trip through
-/// `toggle_pin_maximized` is a no-op rather than a repair.
+/// Regression oracle: a swap must leave no state a box change would repair — the round trip
+/// through `toggle_pin_maximized` is a no-op rather than a repair.
 ///
-/// This is the A/B/C measurement made into an assertion. `B vs C` is empty, and
-/// `A vs B` is exactly the list below — which is what a swap is *supposed* to
-/// change and nothing else. A field that moves on a swap and moves again on a
-/// box change is the defect this file was written to find, so the list is
-/// written out rather than left to a diff nobody reads.
+/// The A/B/C measurement as an assertion: `difference(&b, &c)` is empty, and `difference(&a, &b)`
+/// is exactly the pinned list of fields a swap may change (`pin.content`, `pin.path`,
+/// `pin.window_box`, `pin.window_size`, `static.VIDEO_PID`). A field that moves on both a swap
+/// and a box change is the defect this suite guards against.
 #[test]
 fn a_swap_leaves_the_state_a_box_change_leaves() {
     let _room = the_room_to_itself();
@@ -709,8 +712,9 @@ fn a_swap_leaves_the_state_a_box_change_leaves() {
         Vec::<String>::new(),
         "a maximize and a restore after a swap change nothing a box change is asked to change"
     );
-    // The chrome is hidden before the swap and stays hidden across it, so the swap changes no
-    // chrome at all: only the pointer asks a strip back (see `PinChrome::hidden`).
+    // A video pin starts with chrome hidden and the swap carries chrome across same-mode kinds,
+    // so A and B hold the same hidden chrome; only the pointer asks a strip back
+    // (`src/ui/preview_window/pin_chrome_layout.rs::{PinChrome::hidden, refresh_pin_chrome}`).
     assert_eq!(
         difference(&a, &b),
         vec![
@@ -739,24 +743,20 @@ fn a_swap_leaves_the_state_a_box_change_leaves() {
     }
 }
 
-/// The oracle, as an assertion: the box a swap measures its incoming file out
-/// in is the box the take-up installs that file in.
+/// Regression oracle: the box `pin_update_content` plans for the incoming file is the box
+/// `take_up_pinned_window` installs it at.
 ///
-/// This is the whole of what a swap's road has to get right and did not. The
-/// swap begins the incoming player *before* the take-up runs, so the box it
-/// hands over is the box the film is drawn in — and the take-up clamps the
-/// window onto the display, so a box near the edge of a display came to be two
-/// boxes: a transparent band with the player's window somewhere else inside the
-/// window's own picture, a caption drawn over the top of the film, and every
-/// press in the video answered by whichever window was under it.
+/// WHY it matters: `src/ui/preview_window/pin_install.rs::swap_pinned_media` begins the incoming
+/// external player at the planned box before the take-up runs; the take-up clamps the window
+/// onto the display (`clamp_pinned_box_within_top`), so an unclamped plan near a display edge
+/// splits band and player into two boxes (a transparent band, the player window elsewhere
+/// inside the pin's picture, a caption over the film, presses answered by whichever window is
+/// under the pointer). A box change has no gap: `toggle_pin_maximized` clamps, writes
+/// `pin.content`, then the PinBox relayout starts from that box; `pin_swap::pin_swap_content`
+/// is this clamp on the swap side.
 ///
-/// A box change has no such gap and never had: it clamps, writes the clamped box
-/// into the pin, and only then begins the replacement in it. That is why a
-/// maximize and a restore put a swapped window right again.
-///
-/// It is asked of a picture rather than a film because a picture is measurable
-/// without a probe: `pin_update_content` measures the file itself, so the road
-/// here is the road the loop takes rather than a piece of it.
+/// Asked of a picture, not a film: a picture's box needs no video probe, and the road is
+/// `pin_update_content` + `take_up_pinned_window` as the loop takes it.
 #[test]
 fn the_box_a_swap_measures_is_the_box_the_take_up_installs() {
     let _room = the_room_to_itself();
@@ -769,17 +769,17 @@ fn the_box_a_swap_measures_is_the_box_the_take_up_installs() {
     let next = folder.join("ws-m-frame-truth-next.png");
     write_a_png_of_size(&first, 700, 300);
     write_a_png_of_size(&next, 700, 700);
-    // And their boxes, held where a measure read off the preview thread would leave them (see
-    // `picture_box`).
+    // Pre-seed MEASURED_BOXES with each file's `MeasureScope::File` box: this is what the
+    // off-thread measure behind `picture_box` -> `measured_off_the_tick` stores, so
+    // `pin_update_content` answers synchronously instead of `PinBox::Waiting`.
     for (path, size) in [(&first, (700, 300)), (&next, (700, 700))] {
         hold_box(path, &file_version(path), &MeasureScope::File, Some(size));
     }
 
-    // The display this runs on, and a pin standing at the bottom of it — which
-    // is where a file of another shape overhangs, and where the window has to be
-    // moved back on. A pin in the middle of a display never sees this, which is
-    // why a swap that walks a listing looks right until one file is taller than
-    // the last.
+    // The display this runs on, and a pin standing at its top edge — where a taller next file
+    // centred on the box overhangs the work-area top and `clamp_pinned_box_within_top` pulls it
+    // back down. A pin mid-display never hits this: a swap walk looks right until a file is
+    // taller than the last.
     let display = work_area_at(40, 40);
     let left = display.left + 40;
     let top = display.top;
@@ -818,16 +818,14 @@ fn the_box_a_swap_measures_is_the_box_the_take_up_installs() {
     }
 }
 
-/// The walk a maximized window takes through a sound's card, which is the one
-/// kind a swap lays out at its own size rather than in the box the window is
-/// standing in. The card is never a maximized window — there is no box for it
-/// to fill, and its caption draws no maximize to press — but the maximize the
-/// window was in when the card arrived is the state the file after the card is
-/// laid out under: that file is fitted to the room the display has, which is
-/// the box a maximized window's file is given (see `pin_update_content`, and
-/// the take-up that installs what a swap planned, `take_up_pinned_window`,
-/// which carries what belongs to the window rather than to the file it is
-/// showing).
+/// Walk through a sound's card while the window is maximized: `pin_update_content` lays an audio
+/// card out at its own measured size centred on the standing box, never fitted to the pin's
+/// bound or the maximized room.
+///
+/// A sound card has no maximized frame (`PinFrame::None`, so its caption draws no maximize) yet
+/// `take_up_pinned_window_with_facts` carries the pin's `restore` onto the card; the file after
+/// the card therefore takes `pin_update_content`'s `space.maximized` arm and is fitted to
+/// `space.room` at `FitToScreen`, not to the bound the picture before the card set.
 #[test]
 fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
     let _room = the_room_to_itself();
@@ -837,8 +835,7 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
     let folder = std::env::temp_dir().join("rhp-ws-m-card-maximize");
     std::fs::create_dir_all(&folder).expect("a test folder");
 
-    // The display this runs on, which is the room a maximized window's file
-    // is laid out against.
+    // The display this runs on: the room a maximized window's file is laid out against.
     let display = work_area_at(40, 40);
     let bounds = ScreenBounds {
         left: display.left,
@@ -847,14 +844,14 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
         bottom: display.bottom,
     };
 
-    // The picture the pin is taken up on, at a box of its own shape — which
-    // is where a pin gets the bound the files after it are fitted into.
+    // The picture the pin is taken up on, at a box matching its 700x300 shape; the take-up sets
+    // `pin.bound` to its longest side (700), the ceiling later files are fitted into.
     let first = folder.join("ws-m-card-maximize-first.png");
     let next = folder.join("ws-m-card-maximize-next.png");
     write_a_png_of_size(&first, 700, 300);
     write_a_png_of_size(&next, 4000, 3000);
-    // The two pictures' own boxes, held where a measure read off the preview thread would leave
-    // them: a swap lays out an answer rather than the wait for one (see `picture_box`).
+    // Pre-seed the two pictures' `MeasureScope::File` boxes (the cache `picture_box` ->
+    // `measured_off_the_tick` fills) so the swap lays out the answer, not the wait.
     for (path, size) in [(&first, (700, 300)), (&next, (4000, 3000))] {
         hold_box(path, &file_version(path), &MeasureScope::File, Some(size));
     }
@@ -866,8 +863,8 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
         (left, top, left + 700, top + 300),
     ));
 
-    // The window maximized: the room is the box, and the box it had is the
-    // one a restore puts back.
+    // Maximize: the box fits the room (`pinned_media_box` at `FitToScreen`) and the box it had
+    // goes into `pin.restore` for the restore to put back.
     let mut request = None;
     toggle_pin_maximized(&mut request);
     assert!(
@@ -882,9 +879,10 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
         "a maximized window has a box to restore to"
     );
 
-    // The sound the walk steps onto: a probe answered for it, and the box its
-    // card came out at is held against the file the way the measure thread
-    // holds it.
+    // The sound the walk steps onto: `audio_track::remember` answers its track probe, and
+    // `hold_box` holds the card box under the `MeasureScope::Room` key `audio_box` looks up
+    // (`audio_box_room(bounds, current_audio_scale(), 96)`). GOTCHA: dpi 96 must match the pin's
+    // `dpi` from the test display or the held box misses and the swap returns `PinBox::Waiting`.
     let song = folder.join("ws-m-card-maximize-song.mp3");
     std::fs::write(&song, b"ID3\x04\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00")
         .expect("a written file");
@@ -913,9 +911,8 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
     };
     hold_box(&song, &file_version(&song), &scope, Some((240, 200)));
 
-    // The step onto the card: the card is laid out at its own size, in the
-    // middle of the box the pin has — no part of the room a maximized window
-    // fills is the card's to take.
+    // Step onto the card: the measured audio box (240x200) is centred on the standing box
+    // (`pin_swap_centre`); the `space.maximized` arm is not consulted for audio.
     let (space, bounds_at, dpi) = pin_state()
         .and_then(|pinned| {
             let pin = pinned.pin()?;
@@ -935,9 +932,9 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
         "a card is laid out at its own size even where the window is maximized"
     );
 
-    // And the take-up of it: the card is what is on screen, at the box it was
-    // planned at, and the maximize the window was in is what the take-up
-    // carries — a state about the window, not about the file it is showing.
+    // Take up the card: `take_up_pinned_window_with_facts` re-measures the pinned card
+    // (`pinned_audio_card_box`) and carries `restore` from the standing pin, so the window
+    // stays maximized across a kind whose `PinFrame::None` has no maximize.
     stand_a_kind(240, 200, MediaType::Audio);
     install(take_up_pinned_window(&song, card));
     assert!(
@@ -957,11 +954,9 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
          the room's"
     );
 
-    // The step off the card onto a picture: the window is still the maximized
-    // one the card stepped over, so the picture is fitted to the room the
-    // display has — the box a maximized window's file is given — and not to
-    // the bound the picture before the card left, which is a ceiling the room
-    // is not.
+    // Step off the card onto the next picture: the pin still has `restore` (`space.maximized`),
+    // so `pin_update_content` fits it to `space.room` at `FitToScreen`, not to the pin's bound
+    // (the 700 square the first picture set).
     let (space, bounds_at, dpi) = pin_state()
         .and_then(|pinned| {
             let pin = pinned.pin()?;
@@ -987,8 +982,8 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
          it follows was maximized"
     );
 
-    // And the take-up of that picture keeps what the window is: maximized,
-    // with the box to restore to it has had since before the card.
+    // Taking up that picture carries `restore` again: the window remains maximized with the box
+    // it had before the card.
     stand_a_kind(4000, 3000, MediaType::StaticImage);
     install(take_up_pinned_window(&next, planned));
     assert!(
@@ -1007,14 +1002,14 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
     }
 }
 
-/// A walk that lands while the pin is a bubble: the next file is taken up behind the bubble, and
-/// the take-up leaves the window where the collapse left it.
+/// Regression for WS-M: a walk step that lands while the pin is a bubble takes the next file up
+/// with `collapsed` carried true (`take_up_pinned_window_with_facts` reads `pin_is_collapsed`)
+/// and writes the reached file into `pin.path`.
 ///
-/// The automatic advance a pinned file's own jump switch makes is the road here, and it is the one
-/// a collapse must not end: a window raised with the file it reaches is a second window standing
-/// beside the bubble standing in for it, and what the restore afterwards brings up is the file the
-/// bubble was standing for only if the walk wrote it there (see `take_up_pinned_window`,
-/// `show_pinned_window`).
+/// The real road is the end-of-file `Continue` walk (`pin_mode_video_end_of_file` ==
+/// `PinEndOfFile::Continue` -> `pin_walk::ask_pin_walk`). A collapse must not let the take-up
+/// raise the window beside the bubble; `show_pinned_window` early-returns for a collapsed pin, so
+/// the restore brings up the file the bubble stands for only if the take-up wrote it there.
 #[test]
 fn a_walk_while_the_pin_is_a_bubble_leaves_the_window_a_bubble_on_the_next_file() {
     let _room = the_room_to_itself();
@@ -1023,13 +1018,13 @@ fn a_walk_while_the_pin_is_a_bubble_leaves_the_window_a_bubble_on_the_next_file(
 
     take_up_a_video_pin();
 
-    // The hand's minimize, written where a collapse writes it: the window is off the screen and a
-    // bubble stands in for it (see `collapse_pin`, whose own road hides real windows).
+    // Stand the collapse state directly (`pin_bubble::collapse_pin_to_at` sets
+    // `pin.collapsed = true` under PIN_STATE) without its real-window hide and bubble road.
     with_pin(|pin| pin.collapsed = true);
 
-    // The walk's own swap of the next file, taken up at the box the bubble's window keeps: the
-    // player is published by name rather than begun, as the walk's own step does (see
-    // `step_the_pin_to_another_file`), and nothing is begun for the file the bubble is not showing.
+    // The walk's swap: take the next file up with the box the collapsed pin keeps; publish the
+    // player pid by name rather than spawn one (as `step_the_pin_to_another_file` does), and
+    // begin nothing for the file the bubble is not showing.
     let box_ = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.content))
         .expect("a pin up");

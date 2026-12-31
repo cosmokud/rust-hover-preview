@@ -1,6 +1,9 @@
 use super::*;
 
-/// a pinned video laid out again for the box its window was dragged to, which /// is where a resize used to flash a sheared picture for the moment before the engine handed /// the next frame over.
+/// Box change on a pinned `NativeVideo` leaves the held frame at its own dimensions.
+/// CONTRACT: `relayout_pinned_media` (`PinRelayoutRoad::BoxChange`) calls `video_player::resize`
+/// only and never rewrites the held buffer (stride/dims stay 8x4); the band scales it until the
+/// engine delivers a new-size frame. XREF: `src/ui/preview_window/pin_install.rs::relayout_pinned_media`.
 #[test]
 fn a_resized_pinned_video_keeps_the_frame_its_pixels_are() {
     let _room = the_room_to_itself();
@@ -17,7 +20,7 @@ fn a_resized_pinned_video_keeps_the_frame_its_pixels_are() {
         .join("rust-hover-preview-video-tests")
         .join("resized-pin.mp4");
 
-    // A box far larger than the frame, which is what a window dragged out to the screen is.
+    // 800x600 box vs 8x4 frame: `video_player::resize` must not reinterpret the held buffer's stride.
     relayout_pinned_media(
         &path,
         (0, 0, 800, 600),
@@ -48,7 +51,9 @@ fn a_resized_pinned_video_keeps_the_frame_its_pixels_are() {
     }
 }
 
-/// a seek made while a pinned video is paused.
+/// Seek on a paused `NativeVideo` moves `paused_at` and clears `seeking`.
+/// CONTRACT: `PinTransport::sought` moves `paused_at` only when it is `Some`; when playing it
+/// leaves `paused_at` `None` (the engine clock is `video_player::position`).
 #[test]
 fn a_seek_made_while_a_pinned_video_is_paused_moves_the_second_it_is_drawn_at() {
     let _room = the_room_to_itself();
@@ -66,8 +71,8 @@ fn a_seek_made_while_a_pinned_video_is_paused_moves_the_second_it_is_drawn_at() 
         .join("rust-hover-preview-video-tests")
         .join("paused-seek.mp4");
 
-    // Twice: a bar dragged while the file is held, and the same drag while it is playing —
-    // only the first of those is drawn from a second this side wrote down.
+    // Held: `paused_at` moves to 90.0. Playing (`paused_at` None): `sought` leaves it None and only
+    // clears `seeking`. Expect `(wanted, None)`.
     let cases: [(Option<f64>, Option<f64>); 2] = [(Some(30.0), Some(90.0)), (None, None)];
 
     for (paused_at, wanted) in cases {
@@ -136,7 +141,8 @@ fn a_seek_made_while_a_pinned_video_is_paused_moves_the_second_it_is_drawn_at() 
     }
 }
 
-/// A transport bar begun at a second, and the claim it makes about a player.
+/// `PinTransport` begun at `from` with a live player (`up = true`, not holding): `started` is
+/// `Some((now, from))`, `paused_at` `None`, `pending_hold` false.
 fn transport_beginning_at(from: f64) -> PinTransport {
     let mut transport = PinTransport::default();
     transport.begun(from, true, false);
@@ -158,8 +164,8 @@ fn a_player_begun_where_the_film_was_watched_from_is_the_one_the_bar_is_drawn_ag
              the beginning, so a seek does not silently rewind what is on screen"
     );
 
-    // A relaunch that did not come up is still the bar's reference: nothing is playing, but
-    // the second is remembered so that the wait does not throw the position away.
+    // Relaunch with no player process (`up = false`, not holding): `started` is None and `paused_at`
+    // is None — nothing claims a clock or playback.
     let mut failed = PinTransport::default();
     failed.begun(90.0, false, false);
     assert!(
@@ -252,7 +258,7 @@ fn a_file_that_dies_while_it_is_held_stays_a_hold_rather_than_becoming_a_play() 
 
 #[test]
 fn a_seek_taken_while_a_file_is_held_moves_the_hold_with_it() {
-    // Held: the bar is drawn from a second this side wrote down, so it has to move.
+    // Held: `paused_at` is the app's own written second, so `sought` must move it to 90.0.
     let mut held = transport_beginning_at(0.0);
     held.held(30.0);
     held.sought(90.0);
@@ -263,9 +269,8 @@ fn a_seek_taken_while_a_file_is_held_moves_the_hold_with_it() {
              drag that is over"
     );
 
-    // Playing: the position is the player's own clock, which the seek has already moved by
-    // beginning a player at the new second — writing a second down here would freeze the bar
-    // at where the hand let go.
+    // Playing: no `paused_at` to move; `sought` clears `seeking` and writes no second (the engine's
+    // own clock is what the bar reads, `pin_playback.rs::pin_playhead`).
     let mut playing = transport_beginning_at(0.0);
     playing.sought(90.0);
     assert_eq!(
@@ -275,14 +280,15 @@ fn a_seek_taken_while_a_file_is_held_moves_the_hold_with_it() {
     );
 }
 
-/// The same seek on a video FFmpeg plays, which is not `sought` at all: there is no player
-/// to move, so a seek is a player ended and begun again at the second the bar was let go at,
-/// and a hold is something the relaunch has to be *told* about rather than something the
-/// seek carries out for itself.
+/// Relaunch of a held FFmpeg film at a seek second keeps it held through the relaunch.
+/// CONTRACT: ffplay has no command channel, so `seek_pinned_playback` relaunches with
+/// `holding = pinned_is_held()`; the hold rides `PinTransport::begun(from, up, holding)`
+/// (`paused_at = Some(from)`, `pending_hold = holding && up`) and is delivered later by
+/// `video_retire.rs::settle_pending_hold`.
 #[test]
 fn a_seek_through_ffplays_player_comes_back_held_because_the_relaunch_owed_a_hold() {
-    // A held file, seeked to ninety seconds: the bar's own answer to that is the second it
-    // was taken to, and the file is still meant to be held there.
+    // Held file seeked to 90.0: relaunch `begun(90.0, true, true)` -> `paused_at = Some(90.0)`,
+    // `pending_hold = true`.
     let mut transport = transport_beginning_at(0.0);
     transport.held(30.0);
     transport.begun(90.0, true, true);
@@ -305,9 +311,8 @@ fn a_seek_through_ffplays_player_comes_back_held_because_the_relaunch_owed_a_hol
              over a film that is playing for the tick it takes to be told otherwise"
     );
 
-    // And the loop's delivery: the second is written from the player's own clock, not from
-    // the one the relaunch began at, so the film is not left drawn a tick behind where the
-    // player actually stopped.
+    // Delivery: `settle_pending_hold` computes `at = transport_clock(&transport)` (the player's own
+    // clock, `from + elapsed`), then `held(at)` clears `pending_hold` and sets `paused_at = at`.
     let stopped = transport_clock(&transport).expect("a begun player has a clock");
     transport.held(stopped);
     assert!(
@@ -326,8 +331,8 @@ fn a_seek_through_ffplays_player_comes_back_held_because_the_relaunch_owed_a_hol
              second start"
     );
 
-    // A press of play takes the owed hold back rather than racing it: the file goes on from
-    // where it was, and a pause that had not been delivered must not arrive afterwards.
+    // Play press while a hold is owed: `released(paused_at)` clears `pending_hold` without a key —
+    // an undelivered hold must never land on the released player.
     let mut resumed = transport;
     resumed.released(transport.paused_at.unwrap_or(0.0));
     assert!(
@@ -341,8 +346,8 @@ fn a_seek_through_ffplays_player_comes_back_held_because_the_relaunch_owed_a_hol
         "and the file is playing from the second it was held at, off a clock rebased onto it"
     );
 
-    // A player that died takes the owed hold with the claim it belonged to, so the flag can
-    // never outlive the player it was waiting for.
+    // Dead player: `player_gone` clears `pending_hold` along with `started`; the owed flag cannot
+    // outlive the player it was waiting for.
     let mut gone = transport;
     gone.player_gone(95.0);
     assert!(
@@ -369,9 +374,8 @@ fn a_bar_never_claims_a_file_is_playing_once_the_player_behind_it_is_gone() {
         "and a bar that never claimed a player cannot claim one is playing"
     );
 
-    // A file this app paused by ending its player is the same case from the other side: the
-    // hold is written, so the bar says held rather than playing, and liveness is not even
-    // asked — which is what keeps a key that could not be reached from leaving the wrong glyph.
+    // Other side of the same gate: `player_gone` leaves `started = None` and `paused_at = Some(3.0)`,
+    // so `transport_playing(_, true)` is false whatever the `up` flag says.
     let mut ended = transport_beginning_at(0.0);
     ended.player_gone(3.0);
     assert!(!transport_playing(&ended, true));
@@ -384,11 +388,9 @@ fn a_relaunch_keeps_the_subtitle_track_it_was_asked_for() {
         ..PinTransport::default()
     };
 
-    // Everything a relaunch does to a bar that is not about the track itself: it begins a
-    // player, gives up a drag in progress, and — where the file was held — writes the hold
-    // down again as owed by the player it began. The track is not among them, because the
-    // track is the one thing about the file the user chose and a seek is not a reason to
-    // take it away.
+    // `begun` touches only `started`, `paused_at`, `pending_hold`, `seeking`; `subtitle` is not
+    // written by it or by `held`/`player_gone` below — the user's chosen track survives relaunch,
+    // hold, and player death.
     transport.begun(90.0, true, false);
     assert_eq!(
         transport.subtitle,
@@ -397,7 +399,7 @@ fn a_relaunch_keeps_the_subtitle_track_it_was_asked_for() {
              survives the seek that caused it"
     );
 
-    // And it survives a resize and a hold and a player that died, for the same reason.
+    // `held` keeps `subtitle`; `player_gone` keeps it too.
     transport.held(90.0);
     assert_eq!(transport.subtitle, Some(1), "a hold keeps the track");
     transport.player_gone(95.0);
@@ -434,9 +436,11 @@ fn a_replaced_player_is_ended_once_there_is_a_window_to_replace_it_with() {
     );
 }
 
-/// A retired player is the one process this app holds that no other check reaches: the handle
-/// went when it was parked and `VIDEO_PID` names the replacement, so the call that ends it is
-/// the call that has to stop holding it — once its death is confirmed, and not on the request.
+/// A retired player's id and record are dropped only once its death is confirmed.
+/// CONTRACT: `retire_end(alive)` -> `Asked`/`Gone`; `end_retired_player` terminates, then forgets
+/// the `engine_processes` record only on `Gone`. The `Child` handle is gone and `VIDEO_PID` names
+/// the replacement, so nothing else will ever ask.
+/// XREF: `src/ui/preview_window/video_retire.rs::{retire_end, end_retired_player}`.
 #[test]
 fn a_retired_players_id_is_given_up_only_once_the_end_is_confirmed() {
     assert_eq!(
@@ -452,8 +456,8 @@ fn a_retired_players_id_is_given_up_only_once_the_end_is_confirmed() {
              rather than being left in the state file for the next run to pass over"
     );
 
-    // The half of it that is reachable without a player to end: a retirement settled against a
-    // process that is not there is the whole of the leak, once per relaunch.
+    // Reachable without a live player: `u32::MAX` is not a process -> `Gone` -> its
+    // `engine_processes` record is forgotten (the per-relaunch leak this covers).
     assert_eq!(
         end_retired_player(u32::MAX),
         RetireEnd::Gone,
@@ -462,14 +466,14 @@ fn a_retired_players_id_is_given_up_only_once_the_end_is_confirmed() {
     );
 }
 
-/// The knob let go of on a pinned FFmpeg video: who the level is given to.
-///
-/// A player that is running is told at its mixer session, and nothing is begun, ended or restarted
-/// for it (see `ask_the_ffplay_its_level`).
-///
-/// A film that is *held* has its level left owing to the player that begins when the file is let go
-/// of: the claim of what the running player was begun at is what keeps it owed, which is also what
-/// leaves the app's own loop record alone (see `note_video_loop`).
+/// Which settling a moved volume gets on a pinned FFmpeg video (`pin_level_settled_by`).
+/// ORDER: `held && running` -> `OwedToTheNextPlayer`; else `playing || running` -> `Mixed`; else
+/// `Recorded`. Inputs: `playing` = `pin_is_playing(&transport)`, `running` =
+/// `is_video_process_running()`, `held` = `transport.paused_at.is_some()`.
+/// `Mixed`: `ask_the_ffplay_its_level` + `playing_at = level` (nothing restarted).
+/// `OwedToTheNextPlayer`: `playing_at` left stale -> level owed to the next player (no relaunch,
+/// so `video_hw.rs::note_video_loop` record untouched). `Recorded`: `playing_at = level`.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::pin_level_settled_by`.
 #[test]
 fn pin_level_settled_by_tells_a_running_player_and_owes_a_held_one() {
     assert_eq!(
@@ -491,14 +495,12 @@ fn pin_level_settled_by_tells_a_running_player_and_owes_a_held_one() {
     );
 }
 
-/// The other half of the same fix: a level left owed to the player that begins next is worth
-/// nothing unless that player refuses a pause key, because a key is the cheap way to let a film go
-/// of its hold and it keeps the player that is at the level the hand moved away from.
-///
-/// The facts it is refused over are refusals rather than permissions, and each is a different
-/// mistake. A file that is playing is a file the key is being used to stop, where ending its player
-/// instead would take a picture away to answer a pause. A hold that has not reached its player yet
-/// is a key that is *being delivered*, which a level turned in the meantime must not cancel.
+/// Whether a pause key must be refused for a held player whose level the pin has moved past.
+/// CONTRACT: `held && !hold_owed && playing_at != level`
+/// (`ffplay_window.rs::level_is_owed_to_the_next_player`).
+/// WHY: a key resume would use the old level while the bar shows the new one; refused, the press
+/// relaunches at the held second with the pin's level (`RestartReason::Engine`).
+/// Allowed: `!held` (key stops a playing film) and `hold_owed` (key is what delivers the hold).
 #[test]
 fn a_held_player_at_a_level_the_pin_has_moved_on_from_cannot_be_let_go_of_with_a_key() {
     assert!(
@@ -524,12 +526,12 @@ fn a_held_player_at_a_level_the_pin_has_moved_on_from_cannot_be_let_go_of_with_a
     );
 }
 
-/// A loop this app gives is posted short of the end of the file rather than at it, and a file
-/// nothing has measured is never rewound at all.
-///
-/// The margin is the whole of why a posted rewind works: a player that has reached the end of
-/// its file has already closed its window, so a rewind posted *at* the end is a no-op on a
-/// window on its way out.
+/// Loop rewind fires `video_launch::REWIND_MARGIN_SECS` (0.1 s) before a measured end.
+/// CONTRACT: `rewind_due(playing, duration, position)` is true iff `playing`, `duration` is
+/// `Some(d)` with `d > REWIND_MARGIN_SECS`, and `position >= d - REWIND_MARGIN_SECS`.
+/// WHY: ffplay's window is already closed at EOF and the rewind is a relaunch
+/// (`rewind_launch_seconds`); a held film must not jump; `d <= margin` would rewind at launch.
+/// XREF: `src/ui/preview_window/video_launch.rs::rewind_due`.
 #[test]
 fn a_loop_this_app_gives_is_rewound_short_of_the_end_and_only_where_it_can_be() {
     assert!(
@@ -557,12 +559,10 @@ fn a_loop_this_app_gives_is_rewound_short_of_the_end_and_only_where_it_can_be() 
     );
 }
 
-/// Only a player that was seeked has its loop given by this app.
-///
-/// Measured against FFmpeg 9.0.2 on an eight-second clip: `-loop 0` alone wraps from `0` back
-/// to `0`, while `-loop 0` with `-ss 6` wraps from `5.208` back to `5.208` — the last two and
-/// a half seconds of the film, for ever, and the first six seconds never seen. The seek is
-/// what breaks the loop; writing it after the input rather than before does not fix it.
+/// Only a seeked launch has its loop given by this app (`loop_is_ours(seeked) == seeked`).
+/// GOTCHA: FFmpeg 9.0.2, 8 s clip: `-loop 0` alone wraps 0 -> 0; `-loop 0 -ss 6` wraps
+/// 5.208 -> 5.208 (last ~2.5 s only). `false` keeps ffplay's `-loop 0` (0 s hover launch); `true`
+/// omits it and the app rewinds (`video_launch.rs::rewind_due`).
 #[test]
 fn only_a_player_that_was_seeked_has_its_loop_given_by_this_app() {
     assert!(
@@ -577,20 +577,13 @@ fn only_a_player_that_was_seeked_has_its_loop_given_by_this_app() {
     );
 }
 
-/// Subtitles are drawn by a filter in the same chain as the crop, and the file is named the
-/// one way the filter parses.
-///
-/// The filter the pin is given names the copied track it is remembering, spelled the way the
-/// filtergraph parses it.
-///
-/// The pin remembers a track number across every relaunch — a seek, a resize, a change of track —
-/// because a player reports nothing about what it did with the number. The number's whole effect
-/// is here: it chooses which copied file the filter names. The spelling half is here for the same
-/// reason it was always here: a Windows path opens with a colon and the filter's own separator is
-/// a colon, which is why FFmpeg's complaint names `original_size`, which nobody asked for. The
-/// whole of the escaping, the characters beyond the colon and the one that cannot be escaped at
-/// all, is in `video_launch` beside it; what is asserted here is that the track the pin is
-/// remembering reaches the filter, which is the half that was missing.
+/// Subtitle filter value for copied/sidecar tracks and `escape_filter_path` spelling.
+/// CONTRACT: `subtitle_filter(None, Some(copied), Some(1))` picks `copied.tracks[1]`
+/// (subtitle-relative) and quotes it as `subtitles='...'`; `escape_filter_path` maps `\` -> `/`
+/// and escapes `:` -> `\:`.
+/// GOTCHA: unquoted `subtitles=D\:/...` lets the filtergraph eat the `\` and FFmpeg fails parsing
+/// `original_size`; full escape set and the refused apostrophe: `video_launch.rs`.
+/// XREF: `src/ui/preview_window/video_launch.rs::{subtitle_filter, escape_filter_path}`.
 #[test]
 fn subtitles_are_named_the_way_the_filter_that_reads_them_parses() {
     assert_eq!(
@@ -611,8 +604,8 @@ fn subtitles_are_named_the_way_the_filter_that_reads_them_parses() {
         fonts: None,
     };
 
-    // The track the pin is remembering chooses the copy that is named — not a hard-coded first —
-    // and the value is quoted the way the filter's parser needs it (see `escape_filter_path`).
+    // Track 1 selects `copied.tracks[1]` (`sub1.ass`), not a hard-coded first; the value is quoted
+    // once (`subtitles='...'`) so `escape_filter_path`'s backslashes survive the filtergraph parser.
     let filter = video_launch::subtitle_filter(None, Some(&copied), Some(1))
         .expect("a film with a copy has a filter to draw it with");
     assert!(
@@ -624,8 +617,9 @@ fn subtitles_are_named_the_way_the_filter_that_reads_them_parses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A video behind the pin, as the call sites below read it: the kind this app plays with a player
-/// of its own, with the route stood in per test.
+/// Park a `MediaType::Video` (external player route) `MediaData` in `CURRENT_MEDIA`; returns the
+/// previous slot for the caller to restore. The route is stood in per test
+/// (`stand_mpv_in`/`stand_ffplay_in`/`stand_video_engine_in`).
 fn stand_video_media() -> Option<MediaData> {
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let mut video = create_loading_media(320, 240);
@@ -636,10 +630,10 @@ fn stand_video_media() -> Option<MediaData> {
     previous
 }
 
-/// A video behind the pin on the machine's own engine rather than a player of its own: each shared
-/// call site reads the native route off the media's kind rather than off `video_route` (see
-/// `seek_pinned_playback`), and this is the arm a test about the other two routes pins down
-/// alongside them.
+/// Park a `MediaType::NativeVideo` (Windows media engine) `MediaData` in `CURRENT_MEDIA`; returns
+/// the previous slot.
+/// CONTRACT: `seek_pinned_playback`/`toggle_pinned_playback` dispatch on media kind, not
+/// `video_route`, so this is the engine-route arm paired with `stand_video_media`.
 fn stand_native_video_media() -> Option<MediaData> {
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let mut video = create_loading_media(320, 240);
@@ -650,9 +644,9 @@ fn stand_native_video_media() -> Option<MediaData> {
     previous
 }
 
-/// A pin standing on `film` at a box, playing from the thirtieth second — what a hover leaves
-/// behind when it is pinned. No player is begun here; every question below is about the command
-/// the mpv route sends.
+/// Pin over `film` at `content`, `PinChrome::always()`, transport begun at 30.0 s (duration
+/// 200.0 s, subtitle 0), volume level 40 with `playing_at = 40`.
+/// No process is begun: tests assert transport state and the commands `mpv_ipc` notes.
 fn a_playing_pin(film: &Path, content: ScreenRegion) -> PinnedPreview {
     let mut pin = overlay_pin(content, PinChrome::always());
     pin.path = film.to_path_buf();
@@ -664,8 +658,9 @@ fn a_playing_pin(film: &Path, content: ScreenRegion) -> PinnedPreview {
     pin
 }
 
-/// A seek on a pinned film: mpv is taken to the second while it runs, and FFmpeg's player is ended
-/// and begun again there — the gate this ticket turns on, asserted on both routes.
+/// Seek on a pinned film across routes: ffplay relaunches at the seek second, mpv sends
+/// `seek <s> absolute` over IPC, `NativeVideo` seeks in place; neither mpv nor the engine restarts
+/// (`restart_count`).
 #[test]
 fn a_seek_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays() {
     let _room = the_room_to_itself();
@@ -678,8 +673,8 @@ fn a_seek_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays() {
     clear_restart_count();
     mpv_ipc::clear_noted();
 
-    // FFmpeg's player is told nothing while it runs, so the seek is a player begun again at the
-    // second the bar was let go at.
+    // Ffplay: `seek_pinned_playback` calls `restart_pinned_player(..., RestartReason::Seek)` ->
+    // `restart_count == 1`.
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
@@ -691,14 +686,15 @@ fn a_seek_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays() {
         "a second asked of FFmpeg's player is a player ended and begun again at it"
     );
 
-    // mpv is taken to the second down the pipe it listens on, and the process does not change.
+    // mpv: `mpv_ipc::seek_absolute(101, 90.0)` over the pipe; no relaunch (`restart_count == 0`),
+    // bar clock rebased onto 90.0 (`PinTransport::started`).
     clear_restart_count();
     mpv_ipc::clear_noted();
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
-    // The ffplay half above began a player, which wrote its own pid down: this half is about the
-    // player this app was holding before that.
+    // The ffplay arm above began a player and published its own `VIDEO_PID`; restore 101 for the mpv
+    // arm (`mpv_ipc::remember_pipe(101, "test-pipe", false)`).
     VIDEO_PID.store(101, Ordering::SeqCst);
     mpv_ipc::remember_pipe(101, "test-pipe", false);
     stand_pin(Some(a_playing_pin(&film, content)));
@@ -726,8 +722,8 @@ fn a_seek_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays() {
         "with the bar's own clock rebased onto that second, since no player was begun at it"
     );
 
-    // The machine's own engine: it is told where to go while it runs, so nothing is begun again
-    // either, and a held file's bar moves with the seek as it always has.
+    // NativeVideo: `video_player::seek` in place + `transport.sought(90.0)`; the held film's
+    // `paused_at` moves to 90.0; `restart_count == 0`.
     stand_native_video_media();
     clear_restart_count();
     let mut held = a_playing_pin(&film, content);
@@ -758,8 +754,9 @@ fn a_seek_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays() {
     clear_restart_count();
 }
 
-/// A pause and a resume on a pinned film: mpv is told to hold and to go, and a held FFmpeg film
-/// whose player has no window to be posted a key to is begun again (see `toggle_pinned_playback`).
+/// Pause/resume on a pinned film: ffplay key post fails for the noted test player (no window) ->
+/// relaunch; mpv sends `set_property pause` true/false; `NativeVideo` toggles engine pause state.
+/// XREF: `src/ui/preview_window/pin_playback.rs::toggle_pinned_playback`.
 #[test]
 fn a_pause_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays_resume() {
     let _room = the_room_to_itself();
@@ -772,7 +769,8 @@ fn a_pause_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays_resume()
     clear_restart_count();
     mpv_ipc::clear_noted();
 
-    // FFmpeg's player: a resume with no window to post a key to is a player begun again.
+    // Ffplay resume: no window for the noted player -> `video_key_pause()` false ->
+    // `restart_pinned_player` at 30.0 (`RestartReason::Engine`), `restart_count == 1`.
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
@@ -788,14 +786,15 @@ fn a_pause_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays_resume()
         "a resume with no window to post a key to is a player begun again"
     );
 
-    // mpv: the hold and the release are two commands, and the process does not change.
+    // mpv: first toggle holds (`set_paused(true)` + `held(playhead)`), second resumes
+    // (`set_paused(false)` + `released(from)`); `restart_count == 0`.
     clear_restart_count();
     mpv_ipc::clear_noted();
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
-    // The ffplay half above began a player, which wrote its own pid down: this half is about the
-    // player this app was holding before that.
+    // The ffplay arm above began a player and published its own `VIDEO_PID`; restore 101 for the mpv
+    // arm (`mpv_ipc::remember_pipe(101, "test-pipe", false)`).
     VIDEO_PID.store(101, Ordering::SeqCst);
     mpv_ipc::remember_pipe(101, "test-pipe", false);
     stand_pin(Some(a_playing_pin(&film, content)));
@@ -823,8 +822,8 @@ fn a_pause_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays_resume()
         "the hold and the release are mpv's own pause property"
     );
 
-    // The machine's own engine: its pause is a state rather than a player ended and begun again,
-    // so nothing is begun here and no command is written down a pipe it is not listening on.
+    // NativeVideo: `video_player::set_paused(playing)` + `held`/`released`; no relaunch and no mpv IPC
+    // line.
     stand_native_video_media();
     clear_restart_count();
     mpv_ipc::clear_noted();
@@ -854,14 +853,12 @@ fn a_pause_on_a_pinned_mpv_is_told_to_the_player_and_relaunches_ffplays_resume()
     clear_restart_count();
 }
 
-/// The press over a film standing at its own end starts it again at the top on the route mpv is not.
-///
-/// FFmpeg's player can be told nothing by a key, so a press that resumed a film held at its own end
-/// would play the last frames of the file out of a player standing there and let it close its own
-/// window: the band is a hole that window is the picture through, so what is left is the desktop and
-/// a play button with nothing behind it (measured on the machine this was written on). The pass the
-/// press asks for on that route is therefore a player begun again at the top, which is the same
-/// relaunch a seek is for it (see `restart_pinned_player`).
+/// A play press on a film held at its own end relaunches ffplay at the top.
+/// WHY: ffplay has no key/command channel and resuming at EOF plays the tail out and lets its
+/// window close (band = desktop behind the play button). `toggle_pinned_playback` treats
+/// `paused_at >= duration > 0` as finished and calls
+/// `restart_pinned_player(path, content, 0.0, false, RestartReason::End)`.
+/// XREF: `src/ui/preview_window/pin_playback.rs::toggle_pinned_playback`.
 #[test]
 fn a_press_over_a_finished_ffplay_film_begins_it_again_at_the_top() {
     let _room = the_room_to_itself();
@@ -877,8 +874,8 @@ fn a_press_over_a_finished_ffplay_film_begins_it_again_at_the_top() {
     clear_restart_count();
     ffplay_window::clear_pause_posts();
 
-    // A film held at its own end, which is where the end of file that pauses leaves one the rewind
-    // could not take home (see `loop_ended_pinned_player`).
+    // Film held at its own end (`paused_at == duration == 200.0`, `started == None`), as
+    // `video_retire.rs::loop_ended_pinned_player`'s Pause hold leaves it.
     let mut finished = a_playing_pin(&film, content);
     finished.transport.held(200.0);
     finished.transport.started = None;
@@ -919,16 +916,15 @@ fn a_press_over_a_finished_ffplay_film_begins_it_again_at_the_top() {
     clear_restart_count();
 }
 
-/// A play pressed on the bubble of a pin the collapse parked, with the `Pin Mode → Pause on
-/// Minimize` switches on: the park is given back the road a restore gives it back, and the tick
-/// that parked it does not park it again over the hand that asked for it.
-///
-/// Its old road was two faults. A park standing was answered by the ordinary toggle, which let go
-/// of a hold a dead player could not be holding and left the bubble holding a park for a film
-/// already going — so the next tick's park was written under a film the hand had just asked for,
-/// and a restore gave it back a second time on top. A bubble with nothing parked — a film the bar
-/// had paused before the pin went down — was the worse one: the press answered nothing at all,
-/// which was the whole of "Play on a collapsed pin does nothing".
+/// Play pressed on a collapsed pin's bubble with a written park
+/// (`Preview Settings -> Video -> Pin Mode -> Pause on Minimize` on).
+/// CONTRACT: `toggle_pinned_by_key` with `pin_is_collapsed()` and `pin_bubble_pause() == Some`
+/// gives the park back via `put_back_bubble_playback` (restart at the park second) and clears it,
+/// and sets `pin.bubble_run = true`; `settle_bubble_playback` then returns early (no re-park).
+/// A second press finds no park -> ordinary `toggle_pinned_playback` hold; the hold survives
+/// `restore_pin` (not a park, nothing to give back).
+/// XREF: `src/ui/preview_window/pin_playback.rs::toggle_pinned_by_key`,
+/// `src/ui/preview_window/pin_bubble.rs::settle_bubble_playback`.
 #[test]
 fn a_play_on_a_collapsed_pins_bubble_gives_the_park_back_and_keeps_it() {
     let _room = the_room_to_itself();
@@ -942,8 +938,8 @@ fn a_play_on_a_collapsed_pins_bubble_gives_the_park_back_and_keeps_it() {
     clear_restart_count();
     mpv_ipc::clear_noted();
 
-    // FFmpeg's route, where a park the collapse wrote is a player ended at the second it had
-    // reached (see `bubble_playback_to_park`).
+    // Ffplay park state: `bubble_pause = Some(BubblePause::Player(30.0))`, transport held at 30.0 with
+    // `started = None` (player ended at the park second, `bubble_playback_to_park`).
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
@@ -978,8 +974,8 @@ fn a_play_on_a_collapsed_pins_bubble_gives_the_park_back_and_keeps_it() {
     );
     assert!(pin_is_playing(&transport), "the film is going again");
 
-    // And the tick that parked it stands down over it: a park written a tick after the press that
-    // asked for the film back is the bubble arguing with the hand.
+    // `settle_bubble_playback` on the collapsed pin: `bubble_run == true` makes it stand down, so
+    // nothing is re-parked and the film stays playing.
     settle_bubble_playback(&mut started, &mut offset);
     assert!(
         pin_bubble_pause().is_none(),
@@ -993,8 +989,8 @@ fn a_play_on_a_collapsed_pins_bubble_gives_the_park_back_and_keeps_it() {
         "and the film is still going, which is what the press asked for"
     );
 
-    // A second press is the ordinary hold, and the hold outlives the pin coming back up: a hold
-    // the hand asked for is not a park the collapse made, and a restore gives nothing back.
+    // Second press: ordinary hold (`hold_pinned_player_without_a_key` here — no window for the key),
+    // not a park; `restore_pin` leaves the hold standing.
     toggle_pinned_by_key(&mut started, &mut offset, &mut None);
     let transport = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.transport))
@@ -1034,14 +1030,12 @@ fn a_play_on_a_collapsed_pins_bubble_gives_the_park_back_and_keeps_it() {
     clear_restart_count();
 }
 
-/// A play pressed on the bubble of a pin whose park the switches never wrote — a film the bar was
-/// used to pause before the pin went down, which a collapse parks nothing for.
-///
-/// This is the one the user reported: the press played the film once and the tick parked it again,
-/// because a park with nothing behind it is a park the bubble writes the moment it sees a film
-/// running under a collapsed pin. The press is the hand, and the bubble does not argue with it:
-/// the film keeps going until the pin comes up again or the same press holds it (see
-/// `toggle_pinned_by_key` and `settle_bubble_playback`).
+/// Play pressed on a collapsed pin's bubble with no park written (film already held from the bar
+/// before collapse -> `bubble_playback_to_park` returns `None` for a non-playing film).
+/// CONTRACT: `toggle_pinned_by_key` toggles the player on (relaunch at the held second) and sets
+/// `pin.bubble_run = true`; the next `settle_bubble_playback` sees `taken_over` and does not park
+/// the film again. Film stays playing until restore or the same press holds it.
+/// XREF: `src/ui/preview_window/pin_bubble.rs::settle_bubble_playback`.
 #[test]
 fn a_play_on_a_collapsed_pins_bubble_that_parked_nothing_keeps_the_film_going() {
     let _room = the_room_to_itself();
@@ -1059,8 +1053,8 @@ fn a_play_on_a_collapsed_pins_bubble_that_parked_nothing_keeps_the_film_going() 
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
 
-    // A film the bar was used to pause before the pin went down: not playing, so the collapse
-    // parks nothing for it — what is not playing is not parked (see `bubble_playback_to_park`).
+    // Film paused from the bar before collapse: `pin_is_playing` false ->
+    // `bubble_playback_to_park` returns `None` (nothing to park).
     let mut paused = a_playing_pin(&film, content);
     paused.collapsed = true;
     paused.transport.held(30.0);
@@ -1079,8 +1073,8 @@ fn a_play_on_a_collapsed_pins_bubble_that_parked_nothing_keeps_the_film_going() 
         "the press sets the held film going again"
     );
 
-    // And the tick leaves it going, which is the whole of it: the switches read the pin as down
-    // and see a film running under it, and the press that started it is the hand answering them.
+    // `settle_bubble_playback`: switches see the pin collapsed and the film playing, but
+    // `pin.bubble_run == true` makes them stand down -> zero pause-key posts, still playing, no park.
     ffplay_window::clear_pause_posts();
     settle_bubble_playback(&mut started, &mut offset);
     assert_eq!(
@@ -1111,8 +1105,9 @@ fn a_play_on_a_collapsed_pins_bubble_that_parked_nothing_keeps_the_film_going() 
     clear_restart_count();
     ffplay_window::clear_pause_posts();
 }
-/// A wrap of a film this app is looping: mpv is sent back to the second down its pipe and set going
-/// there, and FFmpeg's film is begun again at it (see `video_loop_tick`).
+/// Loop wrap of a pinned film across routes: mpv sends `seek 0 absolute` then `set_property pause
+/// false` (resume); ffplay/non-mpv relaunch at `rewind_launch_seconds()` (0.0).
+/// XREF: `src/ui/preview_window/video_hw.rs::video_loop_tick`.
 #[test]
 fn a_loop_wrap_on_a_pinned_mpv_is_told_to_the_player_and_restarts_ffplays() {
     let _room = the_room_to_itself();
@@ -1126,13 +1121,13 @@ fn a_loop_wrap_on_a_pinned_mpv_is_told_to_the_player_and_restarts_ffplays() {
     clear_restart_count();
     mpv_ipc::clear_noted();
 
-    // A wrap is what a film whose end of file is a *loop* does, and the mpv half below is about the
-    // play that brings such a film back. A film whose end of file is `Pause` is taken to its top and
-    // *held* there instead of set going, which is its own test (see
-    // `the_tick_takes_a_pausing_film_back_to_its_top_and_holds_it_there`).
+    // Pin end of file = Loop (`Preview Settings -> Video -> Pin Mode -> End of File`), hover loop off:
+    // the wrap is seek + resume for mpv; a Pause end is held at the top instead, covered by
+    // `the_tick_takes_a_pausing_film_back_to_its_top_and_holds_it_there`.
     let _jumps = VideoJumps::set(false, PinEndOfFile::Loop);
 
-    // The record is moved back as if the pass had run its length: a wrap is due on the next tick.
+    // Move the record's pass origin 9 s back on a duration 8.0 s record: next tick's `rewind_due` is
+    // true.
     let a_pass_has_run = || {
         if let Ok(mut slot) = VIDEO_LOOP.lock() {
             if let Some(loop_) = slot.as_mut() {
@@ -1141,7 +1136,8 @@ fn a_loop_wrap_on_a_pinned_mpv_is_told_to_the_player_and_restarts_ffplays() {
         }
     };
 
-    // FFmpeg's player: the rewind is a player begun again at the beginning.
+    // Ffplay route: `video_loop_tick` falls to
+    // `restart_pinned_player(..., 0.0, false, RestartReason::End)` -> `restart_count == 1`.
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
@@ -1154,7 +1150,8 @@ fn a_loop_wrap_on_a_pinned_mpv_is_told_to_the_player_and_restarts_ffplays() {
         "a loop FFmpeg's player cannot be told takes a player begun again"
     );
 
-    // mpv: the same wrap is a command, and the process stays.
+    // mpv route: `seek_absolute(101, 0.0)` + `set_paused(101, false)`; the process stays
+    // (`restart_count == 0`).
     if let Ok(mut slot) = VIDEO_LOOP.lock() {
         *slot = None;
     }
@@ -1163,8 +1160,8 @@ fn a_loop_wrap_on_a_pinned_mpv_is_told_to_the_player_and_restarts_ffplays() {
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
-    // The ffplay half above began a player, which wrote its own pid down: this half is about the
-    // player this app was holding before that.
+    // The ffplay arm above began a player and published its own `VIDEO_PID`; restore 101 for the mpv
+    // arm (`mpv_ipc::remember_pipe(101, "test-pipe", false)`).
     VIDEO_PID.store(101, Ordering::SeqCst);
     mpv_ipc::remember_pipe(101, "test-pipe", false);
     note_video_loop(101, &film, content, 0.0, Some(8.0));
@@ -1193,8 +1190,9 @@ fn a_loop_wrap_on_a_pinned_mpv_is_told_to_the_player_and_restarts_ffplays() {
          film standing at its first frame, silent, for good"
     );
 
-    // The machine's own engine: a loop it cannot be told to give is a player begun again, the same
-    // answer FFmpeg's player gives and the one mpv alone was spared.
+    // Non-mpv route: mpv stood out (`stand_mpv_in(false)`), so `video_route` is not `Mpv` (the Mpv
+    // choice falls back to Best; Ffmpeg absent -> Native/NoPreview); the rewind arm relaunches ->
+    // `restart_count == 1`.
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(false));
     if let Ok(mut slot) = VIDEO_LOOP.lock() {
@@ -1231,10 +1229,11 @@ fn a_loop_wrap_on_a_pinned_mpv_is_told_to_the_player_and_restarts_ffplays() {
     clear_restart_count();
 }
 
-/// The clock a pass is measured by starts when the film begins playing rather than when its process
-/// was spawned: a player is a good part of a second away from the picture, and a clock that runs
-/// ahead of it reaches the end of the pass early and cuts that time off the film's tail on every
-/// wrap (see `rebase_video_loop_clock`).
+/// The loop clock starts when the film begins playing (`PlayerWait::Arrived`), not at process
+/// spawn: mpv spawn -> first frame is 0.2-0.4 s with `--hwdec=auto` (measured on 0.41.0), and a
+/// clock started at spawn reaches the pass end early, cutting that startup time off every wrap's
+/// tail.
+/// XREF: `src/ui/preview_window/video_hw.rs::rebase_video_loop_clock`.
 #[test]
 fn the_loop_clock_is_moved_onto_the_moment_the_film_began_playing() {
     let _room = the_room_to_itself();
@@ -1250,8 +1249,7 @@ fn the_loop_clock_is_moved_onto_the_moment_the_film_began_playing() {
             .and_then(|slot| slot.as_ref().map(|loop_| loop_.position()))
             .unwrap_or_default()
     };
-    // The clock as a launch leaves it: started when the process was, so standing however long the
-    // player spent opening the file ahead of the picture.
+    // Launch state: clock started at spawn, 2 s ahead of the picture (record `at = now - 2 s`).
     let ahead_by = |seconds: u64| {
         if let Ok(mut slot) = VIDEO_LOOP.lock() {
             if let Some(loop_) = slot.as_mut() {
@@ -1274,8 +1272,8 @@ fn the_loop_clock_is_moved_onto_the_moment_the_film_began_playing() {
          onto this moment and measures the film from where it actually is"
     );
 
-    // And a window coming up for a player this app does not hold is not this clock's to move: the
-    // record names the player it is the clock of.
+    // Another pid (`202`): `rebase_video_loop_clock` is pid-guarded, so the record keeps its 2 s-ahead
+    // clock.
     ahead_by(2);
     rebase_video_loop_clock(202);
     assert!(
@@ -1288,8 +1286,9 @@ fn the_loop_clock_is_moved_onto_the_moment_the_film_began_playing() {
     }
 }
 
-/// The two ends of file a film on screen is played under — the hover's loop and the pin's end —
-/// put back when the guard is dropped.
+/// Test guard for the two end-of-file settings a film on screen obeys: hover loop
+/// (`config.video_loop`) and pin end of file (`config.pin_mode_video_end_of_file`); restores both
+/// on drop.
 struct VideoJumps {
     hover: bool,
     pin: PinEndOfFile,
@@ -1317,14 +1316,12 @@ impl Drop for VideoJumps {
     }
 }
 
-/// A film whose end of file is `Pause` is taken back to its first frame and held there, rather than
-/// let go of at the end it has reached.
-///
-/// A film held at its top is begun again by the play button with one command and no seek at all
-/// (see `toggle_pinned_playback`), while a film held at its *end* has to be taken to the top by that
-/// press — and a seek written against a player that has stopped at the end of its file is a restart
-/// of the film's whole chain, which is the picture going away (see `pin_video_pauses_at_the_top`).
-/// The wrap is posted before the film gets there, so it is the same seek a loop's wrap is.
+/// A pinned mpv film with `Pause` end of file is taken to its first frame and held there.
+/// CONTRACT: `video_loop_tick` mpv arm: `seek_absolute(pid, 0.0)` ->
+/// `pin_video_pauses_at_the_top(path)` -> `set_paused(pid, true)` -> clock `from = 0.0`,
+/// `at = now` -> `transport.held(0.0)`. No seek on the play press (`toggle_pinned_playback`): a
+/// seek against a player stopped at EOF restarts mpv's chain and drops the picture.
+/// XREF: `src/ui/preview_window/video_hw.rs::video_loop_tick`.
 #[test]
 fn the_tick_takes_a_pausing_film_back_to_its_top_and_holds_it_there() {
     let _room = the_room_to_itself();
@@ -1412,16 +1409,11 @@ fn the_tick_takes_a_pausing_film_back_to_its_top_and_holds_it_there() {
     }
 }
 
-/// A pinned film's loop is the *pin's* end of file rather than the hover's, which is the one thing a
-/// take-up has to settle for mpv.
-///
-/// The clock a pass is measured by is made where a player is begun, and mpv is the only player a
-/// take-up does not begin again — so the film was begun by the *hover*, under the hover's loop, and
-/// that answer was carried into the pin with it. `End of File → Loop` with the hover's loop off
-/// was then a pinned film no rewind ever reached, and a pin's step with the hover's loop on was a
-/// rewind that undid the step. What fixes both is that the end of file is asked of the film on screen when
-/// the end comes rather than remembered with the clock (see `pin_video_loops` and
-/// `video_loop_action`).
+/// A pinned film's loop follows the pin's end of file (`pin_video_loops(path)`), not the hover
+/// loop it was launched under. An adopted mpv player is not begun again at take-up, so the tick
+/// asks live: `pin_video_loops` -> `current_pin_mode_video_end_of_file() == Loop`. End of File =
+/// Loop then wraps with hover loop off, and Continue steps unopposed.
+/// XREF: `src/ui/preview_window/video_playback.rs::pin_video_loops`, `video_hw.rs::video_loop_action`.
 #[test]
 fn a_pinned_films_loop_is_the_pins_own_end_of_file_and_not_the_hovers() {
     let _room = the_room_to_itself();
@@ -1439,8 +1431,7 @@ fn a_pinned_films_loop_is_the_pins_own_end_of_file_and_not_the_hovers() {
     mpv_ipc::clear_noted();
     clear_restart_count();
 
-    // The record as the hover left it: the player it names was begun for the hover, and a pass has
-    // run its length since.
+    // Record as a hover launch left it: pass origin 9 s ago on a duration 8.0 s record -> wrap due.
     let a_pass_has_run = || {
         if let Ok(mut slot) = VIDEO_LOOP.lock() {
             if let Some(loop_) = slot.as_mut() {
@@ -1449,8 +1440,8 @@ fn a_pinned_films_loop_is_the_pins_own_end_of_file_and_not_the_hovers() {
         }
     };
 
-    // A hover whose loop is off and a pin whose end of file is a loop: the film on screen is the
-    // pin's, so it goes round.
+    // Hover loop off + pin end of file Loop: `pin_video_loops(film)` is true -> tick wraps
+    // (seek 0.0 + pause false).
     let _jumps = VideoJumps::set(false, PinEndOfFile::Loop);
     assert!(
         pin_video_loops(&film),
@@ -1479,7 +1470,8 @@ fn a_pinned_films_loop_is_the_pins_own_end_of_file_and_not_the_hovers() {
         "the wrap is the seek and the play, the same as a hover's"
     );
 
-    // And the other way round: a pin's step is not undone by a clock the hover made while looping.
+    // Other way: hover loop on + pin end of file Continue -> `pin_video_loops` false -> tick returns
+    // false and posts nothing; the walk owns the end.
     drop(_jumps);
     let _jumps = VideoJumps::set(true, PinEndOfFile::Continue);
     assert!(
@@ -1515,13 +1507,11 @@ fn a_pinned_films_loop_is_the_pins_own_end_of_file_and_not_the_hovers() {
     clear_restart_count();
 }
 
-/// A video behind the pin with a player this app holds *and that is still up*.
-///
-/// `is_video_process_running` reads the handle the media holds, and a test's noted player never
-/// ends — which is what makes this the stand-in for the one player that stays up at the end of its
-/// film: mpv, launched with `--keep-open=yes`, holding the last frame while the app's own clock
-/// runs on past it. Nothing is spawned here; the id is odd, so it names no real process even if a
-/// kill ever asked (see `PlayerProcess`).
+/// A `MediaType::Video` pin whose noted player (`PlayerProcess::Noted(101)`) is still up.
+/// INVARIANT: `is_video_process_running` reads `CURRENT_MEDIA.video_process` and `try_wait`s it;
+/// `Noted` returns `Ok(None)`, so it counts as running forever — stand-in for mpv
+/// (`--keep-open=yes --keep-open-pause=no`) holding its last frame at EOF. Noted ids are odd;
+/// nothing is spawned. XREF: `src/ui/preview_window/video_playback.rs::PlayerProcess`.
 fn stand_live_video_media() -> Option<MediaData> {
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let mut video = create_loading_media(320, 240);
@@ -1533,19 +1523,19 @@ fn stand_live_video_media() -> Option<MediaData> {
     previous
 }
 
-/// The state a live player is left in when the app's clock has counted out the whole file: the
-/// transport's clock stands `reached` ago, and the player behind it is still up.
+/// Set the transport clock to stand `reached` seconds ago from `from = 0.0`, modelling a live
+/// player whose pass has already run out.
 fn a_pass_that_has_run_out(reached: Duration) {
     update_pin_transport(|transport| {
         transport.started = Some((Instant::now() - reached, 0.0));
     });
 }
 
-/// A pass that is still being played ends at the length of its file and not five seconds before it.
-///
-/// The five seconds `player_end` allows are for a player that has *gone*, whose going has to be read
-/// as the film finishing; a player that is still up has done no going, and reading an end of file
-/// off the same grace began every next file while the last one was still talking.
+/// A live pass ends at the file's own length, with no grace.
+/// CONTRACT: `pass_ended(reached, duration)` = `duration > 0 && reached >= duration`;
+/// `player_end` keeps `FILM_END_GRACE_SECONDS` (5.0 s) for a gone player (`playing && !retiring`),
+/// which must not be applied to a live one (that started the next file 5 s early).
+/// XREF: `src/ui/preview_window/video_retire.rs::{pass_ended, player_end}`.
 #[test]
 fn a_pass_still_being_played_ends_at_the_length_of_its_file() {
     assert!(
@@ -1568,20 +1558,14 @@ fn a_pass_still_being_played_ends_at_the_length_of_its_file() {
     );
 }
 
-/// The end of file that pauses is left to the tick's own rewind wherever the rewind can take the film
-/// home, and settled at its end where it cannot.
-///
-/// This is the end that never used to arrive, and settling the bar on it is now the one thing that
-/// must not happen for a film the rewind *can* take home: a player that exits is reconciled by
-/// `settle_pinned_transport`, but mpv holds its last frame instead of going, so the clock counted past
-/// the end for as long as the pin was up and the button claimed a film that was playing. The clock is
-/// settled on this road by the rewind rather than here — the film is taken back to its first frame and
-/// held, which stops the clock and writes the bar down as held in the same breath (see
-/// `video_loop_tick`) — and a film written down as held *here* is one that rewind would leave alone,
-/// with the press that plays it again left to seek a player stopped at the end of its file.
-///
-/// A film the rewind cannot take home — one shorter than the tenth of a second a rewind is posted
-/// within — is still this reading's, because otherwise nothing would ever stop the clock over it.
+/// A live mpv film with `Pause` end of file is left to `video_loop_tick`'s rewind when
+/// `rewind_due` holds, and settled here only when the rewind cannot take it home.
+/// CONTRACT: `loop_ended_pinned_player` returns false for `pin_video_pauses_at_the_top(path)` &&
+/// `rewind_due(true, duration, reached)`; the later `video_loop_tick` seeks to top, pauses and
+/// writes `held(0.0)`. Writing `held` here would make `video_loop_action` take its `Held` arm
+/// (`!playing`) and skip the rewind. A film `rewind_due` refuses (`duration <= 0.1 s`) falls
+/// through to the Pause hold arm: `player_gone(duration.unwrap_or(reached).min(reached))`.
+/// XREF: `src/ui/preview_window/video_retire.rs::loop_ended_pinned_player`.
 #[test]
 fn the_end_of_file_that_pauses_is_left_to_the_rewind_where_it_can_take_the_film() {
     let _room = the_room_to_itself();
@@ -1602,7 +1586,7 @@ fn the_end_of_file_that_pauses_is_left_to_the_rewind_where_it_can_take_the_film(
         "the film's player is the one thing this reading is about, and this test stood one up"
     );
 
-    // The film has run out, and nothing has settled it: mpv is still there, holding its last frame.
+    // Clock 200 s ago on a 200 s duration: `pass_ended` true; mpv is still live (`Noted`).
     a_pass_that_has_run_out(Duration::from_secs(200));
 
     let mut wait = None;
@@ -1630,8 +1614,8 @@ fn the_end_of_file_that_pauses_is_left_to_the_rewind_where_it_can_take_the_film(
         "so the button goes on saying that something is playing, which is what the rewind is owed"
     );
 
-    // And a film the rewind can never take home — one shorter than the margin a rewind is posted
-    // within — is still this reading's: nothing else in the tick would ever stop the clock over it.
+    // `duration = 0.05` <= `REWIND_MARGIN_SECS` 0.1: `rewind_due` false, so the Pause hold arm owns
+    // this end (`player_gone(0.05)` -> `paused_at = Some(0.05)`, `started = None`).
     update_pin_transport(|transport| transport.duration = Some(0.05));
     a_pass_that_has_run_out(Duration::from_millis(50));
     let mut wait = None;
@@ -1664,15 +1648,12 @@ fn the_end_of_file_that_pauses_is_left_to_the_rewind_where_it_can_take_the_film(
     }
 }
 
-/// The answer to a native film's end of pass: the film taken home and held, or the walk asked for.
-///
-/// The engine is the one player whose loop is its own — a film begun for a hover is given `Video →
-/// Loop` and the engine plays it round itself — so `End of File → Pause` on that route is the road
-/// mpv's film goes home by (see `pin_video_pauses_at_the_top`) written for a player with no pipe: the
-/// film is taken to its first frame and left standing there, and the press that plays it again is the
-/// plain resume of a held film rather than a seek against one that has stopped at the end of its
-/// file. `Continue` is the walk's next file, on the same margin, and the walk's own wait is what keeps
-/// the pin up while it is out.
+/// Action for a `NativeVideo` pinned pass end (`answer_native_pass_end`); returns whether it acted.
+/// `Hold`: `video_player::seek(rewind_launch_seconds())` (0.0) + `set_paused(true)` +
+/// `PinTransport::held(0.0)`. `Walk`: `video_player::stop()` + `ask_pin_walk(path, 1, anchor)` +
+/// `*wait = Some(PinWait::new())`. `Nothing`: no-op.
+/// The engine loops itself (`SetLoop = pin_video_loops(path)`), so `Loop` never reaches here.
+/// XREF: `src/ui/preview_window/video_retire.rs::answer_native_pass_end`.
 #[test]
 fn a_native_pass_end_takes_its_film_home_or_asks_for_the_next_one() {
     let _room = the_room_to_itself();
@@ -1704,8 +1685,8 @@ fn a_native_pass_end_takes_its_film_home_or_asks_for_the_next_one() {
          this bar is read from while the film is held"
     );
 
-    // The end that steps on is the walk's: the session let go and the next file of the folder asked
-    // for, which is the same ask the caption's own **Next** button makes.
+    // `Walk`: `video_player::stop()` clears the engine session, `ask_pin_walk` queues the next file,
+    // and `*wait` is armed.
     assert!(
         answer_native_pass_end(NativePassEnd::Walk, &film, None, &mut wait),
         "an end of file that steps on asks for the next file"
@@ -1716,8 +1697,7 @@ fn a_native_pass_end_takes_its_film_home_or_asks_for_the_next_one() {
         "while an end of file that asks for nothing writes nothing at all"
     );
 
-    // The walk the answer asked for is taken back out of the slot it was left in rather than left
-    // for another test's run to find.
+    // Clear the queued walk from `PIN_JOBS.0` so another test cannot see it.
     if let Ok(mut pending) = PIN_JOBS.0.lock() {
         *pending = None;
     }
@@ -1725,13 +1705,12 @@ fn a_native_pass_end_takes_its_film_home_or_asks_for_the_next_one() {
     stand_pin(previous_pin);
 }
 
-/// What a native film's own pass asks of the pin, from the three facts that decide it.
-///
-/// The engine is the one player whose loop is its own (`Video → Loop` is what a film begun for a
-/// hover is given), so a `Loop` end of file is not this app's to answer at all; the other two are the
-/// ask the tick's own rewind makes of a film mpv is drawing, written for the route with no pipe — a
-/// film due home a tenth of a second before the end of its pass, while it is still playing, and no
-/// film this app is holding asked for anything.
+/// Pure decision for a `NativeVideo` pinned pass end:
+/// `native_pass_end(end_of_file, playing, due_home)`.
+/// CONTRACT: `!playing || !due_home` -> `Nothing`; `Loop` -> `Nothing` (engine loops itself via
+/// `SetLoop = pin_video_loops(path)`); `Continue` -> `Walk`; `Pause` -> `Hold`. `due_home` is
+/// `video_launch::rewind_due(true, duration, position)` (0.1 s before the end).
+/// XREF: `src/ui/preview_window/video_retire.rs::native_pass_end`.
 #[test]
 fn a_native_films_end_of_file_is_read_off_the_engines_own_clock() {
     assert_eq!(
@@ -1765,16 +1744,14 @@ fn a_native_films_end_of_file_is_read_off_the_engines_own_clock() {
     );
 }
 
-/// The end of file that pauses takes an FFmpeg film home before it reaches its own end, on the same
-/// margin the loop's wrap and mpv's rewind are posted on.
-///
-/// The route under mpv is a player nothing of this app's can be told once it is going — a film a
-/// hover began carries FFmpeg's own `-loop 0`, because a pin begins no player of its own over one
-/// that is already there — so the road mpv's film goes home by is written for it as the one move it
-/// has: the player begun again at the film's first frame, *held* there, with the hold owed to the
-/// tick that finds the new window up (see `settle_pending_hold`). Left to reach its own end instead,
-/// such a film plays the last frames of its file out of a player standing at the end and closes its
-/// own window — measured, and the band is a hole that window is the picture through.
+/// A pinned live ffplay film with `Pause` end of file is relaunched at 0.0 held, one
+/// `REWIND_MARGIN_SECS` (0.1 s) before its end (before it, e.g. 199 of 200 s, nothing happens).
+/// CONTRACT: within margin on route `Ffplay`, `loop_ended_pinned_player` calls
+/// `restart_pinned_player(path, content, 0.0, true, RestartReason::End)` -> `begun(0.0, pid != 0,
+/// true)` -> `paused_at = Some(0.0)` + `pending_hold` (delivered by `settle_pending_hold`).
+/// WHY: ffplay has no command channel and closes its window at EOF (band = desktop); a hover's
+/// 0 s ffplay keeps `-loop 0` (`loop_is_ours(false)`), and a pin adopts it unrelaunched.
+/// XREF: `src/ui/preview_window/video_retire.rs::loop_ended_pinned_player`.
 #[test]
 fn the_end_of_file_that_pauses_takes_a_ffplay_film_home_and_holds_it() {
     let _room = the_room_to_itself();
@@ -1796,9 +1773,9 @@ fn the_end_of_file_that_pauses_takes_a_ffplay_film_home_and_holds_it() {
         "a rewind this app can only answer with a player begun again at zero is not this route's"
     );
 
-    // A film the pin took over from the hover is a player this app is looping itself — its clock is
-    // a record, and the tick reads it as a wrap that is due — and the same record must be left
-    // exactly where it is: the pausing rewind is not this route's to give (see `video_loop_tick`).
+    // Record with a wrap due (origin 201 s ago, duration 200 s), but `loops` is false: pin end of file
+    // Pause and `pin_video_pauses_at_the_top` requires `VideoRoute::Mpv`, so `video_loop_tick` returns
+    // `CarryOn` and leaves the record untouched (a rewind here would relaunch a playing player).
     note_video_loop(101, &film, content, 0.0, Some(200.0));
     if let Ok(mut slot) = VIDEO_LOOP.lock() {
         if let Some(loop_) = slot.as_mut() {
@@ -1821,8 +1798,8 @@ fn the_end_of_file_that_pauses_takes_a_ffplay_film_home_and_holds_it() {
         *slot = None;
     }
 
-    // A film with its margin still to run is not due home yet: a tenth of a second before the end of
-    // the file is where the move is made, and no earlier.
+    // `reached = 199` of 200: `rewind_due` false (needs >= 199.9); `loop_ended_pinned_player` returns
+    // false and nothing restarts.
     a_pass_that_has_run_out(Duration::from_secs(199));
     let mut wait = None;
     assert!(
@@ -1831,7 +1808,7 @@ fn the_end_of_file_that_pauses_takes_a_ffplay_film_home_and_holds_it() {
     );
     assert_eq!(restart_count(), 0, "and nothing is begun for it");
 
-    // And at the margin it is begun again at its first frame, held there.
+    // `reached = 200`: inside the margin -> restart at 0.0 with `holding = true`.
     a_pass_that_has_run_out(Duration::from_secs(200));
     assert!(
         loop_ended_pinned_player(None, &mut wait, false),
@@ -1869,18 +1846,14 @@ fn the_end_of_file_that_pauses_takes_a_ffplay_film_home_and_holds_it() {
     clear_restart_count();
 }
 
-/// The end of file that pauses holds a film the rewind can never take home at the end it has already
-/// reached, rather than leaving the bar sweeping over it.
-///
-/// The road home is a tenth of a second wide, and a film shorter than that is never due home at all —
-/// every second of it is inside the margin, so a rewind asked for it would be posted the instant it
-/// began (see `video_launch::rewind_due`). What such a film is left with is `Pause`'s other half, the
-/// one this reading answers: the film has run out, the player is still up — FFmpeg's player wraps to
-/// the beginning by itself where it was given FFmpeg's own `-loop 0`, which is what a *hover's* film
-/// is begun with and the pin keeps, because a pin does not begin a player of its own over a hover's —
-/// so the player is held where it stands by the pause key the play button already posts, with the
-/// fallback for a player with no window to post one through, and the bar is held at the film's end
-/// with the play button a finished film is owed.
+/// A pinned live ffplay film with `Pause` end of file whose duration `rewind_due` always refuses
+/// (`duration <= REWIND_MARGIN_SECS`, 0.1 s) is held at its end here.
+/// CONTRACT: a 0.05 s film falls through to the Pause hold arm: `held = 0.05`; live `Ffplay` ->
+/// `video_key_pause()` (one `PAUSE_POSTS` count; no window for the noted player -> false) ->
+/// `hold_pinned_player_without_a_key(0.05)` -> `player_gone(0.05)`.
+/// WHY: such an ffplay may carry `-loop 0` from hover launch and wrap itself; the posted pause key
+/// is its only command channel.
+/// XREF: `src/ui/preview_window/video_retire.rs::loop_ended_pinned_player`.
 #[test]
 fn the_end_of_file_that_pauses_stops_a_film_the_rewind_cannot_take_home() {
     let _room = the_room_to_itself();
@@ -1905,8 +1878,8 @@ fn the_end_of_file_that_pauses_stops_a_film_the_rewind_cannot_take_home() {
         "a rewind this app can only answer with a player begun again at zero is not this route's"
     );
 
-    // The pass has run out, and the film is one no rewind can be posted for: the hold is this
-    // reading's, and the player is told what to hold by the key the play button posts.
+    // `reached = 0.05`, duration 0.05: `rewind_due` false; Pause hold arm -> `video_key_pause` (one
+    // counted post, no window) -> `hold_pinned_player_without_a_key(0.05)`.
     a_pass_that_has_run_out(Duration::from_millis(50));
     let mut wait = None;
     assert!(
@@ -1941,13 +1914,13 @@ fn the_end_of_file_that_pauses_stops_a_film_the_rewind_cannot_take_home() {
     clear_restart_count();
 }
 
-/// The end of file that steps on waits for the film's own end, and the bar stops there while the
-/// walk is out.
-///
-/// Five seconds read off the tail of every film was a next file begun while the one before it was
-/// still talking — and, with the bar drawing a wrapped clock, a next file begun while the bar said
-/// the film was nowhere near its end. The clock under the bar is what the walk is asked from, so the
-/// walk is asked at the end of the file and not a moment before it.
+/// A pinned `Continue` film waits for its own end (`pass_ended`, no grace) and stops the bar there
+/// while the walk is out.
+/// CONTRACT: `reached < duration` -> false, no wait (196 of 200 s); `reached >= duration` ->
+/// `ask_pin_walk(path, 1, anchor)` + `*wait = Some(PinWait::new())`, then `player_gone(duration)`
+/// -> `paused_at = Some(200.0)`, `started = None`.
+/// WHY: the 5 s gone-player grace (`FILM_END_GRACE_SECONDS`) cut the tail off live films.
+/// XREF: `src/ui/preview_window/video_retire.rs::loop_ended_pinned_player`.
 #[test]
 fn the_end_of_file_that_continues_waits_for_the_films_own_end() {
     let _room = the_room_to_itself();
@@ -1963,8 +1936,8 @@ fn the_end_of_file_that_continues_waits_for_the_films_own_end() {
     stand_pin(Some(a_playing_pin(&film, content)));
     let _jumps = VideoJumps::set(false, PinEndOfFile::Continue);
 
-    // Inside the grace the gone-player reading allows, and nowhere near the film's end: nothing is
-    // asked for, and the bar goes on saying the film has five seconds in it.
+    // `reached = 196` of 200: inside the 5 s grace but `pass_ended` has no grace -> no action, no
+    // walk.
     a_pass_that_has_run_out(Duration::from_secs(196));
     let mut wait = None;
     assert!(
@@ -1973,8 +1946,8 @@ fn the_end_of_file_that_continues_waits_for_the_films_own_end() {
     );
     assert!(wait.is_none(), "and no walk is asked for yet");
 
-    // And at the end of the file it is asked for, with the bar stopped over the film it belongs to
-    // until the walk lands rather than counting on past it.
+    // `reached = 201`: pass ended -> walk asked + wait armed; bar held at 200.0 via
+    // `player_gone(200.0)`.
     a_pass_that_has_run_out(Duration::from_secs(201));
     assert!(
         loop_ended_pinned_player(None, &mut wait, false),
@@ -2005,11 +1978,12 @@ fn the_end_of_file_that_continues_waits_for_the_films_own_end() {
     }
 }
 
-/// An mpv wrap moves the pin's bar onto the pass it began, as well as the loop's own clock.
-///
-/// A wrap down the pipe is not a relaunch, so `transport.begun` never runs for it and nothing wrote
-/// the second the pass now runs from: the bar went on counting from the launch the pin was taken up
-/// at, and after the first wrap it stood a whole pass away from the picture it was drawn over.
+/// An mpv pipe wrap moves the pin's bar onto the new pass as well as the loop clock.
+/// CONTRACT: `video_loop_tick` mpv arm sets loop `from = 0.0`, `at = now`, and when
+/// `pinned_path() == path` calls `transport.released(0.0)` (rebases `started = Some((now, 0.0))`,
+/// clears `paused_at`) or `held(0.0)` for `pin_video_pauses_at_the_top` (sets `paused_at` only).
+/// A pipe wrap is not a relaunch, so `transport.begun` never runs.
+/// XREF: `src/ui/preview_window/video_hw.rs::video_loop_tick`.
 #[test]
 fn an_mpv_wrap_moves_the_pins_bar_onto_the_pass_it_began() {
     let _room = the_room_to_itself();
@@ -2085,8 +2059,9 @@ fn an_mpv_wrap_moves_the_pins_bar_onto_the_pass_it_began() {
     }
 }
 
-/// A seek down mpv's pipe moves the loop's clock with the bar, so the next tick does not wrap a
-/// film back to the beginning because the clock a pass is measured by is still where the seek left.
+/// An mpv pipe seek rebases the loop clock with the bar (`rebase_video_loop_clock_to(pid,
+/// seconds)`), so the next tick does not read the seek as a finished pass and wrap.
+/// XREF: `src/ui/preview_window/video_hw.rs::rebase_video_loop_clock_to`.
 #[test]
 fn an_mpv_seek_moves_the_loops_clock_onto_the_second() {
     let _room = the_room_to_itself();
@@ -2103,8 +2078,7 @@ fn an_mpv_seek_moves_the_loops_clock_onto_the_second() {
     mpv_ipc::remember_pipe(101, "test-pipe", false);
     mpv_ipc::clear_noted();
 
-    // The clock's reckoning is a hair from the end of the film, which is the state a seek into the
-    // last moments leaves it in.
+    // Pass clock 199 s into a 200 s film: next tick's `rewind_due` would be true without the rebase.
     note_video_loop(101, &film, content, 0.0, Some(200.0));
     if let Ok(mut slot) = VIDEO_LOOP.lock() {
         if let Some(loop_) = slot.as_mut() {
@@ -2136,7 +2110,7 @@ fn an_mpv_seek_moves_the_loops_clock_onto_the_second() {
         "and from this moment, which is when the seek was sent"
     );
 
-    // And the pin's own bar has moved there too, which is the clock the seek already rebased.
+    // Bar clock also moved: `seek_pinned_playback` writes `started = Some((now, 150.0))`.
     let transport = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.transport))
         .expect("the pin is up");
@@ -2157,15 +2131,12 @@ fn an_mpv_seek_moves_the_loops_clock_onto_the_second() {
     }
 }
 
-/// A press on the play button over a film the tick is holding at its top is one command, and no seek.
-///
-/// The film is standing at its first frame because the rewind took it there (see
-/// `pin_video_pauses_at_the_top` and `video_loop_tick`), so playing it again is the plain resume
-/// every held film already has — `set_property pause=false` and nothing else. A seek here would be a
-/// seek written against a player that has stopped at the end of its file, which mpv answers as a
-/// restart of the film's whole chain; that is the picture blinking out, and it is what the hold is
-/// for. The seek is left in the code for the film nothing moved: one a pin was taken up on while it
-/// stood at its end, which is the road the test below covers.
+/// Play press on a film the tick holds at its top is `set_property pause=false` and no seek.
+/// CONTRACT: `paused_at = Some(0.0)`, `duration = 200.0` -> not finished ->
+/// `toggle_pinned_playback` calls `set_paused(pid, false)` -> `released(0.0)` +
+/// `rebase_video_loop_clock_to(pid, 0.0)`. Seek is only for `paused_at >= duration` (next test):
+/// seeking a player stopped at EOF restarts mpv's chain (`video_hw.rs::video_loop_tick` GOTCHA).
+/// XREF: `src/ui/preview_window/pin_playback.rs::toggle_pinned_playback`.
 #[test]
 fn a_film_the_tick_holds_at_its_top_is_resumed_by_one_command() {
     let _room = the_room_to_itself();
@@ -2184,7 +2155,7 @@ fn a_film_the_tick_holds_at_its_top_is_resumed_by_one_command() {
     clear_restart_count();
     note_video_loop(101, &film, content, 0.0, Some(200.0));
 
-    // The state the rewind leaves: the film standing at the top of itself.
+    // State the rewind leaves: film held at the top (`held(0.0)`), `started` kept.
     update_pin_transport(|transport| transport.held(0.0));
 
     let (path, content, transport, _) = pinned_playback_state().expect("the pin is up");
@@ -2225,11 +2196,11 @@ fn a_film_the_tick_holds_at_its_top_is_resumed_by_one_command() {
     }
 }
 
-/// A press on the play button over a film held at its own end begins the film from the top.
-///
-/// mpv is standing on the last frame, and a player set going from the last frame plays it and ends
-/// the pass again at once — so the film is taken to the beginning *before* it is set going, and both
-/// clocks are written at the second it is now played from.
+/// Play press on a film held at its own end seeks mpv to 0.0, then resumes it.
+/// CONTRACT: `paused_at >= duration > 0` is finished -> `from = 0.0`; mpv sends
+/// `seek_absolute(pid, 0.0)`, then `set_paused(pid, false)`, then `released(0.0)` +
+/// `rebase_video_loop_clock_to(pid, 0.0)`. Resuming on the last frame would end the pass at once.
+/// XREF: `src/ui/preview_window/pin_playback.rs::toggle_pinned_playback`.
 #[test]
 fn a_film_held_at_its_end_plays_again_from_the_top() {
     let _room = the_room_to_itself();
@@ -2247,7 +2218,8 @@ fn a_film_held_at_its_end_plays_again_from_the_top() {
     mpv_ipc::clear_noted();
     note_video_loop(101, &film, content, 0.0, Some(200.0));
 
-    // The state the end of file that pauses leaves: the film held at its own end.
+    // State the Pause end-of-file hold leaves: `player_gone(200.0)` -> `paused_at = Some(200.0)`,
+    // `started = None`.
     update_pin_transport(|transport| transport.player_gone(200.0));
 
     let (path, content, transport, _) = pinned_playback_state().expect("the pin is up");
@@ -2294,13 +2266,12 @@ fn a_film_held_at_its_end_plays_again_from_the_top() {
     }
 }
 
-/// A pin taken up on a film the hover has been playing starts its bar where the picture is, not at
-/// the beginning of the file.
-///
-/// The player is the one the pin adopts rather than a new one (see `start_mpv_video_playback`), so
-/// the pass it is drawing has already been running under the pointer: a bar begun at zero would
-/// count the whole hover's stretch of the film again before the end of file it is meant to answer,
-/// and every end of file — Pause, Loop and Continue alike — would be that stretch late.
+/// A pin taken up on a film the hover has been playing starts its bar where the picture is.
+/// CONTRACT: `take_up_pinned_window_with_facts` sets `transport.started = Some((now, reached))`
+/// for `MediaType::Video`, `reached = video_loop_playhead(VIDEO_PID, path)` clamped to
+/// `[0, duration]`. The hover's mpv is adopted (`start_mpv_video_playback` records `our_loop`);
+/// a bar begun at 0 would make every end of file late by the hover's play time.
+/// XREF: `src/ui/preview_window/pin_install.rs::take_up_pinned_window_with_facts`.
 #[test]
 fn a_pin_taken_up_on_a_film_already_playing_starts_where_the_picture_is() {
     let _room = the_room_to_itself();
@@ -2334,20 +2305,21 @@ fn a_pin_taken_up_on_a_film_already_playing_starts_where_the_picture_is() {
     }
 }
 
-/// **A film let go of behind a bubble goes on from the second it was held at, and what the bubble
-/// shows while the read beside it begins again is the frame the film stopped on.**
-///
-/// The user's report, on a bubble they watch a film in: a film watched to the eleventh second,
-/// held with SPACE, and let go of again with SPACE was showing the fifth — the second the pin was
-/// collapsed at. Both halves of that are asked here, because either one could put the old second
-/// back on the screen: the second the press re-bases the film onto, and the picture the bubble
-/// falls back to while the read it has just begun is landing its first frame (see
-/// `bubble_stream::settle` and `grab_bubble_frame`).
+/// A film let go of behind a bubble resumes from the held second, and the bubble shows the frame
+/// it stopped on while the new read lands its first frame.
+/// CONTRACT: `transport_clock` = 5.0 + 6 = 11 s -> `bubble_stream::settle` asks a read at 11 s;
+/// SPACE (no window -> `hold_pinned_player_without_a_key`) sets `paused_at = 11.0`,
+/// `started = None`; on the paused settle the old-keyed stand-in stream becomes `Stream::Held` and
+/// `keep_bubble_frame` seeds `BUBBLE_FRAME` with its frame. SPACE again relaunches at 11 s; the
+/// new read is asked at 11 s and `bubble_art` falls back to that still, not the collapse still.
+/// Regressions: resume at the collapse second; collapse still flashed on resume.
+/// XREF: `src/ui/preview_window/bubble_stream.rs::settle`,
+/// `src/ui/preview_window/pin_bubble.rs::keep_bubble_frame`.
 #[test]
 fn a_film_let_go_of_behind_a_bubble_is_shown_the_second_it_was_held_at() {
     let _room = the_room_to_itself();
-    // The film plays on behind the bubble: a bubble whose film is *held* is a bubble whose second
-    // never moves, which is not the report (see `bubble_playback_to_park`).
+    // Pause-on-minimize switches off (`PausePreviewSettings::stood_at(false, false)`): a collapsed
+    // pin is not parked (`pin_bubble.rs::bubble_playback_to_park`), so the film keeps playing.
     let _switches = PausePreviewSettings::stood_at(false, false);
     let previous_pid = VIDEO_PID.swap(101, Ordering::SeqCst);
     let previous_pin = take_pin_for_a_test();
@@ -2364,9 +2336,8 @@ fn a_film_let_go_of_behind_a_bubble_is_shown_the_second_it_was_held_at() {
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
 
-    // A pin collapsed on a film six seconds into a pass begun at the fifth second. The app's own
-    // clock over the player's start is the only thing that says where such a film is, and it says
-    // the eleventh second (see `pin_playhead`).
+    // Collapsed on a film 6 s into a pass begun at 5.0 s: `transport_clock` = 11.0 s (the only
+    // position recorded for an external player, `pin_playback.rs::pin_playhead`).
     let mut pin = a_playing_pin(&film, content);
     pin.transport.started = Some((Instant::now() - Duration::from_secs(6), 5.0));
     pin.collapsed = true;
@@ -2375,7 +2346,7 @@ fn a_film_let_go_of_behind_a_bubble_is_shown_the_second_it_was_held_at() {
     let box_ = (300, 300, 364, 364);
     let side = bubble_side(box_);
 
-    // The read beside the player is begun where the film is.
+    // `settle(true, box_)` asks the bubble stream at `pinned_playhead` = 11 s.
     bubble_stream::settle(true, Some(box_));
     let asked = bubble_stream::take_noted_streams();
     assert_eq!(asked.len(), 1, "a playing film is read beside its player");
@@ -2385,16 +2356,16 @@ fn a_film_let_go_of_behind_a_bubble_is_shown_the_second_it_was_held_at() {
         asked[0].1
     );
 
-    // The instant the pin's own player was begun at, which is what makes a read the one a tick is
-    // looking for — read before the press below, because a film held without a key is a player
-    // ended and a start given up (see `hold_pinned_player_without_a_key`).
+    // `started.0` = launch instant, part of `StreamKey` (`bubble_stream.rs`). Read before the SPACE
+    // press: holding without a key clears the played state (`started = None`,
+    // `hold_pinned_player_without_a_key`), which would change the key.
     let begun = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.transport.started))
         .flatten()
         .expect("a player was begun")
         .0;
 
-    // SPACE holds the film where it is.
+    // SPACE: key post fails (no window) -> hold without key -> `paused_at = ~11.0`, `started = None`.
     let mut started = None;
     let mut offset = 0.0;
     toggle_pinned_by_key(&mut started, &mut offset, &mut None);
@@ -2407,9 +2378,8 @@ fn a_film_let_go_of_behind_a_bubble_is_shown_the_second_it_was_held_at() {
         held.paused_at
     );
 
-    // The read this bubble had, stood in with the frame it had just landed: a test build starts no
-    // process, and the instant the pin's own player was begun at is what makes it the read the tick
-    // is looking for (see `stand_a_running_stream`).
+    // Stand in the stream keyed on `(film, begun, side)` with one landed frame: a test build starts no
+    // process (`stand_a_running_stream`).
     let frame = [90u8, 90, 90, 255]
         .iter()
         .cycle()
@@ -2424,7 +2394,8 @@ fn a_film_let_go_of_behind_a_bubble_is_shown_the_second_it_was_held_at() {
         "a held film's bubble shows the frame it stopped on"
     );
 
-    // SPACE again lets the film go from the second it was held at.
+    // SPACE again: `toggle_pinned_playback` resumes at 11.0 -> relaunch at 11.0
+    // (`RestartReason::Engine`), new `started` -> new `StreamKey`.
     toggle_pinned_by_key(&mut started, &mut offset, &mut None);
     let let_go = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.transport))
@@ -2448,9 +2419,9 @@ fn a_film_let_go_of_behind_a_bubble_is_shown_the_second_it_was_held_at() {
         asked[0].1
     );
 
-    // And what the bubble shows while that read lands its first frame is the frame the film
-    // stopped on: a read that has just begun has no frame of its own yet, and the still the
-    // collapse grabbed is the second the pin went down.
+    // While the new read lands its first frame (`Stream::Refused` in a test build -> `latest_frame()`
+    // = None) `bubble_art` falls back to `BUBBLE_FRAME`, which the paused settle seeded with the held
+    // frame via `keep_bubble_frame`.
     match bubble_art(side).0 {
         BubbleArtOwned::Picture(pixels, _, _, _) => assert_eq!(
             pixels, frame,

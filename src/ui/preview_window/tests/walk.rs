@@ -1,9 +1,9 @@
 use super::*;
 
-/// A folder of a test's own with three pictures in it and nothing else, so that a walk of
-/// it is the three and the three in the order they are named: the name order is what a
-/// folder nothing has been hovered in is walked in, and a fresh folder of a test's own is
-/// exactly that (see `pin_navigation`).
+/// Fresh temp folder holding only `a.png`, `b.png`, `c.png` (8 bytes each), cleared first.
+/// CONTRACT: fresh temp folder has no cached view sort, so `pin_navigation::order` walks it
+/// in natural name order `a.png, b.png, c.png`.
+/// XREF: `src/ui/preview_window/pin_navigation.rs::order`.
 fn walkable_folder(name: &str) -> PathBuf {
     let folder = std::env::temp_dir()
         .join("rust-hover-preview-pin-walk-tests")
@@ -18,10 +18,9 @@ fn walkable_folder(name: &str) -> PathBuf {
     folder
 }
 
-/// The walk is read under the app's own configuration, which is loaded from `config.ini` —
-/// so a walk test says what it wants walked rather than taking whatever the machine it runs
-/// on has set. Only that switch is touched, and it is put back when the guard is dropped,
-/// so a test running beside this one is not answered with this one's setting.
+/// RAII guard setting `CONFIG.pin_nav_{video,audio,others} = All` for a test, restoring the
+/// previous triplet on drop (`pin_nav_image` untouched; poisoned lock skips restore).
+/// GOTCHA: global `CONFIG`; parallel tests observe `All` while the guard is held.
 struct WalkEveryFile(PinNavFileTypes, PinNavFileTypes, PinNavFileTypes);
 
 impl WalkEveryFile {
@@ -50,8 +49,8 @@ impl Drop for WalkEveryFile {
     }
 }
 
-/// a walk steps through the playlist it was handed, and round again past the end: a folder
-/// is a ring, so the file after the last is the first rather than nowhere to go.
+/// `PinStep::step` walks the handed `order` and wraps at both ends: forward past the last
+/// file lands on the first; `direction = -1` wraps back from the head to the last.
 #[test]
 fn a_walk_steps_through_the_playlist_and_round_again() {
     let _every_file = WalkEveryFile::set();
@@ -67,8 +66,8 @@ fn a_walk_steps_through_the_playlist_and_round_again() {
         from: list[0].clone(),
         direction: 1,
         to_the_end: None,
-        // The playlist is what the planner read off the preview thread, handed in rather
-        // than looked up again on every step (see `PinStep`).
+        // Playlist snapshot from the planner answer (`PinStep::order`); `step` reads it
+        // without touching disk or `CONFIG`.
         order: list.clone(),
         missed: 0,
         shuffle: false,
@@ -93,7 +92,7 @@ fn a_walk_steps_through_the_playlist_and_round_again() {
              taken from rather than from the file the pin is still showing"
     );
 
-    // And back along it: the previous file of the order, wrapped at the start.
+    // Backward step: previous file in the same order, wrapped at the head.
     walk.direction = -1;
     assert_eq!(
         walk.step(),
@@ -102,7 +101,8 @@ fn a_walk_steps_through_the_playlist_and_round_again() {
     );
 }
 
-/// a file the pin cannot be shown is not where a walk stops, and the walk /// comes back rather than being spent.
+/// `pin_step_off` advances past an unshowable file (`a.png -> b.png`), drops the walk once
+/// `step_over` is exhausted, and queues nothing when the failed pick had no walk.
 #[test]
 fn stepping_over_a_file_the_pin_cannot_show_carries_the_walk_on() {
     let _every_file = WalkEveryFile::set();
@@ -132,9 +132,8 @@ fn stepping_over_a_file_the_pin_cannot_show_carries_the_walk_on() {
         "standing on the next file, which is the one the walk carries on to"
     );
 
-    // And a walk that has nothing left is not held: a folder of files this app cannot show
-    // is a walk that ends rather than one that goes for ever, and nothing is queued in its
-    // place — which is what the mark for the file it stopped on is for.
+    // Exhausted walk (`missed >= order.len() - 1`): `step_over` returns None, `held` stays
+    // None so the caller shows the failure mark (`show_pin_failure`) instead of looping.
     let mut spent: Option<PinStep> = None;
     pin_step_off(Some(walk), &mut spent);
     assert!(
@@ -142,11 +141,8 @@ fn stepping_over_a_file_the_pin_cannot_show_carries_the_walk_on() {
         "the walk that has run out of files is not held, so nothing is asked for again"
     );
 
-    // And so is a failure that had no walk to begin with: a file a pick in the listing
-    // failed at, which is the same case with nothing to step from. Nothing is queued, and
-    // what a pin is left standing over is the mark rather than the file it came from — the
-    // file before a pin is on screen is not somewhere the walk goes *back* to (see
-    // `show_pin_failure`).
+    // No walk (a failed listing pick, `refuse_pinned_media`): `pin_step_off` queues nothing;
+    // caller shows the failure mark (`src/ui/preview_window/pin_walk.rs::show_pin_failure`).
     let mut none_left: Option<PinStep> = None;
     pin_step_off(None, &mut none_left);
     assert!(
@@ -156,7 +152,10 @@ fn stepping_over_a_file_the_pin_cannot_show_carries_the_walk_on() {
     );
 }
 
-/// a file the pin could not draw is shown as the mark rather than as the file it /// came from, and the mark is a live kind.
+/// A failed file with no next step stays open as the `Unplayable` failure mark:
+/// `paint_failure_mark` draws an opaque cross of panel + ink; the `unplayable_media` frame at
+/// `(PIN_FAILURE_SIDE, PIN_FAILURE_SIDE)` is a square `pin_media_is_alive(false)` reports
+/// alive and `pin_media_failed_before_a_frame(None)` ignores; `show_pin_failure` queues it answered.
 #[test]
 fn a_failed_file_with_nowhere_to_step_to_is_left_standing_as_the_mark() {
     let _room = the_room_to_itself();
@@ -169,10 +168,8 @@ fn a_failed_file_with_nowhere_to_step_to_is_left_standing_as_the_mark() {
     pin.path = broken.clone();
     stand_pin(Some(pin));
 
-    // The mark itself, drawn against a palette of its own rather than the one this run
-    // happens to be reading: a cross over an empty buffer would pass the liveness read below
-    // and show nothing at all, which is the one way this could be wrong with every other
-    // assertion here still green.
+    // Explicit palette (not `ChromePalette::current()`): proves `paint_failure_mark` writes
+    // the cross itself; a blank frame would still pass the liveness check below.
     let palette = pin_chrome::ChromePalette {
         background: [10, 20, 30],
         foreground: [240, 240, 240],
@@ -205,10 +202,9 @@ fn a_failed_file_with_nowhere_to_step_to_is_left_standing_as_the_mark() {
              rather than all of it, and a flat panel says nothing at all about the file that \
              failed"
     );
-    // The mark's edge is the ink and the panel mixed, so every pixel of it is one of the two or a
-    // share of both: nothing of the tray's backdrop, and nothing else the theme has, is in the
-    // mark — which is the whole of what makes it a frame rather than a picture of a cross (see
-    // `draw_cross`).
+    // Cross edge = `put` blends `foreground` over `background` only, so every pixel is panel,
+    // ink, or a mix of both; no other palette colour or transparent backdrop enters.
+    // XREF: `src/text/pin_chrome/primitives.rs::draw_cross`.
     let between = |pixel: &[u8]| {
         (0..3).all(|channel| {
             let (low, high) = (
@@ -225,10 +221,8 @@ fn a_failed_file_with_nowhere_to_step_to_is_left_standing_as_the_mark() {
         "and the two of them, and what the two mix to where the cross ends, are the only colours \
          in it"
     );
-    // Two strokes crossing, which is the whole of what the mark is. A row through the middle
-    // carries both strokes and so does a row well above and below it: a bar or a ring would
-    // carry one at the middle and none at the edges, and a single diagonal would carry one at
-    // the top left and none at the bottom right.
+    // Both diagonal strokes present: exact-ink count >= 8 on row 64 (crossing) and on rows
+    // 32 and 96 (arms reaching toward the corners).
     let row = |y: usize| {
         pixels
             .chunks(4)
@@ -247,8 +241,7 @@ fn a_failed_file_with_nowhere_to_step_to_is_left_standing_as_the_mark() {
              *could not be shown* rather than *empty*"
     );
 
-    // The media that mark becomes: a square of its own, and not the shape of a file whose
-    // header survived.
+    // `unplayable_media` builds a `PIN_FAILURE_SIDE` square without measuring the failed file.
     let media = unplayable_media((PIN_FAILURE_SIDE, PIN_FAILURE_SIDE));
     assert_eq!(
         (media.current_width(), media.current_height()),
@@ -257,9 +250,8 @@ fn a_failed_file_with_nowhere_to_step_to_is_left_standing_as_the_mark() {
              a file whose measurement is what cannot be trusted"
     );
 
-    // A mark on screen is a frame this app holds, so the liveness read — which is what
-    // closed a pin put straight onto a corrupted file — has to find it alive with nothing
-    // queued behind it.
+    // `Unplayable` is app-held: `pin_media_is_alive(false)` returns true (explicit arm), so
+    // a pin showing only the mark stays open instead of closing as a dead source.
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(media);
     }
@@ -269,17 +261,17 @@ fn a_failed_file_with_nowhere_to_step_to_is_left_standing_as_the_mark() {
              has nowhere to step to is shown, not closed"
     );
 
-    // Which is a property of the kind and not of the media's pixels: an engine kind, a film
-    // and a sound each answer the question in their own terms, and a mark is not one of those
-    // — nothing outside this thread can take a cross away.
+    // Liveness is per `MediaType`, not pixel content: `pin_media_failed_before_a_frame(None)`
+    // returns None for `Unplayable` (only NativeVideo/Video can fail before a frame), so the
+    // mark is never stepped over or re-marked by the player-failure path.
     assert!(
         pin_media_failed_before_a_frame(None).is_none(),
         "and the mark is not a failure a second time, so it is not stepped over or re-marked \
              for ever"
     );
 
-    // And the whole of how it gets there: a load that has already answered, so that nothing
-    // is waited for between the tick that notices the failure and the tick that shows it.
+    // `show_pin_failure` queues an already-answered `PinLoad` (`PinLoad::answered`):
+    // `take_pin_load` returns `Some` immediately, with no worker or decode behind the mark.
     let mut load: Option<PinLoad> = None;
     assert!(
         show_pin_failure(&broken, &mut load),
@@ -312,11 +304,10 @@ fn a_failed_file_with_nowhere_to_step_to_is_left_standing_as_the_mark() {
     }
 }
 
-/// A folder of a test's own with sounds and pictures in it, so that a
-/// shuffled walk has sounds to pick from and files that are not sounds
-/// beside them: which extension is a sound is the `[audio]` list of
-/// `config.ini` (see `lists::AUDIO`), and a folder of a test's own is
-/// one nothing has hovered, so the walk of it is the name order.
+/// Fresh temp folder with `a.mp3`, `b.mp3`, `c.mp3` plus `a.png`, `b.png` (cleared first).
+/// CONTRACT: mp3 claims under `[audio]` (`src/formats/lists/list_store.rs::AUDIO`), so a
+/// shuffled Audio walk picks only the mp3s while pngs exercise "not a sound" filtering;
+/// fresh folder -> no cached view sort -> natural name order.
 fn sounded_folder(name: &str) -> PathBuf {
     let folder = std::env::temp_dir()
         .join("rust-hover-preview-pin-walk-tests")
@@ -334,10 +325,9 @@ fn sounded_folder(name: &str) -> PathBuf {
     folder
 }
 
-/// A shuffled playlist starts on the file the pin is showing and holds every sound of the
-/// folder after it: a shuffle is a walk through the folder's sounds in an order of their
-/// own choosing, spawned once when the pin is triggered, so the file on screen is where the
-/// playlist starts rather than a file a step is for.
+/// Shuffled `PinJob::Walk` answer: `walk.shuffle` true, `order[0]` is the pinned file, and
+/// `order[1..]` is every other `[audio]` file of the folder; the first `step()` lands on a
+/// sound that is not the pinned file.
 #[test]
 fn a_shuffled_playlist_starts_on_the_pinned_file_and_holds_every_sound() {
     let _every_file = WalkEveryFile::set();
@@ -386,8 +376,7 @@ fn a_shuffled_playlist_starts_on_the_pinned_file_and_holds_every_sound() {
         "and holds every other sound of the folder after it, in an order of its own"
     );
 
-    // And the first step lands on the file after it: a sound of the folder, and never the
-    // file on screen.
+    // First step lands on `order[1]`: a folder sound, never the pinned file.
     let landed = walk
         .step()
         .expect("a playlist of three has one to step onto");
@@ -398,9 +387,8 @@ fn a_shuffled_playlist_starts_on_the_pinned_file_and_holds_every_sound() {
     assert_ne!(landed, pinned, "and never on the file the pin is showing");
 }
 
-/// A playlist of only the file the pin is showing has nowhere to shuffle to: there is no
-/// other sound to step onto, so the walk ends rather than stepping onto a file that is not
-/// a sound — the one answer a shuffle has that keeps it inside the `[audio]` category.
+/// Single-file shuffled playlist: `PinStep::step` returns None (shuffle rejects a self-step);
+/// an empty `order` also returns None.
 #[test]
 fn a_playlist_of_only_the_pinned_file_has_nowhere_to_shuffle() {
     let folder = sounded_folder("shuffle-alone");
@@ -430,9 +418,8 @@ fn a_playlist_of_only_the_pinned_file_has_nowhere_to_shuffle() {
     );
 }
 
-/// `Home` and `End` are the playlist's two ends rather than two steps: the walk is put on the first
-/// file of the order or on the last, whatever file it stands on — where a step would wrap and a back
-/// step from the head would arrive at the end the key beside it is for.
+/// `PinStep::jump` targets the ends, not neighbours: `jump(true)` -> last file, `jump(false)`
+/// -> first; returns None when already there or `order` is empty; never wraps.
 #[test]
 fn a_jump_puts_the_walk_on_the_first_file_or_the_last() {
     let folder = sounded_folder("jump-ends");
@@ -482,18 +469,14 @@ fn a_jump_puts_the_walk_on_the_first_file_or_the_last() {
     );
 }
 
-/// The walk a shuffled pin's planner answers carries the folder's sounds
-/// and nothing else: the list is every file the walk steps through, and
-/// the sounds are the `[audio]` category of it — the files whose extension
-/// is in the `[audio]` list of `config.ini` — so a shuffled step is a
-/// random one of the sounds and never a file that is not a sound.
+/// Shuffled Audio walk from `answer_pin_job` (`pin_nav_audio = Category`): `order` holds the
+/// pinned file first plus only the folder's `[audio]` files (`lists::AUDIO`); with
+/// `pin_mode_audio_shuffle = false` the same job returns the folder's name order.
 #[test]
 fn a_walk_that_shuffles_carries_the_sounds_of_the_folder() {
     let _every_file = WalkEveryFile::set();
     let folder = sounded_folder("planner-shuffle");
-    // A configuration of this test's own rather than the app's: the shuffle is asked of the
-    // walk the planner is handed, so the switch is set on the copy rather than on the one
-    // every other test running beside this one reads.
+    // Test-local config copy passed in `PinJob::Walk.config`; app `CONFIG` untouched.
     let mut config = CONFIG.lock().expect("the configuration").clone();
     config.pin_nav_audio = PinNavFileTypes::Category;
     config.pin_mode_audio_shuffle = true;
@@ -527,8 +510,7 @@ fn a_walk_that_shuffles_carries_the_sounds_of_the_folder() {
         "and holds the folder's `[audio]` files after it, and no file of another kind"
     );
 
-    // And a walk that does not shuffle walks the folder's own order, which is the walk
-    // every step of a pin's was before the setting.
+    // Shuffle off: linear `order` is the folder list as-is.
     config.pin_mode_audio_shuffle = false;
     let answer = answer_pin_job(&PinJob::Walk {
         at: folder.join("b.mp3"),
@@ -556,9 +538,10 @@ fn a_walk_that_shuffles_carries_the_sounds_of_the_folder() {
     );
 }
 
-/// A `Home` or an `End` is the walk's two ends rather than its two neighbours: the first press of a
-/// pin that holds no playlist yet is a walk asked for its order *and* put on the folder's first file
-/// or its last, which is what the planner's own answer is (see `PinStep::jump`).
+/// `Home`/`End` jump: `PinJob::Walk { step: 0, to_the_end: Some(bool) }` puts the walk on
+/// the first (`false`, `direction = -1`) or last (`true`, `direction = 1`) file without
+/// stepping from the pinned file.
+/// XREF: `src/ui/preview_window/pin_walk.rs::PinStep::jump`.
 #[test]
 fn a_planner_answer_puts_the_walk_on_the_end_the_press_asked_for() {
     let _every_file = WalkEveryFile::set();
@@ -591,16 +574,16 @@ fn a_planner_answer_puts_the_walk_on_the_end_the_press_asked_for() {
     }
 }
 
-/// The same walk anchored on a picture carries the folder's pictures and nothing else: the
-/// pool is the `[image]` category of the list, so a shuffled step through a folder of
-/// pictures is a random one of the pictures and never a sound that happens to be sitting
-/// beside them (see `Preview Settings → Image → Shuffle`).
+/// Shuffled Images walk (`pin_mode_image_shuffle = true`, `pin_nav_image` at its default
+/// `Category`): `order` is `b.png` first plus only the folder's `[image]` files
+/// (`lists::IMAGE`); with shuffle off the walk uses the folder's own list.
+/// XREF: `Preview Settings → Image → Pin Mode → Shuffle`;
+/// `src/ui/preview_window/pin_walk.rs::answer_pin_job`.
 #[test]
 fn a_walk_that_shuffles_carries_the_pictures_of_the_folder() {
     let _every_file = WalkEveryFile::set();
     let folder = sounded_folder("planner-shuffle-pictures");
-    // A configuration of this test's own, the way the sound's own shuffle test takes one: the
-    // switch is set on the copy the planner is handed rather than on the app's.
+    // Test-local config copy passed to the planner; app `CONFIG` untouched.
     let mut config = CONFIG.lock().expect("the configuration").clone();
     config.pin_mode_image_shuffle = true;
 
@@ -633,8 +616,7 @@ fn a_walk_that_shuffles_carries_the_pictures_of_the_folder() {
         "and holds the folder's `[image]` files after it, and no file of another kind"
     );
 
-    // And with the picture's own switch off, the walk is the folder's own order again —
-    // which is the walk a pinned picture always took.
+    // Shuffle off: linear folder order (contains `a.png`).
     config.pin_mode_image_shuffle = false;
     let answer = answer_pin_job(&PinJob::Walk {
         at: folder.join("b.png"),
@@ -658,7 +640,8 @@ fn a_walk_that_shuffles_carries_the_pictures_of_the_folder() {
     );
 }
 
-/// the mark behind a bubble, and behind a pin that has come apart for some other /// reason, is still a kind this app draws.
+/// `MediaType::Unplayable` is a full frame kind: bubble picture yes, no preview gate
+/// (`kind() == None`), `PinFrame::Shaped`, and no transport bar (`pin_transport_kind` false).
 #[test]
 fn the_mark_is_drawn_wherever_a_frame_is() {
     assert!(
@@ -683,14 +666,10 @@ fn the_mark_is_drawn_wherever_a_frame_is() {
     );
 }
 
-/// the short-circuit that keeps a pin up while it is being shown another file, over every /// kind there is — including the new one.
-///
-/// It is asked here for every kind rather than for the one it was written for because the
-/// kinds it is a short-circuit *over* are the whole of it: `NativeVideo`, `Video` and the
-/// two the engine draws all answer "gone" on this machine, with no player running and no
-/// browser standing, and a kind that answers "gone" wrongly is the defect this rule exists
-/// to prevent. Every other kind answers "there" either way, so listing them is what makes
-/// the four above it a real answer rather than an accident of where they are written.
+/// `pin_media_is_alive(true)` short-circuits to true for every `MediaType` (advance in
+/// flight: the incoming file answers for the pin). Without it (`false`), `EngineSvg`,
+/// `EngineFont`, `Video`, and `NativeVideo` answer false with no engine or player running;
+/// every other kind (including `Unplayable`) answers true either way.
 #[test]
 fn a_pin_being_shown_another_file_is_alive_whatever_is_on_screen() {
     let _room = the_room_to_itself();
@@ -742,9 +721,8 @@ fn a_pin_being_shown_another_file_is_alive_whatever_is_on_screen() {
         );
     }
 
-    // And the four that make the rule worth anything: asked without a next file in hand,
-    // each of them says the player or the engine behind it has gone, which is what the
-    // short-circuit is there to overrule.
+    // Control: the same four kinds with `navigating = false` report gone, proving the true
+    // above came from the short-circuit and not the kind.
     for media_type in [
         MediaType::EngineSvg,
         MediaType::EngineFont,
@@ -816,11 +794,10 @@ fn a_pin_wait_puts_its_arc_up_only_once_it_has_outlasted_the_delay() {
     );
 }
 
-/// **A wait put down without its answer stops the decode it was waiting for**, and one that answers
-/// hands the flag on rather than setting it: the media the answer carries holds that same flag as its
-/// own stream's stop, so a stop set on the way out of the wait is a stop on the file it just decoded —
-/// a run no further frame ever arrives in, holding its startup frames for ever (see `PinLoadCancel`
-/// and `PinRelayout`).
+/// `PinLoadCancel` contract: dropping an unanswered `PinLoad` sets the decode stop flag;
+/// `take_pin_load` disarms the guard instead of setting it because the answer's media owns
+/// that same flag as `stream_cancel` — setting it would stop the just-decoded stream.
+/// XREF: `src/ui/preview_window/pin_install.rs::PinLoadCancel`, `::PinRelayout`.
 #[test]
 fn a_pin_wait_stops_its_decode_unless_the_answer_is_handed_on() {
     let update = || PinUpdate {
@@ -835,7 +812,7 @@ fn a_pin_wait_stops_its_decode_unless_the_answer_is_handed_on() {
         turned: None,
     };
 
-    // A wait nobody is waiting for any more — a pin closed mid-load, a newer pick replacing it.
+    // Dropped unanswered (pin closed mid-load or superseded): guard sets the stop flag.
     let abandoned = Arc::new(AtomicBool::new(false));
     let load = PinLoad {
         path: PathBuf::from("a-file-nothing-is-waiting-for.png"),
@@ -851,7 +828,7 @@ fn a_pin_wait_stops_its_decode_unless_the_answer_is_handed_on() {
         "the file is told to stop decoding rather than left for a window that has gone"
     );
 
-    // And a wait whose answer landed: the flag is the media's own from here.
+    // Answer taken up: guard disarmed, stop flag stays false for the installed media.
     let handed_on = Arc::new(AtomicBool::new(false));
     let (answer, answers) = channel();
     answer
@@ -875,7 +852,8 @@ fn a_pin_wait_stops_its_decode_unless_the_answer_is_handed_on() {
     );
 }
 
-/// the wait a walk is asked under is painted on the pin's own terms — /// nothing before the delay, then the arc at the spinner's cadence — because the folder /// read is on a thread of its own now and a walk is only slow f
+/// `PinWait` is a `PinArc` alias: a walk wait uses the same `spinner_delay` and
+/// `SPINNER_TURN_MS` cadence as a media load wait (folder reads run off-thread via the planner).
 #[test]
 fn a_walk_wait_is_answered_on_the_same_terms_a_load_is() {
     let mut wait = PinWait {
@@ -900,7 +878,8 @@ fn a_walk_wait_is_answered_on_the_same_terms_a_load_is() {
     );
 }
 
-/// the walk a caption button asks for is asked of the planner, and the /// planner answers with a walk that already holds the folder's list.
+/// `PinStep::step` walks the handed `order` with no folder re-read; `from()` stays the ask
+/// file after stepping (late-answer matching); a wrapped step lands back on the head.
 #[test]
 fn a_walk_the_planner_answers_carries_the_list_it_walked() {
     let folder = walkable_folder("planner-walked");
@@ -937,7 +916,9 @@ fn a_walk_the_planner_answers_carries_the_list_it_walked() {
     );
 }
 
-/// the Shell is asked once per *format*, and a name with no extension /// is keyed by itself rather than filed under no format at all.
+/// `shell_format` lowercases extensions as `.ext` (`.png`) and uses the lowercased whole
+/// name when absent (`.gitignore`, `license`); `default_app_name` caches per that key, so
+/// extensionless files get distinct keys instead of one shared empty format.
 #[test]
 fn the_shell_is_asked_once_per_format_and_a_dot_file_is_its_own() {
     assert_eq!(shell_format(Path::new("C:\\a\\b.PNG")), ".png");
@@ -953,7 +934,10 @@ fn the_shell_is_asked_once_per_format_and_a_dot_file_is_its_own() {
     );
 }
 
-/// a walk is *always* answered, so a press that had nowhere to go ends /// the wait at once rather than leaving the pin's arc turning out a bound.
+/// `answer_pin_job` returns `Some(PinPlanned::Walk)` for every `PinJob::Walk`: a folder
+/// holding only the pinned file answers with that one-file order, an unreadable folder with
+/// an empty `order`. The `PinAnswered` handler clears `pin_walk_wait` at once instead of
+/// waiting out `PIN_JOB_GIVEUP`.
 #[test]
 fn a_walk_with_nowhere_to_go_is_answered_rather_than_left_outstanding() {
     let _every_file = WalkEveryFile::set();
@@ -961,16 +945,12 @@ fn a_walk_with_nowhere_to_go_is_answered_rather_than_left_outstanding() {
         .lock()
         .expect("the configuration is not poisoned")
         .clone();
-    // The shuffle switches are this test's rather than the machine's: a shuffle would spawn
-    // a playlist starting on the file itself, which is a walk with somewhere to stand
-    // rather than nowhere to go.
+    // Shuffle switches off: deterministic linear folder list for both calls.
     config.pin_mode_audio_shuffle = false;
     config.pin_mode_image_shuffle = false;
     config.pin_mode_video_shuffle = false;
 
-    // The case the planner most often finds, and the least dramatic: a folder holding
-    // nothing but the file the pin is standing on. `walkable_folder` makes three, so
-    // this is a folder of its own with one.
+    // Folder holding only the pinned file (b.png, c.png removed from `walkable_folder`).
     let folder = walkable_folder("nowhere-to-go-alone");
     for picture in ["b.png", "c.png"] {
         let _ = std::fs::remove_file(folder.join(picture));
@@ -1000,7 +980,7 @@ fn a_walk_with_nowhere_to_go_is_answered_rather_than_left_outstanding() {
     );
     let _ = std::fs::remove_dir_all(&folder);
 
-    // And a folder this build cannot read at all is the same answer rather than silence.
+    // Unreadable folder (`pin_navigation::scan` -> empty list) answers `Some(Walk)` like an empty one.
     let gone = answer_pin_job(&PinJob::Walk {
         at: PathBuf::from("C:\\no-such-folder-here\\a.png"),
         step: 1,
@@ -1020,12 +1000,14 @@ fn a_walk_with_nowhere_to_go_is_answered_rather_than_left_outstanding() {
     );
 }
 
-/// the arc is put over a band that is already there, in the middle of it, /// and nowhere else — a band cleared for a spinner would be a window with nothing in it for /// the length of a decode, which is the freeze the arc
+/// `paint_pin_spinner` blends the arc over the existing band only within the
+/// `PIN_ARC_REACH` square around the band centre (never clears the band); it still draws over
+/// an alpha-0 band, skips a band whose height or width is `<= 2 * PIN_ARC_REACH`, and is a
+/// no-op after `pin_arc_set(None)`.
 #[test]
 fn the_pin_arc_leaves_the_band_it_is_drawn_over_except_where_it_is() {
     let (width, height) = (240u32, 200u32);
-    // A band as a file leaves it: an even, opaque surface, so a pixel that has changed is a
-    // pixel the arc can only have changed.
+    // Opaque uniform band: any changed pixel is the arc's own.
     let band = |alpha: u8| {
         let mut surface = vec![40u8; (width as usize) * (height as usize) * 4];
         for pixel in surface.as_chunks_mut::<4>().0 {
@@ -1055,9 +1037,8 @@ fn the_pin_arc_leaves_the_band_it_is_drawn_over_except_where_it_is() {
         "a window waiting for a file is painted with the arc, in the middle of its band"
     );
 
-    // Every pixel of it is inside the arc's own ring, and every pixel of the ring is
-    // inside the box the drawing walks: the band outside that box is the file the pin is
-    // showing, untouched right to the edges of the window.
+    // Every changed pixel lies within `PIN_ARC_REACH` of the band centre; outside that box
+    // stays the old frame untouched.
     let outside = untouched
         .as_chunks::<4>()
         .0
@@ -1075,9 +1056,8 @@ fn the_pin_arc_leaves_the_band_it_is_drawn_over_except_where_it_is() {
         "and it is drawn nowhere else: the rest of the band is the file the pin is showing"
     );
 
-    // A band with nothing behind it — the hole a player's window of its own stands in —
-    // takes the arc as premultiplied coverage over nothing, which is what a layered
-    // window's surface is read as.
+    // Alpha-0 band: `blend_pin_arc_pixel` writes premultiplied shade + coverage (layered
+    // window pixel format).
     let clear = band(0);
     let mut over_nothing = clear.clone();
     paint_pin_spinner(&mut over_nothing, width, 0, height as i32);
@@ -1086,8 +1066,7 @@ fn the_pin_arc_leaves_the_band_it_is_drawn_over_except_where_it_is() {
         "an arc over an empty band is still an arc: the window says what it is waiting for"
     );
 
-    // And a band with no room for one is left alone, rather than drawn into a half of a
-    // ring that would read as a mark rather than a wait.
+    // Band height `PIN_ARC_REACH * 2 - 1` (no room for a whole ring): untouched.
     let narrow = band(255);
     let mut cramped = narrow.clone();
     paint_pin_spinner(&mut cramped, width, 0, PIN_ARC_REACH * 2 - 1);
@@ -1105,9 +1084,9 @@ fn the_pin_arc_leaves_the_band_it_is_drawn_over_except_where_it_is() {
     );
 }
 
-/// The list is carried onto the pin's box, not onto the pin's corner: centred on the pin's
-/// own middle, so a press on the second display leaves the list on that display rather than
-/// where the system centred it.
+/// `open_with_spot_in` centres an Open With list on the pin box's middle (not its corner),
+/// keeping the list on a secondary display where the pin is rather than the system-centred
+/// primary display.
 #[test]
 fn the_open_with_list_is_carried_onto_the_pin_s_box() {
     let room = ScreenBounds {
@@ -1125,9 +1104,9 @@ fn the_open_with_list_is_carried_onto_the_pin_s_box() {
     );
 }
 
-/// A list the room cannot hold at full size is pushed wholly onto the display rather than hung
-/// off its edge, and only a window nobody has moved is carried at all: one whose middle is
-/// still on the primary display, where the system centres it.
+/// `open_with_spot_in` clamps a list centred near a display edge wholly inside the room;
+/// `centre_on_display` is the primary-display membership test `carry_open_with_window` uses
+/// so only unmoved (system-centred) dialogs are carried.
 #[test]
 fn the_open_with_carry_leaves_a_moved_list_where_it_is() {
     let room = ScreenBounds {
@@ -1158,12 +1137,10 @@ fn the_open_with_carry_leaves_a_moved_list_where_it_is() {
     );
 }
 
-/// **`Open Path` hands the Shell the file as well as its folder.** The folder is where Explorer comes
-/// up and the file's own id is the part of the list that is picked out and scrolled to, so the two
-/// names are read apart from one path: the folder is the file's parent, the file keeps its own name,
-/// and a path written with the verbatim prefix a walk carries is spelled the way the Shell reads it
-/// (see `reveal_in_explorer`). A path with no folder of its own answers nothing rather than a window
-/// on a folder that is not there.
+/// `the_folder_and_the_file` splits a path for `reveal_in_explorer` (`Open Path`):
+/// `(plain_path(parent), plain_path(path))`, stripping a `\\?\` verbatim prefix.
+/// CONTRACT: bare name (no parent) -> None; Shell gets folder + full file path so Explorer
+/// opens the folder with the file selected and scrolled to.
 #[test]
 fn open_path_names_the_folder_and_the_file_for_the_shell() {
     assert_eq!(
@@ -1182,9 +1159,9 @@ fn open_path_names_the_folder_and_the_file_for_the_shell() {
     );
 }
 
-/// A shuffled walk hears every sound once before any repeats: each step is the next file
-/// of the playlist, so one permutation is the sounds in some order with the file on screen
-/// first, and a spent playlist is respawned rather than ended.
+/// Shuffled `PinStep::step` walks one permutation: each step is the next `order` entry; a
+/// forward step from the last file with `progress >= order.len() - 1` respawns from the
+/// current order (head = file just left, rest reshuffled) instead of ending.
 #[test]
 fn a_shuffled_walk_hears_every_sound_once_before_repeating() {
     let folder = sounded_folder("shuffle-bag");
@@ -1232,21 +1209,19 @@ fn a_shuffled_walk_hears_every_sound_once_before_repeating() {
     assert_eq!(rest, expected, "and holding every other sound after it");
 }
 
-/// The walk is anchored on the first file pinned: a sound walks sounds while an
-/// `Others` file walks end to end under the same settings, so `MP3 -> FLAC` never reaches
-/// a document while `PDF -> MP3 -> DOCX` does.
+/// Anchor determines the pool: an Audio-anchored walk (`pin_nav_audio = Category`) walks
+/// only mp3s; a picture-anchored walk with `pin_nav_image = All` walks every walkable file
+/// (mp3s and pngs) in the folder.
 #[test]
 fn a_walk_is_anchored_on_the_first_file_pinned() {
     let folder = sounded_folder("shuffle-anchor");
     let mut config = CONFIG.lock().expect("the configuration").clone();
     config.pin_nav_video = PinNavFileTypes::Category;
     config.pin_nav_audio = PinNavFileTypes::Category;
-    // A picture is an anchor of its own (see `nav_mode_for`), so the end-to-end walk asked
-    // for below is the picture's own switch set wide.
+    // png anchors on Images; `pin_nav_image = All` makes the second walk end-to-end.
     config.pin_nav_image = PinNavFileTypes::All;
     config.pin_nav_others = PinNavFileTypes::All;
-    // And the shuffle switches are this test's: a shuffle narrows the walk to the anchor's
-    // own kind, which is the opposite of the end-to-end walk asked about below.
+    // Shuffle off: a shuffled pool would restrict the walk to the anchor's own kind.
     config.pin_mode_audio_shuffle = false;
     config.pin_mode_image_shuffle = false;
     config.pin_mode_video_shuffle = false;
@@ -1296,10 +1271,10 @@ fn a_walk_is_anchored_on_the_first_file_pinned() {
     );
 }
 
-/// A walk stays anchored on the first file pinned across presses: a pin taken up on a
-/// picture (`Image → All Files`) steps onto a sound, and the next press must still walk
-/// end to end — not collapse to `MP3 → MP3 → MP3`. (Repro: the second press re-anchored
-/// on the sound it was standing on instead of reusing the first file's anchor.)
+/// Anchor persists across presses: first press on `a.png` (`pin_nav_image = All`) steps onto
+/// `b.mp3` in name order; second press from `b.mp3` reuses the stored `Images` anchor and
+/// still walks end to end (png present in `order`). Regression: re-anchoring on the sound
+/// collapsed the walk to mp3s only.
 #[test]
 fn a_press_after_a_sound_keeps_the_first_files_anchor() {
     let folder = sounded_folder("second-press");
@@ -1308,18 +1283,15 @@ fn a_press_after_a_sound_keeps_the_first_files_anchor() {
     config.pin_nav_audio = PinNavFileTypes::Category;
     config.pin_nav_image = PinNavFileTypes::All;
     config.pin_nav_others = PinNavFileTypes::All;
-    // The shuffle switches are the machine's rather than this test's, and a walk that
-    // shuffles is not one that steps onto the file beside its own — so a test asking where
-    // the step beside it is says what the switches are (see `ShuffleThePin`).
+    // Shuffle off on the test-local config copy: a shuffled walk does not step to the folder
+    // neighbour.
     config.pin_mode_audio_shuffle = false;
     config.pin_mode_image_shuffle = false;
     config.pin_mode_video_shuffle = false;
 
-    // The first press, pinned on a picture: `Image → All`, so the walk is end to end
-    // and the step lands on the sound beside it (`a.png → b.mp3` in name order). The
-    // press carries no anchor — a first press anchors on the file it stands on — and
-    // the answer keeps it for the next press, the way the loop holds the walk that
-    // made the file on screen (see `pin_walk_anchor`).
+    // First press (`anchor: None`, `pin_nav_image = All`): anchors on the picture; name order
+    // puts `b.mp3` after `a.png`; the answer stores `anchor = Some(Images)` for the next press
+    // (`pin_walk_anchor`).
     let first = answer_pin_job(&PinJob::Walk {
         at: folder.join("a.png"),
         step: 1,
@@ -1337,8 +1309,7 @@ fn a_press_after_a_sound_keeps_the_first_files_anchor() {
         "the first press steps onto the sound beside the picture"
     );
 
-    // The second press, standing on that sound, reuses the first walk's anchor: the
-    // walk must still be the picture's.
+    // Second press from `b.mp3` with `first_walk.anchor`: order still includes png files.
     let second = answer_pin_job(&PinJob::Walk {
         at: first_walk.at.clone(),
         step: 1,
@@ -1361,13 +1332,10 @@ fn a_press_after_a_sound_keeps_the_first_files_anchor() {
     );
 }
 
-/// A shuffle is one playlist and not a draw every press: pressing on through a folder of
-/// sounds hears every sound once before any of them is heard again.
-///
-/// The playlist is what says so, and the playlist is the pin's rather than the press's —
-/// which is the whole of the session: the walk a press is answered with carries the playlist
-/// the pin is standing on, so a folder read behind every press does not start the permutation
-/// again. A playlist drawn afresh is what made `A -> D -> A` possible two presses in.
+/// Shuffle session across presses: each `PinJob::Walk` carries the pin's held walk
+/// (`PinJob::Walk.session`), and `answer_pin_job` reconciles against that order instead of
+/// redrawing a permutation. One spawned permutation of `sounds.len() - 1` steps hears every
+/// other sound once; the next press respawns from the pool (head = file walked to).
 #[test]
 fn a_shuffle_hears_every_sound_once_across_presses() {
     let _every_file = WalkEveryFile::set();
@@ -1382,13 +1350,11 @@ fn a_shuffle_hears_every_sound_once_across_presses() {
     let mut config = CONFIG.lock().expect("the configuration").clone();
     config.pin_mode_audio_shuffle = true;
 
-    // The walk the pin is standing on, and the press that is a step of it: the walk a press
-    // is answered with is the folder read again, with the pin's own playlist carried onto it
-    // (see `answer_pin_job`).
+    // Each press passes the held walk as `session`; the answer re-reads the folder and
+    // carries the playlist (`answer_pin_job`).
     let mut held: Option<PinStep> = None;
     let mut heard = Vec::new();
-    // One permutation is the file the pin started on first and the pool after it — so that
-    // many steps, and not one more.
+    // One permutation = head (`a.mp3`) + 3 pool sounds -> 3 steps before respawn.
     for _ in 0..sounds.len() - 1 {
         let at = held
             .as_ref()
@@ -1409,9 +1375,7 @@ fn a_shuffle_hears_every_sound_once_across_presses() {
         held = Some(walk);
     }
 
-    // Every sound of the folder but the one the pin started on is heard once, and none of
-    // them twice: a playlist drawn afresh on every press is what made `A -> D -> A` two
-    // presses in.
+    // All `sounds.len() - 1` landed files distinct; none is the starting `a.mp3`.
     let mut distinct = heard.clone();
     distinct.sort();
     distinct.dedup();
@@ -1430,8 +1394,8 @@ fn a_shuffle_hears_every_sound_once_across_presses() {
         "the file the pin started on is not one of them: it is already showing"
     );
 
-    // And the permutation runs out rather than repeating early: the playlist is spent, so the
-    // walk the press after the last one is answered with respawns one from the pool.
+    // Spent permutation (`progress >= order.len() - 1` at the last file, `step > 0`): respawn
+    // from the fresh pool.
     let spent = answer_pin_job(&PinJob::Walk {
         at: held.as_ref().expect("a held walk").at.clone(),
         step: 1,
@@ -1464,12 +1428,9 @@ fn a_shuffle_hears_every_sound_once_across_presses() {
     assert_eq!(rest, expected);
 }
 
-/// A step back is the file the walk came from, and the step forward after it lands on the
-/// file it was interrupted on: the playlist, and not a draw.
-///
-/// `A -> D -> E`, back to `D`, forward to `E`. The step back is the previous file of the
-/// order and the step forward the next one — the files themselves, which is what makes
-/// **Previous** take you back exactly where you were.
+/// Shuffle playlist navigation: a step back is the previous `order` entry (`landed -> a.mp3`),
+/// not a folder neighbour or a redraw; the following forward step returns to `landed`.
+/// CONTRACT: `order` stays identical across both steps (`answer_pin_job` session carry).
 #[test]
 fn a_step_back_is_the_file_it_came_from_and_forward_returns_to_it() {
     let _every_file = WalkEveryFile::set();
@@ -1477,7 +1438,7 @@ fn a_step_back_is_the_file_it_came_from_and_forward_returns_to_it() {
     let mut config = CONFIG.lock().expect("the configuration").clone();
     config.pin_mode_audio_shuffle = true;
 
-    // `a.mp3 -> D`, where D is the file after it on the spawned playlist.
+    // First step from `a.mp3` onto `D` = `order[1]` of the spawned shuffled playlist.
     let first = answer_pin_job(&PinJob::Walk {
         at: folder.join("a.mp3"),
         step: 1,
@@ -1502,8 +1463,7 @@ fn a_step_back_is_the_file_it_came_from_and_forward_returns_to_it() {
     );
     let order = first_walk.order.clone();
 
-    // `D -> a.mp3`: back to where the walk came from, which is the previous file of the
-    // playlist and not the one beside D in the listing.
+    // Step -1: previous playlist entry = `a.mp3`, not the name neighbour of `D`.
     let back = answer_pin_job(&PinJob::Walk {
         at: landed.clone(),
         step: -1,
@@ -1525,7 +1485,7 @@ fn a_step_back_is_the_file_it_came_from_and_forward_returns_to_it() {
         "along the same playlist a step back does not redraw"
     );
 
-    // `a.mp3 -> D` again: the file the walk was interrupted on, and not a fresh draw.
+    // Step +1 on the same playlist returns to `D`, not a fresh draw.
     let forward = answer_pin_job(&PinJob::Walk {
         at: folder.join("a.mp3"),
         step: 1,
@@ -1544,9 +1504,9 @@ fn a_step_back_is_the_file_it_came_from_and_forward_returns_to_it() {
     assert_eq!(forward_walk.order, order, "along the same playlist still");
 }
 
-/// A file that could not be shown is stepped over onto the next file of the playlist: the
-/// walk carries on forward rather than stopping on a file nobody can look at (see
-/// `pin_step_off`).
+/// `PinStep::step_over` and `pin_step_off`: an unshowable file advances forward along the
+/// playlist and bumps `missed`; once `missed >= order.len() - 1` (or no walk was given)
+/// `held` stays `None` so the caller shows the failure mark.
 #[test]
 fn a_file_that_could_not_be_shown_is_stepped_over_onto_the_next_file() {
     let folder = sounded_folder("shuffle-step-over");
@@ -1574,10 +1534,8 @@ fn a_file_that_could_not_be_shown_is_stepped_over_onto_the_next_file() {
     );
     assert_eq!(walk.missed, 1, "and the miss is counted");
 
-    // And a walk that has tried every other file of the playlist is not held: a folder of
-    // files this app cannot show is a walk that ends rather than one that goes round for
-    // ever, and nothing is queued in its place — which is what the mark for the file it
-    // stopped on is for.
+    // Wraps once to `sounds[0]` (missed 1 -> 2); the next `pin_step_off` hits
+    // `missed >= order.len() - 1` and leaves `spent = None` so the caller marks the failure.
     let mut held: Option<PinStep> = None;
     pin_step_off(Some(walk), &mut held);
     let walk = held.expect("the walk wraps to try the first file");
@@ -1589,9 +1547,7 @@ fn a_file_that_could_not_be_shown_is_stepped_over_onto_the_next_file() {
         "the walk that has run out of files is not held, so nothing is asked for again"
     );
 
-    // And so is a failure that had no walk to begin with: a file a pick in the listing
-    // failed at, which is the same case with nothing to step from. Nothing is queued, and
-    // what a pin is left standing over is the mark rather than the file it came from.
+    // No walk (`pin_step_off(None, ..)`): queues nothing; caller shows the failure mark.
     let mut none_left: Option<PinStep> = None;
     pin_step_off(None, &mut none_left);
     assert!(
@@ -1601,17 +1557,16 @@ fn a_file_that_could_not_be_shown_is_stepped_over_onto_the_next_file() {
     );
 }
 
-/// The pin's own walk goes into the question a press asks, so that the read behind the press
-/// continues one walk rather than starting another: the job carries the playlist the pin is
-/// standing on (see `ask_pin_walk`).
+/// `ask_pin_walk` snapshots the pin's held walk (`PinUp::walk`) into `PinJob::Walk.session`
+/// on every press, including a press for a different file (`b.mp3`), so the planner can
+/// continue the same playlist instead of reading a new one.
 #[test]
 fn a_press_asks_with_the_walk_the_pin_is_standing_on() {
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
     let folder = sounded_folder("session-carried");
 
-    // A pin standing on a sound, with the walk of that sound held by the pin rather than by
-    // anything in this test.
+    // Pin standing on `a.mp3` with a held walk set directly via `stand_pin_walk`.
     let mut pin = overlay_pin((0, 0, 100, 100), PinChrome::always());
     pin.path = folder.join("a.mp3");
     stand_pin(Some(pin));
@@ -1648,9 +1603,8 @@ fn a_press_asks_with_the_walk_the_pin_is_standing_on() {
         "with the playlist it is standing on"
     );
 
-    // And a question asked while the file the last press landed on is still being read
-    // carries the same playlist: the step re-anchors to the file on screen in the order,
-    // so it is a step of the same walk rather than the start of another.
+    // Press for a later file (`b.mp3`) still carries the held `order`: the planner re-anchors
+    // to the on-screen file in that order (`PinStep::advance`).
     assert!(
         ask_pin_walk(folder.join("b.mp3"), 1, held.anchor),
         "the press is asked"
@@ -1671,10 +1625,9 @@ fn a_press_asks_with_the_walk_the_pin_is_standing_on() {
     stand_pin(previous_pin);
 }
 
-/// The playlist a walk was answered with goes onto the pin's own walk, without the pin
-/// moving: a press made while the file the last one landed on is still being read re-anchors
-/// to the file on screen in this order, so it steps the same playlist instead of starting
-/// another (see `pin_walk_synced_its_playlist`).
+/// `pin_walk_synced_its_playlist` copies `order`/`shuffle`/`anchor` from an answered walk
+/// onto the pin's held walk without moving it: `held.at` stays the file still loading while
+/// `held.order` becomes the playlist the next press steps.
 #[test]
 fn a_playlist_an_answer_made_goes_onto_the_pin_without_moving_it() {
     let _room = the_room_to_itself();
@@ -1689,7 +1642,7 @@ fn a_playlist_an_answer_made_goes_onto_the_pin_without_moving_it() {
     let mut pin = overlay_pin((0, 0, 100, 100), PinChrome::always());
     pin.path = sounds[0].clone();
     stand_pin(Some(pin));
-    // The walk the pin is standing on, holding the playlist it was spawned with.
+    // Held walk on the pin; the answered walk below carries a reconciled order.
     stand_pin_walk(Some(PinStep {
         at: sounds[0].clone(),
         from: sounds[0].clone(),
@@ -1702,8 +1655,7 @@ fn a_playlist_an_answer_made_goes_onto_the_pin_without_moving_it() {
         anchor: Some(crate::formats::routing::NavCategory::Audio),
     }));
 
-    // The walk that press was answered with, holding the reconciled playlist — which is a
-    // load away from being installed.
+    // Answered walk (`at = sounds[1]`): synced onto the held walk, not installed yet.
     pin_walk_synced_its_playlist(&PinStep {
         at: sounds[1].clone(),
         from: sounds[0].clone(),
@@ -1733,27 +1685,21 @@ fn a_playlist_an_answer_made_goes_onto_the_pin_without_moving_it() {
     stand_pin(previous_pin);
 }
 
-/// A press from the keyboard walks the same anchored walk as a press of the caption:
-/// every key road — the window's own arrows, the hook's arrows behind a player — ends
-/// in `ask_pin`, which the loop drains through `pin_command_request` with the held
-/// walk's anchor. This drives that whole chain twice: the second job must carry the
-/// first answer's anchor, and the walk it is answered with must still be the first
-/// file's (`Image → All`), not the sound's (`Audio → Same Category`).
+/// Keyboard press road: `ask_pin(PinCommand::Next)` -> `pin_command_request` ->
+/// `step_pinned_file` -> `ask_pin_walk(at, 1, pin_walk_anchor(..))`. Drives the chain twice:
+/// first press carries `anchor: None` and answers with `anchor = Some(Images)`; second press
+/// passes that anchor and the answer still walks end to end (png in `order`), not mp3-only.
 #[test]
 fn a_key_press_walks_the_first_files_anchor_like_a_button_does() {
     let _room = the_room_to_itself();
 
     let previous_pin = take_pin_for_a_test();
-    // The planner's slot is emptied first, so the job taken below is this test's own:
-    // nothing else runs the planner in a test, but a press from another test left
-    // standing would be taken here as this one's.
+    // Clear `PIN_JOBS` first so a job left by another test is not taken as this test's.
     if let Ok(mut pending) = PIN_JOBS.0.lock() {
         *pending = None;
     }
 
-    // The nav switches this chain is read under: `ask_pin_walk` clones the global
-    // configuration, so the test says what it wants walked and puts it back (see
-    // `WalkEveryFile`).
+    // `ask_pin_walk` clones global `CONFIG`: set nav/shuffle switches here and restore below.
     let was = {
         let mut config = CONFIG.lock().expect("the configuration");
         let was = (
@@ -1766,9 +1712,7 @@ fn a_key_press_walks_the_first_files_anchor_like_a_button_does() {
         config.pin_nav_audio = PinNavFileTypes::Category;
         config.pin_nav_image = PinNavFileTypes::All;
         config.pin_nav_others = PinNavFileTypes::All;
-        // And the same three shuffle switches, for the same reason
-        // `a_press_after_a_sound_keeps_the_first_files_anchor` says: a walk that shuffles is
-        // not one that steps onto the file beside its own.
+        // Shuffle off: a shuffled walk does not step to the folder neighbour.
         let shuffled = (
             config.pin_mode_audio_shuffle,
             config.pin_mode_image_shuffle,
@@ -1788,9 +1732,8 @@ fn a_key_press_walks_the_first_files_anchor_like_a_button_does() {
             .ok()
             .and_then(|mut pending| pending.take())
     };
-    // One press through the loop's own drain: `navigating` is true — a walk is the
-    // thing being asked for — so the liveness read does not take the pin down for
-    // standing over a file with no media behind it in a test.
+    // One press through `pin_command_request`; `navigating = true` keeps the liveness check
+    // from closing the media-less test pin.
     let press = |anchor: Option<crate::formats::routing::NavCategory>| {
         let mut request = None;
         let mut wait = None;
@@ -1817,8 +1760,7 @@ fn a_key_press_walks_the_first_files_anchor_like_a_button_does() {
         assert!(wait.is_some(), "and the pin waits on the folder read");
     };
 
-    // The first press, standing on a picture with no walk held: the job carries no
-    // anchor, so the planner anchors on the file itself.
+    // First press (`anchor: None`, no held walk): planner resolves Images from `a.png`.
     let mut pin = overlay_pin((0, 0, 100, 100), PinChrome::always());
     pin.path = folder.join("a.png");
     stand_pin(Some(pin));
@@ -1859,8 +1801,7 @@ fn a_key_press_walks_the_first_files_anchor_like_a_button_does() {
         "stepping onto the sound beside the picture"
     );
 
-    // The second press, standing on that sound with the first walk held as the walk
-    // of the file on screen: the job must carry the first answer's anchor.
+    // Second press on `b.mp3` with the first walk held: job anchor must match `first_walk.anchor`.
     let mut pin = overlay_pin((0, 0, 100, 100), PinChrome::always());
     pin.path = first_walk.at.clone();
     stand_pin(Some(pin));
@@ -1906,8 +1847,8 @@ fn a_key_press_walks_the_first_files_anchor_like_a_button_does() {
     stand_pin(previous_pin);
 }
 
-/// The mirror: a walk taken up on a sound (`Audio → Same Category`) stays sounds-only
-/// across presses, even where the folder holds pictures beside the sounds.
+/// Mirror of the picture anchor test: Audio walk (`Audio → Same Category`,
+/// `pin_nav_audio = Category`) stays mp3-only across presses even though the folder holds pngs.
 #[test]
 fn a_press_after_a_sound_keeps_a_sound_anchor_sounds_only() {
     let folder = sounded_folder("second-press-mirror");
@@ -1957,10 +1898,11 @@ fn a_press_after_a_sound_keeps_a_sound_anchor_sounds_only() {
     );
 }
 
-/// The pick the loop takes up is the walk's own step with the walk riding it, and a file
-/// the user named with none: the walk parked for a file still waited on stays parked until
-/// the wait ends, and a listing pick made behind it drops the playlist rather than carrying
-/// it on.
+/// `take_pin_pick` contract: while `awaiting` (box wait pending) a parked walk yields no pick
+/// and stays parked; once answered, the walk's `at` is picked with the walk attached and
+/// `user_named = false`; a retried pick of that same file is the walk's own step; a file the
+/// user named in the walk's folder keeps the playlist (`user_named = true`), one in another
+/// folder drops it (`step = None`).
 #[test]
 fn a_pick_retried_after_its_box_lands_carries_the_parked_walk() {
     let folder = sounded_folder("pick-parked");
@@ -1983,8 +1925,7 @@ fn a_pick_retried_after_its_box_lands_carries_the_parked_walk() {
         })
     };
 
-    // Awaiting the box: no pick at all, so the plan is not asked twice and the probe not
-    // spawned every tick.
+    // `awaiting = true`: returns None even with a parked walk (caller skips re-planning).
     let mut walk = parked();
     assert!(
         take_pin_pick(&mut None, &mut None, &mut None, &mut walk, true).is_none(),
@@ -1992,7 +1933,7 @@ fn a_pick_retried_after_its_box_lands_carries_the_parked_walk() {
     );
     assert!(walk.is_some(), "and the parked walk stays parked");
 
-    // The wait over: the walk's own step, with the walk riding it.
+    // `awaiting = false`, no named pick: takes `walk.at`, returns the walk as step, clears slot.
     let mut walk = parked();
     let Some((path, step, user_named)) =
         take_pin_pick(&mut None, &mut None, &mut None, &mut walk, false)
@@ -2004,10 +1945,8 @@ fn a_pick_retried_after_its_box_lands_carries_the_parked_walk() {
     assert!(step.is_some(), "with the playlist it is a step of");
     assert!(walk.is_none(), "taken, not copied");
 
-    // The retried pick: the box landed, so the same file is picked with the same walk — and
-    // it is the walk's own step, not a file the user named, whatever slot it arrived in: the
-    // step was asked for by a press on the window, so `Pin Mode → Update Preview` has
-    // nothing to refuse it for (see `step_pinned_file`).
+    // Retried pick (`pin_pick = order[1]`, same as `walk.at`): `user_named = false` so the
+    // `Update Preview` gate in `src/ui/preview_window/event_loop.rs` admits it as a walk step.
     let mut walk = parked();
     let mut retry = Some(order[1].clone());
     let Some((path, step, user_named)) =
@@ -2021,8 +1960,7 @@ fn a_pick_retried_after_its_box_lands_carries_the_parked_walk() {
         !user_named,
         "a retried step of the walk is the walk's own, not a file the user named"
     );
-    // A file the user named in the walk's own folder carries the playlist on: the next
-    // press re-anchors to the picked file rather than starting another playlist.
+    // User-named file in the walk's folder: `same_folder` keeps the walk; `user_named = true`.
     let mut walk = parked();
     let mut named = Some(order[2].clone());
     let Some((path, step, user_named)) =
@@ -2037,8 +1975,8 @@ fn a_pick_retried_after_its_box_lands_carries_the_parked_walk() {
     );
     assert!(user_named);
 
-    // But a file the user named in another folder drops it, so the walk that follows there
-    // is anchored on the picked file.
+    // User-named file outside the walk's folder: walk dropped (`step = None`), next walk
+    // anchors on the picked file.
     let mut walk = parked();
     let elsewhere = folder.join("..").join("elsewhere").join("z.mp3");
     let mut named = Some(elsewhere.clone());
@@ -2053,9 +1991,9 @@ fn a_pick_retried_after_its_box_lands_carries_the_parked_walk() {
     );
 }
 
-/// Installing a file the user named in the walk's own folder keeps the playlist: the next
-/// press re-anchors to the picked file rather than starting another — which is what keeps
-/// an Explorer pick behind a navigating pin from resetting the walk on every click.
+/// `install_walk` contract: an arriving walk wins; with `walk = None` a held walk survives
+/// only when `held.at` and `path` share a folder (`same_folder`), so listing picks in the
+/// walk's folder keep the playlist and picks elsewhere start fresh.
 #[test]
 fn installing_a_pick_in_the_walks_folder_keeps_the_playlist() {
     let folder = sounded_folder("install-keeps");
@@ -2078,11 +2016,11 @@ fn installing_a_pick_in_the_walks_folder_keeps_the_playlist() {
         })
     };
 
-    // A step of the walk installs with the walk it is.
+    // Walk step: arriving walk wins -> `at` stays `order[1]`.
     let installed = install_walk(held(), held(), &order[1]);
     assert_eq!(installed.map(|walk| walk.at), Some(order[1].clone()));
 
-    // A file the user named in the same folder installs with the playlist it joins.
+    // Named file in the same folder, no arriving walk: held walk kept with its `order`.
     let installed = install_walk(held(), None, &order[2]);
     let walk = installed.expect("the playlist rides behind a listing pick");
     assert_eq!(
@@ -2090,7 +2028,7 @@ fn installing_a_pick_in_the_walks_folder_keeps_the_playlist() {
         "the next press steps this order, not a fresh draw"
     );
 
-    // Anywhere else starts fresh.
+    // Other folder or no held walk: None.
     let elsewhere = PathBuf::from("C:\\elsewhere\\z.mp3");
     assert!(
         install_walk(held(), None, &elsewhere).is_none(),
@@ -2102,11 +2040,11 @@ fn installing_a_pick_in_the_walks_folder_keeps_the_playlist() {
     );
 }
 
-/// A pin walks its playlist press after press through the pin's own session: every press
-/// asks with the walk the pin holds, the answer syncs its playlist, the pick carries it,
-/// and the install writes it back — so Next steps the order, Back lands on the file it came
-/// from, and forward lands on the file it was interrupted on. A file clicked in the listing
-/// behind it joins the same playlist rather than resetting it.
+/// End-to-end session walk through loop helpers: `ask_pin_walk` carries the held walk in the
+/// job, `answer_pin_job` answers it, `pin_walk_synced_its_playlist` updates the held order,
+/// `take_pin_pick` yields the step, and `install_walk` plus the follow-up take-up `install`
+/// writes it back. A listing pick in the folder joins the playlist; Back and Forward step
+/// the same `order` around it.
 #[test]
 fn a_pin_walks_its_playlist_press_after_press_through_its_own_session() {
     let _room = the_room_to_itself();
@@ -2128,15 +2066,14 @@ fn a_pin_walks_its_playlist_press_after_press_through_its_own_session() {
         folder.join("c.mp3"),
     ];
 
-    // The trigger: a pin taken up on a sound, holding no walk.
+    // Trigger: pin on `a.mp3`, `PinUp::walk = None`.
     let mut pin = overlay_pin((0, 0, 100, 100), PinChrome::always());
     pin.path = folder.join("a.mp3");
     stand_pin(Some(pin));
     stand_pin_walk(None);
 
-    // One press through the loop's own roads: asked with the pin's session, answered by
-    // the planner, synced onto the pin, picked up, and installed back into the pin — with
-    // the pin standing on the file it landed on, the way an install leaves it.
+    // One press mirrors the loop: ask (session carried), answer, sync, take pick, install
+    // walk + path, then the follow-up `install` take-up on the landed file.
     let press = |step: i32| -> PinStep {
         let at = pinned_path().expect("the pin is standing somewhere");
         let anchor = pin_walk_anchor(&None);
@@ -2170,16 +2107,15 @@ fn a_pin_walks_its_playlist_press_after_press_through_its_own_session() {
                 pin.path = path.clone();
             }
         }
-        // And the take-up the install asks for, on the tick after it: the same window on
-        // the file it just put there, built whole — the road that put every press back at
-        // the first press of a session while it dropped the walk.
+        // Follow-up take-up (`install_pinned_media` queues it): fresh `PinnedPreview` for the
+        // landed file must inherit the walk from the standing pin (`same_folder`).
         let mut again = overlay_pin((0, 0, 100, 100), PinChrome::always());
         again.path = path;
         install(again);
         installed.expect("the pin holds the walk it is standing on")
     };
 
-    // `a.mp3 -> X -> Y`: two presses into the spawned playlist.
+    // Two presses: `a.mp3 -> X -> Y` along the spawned playlist.
     let first = press(1);
     let second = press(1);
     assert_ne!(first.at, folder.join("a.mp3"));
@@ -2188,8 +2124,8 @@ fn a_pin_walks_its_playlist_press_after_press_through_its_own_session() {
     let order = second.order.clone();
     assert_eq!(order.first(), Some(&folder.join("a.mp3")));
 
-    // A file clicked in the listing behind the pin joins the playlist: the preview moves
-    // to it, and what comes next is still according to the order.
+    // Listing pick in the folder (`clicked`): `take_pin_pick` returns no walk; `install_walk`
+    // keeps the held playlist.
     let clicked = sounds
         .iter()
         .find(|sound| **sound != second.at && **sound != folder.join("a.mp3"))
@@ -2203,8 +2139,7 @@ fn a_pin_walks_its_playlist_press_after_press_through_its_own_session() {
         panic!("a file the user named is taken up");
     };
     assert_eq!(path, clicked);
-    // The pick arm installs with no walk of its own where nothing was parked: the install
-    // keeps the playlist the picked file joins.
+    // Pick arm installs with `step_walk = None`: held playlist kept; pin path moves to `clicked`.
     let installed = install_walk(held, step_walk, &path);
     assert!(
         installed.is_some(),
@@ -2217,8 +2152,8 @@ fn a_pin_walks_its_playlist_press_after_press_through_its_own_session() {
         }
     }
 
-    // The next press steps the same playlist from the clicked file rather than drawing
-    // afresh: back lands on the file it came from in the order.
+    // Press -1 from `clicked`: planner re-anchors to it in the carried order; previous entry
+    // is `expected`.
     let back = press(-1);
     let position = order
         .iter()
@@ -2235,7 +2170,7 @@ fn a_pin_walks_its_playlist_press_after_press_through_its_own_session() {
     );
     assert_eq!(back.order, order, "along the same playlist still");
 
-    // And forward lands on the file it was interrupted on.
+    // Press +1 returns to `clicked`.
     let forward = press(1);
     assert_eq!(
         forward.at, clicked,
@@ -2249,11 +2184,10 @@ fn a_pin_walks_its_playlist_press_after_press_through_its_own_session() {
     stand_pin(previous_pin);
 }
 
-/// A pin re-taken up on the file it was just shown keeps the walk: every install asks for a
-/// window on the file it put there, and a take-up that dropped the walk would make the next
-/// press spawn a fresh playlist — the first press of a session, again and again, which is a
-/// **Previous** that wraps to a file nobody was shown. A file in another folder starts
-/// fresh, which is the one thing a take-up is a boundary for.
+/// `install` carries the standing pin's `PinUp::walk` when old and new pin paths share a
+/// folder (`same_folder`): re-installing the same file keeps the walk and its `order`; a pin
+/// in another folder drops it. WHY: a take-up that dropped the walk reset navigation to a
+/// fresh first permutation, so Previous wrapped to a file never shown.
 #[test]
 fn a_pin_taken_up_again_on_its_own_file_keeps_the_walk() {
     let _room = the_room_to_itself();
@@ -2281,7 +2215,7 @@ fn a_pin_taken_up_again_on_its_own_file_keeps_the_walk() {
     stand_pin(Some(pin));
     stand_pin_walk(Some(walk()));
 
-    // The take-up the install asks for: the same window, the same file, a whole new pin.
+    // Take-up: same box and file, fresh `PinnedPreview` through `install`.
     let mut again = overlay_pin((0, 0, 100, 100), PinChrome::always());
     again.path = order[1].clone();
     install(again);
@@ -2294,7 +2228,7 @@ fn a_pin_taken_up_again_on_its_own_file_keeps_the_walk() {
     );
     assert_eq!(held.at, order[1], "standing where the install left it");
 
-    // A take-up on a file in another folder is where a walk starts fresh.
+    // Take-up in another folder: walk dropped.
     let mut elsewhere = overlay_pin((0, 0, 100, 100), PinChrome::always());
     elsewhere.path = PathBuf::from("C:\\elsewhere\\z.mp3");
     install(elsewhere);
@@ -2309,9 +2243,9 @@ fn a_pin_taken_up_again_on_its_own_file_keeps_the_walk() {
     stand_pin(previous_pin);
 }
 
-/// Throwing the shuffle off walks the folder's own order again rather than the shuffled
-/// playlist still in hand: the session is only continued where it is the same walk's, and a
-/// walk that shuffled is not the walk a linear press steps (see `answer_pin_job`).
+/// Session reuse requires matching `anchor` and `shuffle` (`answer_pin_job`): toggling
+/// `pin_mode_audio_shuffle` off makes the next press return the fresh folder list (not the
+/// held shuffled order); toggling it on spawns a fresh shuffled playlist from the on-screen file.
 #[test]
 fn throwing_the_shuffle_off_walks_the_folders_own_order() {
     let _every_file = WalkEveryFile::set();
@@ -2325,7 +2259,7 @@ fn throwing_the_shuffle_off_walks_the_folders_own_order() {
     config.pin_nav_audio = PinNavFileTypes::Category;
     config.pin_mode_audio_shuffle = true;
 
-    // The pin shuffling, standing on the second file of its playlist.
+    // Shuffled spawn: `shuffled.at` is `order[1]`, not `a.mp3`.
     let first = answer_pin_job(&PinJob::Walk {
         at: folder.join("a.mp3"),
         step: 1,
@@ -2339,8 +2273,7 @@ fn throwing_the_shuffle_off_walks_the_folders_own_order() {
     };
     assert!(shuffled.shuffle);
 
-    // The shuffle thrown off: the next press walks the folder's own order from the file on
-    // screen rather than the playlist still in hand.
+    // Shuffle off with the shuffled walk as session: mismatch -> fresh linear list.
     config.pin_mode_audio_shuffle = false;
     let second = answer_pin_job(&PinJob::Walk {
         at: shuffled.at.clone(),
@@ -2362,8 +2295,7 @@ fn throwing_the_shuffle_off_walks_the_folders_own_order() {
         "and walks the folder's own order instead of the playlist still in hand"
     );
 
-    // And throwing it back on spawns a fresh playlist from the file on screen rather than
-    // resuming the old one.
+    // Shuffle back on with linear session: spawns a fresh playlist headed by `linear.at`.
     config.pin_mode_audio_shuffle = true;
     let third = answer_pin_job(&PinJob::Walk {
         at: linear.at.clone(),
@@ -2393,9 +2325,9 @@ fn throwing_the_shuffle_off_walks_the_folders_own_order() {
     assert_eq!(rest, expected, "and holds every other sound after it");
 }
 
-/// A shuffled playlist takes a file copied in on the end and drops one deleted since: the
-/// playlist is reconciled against the folder as it is on every step, so the walk neither
-/// repeats a file that is gone nor waits for a trigger to hear a new one.
+/// Every `answer_pin_job` walk forgets the folder cache and reconciles a carried shuffled
+/// session order against the fresh `[audio]` pool: files deleted since leave, new files are
+/// appended at the end without a respawn; a linear walk still returns the sorted folder list.
 #[test]
 fn a_shuffled_playlist_takes_new_files_on_the_end_and_drops_deleted_ones() {
     let _every_file = WalkEveryFile::set();
@@ -2404,7 +2336,7 @@ fn a_shuffled_playlist_takes_new_files_on_the_end_and_drops_deleted_ones() {
     config.pin_nav_audio = PinNavFileTypes::Category;
     config.pin_mode_audio_shuffle = true;
 
-    // The playlist the trigger spawned, standing on its first file.
+    // Trigger spawn + step 1: `spawned.at` is the landed file (`order[1]`), `order.len() == 3`.
     let first = answer_pin_job(&PinJob::Walk {
         at: folder.join("a.mp3"),
         step: 1,
@@ -2418,9 +2350,8 @@ fn a_shuffled_playlist_takes_new_files_on_the_end_and_drops_deleted_ones() {
     };
     assert_eq!(spawned.order.len(), 3);
 
-    // A file copied in and one deleted since — one the pin is not standing on, since the
-    // file on screen stays steppable from even where it is gone: the next press reconciles
-    // rather than respawning, so the walk carries on along the same playlist.
+    // Delete a file that is not `spawned.at` (the on-screen file is kept by `same_file` even
+    // if gone), add `d.mp3`; second press reconciles (progress not spent -> no respawn).
     let victim = spawned
         .order
         .iter()
@@ -2452,8 +2383,7 @@ fn a_shuffled_playlist_takes_new_files_on_the_end_and_drops_deleted_ones() {
         reconciled.order
     );
 
-    // And a linear walk takes the same folder as its own order: the addition lands in its
-    // sorted place rather than on the end.
+    // Linear walk: fresh sorted folder list; `d.mp3` sorts into place and the victim is absent.
     config.pin_mode_audio_shuffle = false;
     let third = answer_pin_job(&PinJob::Walk {
         at: folder.join("a.mp3"),
@@ -2481,13 +2411,10 @@ fn a_shuffled_playlist_takes_new_files_on_the_end_and_drops_deleted_ones() {
     );
 }
 
-/// A playlist is built around the file on the screen: that file is on it, once, on the slot the
-/// walk stands on — so **Next** steps from it and **Previous** comes back to it, rather than
-/// stepping from the top of the folder because the file is not on its own playlist at all.
-///
-/// It holds for the three kinds that can shuffle, on both roads a playlist is made by: the one
-/// spawned when the pin is triggered, and the one a press carries on across a session whose own
-/// `at` has moved on to a file the pin has not been shown yet.
+/// Shuffled playlist always contains the showing file: `around_the_showing_file` keeps it
+/// exactly once in the slot the walk stands on, so Next steps from it and Previous returns
+/// to it. Covers Audio/Images/Video anchors on both spawn and carried-session roads
+/// (`PinJob::Walk.session` with moved-on `at`, or a session order lacking the showing file).
 #[test]
 fn a_shuffled_playlist_is_built_around_the_file_the_pin_is_showing() {
     let _every_file = WalkEveryFile::set();
@@ -2524,7 +2451,7 @@ fn a_shuffled_playlist_is_built_around_the_file_the_pin_is_showing() {
         let pool = pool_of(anchor, &config);
         assert!(pool.len() >= 2, "a pool of {showing} and one beside it");
 
-        // The playlist the trigger spawns, and the step the first **Next** takes on it.
+        // Spawned playlist (`session: None`) + first Next step.
         let answer = answer_pin_job(&PinJob::Walk {
             at: at.clone(),
             step: 1,
@@ -2554,8 +2481,7 @@ fn a_shuffled_playlist_is_built_around_the_file_the_pin_is_showing() {
         let landed = first.at.clone();
         assert!(!pin_navigation::same_file(&landed, &at));
 
-        // And **Previous** from the file it landed on comes back to the file the pin was
-        // triggered on — a step back is the previous file of the order, and that file is on it.
+        // Previous (step -1) from the landed file returns to `at` = `order[0]`.
         let answer = answer_pin_job(&PinJob::Walk {
             at: landed.clone(),
             step: -1,
@@ -2573,10 +2499,9 @@ fn a_shuffled_playlist_is_built_around_the_file_the_pin_is_showing() {
         );
     }
 
-    // The other road: a session whose `at` has moved on — the step the last press took, still
-    // being read, while the pin is asked about the file it is showing now. The playlist it is
-    // carried on is one the file on screen can be found on, and the file that was stepped to is
-    // still on it where the step put it.
+    // Carried session with moved-on `at`: `session.at = c.mp3` (stepped to, still loading)
+    // while the pin asks about `a.mp3`; order `[a, c, b]` already holds `a.mp3`, so unchanged;
+    // step -1 from `a.mp3` wraps to `b.mp3`.
     let showing = folder.join("a.mp3");
     let stepped_to = folder.join("c.mp3");
     let session = PinStep {
@@ -2612,11 +2537,9 @@ fn a_shuffled_playlist_is_built_around_the_file_the_pin_is_showing() {
         "and a step back from the file the pin is showing is the file before it on the ring"
     );
 
-    // And the road the report is about: a playlist carried onto a file it does not hold at all —
-    // a head spawned on another file of the folder, which is what a session the pin was carrying
-    // is when the pin was taken up on a file the earlier playlist was never built around. The file
-    // on screen is put on it where the walk stands, so **Previous** from the file the next press
-    // lands on comes back to it rather than to the last file of an order it was never walking.
+    // Carried session whose order lacks the showing file (`a.mp3`): `around_the_showing_file`
+    // inserts it once (at the standing slot, or appended via pool additions); a step back from
+    // the next landed file returns to `a.mp3`.
     let showing = folder.join("a.mp3");
     let elsewhere = folder.join("b.mp3");
     let session = PinStep {
@@ -2667,8 +2590,8 @@ fn a_shuffled_playlist_is_built_around_the_file_the_pin_is_showing() {
         "so a step back lands on the file the walk came from"
     );
 
-    // And one whose head is the file that was stepped to: the file on screen takes the slot the
-    // walk stands on, and every other file stays where a step already taken put it.
+    // Order-only ask (`step: 0`) on session `[c, b, a]` with at = c: showing file already at
+    // the standing slot; `around_the_showing_file` dedupes only, order and at unchanged.
     let session = PinStep {
         at: stepped_to.clone(),
         from: showing.clone(),
@@ -2700,10 +2623,10 @@ fn a_shuffled_playlist_is_built_around_the_file_the_pin_is_showing() {
     assert_eq!(held.at, stepped_to, "and the walk has not moved");
 }
 
-/// The shuffle is anchored on the file the pin was taken up on, however the walk is pressed: a
-/// playlist that shuffles is one permutation spawned once at the trigger, and no number of steps
-/// either way draws another — so a walk that goes back `n` and forward `n` comes back to that file
-/// exactly, and the order is the same one throughout.
+/// One shuffled permutation across presses: `answer_pin_job` carries `session.order` while
+/// `anchor`/`shuffle` match, so no press redraws it (a respawn happens only on a spent
+/// forward step from the last file). For each press sequence, stepping back/forward within
+/// the permutation returns to `pinned` with `order` unchanged throughout.
 #[test]
 fn a_shuffled_walk_comes_back_to_the_pinned_file_however_far_it_went_either_way() {
     let _every_file = WalkEveryFile::set();
@@ -2722,8 +2645,7 @@ fn a_shuffled_walk_comes_back_to_the_pinned_file_however_far_it_went_either_way(
         vec![1, 1, 1, -1, -1, -1],
         vec![-1, 1, -1, 1, 1, -1],
     ] {
-        // The trigger, and every press of the walk carried on from the one before it: the same
-        // road the loop takes, a press at a time (see `answer_pin_job`).
+        // Mirror the loop: each press passes the previous answer as `session`.
         let mut held: Option<PinStep> = None;
         let mut at = pinned.clone();
         let mut order: Option<Vec<PathBuf>> = None;
@@ -2769,10 +2691,11 @@ fn a_shuffled_walk_comes_back_to_the_pinned_file_however_far_it_went_either_way(
     }
 }
 
-/// A shuffle walked **back** first is the same playlist as one walked forward first: which button
-/// is pressed first is a direction, not a different permutation. `Previous` from the file the pin
-/// was taken up on wraps to the last file of the order, and the `Next` after it is the order walked
-/// round — back onto that very file — rather than a permutation read as spent.
+/// Direction of the first press does not change the playlist shape: spawning with step -1 or
+/// +1 yields the showing file at `order[0]` plus every other sound after it. A press the
+/// other way walks the same order back to the showing file (`step -1` first wraps head ->
+/// last then `+1` wraps back; `step +1` first lands on `order[1]` then `-1` returns to
+/// `order[0]`) rather than reading the permutation as spent.
 #[test]
 fn a_previous_pressed_first_walks_the_same_playlist_as_a_next() {
     let _every_file = WalkEveryFile::set();
@@ -2788,7 +2711,7 @@ fn a_previous_pressed_first_walks_the_same_playlist_as_a_next() {
     ];
 
     for first_step in [-1, 1] {
-        // The playlist the trigger spawns, and the first press upon it.
+        // Spawned playlist + first press (`step = first_step`).
         let answer = answer_pin_job(&PinJob::Walk {
             at: showing.clone(),
             step: first_step,
@@ -2823,8 +2746,7 @@ fn a_previous_pressed_first_walks_the_same_playlist_as_a_next() {
             first.order
         );
 
-        // And a press the other way is the same playlist walked round: the file the pin was
-        // taken up on, never a file the permutation never held.
+        // Opposite press on the same session: lands on `showing` and keeps `order` unchanged.
         let landed = first.at.clone();
         let answer = answer_pin_job(&PinJob::Walk {
             at: landed.clone(),
