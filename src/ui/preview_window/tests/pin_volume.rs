@@ -817,7 +817,8 @@ fn a_level_moved_on_a_pinned_player_is_told_to_it_and_begins_nothing() {
     assert_eq!(
         pinned_playback_state().map(|(_, _, _, volume)| volume.playing_at),
         Some(70),
-        "and the claim moves, because the player was told"
+        "and the claim moves to the level the pin was given: the Mixed arm sets playing_at even \
+         though the mixer ask is gated out here"
     );
 
     // mpv route (`stand_video_engine_in(Mpv)` + `remember_pipe(101, "test-pipe", false)`):
@@ -828,8 +829,9 @@ fn a_level_moved_on_a_pinned_player_is_told_to_it_and_begins_nothing() {
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
-    // `VIDEO_PID` must be the piped player 101 (`set_the_pin_players_level` loads it); the FFmpeg
-    // half left it at 101, so this store only makes the dependency explicit.
+    // `VIDEO_PID` must be the piped player 101 (`set_the_pin_players_level` loads it); the test
+    // swapped it to 101 at the top and the FFmpeg half left it there, so this store only makes
+    // the dependency explicit.
     VIDEO_PID.store(101, Ordering::SeqCst);
     mpv_ipc::remember_pipe(101, "test-pipe", false);
     stand(70, 40);
@@ -927,7 +929,6 @@ fn a_level_moved_up_from_nothing_on_a_pinned_mpv_asks_the_track_back() {
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
-    VIDEO_PID.store(101, Ordering::SeqCst);
     mpv_ipc::remember_pipe(101, "a-muted-launch-pipe", true);
     clear_restart_count();
     mpv_ipc::clear_noted();
@@ -1044,7 +1045,8 @@ fn a_level_moved_in_the_tray_is_given_to_the_pin_that_is_up() {
     assert_eq!(
         pinned_playback_state().map(|(_, _, _, volume)| volume.playing_at),
         Some(0),
-        "and the claim moves with the level the player was told"
+        "and the claim moves to the level the pin was given: the Mixed arm sets playing_at even \
+         though the mixer ask is gated out here"
     );
 
     // mpv route: the row is written down the remembered pipe 101 (`set_property volume`) during
@@ -1053,8 +1055,9 @@ fn a_level_moved_in_the_tray_is_given_to_the_pin_that_is_up() {
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
-    // `VIDEO_PID` must be the piped player 101 (`set_the_pin_players_level` loads it); the FFmpeg
-    // half left it at 101, so this store only makes the dependency explicit.
+    // `VIDEO_PID` must be the piped player 101 (`set_the_pin_players_level` loads it); the test
+    // swapped it to 101 at the top and the FFmpeg half left it there, so this store only makes
+    // the dependency explicit.
     VIDEO_PID.store(101, Ordering::SeqCst);
     mpv_ipc::remember_pipe(101, "tray-live-volume-pipe", false);
     mpv_ipc::clear_noted();

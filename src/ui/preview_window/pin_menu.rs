@@ -175,9 +175,8 @@ pub(super) struct PinMenuFlyout {
 }
 
 /// Commands of a pinned text/archive/peazip page's own menu page (`PinMenuPage::Text`), above the
-/// shared rows; `SelectAll`/`Copy` are also in the hover text menu
-/// (`src/ui/preview_window/text_selection.rs::show_text_preview_menu`), `Find`/`FindNext` are
-/// pinned-only.
+/// shared rows. All four are pinned-only: there is no hover text menu (hover text previews are
+/// look-only, and `src/ui/preview_window/text_selection.rs` keeps no popup menu of its own).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextMenuRow {
     /// Select the whole document (`select_all_text_preview`).
@@ -1520,9 +1519,9 @@ pub(super) unsafe fn open_pin_menu(hwnd: HWND, x: i32, y: i32, page: PinMenuPage
 /// and `Text` do not. `InfoPanel` is opened directly by
 /// `src/ui/preview_window/pin_info_panel.rs::show_panel_menu`, never from here.
 ///
-/// A pinned text page asks this window's `Text` page rather than the hover text menu
-/// (`src/ui/preview_window/text_selection.rs::show_text_preview_menu`), which `window_proc` opens
-/// only when `!pinned()`. A running engine
+/// A pinned text page asks this window's `Text` page: text/archive/Peazip right-click menus are
+/// pinned-only. Hover text previews are look-only and open no menu (`window_proc` lets their
+/// right-click fall through to `DefWindowProcW`). A running engine
 /// page stands in front of the pin and takes the band's presses itself
 /// (`src/ui/preview_window/pin_lifecycle.rs::a_running_page_holds_the_band`); the caption above
 /// it still reaches here. A film's host is click-through (`HTTRANSPARENT`), so its band above the

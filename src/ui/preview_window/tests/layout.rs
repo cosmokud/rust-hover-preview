@@ -518,7 +518,7 @@ fn a_bitmap_follows_a_pages_share_without_being_enlarged() {
         assert_eq!(
             bitmap_at_display_scale(PreviewScale::FitToScreenReduced(percent)),
             PreviewScale::Percent(percent),
-            "{percent}% of the fitted picture"
+            "{percent}% of its own pixels"
         );
     }
 

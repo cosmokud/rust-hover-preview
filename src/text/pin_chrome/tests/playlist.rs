@@ -275,7 +275,7 @@ fn the_edges_are_the_windows_and_never_a_row() {
 /// extension uppercase (`Format`) + size (`Note`); clock = `audio_preview::clock(duration)`.
 /// XREF: `src/text/pin_chrome/playlist.rs::playlist_row`, `src/text/audio_preview/card.rs::facts_of`.
 #[test]
-fn a_row_says_what_the_file_says_and_who_long_it_is() {
+fn a_row_says_what_the_file_says_and_how_long_it_is() {
     let root = scratch("playlist-row");
     let probed = root.join("mixdown.flac");
     std::fs::write(&probed, vec![0u8; 3 * 1024 * 1024]).expect("a written file");
@@ -310,7 +310,7 @@ fn a_row_says_what_the_file_says_and_who_long_it_is() {
             ("1006 kbps", FactKind::Reading),
             ("3.0 MB", FactKind::Note),
         ],
-        "the parts are the card's own, in the card's own inks"
+        "the (text, kind) pairs are the card's own, in the card's own order"
     );
     assert_eq!(row.clock.as_deref(), Some("1:02:03"));
 
@@ -1513,7 +1513,7 @@ fn the_field_is_shorter_than_a_row_of_the_list() {
     let row = layout.row_height;
     assert!(
         field < row,
-        "the field is {field} rows tall and a row of the list is {row}"
+        "the field is {field} pixels tall and a row of the list is {row} pixels"
     );
     assert!(
         field > row / 2,

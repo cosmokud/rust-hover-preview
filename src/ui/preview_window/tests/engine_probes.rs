@@ -508,16 +508,17 @@ fn comic_hover_probe() {
     {
         println!("\n--- {} ---", path.display());
 
-        // GOTCHA: both tuple fields call `EBOOK.claims(&path, &config)`
-        // (`src/formats/lists/list_store.rs::EBOOK`), so `claimed == page_name`, `comic name`
-        // (`claimed && !page_name`) always prints false, and the probe never separates a PDF page
-        // spelling (`src/formats/ebook_formats.rs::page_spelling`) from a comic.
+        // `claimed` is list membership (`EBOOK.claims`); `page_name` is the PDF page spelling
+        // (`src/formats/ebook_formats.rs::page_spelling`: `pdf`/`pdfa`/`epdf`), not a second
+        // `EBOOK.claims` call. `comic name` (`claimed && !page_name`) is then true only for an
+        // `[ebook]` name the list claims that is not one of the three page spellings (`cbc`,
+        // `cbr`, `cbz` among them), so the probe separates a PDF page spelling from a comic.
         let (claimed, page_name) = crate::CONFIG
             .lock()
             .map(|config| {
                 (
                     crate::formats::lists::EBOOK.claims(&path, &config),
-                    crate::formats::lists::EBOOK.claims(&path, &config),
+                    crate::formats::ebook_formats::page_spelling(&path),
                 )
             })
             .unwrap_or((false, false));

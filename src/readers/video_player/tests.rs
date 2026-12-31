@@ -327,7 +327,7 @@ fn a_frame_the_engine_is_still_holding_is_not_drawn_again() {
 
     assert!(
         is_a_new_frame(Some(0), 333_333),
-        "and so is the frame that follows the one drawn, a hundredth of a second later"
+        "and so is the frame that follows the one drawn, 333_333 100-ns units (33.3 ms, about 1/30 s) later"
     );
 
     assert!(

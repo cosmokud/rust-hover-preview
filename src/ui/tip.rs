@@ -1188,7 +1188,8 @@ mod tests {
     use super::*;
     use crate::ui::custom_preview_settings::{
         CHILD_SCOPES, ID_TITLEBAR_CLOSE, ID_TITLEBAR_MAXIMIZE, ID_TITLEBAR_MINIMIZE, PATH_METHODS,
-        PLACEMENTS, PROMOTION_TECHNIQUES, SIBLING_WINDOW_MODES, WINDOW_MODES,
+        PICTURE_WINDOWS, PLACEMENTS, PROMOTION_TECHNIQUES, SCALE_CHOICES, SIBLING_WINDOW_MODES,
+        WINDOW_MODES,
     };
 
     /// Asserts every id in `EXPLAINED` resolves via `editor` to a non-empty sentence ending in `.`
@@ -1223,19 +1224,24 @@ mod tests {
     }
 
     /// For each list in `lists`: `wording.values.len()` equals the expected count, every value is
-    /// non-empty and differs from `whole`, and `combo(id, Some(i))`/`combo(id, None)` match the table.
-    /// GAP: `lists` omits `ID_PICTURE_WINDOW` and `ID_SCALING`, so the ID_SCALING `continue` below is
-    /// currently unreachable.
+    /// non-empty and differs from `whole`, and `combo(id, Some(i))`/`combo(id, None)` match the table
+    /// (except `ID_SCALING`, whose combo-path loop is skipped by the `continue` guard below; that
+    /// guard is reachable because `ID_SCALING` is in `lists`). `ID_SCALING`'s expected count is
+    /// `SCALE_CHOICES.len() + 1`: `combo_choices(ID_SCALING)` is `SCALE_CHOICES` plus the appended
+    /// `Custom…` row (`src/ui/custom_preview_settings.rs::combo_choices`), which `scaling_words`
+    /// covers as its final entry.
     #[test]
     fn every_value_of_every_list_is_explained() {
-        let lists: [(i32, usize); 7] = [
+        let lists: [(i32, usize); 9] = [
             (ID_CAPTURE_TECHNIQUE, 6),
             (ID_PATH_METHOD, PATH_METHODS.len()),
             (ID_CHILD_SCOPE, CHILD_SCOPES.len()),
             (ID_SIBLING_WINDOWS, SIBLING_WINDOW_MODES.len()),
+            (ID_PICTURE_WINDOW, PICTURE_WINDOWS.len()),
             (ID_PROMOTION_TECHNIQUE, PROMOTION_TECHNIQUES.len()),
             (ID_PLACEMENT, PLACEMENTS.len()),
             (ID_WINDOW_MODE, WINDOW_MODES.len()),
+            (ID_SCALING, SCALE_CHOICES.len() + 1),
         ];
         for (id, count) in lists {
             let wording = editor(id).expect("the list's own tip");
@@ -1256,9 +1262,11 @@ mod tests {
                     "list {id}'s value {index} repeats the control's own tip"
                 );
             }
-            // Dead here: `ID_SCALING` is not in `lists`. Its combo is `SCALE_CHOICES` plus the
-            // appended `Custom…` row (`src/ui/custom_preview_settings.rs::combo_choices`), which
-            // `scaling_words` covers as its final entry.
+            // `ID_SCALING` is in `lists` for the count/value-tip checks above, but its
+            // combo-path loop is skipped: its combo is `SCALE_CHOICES` plus the appended
+            // `Custom…` row (`src/ui/custom_preview_settings.rs::combo_choices`), which
+            // `scaling_words` covers as its final entry. The out-of-range fallback at the end
+            // of this test covers `combo(ID_SCALING, …)`.
             if id == ID_SCALING {
                 continue;
             }

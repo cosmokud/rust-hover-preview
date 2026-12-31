@@ -134,7 +134,7 @@ fn a_window_beside_the_one_in_front_leaves_explorer_reachable() {
 /// `visible == 0` and `reachable == 0` rows are decided before `pin_up` is consulted, so a pin
 /// cannot change a minimized or covered Explorer.
 #[test]
-fn a_pin_over_a_reachable_listening_is_the_active_arrangement() {
+fn a_pin_over_a_reachable_listing_is_the_active_arrangement() {
     assert_eq!(
         explorer_state_from_counts(&counts(1, 1, 1, None), true, false, false),
         ExplorerState::ActiveFocus,

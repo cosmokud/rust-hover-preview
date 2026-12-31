@@ -1211,7 +1211,7 @@ fn body_advance() -> i32 {
 /// own centre; the five row-control boxes are pairwise distinct; `CardBoxes::rect(Volume)` and
 /// bar edges match `control_box`/`Page::bar` (single layout source shared by paint and hit test).
 #[test]
-fn a_pinned_card_carries_its_four_controls_where_they_are_drawn() {
+fn a_pinned_card_carries_its_five_controls_where_they_are_drawn() {
     let (width, _) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
     let boxes = control_boxes_for(&pinned(), width);
 
@@ -1269,7 +1269,7 @@ fn a_pinned_card_carries_its_four_controls_where_they_are_drawn() {
 /// inter-button gaps and left margin answer None.
 /// XREF: pin menu opens from right-click: `src/ui/preview_window/pin_menu.rs::open_pin_menu`.
 #[test]
-fn the_two_window_buttons_are_answered_in_their_own_boxes() {
+fn the_four_window_buttons_are_answered_in_their_own_boxes() {
     let (width, _) = measure(&pinned(), 4096, 2160, 96, options()).expect("a measured card");
     let page = scrolled(&pinned(), width, 0);
     let boxes = page.boxes.as_ref().expect("a card that carries controls");

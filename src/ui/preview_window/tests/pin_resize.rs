@@ -21,7 +21,7 @@ fn a_resize_step_grows_where_either_side_of_it_is_pulled_out() {
     );
     assert!(
         a_resize_step_grows(at, (200, 100, 700, 400)),
-        "and a box pulled wider and shorter at once, because the side it exposes is the one the \
+        "and a box pulled wider with height unchanged, because the side it exposes is the one the \
          order is about — the two boxes cross rather than nest there, so no order keeps the film \
          inside and the side that grew is the one the order can still get right"
     );
@@ -1400,17 +1400,21 @@ fn a_zoom_does_not_begin_a_playing_animation_again() {
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let held = |kind: MediaType, width: u32, height: u32| {
         if let Ok(mut media) = CURRENT_MEDIA.lock() {
-            let mut frame = static_image_media(
-                Arc::new(ImageFrame::new(
-                    vec![0u8; (width * height * 4) as usize],
-                    width,
-                    height,
-                    0,
-                )),
-                kind,
-            );
-            // Marker playhead (current_frame 2, out of range of the single-frame run): relayout must
-            // not install over the media, so it stays 2.
+            // A three-frame run with the playhead on its last frame (file_index 2, in range): a
+            // real place `current_frame_of_file()` reads as 2 and a frame whose size
+            // `current_width()`/`current_height()` return the frame's own pixels, not the 0/None
+            // an out-of-range index on a one-frame run gave. Relayout must not install over the
+            // media, so the playhead stays 2.
+            let frames = (0..3)
+                .map(|file_index| {
+                    let mut frame =
+                        ImageFrame::new(vec![0u8; (width * height * 4) as usize], width, height, 0);
+                    frame.file_index = file_index;
+                    Arc::new(frame)
+                })
+                .collect::<Vec<_>>();
+            let mut frame = static_image_media(Arc::clone(&frames[0]), kind);
+            frame.frames = frames;
             frame.current_frame = 2;
             *media = Some(frame);
         }
@@ -2269,10 +2273,11 @@ fn a_window_is_carried_to_the_display_beside_it_at_the_size_it_has() {
 ///
 /// GOTCHA: production carry of a MAXIMIZED pin does not go through this path: it re-maximizes on the
 /// target display and keeps a translated restore (`carry_pinned_window_to_the_display_beside_with`;
-/// next test). This test only pins `pin_restore_box`'s drop rule via `carried_pin_box`.
+/// proved by `a_maximized_pin_carried_to_the_display_beside_re_maximizes_and_translates_restore`).
+/// This test only pins `pin_restore_box`'s drop rule via `carried_pin_box`.
 /// XREF: `src/ui/preview_window/pin_geometry.rs::pin_restore_box`.
 #[test]
-fn a_maximized_pin_carried_to_another_display_comes_out_unmaximized() {
+fn a_maximized_pin_carried_to_another_display_drops_its_restore_box() {
     let desk = RecordedDisplays::desk_of(&[bounds(), right_of_bounds()], 96);
     let maximized = (0, 0, 920, 740);
     let put_aside = Some((200, 100, 600, 700));
@@ -2283,8 +2288,8 @@ fn a_maximized_pin_carried_to_another_display_comes_out_unmaximized() {
     assert_eq!(
         pin_restore_box(put_aside, maximized, carried),
         None,
-        "a window carried to another display has had its maximize taken from the button that \
-         arranged it, so what is left to restore is nothing at all"
+        "the carried box differs from the one the pin was maximized from, so the restore the \
+         maximize held is dropped"
     );
 }
 

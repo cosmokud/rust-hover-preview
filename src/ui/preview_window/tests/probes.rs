@@ -144,9 +144,10 @@ fn app_hover_probe() {
 ///
 /// WHY: a drag is a sequence of moves delivered to whatever window is under the pointer, so nothing
 /// less than a real move is one.
-/// GOTCHA: only `#[ignore]`d probes call this — it teleports the user's real pointer and leaves it
-/// where the probe finished. Plain tests step with `step_the_pin_drag_by`, which reads the cursor
-/// without moving it.
+/// GOTCHA: only two `#[ignore]`d probes call this — `pin_drawing_drag_probe` (through itself and
+/// its `drag_places_per_second` helper) and `pin_text_caret_lag_probe` — and it teleports the
+/// user's real pointer and leaves it where the probe finished. Plain tests step with
+/// `step_the_pin_drag_by`, which reads the cursor without moving it.
 pub(super) fn send_pointer_to(x: i32, y: i32) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,

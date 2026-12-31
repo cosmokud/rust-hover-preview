@@ -4,11 +4,14 @@
 //! machine/run (install checks, registry reads, per-file refusal marks). Parent re-exports
 //! [`Reader`] and [`readers_for`] as `crate::formats::routing::{Reader, readers_for}`.
 //!
-//! INVARIANT: `readers_for` must answer while `CONFIG` is already held (e.g.
-//! `src/ui/preview_window/engine_render.rs::request_engine_render` locks it around the call;
-//! `src/formats/routing/tests.rs::narrowing_a_chain_under_the_held_lock_answers_rather_than_deadlocks`).
+//! INVARIANT: `readers_for` must answer even if the caller already holds `CONFIG` (a re-lock on
+//! the non-reentrant mutex would deadlock), pinned by
+//! `src/formats/routing/tests.rs::narrowing_a_chain_under_the_held_lock_answers_rather_than_deadlocks`.
 //! Pass `&AppConfig` down and use `*_available_in`/`available_for`; never call an `available()`
-//! that re-locks `CONFIG`.
+//! that re-locks `CONFIG`. Production callers snapshot `AppConfig` under one short `CONFIG` lock
+//! and drop the guard before routing (`src/ui/preview_window/engine_render.rs::request_engine_render`;
+//! `src/ui/preview_window/pin_walk.rs::ask_the_planner` for `answer_pin_job`'s
+//! `pin_navigation::list_for` walk), so none holds it across this call today.
 
 use super::chain;
 use crate::config::config::{AppConfig, OfficeEngine, PreviewType};
@@ -30,10 +33,10 @@ use std::path::Path;
 /// Does not test whether a page/listing/picture is already cached: each `request_*` in
 /// `src/ui/preview_window/engine_render.rs` re-checks its `*_is_due` against the cache.
 ///
-/// `config` is passed in rather than locked here: callers already hold it
-/// (`request_engine_render`), and renderer paths/engine choices are configuration fields
-/// (`config.ffmpeg_path`, `config.f3d_path`, `office_engine`/`office_fallback`); see
-/// `src/engines/cli_office_render.rs::available_in`.
+/// `config` is passed in rather than locked here: renderer paths/engine choices are configuration
+/// fields (`config.ffmpeg_path`, `config.f3d_path`, `office_engine`/`office_fallback`), and the
+/// caller supplies a snapshot (`request_engine_render` clones `CONFIG` under one short lock and
+/// drops the guard before routing); see `src/engines/cli_office_render.rs::available_in`.
 pub fn readers_for(kind: PreviewType, path: &Path, config: &AppConfig) -> Vec<Reader> {
     chain(kind)
         .iter()
@@ -94,8 +97,9 @@ fn can_answer(reader: Reader, path: &Path, config: &AppConfig) -> bool {
         Reader::Calibre => calibre_render::available() && !calibre_render::refused(path),
         // Sole reader of `PreviewType::Models`; `refused` is always false (f3d 4.0.1 was
         // measured to open every listed extension; `src/formats/model_formats.rs::claims_content` filters).
-        // INVARIANT: `available_in(config)`, not `available()`: `available()` locks `CONFIG`,
-        // which `request_engine_render` already holds.
+        // INVARIANT: `available_in(config)`, not `available()`: `available()` locks `CONFIG`
+        // itself and would deadlock a caller that already holds it (the `readers_for` no-re-lock
+        // contract above).
         Reader::F3d => f3d_render::available_in(config) && !f3d_render::refused(path),
 
         // FFmpeg's `ffplay` when installed and not disabled (`RHP_DISABLE_FFMPEG`/`DISABLE_FFMPEG`;

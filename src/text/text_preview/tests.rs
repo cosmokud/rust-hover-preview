@@ -1754,7 +1754,7 @@ fn a_press_on_a_run_of_two_scripts_lands_on_the_character_it_is_over() {
     assert_eq!(
         position_in(&page.lines, at, middle),
         (0, 2),
-        "a press on the `N` is a press on the third character of the line"
+        "a press on the `K` is a press on the third character of the line"
     );
 
     // `caret_rect` at (0, 2) spans `K`'s own cell: left = `run.x + advances[0] + advances[1]`,

@@ -1641,7 +1641,8 @@ fn a_notch_aims_the_picture_and_leaves_it_where_it_is() {
     assert_eq!(
         pin_zoom_oversize_box(),
         None,
-        "and a picture the size of its window is not a picture a frame is owed to"
+        "and a picture drawn at 100x100 in a 400x300 window overhangs neither axis (100x100 <= \
+         400x300), so no frame is owed to it"
     );
 
     aim_pin_zoom(1.0);

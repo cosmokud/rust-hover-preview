@@ -821,9 +821,12 @@ fn the_readers_a_file_is_asked_of_are_its_chain_narrowed() {
 /// inside `readers_for` use `*_available_in(config)`/`refused_in`, never `available()`/
 /// `program()` which lock `CONFIG` again on the same thread (non-reentrant mutex); other
 /// readers' `available()` helpers read process caches, not `CONFIG`
-/// (`src/formats/routing/readers.rs::can_answer`). Callers hold the guard:
-/// `src/ui/preview_window/engine_render.rs::request_engine_render` (`kind_of` + `readers_for`
-/// under one lock). Worker thread + 10 s `recv_timeout` turns a deadlock into a failed test.
+/// (`src/formats/routing/readers.rs::can_answer`). Production callers now snapshot `CONFIG` and
+/// drop the guard before routing (`src/ui/preview_window/engine_render.rs::request_engine_render`
+/// clones it before `kind_of`/`readers_for`; `src/ui/preview_window/pin_walk.rs::ask_the_planner`
+/// snapshots it for `answer_pin_job`'s `pin_navigation::list_for` walk), so this test itself holds
+/// the guard as the defensive check of the no-re-lock invariant. Worker thread + 10 s
+/// `recv_timeout` turns a deadlock into a failed test.
 /// Same defect pinned for the engine chain in
 /// `src/formats/office_formats.rs::asking_for_an_engine_under_the_held_lock_answers_rather_than_deadlocks`.
 #[test]

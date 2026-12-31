@@ -5070,7 +5070,11 @@ mod tests {
             )),
             "a box over the film's own size is the picture whole, upscaled by the Shell"
         );
-        assert!(over.clamped, "which the trace's clamp field says");
+        assert!(
+            over.clamped,
+            "and the box reaches past the picture on both axes, so the crop is clamped to the \
+             picture's own edge"
+        );
         assert_eq!(
             over.destination,
             (0, 0, 3840, 2160),

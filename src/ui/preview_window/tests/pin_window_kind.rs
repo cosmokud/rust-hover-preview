@@ -158,7 +158,8 @@ fn a_hosted_film_leaves_nothing_for_a_drag_to_park() {
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
     assert!(
         !MediaType::Video.draws_in_a_window_of_its_own(path),
-        "a hosted film's picture is a child of the pin's own window, not a window of the desktop's"
+        "a hosted film's picture is drawn in a WS_POPUP top-level host of this app's owned by the \
+         pin's own window, so there is no window of the pin's own for a drag to park"
     );
 
     stand_mpv_in(Some(false));

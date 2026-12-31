@@ -3668,7 +3668,7 @@ fn a_hand_near_the_top_border_brings_a_sounds_window_buttons_up() {
     assert_eq!(
         pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.audio_window_buttons)),
         Some(true),
-        "a hand on a window button's own box is a hand asking for the two window buttons"
+        "a hand on a window button's own box is a hand asking for the four window buttons"
     );
     assert!(
         AUDIO_CARD_DIRTY.swap(false, Ordering::AcqRel),

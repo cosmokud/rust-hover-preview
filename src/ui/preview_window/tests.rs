@@ -679,11 +679,11 @@ fn a_window_of_the_suite_outlived_its_test(left_behind: &[SuiteWindow], previous
          window it can see, so the next test's smaller window loses to a dead test's. Put the window \
          away before the test that made it ends: \
          `preview_window::tests::put_away_a_window_of_the_suite(hwnd)`, which destroys the window \
-         and takes it out of the count this tripwire reads. Every window test after this one fails \
-         the same way and with the same name in it, because the window is still standing: the other \
-         failures of this run that read like this one are this one leak. If the window is meant to \
-         outlive the test rather than to be put away, say so here rather than leaving it unsaid: no \
-         window is allowed to outlive its test today.",
+         and takes it out of the count this tripwire reads. The caller destroys these leftovers \
+         before panicking, so later window tests will not trip on them: no failure after this one \
+         is this leak still standing. The test named above is still the one to fix. If the window \
+         is meant to outlive the test rather than to be put away, say so here rather than leaving \
+         it unsaid: no window is allowed to outlive its test today.",
         left_behind.len()
     )
 }

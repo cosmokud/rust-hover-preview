@@ -735,7 +735,7 @@ fn the_flyout_hangs_on_the_row_it_was_opened_from() {
     let first = menu_flyout_from_menu(&menu, 900, 300, 96, 0, &flyout_rows);
     assert_eq!(
         first.popup.panel.top, menu.bands[0].top,
-        "the Jump flyout hangs on the Jump row"
+        "the flyout hangs on the Shuffle row"
     );
     assert_ne!(
         first.popup.panel.top, menu.bands[1].top,

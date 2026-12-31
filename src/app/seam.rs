@@ -5192,9 +5192,8 @@ mod tests {
     /// Poll interval (ms) for fact/ring waits, used by both processes.
     const A_LOOK: Duration = Duration::from_millis(1);
 
-    /// Sample carried `PreviewMessage`s exercising each field shape.
-    /// GOTCHA: omits `PreviewMessage::PinWalkAgain` (`PIN_WALK_AGAIN`, carried by
-    /// `SeamMessage::of_preview`), so the round-trip test does not cover it.
+    /// Sample carried `PreviewMessage`s exercising each field shape, including the unit variant
+    /// `PreviewMessage::PinWalkAgain` (`PIN_WALK_AGAIN`, carried by `SeamMessage::of_preview`).
     fn carried_preview_messages() -> Vec<PreviewMessage> {
         let path = PathBuf::from("listing/film.mkv");
 
@@ -5227,6 +5226,7 @@ mod tests {
             PreviewMessage::PinPress { window: 4242 },
             PreviewMessage::PinNoPick { window: -4242 },
             PreviewMessage::PinChanged,
+            PreviewMessage::PinWalkAgain,
             PreviewMessage::TrayVolume { audio: true },
             PreviewMessage::TrayTextSize { percent: 175 },
             PreviewMessage::ConfigChanged,

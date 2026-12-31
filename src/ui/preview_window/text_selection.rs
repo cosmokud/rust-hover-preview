@@ -6,6 +6,10 @@
 //! text page has no `text_state` and never starts a selection. Presses and drags arrive from
 //! `src/ui/preview_window/window_proc.rs`; the selection is painted into the frame by
 //! `src/ui/preview_window/pointer.rs::repaint_text_preview`.
+//!
+//! Right-click menus for a text page are pinned-only and owned by `pin_menu`'s `Text` page
+//! (`src/ui/preview_window/pin_menu.rs::pin_right_click_page`); this module has no popup menu of
+//! its own.
 
 use super::*;
 
@@ -422,11 +426,6 @@ pub(super) fn has_text_document() -> bool {
         .unwrap_or(false)
 }
 
-/// Command IDs returned by `TrackPopupMenu` in `show_text_preview_menu` (`TPM_RETURNCMD`);
-/// private to that menu, not `WM_COMMAND` IDs.
-pub(super) const ID_TEXT_PREVIEW_SELECT_ALL: usize = 1;
-pub(super) const ID_TEXT_PREVIEW_COPY: usize = 2;
-
 /// Document lines kept above a found occurrence when the page scrolls to it, so the match lands
 /// below the top edge rather than on it. `show_found_in_text_preview` clamps it to
 /// `visible_lines - 1` for a short box; the resulting first line is capped at `max_first_line()`.
@@ -519,57 +518,4 @@ pub(super) unsafe fn show_found_in_text_preview(
     }
 
     true
-}
-
-/// Shows the text preview's context menu (`Select All`, `Copy`) at client point `(x, y)` and runs
-/// the chosen command.
-///
-/// CONTRACT: caller is `src/ui/preview_window/window_proc.rs` `WM_RBUTTONUP` when
-/// `TEXT_PREVIEW_HOLDING && !pinned()` (pinned pages use `pin_menu`'s `Text` page instead).
-/// `TPM_RETURNCMD | TPM_NONOTIFY` returns the command id directly (no message loop needed).
-/// `SetForegroundWindow(hwnd)` runs first: Win32 dismisses a popup menu on the first click outside
-/// unless its owner is foreground, and this preview never activates on its own.
-/// UNIT: `(x, y)` client coordinates (`message_point`), converted to screen for `TrackPopupMenu`.
-/// SAFETY: `hwnd` must be a live preview window handle for `ClientToScreen`/`TrackPopupMenu` and
-/// the commands it runs.
-pub(super) unsafe fn show_text_preview_menu(hwnd: HWND, x: i32, y: i32) {
-    let Ok(menu) = CreatePopupMenu() else {
-        return;
-    };
-
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        ID_TEXT_PREVIEW_SELECT_ALL,
-        w!("Select All"),
-    );
-    let _ = AppendMenuW(menu, MF_STRING, ID_TEXT_PREVIEW_COPY, w!("Copy"));
-
-    let mut point = POINT { x, y };
-    let _ = ClientToScreen(hwnd, &mut point);
-
-    // GOTCHA: `TrackPopupMenu` needs its owner in the foreground or the first click outside only
-    // dismisses the menu; the layered preview is `WS_EX_NOACTIVATE`, so foreground is asked for
-    // explicitly (no activation).
-    let _ = SetForegroundWindow(hwnd);
-
-    let command = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
-        point.x,
-        point.y,
-        0,
-        hwnd,
-        None,
-    );
-
-    let _ = DestroyMenu(menu);
-
-    match command.0 as usize {
-        ID_TEXT_PREVIEW_SELECT_ALL => select_all_text_preview(hwnd),
-        ID_TEXT_PREVIEW_COPY => {
-            copy_text_preview(hwnd);
-        }
-        _ => {}
-    }
 }

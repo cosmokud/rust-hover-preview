@@ -149,8 +149,10 @@ impl Drop for MediaKindPutBack {
 
 /// Guard for `TEXT_PREVIEW_HOLDING` (`src/app/seam.rs::TEXT_PREVIEW_HOLDING`), the process-wide
 /// `Fact<AtomicBool>` written by `src/ui/preview_window/pointer.rs::publish_pointer_hold` /
-/// `clear_pointer_hold`: tells a pinned text/archive page's `Text` menu from the window's
-/// (`pin_right_click_page`). `put(holding)` swaps it; `Drop` stores the old value.
+/// `clear_pointer_hold`: tells a pinned text/archive page's `Text` menu page from the window's
+/// (`pin_right_click_page`). Text right-click menus are pinned-only: production publishes the flag
+/// only from a pinned page's `text_state` (hover text previews are look-only and open no menu).
+/// `put(holding)` swaps it; `Drop` stores the old value.
 struct TextHoldingPutBack(bool);
 
 impl TextHoldingPutBack {
@@ -1471,9 +1473,11 @@ fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
     );
 }
 
-/// `pin_right_click_page(y)` (window client px) picks the menu page a right-click asks for:
-/// sound card -> `Chrome` on every row; film transport bar (`bar.wanted && y >= bar.top`) -> `None`;
-/// `y < pin.caption` -> `Chrome`; `TEXT_PREVIEW_HOLDING` -> `Text`; else `Body`.
+/// `pin_right_click_page(y)` (window client px) picks the menu page a pinned window's right-click
+/// asks for (text right-click menus are pinned-only: a hover text preview holds no `text_state`
+/// and opens none): sound card -> `Chrome` on every row; film transport bar
+/// (`bar.wanted && y >= bar.top`) -> `None`; `y < pin.caption` -> `Chrome`;
+/// `TEXT_PREVIEW_HOLDING` (pinned text/archive/Peazip page) -> `Text`; else `Body`.
 /// `Chrome`/`CaptionText`/`InfoPanel` keep settings rows; `Body`/`Text` do not.
 #[test]
 fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
@@ -1533,7 +1537,8 @@ fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
     );
 
     // Pinned text (`TEXT_PREVIEW_HOLDING`): title bar -> `Chrome`; text -> `Text` (four commands
-    // plus rule above the window rows).
+    // plus rule above the window rows). Pinned-only: hover text previews are look-only and open
+    // no right-click menu.
     let _page = TextHoldingPutBack::put(true);
     let mut page = PinnedPreview::for_test();
     page.caption = pinned_caption_height(96, Some(MediaType::Text));

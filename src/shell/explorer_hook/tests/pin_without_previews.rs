@@ -26,7 +26,7 @@ fn a_run_with_no_previews_still_resolves_a_file_and_still_keeps_a_pin() {
 
     assert!(
         !a_pin_may_stand(false),
-        "the hover gate off refuses the press and takes the pin down"
+        "the pin gate closed refuses the press and takes the pin down"
     );
     assert!(
         a_pin_may_stand(true),

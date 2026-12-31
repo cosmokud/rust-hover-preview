@@ -10,8 +10,9 @@ use windows::Win32::UI::Shell::DROPFILES;
 ///
 /// SAFETY: the caller owns the returned `HDROP` and must pass it to `DragFinish` exactly once (the
 /// `src/ui/preview_window/pin_drop.rs::take_drop` road does); the block is unlocked before return.
-/// GOTCHA: the returned `HDROP` is `base` (the `GlobalLock` pointer cast to a handle), not the
-/// `GlobalAlloc` handle `block`.
+/// CONTRACT: the returned `HDROP` is `block`, the `GlobalAlloc` handle (what a `WM_DROPFILES`
+/// window receives and what `DragQueryFileW`/`DragFinish` are handed), not `base`, the
+/// `GlobalLock` pointer: for `GMEM_MOVEABLE` the two are different addresses.
 unsafe fn a_file_list(names: &[&Path]) -> HDROP {
     // UTF-16 names, each NUL-terminated, then one more NUL ending the list.
     let mut units: Vec<u16> = Vec::new();
@@ -37,11 +38,11 @@ unsafe fn a_file_list(names: &[&Path]) -> HDROP {
     };
     std::ptr::write(base as *mut DROPFILES, files);
     std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, base.add(head), units.len() * 2);
+    // ORDER: `GlobalUnlock` takes the `GlobalAlloc` handle `block`, and so does the `HDROP`
+    // returned: `DragQueryFileW` and `DragFinish` are handed that handle, not `base`, the
+    // `GlobalLock` pointer (a different address for `GMEM_MOVEABLE`).
     let _ = GlobalUnlock(block);
-
-    // GOTCHA: returned as `base` (the `GlobalLock` pointer cast to `HDROP`), not the `GlobalAlloc`
-    // handle `block`; the block is already unlocked.
-    HDROP(base as *mut core::ffi::c_void)
+    HDROP(block.0)
 }
 
 /// A test-owned folder (recreated under the temp dir) with the entries a drop is judged by:

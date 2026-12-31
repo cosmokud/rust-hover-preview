@@ -1428,9 +1428,9 @@ fn the_colour_in(pixels: &[u8], width: u32, x: u32, y: u32) -> u32 {
 /// it; `answer_the_thumbnail_request` hands it back. User report: "a windows PE icon stretched like
 /// crazy depending on the pin mode aspect ratio".
 #[test]
-#[ignore = "reads the composed desk at the source's own box (a BitBlt, not a \
-            thumbnail): the window read must be opaque and on the screen — run \
-            with `cargo test -- --ignored`"]
+#[ignore = "the capture reads the player window through `surfaces::print_window_pixels` \
+            (PrintWindow via `pin_taskbar_mirror::capture_window_pixels`, not a thumbnail): the \
+            window read must be opaque and on the screen — run with `cargo test -- --ignored`"]
 fn a_pin_put_away_holds_the_picture_taken_while_its_windows_are_up() {
     let _room = the_room_to_itself();
 
@@ -1548,8 +1548,9 @@ fn a_pin_put_away_holds_the_picture_taken_while_its_windows_are_up() {
 /// own-window pin's Video route Mpv/Ffplay, so `mirror_source` falls back to the visible
 /// `PREVIEW_HWND` (the hidden stale player is skipped).
 #[test]
-#[ignore = "reads the composed desk at the source's own box (a BitBlt, not a \
-            thumbnail): the window read must be opaque and on the screen — run \
+#[ignore = "the capture reads the pin's own window through `surfaces::print_window_pixels` \
+            (PrintWindow via `pin_taskbar_mirror::capture_window_pixels`, retried until \
+            non-empty, not a thumbnail): the window read must be opaque and on the screen — run \
             with `cargo test -- --ignored`"]
 fn a_button_made_again_holds_no_picture_of_the_pin_the_button_before_belonged_to() {
     let _room = the_room_to_itself();
@@ -1675,9 +1676,9 @@ fn a_button_made_again_holds_no_picture_of_the_pin_the_button_before_belonged_to
 /// source window via `PrintWindow`, else the host, else in-memory media) and forces the app's own
 /// still; `pin_taskbar_mirror::answer_a_thumbnail_ask` hands it over.
 #[test]
-#[ignore = "reads the composed desk at the host's own box (a BitBlt, not a \
-            thumbnail): the host read must be opaque and on the screen — run \
-            with `cargo test -- --ignored`"]
+#[ignore = "the capture reads the host through `surfaces::print_window_pixels` \
+            (PrintWindow via `pin_taskbar_mirror::capture_window_pixels`, not a thumbnail): the \
+            host read must be opaque and on the screen — run with `cargo test -- --ignored`"]
 fn a_film_hosts_button_holds_a_picture_of_the_host_itself() {
     let _room = the_room_to_itself();
 
@@ -1740,8 +1741,10 @@ fn a_film_hosts_button_holds_a_picture_of_the_host_itself() {
 /// row still forces the app's still (`pin_film_host::keep_the_pins_picture_for_the_taskbar`) even
 /// though the host has been off screen since the bubble showed.
 #[test]
-#[ignore = "reads the composed desk at the host's own box (a BitBlt, not a \
-            thumbnail): the host read must be opaque and on the screen — run \
+#[ignore = "the collapse's capture reads the host through `surfaces::print_window_pixels` \
+            (PrintWindow via `pin_taskbar_mirror::capture_window_pixels`), and its wait probe \
+            reads the composed desktop through `surfaces::screen_pixels` (a BitBlt, via \
+            `what_the_desktop_shows_at`): the host read must be opaque and on the screen — run \
             with `cargo test -- --ignored`"]
 fn a_film_host_moved_from_the_bubble_into_the_taskbar_holds_the_picture_its_bubble_collapse_took() {
     let _room = the_room_to_itself();
@@ -2776,7 +2779,7 @@ fn an_update_brings_a_pin_put_away_into_the_taskbar_back_on_top() {
     // the window back in front of the listing.
     assert!(
         an_update_brings_a_put_away_pin_back(),
-        "with `Move To Top` on, an update is the pin coming forward — and a pin that is away has nothing
+        "with `Move to Top` on, an update is the pin coming forward — and a pin that is away has nothing
          to bring forward but itself"
     );
     // The pin's current file (the door gates on `pinned_path()`): an update's pick names an unread file, and
@@ -3289,8 +3292,10 @@ fn a_promoted_pair_asks_for_its_button_on_the_show_that_reads_it() {
     );
     assert!(
         pin_real_window::the_appwindow_shows().is_empty(),
-        "and no hide was bought for it: the show the pair is given as it arrives is the one the Shell \
-         reads the bit with, and a hide there is a hole where the film is: {:?}",
+        "and no hide was bought for it: the appwindow bit is written on the live window \
+         (`write_the_pin_window_appwindow` sets the style, has the window re-read it and syncs the \
+         Shell tab) rather than by hiding and re-showing the pair, which would unmap and flash the \
+         film: {:?}",
         pin_real_window::the_appwindow_shows()
     );
 

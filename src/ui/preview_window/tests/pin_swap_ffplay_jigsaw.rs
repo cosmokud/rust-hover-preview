@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 // real ffplay players and screenshots the desktop every tick, to see the tiled/scrambled
 // picture the fast case leaves where the two shapes disagree.
 //
+// GOTCHA: the fixture stands an overlay pin with no film host, so `swap_pinned_media` takes the
+// take-down + launch road and answers `PinSwap::Ready`; `PinSwap::Holding` is the hosted road's
+// answer (`pin_film_host::the_picture_stands_to_keep`) and this fixture does not reproduce it.
+//
 // Stderr log (`jigsaw ...`): `hold_out`, `VIDEO_PID`/`VIDEO_HWND`, and every visible top-level
 // window of player A (outgoing) and B (incoming) read off the desktop (`EnumWindows`), largest
 // first. Shots: `std::env::temp_dir()/jigsaw/jigsaw_<tag>.bmp` (`shoot`). `RHP_REPRO_JIGSAW`
@@ -236,6 +240,10 @@ fn wait_for_player_window(pid: u32, what: &str, deadline: Duration) -> bool {
 /// Env-gated portrait->landscape ffplay pick: real `swap_pinned_media`/`settle_pin_swap` ticks with
 /// desktop logs and screenshots under `std::env::temp_dir()/jigsaw/`; returns early without
 /// `RHP_REPRO_JIGSAW`.
+///
+/// GOTCHA: the pin is an overlay pin with no film host registered, so the pick answers
+/// `PinSwap::Ready` (the take-down + launch road); `PinSwap::Holding` needs a standing film host
+/// (`pin_film_host::the_picture_stands_to_keep`, `swap_pinned_media`).
 #[test]
 fn a_portrait_to_landscape_pick_on_ffplay() {
     let Some((portrait, landscape)) = jigsaw_files() else {
@@ -319,9 +327,10 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
     }
 
     // The pick: `swap_pinned_media` on the landscape file at `LANDSCAPE_BOX` (ffplay route stood
-    // in; no film host registered). Current `swap_pinned_media` returns `Holding` only when
+    // in; no film host registered). `swap_pinned_media` returns `Holding` only when
     // `pin_film_host::the_picture_stands_to_keep()` (a film host is standing); with none it takes
-    // the take-down + launch road and returns `Ready`, which this test records as a failure.
+    // the take-down + launch road and returns `Ready`, which is this overlay fixture's answer and
+    // is accepted as an install at once.
     if failure.is_none() {
         let (bx, by, br, bb) = LANDSCAPE_BOX;
         let mut media = create_loading_media((br - bx) as u32, (bb - by) as u32);
@@ -340,13 +349,16 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
         });
         let mut hold = None;
         abandon_pin_swap(&mut hold);
+        let mut installed = false;
         match swap {
             PinSwap::Holding(held) => {
                 hold = Some(held);
                 eprintln!("jigsaw: the pick is held for the landscape window");
             }
             PinSwap::Ready(_) => {
-                failure = Some("the pick installed at once with a cover standing".to_string());
+                // The unhosted overlay road: the pick installed at once (take-down + launch).
+                installed = true;
+                eprintln!("jigsaw: the pick installed at once, with no film host standing");
             }
             PinSwap::Refused { .. } => {
                 failure = Some("the pick refused the landscape film".to_string());
@@ -360,11 +372,11 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
         // Tick loop (50 ms, 8 s cap): `monitor_pass` on the published pid,
         // `ensure_pinned_sibling_box(LANDSCAPE_BOX)` once installed, `settle_pin_swap`, then log +
         // shot each pass; stops after 5 post-install ticks or on `Refused`. `load` stays `None`, so
-        // only the hold can settle.
+        // only a hold can settle; a pick already `Ready` runs the loop installed from the start
+        // (the settle returns `None`).
         let mut load = None;
         let settled = Instant::now();
         let mut shot = 0;
-        let mut installed = false;
         let mut after_install = 0;
         while settled.elapsed() < Duration::from_secs(8) {
             monitor_pass(VIDEO_PID.load(Ordering::SeqCst));
@@ -410,7 +422,7 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
         }
         log_switch("end", pid_a, hold.is_some());
         if failure.is_none() && !installed {
-            failure = Some("the hold never settled in 8 s".to_string());
+            failure = Some("the swap never installed in 8 s".to_string());
         }
         if let Some(held) = hold.take() {
             abandon_pin_swap(&mut Some(held));

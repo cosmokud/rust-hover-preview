@@ -138,8 +138,8 @@ mod tests {
 
         assert!(
             crate::formats::lists::LIBRE.claims(std::path::Path::new("logo.cdr"), &config),
-            "a CorelDRAW document is in this list as well as the design list: the engine \
-             draws the drawing where this app reads the picture it keeps"
+            "a CorelDRAW document is in this list only, not the design list: the engine \
+             draws the drawing"
         );
     }
 
