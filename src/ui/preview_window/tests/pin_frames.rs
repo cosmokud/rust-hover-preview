@@ -1,17 +1,9 @@
 use super::*;
 
-/// A band tall enough to be worth splitting is scaled by more than one thread, row for row where the
-/// single-threaded walk put them and nowhere else.
+/// A band tall enough for `resample_threads` to split across threads (floor 32 rows/thread) is scaled row-for-row, writing only the band's rows.
 ///
-/// Two things are asked of it that a band of a handful of rows cannot ask. The rows are split across
-/// threads at `resample_threads`' floor, so a band this tall is written by several walks at once; and
-/// the band is *not* the whole surface, so a walk that took its rows from the surface rather than from
-/// the band would read the frame's box a band's height out, which is a picture drawn at the wrong row
-/// of itself rather than an empty band (see `BandTarget::frame`).
-///
-/// The frame is its own size scaled one for one, so every row of the source is a row of the band and
-/// the answer is the source itself: a row of the destination is a value written down here and not an
-/// arithmetic result of the sampler's.
+/// CONTRACT: source and band are the same size with `exact == frame`, so 1:1 sampling reproduces each source row (`row * 4`) in surface rows `origin_y..origin_y + height`; rows outside the band stay untouched.
+/// GOTCHA: sampler rows and `BandTarget::frame` are band-local while the destination is offset by `BandTarget::origin_y`; feeding surface rows as frame rows shifts the picture by `origin_y` (wrong row, not an empty band).
 #[test]
 fn a_band_tall_enough_to_split_is_scaled_row_for_row_where_the_band_is() {
     let (width, height) = (4u32, 80u32);
@@ -37,7 +29,7 @@ fn a_band_tall_enough_to_split_is_scaled_row_for_row_where_the_band_is() {
         &media,
         (width, source_height),
         (width, band_height),
-        // Never reached: an opaque frame covers the box it lands in.
+        // Never reached: `opaque` takes SAMPLE_OPAQUE and ignores the backdrop.
         TransparentBackground::Black,
         true,
         BandTarget {
@@ -76,21 +68,17 @@ fn a_band_tall_enough_to_split_is_scaled_row_for_row_where_the_band_is() {
     }
 }
 
-/// A band the frame is not the size of is filled by the frame, sampled: it is what a pinned
-/// window draws while an edge of it is being dragged, and what it may never draw is the frame
-/// standing at its own size with nothing around it.
+/// `resample_into_band` samples through `BandTarget::exact` (sub-pixel place), not the whole-pixel `frame` box.
+///
+/// WHY: the sampler is the resize-drag/zoom road; a grid read off `frame` puts a picture drawn at a fractional place (`PinZoom::picture_place`) a fraction of a pixel off and makes zoom/pan step on the pixel grid.
 #[test]
 fn a_frame_drawn_at_a_size_of_its_own_is_sampled_through_the_place_it_really_lands_on() {
-    // A picture of two columns, black and white, drawn into a band four columns wide at a place of a
-    // quarter of a pixel: the band's columns are the blends the place asks for, and not the blends a box
-    // of whole pixels — which is where this picture begins — would give.
-    //
-    // Worked example, the picture's left edge a quarter of a pixel in from the band's left and the band
-    // twice the picture's own width: column *i* of the band samples the picture at `(i + 0.25) / 2 - 0.5`,
-    // which is 0.125, 0.625 and 1.125 for the three columns the picture's own pixels reach — a line whose
-    // grey goes 32, 159, 255 in 256ths — where the box alone would sample 0.25 and 0.75 and give 64 and
-    // 191. Measured through `render_pinned_preview_at`, that difference is the whole of what a picture in
-    // motion owes the wheel's own anchor (see `PinZoom::picture_place`).
+    // Picture: two columns, black then white, drawn 2x into a 4-column band with left edge at 0.25.
+    // Worked example: column i samples source at `(i + 0.25) / 2 - 0.5` -> 0.125 / 0.625 / 1.125 for
+    // columns 1..3 (column 0 clamps to source 0): grey 0, 32, 159, 255. The whole-pixel box alone
+    // samples 0.25 and 0.75 -> 64 and 191 on columns 1 and 2. End-to-end paint version:
+    // `a_picture_the_wheel_has_taken_past_its_window_is_drawn_where_the_zoom_says_it_is`
+    // (`PinZoom::picture_place`).
     let picture = [0u8, 0, 0, 255, 255, 255, 255, 255];
     let mut out = vec![0u8; 4 * 4];
 
@@ -148,7 +136,7 @@ fn a_frame_of_another_size_is_sampled_into_the_band_it_is_drawn_in() {
         out
     }
 
-    // A frame of one color, into a band twice its size: every pixel of the band is the media.
+    // Uniform-colour 2x2 frame into a 4x4 band: bilinear of a constant keeps the colour.
     let red = [0u8, 0, 255, 255].repeat(4);
     let scaled = band(
         &red,
@@ -167,8 +155,7 @@ fn a_frame_of_another_size_is_sampled_into_the_band_it_is_drawn_in() {
         "the whole band is the media"
     );
 
-    // Four pixels of four colors into a band of one: the sample is the middle of the square
-    // they make, which is a quarter of each of them.
+    // 2x2 frame of four colours into a 1x1 band: centre sample is the average (a quarter of each).
     let quarters = [
         0u8, 0, 0, 255, // black
         255, 0, 0, 255, // blue
@@ -186,16 +173,15 @@ fn a_frame_of_another_size_is_sampled_into_the_band_it_is_drawn_in() {
         [64, 64, 64, 255]
     );
 
-    // And a frame that is not opaque is composited where it lands: half a white pixel over
-    // black is the grey between them, and the band it lands in is opaque either way.
+    // Non-opaque frame over Black: half-alpha white blends to [128, 128, 128, 255] (opaque output).
     let half = [255u8, 255, 255, 128].repeat(4);
     assert_eq!(
         band(&half, (2, 2), (2, 2), TransparentBackground::Black, false),
         [128, 128, 128, 255].repeat(4)
     );
 
-    // What the backdrop is placed by is where a pixel is in the *band*: the squares of a
-    // checkerboard do not move with the picture being dragged over them.
+    // Sampler places checkerboard squares by band coordinates (`write_sampled_pixel`), not frame
+    // coordinates: square at (0, 0) differs from the one at (16, 0) and is unchanged by the call.
     let squares = band(
         &half,
         (2, 2),
@@ -213,13 +199,9 @@ fn a_frame_of_another_size_is_sampled_into_the_band_it_is_drawn_in() {
     );
 }
 
-/// And the same frame with every pixel of it opaque, which is the kind every photograph and every
-/// screenshot the wheel is tried on is: the frame fills the band's rows and nowhere else, and every
-/// pixel of it is opaque.
+/// `compose_media_into_band` with an opaque frame of another size fills only the band's rows and writes alpha 255 everywhere.
 ///
-/// The last is the part worth asking about: a layered window is composited from premultiplied
-/// coverage, so an opaque frame's alpha byte is 255 everywhere — and it comes from the frame itself
-/// rather than from the road that drew it (see `pixels_are_opaque`).
+/// CONTRACT: rows above `origin_y` stay `[0, 0, 0, 0]`; band rows are the media colour (within 4) with alpha 255 taken from the frame itself (`SAMPLE_OPAQUE` writes the raw sample), not from the backdrop road (`pixels_are_opaque`).
 #[test]
 fn an_opaque_frame_of_another_size_fills_the_band_it_is_drawn_in() {
     let (width, height, band_height, origin_y) = (8u32, 6u32, 4u32, 2u32);
@@ -233,7 +215,7 @@ fn an_opaque_frame_of_another_size_fills_the_band_it_is_drawn_in() {
         2,
         2,
         (width, band_height),
-        // Never reached: an opaque frame covers the box it lands in.
+        // Never reached: opaque frames take SAMPLE_OPAQUE and ignore the backdrop.
         TransparentBackground::Black,
         true,
         BandTarget {
@@ -269,23 +251,14 @@ fn an_opaque_frame_of_another_size_fills_the_band_it_is_drawn_in() {
     }
 }
 
-/// A picture drawn larger than the window it is in is the size it is *drawn* at, and not the size of
-/// the part of it the window has room for.
+/// A frame larger than the band is drawn at its own `frame`/`exact` size, not stretched into the band.
 ///
-/// That is the whole of what a zoom past the fit-to-screen cap is: the window stops and the picture
-/// goes on growing inside it, so what a repaint is handed is a frame larger than its band in one or
-/// both directions. A road that stretched the frame into the rows still on screen would be a picture
-/// squashed by however much of it had been carried off — and a picture that changes shape as the
-/// hand carries it is the one thing a zoom may never be.
-///
-/// It is the shape every photograph and every screenshot a zoom is tried on takes: an opaque frame
-/// drawn larger than the window it is in (see `compose_media_into_band`).
+/// WHY: past the fit-to-screen cap the window stops growing while the zoomed picture keeps growing, so a repaint gets a frame larger than its band in one or both axes; stretching it into on-screen rows would squash the picture by the panned-off amount, and zoom must not change the picture's shape (`compose_media_into_band`).
 #[test]
 fn a_frame_bigger_than_its_band_is_drawn_at_the_size_it_is_drawn_at() {
-    // Four rows, the last of them white and the rest black. Drawn eight times as tall as the band
-    // and centred on it, the band is shown the source's *middle* two rows, which are black; a frame
-    // stretched into the rows the band has room for would be shown the source's last row instead,
-    // which is white.
+    // Four source rows, only row 3 white. Drawn 32 px tall (8x the 4-row source, 4x the 8-row band)
+    // with top -12: band rows 0..7 sample source positions 1.06..1.94 -> rows 1 and 2, both black.
+    // Stretching the 4-row source into the band's 8 rows would show row 3 (white) at the bottom.
     let (source_width, source_height) = (2u32, 4u32);
     let mut media = Vec::new();
     for row in 0..source_height {
@@ -300,14 +273,14 @@ fn a_frame_bigger_than_its_band_is_drawn_at_the_size_it_is_drawn_at() {
     let out =
         unsafe { std::slice::from_raw_parts_mut(surface.bits(), (width * height * 4) as usize) };
 
-    // A band the whole of the surface, which is what a picture's band is: a pin whose chrome is
-    // drawn over its media is media the whole of its window down (see `pinned_band_rows`).
+    // Band == whole surface: overlay-chrome pins draw media the whole window down
+    // (`pinned_band_rows` returns `(0, height)` when `overlay`).
     compose_media_into_band(
         &media,
         source_width,
         source_height,
         (width, height),
-        // Never reached: an opaque frame covers the box it lands in.
+        // Never reached: opaque frames take SAMPLE_OPAQUE and ignore the backdrop.
         TransparentBackground::Black,
         true,
         BandTarget {
@@ -335,12 +308,9 @@ fn a_frame_bigger_than_its_band_is_drawn_at_the_size_it_is_drawn_at() {
     }
 }
 
-/// The two backdrops a pinned picture's band can be filled with, stood where a test wants them and put
-/// back when the guard is dropped — the house pattern for a setting a test has to move (see
-/// `PausePreviewSettings`).
+/// Guard standing both band backdrops (`image_background`, `zoom_background`) for a test and restoring them on drop; house guard pattern (`src/ui/preview_window/tests.rs::PausePreviewSettings`).
 ///
-/// Both are stood together because the test's whole claim is that the *right one of the two* is read: a
-/// test that moved one of them would pass with the branch missing entirely.
+/// WHY both together: `pinned_band_backdrop` must pick the zoom backdrop for an opaque zoomed picture and the kind's `preview_background` otherwise; moving only one would let the test pass with the branch missing.
 struct BandBackdrops {
     image: TransparentBackground,
     zoom: TransparentBackground,
@@ -369,15 +339,9 @@ impl Drop for BandBackdrops {
     }
 }
 
-/// A zoomed picture with no transparency in it draws its band over the tray's own backdrop for a zoom;
-/// a picture with a transparent pixel in it, and every picture that fills its window, over the backdrop
-/// its own kind asks for.
+/// `pinned_band_backdrop` uses the zoom backdrop (`zoom_background`, tray `Image -> Pin Mode -> Zoom Background`) only when the picture is zoomed AND opaque; any transparent pixel or unzoomed picture uses `preview_background(kind)` (tray `Background -> Image`, `Transparent` included), whatever the kind.
 ///
-/// A picture's transparency is the picture's own business whatever the wheel has done to it, so the
-/// `Background` half's setting — `Transparent` included — stands behind the transparent pixels and the
-/// band beside them alike; the band is the window's rather than the picture's only where there is no
-/// transparency for the picture's setting to answer (see `Image → Pin Mode → Zoom Background` in the
-/// tray and `pinned_band_backdrop`).
+/// CONTRACT: opaque + zoomed -> `zoom_background` (White here); transparent + zoomed -> kind backdrop (Checkerboard here); unzoomed -> kind backdrop; opaque + zoomed `Dds` -> zoom backdrop too.
 #[test]
 fn a_zoomed_pictures_band_is_the_zooms_backdrop_until_the_picture_has_transparency() {
     let _stood = BandBackdrops::stood_at(
@@ -407,22 +371,17 @@ fn a_zoomed_pictures_band_is_the_zooms_backdrop_until_the_picture_has_transparen
     );
 }
 
-/// A picture drawn at the size its own frame is — which is every picture a zoom has settled on — is a
-/// crop of that frame and nothing else: no stretch, no sample, and no walk over the rows the band has
-/// not got.
+/// `copy_frame_into_band` copies an opaque frame whose source size equals `BandTarget::frame`: a crop of the frame, no resample and no stretch.
 ///
-/// It is the road a deep zoom's pan takes, and what it is worth is what the other two cost: the
-/// stretch hands GDI the whole frame through a surface of this app's own, and the sampler asks a
-/// per-pixel question of a frame that has nothing to be sampled. A hundred-megabyte frame carried by a
-/// hand is a hundred megabytes copied per move of it under the one, and the band's own rows under this.
+/// WHY: the deep-zoom pan road. Rejected alternatives: GDI stretch copies the whole frame per move, and the sampler rescales a frame that needs no scaling; the 1:1 copy writes only the band's rows and columns.
 #[test]
 fn a_frame_drawn_at_its_own_size_is_a_crop_of_it() {
-    // A frame of sixteen rows drawn at its own size, standing in a band of eight: the band shows the
-    // frame's middle eight rows, which is where the picture's own middle is.
+    // Sixteen-row frame at its own size in an 8-row band, top -4: band rows 0..7 are frame rows
+    // 4..11 (the middle eight).
     let (width, height) = (4u32, 8u32);
     let mut out = vec![0u8; (width * height * 4) as usize];
 
-    // Every row of the frame is its own shade, so a crop that took the wrong rows says so.
+    // Each frame row has its own shade (`row * 16`), so a wrong-row crop fails.
     let mut media = Vec::new();
     for row in 0..16u32 {
         for _ in 0..width {
@@ -457,8 +416,8 @@ fn a_frame_drawn_at_its_own_size_is_a_crop_of_it() {
         );
     }
 
-    // A picture carried off the side fills only the columns of the band it still covers, and the ones
-    // it has left are the caller's — which is the backdrop a hand sees beside a picture it has carried.
+    // Carried 2 px past the left edge: band columns 0..2 get frame columns 2..4; band columns 2..4
+    // stay the caller's zeros (backdrop beside a panned picture).
     let mut out = vec![0u8; (width * height * 4) as usize];
     assert!(drawn(-2, &mut out), "a frame carried off the side is one");
     for row in 0..height as usize {
@@ -475,8 +434,8 @@ fn a_frame_drawn_at_its_own_size_is_a_crop_of_it() {
         );
     }
 
-    // And a frame that is not the size of the box it lands in is not this road's: it is one the band
-    // has to be filled *from*, and the sampler is the one that knows how.
+    // Source size != frame size: not the copy road (`false`) -> `compose_media_into_band` falls
+    // back to `resample_into_band`.
     let mut out = vec![0u8; (width * height * 4) as usize];
     assert!(
         !copy_frame_into_band(
@@ -495,8 +454,8 @@ fn a_frame_drawn_at_its_own_size_is_a_crop_of_it() {
         "a frame drawn at another size is a scale and not a copy"
     );
 
-    // And neither is a frame with an alpha channel, whatever size it is: what stands behind it is a
-    // per-pixel question and this is a copy.
+    // Non-opaque source (`opaque == false`) never copies, whatever its size: compositing needs the
+    // sampler's per-pixel blend.
     let mut out = vec![0u8; (width * height * 4) as usize];
     assert!(
         !copy_frame_into_band(
@@ -516,9 +475,7 @@ fn a_frame_drawn_at_its_own_size_is_a_crop_of_it() {
     );
 }
 
-/// A page that is laid out to its box — a document, a listing — is resized one dimension at
-/// a time: a wider window is a longer line, and there is no shape of the file's to keep
-/// because the box the text is poured into *is* the layout.
+/// `PinFrame::Free` (text/listing pages) resizes one edge at a time: a wider box is a longer line, not a shape to keep, because the layout box is the page.
 #[test]
 fn a_page_that_is_laid_out_to_its_box_is_resized_one_edge_at_a_time() {
     let window = (0, 0, 400, 300 + pinned_caption_height(96, None));
@@ -550,7 +507,7 @@ fn a_page_that_is_laid_out_to_its_box_is_resized_one_edge_at_a_time() {
     );
     assert_eq!(content, (0, 30, 600, 330));
 
-    // And its own floor holds: a page cannot be dragged to nothing.
+    // Floor holds: media height clamps to `PIN_MIN_MEDIA_PIXELS` (48 px at 96 dpi).
     let resized = resize_pinned_window(
         window,
         PinResize {
@@ -579,8 +536,7 @@ fn a_page_that_is_laid_out_to_its_box_is_resized_one_edge_at_a_time() {
     assert_eq!(content, (0, 30, 400, 30 + PIN_MIN_MEDIA_PIXELS as i32));
 }
 
-/// One pixel of a painted surface, by row and column: the windows these tests paint are of two
-/// sizes, so a pixel cannot be spelled out as an offset into a fixed stride.
+/// One pixel `[b, g, r, a]` of a top-down BGRA surface (`window.0` px stride); row/column indexing because painted test windows vary in size.
 fn surface_pixel(surface: &[u8], window: (u32, u32), row: usize, column: usize) -> &[u8] {
     let stride = window.0 as usize * 4;
     &surface[row * stride + column * 4..row * stride + column * 4 + 4]
@@ -594,8 +550,8 @@ fn a_picture_the_wheel_has_taken_past_its_window_is_drawn_where_the_zoom_says_it
 
     let content = (100, 80, 420, 320);
     let (window_width, window_height) = region_size(content);
-    // A quarter of a pixel of pan, so the place and the box differ by exactly the fraction this is about:
-    // the box begins at -123 and the place at -123.25.
+    // Pan 37.25 px: drawn width 640 centred in a 320 px window -> box starts at -160 + 37 = -123,
+    // exact place at -160 + 37.25 = -122.75 (a quarter pixel right of the box).
     let pan = 37.25;
     let (drawn_width, drawn_height) = ((window_width * 2) as u32, (window_height * 2) as u32);
 
@@ -641,9 +597,9 @@ fn a_picture_the_wheel_has_taken_past_its_window_is_drawn_where_the_zoom_says_it
             .collect::<Vec<u8>>()
     };
 
-    // The frame a zoom's own decode hands back for a box: the picture at the size of the box, with every
-    // column its own shade, so a crop taken from the wrong end of it says so. The box begins at -123, so
-    // column *x* of the window is the picture's own column `x + 123`.
+    // `at_the_box`: frame decoded at the box's own size (640x480), each source column a shade
+    // `(column % 250) + 1`. The box starts at -123, so window column x maps to source column
+    // x + 123 (copy road: source size == frame size).
     let mut at_the_box = Vec::with_capacity((drawn_width * drawn_height * 4) as usize);
     for _ in 0..drawn_height {
         for column in 0..drawn_width {
@@ -664,11 +620,9 @@ fn a_picture_the_wheel_has_taken_past_its_window_is_drawn_where_the_zoom_says_it
         );
     }
 
-    // And the same window from a frame that is not the size of the box, which the sampler takes: a picture
-    // of stripes, one column of each, so where the place falls between two of them is what every column of
-    // the window says. The place begins at -123.25, so column *x* samples the picture at `x + 122.75`: a
-    // quarter of the way onto the column after it, which is 191 of 255 on a window column whose two
-    // picture columns are black then white and 64 where they are white then black.
+    // Same window from a 1-row striped frame (640x1), not the box size: sampler road.
+    // Place starts at -122.75 (box -123), so window column x samples source at x + 122.75: a quarter
+    // pixel into the next column -> 191 when black then white, 64 when white then black.
     let stripes: Vec<u8> = (0..drawn_width)
         .flat_map(|column| [(column % 2) as u8 * 255, 0, 0, 255])
         .collect();
@@ -693,11 +647,10 @@ fn a_picture_the_wheel_has_taken_past_its_window_is_drawn_where_the_zoom_says_it
 
 #[test]
 fn what_a_kind_is_framed_by_follows_what_is_inside_it() {
-    // What is drawn is the file's own shape, so the box can only be a box of that shape:
-    // a picture, a page an engine rendered, and a video — whichever of the two players is
-    // the one drawing it. A video FFmpeg plays is framed like any other picture because its
-    // pixels are still the file's own shape, and a window of somebody else's can be asked
-    // for a different size and even begun again at one (see `relayout_pinned_media`).
+    // Shaped kinds: pictures, engine-rendered pages, and both video kinds (`Video` is a host the
+    // Shell stretches; `NativeVideo` is engine frames scaled into the band).
+    // GOTCHA: box changes on video only refit/resize the host or engine; they never restart a player
+    // (`relayout_pinned_media`).
     assert_eq!(
         pin_frame(Some(MediaType::StaticImage), false),
         PinFrame::Shaped
@@ -712,18 +665,15 @@ fn what_a_kind_is_framed_by_follows_what_is_inside_it() {
     );
     assert_eq!(pin_frame(Some(MediaType::Video), false), PinFrame::Shaped);
 
-    // A page of text is poured into whatever box it is given, at any shape — and a document in
-    // Full Mode is the same kind of thing: Chromium's viewer fits a PDF's pages to the box it
-    // stands in, so a PDF's edges move one at a time as well (see `pin_frame`).
+    // Free kinds: a text page is poured into any box, and a Full-Mode PDF is the same (Chromium's
+    // viewer fits pages to the box, so edges move one at a time) (`pin_frame`).
     assert_eq!(pin_frame(Some(MediaType::Pdf), true), PinFrame::Free);
     assert_eq!(pin_frame(Some(MediaType::Text), false), PinFrame::Free);
     assert_eq!(pin_frame(Some(MediaType::Archive), false), PinFrame::Free);
 
-    // **A PDF in Preview Mode is the one document that keeps its page's shape**: the pin draws
-    // the single raster page a hover shows, so a box of another shape would stretch the page —
-    // it is a picture like any other until Full Mode's viewer takes the band. Every other
-    // document kind's media is a raster page too whenever the viewer's `Pdf` kind is not what is
-    // in the slot, so its frame is shaped in both modes alike.
+    // Preview-Mode PDF is Shaped: the pin draws the single hover raster page, so another box shape
+    // would stretch it. `pin_frame` branches on `document_is_full` only for `Pdf`; Office, Libre,
+    // Calibre, Comic and all other kinds fall to `_ => Shaped` in both modes.
     assert_eq!(pin_frame(Some(MediaType::Pdf), false), PinFrame::Shaped);
     for kind in [
         MediaType::Office,
@@ -735,16 +685,17 @@ fn what_a_kind_is_framed_by_follows_what_is_inside_it() {
         assert_eq!(pin_frame(Some(kind), true), PinFrame::Shaped, "{kind:?}");
     }
 
-    // And one kind is framed by nothing: a sound's card is its own size, and a window around
-    // it would only be a window with room in it.
+    // Audio is `PinFrame::None`: a sound card is its own size, never resized or maximized.
     assert_eq!(pin_frame(Some(MediaType::Audio), true), PinFrame::None);
 }
 
 #[test]
 fn a_video_played_by_ffmpeg_carries_a_transport_bar_that_does_something() {
-    // Both kinds of video now carry a live bar, for opposite reasons — the engine answers
-    // every question it is asked, and FFmpeg's player answers the two that are keys posted to
-    // its window — so the button, the track and the bar underneath are all the pointer's.
+    // `pin_transport_live` = `!is_played_picture && pin_transport_kind`: true for `Video` (FFmpeg/mpv
+    // player: posted keys, seek restarts it) and `NativeVideo` (media engine asked pause/position),
+    // false for played pictures and non-bar kinds; feeds `BarShape::interactive`.
+    // `pin_transport_kind(Video)` must equal `pin_transport_live(Video)` so no bar draws a button it
+    // cannot honour.
     assert_eq!(
         pin_transport_kind(Some(MediaType::Video)),
         pin_transport_live(Some(MediaType::Video)),
@@ -767,10 +718,8 @@ fn a_maximized_box_is_the_display_by_the_medias_own_shape() {
         bottom: 1000,
     };
 
-    // Maximizing is Fit to Screen: the media is given the largest box of its own shape the
-    // room has, which is the room with a margin at two of its sides rather than the room
-    // itself — the letterbox a box of the display's shape would leave is the one thing a
-    // pinned window is never given.
+    // FitToScreen: largest box of the media's own shape inside the room, scaled up or down
+    // (`pinned_media_box` -> `scale_dimensions`); no letterbox box of the display's shape.
     assert_eq!(
         pinned_media_box((4000, 3000), room, PreviewScale::FitToScreen),
         (1000, 750)
@@ -780,17 +729,15 @@ fn a_maximized_box_is_the_display_by_the_medias_own_shape() {
         (750, 1000)
     );
 
-    // And one smaller than the display is scaled up to it rather than left at its own size
-    // in the middle of the screen: the button says "as large as this display can show it",
-    // and a box that refused to grow would be a button that did nothing on a small picture.
+    // Small media scales up to the room too: FitToScreen means "as large as the display shows it",
+    // not "own pixels".
     assert_eq!(
         pinned_media_box((400, 300), room, PreviewScale::FitToScreen),
         (1000, 750)
     );
 
-    // What a display change asks for is not the same question: a pin that still fits keeps
-    // the size the user chose for it, and only one that no longer fits is brought down to
-    // the room.
+    // `Percent(100)` (display-change carry, `pin_replaced_box`): keep own pixels when they fit, else
+    // fit down proportionally into the room.
     assert_eq!(
         pinned_media_box((400, 300), room, PreviewScale::Percent(100)),
         (400, 300)
@@ -810,60 +757,47 @@ fn a_box_is_centred_in_a_room_and_around_a_point() {
         bottom: 850,
     };
 
-    // A box smaller than the room is put in the middle of it, and what the two sides are left
-    // with differs by at most the odd pixel of an odd difference.
+    // Smaller box centres in the room; an odd difference leaves a 1 px bias to one side.
     assert_eq!(centred_box((400, 300), room), (400, 300, 800, 600));
     assert_eq!(centred_box((401, 301), room), (399, 299, 800, 600));
 
-    // And one the room cannot hold goes against the room's own top-left corner rather than half
-    // past it: there is no middle to be in when the box is bigger than the place it is put in.
+    // Oversized box pins to the room's top-left (`(room - size).max(0) / 2`); no middle exists.
     assert_eq!(centred_box((1200, 900), room), (100, 50, 1300, 950));
 
-    // A size centred on a point — where a swap puts another file's shape — is put around that
-    // point, wherever it is: a middle is not a place, so nothing here holds the box on a
-    // display.
+    // `centred_at` (swap shape): centre point kept, no clamping (callers clamp on display afterwards).
     assert_eq!(centred_at((400, 300), (600, 400)), (400, 250, 800, 550));
     assert_eq!(centred_at((401, 301), (600, 400)), (400, 250, 801, 551));
     assert_eq!(centred_at((400, 300), (-100, 40)), (-300, -110, 100, 190));
 }
 
-/// What a restore down owes after the hand has had a maximized window: the box the window had
-/// before it was maximized while nothing has moved it, and nothing at all the moment the hand
-/// has moved it — carried to another place or pulled to a size, a maximize the user has taken
-/// hold of is one there is nothing left to undo, so the caption draws a maximize again (see
-/// `pin_restore_box`).
+/// `pin_restore_box` keeps the pre-maximize box while `dragged_from == dragged_to`, and drops it (`None`) on any effective move/resize so the caption shows Maximize again.
 #[test]
 fn a_restore_puts_back_the_size_the_window_came_from() {
-    // The box the window had before the maximize button was pressed, and the box maximize put
-    // it in.
+    // Pre-maximize box and the box maximize produced.
     let before = (400, 300, 800, 600);
     let maximized = (100, 100, 1100, 850);
 
-    // Untouched since the maximize — a press the hand did not move is no drag — and the box
-    // the maximize put aside is the box a restore puts back.
+    // Untouched since maximize (`dragged_from == dragged_to`): restore puts `before` back.
     assert_eq!(
         pin_restore_box(Some(before), maximized, maximized),
         Some(before)
     );
 
-    // Carried somewhere: the maximize is given up rather than brought along, which is what puts
-    // a maximize back in the caption and makes the button maximize again.
+    // Moved: restore dropped (`None`) -> caption shows Maximize again.
     assert_eq!(
         pin_restore_box(Some(before), maximized, (150, 400, 1150, 1150)),
         None
     );
 
-    // Resized: the same answer, for the same reason — the size the maximize gave the window has
-    // been replaced by one the hand asked for. And a carry that follows either one has nothing
-    // left to carry, there being no restore any more.
+    // Resized: same drop, for the same reason; once `restore` is `None`, later movement stays `None`.
     let resized = (100, 100, 700, 550);
     assert_eq!(pin_restore_box(Some(before), maximized, resized), None);
     assert_eq!(pin_restore_box(None, resized, (300, 700, 900, 1150)), None);
 }
 
-/// A maximize and its restore are boxes chosen for the whole of the window, so each is the bound a
-/// swap fits the next file into, as a pulled edge is — the maximized ceiling is not left behind for
-/// the restore to keep, and the size from before the maximize is not kept for the next file.
+/// `toggle_pin_maximized` writes `pin.bound` = longest side of the box it chooses (maximize or restore), the ceiling later swaps are fitted into (`pin_swap_room`, `pin_update_box`), like a pulled edge.
+///
+/// CONTRACT: `PreviewMessage::PinBox` requested on both transitions; bound after maximize is the maximized longest side (an incoming 1280x720 fills it); after restore it is the restored box's longest side, not the maximized ceiling.
 #[test]
 fn a_maximize_and_its_restore_move_the_bound_with_the_box() {
     let _room = the_room_to_itself();
@@ -889,7 +823,7 @@ fn a_maximize_and_its_restore_move_the_bound_with_the_box() {
         "the maximized box is the ceiling a file picked in afterwards is fitted into"
     );
 
-    // And a file picked into the maximized pin fills that square: its longer side is the bound.
+    // 1280x720 into the maximized pin's swap room: FitToScreen fills the bound's square, longer side == bound.
     let (space, dpi) = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| (pin_swap_space(pin), pin.dpi)))
         .expect("a pin up");
@@ -925,8 +859,9 @@ fn a_maximize_and_its_restore_move_the_bound_with_the_box() {
 
 #[test]
 fn only_the_kinds_that_play_carry_a_transport_bar() {
-    // A video of either engine is the kind with a playhead to show. A sound is not: its card
-    // carries a bar of its own, drawn by the page that paints it.
+    // `pin_transport_kind`: Video and NativeVideo true (playhead to show); Audio, StaticImage and None
+    // false (a sound card carries its own bar, drawn by the audio page). Played pictures are true too
+    // (`is_played_picture`, not asserted here).
     assert!(pin_transport_kind(Some(MediaType::Video)));
     assert!(pin_transport_kind(Some(MediaType::NativeVideo)));
     assert!(!pin_transport_kind(Some(MediaType::Audio)));
@@ -934,7 +869,9 @@ fn only_the_kinds_that_play_carry_a_transport_bar() {
     assert!(!pin_transport_kind(None));
 }
 
-/// asking whether the player behind a pinned preview is still alive walks /// the media to reach it, so the media must not be held while the walk is made.
+/// `pin_media_is_alive` must copy `media_type` out and drop the `CURRENT_MEDIA` lock before asking `is_video_process_running` (which re-locks it); holding it deadlocks.
+///
+/// Test: a video with no player answers false from another thread within 5 s; `navigating == true` answers true immediately.
 #[test]
 fn asking_after_a_pinned_players_liveness_does_not_stall_on_the_media_it_asks_about() {
     let _room = the_room_to_itself();
@@ -958,9 +895,9 @@ fn asking_after_a_pinned_players_liveness_does_not_stall_on_the_media_it_asks_ab
     );
     assert!(!answer, "a video with no player behind it is not alive");
 
-    // And the same question asked of the same player while a next file is already in hand
-    // has the other answer: nothing is running because a swap was asked for, and a pin that
-    // is on its way to being shown something else is not a window onto nothing.
+    // `navigating == true` (a file is on its way, `a_file_is_on_its_way` in `event_loop.rs`)
+    // short-circuits `pin_media_is_alive` to true: a refused swap empties the media slot, and a pin
+    // heading to another file is not a window onto nothing.
     assert!(
         pin_media_is_alive(true),
         "a pin already being shown another file is not a pin that came apart"
@@ -971,12 +908,9 @@ fn asking_after_a_pinned_players_liveness_does_not_stall_on_the_media_it_asks_ab
     }
 }
 
-/// a pinned film the media engine took and then failed at, with the walk that steps /// over it already queued.
+/// A `NativeVideo` pin whose engine session failed is alive while a next file is already pending: it is stepped over, not closed.
 ///
-/// This is the case the liveness close was wrong about: the swap that reached the file
-/// emptied the media slot before it knew the engine would take it, so the player being gone
-/// is what this app asked for rather than a window onto nothing — and reading it the other
-/// way took the window down a tick before the queued walk could be taken up.
+/// WHY: the swap empties `CURRENT_MEDIA` before it knows whether the engine takes the incoming file; reading the gone player as `MediaGone` closed the pin a tick before the queued walk step could install (`pin_media_is_alive`).
 #[test]
 fn a_pinned_film_the_engine_failed_at_is_stepped_over_rather_than_closed() {
     let _room = the_room_to_itself();
@@ -994,9 +928,9 @@ fn a_pinned_film_the_engine_failed_at_is_stepped_over_rather_than_closed() {
     pin.path = PathBuf::from("C:\\folder\\broken.mp4");
     stand_pin(Some(pin));
 
-    // The loop's own flag, from the four slots that mean a next file is already pending. The
-    // walk is the one that matters here: the tick that finds the failure out queues it here,
-    // and `pin_command_request` asks whether the pin is still there on the very next tick.
+    // Mirrors `a_file_is_on_its_way` (`event_loop.rs`), the `navigating` argument to
+    // `pin_command_request` -> `pin_media_is_alive`; that OR also includes `pin_walk_wait` and
+    // `pin_swap_hold`, not modelled here. The queued walk is what the failing tick leaves behind.
     let walk: Option<PinStep> = Some(PinStep {
         at: PathBuf::from("C:\\folder\\next.mp4"),
         from: PathBuf::from("C:\\folder\\broken.mp4"),
@@ -1035,7 +969,7 @@ fn a_pinned_film_the_engine_failed_at_is_stepped_over_rather_than_closed() {
     }
 }
 
-/// a pin shown a document the browser has to *start* for.
+/// An engine page pin whose browser is still starting is alive: `webview_preview::is_behind` is true while the path is owed (`publish_want_for_test`), false once nothing is owed and no window shows (`clear_want_for_test`) -> `pin_media_is_alive` false.
 #[test]
 fn an_engine_coming_up_for_a_pinned_document_is_not_a_pin_that_came_apart() {
     let _room = the_room_to_itself();
@@ -1062,15 +996,14 @@ fn an_engine_coming_up_for_a_pinned_document_is_not_a_pin_that_came_apart() {
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The browser is coming up for this document: the engine owes it, and no window exists yet.
+    // Browser coming up: the want is published for this path, no engine window exists yet.
     webview_preview::publish_want_for_test(&path);
     assert!(
         pin_media_is_alive(false),
         "a browser that is coming up is the thing the pin is a window onto"
     );
 
-    // And a document nothing is owed for and nothing is showing is what it always was: the pin
-    // comes down.
+    // Nothing owed and nothing showing: the pin comes down.
     webview_preview::clear_want_for_test();
     assert!(
         !pin_media_is_alive(false),
@@ -1084,7 +1017,7 @@ fn an_engine_coming_up_for_a_pinned_document_is_not_a_pin_that_came_apart() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// a pin collapsed into its bubble whose player this app has parked, which /// is a player that is deliberately not running.
+/// A collapsed pin's parked player (`BubblePause::Player`) is not "come apart": `pin_media_is_alive` is true while `bubble_pause` is `Some` and also while `pin_is_collapsed()` alone; restoring the window (`collapsed = false`) makes a gone Video player answer false.
 #[test]
 fn a_player_the_bubble_parked_is_not_a_pin_that_came_apart() {
     let _room = the_room_to_itself();
@@ -1108,18 +1041,17 @@ fn a_player_the_bubble_parked_is_not_a_pin_that_came_apart() {
         "the player is parked rather than gone: the pin is a bubble standing for it"
     );
 
-    // And the park going is not what makes a pin come apart: a bubble is a picture this app holds
-    // rather than a hole somebody else's window stands in, so a player that has gone leaves the
-    // circle on the frame it has (see `a_film_behind_a_bubble_that_has_gone_leaves_the_bubble_standing`).
+    // Park cleared: still alive because `pin_is_collapsed()` alone short-circuits to true (the bubble
+    // shows an app-held frame, not a player window; see
+    // `a_film_behind_a_bubble_that_has_gone_leaves_the_bubble_standing`).
     update_pin_bubble_pause(None);
     assert!(
         pin_media_is_alive(false),
         "a video whose player is simply gone is still a picture in the circle, so the bubble stands"
     );
 
-    // What does come apart is the same film as a *window*: there the player's window is the
-    // picture, and a band with nothing in it is a window onto nothing — which is where a bubble
-    // that has been restored is read again.
+    // Restored window: the same Video kind now fails the kind arm (`is_video_process_running`
+    // false), because a window's band is a hole for the player's window.
     let mut up = take_pin_for_a_test().expect("the pin is up");
     up.collapsed = false;
     stand_pin(Some(up));
@@ -1134,15 +1066,9 @@ fn a_player_the_bubble_parked_is_not_a_pin_that_came_apart() {
     }
 }
 
-/// a film behind a bubble that has gone leaves the circle standing on the picture it has, /// rather
-/// than taking the whole pin down with it.
+/// A `NativeVideo` pin collapsed into its bubble stays alive with its player gone: `pin_is_collapsed()` exempts it from the kind arm; restored (`collapsed = false`), the same missing player answers false.
 ///
-/// **This is the walk behind a bubble.** A step's file whose player never came up — one the
-/// engine refused, one a swap for another film ended on its way — leaves the pin's own player
-/// gone with nothing in hand to replace it, and a liveness read that took the pin down over it
-/// closed a bubble for a press that was only asking for the next file (see `pin_media_is_alive`).
-/// The exemption is the bubble's and not the pin's: the same film behind a window is a window
-/// onto nothing, which is the answer it always had.
+/// WHY: a walk step onto a file whose player never came up (engine refused, swap killed the old player) leaves no player and nothing yet installed; a liveness read that closed the pin over it killed the bubble for a press that only asked for the next file (`pin_media_is_alive`). The exemption is the bubble's, not the pin's.
 #[test]
 fn a_film_behind_a_bubble_that_has_gone_leaves_the_bubble_standing() {
     let _room = the_room_to_itself();
@@ -1168,8 +1094,8 @@ fn a_film_behind_a_bubble_that_has_gone_leaves_the_bubble_standing() {
          the file it was showing"
     );
 
-    // And the same pin put back up is a window onto that film again, which is where it does come
-    // apart: what was forgiven behind the bubble is the band nobody could see.
+    // Un-collapsed: the same film is a window onto nothing again; the exemption only covered the
+    // hidden band behind the bubble.
     let mut up = take_pin_for_a_test().expect("the pin is up");
     up.collapsed = false;
     stand_pin(Some(up));
@@ -1185,14 +1111,9 @@ fn a_film_behind_a_bubble_that_has_gone_leaves_the_bubble_standing() {
     }
 }
 
-/// a swap that takes the standing film down leaves a bubble the film it is showing: the media /// is
-/// the picture inside the circle, and taking it away takes the bubble's face with it.
+/// `take_the_pinned_media_down_for_a_swap` leaves `CURRENT_MEDIA` alone while the pin is collapsed (the bubble draws its face from that very media); on a windowed pin it clears the slot (`take_down_pinned_media`).
 ///
-/// **A step that cannot be shown is what this is for.** A player that would not start, an engine
-/// that refused the file, a load that never arrives: a windowed pin owes the incoming file its band
-/// and the outgoing frame is not the picture any more, but a bubble has no band — what is on the
-/// screen is a frame out of this very media — so it keeps the film the press was made over until
-/// another one is really installed (see `take_the_pinned_media_down_for_a_swap`).
+/// WHY: a bubble has no band to fill with the incoming file; wiping the media on a step that cannot be shown would replace the film's face with the theme face until another is installed.
 #[test]
 fn a_bubble_keeps_the_film_it_is_showing_when_a_swap_takes_the_standing_one_down() {
     let _room = the_room_to_itself();
@@ -1210,8 +1131,8 @@ fn a_bubble_keeps_the_film_it_is_showing_when_a_swap_takes_the_standing_one_down
     pin.collapsed = true;
     stand_pin(Some(pin));
 
-    // The two files the step is between, which is what a take-down is now asked with: a windowed pin
-    // keeps its document's browser only where both are pages (see `take_down_pinned_media`).
+    // The step's source/target paths: `take_down_pinned_media` keeps the PDF viewer open only in
+    // Full Mode and only when both resolve as PDFs (`viewer_pdf_for`).
     let (showing, coming) = (PathBuf::from("a.png"), PathBuf::from("b.png"));
 
     take_the_pinned_media_down_for_a_swap(&showing, &coming);
@@ -1224,8 +1145,8 @@ fn a_bubble_keeps_the_film_it_is_showing_when_a_swap_takes_the_standing_one_down
          that has not happened yet"
     );
 
-    // And the same take-down on a windowed pin is what it always was: the band the film was in
-    // belongs to the file replacing it.
+    // Windowed pin: the take-down runs and `CURRENT_MEDIA` becomes `None` (the band belongs to the
+    // incoming player's window).
     let mut up = take_pin_for_a_test().expect("the pin is up");
     up.collapsed = false;
     stand_pin(Some(up));
@@ -1246,7 +1167,7 @@ fn a_bubble_keeps_the_film_it_is_showing_when_a_swap_takes_the_standing_one_down
     }
 }
 
-/// a pinned window playing a sound, whose player plays the pass it was /// given and stops at the end of it.
+/// An `Audio` pin is always alive in `pin_media_is_alive` (the card is app-drawn text; the player is between passes), so a looping sound is not closed at the end of each pass.
 #[test]
 fn a_pinned_sound_is_not_a_pin_that_came_apart_between_passes() {
     let _room = the_room_to_itself();
@@ -1315,10 +1236,7 @@ fn every_film_has_a_band_the_pin_wins_the_point_of() {
     }
 }
 
-/// **A page the pin carries is a picture and a page that runs is a program**: the band of the first is
-/// the pin's point to win — the press on it carries the window, the picture itself being the Shell's
-/// thumbnail of the page — and the band of the second is a hole, because a page whose links, selection and
-/// wheel the pin had claimed the pixels of is a page nobody could use.
+/// `a_pages_band_is_hit_testable` = `media.is_engine() && !runs`: a pin-carried engine page (`EngineSvg`/`EngineFont`, not running) gets the alpha-1 band claim (press is the pin's; picture is the Shell thumbnail), a running page keeps alpha 0 so links/selection/wheel reach it.
 #[test]
 fn a_pages_band_is_the_pins_point_to_win_unless_the_page_runs() {
     for kind in [MediaType::EngineSvg, MediaType::EngineFont] {
@@ -1345,15 +1263,9 @@ fn a_pages_band_is_the_pins_point_to_win_unless_the_page_runs() {
     }
 }
 
-/// A band the pin wins the point of is one part in 255, over the band and nowhere else, and that
-/// part is a change no eye can see.
+/// `fill_band_hit_testable` writes `[1, 1, 1, 1]` over rows `origin_y..origin_y + height` and nowhere else; `blend_pixel_over` of that pixel over any backdrop 0..=255 shifts each channel by at most 1 (rounds down by 1 from backdrop 129 up).
 ///
-/// Both halves are the point. The coverage is the whole of what such a band is given, so a fill
-/// that reached one row past it would claim a pixel that is not the pin's — which is the click this
-/// may not steal — and a fill of nothing would claim none at all. And what one part in 255 is worth
-/// on screen is the app's own compositing of a premultiplied pixel over an opaque backdrop, at
-/// every backdrop a film can have behind it: at most one step of 255, and that one step only at the
-/// darkest end.
+/// CONTRACT: rows outside the band stay caller's zeros; alpha 1/255 is visible at most one step of 255 and still hit-tests as the pin's.
 #[test]
 fn a_band_the_pin_wins_is_one_part_in_255_and_only_over_the_band() {
     let (width, height) = (8u32, 8u32);
@@ -1390,9 +1302,7 @@ fn a_band_the_pin_wins_is_one_part_in_255_and_only_over_the_band() {
     }
 }
 
-/// A double-click puts a pinned window in the middle of the screen it stands on, and the size it
-/// had is the size it keeps: what is moved is the window's own box, bands and all, and for a window
-/// fitted to the screen that box is already the middle of it (see `centred_pin_box`).
+/// `centred_pin_box` moves a pin to the middle of its display room without changing size: it centres the full window box (bands included) then maps back to the media box through `content_box_of`; an overlay pin's window equals its media, so a screen-fitted one is already centred.
 #[test]
 fn a_double_click_puts_a_pin_in_the_middle_of_its_screen() {
     let room = ScreenBounds {
@@ -1402,10 +1312,8 @@ fn a_double_click_puts_a_pin_in_the_middle_of_its_screen() {
         bottom: 1040,
     };
 
-    // A kind whose chrome is drawn over its media is one box, so a fit to the screen — the whole
-    // of the room's height, which is what a fit leaves a picture — is put back exactly where it
-    // was: the middle of the room is the place it already stands in, so no gap is opened above it
-    // and none below.
+    // Overlay pin (window == media): a box already the room's full height and centred is returned
+    // unchanged -> no vertical gap opened.
     let fitted = (135, 0, 1785, 1040);
     assert_eq!(
         centred_pin_box(fitted, 96, false, true, 0, 0, room),
@@ -1414,17 +1322,15 @@ fn a_double_click_puts_a_pin_in_the_middle_of_its_screen() {
          below"
     );
 
-    // A window smaller than the room is moved to the middle of it, size and all: a 400 by 300 box
-    // in the corner comes out 760 across and 370 down.
+    // 400x300 at (0, 0) in 1920x1040 -> left (1920-400)/2 = 760, top (1040-300)/2 = 370.
     assert_eq!(
         centred_pin_box((0, 0, 400, 300), 96, false, true, 0, 0, room),
         (760, 370, 1160, 670),
         "a window smaller than the screen was not put in the middle of it"
     );
 
-    // A kind whose chrome is in bands is centred as the window, bands and all: the media box that
-    // comes out of it is the one that leaves the window's own box in the middle, which is why the
-    // media of such a pin is not simply the middle of the room.
+    // Banded pin (transport bar on): the window (400 x 300+bands) is centred in the room, so the
+    // media box below the caption comes out offset; `pinned_window_box_of` reconstructs it.
     let bands = 30 + pinned_transport_height(96, true);
     let banded_window = (0, 0, 400, 300 + bands);
     let banded = centred_pin_box(banded_window, 96, true, false, 30, 0, room);
@@ -1442,12 +1348,9 @@ fn a_double_click_puts_a_pin_in_the_middle_of_its_screen() {
     );
 }
 
-/// The backdrop a zoomed picture is drawn over fills the band *less* the box the picture lands on, and
-/// nothing else: the pixels the picture covers are written by the compose that follows, and on a band of
-/// a display's own size filling them first was 2.0 ms of the 6.94 ms a 144 Hz frame has.
+/// `fill_band_backdrop` fills only the band outside `frame` (rows above/below, columns left/right), leaving the picture box untouched for the compose that follows (`compose_media_into_band`).
 ///
-/// The band is a surface of the window's own size, as the paint's is, and what is not filled is a
-/// sentinel: the answer this asks for is exactly which pixels the fill touched.
+/// WHY: the picture's pixels are overwritten next; filling them first cost 2.0 ms of a 144 Hz frame's 6.94 ms on a 3440x1440 band. Sentinel `[7, 7, 7, 7]` proves exactly which pixels were touched.
 #[test]
 fn a_backdrops_fill_leaves_the_box_the_picture_lands_on_alone() {
     let (width, height) = (24u32, 8u32);
@@ -1460,7 +1363,7 @@ fn a_backdrops_fill_leaves_the_box_the_picture_lands_on_alone() {
         *pixel = sentinel;
     }
 
-    // A picture landing on the middle of the band: rows 2 to 5, columns 8 to 15.
+    // Picture box rows 2..5, columns 8..15 of the 24x8 band (`frame` is left, top, width, height).
     fill_band_backdrop(
         out,
         width,
@@ -1507,9 +1410,7 @@ fn a_backdrops_fill_leaves_the_box_the_picture_lands_on_alone() {
     );
 }
 
-/// A fill of a transparent backdrop writes nothing at all: the band a picture with transparency in it
-/// leaves behind is the window's own emptiness, which is what shows the desktop through a layered window
-/// and what the caller's surface already holds (see `fill_band_backdrop`).
+/// `fill_band_backdrop` with `Transparent` leaves pixels of any coverage untouched (the caller's surface is already the see-through band); alpha-0 pixels get the `[1, 1, 1, 1]` hit-test claim (`claim_the_holes`).
 #[test]
 fn a_transparent_backdrop_is_left_as_the_band_already_was() {
     let (width, height) = (8u32, 4u32);
@@ -1522,7 +1423,8 @@ fn a_transparent_backdrop_is_left_as_the_band_already_was() {
         *pixel = sentinel;
     }
 
-    // A picture landing on the middle of the band, the same box the test above fills around.
+    // Centred picture box in the 8x4 band (columns 2..4, rows 1..2); sentinel alpha 7 is non-empty,
+    // so Transparent must not touch it.
     fill_band_backdrop(
         out,
         width,
@@ -1541,10 +1443,7 @@ fn a_transparent_backdrop_is_left_as_the_band_already_was() {
     );
 }
 
-/// A checkerboard backdrop keeps the squares it had wherever the picture leaves it: the colour of a pixel
-/// is a question about the pixel's own column of the *band*, and the strip beside a picture is filled in
-/// two runs — one before the picture and one after it — so a run that counted its own columns would
-/// start the second strip's squares again from its own edge.
+/// Checkerboard squares are indexed by the pixel's band column (`fill_backdrop_span` -> `first_column + column`), not by its offset in the filled run: the strip after a picture continues the band's squares instead of restarting them at its edge.
 #[test]
 fn a_checkerboard_backdrop_keeps_its_squares_wherever_the_picture_leaves_it() {
     let (width, height) = (48u32, 4u32);
@@ -1553,8 +1452,8 @@ fn a_checkerboard_backdrop_keeps_its_squares_wherever_the_picture_leaves_it() {
         unsafe { std::slice::from_raw_parts_mut(surface.bits(), (width * height * 4) as usize) };
     out.fill(0);
 
-    // A picture across the band's first sixteen columns, so the strip that is filled starts at column 16
-    // — which is the second square of a checkerboard sixteen pixels across.
+    // Picture covers the band's first 16 columns; the filled strip starts at column 16 (square 1 of
+    // 16 px squares).
     fill_band_backdrop(
         out,
         width,
@@ -1569,8 +1468,8 @@ fn a_checkerboard_backdrop_keeps_its_squares_wherever_the_picture_leaves_it() {
         [out[start], out[start + 1], out[start + 2], out[start + 3]]
     };
 
-    // A square is sixteen pixels, and the colours are the pair `checkerboard_color` names: the squares of
-    // the band's own first row start dark and the next one along is light.
+    // 16 px squares, `checkerboard_color`: (x/16 + y/16) even -> light 224, odd -> dark 144. Row 0 has
+    // light at columns 0..15, dark at 16..31, light at 32..47.
     assert_eq!(
         at(16, 0),
         [144, 144, 144, 255],
@@ -1593,28 +1492,20 @@ fn a_checkerboard_backdrop_keeps_its_squares_wherever_the_picture_leaves_it() {
     );
 }
 
-/// **A page too narrow for all of its caption is still the whole of a window.**
+/// A narrow banded page (`overlay == false`, `hides_chrome == false`) still owns its caption rows: `render_pinned_preview_at` paints the `[1, 1, 1, 1]` hit-test claim on `chrome_rows_are_hit_testable` rows while the media fills only `pinned_band_rows`, and the strips still get their `CHROME_SURFACE` caption.
 ///
-/// A caption is drawn for any width a window has — a narrow one has given up its name and then the
-/// buttons it had no room for, one at a time from the left, and a bare bar is the last of it (see
-/// `caption_fits` and `button_boxes`). So the rows it takes are rows the window still has, and the page
-/// owes nothing under them. A picture draws its chrome *over* its media, so the media is under those rows
-/// and owes nothing; a page is drawn *between* its chrome, so a paint that stops at the band would leave
-/// them as the surface was emptied — a hole across the top of the window, with the desktop showing
-/// through the pin and a press falling through it, since a layered window is hit-tested by the shape of
-/// its pixels. What stands in them is the pin's own claim, with the caption painted once for the strips
-/// beside it (see `chrome_rows_are_hit_testable` and `CHROME_SURFACE`).
+/// WHY: a caption is drawn at any width > 0 (`caption_fits`; narrow drops name, pill, then buttons from the left via `button_boxes`). Without the claim, rows the surface left empty are a hole across the top of a layered window and presses fall through to the desktop. Overlay pictures instead draw media across the caption rows (band == window).
 #[test]
 fn a_page_too_narrow_for_all_of_its_caption_is_still_a_whole_window() {
     let _room = the_room_to_itself();
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let previous_pin = take_pin_for_a_test();
 
-    // A page on a band of its own colour, so every row of the window says where it came from.
+    // Uniform page colour so every painted row reports whether it is the claim or the page.
     let page = [200u8, 200, 200, 255];
 
-    // A box the hand has narrowed a page to: there is room in it for close and the buttons beside it,
-    // and not for the walk.
+    // 120 px wide -> `button_boxes` keeps fewer than all caption buttons (Close/Maximize only; the
+    // walk buttons are dropped).
     let content = (100, 80, 220, 300);
     let mut pin = overlay_pin(content, PinChrome::always());
     pin.dpi = 96;
@@ -1660,8 +1551,8 @@ fn a_page_too_narrow_for_all_of_its_caption_is_still_a_whole_window() {
         "while the media's own rows under the bar are the page's, not the bar's"
     );
 
-    // And the caption itself was painted, for the strip that carries it: a band a page owes no rows of
-    // is a band the strips still draw, whatever it has had to give up.
+    // Caption strip surface was painted at window width x caption height even though the pin's
+    // bitmap holds only the claim there (strips draw from `CHROME_SURFACE`).
     CHROME_SURFACE.with(|cell| {
         assert_eq!(
             cell.borrow()
@@ -1672,10 +1563,8 @@ fn a_page_too_narrow_for_all_of_its_caption_is_still_a_whole_window() {
         );
     });
 
-    // And a picture of the same narrowness owes none of it: its chrome is drawn over the media, so
-    // the rows the caption's band would have taken are the picture's own — the bar is painted for the
-    // strips and never into the bitmap, which is what keeps a picture's chrome a band over its media
-    // rather than a band taken from it.
+    // Same page as an overlay StaticImage: band == window, so the picture's own pixels occupy rows
+    // 0..caption too; the caption strip is painted only into `CHROME_SURFACE`, never the bitmap.
     with_pin(|pin| {
         pin.frame = PinFrame::Shaped;
         pin.overlay = true;
@@ -1701,33 +1590,27 @@ fn a_page_too_narrow_for_all_of_its_caption_is_still_a_whole_window() {
     }
 }
 
-/// The size of the pin standing now, as the window and the paint are given it.
+/// `PinnedPreview::window_size` of the standing pin (panics if none): `(width, height)` in physical px, media box plus any chrome bands and playlist.
 fn the_pins_window_size() -> (i32, i32) {
     pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.window_size()))
         .expect("a pin up")
 }
 
-/// The surface the paint of the pin standing now was written into.
+/// Copy of the layered surface `render_pinned_preview_at` painted (`ensure_layered_surface` bits, BGRA top-down, `width * height * 4` bytes).
 fn the_painted_surface(hwnd: HWND, width: i32, height: i32) -> Vec<u8> {
     let bits = ensure_layered_surface(hwnd.0 as isize, width as u32, height as u32)
         .expect("the surface the paint wrote");
     unsafe { std::slice::from_raw_parts(bits, width as usize * height as usize * 4) }.to_vec()
 }
 
-/// A resize paints its picture into a surface with a row of slack in it, and stands the window a row
-/// higher for every row it pushes the picture down into it (see `the_slack_a_resize_paints_with`).
+/// Resize paints alternate the picture between surface row 0 and 1 (one row of slack) and move the window up by the same row (`the_slack_a_resize_paints_with`): the picture lands on the pin's box (y, y + height) on every paint while the window changes y by 1 px per paint.
 ///
-/// The two halves of that are the whole of it, and both are asserted here: the picture lands on the
-/// box the pointer asked for on **every** paint of the drag, and the window itself changes place on
-/// every one of them. The first is what keeps the drag smooth — a step that moved the window and took
-/// the picture with it is a picture a pixel off, or shivering, for as long as the drag gives the window
-/// less than it had. The second is what keeps the ghost away: a window whose only change is a size
-/// leaves the strip it gives up standing, and a window that moves has the desk under the place it has
-/// left drawn again.
+/// WHY: a window that only changes size leaves a frozen strip on the desktop (shrink ghost); moving one pixel makes the desktop redraw it. Rejected: moving the window without slack (picture visibly a pixel off and shivers). Non-resize paint asks `(0, 0)`.
 #[test]
 fn a_resize_paints_a_row_of_slack_so_the_window_moves_and_the_picture_does_not() {
-    // A box 800 by 600 standing at 100,100. What the window is asked for, paint after paint.
+    // Window standing at (x, y) = (100, 100), 600 px tall; `the_slack_a_resize_paints_with` is
+    // called once per paint of the drag.
     let (x, y, height) = (100, 100, 600);
 
     let mut places = Vec::new();
@@ -1741,8 +1624,7 @@ fn a_resize_paints_a_row_of_slack_so_the_window_moves_and_the_picture_does_not()
 
         let place = (x, y - padding);
         places.push(place);
-        // The picture's own top and bottom on the screen: the window's place plus where it stands in
-        // the surface, which is the row the paint gave it.
+        // Picture's on-screen top/bottom = window place + the padding row the paint put the picture down by.
         landed.push((place.1 + padding, place.1 + padding + height));
     }
 
@@ -1765,8 +1647,8 @@ fn a_resize_paints_a_row_of_slack_so_the_window_moves_and_the_picture_does_not()
         );
     }
 
-    // And a paint that is not a resize has no slack in it at all: the window stands on its own box,
-    // where the pin says it does.
+    // Non-resize paint has no slack and resets the stored row to 0 (asserted twice: with the
+    // message and bare).
     assert_eq!(
         paint::the_slack_a_resize_paints_with(false),
         (0, 0),
@@ -1775,11 +1657,9 @@ fn a_resize_paints_a_row_of_slack_so_the_window_moves_and_the_picture_does_not()
     assert_eq!(paint::the_slack_a_resize_paints_with(false), (0, 0));
 }
 
-/// The children the pin's window carries are placed in its client coordinates and so ride every move
-/// of it — including the row a resize moves it up by. The row the last paint chose is what they are
-/// put back down by, and it answers only while a resize is the drag in flight, so a release that
-/// never repaints cannot leave a row standing over a window that has stopped moving (see
-/// `the_row_a_resize_paints_the_picture_down`).
+/// `the_row_a_resize_paints_the_picture_down` returns the padding row the last resize paint chose (`place_the_chrome_strips` adds it to child client y so strips ride the window's upward move with the picture), and returns 0 unless a `PinDragAction::Resize` drag is in flight.
+///
+/// CONTRACT: no drag -> 0 even after a resize paint; during a resize drag it matches `the_slack_a_resize_paints_with(true).0`; `dragging = None` -> 0 (a release that never repaints cannot leave children shifted).
 #[test]
 fn the_children_are_put_back_down_by_the_row_a_resize_paints_the_picture_down() {
     let _room = the_room_to_itself();
@@ -1791,8 +1671,7 @@ fn the_children_are_put_back_down_by_the_row_a_resize_paints_the_picture_down() 
     pin.overlay = false;
     stand_pin(Some(pin));
 
-    // A paint that is not a resize has no row, even one made just after a resize's own paint chose
-    // one: the drag in flight is the whole of what the answer stands for.
+    // No resize drag in flight -> 0, regardless of the stored row a previous resize paint left.
     assert_eq!(paint::the_row_a_resize_paints_the_picture_down(), 0);
 
     with_pin(|pin| {
@@ -1805,9 +1684,9 @@ fn the_children_are_put_back_down_by_the_row_a_resize_paints_the_picture_down() 
         });
     });
 
-    // Every paint of the drag asks for its row, and the chrome's strips are placed by that same row:
-    // the pin's picture lands on the box the pointer asked for either way (see
-    // `the_slack_a_resize_paints_with`).
+    // During a resize drag the answer equals the padding the paint just chose;
+    // `place_the_chrome_strips` adds that row to the strips' client y so they stay on the box the
+    // picture landed on (`the_slack_a_resize_paints_with`).
     for _ in 0..4 {
         let (padding, slack) = paint::the_slack_a_resize_paints_with(true);
         assert_eq!(
@@ -1821,18 +1700,16 @@ fn the_children_are_put_back_down_by_the_row_a_resize_paints_the_picture_down() 
         );
     }
 
-    // A release that never repaints answers nothing: the row is not left applied to children whose
-    // window has stopped moving.
+    // Drag cleared without repaint: answer 0, so the stored row is not applied to stopped children.
     with_pin(|pin| pin.dragging = None);
     assert_eq!(paint::the_row_a_resize_paints_the_picture_down(), 0);
 
     stand_pin(previous_pin);
 }
 
-/// A first pin, and a re-pin of the same file, bring the chrome up hidden: a stable below shows
-/// without chrome, no arrival is armed, and the pointer asks the strips back afterwards. A step
-/// onto another file of the same kind is not that: it carries the chrome the pointer asked for (see
-/// `take_up_pinned_window`).
+/// `take_up_pinned_window_with_facts` carries the standing pin's `PinChrome` (with `until: None`) only when the new kind's `overlay` and `hides_chrome` match; otherwise `PinChrome::hidden()` for hides-chrome kinds or `PinChrome::always()` for band kinds. First pin -> hidden.
+///
+/// CONTRACT: `until` (test-only arrival window) never survives a take-up; a step within one chrome mode keeps pointer-shown strips; a step across modes drops them; `refresh_pin_chrome` asks strips back from the pointer afterwards.
 #[test]
 fn every_spawn_hides_the_pins_chrome_and_a_step_carries_the_pointers() {
     let _room = the_room_to_itself();
@@ -1847,7 +1724,7 @@ fn every_spawn_hides_the_pins_chrome_and_a_step_carries_the_pointers() {
         }
     };
 
-    // A first pin comes up with neither strip showing and no arrival armed behind it.
+    // First pin (no standing pin): StaticImage overlay kind -> PinChrome::hidden(), until None.
     stand_media(MediaType::StaticImage);
     let arrived = take_up_pinned_window(&PathBuf::from("first-picture.png"), (100, 80, 420, 320));
     assert!(
@@ -1858,8 +1735,8 @@ fn every_spawn_hides_the_pins_chrome_and_a_step_carries_the_pointers() {
         arrived.chrome.until
     );
 
-    // Pinning the file that is already up arrives as the chrome the pin it replaces is showing —
-    // which here is none, because nothing has asked for a strip yet.
+    // Re-pin with the same file and chrome mode: carried chrome is the standing pin's (here hidden),
+    // and `until` is cleared.
     stand_pin(Some(arrived));
     stand_media(MediaType::StaticImage);
     let again = take_up_pinned_window(&PathBuf::from("first-picture.png"), (100, 80, 420, 320));
@@ -1871,9 +1748,8 @@ fn every_spawn_hides_the_pins_chrome_and_a_step_carries_the_pointers() {
         again.chrome.until
     );
 
-    // A step onto another picture carries the chrome as the pointer left it — a hand resting on
-    // the caption of the picture just left is resting on the caption of the one that replaced it.
-    // Here the pointer is nowhere near, so what it carries is no chrome.
+    // Step to another StaticImage (same chrome mode): carries the standing hidden chrome; a pointer
+    // resting on a caption would carry caption=true instead.
     stand_pin(Some(again));
     stand_media(MediaType::StaticImage);
     let mut stepped =
@@ -1883,8 +1759,8 @@ fn every_spawn_hides_the_pins_chrome_and_a_step_carries_the_pointers() {
         "a step carries the chrome the pointer left, which here is none"
     );
 
-    // And the pointer asks a strip back after a step from the chrome being down, exactly as it
-    // does after any other install.
+    // Pointer near the window box (`window.0 + 5, window.1`): `refresh_pin_chrome` shows the caption
+    // strip (returns changed=true); away from it hides it again.
     let window = stepped.window_box();
     let after_arrival = Instant::now() + Duration::from_secs(2);
     let changed = refresh_pin_chrome(&mut stepped, after_arrival, Some((window.0 + 5, window.1)));
@@ -1898,8 +1774,8 @@ fn every_spawn_hides_the_pins_chrome_and_a_step_carries_the_pointers() {
         "while away from the window the stepped-on chrome stays hidden"
     );
 
-    // A step from a pin the pointer has asked a strip of carries that strip, and carries no
-    // arrival window with it: an arrival belongs to the file the window arrived on.
+    // Standing pin caption=true + test-only `until`: the step carries caption=true, bar=false,
+    // until=None (an arrival belongs to the file the window arrived on).
     stand_pin(Some(stepped));
     with_pin(|pin| {
         pin.chrome.caption = true;
@@ -1915,8 +1791,8 @@ fn every_spawn_hides_the_pins_chrome_and_a_step_carries_the_pointers() {
         carried.chrome.until
     );
 
-    // And a step across kinds carries nothing: a pin of a bands kind keeps an always-on caption,
-    // and the film stepped onto comes up hidden all the same.
+    // Cross-mode step: StaticImage -> Text (band kind) gets `always()` (`hides_chrome` false); then
+    // Text -> Video (overlay) gets `hidden()`: no carry across a mode change.
     stand_pin(Some(carried));
     stand_media(MediaType::Text);
     let bands = take_up_pinned_window(&PathBuf::from("note.txt"), (100, 80, 420, 320));
@@ -1938,18 +1814,12 @@ fn every_spawn_hides_the_pins_chrome_and_a_step_carries_the_pointers() {
     }
 }
 
-/// **A pinned document keeps its chrome in strips and its viewer inset inside them.**
+/// A Full-Mode PDF (`document_is_full == true`) has `PinFrame::Free` and `overlay == false`: chrome in strips around Chromium's viewer, which sits in `the_documents_area` (inset by `PIN_DOCUMENT_MARGIN_PIXELS` on every side).
 ///
-/// The band is Chromium's while the viewer stands in it, and a layered window's pixels can never
-/// come out above a live window of somebody else's: a caption painted over that band is a caption
-/// *under* the document, of which only the pieces outside the viewer's rectangle are ever seen. So
-/// a PDF's frame is `Free` — a document is poured into whatever box it is handed, which is what puts
-/// its chrome in bands — and the viewer is inset by a margin of the pin's own pixels, which is the
-/// frame the pin is carried and resized by (see `pin_frame`, `the_documents_area` and
-/// `PIN_DOCUMENT_MARGIN_PIXELS`).
+/// WHY: the band is Chromium's live window; a layered window's pixels cannot appear above it, so a caption painted over the band would sit under the document. The margin is the pin's painted frame, at least `PIN_RESIZE_BORDER_PIXELS` deep on the left/right/bottom so presses there resize (`pin_resize_edge`); the caption above is the drag area. Preview-Mode PDF is the opposite: `Shaped` with overlay chrome, caption pointer-shown.
 #[test]
 fn a_pinned_document_keeps_its_chrome_in_strips_and_its_viewer_inset() {
-    // **Full Mode**: the band is Chromium's viewer, so its chrome is in bands around it.
+    // Full Mode: pin_frame Free, overlay false, hides_chrome false (caption always shows), chrome rows claim the press.
     let overlay = pin_overlay_chrome(Some(MediaType::Pdf), false, true);
 
     assert!(
@@ -1967,8 +1837,8 @@ fn a_pinned_document_keeps_its_chrome_in_strips_and_its_viewer_inset() {
          is answered by"
     );
 
-    // **Preview Mode**: the band is the single raster page this app draws itself — a picture of
-    // the page's own shape — so its chrome is drawn over it and comes and goes like any picture's.
+    // Preview Mode: pin_frame Shaped, overlay true, hides_chrome true (caption pointer-shown),
+    // chrome rows are the page's own pixels.
     let preview_overlay = pin_overlay_chrome(Some(MediaType::Pdf), false, false);
     assert!(
         preview_overlay,
@@ -1984,7 +1854,7 @@ fn a_pinned_document_keeps_its_chrome_in_strips_and_its_viewer_inset() {
         "and the rows its chrome is drawn in are the page's own pixels rather than a claim"
     );
 
-    // The viewer's box is the band less the margin on every side, at whatever scale the display is.
+    // Viewer box = band inset by `logical_px(dpi, PIN_DOCUMENT_MARGIN_PIXELS)` on every side, per DPI.
     let band = (100, 200, 500, 620);
     for dpi in [96, 120, 144, 192] {
         let margin = logical_px(dpi, PIN_DOCUMENT_MARGIN_PIXELS);
@@ -1999,9 +1869,9 @@ fn a_pinned_document_keeps_its_chrome_in_strips_and_its_viewer_inset() {
         assert_eq!(area.height, band.3 - band.1 - 2 * margin, "at {dpi} dpi");
     }
 
-    // And that margin is the resize band, so there is no piece of the frame that is not an edge: a
-    // hand anywhere in it resizes the pin, and the caption above it is the one place it is carried
-    // by (see `pin_resize_edge` and `pinned_press`).
+    // Margin (8 logical px) >= `pin_resize_edge`'s border (8 logical px): left, right and bottom
+    // margins are resize edges; the top margin sits below the caption (the window's drag area)
+    // (`pin_resize_edge`, `pinned_press`).
     let dpi = 96;
     let (width, height) = (400, 400);
     let margin = logical_px(dpi, PIN_DOCUMENT_MARGIN_PIXELS);
@@ -2025,13 +1895,7 @@ fn a_pinned_document_keeps_its_chrome_in_strips_and_its_viewer_inset() {
     }
 }
 
-/// **A document is taken up at the box its page was fitted into, and the window grows by its
-/// caption around it.**
-///
-/// The box the hover laid page one out in is the box the document is taken up at — a document has no
-/// shape of its own to fit into the box the way a picture's is fitted, so nothing about the frame
-/// changes the size it arrives at (see `pin_frame`) — and what the pin adds is the band above it that
-/// the caption stands in, which is the whole of what a strips-mode pin is.
+/// Full-Mode PDF take-up keeps the hover's fitted media box as `content` and grows the window by `caption` above it (`pinned_window_box_of`); `PinFrame::Free` means no shape refit changes the arriving size (`pin_frame`).
 #[test]
 fn a_document_is_taken_up_at_the_boxes_page_and_a_caption_above_it() {
     let _room = the_room_to_itself();
@@ -2076,13 +1940,9 @@ fn a_document_is_taken_up_at_the_boxes_page_and_a_caption_above_it() {
     }
 }
 
-/// **A Preview Mode PDF is taken up as a shaped page, and resizing it keeps the page's shape.**
+/// Preview-Mode PDF takes up as `PinFrame::Shaped` with overlay chrome (window == media box), and a right-edge drag scales both sides, keeping the page's aspect ratio.
 ///
-/// The band of a PDF in Preview Mode is the single raster page this app draws — the same page a
-/// hover shows — so it is a picture whose pixels are the page's own shape, not a document poured
-/// into whatever box the hand pulls the window to. A `Free` frame here resized one edge alone and
-/// stretched the page out of shape; a shaped frame scales both sides and keeps the page's aspect
-/// ratio, exactly as a picture's resize does.
+/// WHY: a `Free` frame resized one edge alone and stretched the page raster; a shaped frame behaves like a picture's resize (`pin_frame`).
 #[test]
 fn a_preview_mode_pdf_is_taken_up_shaped_and_resized_as_its_page() {
     let _room = the_room_to_itself();
@@ -2118,8 +1978,8 @@ fn a_preview_mode_pdf_is_taken_up_shaped_and_resized_as_its_page() {
         "so the window is the page's own box with its chrome drawn over it"
     );
 
-    // A 320x240 page pulled 160 px wider by its right edge is 480x360 — the same 4:3 shape —
-    // rather than 480x240, which is the page a `Free` frame would stretch it into.
+    // 320x240 page, right edge +160 px: Shaped scales both axes -> 480x360 (4:3); a Free frame would
+    // produce 480x240.
     let resized = dragged_overlay(
         page.content,
         page.frame,
@@ -2144,14 +2004,9 @@ fn a_preview_mode_pdf_is_taken_up_shaped_and_resized_as_its_page() {
         *media = previous_media;
     }
 }
-/// **The raster is the fallback, and it lands on the band the strips leave rather than on the whole
-/// window.**
+/// With the pin's Full-Mode flag off (`PdfFullMode::stood_at(false)`), `the_document_holds_the_band` is false and a PDF pin composes its raster page into `pinned_band_rows` (below the caption), while caption rows carry the `[1, 1, 1, 1]` claim (`render_pinned_preview_at`).
 ///
-/// A document whose viewer has not arrived — or never does — is a pin drawing page one the way it
-/// was taken up: the page fills the media's own rows, below the caption, and the caption's rows stay
-/// the pin's own claim (see `pinned_band_rows` and `render_pinned_preview_at`). A page fitted into
-/// the whole window instead would be a page drawn under its own caption, which is the overlay
-/// answered for a kind whose chrome is in strips now.
+/// WHY: fitting the page into the whole window would draw it under its own caption; an overlay kind would draw the page over the caption rows instead.
 #[test]
 fn a_pinned_documents_raster_fills_the_band_the_strips_leave() {
     let _room = the_room_to_itself();
@@ -2169,10 +2024,9 @@ fn a_pinned_documents_raster_fills_the_band_the_strips_leave() {
     let caption = pin.caption;
     stand_pin(Some(pin));
 
-    // **The page is drawn here because the reader row is off.** On — where it starts — a pinned
-    // document's band is Chromium's and this raster is never filled in at all (see
-    // `the_document_holds_the_band`); this test is the other road, and it says so rather than taking
-    // whatever the machine's configuration happens to be.
+    // Draws the raster road: the standing pin's `PIN_DOCUMENT_FULL` is forced false (`PdfFullMode`)
+    // so `the_document_holds_the_band` does not hand the band to Chromium's viewer, rather than
+    // depending on the machine's `pdf_full_mode` default (true).
     let reader = PdfFullMode::stood_at(false);
 
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
@@ -2210,19 +2064,9 @@ fn a_pinned_documents_raster_fills_the_band_the_strips_leave() {
     }
 }
 
-/// **A pinned picture that is transparent where its chrome is still answers both of its strips.**
+/// An overlay `.png`/`.apng` whose band is fully transparent still hit-tests across caption, transport and picture rows: alpha-0 pixels become the `[1, 1, 1, 1]` claim; `compose_preview_row(claim_the_empty = true)` for the band and `claim_the_holes` for drawn chrome rows (`chrome_rows_are_hit_testable(false)`).
 ///
-/// A layered window is hit-tested by the shape of its pixels, so the rows the caption and the bar are
-/// drawn in are rows Windows hands the press to whatever stands behind the pin unless this window's
-/// own surface claims them — and a `.png` or a `.apng` with alpha in it is a picture whose every pixel
-/// there is *nothing*, which is what a pin drawn from such a frame was until the claim was taken on
-/// the holes themselves. What the pin draws is the picture, so the holes are what stays: a pixel the
-/// picture painted is the picture's and is left alone, and one it left empty is the least coverage a
-/// pixel can have (see `claim_the_holes` and `compose_preview_row`).
-///
-/// The frame a pin holds is the band's own size and lands on the whole of it, which is the road that
-/// composes row for row, and it is drawn over the see-through backdrop (`Background → Image`
-/// transparent) the bug was reported with.
+/// CONTRACT: painted pixels stay the picture's own premultiplied coverage (`[255, 255, 255, 128]` -> `[128, 128, 128, 128]`); only alpha-0 pixels are claimed. Frame is band-sized and full-band (row-for-row compose road), drawn over `Background -> Image` transparent (the backdrop the bug was reported with).
 #[test]
 fn a_picture_transparent_under_its_chrome_still_answers_its_caption_and_its_bar() {
     let _room = the_room_to_itself();
@@ -2250,7 +2094,7 @@ fn a_picture_transparent_under_its_chrome_still_answers_its_caption_and_its_bar(
         "the pin owes both strips, so both rows are asserted"
     );
 
-    // A picture blank to the edges in the band's own size: every pixel of it nothing at all.
+    // Fully transparent APNG in the band's own size: every pixel alpha 0.
     let (band_width, band_height) = (width.max(1) as u32, height.max(1) as u32);
     let blank = [0u8; 4].repeat(band_width as usize * band_height as usize);
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
@@ -2295,8 +2139,8 @@ fn a_picture_transparent_under_its_chrome_still_answers_its_caption_and_its_bar(
          through when the chrome is up"
     );
 
-    // And a pixel the picture really painted is the picture's, not the claim's: what is claimed is
-    // only ever the hole itself.
+    // Half-alpha white: the picture's own premultiplied pixel ([128, 128, 128, 128]) is left as
+    // painted, not claimed.
     let half = [255u8, 255, 255, 128].repeat(band_width as usize * band_height as usize);
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         *media = Some(static_image_media(
@@ -2320,17 +2164,16 @@ fn a_picture_transparent_under_its_chrome_still_answers_its_caption_and_its_bar(
     }
 }
 
-/// The frame a pinned document is given around its viewer is painted rather than left transparent:
-/// it is the caption's own colour, opaque, over the band's rows and no others — which is both what
-/// makes it read as a document's frame and what claims the press on it (see
-/// `fill_band_opaque_with` and `PIN_DOCUMENT_MARGIN_PIXELS`).
+/// `fill_band_opaque_with` paints rows `origin_y..origin_y + height` with an opaque premultiplied BGRA version of the palette RGB colour (`[r, g, b]` -> `[b, g, r, 255]`), leaving rows outside the band untouched.
+///
+/// WHY: the margin around a Full-Mode document viewer is the pin's visible frame in `palette.background` (caption colour) and must be opaque to claim presses; `render_pinned_preview_at` fills the whole band with it (`PIN_DOCUMENT_MARGIN_PIXELS`).
 #[test]
 fn a_documents_frame_is_painted_in_the_chromes_colour() {
     let (width, height) = (4u32, 6u32);
     let (origin_y, band_height) = (1u32, 3u32);
     let mut out = vec![0u8; (width * height * 4) as usize];
 
-    // Three different channels, so the order the colour lands in is asserted rather than assumed.
+    // R = 10, G = 20, B = 30: output [30, 20, 10, 255] proves BGRA order.
     fill_band_opaque_with(&mut out, width, origin_y, band_height, [10, 20, 30]);
 
     for row in 0..height as usize {
@@ -2350,13 +2193,9 @@ fn a_documents_frame_is_painted_in_the_chromes_colour() {
     }
 }
 
-/// The road a band is scaled by and the formula it is written from agree pixel for pixel.
+/// `resample_into_band` output equals a reference four-tap bilinear formula (`sample_bilinear` plus the `write_sampled_pixel` rules replicated below) pixel for pixel for all five modes: opaque sample plus non-opaque Transparent, Black, White and Checkerboard.
 ///
-/// The sampler has two roads — the scalar four-tap walk and the SSE4.1 one — and the whole of what
-/// lets either be trusted is that they are the same arithmetic. The frame here is not the band's
-/// size, lands a fraction of a pixel off whole ones and runs off two of the band's edges, and each of
-/// the five ways a sample is written down is asked of it: an opaque picture, and the four backdrops a
-/// picture with transparency in it is composited over.
+/// CONTRACT: the sampler's two row walks (scalar and SSE4.1, `walk_sampled_rows_scalar` / `walk_sampled_rows_sse41`) must compute the same arithmetic. The frame is not band-sized, `exact` lands fractional, and the frame overhangs all four band edges (`frame = (-4, -2, 30, 24)` in a 23x17 band).
 #[test]
 fn the_scaled_band_is_the_four_tap_sample_at_every_place_it_lands() {
     let (source_width, source_height) = (7u32, 5u32);

@@ -1,15 +1,16 @@
 use super::*;
 
-/// A pin that was given the keyboard and no longer has it asks for it back — and a pin that
-/// never had it, or that still has it, does not.
+/// `pin_keyboard_wanted_back(claimed, has_focus)` is `claimed && !has_focus`: true only while the
+/// pin holds its own record of a claimed keyboard (`pin_window::pin_claims_the_keyboard`) and
+/// Windows' live answer (`GetFocus() == pinned_window`, `pin_model::pin_is_focused`) is false.
 ///
-/// Both facts are unarguable, which is why they are the whole question: the claim is this app's
-/// own record of a press, and `GetFocus` is Windows' answer about the caret. The fault behind
-/// this is that an arrow press on a pin can be taken by the player instead. The player is begun
-/// again on every navigation, every seek and every resize; its window is created *without*
-/// `WS_EX_NOACTIVATE` — measured, the style is absent the whole time between the window
-/// appearing and this app's monitor thread styling it — and all four of FFmpeg's arrows are
-/// seeks, so an arrow that reaches the player is a seek however the symptom is described.
+/// WHY: the claim is written on `pin_take_focus`'s answer (`take_keyboard`). A player relaunch (every
+/// navigation, seek and resize) or a briefly activatable ffplay window can take focus between ticks
+/// — the player window is created without `WS_EX_NOACTIVATE` and styled only by this app's monitor
+/// thread (`ffplay_window.rs::apply_noactivate_to_hwnd`) — and all four of FFmpeg's arrows are seek
+/// keys (fixed increments, `video_launch::rewind_launch_seconds`), so an arrow reaching the player is
+/// a seek.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::pin_keyboard_wanted_back`.
 #[test]
 fn a_pin_that_claims_the_keyboard_and_does_not_have_it_asks_for_it_back() {
     assert!(
@@ -30,20 +31,21 @@ fn a_pin_that_claims_the_keyboard_and_does_not_have_it_asks_for_it_back() {
     );
 }
 
-/// The arrows on a pinned window are the pin's own, and none of them is ever a seek.
+/// The pin's own key table maps the four arrows to app commands, never to a seek: Left/Right ->
+/// `Previous`/`Next`, Up/Down -> `CaretUp`/`CaretDown`.
 ///
-/// The mapping itself is asserted above this one; what is asserted here is the property the
-/// whole fault turns on. There is no key-driven seek anywhere in this app — a seek is what the
-/// transport bar's mouse asks for, and the only keys this app has ever posted to a player are
-/// the pause and the bar's own hold, which is the same key — so an arrow cannot be a seek
-/// whatever state the pin is in. That is what makes "navigates on the first press, seeks on the
-/// second" a statement about *which window* got the key rather than about what the key means,
-/// and it is why a loop is given by beginning the file again rather than by posting an arrow at
-/// it (see `video_launch::rewind_launch_seconds`).
+/// The full mapping is asserted in
+/// `src/ui/preview_window/tests/pin_keys.rs::a_key_reaches_a_pin_by_being_the_one_the_keyboard_is_in`.
+/// The app never posts a seek key to a player — the only key it posts is the pause key
+/// (`ffplay_window::video_key_pause`, `VIDEO_PAUSE_KEY` / `video_launch::MPV_PAUSE_BINDING`) — so an
+/// arrow that reaches ffplay's window is the player seeking itself, a statement about *which window*
+/// got the key (see `a_pin_that_claims_the_keyboard_and_does_not_have_it_asks_for_it_back`), not
+/// about what the pin's key means. That is also why a loop is begun again at 0 rather than by posting
+/// an arrow (`video_launch::rewind_launch_seconds`).
 ///
-/// The two arrows a page of text has a caret for are commands of this app's like the walks are: a
-/// walk is what they come to in a window with no page behind them, and that is asked where the
-/// file in the window is known rather than here (see `pin_command_request`).
+/// `CaretUp`/`CaretDown` are the page caret when a focused text page takes them, else the playlist
+/// pick/row or the folder walk — decided where the file in the window is known, not here (see
+/// `src/ui/preview_window/pin_geometry.rs::pin_command_request`).
 #[test]
 fn an_arrow_on_a_pinned_window_is_never_a_seek() {
     for (vk, expected, name) in [
@@ -70,26 +72,22 @@ fn an_arrow_on_a_pinned_window_is_never_a_seek() {
     }
 }
 
-/// The hook and the pin's own window answer the same keys, and mean the same thing by them.
+/// The hook table (`crate::app::seam::PIN_KEY_COMMANDS`, decoded by `window_proc::hook_pin_key_command`)
+/// and the pin window's table (`window_proc::pinned_key_command`) name the same keys with the same
+/// `PinCommand`s.
 ///
-/// These are two copies of one table, because a `WH_KEYBOARD_LL` callback may not take the
-/// pin's lock to ask for the other one (see `key_input::PIN_KEY_COMMANDS`). A number that drifts
-/// between them is a key this app acts on *wrongly* rather than one that stops working, and it
-/// is invisible from either side alone: each side is right about itself.
+/// WHY two tables: a `WH_KEYBOARD_LL` callback may not take the pin lock, so the hook reads only the
+/// seam's fixed table (`src/shell/key_input.rs::key_hook_proc`). A key the pin window answers and
+/// the hook does not name reaches FFmpeg's player whenever the caret is in its window — and every
+/// FFmpeg seek key is a fixed increment (`video_launch::rewind_launch_seconds`), so an arrow there is
+/// a step, not a walk. A key the hook names and the pin window does not answer is acted on for a
+/// caret the window never had. Either way the key is answered by the wrong party, or by both.
 ///
-/// The set of keys being the same set is the whole of **one owner per keypress**, which is what
-/// the swallow rests on. A key the pin's window answers and the hook does not name reaches
-/// FFmpeg whenever the caret is in the player's window — and every key bound to a seek in that
-/// player is a fixed increment, so an arrow that arrives there is a step and not a walk. A key
-/// the hook names and the pin's window does not answer is acted on for a caret the window was
-/// never in. Neither is a missing key: both are a key answered by the wrong party, or by both.
-///
-/// **And the same is asked of the class of the message, not only of the key.** A chord is not a
-/// walk and not a hold however plain the key under the modifier is: the pin's own window eats
-/// `Alt+F4` and `Alt+Tab` without answering them, so a hook that counted `WM_SYSKEYDOWN` was
-/// walking this window's folder for a `Ctrl`+Left and holding its film for a `Ctrl`+Space —
-/// each one a key acted on for a caret the hook owns and answered by nothing for a caret the
-/// window was in.
+/// The message class is the same rule: `pin_key_message_acts` is plain `WM_KEYDOWN` only (the pin
+/// window handles `WM_KEYDOWN | WM_SYSKEYDOWN` but answers only a plain keydown, swallowing
+/// `Alt+F4`/`Alt+Tab`; `crate::app::seam::pin_key_message_acts`), and `pinned_key_message_command`
+/// asks it, so a hook that counted `WM_SYSKEYDOWN` would answer system chords (`Alt`+Left,
+/// `Alt`+Space) the window threw away.
 #[test]
 fn the_hook_and_the_pin_window_answer_the_same_keys_the_same_way() {
     use crate::app::seam::{pin_key_command, pin_key_message_acts, PIN_KEY_COMMANDS};
@@ -103,9 +101,8 @@ fn the_hook_and_the_pin_window_answer_the_same_keys_the_same_way() {
         );
     }
 
-    // Both directions of the set, over every virtual key a `wParam` can hold: a key one side
-    // answers and the other does not is the double action above, and it is exactly what makes
-    // "one owner per keypress" a property of the code rather than a hope about it.
+    // Both directions over every vk a `wParam` can hold: a key only one side answers is answered by
+    // the wrong party (or by both) when the caret is in the pin's player window.
     let drifted: Vec<i32> = (0..=0xFF)
         .filter(|vk| pinned_key_command(*vk).is_some() != pin_key_command(*vk).is_some())
         .collect();
@@ -117,10 +114,9 @@ fn the_hook_and_the_pin_window_answer_the_same_keys_the_same_way() {
              {drifted:#x?}"
     );
 
-    // The class, over the four messages a key can arrive as. `pinned_key_message_command` is
-    // what this window's own procedure asks, so this is the procedure's rule read back rather
-    // than a second copy of it — which is the point: the two sides ask one function, and this
-    // is what pins that function to the answer both of them need.
+    // Message class over the four key messages: `pin_key_message_acts` (asked by the hook's
+    // `the_pin_answers_key` and by `pinned_key_message_command`) must agree with the pin window's own
+    // procedure (`pinned_key_message_command` -> `pin_key_message_acts`) on every one.
     for (message, acted_on, name) in [
         (WM_KEYDOWN, true, "a key-down"),
         (WM_SYSKEYDOWN, false, "a system key-down"),
@@ -147,12 +143,18 @@ fn the_hook_and_the_pin_window_answer_the_same_keys_the_same_way() {
     }
 }
 
-/// **A Win chord asks the pin nothing**, whatever the pin's own key table would have made of the key.
+/// A `Win` chord asks the pin nothing, whatever the pin's own key table would have made of the key:
+/// `pinned_key_message_command` gates Win+arrow chords (`a_win_chord_takes`, the four arrows only) to
+/// `None` for both keydown classes. The hook owns the chords while the caret is in one of the pin's
+/// windows (`src/shell/key_input.rs::key_hook_proc`): Win+Down = `Minimize`, Win+Shift+Left/Right =
+/// `MoveToDisplay`, other Win+arrows swallowed uncounted (`PinWinChord`).
 ///
-/// The hook swallows these wherever it stands, and the window answers one that reached it anyway with
-/// nothing at all: a `Win`+`Down` queued as the pin's own minimize would take the window away on a key the
-/// user pressed to put it away *the way Windows does it*, and a `Win`+`Up` queued as a walk of the folder is
-/// a file stepped on for a key that was an arrangement of the window (see `key_input::pin_win_chord`).
+/// WHY: without the gate the window's table would read Win+Down as `CaretDown` and Win+Up as
+/// `CaretUp` (folder walk / playlist step) and Win+Left/Right as `Previous`/`Next` — a file stepped
+/// on for a key that was a Shell window arrangement (`pin_geometry::pin_command_request`).
+/// GOTCHA: only the four arrows are chords (`pin_win_chord`); every other table key still maps under
+/// Win here, e.g. Win+Space -> `TogglePlayback` (the Shell itself treats Win+Space as the keyboard
+/// layout shortcut; the pin window does not see it in practice).
 #[test]
 fn a_win_chord_asks_the_pin_nothing_and_is_not_the_key_table() {
     for (vk, name) in [
@@ -170,16 +172,15 @@ fn a_win_chord_asks_the_pin_nothing_and_is_not_the_key_table() {
             );
         }
 
-        // The same key with no Win key held is the arrangement it has always been, so the gate is the
-        // chord and not the arrow.
+        // Same key without Win is the pin's: the gate is the chord, not the arrow.
         assert!(
             pinned_key_message_command(WM_KEYDOWN, vk, 0, false).is_some(),
             "the {name} arrow is the pin's own key whenever no Win key is held"
         );
     }
 
-    // Every number the seam reserved for a chord means a command here, and no other number does: a chord
-    // counted into one this mapping has no arm for is a key swallowed for nothing at all.
+    // `hook_pin_win_chord` covers every index `PIN_WIN_CHORD_COUNT` reserves (0 minimize, 1/2 move
+    // left/right) and no other: a counted index with no arm would be a chord swallowed for nothing.
     for chord in 0..crate::app::seam::PIN_WIN_CHORD_COUNT as u8 {
         assert!(
             hook_pin_win_chord(chord).is_some(),
@@ -192,8 +193,9 @@ fn a_win_chord_asks_the_pin_nothing_and_is_not_the_key_table() {
         "and a number past them is nothing"
     );
 
-    // And a key of the table that is not an arrow keeps its answer even under a Win key, because the Shell
-    // has an arrangement of its own for it: `Win`+`Space` is the keyboard layout's.
+    // Not an arrow -> not a chord (`a_win_chord_takes`): the table key still maps with Win held.
+    // `Win`+Space is the Shell's keyboard-layout shortcut, but this window's mapping
+    // (`pinned_key_message_command`) answers `Space` as `TogglePlayback` when asked.
     assert_eq!(
         pinned_key_message_command(WM_KEYDOWN, VK_SPACE.0 as i32, 0, true),
         Some(PinCommand::TogglePlayback),
@@ -201,25 +203,21 @@ fn a_win_chord_asks_the_pin_nothing_and_is_not_the_key_table() {
     );
 }
 
-/// A window that hands the pointer back the way the machine does, by delivering the capture
-/// notice back into the window procedure before the call returns.
+/// Test `PinWindow` adapter whose `release_capture` delivers the machine's synchronous re-entrancy:
+/// `ReleaseCapture` sends `WM_CAPTURECHANGED` to the losing window on the same thread, during the
+/// call, where `window_proc::window_proc` calls `pin_drag::pin_capture_lost` — still inside the
+/// release that caused it. A recorder that only recorded the release would miss the re-entrant settle
+/// that clears every captured gesture (caption press, seek, knob drag).
 ///
-/// `ReleaseCapture` sends `WM_CAPTURECHANGED` to the window it took the capture from, on the
-/// same thread and *during* the call, so a window procedure answering one is answering it
-/// while the caller is still inside its own release. Standing that up here is the whole of
-/// what makes the two ends of a capture tellable apart on a machine with no desktop: a
-/// recorder that merely recorded the release would let a park be undone twice with nothing in
-/// the test ever noticing.
-///
-/// Shared rather than kept to this file, because it is the stand-in for the machine and not
-/// for one road: whether a release that reached an arm is an answer or a theft of what the
-/// press armed cannot be told without it (see `ws_k_chrome_nav`).
+/// WHY shared: it is the machine stand-in, not one road's — used by `pin_cards.rs`,
+/// `text_page_presses.rs`, `ws_k_chrome_nav.rs` and `ws_m_frame_truth.rs`.
 pub(super) struct CapturingWindow {
     inner: RecordedPinWindow,
 }
 
 impl CapturingWindow {
-    /// This window, keeping the rest of a drag's list on the recorder underneath.
+    /// Wrap `inner`, forwarding every `PinWindow` call except `release_capture`, which also calls
+    /// `pin_capture_lost(self)` after `inner` releases.
     pub(super) fn around(inner: RecordedPinWindow) -> Self {
         Self { inner }
     }
@@ -248,9 +246,9 @@ impl PinWindow for CapturingWindow {
 
     fn release_capture(&self, hwnd: isize) {
         self.inner.release_capture(hwnd);
-        // On the machine this is `ReleaseCapture` sending `WM_CAPTURECHANGED` back into this
-        // thread's own window procedure, which is where `pin_capture_lost` is called from and
-        // still inside the release that caused it.
+        // Machine behaviour: `ReleaseCapture` sends `WM_CAPTURECHANGED` back into this thread's
+        // window procedure synchronously, still inside the release call, where `pin_capture_lost`
+        // runs (`window_proc::window_proc`).
         pin_capture_lost(self);
     }
 
@@ -295,11 +293,13 @@ impl PinWindow for CapturingWindow {
     }
 }
 
-/// The relayout a finished resize asked for, taken off the request slot.
+/// Take (not read) the relayout box a finished resize wrote to `PIN_BOX_REQUEST`
+/// (`pin_drag::finish_pin_drag` -> loop `relayout_pinned_media`).
 ///
-/// Taken rather than read because the slot is a machine value the loop drains on its next turn and
-/// other tests write it too, so a test that left one behind would be laying out whatever pin ran
-/// next. Shared with the tests about what a drag's end asks for (see `ws_k_chrome_nav`).
+/// WHY take: `PIN_BOX_REQUEST` is a process-global slot the loop drains on its next turn and other
+/// tests write it too; a leftover box would lay out whatever pin ran next.
+/// XREF: used by `src/ui/preview_window/tests/ws_l_take_up.rs` and
+/// `src/ui/preview_window/tests/ws_m_frame_truth.rs`.
 pub(super) fn take_relayout_request() -> Option<ScreenRegion> {
     PIN_BOX_REQUEST
         .lock()
@@ -307,10 +307,11 @@ pub(super) fn take_relayout_request() -> Option<ScreenRegion> {
         .and_then(|mut request| request.take())
 }
 
-/// Two presses are one double-click by the machine's own two measures, and neither of them alone
-/// is: the second has to arrive inside the time Windows reads a double-click in and inside the
-/// rectangle it lets the pointer wander in between the two, and a press outside either is the first
-/// press of a pair of its own (see `within_double_click`).
+/// A double press is `within_double_click`: `now - then <= GetDoubleClickTime()` and
+/// `|point - at| <= SM_CXDOUBLECLK/2` / `SM_CYDOUBLECLK/2` per axis, both read live from the mouse
+/// settings. Neither measure alone makes a pair: a press outside the time or the wander box is the
+/// first press of a new pair (it overwrites `PinnedPreview::last_press`).
+/// XREF: `src/ui/preview_window/pin_input.rs::{within_double_click, pin_double_click_press}`.
 #[test]
 fn two_presses_are_one_double_click_only_inside_the_machines_own_measures() {
     let _room = the_room_to_itself();
@@ -319,7 +320,7 @@ fn two_presses_are_one_double_click_only_inside_the_machines_own_measures() {
 
     let (x, y) = (200, 200);
 
-    // A pin that has not been pressed has no second press behind the first one.
+    // No `last_press` yet: the first press is nobody's second.
     assert!(
         !pin_double_click_press(x, y),
         "the first press of a window is nobody's second"
@@ -329,9 +330,8 @@ fn two_presses_are_one_double_click_only_inside_the_machines_own_measures() {
         "and the press after it, at the same place, is the second of the two"
     );
 
-    // The rectangle is the machine's own and the boundary is what decides: a press the pointer
-    // could not have wandered to is a press of its own, and the press after *it* pairs with it in
-    // its turn rather than with the one three presses back.
+    // The pointer-wander box is read live (`SM_CXDOUBLECLK`/`SM_CYDOUBLECLK` / 2): one pixel past
+    // `reach` starts a new pair and overwrites `last_press`, so the next press pairs with that one.
     let (reach_x, reach_y) = unsafe {
         (
             GetSystemMetrics(SM_CXDOUBLECLK) / 2,
@@ -349,9 +349,8 @@ fn two_presses_are_one_double_click_only_inside_the_machines_own_measures() {
         "and a press inside that box of the press before it is one"
     );
 
-    // The time is the machine's own too, and it is asked of the rule itself: a test cannot wait a
-    // double-click out, and nothing about two presses a moment apart would say the measure was
-    // read at all.
+    // The time bound is read live too and asked directly of `within_double_click` (a test cannot
+    // wait a double-click out): `GetDoubleClickTime()` ms is inside, +1 ms is out.
     let now = Instant::now();
     let read = u64::from(unsafe { GetDoubleClickTime() });
     assert!(
@@ -366,14 +365,13 @@ fn two_presses_are_one_double_click_only_inside_the_machines_own_measures() {
     stand_pin(previous_pin);
 }
 
-/// A press that is the second of a pair puts the pinned window in the middle of the screen it
-/// stands on rather than taking hold of it: the place is written down and no drag is begun — a
-/// window moved out from under a press that is still holding the pointer is a window the next
-/// pointer move carries back to where the first press began (see `press_carries_the_pin`).
+/// The second press of a double-click pair (`pin_double_click_center` on, reset off) centres the pin
+/// (`centre_pinned_window`) instead of beginning a drag — a window moved under a press still holding
+/// the pointer would be carried back by the next move (`press_carries_the_pin`).
 ///
-/// The size reset is stood off here, so that what this asks is the move alone and the size a hand
-/// gave the window is left exactly as it was: the pair that asks for a size back as well is the
-/// test below (see `DoubleClickSettings`).
+/// Size reset is off here (`DoubleClickSettings::stood_at(true, false)`), so only the move is asked;
+/// the reset-on case is the next test.
+/// XREF: `src/ui/preview_window/pin_input.rs::press_carries_the_pin`.
 #[test]
 fn a_paired_press_on_a_pinned_window_puts_it_in_the_middle_of_its_screen() {
     let _room = the_room_to_itself();
@@ -381,9 +379,8 @@ fn a_paired_press_on_a_pinned_window_puts_it_in_the_middle_of_its_screen() {
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let _settings = DoubleClickSettings::stood_at(true, false);
 
-    // A picture in the corner of the screen it is on, and a media slot a press on a picture is the
-    // window's own in: a page of text under the point would have the press instead (see
-    // `pinned_content_is_the_pins`).
+    // Picture in the display's corner and a `StaticImage` in `CURRENT_MEDIA`, so
+    // `pinned_content_is_the_pins()` is true (a text page would keep the press).
     let room = work_area_at(0, 0);
     let content = (room.left, room.top, room.left + 400, room.top + 300);
     stand_pin(Some(overlay_pin(content, PinChrome::always())));
@@ -393,8 +390,8 @@ fn a_paired_press_on_a_pinned_window_puts_it_in_the_middle_of_its_screen() {
         *current = Some(media);
     }
 
-    // A point well inside the picture, clear of the caption's buttons above it and of the resize
-    // bands around it.
+    // Below the caption band and clear of `pin_resize_edge`'s border, so the press reaches the
+    // content arm rather than a caption button or a resize.
     let (x, y) = (100, pinned_caption_height(96, None) + 100);
     let hwnd = HWND(0x1000 as *mut _);
     let content_now = || pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.content));
@@ -432,21 +429,19 @@ fn a_paired_press_on_a_pinned_window_puts_it_in_the_middle_of_its_screen() {
     }
 }
 
-/// **A press on a model's band turns the scene, and the chrome's own rows over it stay the pin's**: a
-/// caption's button, the frame's corner and the transport's play button all answer on a pin standing in a
-/// model as they do on one standing in a picture — a button arms itself, a corner begins a resize — while a
-/// press on the picture itself carries nothing (see `f3d_player::press_the_models_band`).
-///
-/// The rows and the frame are the pin's because they are drawn over the picture, and a model's band is the
-/// whole of its window: a press taken for the scene before the chrome would be a box with no handle left on
-/// it at all.
+/// A model band's press belongs to the scene (`f3d_player::press_the_models_band`), asked after every
+/// chrome arm in `pinned_press_on`: a caption button arms itself, a frame corner begins a resize,
+/// transport Play arms `TransportPart::Play`, and a press on the picture is swallowed with no drag (a
+/// scene is not a handle). Chrome rows are drawn in the pin's window (the model window's client is
+/// entirely picture, `f3d_player::answer_a_models_band`), so asking the scene first would leave a
+/// model box with no handle.
 #[test]
 fn a_models_band_leaves_the_chrome_and_the_frame_to_the_pin() {
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
-    // No player's window and no source, so nothing of a model's press is posted anywhere: what this test
-    // asks is which of the pin's own arms a press is given to (see `f3d_player::the_models_window`).
+    // No published window and no thumbnail source, so `f3d_player::the_models_window()` is `None` and
+    // nothing is posted; the test asks only which of the pin's arms claims each press.
     let previous_hwnd = VIDEO_HWND.swap(0, Ordering::SeqCst);
     pin_film_thumbnail::forget_the_thumbnail();
 
@@ -454,8 +449,8 @@ fn a_models_band_leaves_the_chrome_and_the_frame_to_the_pin() {
     let content = (room.left, room.top, room.left + 400, room.top + 300);
     let caption = pinned_caption_height(96, None);
     let mut pin = overlay_pin(content, PinChrome::always());
-    // A bar standing over a model is the state a swap leaves behind: a film's transport, with a scene
-    // drawn on the band under it.
+    // Fixture: a transport bar (`transport_bar`, `transport_live`) on a pin whose media is a model, so
+    // both chrome and the model band exist to press (`pinned_transport_geometry`).
     pin.transport_bar = true;
     pin.transport_live = true;
     stand_pin(Some(pin));
@@ -468,7 +463,8 @@ fn a_models_band_leaves_the_chrome_and_the_frame_to_the_pin() {
     let hwnd = HWND(0x1000 as *mut _);
     let dragged = || pin_state().and_then(|pinned| pinned.pin().and_then(|pin| pin.dragging));
 
-    // The picture itself, which is the scene's: answered, and carrying neither the pin nor its picture.
+    // Picture area: `press_the_models_band` claims the press (true even with no source window) and no
+    // drag starts.
     assert!(
         unsafe { pinned_press(hwnd, 100, caption + 100) },
         "a press on the picture is answered rather than falling through to the window under it"
@@ -478,7 +474,7 @@ fn a_models_band_leaves_the_chrome_and_the_frame_to_the_pin() {
         "and a scene is not a box a hand carries"
     );
 
-    // The caption's own buttons.
+    // Caption button (`pin_chrome::button_boxes`, close is last): arms `pin.pressed`.
     let (close, close_x) = pin_chrome::button_boxes(400, caption, 96, true, false)
         .last()
         .map(|button| (button.kind, (button.rect.left + button.rect.right) / 2))
@@ -493,7 +489,8 @@ fn a_models_band_leaves_the_chrome_and_the_frame_to_the_pin() {
         "and it arms itself rather than turning the model under it"
     );
 
-    // The frame's corner, which is a resize before it is a title bar.
+    // Frame corner: the edge arm (`pin_resize_edge`) runs before popups, caption, transport and the
+    // models band, so `(2, 2)` begins a resize.
     let window = RecordedPinWindow::with(
         hwnd.0 as isize,
         Some((content.0 + 2, content.1 + 2)),
@@ -511,7 +508,7 @@ fn a_models_band_leaves_the_chrome_and_the_frame_to_the_pin() {
         "and a corner begins a resize rather than turning the model under it"
     );
 
-    // The transport's play button.
+    // Transport Play part: the bar arm (`pinned_transport_press`) runs before the models band.
     let bar = pinned_transport_geometry().expect("a bar standing on this pin");
     let (play_x, play_y) = (0..bar.width)
         .map(|x| (x, bar.top + bar.height / 2))
@@ -530,8 +527,8 @@ fn a_models_band_leaves_the_chrome_and_the_frame_to_the_pin() {
         "and it arms the bar's own button"
     );
 
-    // A drag left latched by a press no release of this test's follows is another test's model turning:
-    // the level of a button nobody is holding ends it (see `f3d_player::settle_a_models_drag`).
+    // Cleanup: `MODEL_DRAG` is process-global; `settle_a_models_drag` ends a turn left latched by
+    // another test (a press whose release went to f3d).
     f3d_player::settle_a_models_drag();
 
     VIDEO_HWND.store(previous_hwnd, Ordering::SeqCst);
@@ -541,10 +538,11 @@ fn a_models_band_leaves_the_chrome_and_the_frame_to_the_pin() {
     }
 }
 
-/// And where the configuration has the size reset on as well, the pair asks the loop for the size
-/// rather than writing one itself: a size is what a media is laid out at rather than a place it is
-/// carried to, so what a press leaves behind is the request and the box it stands in — the box the
-/// loop will lay the file out at is the loop's to write (see `reset_pinned_size`).
+/// With `pin_double_click_reset_size` on (`DoubleClickSettings::stood_at(true, true)`), the pair asks
+/// the loop for the size (`ask_pin(PinCommand::ResetSize)`) instead of writing a box: a size is what
+/// the media is laid out at, so `reset_pinned_size` decides the box on the loop; the press leaves
+/// `pin.content` unchanged.
+/// XREF: `src/ui/preview_window/pin_geometry.rs::reset_pinned_size`.
 #[test]
 fn a_paired_press_asks_for_the_size_back_rather_than_writing_one() {
     let _room = the_room_to_itself();
@@ -552,7 +550,7 @@ fn a_paired_press_asks_for_the_size_back_rather_than_writing_one() {
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let _settings = DoubleClickSettings::stood_at(true, true);
 
-    // The same picture in the corner of the screen it is on, and a point well inside it.
+    // Same fixture as the centring test: corner picture, `StaticImage`, point in the content band.
     let room = work_area_at(0, 0);
     let content = (room.left, room.top, room.left + 400, room.top + 300);
     stand_pin(Some(overlay_pin(content, PinChrome::always())));
@@ -597,12 +595,10 @@ fn a_paired_press_asks_for_the_size_back_rather_than_writing_one() {
     }
 }
 
-/// A press on the media of a picture the wheel has taken inside its window carries the picture; a
-/// press on a picture that fills its window carries the window, exactly as it always has.
-///
-/// The two halves differ by nothing but what the wheel has done to the picture between them, which is
-/// the whole of the claim: the gesture is the same press, and which of the two things under it is the
-/// handle is the picture's own size against the window it is drawn in (see `PinZoom::picture_box`).
+/// `begin_pin_pan` takes the press for a pan only when `PinZoom::picture_box(size)` differs from the
+/// whole client box, i.e. the drawn picture overhangs its window (`fills` false: drawn > window + 1 px
+/// per axis); a picture that fits stays the window's handle. Both halves are the same press, differing
+/// only by the wheel zoom between them.
 #[test]
 fn a_press_on_a_picture_bigger_than_its_window_carries_the_picture_rather_than_the_window() {
     let _room = the_room_to_itself();
@@ -613,8 +609,8 @@ fn a_press_on_a_picture_bigger_than_its_window_carries_the_picture_rather_than_t
     let window = a_window_at(content);
     let dragging = || pin_state().and_then(|pinned| pinned.pin().and_then(|pin| pin.dragging));
 
-    // A picture the size of its window has nowhere to be carried, so the press stays the window's own
-    // handle and nothing is taken hold of.
+    // `for_test`'s `PinZoom::filling` leaves drawn (100x100) inside the 400x300 window (`fills`
+    // true): `begin_pin_pan` declines and no drag is taken.
     stand_pin(Some(overlay_pin(content, PinChrome::always())));
     assert!(
         !begin_pin_pan(hwnd, &window),
@@ -622,7 +618,7 @@ fn a_press_on_a_picture_bigger_than_its_window_carries_the_picture_rather_than_t
     );
     assert!(dragging().is_none(), "and nothing is taken hold of for one");
 
-    // And the same press on the same picture once the wheel has taken it inside that window.
+    // Same pin with `with_pin_zoom(.., 3.0)`: drawn 1200x900 overhangs the 400x300 window.
     stand_pin(Some(with_pin_zoom(
         overlay_pin(content, PinChrome::always()),
         3.0,
@@ -643,9 +639,8 @@ fn a_press_on_a_picture_bigger_than_its_window_carries_the_picture_rather_than_t
         "and the pointer is taken for the duration of the drag"
     );
 
-    // What a move carries the pan out to: the picture's own centre travels with the pointer, and the
-    // window it is drawn in does not move at all — which is the whole of the difference between a pan
-    // and the window drag it replaced.
+    // A move carries `PinZoom::pan` by the pointer delta and leaves `pin.content` (the window box)
+    // alone: the pan is a place, `zoom.drawn` stays 1200x900.
     super::probes::step_the_pin_drag_by(40, 25);
     unsafe { apply_pin_drag(hwnd) };
 
@@ -675,20 +670,17 @@ fn a_press_on_a_picture_bigger_than_its_window_carries_the_picture_rather_than_t
     stand_pin(previous_pin);
 }
 
-/// **A pan leaves the paint to the loop rather than taking one per position the pointer reports.**
+/// A pan does not paint per pointer report: `apply_pin_drag` writes `PinZoom::pan` and sets
+/// `A_PAN_OWES_A_REPAINT` (`a_pan_owes_a_repaint`); the loop paints on its tick, paced by
+/// `wait_for_the_compositor` while `pin_is_panning()`.
 ///
-/// A pan is the one gesture whose paint is the whole band composed through the sampler, because the
-/// picture being carried is drawn larger than its window (see `resample_into_band`) — 2.3 ms of a
-/// 1920x1080 band off a 3840x2160 frame, before the surface is cleared and `UpdateLayeredWindow` is
-/// handed it. A mouse reports a thousand positions a second, so a paint per position is four bands per
-/// frame of a 144 Hz display that display never puts up, on the one thread the preview loop's tick is
-/// also on: the tick that advances a playing picture does not come, and the animation stops while the
-/// hand moves and jumps when it has stopped.
-///
-/// What the move does instead is write where the picture has got to and say that the window owes one
-/// paint; the loop draws it on its own tick, its wait paced by the compositor while a pan is up. And
-/// the paint spends that: every paint of a pinned window composes the pan the pin holds at the moment
-/// it is drawn, whichever road asked for it (see `a_pan_owes_a_repaint`).
+/// WHY: a pan paint composes the whole band through the sampler (`resample_into_band`; ~2.3 ms
+/// measured for a 1920x1080 band off a 3840x2160 frame) and a mouse reports ~1000 positions/s on the
+/// thread the preview tick shares — a paint per pointer report starves the tick and stops the
+/// animation. Every pinned paint clears the latch up front (`the_pan_was_drawn` in
+/// `paint::render_pinned_preview_at`), so the paint carries the pan the pin holds at that moment and
+/// spends the debt.
+/// XREF: `src/ui/preview_window/pin_geometry.rs::{a_pan_owes_a_repaint, the_pan_owes_a_repaint, the_pan_was_drawn}`.
 #[test]
 fn a_pan_owes_the_loop_the_paint_that_carries_the_picture() {
     let _room = the_room_to_itself();
@@ -737,8 +729,8 @@ fn a_pan_owes_the_loop_the_paint_that_carries_the_picture() {
         "and the paint spends it: the picture on screen is the pan the pin holds"
     );
 
-    // A hand that has not moved asks for nothing, and the point is read live rather than from the
-    // message, so the same position twice is one answer (see `apply_pin_drag`).
+    // Same pointer position again: `apply_pin_drag`'s `drag.carried == point` early return means no
+    // pan change and no new repaint debt.
     unsafe { apply_pin_drag(hwnd) };
     assert!(
         !the_pan_owes_a_repaint(),
@@ -749,34 +741,29 @@ fn a_pan_owes_the_loop_the_paint_that_carries_the_picture() {
     stand_pin(previous_pin);
 }
 
-/// **The first press takes the pointer before it asks for the keyboard**, and that order is the
-/// whole of what makes a drag work on the first press rather than the second.
+/// The first press takes pointer capture before asking for the keyboard, and that order is what makes
+/// a drag work on the first press: a freshly appeared pin is not the foreground window (nothing
+/// activated it), so `press_the_pin` first begins the drag/resize (capture) and only then runs
+/// `pin_model::pin_take_focus` (`set_focusable(true)` -> `SetForegroundWindow` -> `SetFocus` ->
+/// `take_keyboard`; synchronous window-manager work that can deliver messages into this thread).
 ///
-/// A pin that has just appeared is not the window the user is in — nothing activated it — so the
-/// first press on it is a two-part press: begin the drag or the resize its place means, which is the
-/// pointer taken for this window so the moves that follow arrive here, and then make the pin the
-/// window the user is in. The second part is synchronous window-manager work, and on a press it is
-/// also *long* work: the window the keyboard is taken from has to be resolved into the ordinary
-/// window a hand-back goes to, which is a walk of the desktop (see `pin_lifecycle::the_window_behind`).
+/// WHY: asked in the other order, the hand's first moves queue behind that work and a hand already
+/// moving when the press lands drags nowhere ("first click-and-hold does nothing; second works").
+/// GOTCHA: the z-order walk (`pin_lifecycle::the_window_behind`) is not on this press path — it is
+/// deferred to `pin_window::hand_keyboard_back`; `pin_take_focus` only reads `GetForegroundWindow`.
 ///
-/// Asked in the other order, the hand's first moves land in a queue behind that walk, and a hand
-/// that is already moving when the press lands is a drag that goes nowhere: the user's "the first
-/// click-and-hold does nothing; the second works". So the pointer is taken first, always — and the
-/// press is answered as it always was, and the keyboard is still asked for afterwards (see
-/// `press_the_pin`).
-///
-/// The window is a recorder, because the two halves this test is about are both *of the window*: the
-/// capture a drag takes and the focus, foreground and style a keyboard costs. The pin's own facts —
-/// which edge a point is on, what a caption means — are the same ones the presses above are asked of.
+/// The window is `RecordedPinWindow` because both halves are calls on the window: the capture a drag
+/// takes and the focus/foreground/style a keyboard costs.
+/// XREF: `src/ui/preview_window/pin_input.rs::press_the_pin`,
+/// `src/ui/preview_window/pin_model.rs::pin_take_focus`.
 #[test]
 fn the_first_press_takes_the_pointer_before_it_asks_for_the_keyboard() {
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
 
-    // A picture standing at the corner of the screen it is on, with a frame to be resized by: the
-    // press below is a title-bar press and an edge press, which are the two ways a press on a pin is
-    // a hand taking hold of it.
+    // Corner picture with `PinFrame::Shaped`: the caption-strip press is a Move and the edge press a
+    // Resize, the two ways a press takes hold of a pin.
     let room = work_area_at(0, 0);
     let content = (room.left, room.top, room.left + 400, room.top + 300);
     let caption = pinned_caption_height(96, None);
@@ -787,9 +774,8 @@ fn the_first_press_takes_the_pointer_before_it_asks_for_the_keyboard() {
         *current = Some(media);
     }
 
-    // A point on the caption's empty strip rather than on one of its buttons: the buttons stand against
-    // the right edge, and a press on one of them is a button's press and takes no drag (see
-    // `pin_chrome::button_boxes`).
+    // x = 20 on the caption strip is left of every button (`pin_chrome::button_boxes` packs them
+    // against the right edge), so the press falls through to `press_carries_the_pin`.
     let on_the_strip = 20;
 
     let hwnd = HWND(0x1000 as *mut _);
@@ -799,7 +785,7 @@ fn the_first_press_takes_the_pointer_before_it_asks_for_the_keyboard() {
         Some(content),
     );
 
-    // The press, and the keyboard it asks for because the pin is not the window in front.
+    // Press with `wants_the_keyboard = true` (the pin is not the window in front).
     assert!(
         unsafe { press_the_pin(hwnd, on_the_strip, caption / 2, &window, true) },
         "a press on the caption is the pin's to act on"
@@ -836,9 +822,7 @@ fn the_first_press_takes_the_pointer_before_it_asks_for_the_keyboard() {
         "and what the press armed is the drag a title bar begins"
     );
 
-    // The same press on an edge of the window is a resize, and it is the pointer too: an edge is the
-    // other hand a press takes hold of a window with, and it is the one the user reported as needing
-    // a second press.
+    // Edge press (`x = 2`: left edge via `pin.resize_edge`), also capture before the keyboard.
     let edge_window = RecordedPinWindow::with(
         hwnd.0 as isize,
         Some((content.0 + 2, content.1 + caption + 100)),
@@ -866,9 +850,8 @@ fn the_first_press_takes_the_pointer_before_it_asks_for_the_keyboard() {
         "and what it armed is the resize of the left edge"
     );
 
-    // And a press on a pin that is already the window the user is in asks for no keyboard at all:
-    // the pointer is still taken, because that is the press's own, and nothing is asked of a
-    // keyboard the pin already holds.
+    // Press with `wants_the_keyboard = false` (the pin already has the foreground): capture only, no
+    // focus/foreground/style calls.
     let settled_window = RecordedPinWindow::with(
         hwnd.0 as isize,
         Some((content.0 + on_the_strip, content.1 + caption + 100)),
@@ -893,14 +876,11 @@ fn the_first_press_takes_the_pointer_before_it_asks_for_the_keyboard() {
     }
 }
 
-/// **A resize is the one drag the message pump takes a position at a time**, and the answer is what the
-/// pump asks before it leaves the rest of the pointer's positions for the tick after it.
-///
-/// A step of a resize is a paint — the whole band composed through the sampler at the box the window is
-/// being pulled to — so dispatching every position the pointer reports is a pump that never empties, and
-/// the tick below it is the one that advances a playing picture. A pan and a move are not that: both
-/// write where the hand has got to and nothing else (see `apply_pin_drag`), so their positions cost a
-/// lock each and the pump drains them all.
+/// The message pump dispatches at most one `WM_MOUSEMOVE` per tick while `pin_is_resizing()`, then
+/// breaks (`event_loop::run_preview_window`): a resize step composes the whole band through the
+/// sampler and blocks in `DwmFlush` (`apply_pin_drag`), so dispatching every pointer report (up to
+/// 1000/s) would starve the tick below that advances a playing picture. A move or pan only writes
+/// state (`apply_pin_drag`), so the pump drains those.
 #[test]
 fn only_a_resize_is_a_drag_the_pump_takes_a_position_at_a_time() {
     let _room = the_room_to_itself();
@@ -931,8 +911,8 @@ fn only_a_resize_is_a_drag_the_pump_takes_a_position_at_a_time() {
         "a pin with no hand on it is drag the pump paces nothing for"
     );
 
-    // A move carries the window and a pan the picture inside it: neither composes a band in the
-    // pointer's own message, so both are drained as fast as the pointer reports them.
+    // Move carries the window box; Pan writes `PinZoom::pan` and the repaint latch; neither composes
+    // a band in the pointer's message, so neither is paced by the pump.
     dragging(Some(PinDragAction::Move));
     assert!(
         !pin_is_resizing() && !pin_is_panning(),
@@ -944,7 +924,7 @@ fn only_a_resize_is_a_drag_the_pump_takes_a_position_at_a_time() {
         "and a pan of the picture is the loop's own paint rather than a step of the pump's"
     );
 
-    // An edge pulled is the one that paints where the pointer's message put it.
+    // Resize: the one drag `apply_pin_drag` paints synchronously (band compose + `DwmFlush`).
     dragging(Some(PinDragAction::Resize(edge(false, false, true, true))));
     assert!(
         pin_is_resizing() && !pin_is_panning(),

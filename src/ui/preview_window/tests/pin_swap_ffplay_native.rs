@@ -1,35 +1,38 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-// Repro for the fatal pin bug: a pin showing a 4K film through ffplay,
-// swapped onto a 1080p film the media engine plays, freezes the app —
-// audio of the new film plays, no video ever shows, the window stops
-// answering and the process has to be killed.
+// Repro (env-gated) for a fatal pin bug: a pin showing a 4K film through ffplay, swapped onto a
+// 1080p film the media engine plays natively, freezes the app — audio of the new film plays, no video
+// ever shows, the window stops answering and the process has to be killed.
 //
-// The test drives the real handoff `swap_pinned_media` performs on its
-// native arm (`stop_pinned_player`, then `video_player::play`, then the
-// held wait for the first frame), with real files, a real ffplay and the
-// real media engine, logging where it stalls.
+// The test drives the real handoff `pin_install::swap_pinned_media` performs on its native arm
+// (`stop_pinned_player`, then `video_player::play`, then the held first-frame wait), with real files,
+// a real ffplay and the real media engine, logging where it stalls.
 //
-// Env-gated like `video_take_cost`: `RHP_REPRO_HD` names a ~1080p film
-// the engine plays natively, `RHP_REPRO_UHD` a ~4K one handed to ffplay.
-// Without both, the test reports what to set and returns.
+// Env-gated the same way as `video_take_cost` (`src/readers/video_player/tests.rs`), but not
+// `#[ignore]`: `RHP_REPRO_HD` names a ~1080p film the media engine plays natively, `RHP_REPRO_UHD` a
+// ~4K one handed to ffplay. Without both variables and two existing files the test prints what to set
+// and returns.
+// GOTCHA: `Video Engine=Best` routes every film to mpv when mpv is installed
+// (`video_hw::resolve_video_engine`), failing the split check; needs ffplay installed and no mpv.
 fn repro_files() -> Option<(PathBuf, PathBuf)> {
     let hd = std::env::var("RHP_REPRO_HD").ok().map(PathBuf::from)?;
     let uhd = std::env::var("RHP_REPRO_UHD").ok().map(PathBuf::from)?;
     (hd.is_file() && uhd.is_file()).then_some((hd, uhd))
 }
 
-/// Load the way a pin swap loads: the real route (`Best` at the default
-/// configuration) and the real probe, so a mis-route fails loudly here
-/// rather than wedging the wait further down.
+/// Load `path` through the real pin-load route (`load_video_thumbnail`: `video_route` +
+/// `probe_video_geometry` + placeholder `MediaData`); a mis-route shows in the caller's split check
+/// (`NativeVideo` = media engine, `Video` = ffplay/mpv) before any wait.
 fn load_for_swap(path: &PathBuf) -> Option<MediaData> {
     load_video_thumbnail(path, 960, 600, PreviewScale::FitToScreen)
 }
 
-/// Wait for the engine's first frame the way `PinSwapHold::settle` does,
-/// with a deadline so a stall fails instead of hanging the suite. Returns
-/// what the wait ended with: the frame, or a description of the stall.
+/// Wait for the engine's first frame like `PinSwapHold::settle`'s native arm (`take_native_video_frame`
+/// / `is_playing` / `failing_before_a_frame`), with a deadline so a stall fails the test instead of
+/// hanging the suite; unlike the production wait it does not ask `a_video_only_retry_failed`.
+/// CONTRACT: `None` = a frame arrived; `Some(reason)` = wait abandoned (session stopped/failing) or the
+/// deadline passed with no frame. Logs `playing`/`failing` changes and a one-second heartbeat.
 fn wait_for_first_frame(held: &mut MediaData, what: &str, deadline: Duration) -> Option<String> {
     let started = Instant::now();
     let mut logged = Instant::now() - Duration::from_secs(99);
@@ -37,8 +40,8 @@ fn wait_for_first_frame(held: &mut MediaData, what: &str, deadline: Duration) ->
     let mut last_failing: Option<bool> = None;
 
     loop {
-        // The hold's own take, into the held file's buffer, on this thread —
-        // the preview thread in the app.
+        // The hold's own take: `take_native_video_frame` copies into this `MediaData`'s placeholder
+        // buffer; runs on this thread, the preview loop thread in the app.
         let frame = held.take_native_video_frame();
         let playing = video_player::is_playing();
         let failing = video_player::failing_before_a_frame().is_some();
@@ -95,18 +98,17 @@ fn ffplay_to_native_swap_delivers_a_frame() {
         codecs::mf_started()
     );
 
-    // Save the process-wide state this touches, so the next test walks
-    // into what it walked into before.
+    // Save the process-wide slots this test overwrites; restored before the final assert.
     let mut previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut m| m.take());
     let previous_pid = VIDEO_PID.load(Ordering::SeqCst);
     let previous_hwnd = VIDEO_HWND.load(Ordering::SeqCst);
 
     let mut failure: Option<String> = None;
 
-    // Prime the geometry the way hovers do before any pin exists: the
-    // route reads the *cached* pixel count, and an unmeasured film is
-    // handed to ffplay by design. Without this the fixtures would both
-    // route to ffplay and the test would prove nothing about the swap.
+    // Prime the geometry cache the way hovers do before a pin exists: `video_route` reads only
+    // `cached_video_source_pixels`, and an unmeasured film (`None`) is handed to ffplay by design
+    // (`video_hw::resolve_video_engine`). Without this both fixtures would route to ffplay and the
+    // split check below would fail.
     eprintln!("repro: probing both fixtures (real ffprobe)");
     match probe_video_geometry(&hd) {
         ProbedGeometry::Measured(g) => {
@@ -121,8 +123,8 @@ fn ffplay_to_native_swap_delivers_a_frame() {
         ProbedGeometry::Unmeasurable => eprintln!("repro: 4K probe UNMEASURABLE"),
     }
 
-    // The route has to split the fixtures the way the bug needs: the 4K
-    // film through ffplay, the 1080p one through the media engine.
+    // The split the bug needs: 4K -> `MediaType::Video` (ffplay), 1080p -> `MediaType::NativeVideo`
+    // (media engine).
     let uhd_media = load_for_swap(&uhd);
     let hd_media = load_for_swap(&hd);
     eprintln!(
@@ -152,9 +154,8 @@ fn ffplay_to_native_swap_delivers_a_frame() {
         ));
     }
 
-    // Baseline: the 1080p film straight into the engine, with no ffplay
-    // before it. If this already stalls, the machine (not the swap) is
-    // what cannot play the file here.
+    // Baseline: 1080p straight into the engine with no ffplay before it; a stall here is the machine,
+    // not the swap.
     if failure.is_none() {
         if let Some(mut held) = hd_media {
             let (w, h) = (held.current_width(), held.current_height());
@@ -169,11 +170,10 @@ fn ffplay_to_native_swap_delivers_a_frame() {
         }
     }
 
-    // The pin standing on the 1080p film first (the live native session
-    // the 1080p -> 4K leg of the bug tears down), then swapped onto the
-    // 4K film through ffplay, then swapped back: the full history.
+    // Full history: pin on 1080p native (leg 1, the live session the next leg tears down), then onto
+    // the 4K film through ffplay (leg 2), then back onto 1080p native (the swap under test).
     if failure.is_none() {
-        // Leg 1: pin shows 1080p natively, frames flowing.
+        // Leg 1: play 1080p natively, wait for a frame, install it in `CURRENT_MEDIA`.
         let mut live = load_for_swap(&hd);
         if live
             .as_ref()
@@ -195,16 +195,17 @@ fn ffplay_to_native_swap_delivers_a_frame() {
         }
     }
 
-    // Leg 2: swap onto the 4K film — the ffplay arm's own take-down of a
-    // LIVE native session, then a real ffplay.
+    // Leg 2: onto the 4K film via ffplay — the ffplay arm's take-down of a LIVE native session
+    // (`take_down_pinned_media`), then a real `start_video_playback`.
     if failure.is_none() {
         match load_for_swap(&uhd) {
             None => {
                 failure = Some("4K film would not load on the second pass".to_string());
             }
             Some(mut standing) => {
-                // The ffplay arm tears the whole standing media down first —
-                // this ends the LIVE native session leg 1 started.
+                // The ffplay arm tears the standing media down first: ends the live native session leg 1
+                // started. Placeholder paths: `take_down_pinned_media` passes them only to the PDF-viewer
+                // keep/close checks, so plain non-PDF names are enough.
                 eprintln!("repro leg 2: take_down_pinned_media ends the live session");
                 let (showing, coming) = (PathBuf::from("a.mp4"), PathBuf::from("b.mp4"));
                 take_down_pinned_media(&showing, &coming);
@@ -228,8 +229,8 @@ fn ffplay_to_native_swap_delivers_a_frame() {
                         *current = Some(standing);
                     }
 
-                    // The swap onto the 1080p film: the native arm's own two
-                    // calls, then the hold's own wait.
+                    // The swap under test, native arm: `stop_pinned_player` + `video_player::play`, then
+                    // the held first-frame wait (`PinSwapHold::settle`'s native route).
                     if let Some(mut held) = load_for_swap(&hd) {
                         let (w, h) = (held.current_width(), held.current_height());
                         eprintln!("repro swap: stop_pinned_player, then play 1080p at {w}x{h}");
@@ -243,9 +244,8 @@ fn ffplay_to_native_swap_delivers_a_frame() {
                         failure = wait_for_first_frame(&mut held, "swap", Duration::from_secs(20));
                         if failure.is_none() {
                             eprintln!("repro swap: first frame arrived — the handoff works");
-                            // The install: the held file becomes what is on screen,
-                            // and every tick after takes into it the way the loop's
-                            // own take does once the hold is over.
+                            // Install: the held media becomes `CURRENT_MEDIA`; later ticks take native
+                            // frames into it as the loop's own take does once the hold is over.
                             if let Ok(mut current) = CURRENT_MEDIA.lock() {
                                 *current = Some(held);
                             } else {
@@ -261,16 +261,17 @@ fn ffplay_to_native_swap_delivers_a_frame() {
         }
     }
 
-    // Phase E: rapid re-swap — abandon an OPENING session and begin
-    // another at once, the way a second pick supersedes a hold whose
-    // first frame has not landed. A Shutdown racing an async open that
-    // wedges the engine would hang here, not in the settled path above.
+    // Phase E: rapid re-swap — `stop_video_playback` (`video_player::stop` -> session shutdown) racing
+    // an async open that has not drawn, then `play` again at once, the way a second pick supersedes a
+    // hold whose first frame has not landed. A shutdown wedging an opening session would hang here,
+    // not in the settled paths above.
     if failure.is_none() {
         eprintln!("repro rapid: play 1080p and abandon before any frame");
         if let Some(mut opening) = load_for_swap(&hd) {
             let (w, h) = (opening.current_width(), opening.current_height());
             video_player::play(&hd, w, h, 0, probed_picture(&hd, w, h), true);
-            // No take at all: straight to the abandon a newer pick performs.
+            // No take: straight to the abandon a newer pick performs (`stop_video_playback` ->
+            // `video_player::stop` + kill process).
             stop_video_playback(&mut opening);
             eprintln!(
                 "repro rapid: abandoned while opening, playing={}",

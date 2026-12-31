@@ -1,14 +1,16 @@
-//! The window a pinned mpv film is drawn in: an enabled window of the desktop's that owns the pin's
-//! own window, standing in the band the picture is seen through, hidden for a park and shown again
-//! after it, and going down with the pin it was made for.
+//! The top-level window a pinned film is drawn in (mpv, FFmpeg's player, or a model viewer): an
+//! enabled window of the desktop's that owns the pin's own window, standing in the band the
+//! picture is seen through, hidden for a park and shown again after it, and going down with the
+//! pin it was made for.
 //!
-//! Beside it, the chrome it buries: the caption and the transport are painted into the pin's own
-//! layered surface, which a child composites over, so the strips of chrome live in windows of
-//! their own that stand over the host (see `pin_chrome_strips`).
+//! Beside it, the chrome the host would cover: the pin's own bitmap carries no chrome pixels, so
+//! the caption and the transport are painted into TLS surfaces and carried by layered child strips
+//! of the pin's own window that stand over the host (see `pin_chrome_strips`).
 //!
-//! Every test here stands a pin in a window of its own (see `pin_real_window`) and a film mpv is
-//! playing, because the host only exists for that pair: a film FFmpeg's player draws is a window of
-//! its own until its ticket, and every other kind is this app's own frame.
+//! Every test here stands a pin in a window of its own (see `pin_real_window`) and a standing film
+//! (`StandingFilm`: mpv by default, `ffplay_standing_film` for FFmpeg's player). The host exists
+//! only for a `MediaType::Video` pin on the mpv/FFmpeg route and for a model when f3d is available
+//! (`pin_film_host::the_film_is_shown_in_a_host`); every other kind is this app's own frame.
 
 use super::*;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -26,9 +28,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// The place a window of a test's own is put when it must not be on the user's screen.
 const NOWHERE: i32 = -32000;
 
-/// The hover's own window: the preview a `Hide` was posted for, which is not the pin's window.
+/// Stand-in for the hover's preview window (`PREVIEW_HWND`): the window a `Hide` is posted for,
+/// not the pin's window.
 ///
-/// Safety: the window is the caller's to destroy.
+/// SAFETY: the returned window is the caller's to destroy.
 unsafe fn a_hover_window_of_the_tests_own() -> HWND {
     let hwnd = unsafe {
         CreateWindowExW(
@@ -58,17 +61,18 @@ unsafe fn window_rect(hwnd: HWND) -> ScreenRegion {
 }
 
 /// A pin of a film standing in its own window at `box_`, with mpv as the engine that plays it and
-/// the pin's pid the one this process answers to.
+/// this test process recorded as the player.
 ///
-/// The process is the test's own rather than a player's, because what the host is asked for a film
-/// is the pid of the child mpv would make under it — and a child this test makes is a child of the
-/// same process by the same rule (see `the_hosted_player_is_drawing`).
+/// The pid is the test's own process: the host is asked for the player begun into it
+/// (`pin_film_host::the_pinned_player_was_begun_in_the_host` pairs `VIDEO_PID` with
+/// `hosted_player_pid`), and one process stands the player and its windows in
+/// (`pin_film_thumbnail::the_source_is_up` checks only `IsWindow` under `cfg(test)`).
 ///
-/// Every global written here is put back when the stand is dropped, and the two windows are the
-/// test's to destroy.
+/// `Drop` destroys the pin window it made, takes host, strips and thumbnail state down, and puts
+/// back every global swapped in `new`.
 ///
-/// It is shared with the tests of the taskbar button, because those are about what a button of a pin put
-/// away holds and the host is the window a film's button belongs to (see `pin_taskbar_window`).
+/// Shared with `src/ui/preview_window/tests/pin_taskbar_window.rs`: the host is the window a film's
+/// taskbar button belongs to (`pin_film_host::the_button_follows_the_screen`).
 pub(super) struct StandingFilm {
     pub(super) box_: ScreenRegion,
     pub(super) pin_hwnd: HWND,
@@ -81,16 +85,18 @@ pub(super) struct StandingFilm {
 }
 
 impl StandingFilm {
-    /// The same stand with the film drawing in the host: `drawn` is the player whose child under it
-    /// is the picture (see `the_hosted_player_is_drawing`), and it owns no window of the desktop's.
+    /// The same stand drawing in the host: `drawn` is recorded as the host's player
+    /// (`pin_film_host::note_hosted_player`) and named by `VIDEO_PID`; the host holds no top-level
+    /// player window (`VIDEO_HWND` stays 0).
     pub(super) fn drawn_in_the_host(&self, drawn: u32) {
         pin_film_host::note_hosted_player(drawn, None);
         VIDEO_PID.store(drawn, Ordering::SeqCst);
     }
 
-    /// The same stand taken up on a hover's player: the film is mpv's, and the window it is drawing
-    /// in is a window of the desktop's rather than the host's (see `the_pinned_player_was_begun_in_the_host`),
-    /// with `hovered` the process that owns it.
+    /// The same stand taken up on a hover's player: the host records no player
+    /// (`pin_film_host::note_hosted_player(0, None)`) and `hovered` is the hover player `VIDEO_PID`
+    /// names — a window of the desktop's rather than the host's, so
+    /// `pin_film_host::the_pinned_player_was_begun_in_the_host` is false for it.
     fn taken_up_from_a_hover(&self, hovered: u32) {
         pin_film_host::note_hosted_player(0, None);
         VIDEO_PID.store(hovered, Ordering::SeqCst);
@@ -102,27 +108,29 @@ impl StandingFilm {
         let previous_window = pin_real_window::real_pin_window();
         let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
         let previous_pid = VIDEO_PID.swap(unsafe { GetCurrentProcessId() }, Ordering::SeqCst);
-        // **A hosted film has no window of the desktop's**, so the road that would find one by pid
-        // is stood at nothing here (see `video_window_for`).
+        // A hosted player publishes no top-level handle: `VIDEO_HWND` is stood at 0
+        // (`video_window_for` prefers the hosted source window,
+        // `pin_film_thumbnail::the_source_window`, and only then reads `VIDEO_HWND`).
         let previous_hwnd = VIDEO_HWND.swap(0, Ordering::SeqCst);
-        // A host left by a test that took its pin's window down without taking the host with it is
-        // a handle to nothing by now; the stand begins from no host at all. Taken down before the
-        // player is noted, because taking it down forgets the player beside it.
+        // A host left by a test that took its pin's window down without the host is a dead handle;
+        // the stand begins from no host. ORDER: the host is taken down before the player is noted,
+        // because the take-down forgets the player beside it (`pin_film_host`).
         unsafe { pin_film_host::take_down_the_pin_film_host() };
-        // And no hover's either: a host the stand does not own would be the one a take-up promotes.
+        // And no hover's either: a host the stand does not own is the one a take-up would promote
+        // (`hover_film_host::take_down_the_hover_film_host`).
         unsafe { hover_film_host::take_down_the_hover_film_host() };
         pin_film_thumbnail::forget_the_thumbnail();
-        // And no strips either: they belong to the pin's window rather than to the host, so a
-        // take-down of the host leaves whatever handles a test before this one stood behind.
+        // And no strips: they belong to the pin's window rather than to the host, so taking the host
+        // down leaves whatever strip handles an earlier test stood behind
+        // (`pin_chrome_strips::take_the_strips_down`).
         unsafe { pin_chrome_strips::take_the_strips_down() };
-        // The host holds this test's own process, which is the pid of any child it makes: a film is
-        // drawn in the host only when the player begun into it is the one this app recorded (see
-        // `the_pinned_player_was_begun_in_the_host`).
+        // The host holds this test's own process; a film is drawn in the host only when the player
+        // begun into it is the one `pin_film_host::note_hosted_player` recorded
+        // (`pin_film_host::the_pinned_player_was_begun_in_the_host`).
         pin_film_host::note_hosted_player(unsafe { GetCurrentProcessId() }, None);
-        // **The stand's film is mpv's, so its player is one that answers a pipe** — which is how a
-        // frame is proved to be drawn rather than merely made (see
-        // `pin_film_host::the_hosted_frame_is_up`). A test that wants a frame answers it (see
-        // `the_hosted_player_has_the_frame`).
+        // The stand's film is mpv's, so its player answers a pipe: that is how a frame is proved
+        // drawn rather than merely made (`pin_film_host::the_hosted_frame_is_up`). A test that
+        // wants a frame answers it (`the_hosted_player_has_the_frame`).
         mpv_ipc::remember_pipe(
             unsafe { GetCurrentProcessId() },
             "a-standing-films-pipe",
@@ -135,9 +143,9 @@ impl StandingFilm {
         let box_ = (NOWHERE, NOWHERE, NOWHERE + 320, NOWHERE + 240);
         let mut pin = overlay_pin(box_, PinChrome::always());
         pin.path = PathBuf::from("a-film.mkv");
-        // The take-up's own question, asked of the film the way the loop asks it: the host exists
-        // only for a film whose pin the classification puts in a window of its own (see
-        // `pin_should_stand_in_its_own_window`).
+        // The take-up's own classification question, asked the way the loop asks it: the host
+        // exists only for a film whose pin stands in a window of its own
+        // (`pin_should_stand_in_its_own_window`).
         let its_own = pin_should_stand_in_its_own_window(Some(MediaType::Video), &pin.path);
         stand_pin(Some(pin));
         pin_stands_in_its_own_window(its_own);
@@ -167,25 +175,25 @@ impl StandingFilm {
 
 impl Drop for StandingFilm {
     fn drop(&mut self) {
-        // A handover armed by a take-up that never reached its settle — a test that failed
-        // before it disarmed — must not leak into the next test's chrome (see
-        // `pin_handover_armed`).
+        // A handover armed by a take-up that never settled (a test that failed before disarming)
+        // must not hold the next test's chrome down (`pin_film_host::pin_handover_armed`).
         pin_film_host::disarm_pin_handover();
-        // And a restore a test stood in place of the Shell's must not hold the next test's click
-        // back (see `the_restore_is_settling`).
+        // A restore a test stood in the Shell's place must not hold the next test's click back
+        // (`pin_film_host::the_restore_is_settling`).
         pin_film_host::stand_the_restore_noted_at(None);
-        // And neither note a click on the pair's button is read by, which the tests stand in the
-        // Shell's place and in this app's own (see
-        // `the_app_was_taken_away_while_the_pin_held_the_keyboard` and `the_app_moved_the_caret_just_now`).
+        // And neither click note a test stood in the Shell's or the app's own place
+        // (`the_app_was_taken_away_while_the_pin_held_the_keyboard`,
+        // `the_app_moved_the_caret_just_now`).
         pin_film_host::stand_the_app_taken_away_with_the_caret_at(None);
         pin_film_host::stand_the_caret_moved_at(None);
-        // And not the taskbar's thread either, which is a desktop's answer rather than a test's (see
-        // `pin_film_host::the_taskbars_thread`).
+        // And not the taskbar's thread, which is a desktop's answer rather than a test's
+        // (`pin_film_host::the_taskbars_thread`).
         pin_film_host::stand_the_taskbars_thread_at(None);
         unsafe {
             pin_film_host::take_down_the_pin_film_host();
-            // The strips with the host: the window going down destroys them, and the handles must
-            // not outlive the windows (see `take_the_strips_down`).
+            // The pin window is reused across tests (`pin_real_window::hide_real_pin_window`), so
+            // the strips and popups are destroyed with their layered surfaces and their handle
+            // slots cleared (`pin_chrome_strips::take_the_strips_down`).
             pin_chrome_strips::take_the_strips_down();
         }
         pin_real_window::stand_real_pin_window_for_a_test(self.previous_window);
@@ -206,36 +214,35 @@ impl Drop for StandingFilm {
     }
 }
 
-/// The film drawing in the host, on the road both engines are on: a window of the player's own,
-/// recorded as the source the Shell draws into `_host` (see `pin_film_thumbnail`). It is this
-/// process's window, which is the player every stand in this file records, and the caller destroys
-/// it.
+/// The player's own window as the film's source: a suite window of this process
+/// (`a_players_own_window`), recorded for `VIDEO_PID` with `pin_film_thumbnail::note_the_source`.
+/// `_host` is unused (registration takes the host from `pin_film_host::film_host`); the caller
+/// destroys the returned window.
 pub(super) unsafe fn a_source_of_the_host(_host: HWND) -> HWND {
     let source = unsafe { a_players_own_window() };
     pin_film_thumbnail::note_the_source(source, VIDEO_PID.load(Ordering::SeqCst));
     source
 }
 
-/// The hosted player's own pipe, and the player's word that the frame it is standing on is on
-/// screen: the second the hover froze at, and a video output configured for that frame (see
-/// `the_hosted_frame_is_presented`).
+/// Stand the hosted player's pipe and its frame answers: `time-pos` at `at` and `vo-configured`
+/// `true`, which together satisfy `pin_film_host::the_hosted_frame_is_presented`.
 fn the_hosted_player_has_the_frame(pid: u32, at: &str) {
     mpv_ipc::remember_pipe(pid, "the-hosted-players-pipe", false);
     mpv_ipc::answer_a_read(pid, "time-pos", Some(at));
     mpv_ipc::answer_a_read(pid, "vo-configured", Some("true"));
 }
 
-/// Every erase a stand-in host was handed, by window: whether a point inside the child the test gave
-/// it, a point outside that child, and a point beyond the box it was made at were in the device
-/// context's system region (see `an_erase_is_clipped_out_of_a_childs_box_where_the_window_asks_it_to_be`).
-/// One erase as the watcher recorded it: the window, whether a point inside and one outside were
-/// in the clip region, and whether a point past the box was.
+/// One erase as `record_the_erase_clip` saw it: the window, whether a point inside the child and
+/// one outside it were in the device context's system region, and whether a point past the box
+/// was.
 type EraseClip = (isize, bool, bool, bool);
 
+/// Every erase the probe windows of
+/// `an_erase_is_clipped_out_of_a_childs_box_where_the_window_asks_it_to_be` were handed.
 static ERASE_CLIPS: Lazy<Mutex<Vec<EraseClip>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// A window of a test's own that records what an erase of it is clipped to, and answers the erase the
-/// way the hosts do.
+/// A window of a test's own (class `ERASE_PROBE_CLASS`) that records what an erase of it is
+/// clipped to and answers the erase the way the hosts do, returning 1 ("handled").
 unsafe extern "system" fn record_the_erase_clip(
     hwnd: HWND,
     msg: u32,
@@ -248,12 +255,12 @@ unsafe extern "system" fn record_the_erase_clip(
 
     if msg == WM_ERASEBKGND {
         let dc = HDC(wparam.0 as *mut _);
-        // SAFETY: the region is this call's own, and the context is the one Windows handed the erase
-        // with; both are given up before this answers.
+        // SAFETY: the region is this call's own and the context is the one Windows handed the erase
+        // with; the region is deleted before this returns.
         unsafe {
             let region = CreateRectRgn(0, 0, 0, 0);
-            // The system region a window is erased within is in screen coordinates, so the two
-            // points the window is asked about are taken from its client box onto the desktop.
+            // The system region of a window's erase DC is in screen coordinates, so the three
+            // probe points are taken from the client box onto the desktop.
             let mut childs_corner = POINT { x: 8, y: 8 };
             let mut outside = POINT { x: 240, y: 200 };
             // Beyond the box the window is made at, so that a strip a grow has exposed is a point
@@ -278,15 +285,18 @@ unsafe extern "system" fn record_the_erase_clip(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// **`WS_CLIPCHILDREN` is the whole of why the fill cannot touch the live film, and this is that
-/// premise measured rather than assumed.** A window painted the way the hosts are — nothing but an
-/// erase of its own, wearing `NULL_BRUSH` — is handed a device context by Windows whose system
-/// region has no pixel of its child in it, which is what lets `paint_the_host_behind_the_film`
-/// stretch a picture over the whole client box. The second window here wears no such bit and answers
-/// the other way, so it is the bit and not the box that does it.
+/// `WS_CLIPCHILDREN` keeps a `NULL_BRUSH` window's own erase off its children, measured here
+/// rather than assumed: both host classes wear the bit (`pin_film_host::create_raw_host`,
+/// `hover_film_host::create`) and erase their whole client black (`paint_the_host_behind_the_film`).
 ///
-/// It is a window of the test's own rather than a host, because what is being joined is Windows' own
-/// behaviour: the message arriving to a class with no brush at all, and the context it brings.
+/// The probe window with `WS_POPUP | WS_CLIPCHILDREN` is handed an erase DC whose system region
+/// excludes its child's box, while the rest of its client — and any strip a grow exposes — is
+/// erased; the second window, wearing no such bit, is erased right across its child. The film
+/// itself is the Shell's DWM thumbnail composed over the host's client (`pin_film_thumbnail`), not
+/// a child, so the erase only has to leave any child alone.
+///
+/// It is a window of the test's own rather than a host because what is joined is Windows' own
+/// behaviour: the erase message reaching a class with no brush at all, and the context it brings.
 #[test]
 fn an_erase_is_clipped_out_of_a_childs_box_where_the_window_asks_it_to_be() {
     use windows::Win32::Graphics::Gdi::{
@@ -344,11 +354,12 @@ fn an_erase_is_clipped_out_of_a_childs_box_where_the_window_asks_it_to_be() {
                 None,
             )
             .expect("a child of the window's, in this process");
-            // Shown, because a window's visible region — which is what it is erased within — is the
-            // desktop's, and a window off it has none to be asked about. It is shown by the suite's
-            // own road rather than created visible: a window created visible is activated wherever
-            // it stands, and it is made unseen at the same time, so the region the erase is asked
-            // about is a real window's and nothing of it is drawn (see `a_window_of_the_suite`).
+            // Shown, because the visible region an erase is clipped to is on the desktop and a
+            // window off it has none to ask about. Shown by the suite's own road
+            // (`show_a_window_of_the_suite`), not created visible: a visible creation activates
+            // the window where it stands, and this one is layered at alpha 0 from creation, so a
+            // real window's region is measured and nothing reaches the screen
+            // (`a_window_of_the_suite`).
             show_a_window_of_the_suite(parent);
             assert!(
                 IsWindowVisible(parent).as_bool(),
@@ -370,8 +381,8 @@ fn an_erase_is_clipped_out_of_a_childs_box_where_the_window_asks_it_to_be() {
     };
     let clipped = erases_of(stands[0].0);
     let unclipped = erases_of(stands[1].0);
-    // Every erase of it, because a window is erased in pieces and an erase that covered its child
-    // in any of them is a fill over the film.
+    // Every erase of it: a window is erased in pieces, so an erase covering its child in any piece
+    // would be a fill over the child.
     assert!(
         !clipped.is_empty() && clipped.iter().all(|(inside, _)| !inside),
         "no erase of a window wearing the bit covers its child: {clipped:?}"
@@ -385,9 +396,9 @@ fn an_erase_is_clipped_out_of_a_childs_box_where_the_window_asks_it_to_be() {
         "while a window wearing no such bit is erased right across its child, which is the bit doing          it: {unclipped:?}"
     );
 
-    // **And a window that grows is erased of the strip it has gained.** The band a drag grows is
-    // filled by this message and nothing else: the box is put wider and taller, and the erase that
-    // follows it is asked which of the box it covered.
+    // And a window that grows is erased of the strip it has gained: the band a drag grows is filled
+    // by this message and nothing else. The box is put wider and taller, and the erase that follows
+    // is asked which of the box it covered.
     let (grown, _, _) = stands[0];
     let counted = clips.len();
     drop(clips);
@@ -444,10 +455,11 @@ fn a_surface_of(width: u32, height: u32, colour: [u8; 4]) -> DibSurface {
     }
     surface
 }
-/// **A hover's own host is erased black whatever a pin is holding.** The two hosts share one erase
-/// road — a pin taken up on a hover's running film keeps that window (see `hover_film_host`) — and
-/// the road paints the picture only for the window the pin is drawing through, so a hover's band is
-/// the black it always was.
+/// A hover's own host erases black whatever a pin is holding: both host classes route
+/// `WM_ERASEBKGND` to `pin_film_host::answer_a_host` -> `paint_the_host_behind_the_film`, which
+/// fills the client black and returns 1; the film is the Shell's thumbnail composed over the host
+/// (`pin_film_thumbnail`), never painted by this app. A pin that promotes the hover host keeps the
+/// same window (`hover_film_host`).
 #[test]
 fn a_hovers_own_host_is_erased_black_with_a_pins_frame_in_hand() {
     let _room = the_room_to_itself();
@@ -455,9 +467,9 @@ fn a_hovers_own_host_is_erased_black_with_a_pins_frame_in_hand() {
     unsafe { pin_film_host::take_down_the_pin_film_host() };
     let host = unsafe { hover_film_host::take_up_the_hover_film_host((0, 0, 64, 48)) }
         .expect("the hover's host");
-    // The take-up places the host on the desktop, so it is made composited-as-nothing here: a host an
-    // earlier test left on screen is a black rectangle of the app's over the user's desk (see
-    // `keep_a_window_of_the_suite_unseen`).
+    // The take-up places the host at the given box on the desktop; made composited-as-nothing here
+    // (`keep_a_window_of_the_suite_unseen`: layered at `LWA_ALPHA` 0) so a host an earlier test left
+    // on screen is no black rectangle of the app's over the user's desk.
     unsafe { keep_a_window_of_the_suite_unseen(host) };
 
     let mut client = RECT::default();
@@ -495,11 +507,13 @@ fn a_hovers_own_host_is_erased_black_with_a_pins_frame_in_hand() {
 
     unsafe { hover_film_host::take_down_the_hover_film_host() };
 }
-/// A film in the pin's own host is a child of the pin's window: it has no place in the desktop's
-/// order, no band to hold, and no style of this app's to wear. Every road that places, styles,
-/// raises or tells a top-level player's window is answered for it by the host — and every one of
-/// them is left working unchanged for a film that *is* a window of the desktop's (see
-/// `the_pinned_player_was_begun_in_the_host`).
+/// A film drawn through the pin's host is the player's own top-level window, the source the Shell
+/// draws into the host by thumbnail (`pin_film_thumbnail`): it holds no band, and the style it
+/// wears is `pin_film_thumbnail::adopt_the_source`'s, not this app's top-level one.
+///
+/// Every road that places, styles, raises or tells a top-level player's window answers first for
+/// it with `pin_film_host::the_pinned_player_was_begun_in_the_host` and leaves it unchanged — and
+/// each still works for a film that is a top-level window of the desktop's.
 #[test]
 fn the_top_level_roads_leave_a_hosted_player_alone() {
     let _room = the_room_to_itself();
@@ -525,15 +539,17 @@ fn the_top_level_roads_leave_a_hosted_player_alone() {
         );
     }
 
-    // The band a hosted film holds is the pin's own: the player's flag is not the pin's to correct.
+    // A hosted film is ordered with the pin as a pair (`pin_film_host::place_the_pin_in_the_band`);
+    // no `ontop` property is asked of its player.
     settle_pinned_mpv_ontop();
     assert!(
         mpv_ipc::noted_lines().is_empty(),
         "a player drawn into the pin's own host is told nothing about a band of the desktop's"
     );
 
-    // The style list is the top-level player's: a hosted player's window stands inside the pin's own
-    // and takes no press of its own, so it needs none of it.
+    // The style list is the top-level player's: a hosted film's source is styled by
+    // `pin_film_thumbnail::adopt_the_source` (`source_ex_style`), and `player_ex_style_for` and
+    // `apply_noactivate_to_hwnd` both answer unchanged for a hosted player.
     assert_eq!(
         player_ex_style_for(0),
         0,
@@ -577,8 +593,8 @@ fn the_top_level_roads_leave_a_hosted_player_alone() {
     note_player_process(pid, previous_image);
 }
 
-/// A window of the desktop's, standing nowhere in particular: what the top-level roads are asked
-/// about in place of a player of this app's, which a test never begins.
+/// A window of the desktop's, standing nowhere in particular: the stand-in for a top-level player
+/// window of this app's that the top-level roads are asked about (a test begins no real player).
 unsafe fn a_window_of_the_desktops() -> HWND {
     unsafe {
         CreateWindowExW(
@@ -599,9 +615,10 @@ unsafe fn a_window_of_the_desktops() -> HWND {
     .expect("a stand-in window for a player's")
 }
 
-/// The film's host goes down with the pin it drew it for: a window of this app's own that stood in
-/// the pin's band, and a handle left standing for the pin after it is a band of nothing the next
-/// pin would take up as its picture (see `pin_film_host`).
+/// The film's host goes down with the pin it drew it for (`end_pin` ->
+/// `pin_lifecycle::end_pin_beside_the_state` -> `pin_film_host::take_down_the_pin_film_host`): a
+/// host handle left standing after the pin is a band of nothing the next pin would take up as its
+/// picture.
 #[test]
 fn a_pin_that_ends_takes_its_film_host_with_it() {
     let _room = the_room_to_itself();
@@ -621,9 +638,9 @@ fn a_pin_that_ends_takes_its_film_host_with_it() {
     );
 }
 
-/// The film's host is the band, and the band is what a resize changes: the host follows the pin's
-/// box wherever the loop is told it, without a player's geometry being touched (see
-/// `place_the_pin_film_host`).
+/// The film's host is the band, and a resize changes the band: the host follows the pin's box
+/// wherever the loop is told it, without the player's source window being asked for a box
+/// (`pin_film_host::place_the_pin_film_host`).
 #[test]
 fn the_film_host_follows_the_pins_band() {
     let _room = the_room_to_itself();
@@ -631,9 +648,10 @@ fn the_film_host_follows_the_pins_band() {
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
 
-    // A resize of the pin's window hands the media band another box, and the loop lays the window
-    // out around it: the host is the band inside that window, so it is the same box the picture
-    // would be shown in.
+    // A resize of the pin's window hands the media band another box and the loop lays the window
+    // out around it (`place_pinned_siblings` -> `ensure_pinned_sibling_box` ->
+    // `pin_film_host::place_the_pin_film_host`): the host stands in the band, the box the picture
+    // is seen through.
     let wider = (
         film.box_.0,
         film.box_.1,
@@ -649,8 +667,8 @@ fn the_film_host_follows_the_pins_band() {
         "the host stands in the band the pin now shows its film through"
     );
 
-    // And a host that is not on screen yet is still placed at the band it is given: the picture's
-    // window is never hidden with a pin up, so a placement is a placement and never a show.
+    // A host not on screen yet is still placed at the band it is given: `place_the_pin_film_host`
+    // only moves the host (no show); the tick's road shows it once the film is drawing.
     let taller = (wider.0, wider.1, wider.0 + 400, wider.1 + 500);
     ensure_pinned_sibling_box(taller);
     assert_eq!(
@@ -660,7 +678,9 @@ fn the_film_host_follows_the_pins_band() {
     );
 }
 
-/// **A film host moved by Windows (e.g. Win+Shift+Left/Right) synchronizes the pin chrome window.**
+/// A film host moved by Windows (Win+Shift+Arrow, Aero Snap): `answer_a_host` on
+/// `WM_WINDOWPOSCHANGED` -> `pin_film_host::sync_pin_with_film_host_position` writes the pin's
+/// content box and moves the pin and its chrome strips to match.
 #[test]
 fn the_pin_follows_the_film_hosts_motion() {
     let _room = the_room_to_itself();
@@ -695,7 +715,8 @@ fn the_pin_follows_the_film_hosts_motion() {
     );
 }
 
-/// **A pin chrome window moved synchronizes the film host window.**
+/// A pin window moved (dragged, or a content box written and placed): `sync_film_host_from_pin`
+/// re-places the host at `pinned_content()` (`pin_film_host::place_the_pin_film_host`).
 #[test]
 fn the_film_host_follows_the_pin_windows_motion() {
     let _room = the_room_to_itself();
@@ -718,9 +739,9 @@ fn the_film_host_follows_the_pin_windows_motion() {
         "the film host is synchronized when the pin chrome window is moved"
     );
 }
-/// A hover's film drawn in the app-owned top-level host, with the player's own window adopted as the
-/// source the Shell draws into it: the state a take-up can promote into the pin rather than begin
-/// again.
+/// A hover's film drawn in the app-owned top-level host: the player's own window is the source the
+/// Shell draws into it (`a_source_of_the_host`), the state a take-up promotes into the pin instead
+/// of beginning again.
 pub(super) struct HostedHover {
     pub(super) host: HWND,
     pub(super) source: HWND,
@@ -734,8 +755,8 @@ impl HostedHover {
             .expect("the hover's own host");
         hover_film_host::note_hover_film_host_player(pid, path);
         let source = unsafe { a_source_of_the_host(host) };
-        // A host is shown once the Shell has composed its registration, which a suite has no
-        // compositor to answer for (see `pin_film_thumbnail::stand_the_composed_road_in`).
+        // A host is shown only once the Shell has composed its registration in it, which the suite
+        // has no compositor to answer for (`pin_film_thumbnail::stand_the_composed_road_in`).
         pin_film_thumbnail::stand_the_composed_road_in(Some(true));
         unsafe { hover_film_host::reveal_the_hover_film_host(pid, film.box_) };
         note_video_loop(pid, path, film.box_, at, None);
@@ -752,14 +773,14 @@ impl Drop for HostedHover {
         }
         forget_video_loop(self.pid);
         pin_film_thumbnail::stand_the_composed_road_in(None);
-        // The source this hover stood is the suite's own, and the stand is what made it: put away here,
-        // so that a test that keeps the guard to the end of its body owes nothing for it.
+        // The source this hover stood is a suite window (`a_players_own_window`); put away here so a
+        // test that keeps the guard to the end of its body owes nothing for it.
         unsafe { put_away_a_window_of_the_suite(self.source) };
     }
 }
-/// An FFmpeg hover that was already in the app's host is taken up the same way mpv's is: the same
-/// pid, the same source, the same host handle, promoted into the pin with nothing begun again. This
-/// is the seamless hover-to-pin take-up: no relaunch, no black flash.
+/// An FFmpeg hover already in the app's host is taken up the way mpv's is: same pid, same source,
+/// same host handle, promoted into the pin with nothing begun again (`restart_count` stays 0), so
+/// there is no relaunch and no black frame.
 #[test]
 fn an_ffplay_hover_taken_up_is_moved_into_the_pin_not_begun() {
     let _room = the_room_to_itself();
@@ -822,8 +843,13 @@ fn an_ffplay_hover_taken_up_is_moved_into_the_pin_not_begun() {
     );
 }
 
-/// Hover→pin promotion promotes the live host BEFORE painting the pin window so the band is
-/// directly hit-testable transparent (`[1, 1, 1, 1]`) over the live video host with zero hides.
+/// Hover->pin promotion promotes the live host before the first pin paint: the host stays visible
+/// (`IsWindowVisible`) and the band the pin paints over it is the alpha-1 hit-test claim
+/// (`[1, 1, 1, 1]`) over the live video host, never opaque black or a frozen still.
+///
+/// GOTCHA: `pin_real_window::the_appwindow_shows` is never written (`write_the_pin_window_appwindow`
+/// updates the ex style live), so its empty assertion proves nothing; the host's visibility is the
+/// checked fact.
 #[test]
 fn a_promoted_take_up_paints_transparent_band_over_live_host_without_hiding() {
     let _room = the_room_to_itself();
@@ -859,16 +885,13 @@ fn a_promoted_take_up_paints_transparent_band_over_live_host_without_hiding() {
     drop(hover);
 }
 
-/// **A take-up on a hover's mpv film takes the hover's own host up as the pin's host**: the same
-/// window, the same player, the same child, and no second decode.
+/// A take-up on a hover's film promotes the hover's own host as the pin's host: same window, same
+/// player, same source and registration, no second decode.
 ///
-/// The fault this is a regression test for: the take-up on the road where the pin's chrome is owned
-/// by its film's host refused to re-parent a hover's host into the pin — that was the airspace the
-/// road exists to be rid of — and fell back to freezing the hover and beginning the pin's own player.
-/// The pin appeared a pause after the key, and the file was opened twice. The hover's host is already
-/// the window this road wants (top-level, not layered, holding the player this app began into it), so
-/// the take-up promotes it instead: a style, an owner, a band and a box change, and the picture on
-/// the screen is the same player's from the key to the film.
+/// WHY: the host must stay a top-level desktop window for the Shell thumbnail (`pin_film_thumbnail`),
+/// so promotion re-parents nothing (`pin_film_host::promote_the_hover_film_host`): it changes style,
+/// owner, band and box only, and the pin's chrome becomes the host's owned window. A road that
+/// instead froze the hover and began the pin's own player paid a pause and decoded the file twice.
 #[test]
 fn an_owned_pin_takes_a_hovered_film_up_by_promoting_its_host() {
     let _room = the_room_to_itself();
@@ -922,8 +945,9 @@ fn an_owned_pin_takes_a_hovered_film_up_by_promoting_its_host() {
         "and it is the one picture the promoted host draws"
     );
 
-    // The host a hover had is the host a pin has: a window of the desktop's, the Shell's to list, and
-    // not the band nothing may cover or the press that falls through it.
+    // The host a hover had is the host a pin has: a top-level window of the desktop's (no
+    // `WS_CHILD`, no `WS_EX_TRANSPARENT`/`WS_EX_TOOLWINDOW`, not layered), listed by the Shell
+    // (`WS_EX_APPWINDOW`), owning the pin's window (`GetWindow(pin, GW_OWNER)`).
     assert_eq!(
         unsafe { GetWindowLongPtrW(hover.host, GWL_STYLE) } & WS_CHILD.0 as isize,
         0,
@@ -965,8 +989,8 @@ fn an_owned_pin_takes_a_hovered_film_up_by_promoting_its_host() {
         "the picture never left the screen"
     );
 
-    // Nothing of the relaunch road ran: no player was held frozen, no handover waited, no pause was
-    // sent and no frame read back.
+    // Nothing of the relaunch road ran: no player held frozen, no handover armed, no pause sent and
+    // no frame read back.
     assert!(
         !pin_film_host::pin_handover_armed(),
         "no wait for a second player's first frame"
@@ -982,10 +1006,10 @@ fn an_owned_pin_takes_a_hovered_film_up_by_promoting_its_host() {
             .any(|line| line.contains("pause")),
         "the film is neither frozen nor released: it simply carries on"
     );
-    // **The one read a take-up owes is the crop's own question**: what area the player says it is
-    // drawing the film into, asked once for the client the source answers with (see
-    // `pin_film_thumbnail::the_pictures_area`). Nothing a second launch would ask for is asked — no
-    // frame, no position, no output state — and no player is begun for it.
+    // The one read a take-up owes is the crop's own question: the output area the player reports
+    // drawing into (`osd-dimensions`), asked for the source's client
+    // (`pin_film_thumbnail::the_pictures_area` -> `the_outputs_area`). No frame, position or output
+    // state a second launch would ask for is read, and no player is begun for it.
     let reads = mpv_ipc::noted_reads();
     assert!(
         reads
@@ -999,8 +1023,8 @@ fn an_owned_pin_takes_a_hovered_film_up_by_promoting_its_host() {
         "the hover's handle is handed over rather than left to destroy the pin's host"
     );
 
-    // And a show of the pin already standing over its film — a box change, the tick's restore — is not
-    // a second launch either.
+    // A show of the pin already standing over its film (a box change, the tick's restore) is not a
+    // second launch either.
     unsafe { show_pinned_window(film.pin_hwnd) };
     assert_eq!(
         restart_count(),
@@ -1019,22 +1043,22 @@ fn an_owned_pin_takes_a_hovered_film_up_by_promoting_its_host() {
     drop(film);
 }
 
-/// A hover whose FFmpeg player has not put its window up at take-up cannot be moved, so the pin
-/// falls back to its own hosted launch: exactly one player is begun, never two.
+/// A hover whose FFmpeg player has no source up at take-up cannot be adopted, so the pin falls back
+/// to its own hosted launch: exactly one player is begun, never two.
 #[test]
 fn a_hover_that_cannot_be_adopted_falls_back_to_one_pinned_launch() {
     let _room = the_room_to_itself();
     let film = ffplay_standing_film();
     let path = PathBuf::from("a-film.mkv");
     with_pin(|pin| pin.path = path.clone());
-    // **A hover the pin cannot take up**: the host holds its player, and that player has no source,
-    // which is a film whose window is not up yet (see `the_hover_player_is_drawing`).
+    // A hover the pin cannot take up: the host holds its player, and that player has no source
+    // (`the_hover_player_is_drawing` requires `pin_film_thumbnail::the_source_is_up`).
     let hovered = 0x7FFF_FFFB;
     let host = unsafe { hover_film_host::take_up_the_hover_film_host((0, 0, 320, 180)) }
         .expect("the hover's host");
-    // Placed on the desktop by the take-up, and made composited-as-nothing for the reason
-    // `a_hovers_own_host_is_erased_black_with_a_pins_frame_in_hand` gives (see
-    // `keep_a_window_of_the_suite_unseen`).
+    // The take-up places the host at the given box on the desktop; made composited-as-nothing here
+    // for the reason `a_hovers_own_host_is_erased_black_with_a_pins_frame_in_hand` gives
+    // (`keep_a_window_of_the_suite_unseen`).
     unsafe { keep_a_window_of_the_suite_unseen(host) };
     hover_film_host::note_hover_film_host_player(hovered, &path);
     VIDEO_PID.store(hovered, Ordering::SeqCst);
@@ -1060,7 +1084,7 @@ fn a_hover_that_cannot_be_adopted_falls_back_to_one_pinned_launch() {
 }
 
 /// The pin's own level is put on the moved player, and the transport continues from the hover's
-/// playhead rather than from a frozen second.
+/// playhead rather than from zero.
 #[test]
 fn a_hosted_hover_move_keeps_its_clock_and_takes_the_pins_volume() {
     let _room = the_room_to_itself();
@@ -1109,10 +1133,10 @@ fn a_hosted_hover_move_keeps_its_clock_and_takes_the_pins_volume() {
     mpv_ipc::forget_pipe(hover.pid);
 }
 
-/// **The hover is frozen where it stands and the pin's player is begun on the very second its picture
-/// is at** — read back off the player rather than estimated from this app's clock, because the frame
-/// the user is looking at is mpv's own last one and the two pictures have to be the same frame for the
-/// swap to be invisible (see `begin_the_pinned_film_at_the_hovers_frame`).
+/// The hover is frozen where it stands and the pin's player is begun on the very second its picture
+/// is at: read back off the player (`time-pos`) rather than estimated from this app's clock,
+/// because the frame the user sees is mpv's own last one and both pictures must be the same frame
+/// for the swap to be invisible (`pin_playback::begin_the_pinned_film_at_the_hovers_frame`).
 #[test]
 fn the_hover_is_frozen_on_its_own_frame_and_the_pin_begins_there() {
     let _room = the_room_to_itself();
@@ -1125,8 +1149,9 @@ fn the_hover_is_frozen_on_its_own_frame_and_the_pin_begins_there() {
     mpv_ipc::clear_reads();
     mpv_ipc::remember_pipe(hovered, "the-hovers-pipe", false);
     mpv_ipc::answer_a_read(hovered, "time-pos", Some("412.500000"));
-    // **The pin holds the front, so its player is owed no band ask** (see `mpv_ipc::set_ontop`):
-    // what this test is about is the one line the frozen hover is told.
+    // The pin holds the front, so the launched player is owed no band ask:
+    // `start_mpv_video_playback` sends `mpv_ipc::set_ontop(pid, false)` only when `pinned()` and
+    // `!pin_holds_the_front()`. What this test is about is the one line the frozen hover is told.
     let always_on_top = CONFIG.lock().ok().map(|config| config.pin_always_on_top);
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = true;
@@ -1183,9 +1208,9 @@ fn the_hover_is_frozen_on_its_own_frame_and_the_pin_begins_there() {
     drop(film);
 }
 
-/// **A read that does not answer leaves the clock as the second to begin on**, and the take-up goes
-/// ahead: a frozen picture this app cannot read is still a frozen picture, and the pin is begun where
-/// it would have been begun before the read existed.
+/// A read that does not answer leaves the clock as the second to begin on, and the take-up goes
+/// ahead: a frozen picture this app cannot read is still a frozen picture, and the pin is begun on
+/// the caller's estimate, as it was before the read existed (`pin_playback::freeze_the_hover`).
 #[test]
 fn a_read_that_does_not_answer_leaves_the_clock_as_the_second() {
     let _room = the_room_to_itself();
@@ -1225,9 +1250,10 @@ fn a_read_that_does_not_answer_leaves_the_clock_as_the_second() {
     drop(film);
 }
 
-/// **The hover is retired at the swap and not before it**: it is the picture on screen for the whole
-/// wait, and a player parked for the loop's retirement would be ended the moment the pin's window was
-/// under the host — which is the flash this whole road is (see `pin_film_host::FrozenHover`).
+/// The hover is retired at the swap and not before it: it is the picture on screen for the whole
+/// wait, and a player parked for the loop's retirement (`video_retire::retire_replaced_player`)
+/// would be ended as soon as the replacement's source window is up — before its frame is proved —
+/// leaving a blank band while the new player decodes (`pin_film_host::FrozenHover`).
 #[test]
 fn the_frozen_hover_is_retired_only_once_the_pin_has_the_frame() {
     let _room = the_room_to_itself();
@@ -1307,9 +1333,9 @@ fn the_frozen_hover_is_retired_only_once_the_pin_has_the_frame() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// **A film the user had held stays held after the handover.** The player is begun paused only because
-/// the frame has to be the hover's; a hold that was the user's is not a presentation and is not let go
-/// of here (see `PinTransport::paused_at`).
+/// A film the user had held stays held after the handover: the launched player is begun paused only
+/// to hold the hover's frame, and a hold that is the user's is not released there
+/// (`pin_playback::pinned_is_held`, `PinTransport::paused_at`).
 #[test]
 fn a_film_the_user_held_stays_held_at_the_handover() {
     let _room = the_room_to_itself();
@@ -1364,9 +1390,9 @@ fn a_film_the_user_held_stays_held_at_the_handover() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// A pin that goes away down another road — closed, or collapsed — takes the hover it froze with it:
-/// there is nothing left for that player to be the picture of, and a frozen player nobody holds is a
-/// process this app would never end.
+/// A pin that goes away down another road (closed, or collapsed) takes the frozen hover with it:
+/// nothing is left for that player to be the picture of, and a frozen player nobody holds is a
+/// process this app would never end (`pin_film_host::settle_pin_handover` disarms and retires it).
 #[test]
 fn a_pin_that_goes_away_takes_the_frozen_hover_with_it() {
     let _room = the_room_to_itself();
@@ -1410,10 +1436,10 @@ fn a_pin_that_goes_away_takes_the_frozen_hover_with_it() {
     clear_restart_count();
     drop(film);
 }
-/// A host the player has drawn nothing into yet is a black rectangle where the band is — the
-/// film the hover was showing, blanked — so it is not shown until the player has put a child of
-/// its own under it, and the tick's road is what shows it then (see `take_up_the_pin_film_host`
-/// and `ensure_video_window_topmost`).
+/// A host nothing has drawn into yet is a black rectangle over the band (the hover's film blanked),
+/// so it is created hidden and shown only once its player's source window is up
+/// (`pin_film_host::the_hosted_player_is_drawing`); the tick's road
+/// (`video_playback::ensure_video_window_topmost`) is what shows it then.
 #[test]
 fn a_host_with_no_film_in_it_is_not_on_screen() {
     let _room = the_room_to_itself();
@@ -1449,11 +1475,11 @@ fn a_host_with_no_film_in_it_is_not_on_screen() {
 }
 
 /// A hosted film's resize asks the surface for no row of slack, and a pin with no host still does.
-/// The slack's whole mechanism is the *window* moving a pixel on every paint, so that the desk under
-/// a strip a shrink gives up is drawn again — and a film's host is a child of that window, which
-/// rides the move and bobs at paint rate with it (see
-/// `a_resize_asks_the_surface_for_a_row_of_slack`). A native strip's picture is this app's own
-/// pixels, so it lands on the box the hand asked for either way and keeps the ghost-clearing row.
+/// The slack's mechanism is the pin's window moving a pixel on every paint so the desktop redraws
+/// the strip a shrink gives up; a film host is placed independently at the band and does not ride
+/// that move, so the band's claim rows would shift over a film that stayed — jitter on every paint
+/// (`paint::a_resize_asks_the_surface_for_a_row_of_slack`). A native pin's picture is this app's
+/// own pixels and lands on the box either way, so it keeps the ghost-clearing row.
 #[test]
 fn a_resize_of_a_pin_with_a_film_host_asks_the_surface_for_no_row_of_slack() {
     let _room = the_room_to_itself();
@@ -1492,18 +1518,19 @@ fn a_resize_of_a_pin_with_a_film_host_asks_the_surface_for_no_row_of_slack() {
     );
 }
 
-/// The topmost road is for players placed from the outside; the host is already where the pin is,
-/// and it is the band that says where the picture goes. So the box the road was handed is not the
-/// host's, and a host still starting is shown by it — the band is owed its picture back (see
-/// `pin_film_host::set_the_pin_film_host_visible`).
+/// The topmost road is for players placed from the outside; the host is already where the pin is
+/// and the band is what says where the picture goes. So the box the road was handed is not the
+/// host's, and a host still starting is shown by it — the band is owed its picture back
+/// (`pin_film_host::set_the_pin_film_host_visible`).
 #[test]
 fn the_topmost_road_neither_moves_nor_raises_the_host() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
-    // The player's own child is the film drawing in the band (see `the_hosted_player_is_drawing`),
-    // which is the picture a park hides and the topmost road hands back.
+    // The player's own window, adopted as the source (`a_source_of_the_host`), is the film drawing
+    // in the band (`pin_film_host::the_hosted_player_is_drawing`); the host is the picture's
+    // window, which the topmost road shows again.
     let child = unsafe { a_source_of_the_host(host) };
 
     hide_pinned_player_window();
@@ -1531,9 +1558,10 @@ fn the_topmost_road_neither_moves_nor_raises_the_host() {
     };
 }
 
-/// The wait for a film's first frame is the wait for the player's own window, adopted as the source
-/// the Shell draws: the host carries the last film's registration for as long as that film is
-/// recorded, so the source has to be the one this player made.
+/// Whether a hosted film is drawing is asked of the player's own window as the source:
+/// `pin_film_host::the_hosted_player_is_drawing(pid)` requires the host's recorded player to equal
+/// `pid` and `pin_film_thumbnail::the_source_is_up(pid)`. A host with no source recorded for the
+/// player draws nothing, and the source window going ends it.
 #[test]
 fn the_film_is_drawing_when_the_players_own_window_is_the_source() {
     let _room = the_room_to_itself();
@@ -1565,9 +1593,9 @@ fn the_film_is_drawing_when_the_players_own_window_is_the_source() {
     );
 }
 
-/// A dead hosted player's host goes off the screen with it: a black rectangle over the band is the
-/// pin's held frame blanked, which is exactly the band a file step has just covered (see
-/// `stop_pinned_player`).
+/// A dead hosted player's host goes off the screen with it: `stop_pinned_player` ends by
+/// `pin_film_host::take_the_film_off_the_band`, which unregisters the picture and hides the host —
+/// a host left standing is a black rectangle over the band a file step has just covered.
 #[test]
 fn a_stopped_pinned_player_leaves_no_empty_host_over_the_band() {
     let _room = the_room_to_itself();
@@ -1581,9 +1609,11 @@ fn a_stopped_pinned_player_leaves_no_empty_host_over_the_band() {
         let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
     }
 
-    // The player the pin's media holds, and the name it is checked under: a noted player is
-    // killed by the media's own take-down and the pid this test stands is not a process to touch
-    // (see `PlayerProcess`).
+    // The player the pin's media holds is `PlayerProcess::Noted(drawn)` (test stand-in: its kill is
+    // a no-op), and `note_player_process` records the image name the kill path checks
+    // (`ffplay_window::video_process_image_for`); `terminate_player_pid` never ends
+    // `std::process::id()`, so the sweep leaves this test's own process alone while the bookkeeping
+    // still runs.
     note_player_process(drawn, MPV_IMAGE_NAME);
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         if let Some(media) = current.as_mut() {
@@ -1604,10 +1634,10 @@ fn a_stopped_pinned_player_leaves_no_empty_host_over_the_band() {
     };
 }
 
-/// A pin shown a picture after a hosted film takes the host off the band as it takes the film
-/// down: the host is a black rectangle where the picture is about to be painted, and waiting for
-/// the next show to destroy it leaves that rectangle over the band in the meantime (see
-/// `swap_pinned_media` and `take_down_pinned_media`).
+/// A pin shown a picture after a hosted film takes the host off the band as it takes the film down:
+/// the host is a black rectangle where the picture is about to be painted, and waiting for the next
+/// show to destroy it leaves that rectangle over the band in the meantime
+/// (`pin_swap::swap_pinned_media` -> `take_down_pinned_media` -> `take_the_film_off_the_band`).
 #[test]
 fn a_swap_from_a_hosted_film_to_a_picture_takes_the_host_off_the_band() {
     let _room = the_room_to_itself();
@@ -1653,8 +1683,10 @@ fn a_swap_from_a_hosted_film_to_a_picture_takes_the_host_off_the_band() {
 }
 
 /// A retired player is ended when its replacement has arrived, and a hosted replacement arrives
-/// when its own child is under the host — not when a top-level handle is published, which a hosted
-/// player never has (see `settle_video_retirement`).
+/// when its source window is up (`pin_film_host::the_players_window_is_up` ->
+/// `ffplay_window::video_window_for`, which returns the adopted hosted source;
+/// `pin_film_host::the_hosted_player_is_drawing` adds the host pairing) — not when a top-level
+/// handle is published (`video_retire::settle_video_retirement`).
 #[test]
 fn a_hosted_replacement_ends_the_retirement_it_took_over_from() {
     let _room = the_room_to_itself();
@@ -1672,9 +1704,9 @@ fn a_hosted_replacement_ends_the_retirement_it_took_over_from() {
     let host = pin_film_host::film_host().expect("the film's host");
     let child = unsafe { a_source_of_the_host(host) };
 
-    // The replacement is this test's own process, recorded under the image it runs: alive as far
-    // as the check is concerned, which is what makes its *arrival* the only thing that can end the
-    // wait (see `is_player_pid_alive` and `note_player_process`).
+    // The replacement is this test's own process, recorded under the image it runs: alive as far as
+    // the check is concerned, which makes its arrival the only thing that can end the wait
+    // (`ffplay_window::is_player_pid_alive`, `note_player_process`).
     let image = std::env::current_exe()
         .ok()
         .and_then(|exe| {
@@ -1710,23 +1742,23 @@ fn a_hosted_replacement_ends_the_retirement_it_took_over_from() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// A swap onto a hosted film is answered by the picture changing hands, and not by the player's
-/// window or by the child it puts under the host: the box is what the picture in it is cropped to,
-/// so a file installed on a window is the next film's box over the previous film's last frame (see
-/// `PinSwapHold::settle` and `pin_film_thumbnail::the_source_is_standing`).
+/// A swap onto a hosted film is answered by the picture changing hands, not by the player's window
+/// being up or its source merely adopted: the box is what the picture in it is cropped to, so
+/// installing on those is the next film's box over the previous film's last frame
+/// (`PinSwapHold::settle` -> `pin_film_thumbnail::the_source_is_standing_try`).
 #[test]
 fn a_hosted_swaps_wait_is_answered_by_the_picture_changing_hands() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
     // The source this test stands is the test's own process's, so the player the host holds has to
-    // be this process as well (see `the_hosted_player_is_drawing`).
+    // be this process as well (`pin_film_host::the_hosted_player_is_drawing`).
     let drawn = unsafe { GetCurrentProcessId() };
     film.drawn_in_the_host(drawn);
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
-    // The film the pin is showing, registered in the host: the picture the step's box is cropped to
-    // and the one the incoming film has to take over before the box may change (see
-    // `pin_film_thumbnail::note_the_source`).
+    // The outgoing film's source, recorded for the host (`pin_film_thumbnail::note_the_source`): the
+    // picture the step's box is cropped to, and the one the incoming source must take over before
+    // the box may change.
     let outgoing = unsafe { a_source_of_the_host(host) };
 
     let mut media = create_loading_media(320, 240);
@@ -1749,8 +1781,9 @@ fn a_hosted_swaps_wait_is_answered_by_the_picture_changing_hands() {
         started: Instant::now(),
     };
 
-    // A player that has made its window and put a child of its own under the host has drawn
-    // nothing: the frame the pin is showing is still the film it was showing.
+    // A source adopted for the incoming player with its frame not yet proved has drawn nothing: the
+    // picture the pin is showing is still the outgoing film's, so the swap's wait is not answered
+    // (`PinSwapHold::settle`).
     assert_eq!(
         hold.settle(),
         None,
@@ -1759,8 +1792,8 @@ fn a_hosted_swaps_wait_is_answered_by_the_picture_changing_hands() {
     );
 
     // The picture changes hands: the source the swap's own player made is adopted, placed at the
-    // film's own size, and — its video output configured for a frame — handed the host (see
-    // `pin_film_thumbnail::hand_the_picture_over`).
+    // film's own size, and — its video output configured for a frame — handed the host
+    // (`pin_film_thumbnail::hand_the_picture_over`).
     mpv_ipc::answer_a_read(
         drawn,
         "video-params",
@@ -1783,9 +1816,9 @@ fn a_hosted_swaps_wait_is_answered_by_the_picture_changing_hands() {
     };
     unsafe { put_away_a_window_of_the_suite(outgoing) };
 }
-/// **On the thumbnail road the pin's film is a window of the desktop's and the host only shows it**:
-/// the launch names no window of this app's, and the command line it is given carries the box the
-/// player's own window is made at rather than the order `--ontop` would hold it in over the pin.
+/// On the thumbnail road the pin's film is the player's own window of the desktop's and the host
+/// only shows it: the launch names no window of this app's (`--wid`), and the command line carries
+/// the box the player's window is made at rather than `--ontop` holding it over the pin.
 #[test]
 fn a_pin_drawn_through_a_thumbnail_is_begun_with_no_window_of_this_apps() {
     let _room = the_room_to_itself();
@@ -1830,11 +1863,10 @@ fn the_strips_geometry() -> (i32, i32, i32, i32) {
         .expect("the pin the strips are carried for")
 }
 
-/// The film's chrome is drawn over its picture, and the host the film is drawn in composites over
-/// the layered surface the pin paints — so the film stood over the strips the moment it began to
-/// draw, painted and interactive and invisible. The chrome therefore has windows of its own, layered
-/// children of the pin's window, which composite over the host carrying the very pixels the pin
-/// paints for them (see `pin_chrome_strips`).
+/// A film host composites over the pin's layered surface, so chrome painted into the pin's bitmap
+/// would sit under the film; the chrome therefore lives in layered child strips of the pin's own
+/// window that stand over the host, carrying the pixels the pin painted for them into
+/// `CHROME_SURFACE`/`TRANSPORT_SURFACE` (`pin_chrome_strips`).
 #[test]
 fn the_chrome_of_a_hosted_film_stands_over_it() {
     let _room = the_room_to_itself();
@@ -1875,9 +1907,9 @@ fn the_chrome_of_a_hosted_film_stands_over_it() {
         );
     }
 
-    // **Above the host**: the host is a window of the desktop's that owns the pin's window, and the
-    // strips are that window's children — so the whole pin, chrome included, stands over the picture
-    // rather than the other way round.
+    // Above the host: the host is a window of the desktop's that owns the pin's window
+    // (`GetWindow(pin, GW_OWNER)`), and the strips are that window's children — so the whole pin,
+    // chrome included, stands over the picture rather than the other way round.
     assert_eq!(
         unsafe { GetWindow(film.pin_hwnd, GW_OWNER) },
         Ok(host),
@@ -1886,8 +1918,8 @@ fn the_chrome_of_a_hosted_film_stands_over_it() {
 }
 
 /// The strips stand where the chrome is painted: the caption across the window's first rows and
-/// the transport across its last, the same rows `render_pinned_preview_at` paints them into (see
-/// `pinned_paint`).
+/// the transport across its last, the rows `paint::render_pinned_preview_at` paints them into
+/// (`paint::pinned_paint` reads `pin.caption` and `pinned_transport_height`).
 #[test]
 fn the_chrome_strips_of_a_hosted_film_stand_where_the_chrome_is_painted() {
     let _room = the_room_to_itself();
@@ -1923,8 +1955,9 @@ fn the_chrome_strips_of_a_hosted_film_stand_where_the_chrome_is_painted() {
 }
 
 /// The strips belong to the band, and the band is what a resize changes: they follow the pin's box
-/// wherever the loop is told it, at the same point the host is re-placed at (see
-/// `place_the_pin_film_host`).
+/// wherever the loop is told it, at the same point the host is re-placed at
+/// (`pin_lifecycle::place_pinned_siblings` -> `pin_film_host::place_the_pin_film_host` ->
+/// `pin_chrome_strips::place_the_chrome_strips`).
 #[test]
 fn the_chrome_strips_of_a_hosted_film_follow_the_band() {
     let _room = the_room_to_itself();
@@ -1957,8 +1990,11 @@ fn the_chrome_strips_of_a_hosted_film_follow_the_band() {
     );
 }
 
-/// The strips are the pin's window's, not the host's: the host goes down and they stand, and a
-/// park — the host hidden — leaves the chrome standing over the cover (see `pin_chrome_strips`).
+/// The strips are the pin's window's, not the host's: the host goes down and they stand
+/// (`pin_film_host::take_down_the_pin_film_host` destroys only the host), and a hosted film's park
+/// (`pin_drag::hide_pinned_player_window` ->
+/// `pin_drag::set_pinned_player_window_visible(false)`) asks the host nothing — hiding it would
+/// blank the standing registration — so the chrome stays up.
 #[test]
 fn the_chrome_strips_outlive_the_film_host() {
     let _room = the_room_to_itself();
@@ -1980,9 +2016,10 @@ fn the_chrome_strips_outlive_the_film_host() {
         "with the handles kept as well as the windows"
     );
 
-    // And the on-screen half of the same question: a park hides the picture, not the chrome —
-    // the bitmap paints the cover, and the strips carry the chrome over it (see
-    // `set_the_pin_film_host_visible`).
+    // And the on-screen half of the same question: `hide_pinned_player_window` leaves a hosted
+    // film's host alone (`pin_drag::set_pinned_player_window_visible` hides only a top-level player
+    // window), and the strips stay visible because the pin's chrome state still asks for them —
+    // their visibility follows `pin_chrome_strips::sync_the_chrome_strips`, never the host's.
     let film = StandingFilm::new();
     with_pin(|pin| pin.transport_bar = true);
     unsafe { show_pinned_window(film.pin_hwnd) };
@@ -2014,7 +2051,8 @@ fn the_chrome_strips_outlive_the_film_host() {
 
 /// The strips follow the chrome's own state, apart: the caption comes and goes with
 /// `pin.chrome.caption` and the transport with `pin.chrome.bar`, on the clock the pin's strips are
-/// already on — a strip the pin is not painting is a strip off the screen (see `PinChrome`).
+/// already on — a strip the pin is not painting is a strip off the screen
+/// (`pin_chrome_layout::PinChrome`, `pin_chrome_strips::sync_the_chrome_strips`).
 #[test]
 fn the_chrome_strips_of_a_hosted_film_carry_the_chrome_state() {
     let _room = the_room_to_itself();
@@ -2066,10 +2104,10 @@ fn the_chrome_strips_of_a_hosted_film_carry_the_chrome_state() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// The volume popup is over a hosted film's picture the way the chrome is: the panel drawn into
-/// the pin's own surface is under the film's child window, so a strip of the popup's footprint
-/// stands over the host while it is open — the panel visible, and the press still the pin's (see
-/// `pin_chrome_strips` and `volume_popup_bounds`).
+/// The volume popup is over a hosted film's picture the way the chrome is: the panel drawn into the
+/// pin's own surface sits under the film host, so a strip of the popup's footprint stands over the
+/// host while it is open — the panel visible, the press still the pin's (`pin_chrome_strips`,
+/// `pin_chrome::volume_popup_bounds`).
 #[test]
 fn the_volume_popup_of_a_hosted_film_stands_over_it() {
     let _room = the_room_to_itself();
@@ -2118,9 +2156,10 @@ fn the_volume_popup_of_a_hosted_film_stands_over_it() {
     );
 }
 
-/// The strips belong to the pin's own window rather than to its film's host: they are made with
-/// the window, before any host, and they are there on every road — a hosted film, a park, a
-/// cover, FFmpeg's player, or a picture this app draws itself (see `pin_chrome_strips`).
+/// The strips belong to the pin's own window rather than to its film's host: they are made with the
+/// window (`pin_real_window::real_pin_window_at` -> `pin_chrome_strips::take_the_strips_up`),
+/// before any host, and exist on every road — a hosted film, a park, a cover, a top-level player,
+/// or a picture this app draws itself (`pin_chrome_strips`).
 #[test]
 fn the_strips_belong_to_the_pins_window_not_its_film_host() {
     let _room = the_room_to_itself();
@@ -2162,12 +2201,12 @@ fn the_strips_belong_to_the_pins_window_not_its_film_host() {
     }
 }
 
-/// The pin's bitmap carries no chrome any more: the caption's and the transport's rows are the
-/// pin's own claim on the point, and the chrome lives in the strips (see `pin_chrome_strips`).
+/// The pin's bitmap carries no chrome: the caption's and the transport's rows hold only the pin's
+/// claim on the point, and the chrome lives in the strips (`pin_chrome_strips`).
 ///
-/// **The claim of a film's band with no host at it is this app's black and not the least pixel**:
-/// there is nothing of the film's behind the band to be seen through, so the rows are painted
-/// opaque (see `pin_film_host::the_band_has_no_host`).
+/// With no film host standing, the film band is opaque black and not the alpha-1 claim: there is no
+/// film behind it to see through, so the rows read `[0, 0, 0, 255]`
+/// (`pin_film_host::the_band_has_no_host` -> `src/ui/preview_window/media_data.rs::fill_band_opaque`).
 #[test]
 fn the_pins_bitmap_carries_no_chrome_only_the_claim_on_its_rows() {
     let _room = the_room_to_itself();
@@ -2243,9 +2282,10 @@ fn the_pins_bitmap_carries_no_chrome_only_the_claim_on_its_rows() {
     });
 }
 
-/// A film with no host — FFmpeg's player draws in a window of the desktop's — carries its chrome
-/// in the strips too: the bitmap's chrome rows are the pin's claim, and the strips stand over
-/// them (see `pin_chrome_strips`).
+/// A film with no host carries its chrome in the strips too: the pin paints no chrome pixels, and
+/// the strips stand over its rows (`pin_chrome_strips`). A pin not in a window of its own is the
+/// top-level player road (`pin_film_host::the_film_is_shown_in_a_host` false); the test stands
+/// that state by taking the host down.
 #[test]
 fn a_film_without_a_host_carries_its_chrome_in_the_strips() {
     let _room = the_room_to_itself();
@@ -2269,16 +2309,17 @@ fn a_film_without_a_host_carries_its_chrome_in_the_strips() {
     );
 }
 
-/// Only a really hovered pin shows its chrome: the geometric question is asked first, and then
-/// the window under the pointer — the strips are disabled, so `WindowFromPoint` skips them, while the
-/// pin's own window comes back wherever the pointer is genuinely over the pin, and the film host is
-/// read as the pin's own (see `refresh_pin_chrome` and `pin_chrome_occluded`).
+/// Only a really hovered pin shows its chrome: the geometric question comes first
+/// (`pin_chrome_layout::pin_chrome_near`), then the window under the pointer
+/// (`pin_chrome_layout::pin_chrome_occluded`). The strips are `WS_DISABLED`, so `WindowFromPoint`
+/// skips them and the pin's own window comes back wherever the pointer is over the pin; a window
+/// of the pin's film counts as the pin's own (`pin_chrome_layout::a_window_of_the_pins_own`).
 #[test]
 fn a_hover_over_the_pin_itself_asks_its_chrome_back() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
-    // The step's own state: hidden, with no arrival armed (see `take_up_pinned_window`) — on a
-    // film's pin, whose bar the pointer below is near.
+    // The step's own state: `PinChrome::hidden()` with no test-only arrival (`PinChrome::on_arrival`)
+    // armed, on a film's pin whose bar the pointer below is near.
     with_pin(|pin| {
         pin.chrome = PinChrome::hidden();
         pin.transport_bar = true;
@@ -2311,8 +2352,9 @@ fn a_hover_over_the_pin_itself_asks_its_chrome_back() {
     assert!(bar, "and the bar is what the hover asked back");
 }
 
-/// The other half: a pointer geometrically near the pin but over another window — Notepad
-/// standing over it — is not a hover, so the chrome stays hidden (see `refresh_pin_chrome`).
+/// The other half: a pointer geometrically near the pin but over another window standing over it is
+/// not a hover, so the chrome stays hidden (`pin_chrome_layout::refresh_pin_chrome` ->
+/// `pin_chrome_occluded`).
 #[test]
 fn a_pointer_over_a_window_covering_the_pin_shows_no_chrome() {
     let _room = the_room_to_itself();
@@ -2321,8 +2363,8 @@ fn a_pointer_over_a_window_covering_the_pin_shows_no_chrome() {
         pin.chrome = PinChrome::hidden();
         pin.transport_bar = true;
     });
-    // Somebody else's window under the pointer: what `WindowFromPoint` answers where a covering
-    // window stands over the pin.
+    // A foreign window handle as `WindowFromPoint`'s answer (`stand_window_at_point_in`): a
+    // covering window standing over the pin.
     stand_window_at_point_in(Some(0x2000));
 
     let window = pin_state()
@@ -2349,11 +2391,10 @@ fn a_pointer_over_a_window_covering_the_pin_shows_no_chrome() {
     assert!(!bar, "and the bar stays hidden under the covering window");
 }
 
-/// **The margin above the pin is no place a window can stand over it**: `pin_chrome_near`
-/// reaches `PIN_CHROME_NEAR_PIXELS` past the pin's own edge, and what the desktop answers there
-/// is whatever the hand left — Explorer, the desktop — not a cover of this pin. So a hand one pixel
-/// above the caption is a hand asking for the caption, and the window standing under it is not
-/// asked about at all (see `pin_chrome_occluded`).
+/// The margin around the pin is no place a window can stand over it: `pin_chrome_near` reaches
+/// `PIN_CHROME_NEAR_PIXELS` past the pin's own edge, and `pin_chrome_occluded` answers false
+/// outside `pin.window_box()`. So a hand one pixel above the caption asks for the caption, and the
+/// window standing under it is never consulted (`pin_chrome_layout::pin_chrome_occluded`).
 #[test]
 fn a_pointer_in_the_margin_above_the_pin_asks_its_chrome_back() {
     let _room = the_room_to_itself();
@@ -2393,11 +2434,12 @@ fn a_pointer_in_the_margin_above_the_pin_asks_its_chrome_back() {
     );
 }
 
-/// **A hand coming back down onto the band finds the strip it asked for**: the chrome went down
-/// with the pointer that left it, and the move that lands on the caption is a move this window was
-/// sent — so the strip is asked for *and shown* in the one pass, rather than left as state the
-/// loop's tick then finds already true and owes no repaint for (see `pinned_mouse_move` and
-/// `sync_the_chrome_strips`).
+/// A hand coming back down onto the band finds the strip it asked for: the chrome went down with the
+/// pointer that left it, and the move that lands on the caption is a move the pin window was sent,
+/// so `pin_input::pinned_mouse_move` asks the chrome back through
+/// `pin_chrome_layout::refresh_pin_chrome`, repaints and calls
+/// `pin_chrome_strips::sync_the_chrome_strips` in the same pass instead of leaving the tick to find
+/// the state already true.
 #[test]
 fn a_hand_coming_back_down_onto_the_caption_shows_the_strip_it_asks_for() {
     let _room = the_room_to_itself();
@@ -2413,8 +2455,8 @@ fn a_hand_coming_back_down_onto_the_caption_shows_the_strip_it_asks_for() {
         "a pin comes up with its strips down"
     );
 
-    // The move that reaches the window is one the pin itself was sent, so the pin is what
-    // stands under the hand — the answer any real hand on the band gets.
+    // The move that reaches the window is one the pin itself was sent, so the pin is what stands
+    // under the hand (`stand_window_at_point_in`) — the answer a real hand on the band gets.
     stand_window_at_point_in(Some(film.pin_hwnd.0 as isize));
     unsafe { pinned_mouse_move(film.pin_hwnd, 5, 1) };
     let chrome =
@@ -2434,10 +2476,10 @@ fn a_hand_coming_back_down_onto_the_caption_shows_the_strip_it_asks_for() {
     );
 }
 
-/// The whole of the chrome rule on a pin's own window: it starts hidden on every spawn, the
-/// pointer over the pin asks the strip near it back, and the pointer leaving puts it away again —
-/// the strips follow the pin's chrome in the same pass (see `refresh_pin_chrome` and
-/// `sync_the_chrome_strips`).
+/// The whole chrome rule on a pin's own window: it starts hidden on every spawn, the pointer over the
+/// pin asks the strip near it back, and the pointer leaving puts it away again — the strips follow
+/// `pin.chrome` in the pass that paints it (`pin_chrome_layout::refresh_pin_chrome`,
+/// `pin_chrome_strips::sync_the_chrome_strips`).
 #[test]
 fn the_chrome_stays_hidden_at_spawn_and_follows_the_pointer_over_the_pin() {
     let _room = the_room_to_itself();
@@ -2497,10 +2539,10 @@ fn the_chrome_stays_hidden_at_spawn_and_follows_the_pointer_over_the_pin() {
 }
 
 /// A pin that went down with its chrome up leaves the strip's own `WS_VISIBLE` set, and the next
-/// pin's first paint, still behind its hidden window, is what must put it away: asking
-/// `IsWindowVisible` there answers for the hidden parent rather than for the strip, so the stale
-/// strip would be revealed with the window and flash the previous pin's chrome (see
-/// `set_the_strip_at`).
+/// pin's first paint — still behind its hidden window — must put it away: `IsWindowVisible` answers
+/// for the hidden parent rather than for the strip, so the stale strip would be revealed with the
+/// window and flash the previous pin's chrome (`pin_chrome_strips::set_the_strip_at` reads the
+/// strip's own `WS_VISIBLE` bit for this reason).
 #[test]
 fn a_strip_left_up_by_a_hidden_pin_is_not_revealed_when_the_next_one_appears() {
     let _room = the_room_to_itself();
@@ -2524,7 +2566,6 @@ fn a_strip_left_up_by_a_hidden_pin_is_not_revealed_when_the_next_one_appears() {
         unsafe { GetWindowLongPtrW(caption, GWL_STYLE) } & WS_VISIBLE.0 as isize == 0,
         "a strip the hidden pin left up is put away by the paint that asks for no chrome"
     );
-    // And so the next show has nothing stale to reveal.
     unsafe {
         let _ = ShowWindow(film.pin_hwnd, SW_SHOWNOACTIVATE);
     };
@@ -2535,10 +2576,13 @@ fn a_strip_left_up_by_a_hidden_pin_is_not_revealed_when_the_next_one_appears() {
     drop(film);
 }
 
-/// A step's arrival is the film's frame and not its window: the player's shown child is a band
-/// the chrome would stand over black, so the strips wait for the player's own `vo-configured` and
-/// the pointer near them asks for nothing until then. The latch that saves the pipe read is per
-/// player, so a new player proves its own frame (see `the_hosted_frame_is_up`).
+/// A step's arrival is the film's frame, not its window: the hosted player's child is a band the
+/// chrome would stand over black until the player's own `vo-configured` answers, and
+/// `pin_chrome_layout::refresh_pin_chrome` keeps the strips down while
+/// `pin_film_host::the_hosted_player_is_drawing(pid) && !pin_film_host::the_hosted_frame_is_up(pid)`.
+/// CONTRACT: the first-frame latch (`HOST_ATOMICS.presented_pid`) is per player —
+/// `pin_film_host::note_hosted_player` clears it, so a new player proves its own frame
+/// (`pin_film_host::the_hosted_frame_is_up`).
 #[test]
 fn the_chrome_waits_for_the_hosted_films_frame_not_its_window() {
     let _room = the_room_to_itself();
@@ -2546,7 +2590,7 @@ fn the_chrome_waits_for_the_hosted_films_frame_not_its_window() {
     let pid = VIDEO_PID.load(Ordering::SeqCst);
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
-    // The window the player has made, with its video output not configured for a frame yet.
+    // The player's window is up and adopted (`a_source_of_the_host`); no `vo-configured` answer yet.
     let child = unsafe { a_source_of_the_host(host) };
     with_pin(|pin| {
         pin.chrome = PinChrome::hidden();
@@ -2577,7 +2621,7 @@ fn the_chrome_waits_for_the_hosted_films_frame_not_its_window() {
         "a pointer on the caption asks for nothing over a window with no picture"
     );
 
-    // The player's own word that the frame is drawn, and the pointer asks the caption back.
+    // The player's `time-pos`/`vo-configured` answers; the pointer asks the caption back.
     the_hosted_player_has_the_frame(pid, "0.000000");
     assert_eq!(
         refresh(caption_cursor),
@@ -2590,8 +2634,8 @@ fn the_chrome_waits_for_the_hosted_films_frame_not_its_window() {
         "with the caption showing and the bar left to its own end"
     );
 
-    // The latch answers for this player and not the next: a new player is begun with no frame of
-    // its own, and the unasked pipe read is what says so.
+    // The latch is per player: `pin_film_host::note_hosted_player` clears it, and the unanswered
+    // `vo-configured` read proves the new player has no frame yet.
     mpv_ipc::answer_a_read(pid, "vo-configured", None);
     pin_film_host::note_hosted_player(pid, None);
     assert!(
@@ -2606,16 +2650,15 @@ fn the_chrome_waits_for_the_hosted_films_frame_not_its_window() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// **An arm that is over is not an arm**: a pin whose own window is on the screen is a handover
-/// that has already happened, and the chrome the pointer asks for comes back on the very next
-/// question regardless of what the arm's bookkeeping still says.
+/// An arm that is over is not an arm: `pin_film_host::pin_handover_armed` is false once the pin's
+/// own window is on screen or `VIDEO_START_WAIT_SECS` has elapsed, whatever the arm's bookkeeping
+/// still holds; `pin_chrome_layout::refresh_pin_chrome` then answers the pointer normally.
 ///
-/// The wait a take-up arms exists for one thing — the pin's own window is not on the screen yet
-/// (see `pin_film_host::pin_handover_armed`). A road that showed the pin without disarming it (a box
-/// change, a restore, a show of its own) used to leave the strips held down by an arm that nothing
-/// but a click could discharge, which is the user's "hovering the caption reveals nothing until I
-/// click once": the pointer's own answer is the whole of what asks for a strip, and it was being
-/// refused by a wait that was over.
+/// WHY: the arm exists only while the pin's own window is not yet on screen
+/// (`pin_film_host::pin_handover_armed`). A road that showed the pin without disarming it (a box
+/// change, a restore, a show of its own) left the strips held down by an arm only a click could
+/// discharge (hovering the caption revealed nothing until a click); every reader of the arm must
+/// answer as if it were never armed.
 #[test]
 fn a_handover_that_is_over_does_not_hold_the_chrome_down() {
     let _room = the_room_to_itself();
@@ -2626,8 +2669,8 @@ fn a_handover_that_is_over_does_not_hold_the_chrome_down() {
     });
     stand_window_at_point_in(Some(film.pin_hwnd.0 as isize));
 
-    // The arm a take-up leaves behind, and the pin's own window up: the handover has been overtaken,
-    // and every reader of the arm has to answer as if it were never armed.
+    // An arm a take-up left behind with the pin's own window then shown: the arm is overtaken and
+    // has to answer as if it were never armed.
     pin_film_host::arm_pin_handover();
     unsafe {
         let _ = ShowWindow(film.pin_hwnd, SW_SHOWNOACTIVATE);
@@ -2641,8 +2684,7 @@ fn a_handover_that_is_over_does_not_hold_the_chrome_down() {
         "and no wait holds the chrome down over a window that is already showing"
     );
 
-    // The pointer's own question, asked of the pin that is up: the caption comes back with no click
-    // in front of it.
+    // Pointer on the caption of the pin that is up: the caption comes back with no press first.
     let (left, top, ..) = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.window_box()))
         .expect("a pin up");
@@ -2665,9 +2707,8 @@ fn a_handover_that_is_over_does_not_hold_the_chrome_down() {
         "and the strip it asked for is the caption, with the bar left to its own end"
     );
 
-    // And the other half of the same answer: a wait that has run out is not a wait either, whatever
-    // the window is doing. The arm is read against the start's own bound rather than only against a
-    // road that remembers to clear it.
+    // The other half: an arm older than `VIDEO_START_WAIT_SECS` is over whatever the window does;
+    // `pin_film_host::pin_handover_armed` reads the bound, not only a road that remembers to disarm.
     unsafe {
         let _ = ShowWindow(film.pin_hwnd, SW_HIDE);
     }
@@ -2684,20 +2725,22 @@ fn a_handover_that_is_over_does_not_hold_the_chrome_down() {
     drop(film);
 }
 
-/// A pin taken up on a hover's film waits for the hosted player's first frame before it
-/// appears: the take-up relaunches the adopted film into the host in the background, the hover
-/// stays up and playing as the placeholder meanwhile, and the pin's window and its strips stay
-/// down with the chrome hidden until the film is really drawing (see `settle_pin_handover`).
+/// A pin taken up on a hover's film stays down until the hosted player draws its first frame:
+/// `pin_lifecycle::show_pinned_window` calls `pin_playback::begin_the_adopted_film_in_the_host`
+/// (relaunching the film into the host behind the hover), hides the chrome and arms the handover
+/// (`pin_film_host::arm_pin_handover`); the hover stays up as the placeholder until
+/// `pin_film_host::settle_pin_handover` hands over.
 #[test]
 fn a_pin_taken_up_on_a_hover_waits_for_the_first_frame() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
-    // Taken up from a hover: the film is the hover's player's, drawing in a window of the
-    // desktop's rather than in the host's, so the take-up relaunches it into the host behind
-    // the hover that is still up (see `begin_the_adopted_film_in_the_host`).
+    // Taken up from a hover (`StandingFilm::taken_up_from_a_hover`): VIDEO_PID names the hover's
+    // player and `pin_film_host::hosted_player_pid()` is None. `show_pinned_window` ->
+    // `pin_playback::begin_the_adopted_film_in_the_host` relaunches it into the host behind the hover.
     film.taken_up_from_a_hover(101);
     let hover = unsafe { StandingHover::up() };
-    // A first pin, whose arrival window is open: the take-up must not spend it over nothing.
+    // Test-only arrival chrome (`PinChrome::on_arrival`): the take-up's `show_pinned_window` forces
+    // `PinChrome::hidden()`, not the arrival strips.
     with_pin(|pin| pin.chrome = PinChrome::on_arrival(Instant::now()));
     clear_restart_count();
     clear_pending_pinned_relaunch();
@@ -2705,8 +2748,7 @@ fn a_pin_taken_up_on_a_hover_waits_for_the_first_frame() {
 
     unsafe { show_pinned_window(film.pin_hwnd) };
 
-    // Nothing is captured, painted or hidden before the showing: the hover is the placeholder and
-    // it never comes down until the handover.
+    // Nothing of the pin is shown yet: the hover is the placeholder until the handover.
     assert_eq!(
         restart_count(),
         1,
@@ -2747,10 +2789,10 @@ fn a_pin_taken_up_on_a_hover_waits_for_the_first_frame() {
     drop(film);
 }
 
-/// A window that is not the source is not a film drawing: the record is the player's own window
-/// adopted for the host, and a window of the same process that nothing adopted is nothing the host
-/// has to show — so the host stays off the screen even though a process of its own exists (see
-/// `the_hosted_player_is_drawing`).
+/// A window that is not the source is not a film drawing: `pin_film_host::the_hosted_player_is_drawing`
+/// requires `pin_film_thumbnail::the_source_is_up(pid)` (a source adopted for `pid`), so a window of
+/// the same process that nothing adopted (`pin_film_thumbnail::note_the_source`) leaves the host
+/// off the screen even though a process of its own exists.
 #[test]
 fn a_window_that_is_not_the_source_is_not_a_film_drawing() {
     let _room = the_room_to_itself();
@@ -2760,11 +2802,10 @@ fn a_window_that_is_not_the_source_is_not_a_film_drawing() {
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
 
-    // A window the player has made and nothing has adopted: the pass that watches a player has not
-    // run over it yet, which is a film whose source is not the host's picture (see
-    // `pin_film_thumbnail::adopt_the_source`). A window of the suite's own, shown unactivated and
-    // composited as nothing, so the film it stands in for is never a rectangle of the user's (see
-    // `a_window_of_the_suite`).
+    // A window nothing adopted: `pin_film_thumbnail::adopt_the_source` is what records a source,
+    // and the test build's monitor never runs (`ffplay_window::ensure_noactivate_monitor` returns
+    // early under `cfg(test)`). A suite window at NOWHERE, shown unactivated and at alpha 0
+    // (`a_window_of_the_suite`).
     let unmade = unsafe {
         a_window_of_the_suite(
             WINDOW_EX_STYLE::default(),
@@ -2795,15 +2836,16 @@ fn a_window_that_is_not_the_source_is_not_a_film_drawing() {
     };
 }
 
-/// A hosted band with no film in it is opaque, never a hole: the pin's bitmap carries the
-/// cover while the player has no first frame, so chrome up over an empty host is chrome over
-/// a picture this app owns rather than over the desktop (see `render_pinned_preview_at`).
+/// A hosted band with no film in it is opaque black, never a hole: with the host standing, no
+/// cover and no hosted player drawing, `pin_film_host::the_band_is_a_standing_host` makes
+/// `src/ui/preview_window/paint.rs::render_pinned_preview_at` select
+/// `src/ui/preview_window/media_data.rs::fill_band_opaque` (alpha 255) over the alpha-1 claim.
 #[test]
 fn a_hosted_band_with_no_film_in_it_is_opaque_never_a_hole() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
     unsafe { show_pinned_window(film.pin_hwnd) };
-    // No child: the player has put nothing under the host yet, so there is no first frame.
+    // No child and no adopted source: no first frame.
     assert!(
         !pin_film_host::the_hosted_player_is_drawing(VIDEO_PID.load(Ordering::SeqCst)),
         "no child is no frame"
@@ -2832,8 +2874,11 @@ fn a_hosted_band_with_no_film_in_it_is_opaque_never_a_hole() {
     );
 }
 
-/// A window of the desktop's standing in for the hover's: shown, so the take-up it hands over
-/// from is a hover still up — destroyed with the guard, and the previous hover handle put back.
+/// Stand-in for the hover's preview window (`PREVIEW_HWND`): a suite window shown at NOWHERE and
+/// stored in `PREVIEW_HWND` for the guard's lifetime; `shown()` is `IsWindowVisible` &&
+/// `!pin_lifecycle::is_deferred_preview_hide_pending()`. `Drop` cancels a pending deferred preview
+/// hide, restores the previous `PREVIEW_HWND` and puts the window away
+/// (`put_away_a_window_of_the_suite`).
 struct StandingHover {
     hwnd: HWND,
     previous: isize,
@@ -2842,9 +2887,8 @@ struct StandingHover {
 impl StandingHover {
     unsafe fn up() -> StandingHover {
         let previous = PREVIEW_HWND.load(Ordering::SeqCst);
-        // A window of the suite's own, up and composited as nothing: what is asked of it here is
-        // that it be a hover the take-up finds on screen, and never that the user see it (see
-        // `a_window_of_the_suite`).
+        // A suite window, shown unactivated at alpha 0 (`a_window_of_the_suite`): a hover the
+        // take-up finds on screen, never a rectangle the user sees.
         let hwnd = unsafe {
             a_window_of_the_suite(
                 WINDOW_EX_STYLE::default(),
@@ -2867,20 +2911,23 @@ impl Drop for StandingHover {
     fn drop(&mut self) {
         pin_lifecycle::cancel_deferred_preview_hide();
         PREVIEW_HWND.store(self.previous, Ordering::SeqCst);
-        // A window of the suite's own, put away down the road that also takes it out of the count the
-        // room's tripwire reads: a hover left standing is a window of the desktop's in the next test's
-        // way.
+        // `put_away_a_window_of_the_suite` destroys the window and removes it from
+        // `THE_WINDOWS_OF_THE_SUITE`, the ledger the room tripwire reads.
         unsafe { put_away_a_window_of_the_suite(self.hwnd) };
     }
 }
 
-/// A live process standing in for the player the take-up began: mpv is not on the machine these
-/// run on, so the relaunch the take-up begins comes back with no handle — and a handover with no
-/// player behind it is a wait that is already over rather than one still going on.
+/// A live child process standing in `CURRENT_MEDIA.video_process` for the player a take-up's
+/// relaunch would have begun: under test `video_playback::spawn_player` notes an id instead of
+/// spawning one, and a launch with no mpv resolved (`video_hw::mpv_program` -> `None`) installs
+/// nothing; `ffplay_window::is_video_process_running` then answers false and
+/// `pin_film_host::settle_pin_handover` takes its `Failed` arm at once instead of `Waiting`.
+/// The guard installs a `PlayerProcess::Started(child)` (`cmd /c ping -n 30`), killed and reaped on
+/// `Drop`.
 struct LiveStandInPlayer;
 
 impl LiveStandInPlayer {
-    // The guard's `Drop` kills and reaps the sleeper, which the lint cannot see from the spawn.
+    // `Drop` kills and reaps the sleeper; `clippy::zombie_processes` cannot see that from the spawn.
     #[allow(clippy::zombie_processes)]
     fn stand() -> LiveStandInPlayer {
         use std::os::windows::process::CommandExt;
@@ -2903,9 +2950,8 @@ impl LiveStandInPlayer {
 
 impl Drop for LiveStandInPlayer {
     fn drop(&mut self) {
-        // Killed and reaped rather than dropped: a `Child` left to its handle outlives the
-        // kill by however long the process takes to die, and a 30-second sleeper is a stray
-        // process on a machine running the suite.
+        // Killed and reaped, not dropped: `Child` has no `Drop` kill, and an unreaped killed
+        // child stays a zombie; the 30 s `ping` sleeper would outlive the test.
         if let Ok(mut current) = CURRENT_MEDIA.lock() {
             if let Some(media) = current.as_mut() {
                 if let Some(PlayerProcess::Started(mut child)) = media.video_process.take() {
@@ -2917,8 +2963,11 @@ impl Drop for LiveStandInPlayer {
     }
 }
 
-/// The handover is the only visible swap: the pin's window appears with the film already drawing
-/// in it and the chrome hidden over that film, and the hover comes down in the same pass.
+/// The handover is the only visible swap: on the tick `pin_film_host::settle_pin_handover` proves
+/// the hosted picture (`pin_film_host::the_hosted_player_is_drawing` &&
+/// `pin_film_host::the_hosted_frame_is_presented` against the frozen second) it hides the chrome,
+/// shows the pin, retires the frozen hover (`held_hover_for_a_test() == None`) and unpauses the
+/// hosted player (`set_property pause false`).
 #[test]
 fn the_handover_shows_the_pin_over_the_drawn_film_and_takes_the_hover_down() {
     let _room = the_room_to_itself();
@@ -2937,16 +2986,16 @@ fn the_handover_shows_the_pin_over_the_drawn_film_and_takes_the_hover_down() {
         "the take-up arms the handover"
     );
 
-    // The film's first frame: a shown child of this process under the host, owned by the player
-    // the pin is holding (see `the_hosted_player_is_drawing`).
+    // The player's window adopted as the host's source (`a_source_of_the_host` ->
+    // `pin_film_thumbnail::note_the_source`) for the recorded hosted player.
     let drawn = unsafe { GetCurrentProcessId() };
     film.drawn_in_the_host(drawn);
     let host = pin_film_host::film_host().expect("the film's host");
     let child = unsafe { a_source_of_the_host(host) };
 
-    // And the player's own word that the frame it is standing on is the one the hover froze on: a
-    // window under the host is not a picture, and the swap waits for both (see
-    // `the_hosted_frame_is_presented`).
+    // The player's own answers (`the_hosted_player_has_the_frame`): `time-pos` at the frozen second
+    // and `vo-configured` true; the swap waits for the source and the frame
+    // (`pin_film_host::the_hosted_frame_is_presented`).
     the_hosted_player_has_the_frame(drawn, "0.000000");
 
     assert!(
@@ -3019,8 +3068,9 @@ fn the_handover_shows_the_pin_over_the_drawn_film_and_takes_the_hover_down() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// **A window under the host is not a picture**, and the swap waits for the player's own word that
-/// the frame is drawn: the second it is standing at, and a video output configured for it.
+/// A window under the host is not a picture: `pin_film_host::the_hosted_frame_is_presented`
+/// requires both the player's `time-pos` within `PIN_HANDOVER_FRAME_SECS` of the frozen second
+/// and `pin_film_host::the_hosted_frame_is_up` (`vo-configured == "true"`).
 #[test]
 fn a_window_alone_is_not_a_handover() {
     let _room = the_room_to_itself();
@@ -3039,7 +3089,7 @@ fn a_window_alone_is_not_a_handover() {
     let host = pin_film_host::film_host().expect("the film's host");
     let child = unsafe { a_source_of_the_host(host) };
 
-    // A player that has said nothing: a window with a box, and no frame this app can prove.
+    // A pipe with no answers: the source window exists, no frame proved.
     mpv_ipc::remember_pipe(drawn, "the-hosted-players-pipe", false);
     assert!(
         matches!(
@@ -3053,8 +3103,8 @@ fn a_window_alone_is_not_a_handover() {
         "so the pin stays down and the hover's own frozen frame stays the picture"
     );
 
-    // A second the hover never froze on is a frame that is not the one on screen, and the video
-    // output has not configured anything yet.
+    // `time-pos` 900.0 is outside `PIN_HANDOVER_FRAME_SECS` of the frozen second (0.0);
+    // `vo-configured` is still unanswered.
     mpv_ipc::answer_a_read(drawn, "time-pos", Some("900.000000"));
     assert!(
         matches!(
@@ -3064,8 +3114,8 @@ fn a_window_alone_is_not_a_handover() {
         "a player standing somewhere else in the film has not the frame the swap is made on"
     );
 
-    // And the frame at that second with no video output configured for it is still not the picture:
-    // the position is where the file is, and the output is what has been drawn there.
+    // `time-pos` 0.0 matches the frozen second but `vo-configured` is unanswered: a position is not
+    // a drawn frame.
     mpv_ipc::answer_a_read(drawn, "time-pos", Some("0.000000"));
     mpv_ipc::answer_a_read(drawn, "vo-configured", None);
     assert!(
@@ -3095,8 +3145,10 @@ fn a_window_alone_is_not_a_handover() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// No handover before the first frame: the pin stays down, the hover stays up, and the chrome
-/// stays hidden no matter what the pointer does.
+/// No handover before the first frame: with a live player in `CURRENT_MEDIA.video_process`
+/// (`LiveStandInPlayer`) `pin_film_host::settle_pin_handover` answers `Waiting`; the pin stays
+/// down, the hover stays up and the arm stays set, and the pointer over the pin's box asks for no
+/// strip because `pin_chrome_layout::pin_chrome_is_held_down` is true.
 #[test]
 fn no_handover_before_the_first_frame() {
     let _room = the_room_to_itself();
@@ -3108,8 +3160,9 @@ fn no_handover_before_the_first_frame() {
     clear_pending_pinned_relaunch();
     pin_film_host::disarm_pin_handover();
     unsafe { show_pinned_window(film.pin_hwnd) };
-    // A player behind the wait, so the wait is still a wait: mpv is not on this machine, and a
-    // relaunch that began nothing is a wait already over rather than one going on.
+    // A live child in CURRENT_MEDIA.video_process: a relaunch that installed no player leaves the
+    // slot empty and `settle_pin_handover`'s Failed arm (`!is_video_process_running`) would answer
+    // instead of Waiting.
     let _player = LiveStandInPlayer::stand();
 
     assert!(
@@ -3129,8 +3182,8 @@ fn no_handover_before_the_first_frame() {
         "with the handover still armed behind them"
     );
 
-    // The pointer over the pin's box while it is still down: near enough to ask for the chrome,
-    // which stays hidden because the frame it belongs to is not on screen yet.
+    // Pointer over the pin's box while the pin is still down: the handover arm holds both strips
+    // off (`pin_chrome_layout::pin_chrome_is_held_down`).
     pin_state().and_then(|mut pinned| {
         let pin = pinned.pin_mut()?;
         let now = Instant::now();
@@ -3152,9 +3205,9 @@ fn no_handover_before_the_first_frame() {
     drop(film);
 }
 
-/// A step's handover starts the new film with the chrome hidden: the swap held the old frame
-/// without chrome until the new player drew, and the hidden chrome stays hidden at that handover
-/// until the pointer asks for it.
+/// A handover with the chrome hidden (`PinChrome::hidden()`) leaves it hidden: on `HandedOver`
+/// `pin_film_host::settle_pin_handover` forces `PinChrome::hidden()` again, so the new film starts
+/// with both strips off until the pointer asks (`pin_chrome_layout::refresh_pin_chrome`).
 #[test]
 fn a_step_handover_starts_the_new_film_with_the_chrome_hidden() {
     let _room = the_room_to_itself();
@@ -3167,7 +3220,7 @@ fn a_step_handover_starts_the_new_film_with_the_chrome_hidden() {
     mpv_ipc::clear_noted();
     mpv_ipc::clear_reads();
     unsafe { show_pinned_window(film.pin_hwnd) };
-    // The chrome hidden across the swap, which is what a step leaves behind.
+    // The chrome hidden before the handover, as a step leaves it.
     with_pin(|pin| pin.chrome = PinChrome::hidden());
 
     let drawn = unsafe { GetCurrentProcessId() };
@@ -3202,8 +3255,10 @@ fn a_step_handover_starts_the_new_film_with_the_chrome_hidden() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// A film that never draws hands the pin back: the replacement is dead, so the wait is over and
-/// the hidden pin comes down with the hover still up.
+/// A film that never draws ends the wait in `Failed`: `CURRENT_MEDIA.video_process` is emptied (no
+/// player behind the wait), so `ffplay_window::is_video_process_running` is false;
+/// `pin_film_host::settle_pin_handover` disarms, retires the frozen hover and answers `Failed`; the
+/// pin is never shown and the hover stays up.
 #[test]
 fn a_film_that_never_draws_hands_the_pin_back() {
     let _room = the_room_to_itself();
@@ -3219,9 +3274,9 @@ fn a_film_that_never_draws_hands_the_pin_back() {
         "the take-up arms the handover"
     );
 
-    // No player behind the wait: the relaunch the take-up began errored rather than starting -
-    // headless runs note the player instead of beginning one, so the errored player is stood in
-    // for by no player at all.
+    // No player behind the wait: the test build notes a player instead of spawning one
+    // (`video_playback::spawn_player`) and a relaunch with no mpv resolved installs nothing; the
+    // slot is cleared here to stand in for the relaunch that started no player.
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         if let Some(media) = current.as_mut() {
             media.video_process = None;
@@ -3260,8 +3315,10 @@ fn a_film_that_never_draws_hands_the_pin_back() {
     drop(film);
 }
 
-/// A film that keeps starting hands the pin back at the start timeout: a player that never draws
-/// is one that will not, and a hidden pin waiting past the start ever does is a stuck one.
+/// A film that keeps starting fails the wait at `VIDEO_START_WAIT_SECS`:
+/// `pin_film_host::stand_pin_handover_armed_at` backdates the arm past the bound while
+/// `LiveStandInPlayer` keeps `ffplay_window::is_video_process_running` true, so
+/// `pin_film_host::settle_pin_handover` answers `Failed` on the timeout arm.
 #[test]
 fn a_film_that_keeps_starting_hands_the_pin_back_at_the_start_timeout() {
     let _room = the_room_to_itself();
@@ -3272,7 +3329,8 @@ fn a_film_that_keeps_starting_hands_the_pin_back_at_the_start_timeout() {
     clear_pending_pinned_relaunch();
     pin_film_host::disarm_pin_handover();
     unsafe { show_pinned_window(film.pin_hwnd) };
-    // A player still starting, past the start timeout: alive, but with no frame in the host.
+    // Live player in the media slot with no frame yet; the arm is backdated past
+    // `VIDEO_START_WAIT_SECS`.
     let _player = LiveStandInPlayer::stand();
     pin_film_host::stand_pin_handover_armed_at(Some(
         Instant::now() - Duration::from_secs(VIDEO_START_WAIT_SECS + 1),
@@ -3308,12 +3366,13 @@ fn a_film_that_keeps_starting_hands_the_pin_back_at_the_start_timeout() {
     clear_restart_count();
     drop(film);
 }
-/// A stand whose film FFmpeg's player draws, rather than mpv's: the route where the player's own
-/// window has to be adopted into the pin's host after SDL makes it.
+/// A `StandingFilm` FFmpeg's player draws instead of mpv's: no mpv pipe for the test process
+/// (`mpv_ipc::forget_pipe`), engine stood at `VideoEngine::Ffmpeg`, so the player's own window is
+/// adopted into the pin's host after SDL makes it.
 fn ffplay_standing_film() -> StandingFilm {
     let film = StandingFilm::new();
-    // **FFmpeg's player answers nothing** — it is begun with no pipe at all — so the frame of an
-    // FFmpeg film is its source and not a property (see `mpv_ipc::answers_properties`).
+    // FFmpeg's player answers nothing: it is begun with no pipe (`mpv_ipc::forget_pipe`), so its
+    // adopted source window is its frame proof, not a property (`mpv_ipc::answers_properties`).
     mpv_ipc::forget_pipe(unsafe { GetCurrentProcessId() });
     stand_ffplay_in(Some(true));
     stand_mpv_in(Some(false));
@@ -3321,10 +3380,9 @@ fn ffplay_standing_film() -> StandingFilm {
     film
 }
 
-/// A player's own top-level window of this process, framed and visible, as FFmpeg's player makes
-/// it before the adoption restyles it — a window of the suite's own, shown unactivated and
-/// composited as nothing, because it stands off every display and is no part of what the user is
-/// meant to see either way (see `a_window_of_the_suite`).
+/// A player's own top-level window of this process as FFmpeg's player makes it before adoption
+/// restyles it: a suite window (`WS_POPUP` `STATIC`) at NOWHERE, shown unactivated and composited
+/// as nothing (`a_window_of_the_suite`).
 unsafe fn a_players_own_window() -> HWND {
     unsafe {
         a_window_of_the_suite(
@@ -3336,9 +3394,11 @@ unsafe fn a_players_own_window() -> HWND {
     }
 }
 
-/// A pinned FFmpeg film is kept for the pin's host and publishes no top-level window of its own: the
-/// monitor adopts the player's own window as the source the host draws (see
-/// `start_video_playback_where` and `ffplay_window::try_apply_noactivate_style`).
+/// A pinned FFmpeg film is kept for the pin's host and publishes no top-level window of its own:
+/// `video_playback::start_video_playback_where` records the player in the host
+/// (`pin_film_host::note_hosted_player`) and leaves `VIDEO_HWND` at 0; the monitor adopts the
+/// player's own window as the source the host draws (`ffplay_window::try_apply_noactivate_style`
+/// -> `pin_film_thumbnail::adopt_the_source`).
 #[test]
 fn a_pinned_ffplay_film_is_begun_into_the_pins_film_host() {
     let _room = the_room_to_itself();
@@ -3379,12 +3439,13 @@ fn a_pinned_ffplay_film_is_begun_into_the_pins_film_host() {
     );
 }
 
-/// A pinned FFmpeg film is begun with the **composed** renderer — SDL's Direct3D 9, whose blt-model
-/// present the desktop compositor copies — and never with the flip-model Direct3D 11 one, whose
-/// swapchain the display's adaptive sync follows: that is what made the whole panel flicker while a
-/// pinned film played (see `video_playback::the_renderer_a_film_is_begun_with`). Both launches ask
-/// for no border, because the source is never externally resized and its client is the box the crop
-/// is cut from (see `pin_film_thumbnail`).
+/// Every FFmpeg launch asks for the composed SDL renderer
+/// (`video_playback::the_renderer_asked_for(None)` == "direct3d", Direct3D 9's blt-model present
+/// the compositor copies) and never the flip-model Direct3D 11 one whose swapchain the display's
+/// adaptive sync follows — the whole-panel flicker regression
+/// (`video_playback::the_renderer_a_film_is_begun_with`). Both launches ask for no border because
+/// the source is never externally resized and its client is the box the crop is cut from
+/// (`pin_film_thumbnail`).
 #[test]
 fn every_ffplay_launch_asks_for_the_composed_renderer_and_a_borderless_window() {
     let _room = the_room_to_itself();
@@ -3430,9 +3491,9 @@ fn every_ffplay_launch_asks_for_the_composed_renderer_and_a_borderless_window() 
          `start_hover_video_playback` and `pin_lifecycle::a_hand_back_goes_to`)"
     );
 
-    // The same film with no pin and Pin Mode off is an unhosted hover: the same renderer, and the
-    // borderless window it has always had (see `hover_film_host_window` for the hosted hover's own
-    // launch).
+    // No pin and Pin Mode off: an unhosted hover launch (`video_playback::start_hover_video_playback`),
+    // same renderer and `-noborder`; the hosted hover launch is
+    // `src/ui/preview_window/tests/hover_film_host_window.rs::every_hover_ffplay_launch_asks_for_the_composed_renderer_and_vsync_off`.
     take_pin_for_a_test();
     pin_stands_in_its_own_window(false);
     let pin_enabled_before = CONFIG
@@ -3472,11 +3533,10 @@ fn every_ffplay_launch_asks_for_the_composed_renderer_and_a_borderless_window() 
     );
 }
 
-/// The renderer a film is begun with is the composed one, and it is asked for by name rather than left
-/// to SDL's own driver order: the composed road is this app's requirement, not a fallback (see
-/// `video_playback::the_renderer_a_film_is_begun_with`). The one way it is something else is the
-/// escape hatch a machine names by hand, which is passed through whole so `software`, `opengl` and
-/// `direct3d11` mean what SDL says they mean — a blank name is no name at all.
+/// `video_playback::the_renderer_asked_for`: the composed renderer ("direct3d") is asked for by
+/// name rather than left to SDL's driver order; a machine's `RHP_FFPLAY_RENDERER`
+/// (`video_playback::the_renderer_a_film_is_begun_with`) wins trimmed and verbatim (`software`,
+/// `opengl`, `direct3d11` mean what SDL says), and a blank or missing name answers "direct3d".
 #[test]
 fn the_composed_renderer_is_asked_for_unless_a_machine_names_another() {
     assert_eq!(
@@ -3501,8 +3561,9 @@ fn the_composed_renderer_is_asked_for_unless_a_machine_names_another() {
     );
 }
 
-/// A file step begins the next FFmpeg film into the same host: the host outlives the player, and
-/// the new pid is what the wait for its child is a wait for.
+/// A file step begins the next FFmpeg film into the same host: `pin_film_host::film_host()` is the
+/// same window, and `pin_film_host::hosted_player_pid()` names the player the step began (the new
+/// pid is what the first-frame wait watches).
 #[test]
 fn a_step_begins_the_next_ffplay_film_into_the_same_host() {
     let _room = the_room_to_itself();
@@ -3550,13 +3611,14 @@ fn a_step_begins_the_next_ffplay_film_into_the_same_host() {
     );
 }
 
-/// A file step begins the next film mpv plays into the same host: the host holds the player the
-/// step began, and the show that follows takes it up rather than beginning a second one.
+/// A file step begins the next mpv film into the same host: `pin_film_host::hosted_player_pid`
+/// names the player the step began (`pin_film_host::the_pinned_player_was_begun_in_the_host`), and
+/// the show that follows takes it up (`restart_count() == 0`, no launch) rather than beginning a
+/// second.
 ///
-/// **The fault this is a regression test for.** The mpv launch recorded its player only for a
-/// hover's host, so a pin's step registered nothing: the new window stood as an ordinary top-level
-/// player rather than the host's film, the player it replaced was not kept, and the pin's show
-/// began a second mpv behind the one it could not see.
+/// Regression: the mpv launch recorded its player only for a hover's host, so a pin's step
+/// registered nothing — the new window stood as an ordinary top-level player, the replaced player
+/// was not kept, and the show began a second mpv behind the one it could not see.
 #[test]
 fn a_step_begins_the_next_mpv_film_into_the_pins_host() {
     let _room = the_room_to_itself();
@@ -3628,14 +3690,14 @@ fn a_step_begins_the_next_mpv_film_into_the_pins_host() {
     );
 }
 
-/// A pin standing on a film of this test's own process, with that film registered in the pin's host:
-/// the picture a step keeps while the next player opens its file (see `the_host_is_drawing`).
+/// A pin standing on a film of this test's own process, registered in the pin's host: the picture
+/// a step keeps while the next player opens its file (`pin_film_host::the_host_is_drawing`).
 ///
-/// The source is a window of this process's own and the player answers the size it is placed at, so
-/// the adoption registers it rather than leaving it waiting for a shape (see
-/// `pin_film_thumbnail::place_the_source`). Answers the pin's film host and the source window it is
-/// drawing, which the caller puts away at the end of its body: the source is a window of the suite's
-/// own, and the picture has to stand for every assertion that reads it.
+/// `video-params` is answered 320x180 for the test pid so `pin_film_thumbnail::adopt_the_source`
+/// -> `pin_film_thumbnail::place_the_source` places the source at once (not the late placement);
+/// the host is shown because a hidden host makes `pin_film_host::the_band_is_a_standing_host`
+/// paint opaque black. CONTRACT: returns `(host, source)`; the caller puts `source` away with
+/// `put_away_a_window_of_the_suite`.
 unsafe fn a_pin_showing_a_registered_film(film: &StandingFilm) -> (HWND, HWND) {
     let pid = unsafe { GetCurrentProcessId() };
     film.drawn_in_the_host(pid);
@@ -3648,9 +3710,8 @@ unsafe fn a_pin_showing_a_registered_film(film: &StandingFilm) -> (HWND, HWND) {
     );
     let source = unsafe { a_players_own_window() };
     unsafe { pin_film_thumbnail::adopt_the_source(source, pid, host) };
-    // **The picture is one the desktop is showing**: a host that is down composes nothing, and the
-    // pin's band over it is this app's black whatever registration stands in it (see
-    // `pin_film_host::the_band_is_a_standing_host`).
+    // Show the host: a hidden host makes the pin's band opaque black whatever registration stands
+    // in it (`pin_film_host::the_band_is_a_standing_host`).
     let _ = unsafe { ShowWindow(host, SW_SHOWNOACTIVATE) };
     assert!(
         pin_film_host::the_host_is_drawing(),
@@ -3659,14 +3720,13 @@ unsafe fn a_pin_showing_a_registered_film(film: &StandingFilm) -> (HWND, HWND) {
     (host, source)
 }
 
-/// A step of the pin's own walk onto another film, through the road the caption's **Next** takes
-/// (see `swap_pinned_media`).
+/// A step of the pin's own walk onto another film through `pin_install::swap_pinned_media` at the
+/// film's box.
 fn a_step_onto_the_next_film(film: &StandingFilm) -> PinSwap {
     a_step_onto_the_next_film_at(film.box_)
 }
 
-/// The same step onto a box the loop laid the incoming film out in: a walk's own box, or the box a
-/// maximized pin already fills (see `a_step_onto_the_next_film`).
+/// The same step at `content`: a walk's box, or the box a maximized pin fills.
 fn a_step_onto_the_next_film_at(content: ScreenRegion) -> PinSwap {
     let mut media = create_loading_media(320, 240);
     media.media_type = MediaType::Video;
@@ -3684,11 +3744,11 @@ fn a_step_onto_the_next_film_at(content: ScreenRegion) -> PinSwap {
     })
 }
 
-/// **A step onto a film from a picture goes in at once.** What the box would be the wrong shape for is
-/// a frame another film's player drew and the Shell is cropping into it; a picture is this app's own
-/// painting, laid into whatever box it is given, so there is nothing standing to hold the new film's
-/// box for and the file is installed exactly as it always was (see `swap_pinned_media` and
-/// `PinSwapHold`).
+/// A step onto a film from a picture installs at once (`PinSwap::Ready`):
+/// `pin_install::swap_pinned_media` holds only when `keeping_the_picture`
+/// (`pin_film_host::the_picture_stands_to_keep`: a host drawing or a cover standing). A picture
+/// pin has neither, and the hold exists for a standing frame the Shell thumbnail crops to the box
+/// shape, so the new box is taken directly.
 #[test]
 fn a_step_onto_a_film_from_a_picture_goes_in_at_once() {
     let _room = the_room_to_itself();
@@ -3696,7 +3756,7 @@ fn a_step_onto_a_film_from_a_picture_goes_in_at_once() {
     unsafe { show_pinned_window(film.pin_hwnd) };
     let _parked = AStepParkedTheOldPlayer::take();
 
-    // The pin stands on a picture: no player of its own is behind what is on screen.
+    // A static picture pin: VIDEO_PID 0 and CURRENT_MEDIA a StaticImage; no host drawing and no cover.
     VIDEO_PID.store(0, Ordering::SeqCst);
     let mut picture = create_loading_media(320, 240);
     picture.media_type = MediaType::StaticImage;
@@ -3710,8 +3770,9 @@ fn a_step_onto_a_film_from_a_picture_goes_in_at_once() {
     );
 }
 
-/// The retirement a step parks, put back when the test ends: the player it parks is this test's own
-/// process, and a later settle must not be the one to end it.
+/// Takes `VIDEO_RETIREMENT` for the test and puts it back on `Drop`: a step parks its retirement
+/// there (`video_retire::retire_replaced_player`), and the parked player is this test's own process
+/// pid — a later `video_retire::settle_video_retirement` must not end it.
 struct AStepParkedTheOldPlayer(Option<VideoRetirement>);
 
 impl AStepParkedTheOldPlayer {
@@ -3733,10 +3794,11 @@ impl Drop for AStepParkedTheOldPlayer {
     }
 }
 
-/// **A step leaves the pin's band a hole while the outgoing film is still the picture**, rather than
-/// filling it black over the host the old player is drawing in: the player the step began has not
-/// adopted a source yet, and the registration the host wears is the frame the user is looking at
-/// (see `pin_film_host::the_host_is_drawing`).
+/// A step leaves the pin's band a hole (alpha-1 `[1, 1, 1, 1]`) while the outgoing film is still
+/// the picture, rather than opaque black over the host the old player draws in: the registration
+/// the host wears is the frame on screen (`pin_film_host::the_host_is_drawing`), and the player the
+/// step began has not adopted a source (`pin_film_host::the_hosted_player_is_drawing(VIDEO_PID)`
+/// false).
 #[test]
 fn a_step_leaves_the_pins_band_to_the_outgoing_picture_until_the_next_is_adopted() {
     let _room = the_room_to_itself();
@@ -3776,18 +3838,15 @@ fn a_step_leaves_the_pins_band_to_the_outgoing_picture_until_the_next_is_adopted
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A click's swap keeps the picture on the band exactly as a caption's does.** The two roads differ
-/// in who asked and in nothing else: they are one `swap_pinned_media`, and what it is held for is the
-/// picture the *standing registration* draws — not the newest pid, which for the whole of an earlier
-/// step's wait is a player that has drawn nothing at all (see `swap_pinned_media` and
-/// `pin_film_host::the_picture_stands_to_keep`).
+/// A click's swap keeps the picture on the band as a caption's does: both go through
+/// `pin_install::swap_pinned_media`, and what is held is what the standing registration draws
+/// (`pin_film_host::the_picture_stands_to_keep`), not the newest pid — during an earlier step's
+/// wait the newest pid is a player that has drawn nothing.
 ///
-/// **The fault this is a regression test for.** Read off `hosted_player_pid() == VIDEO_PID`, a swap
-/// begun while a hover's player was the host's source answered "the picture is the newest player's",
-/// took the media down with the band — the registration forgotten, the host hidden — and the band's
-/// own paint over a host with nothing in it was the opaque black rectangle that stood where the
-/// picture had been, sometimes for the rest of the run (see
-/// `pin_film_host::take_the_film_off_the_band` and `paint`'s host arm).
+/// Regression: a read of `hosted_player_pid() == VIDEO_PID` during a hover take-up answered "the
+/// picture is the newest player's", took the media down with the band (registration forgotten,
+/// host hidden) and painted opaque black where the picture had been
+/// (`pin_film_host::take_the_film_off_the_band`, `src/ui/preview_window/paint.rs` host arm).
 #[test]
 fn a_click_road_swap_keeps_the_picture_standing_until_the_next_film_can_draw() {
     let _room = the_room_to_itself();
@@ -3796,9 +3855,8 @@ fn a_click_road_swap_keeps_the_picture_standing_until_the_next_film_can_draw() {
     let (host, source) = unsafe { a_pin_showing_a_registered_film(&film) };
     let _parked = AStepParkedTheOldPlayer::take();
 
-    // **The player the picture belongs to is not the one the host records as its own**, which is the
-    // state a hover's film is taken up in: the registration draws a window of the hover's player, and
-    // the hosted record names nothing yet (see `taken_up_from_a_hover`).
+    // The state a hover's film is taken up in (`StandingFilm::taken_up_from_a_hover`): the
+    // registration draws the hover's player while `pin_film_host::hosted_player_pid()` is None.
     let hovered = unsafe { GetCurrentProcessId() };
     film.taken_up_from_a_hover(hovered);
     assert!(
@@ -3849,14 +3907,13 @@ fn a_click_road_swap_keeps_the_picture_standing_until_the_next_film_can_draw() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A second press on the file the pin is already on its way to is dropped, not asked for again.**
+/// A second press on the file the pin is already on its way to is dropped, not asked again.
 ///
-/// The pin's own `path` is the file it is *showing* and does not move until the incoming file is
-/// installed, so a press on the file being loaded or held used to read as a new pick: the load was
-/// dropped, the hold abandoned and the player behind it killed — a picture taken off the band and a
-/// film opened twice for one press (see `update_pinned_preview` and
-/// `pin_install::pin_file_in_flight`). The door is asked here, because it is the one door every road
-/// that offers a file goes through.
+/// The pin's `path` is the file it is showing and does not move until the incoming file is
+/// installed, so without the in-flight check a press on the file being loaded or held read as a
+/// new pick: the load dropped, the hold abandoned and the player behind it killed.
+/// `src/ui/preview_window/requests.rs::show_pinned_file` asks `pin_install::pin_file_in_flight` and
+/// `app::seam::pin_is_on_its_way_to`, the single door every pick goes through.
 #[test]
 fn a_second_pick_for_the_file_in_flight_is_dropped() {
     let _room = the_room_to_itself();
@@ -3868,8 +3925,8 @@ fn a_second_pick_for_the_file_in_flight_is_dropped() {
     assert!(pinned(), "the pick this test is about is a standing pin's");
     assert!(pin_update_enabled(), "and a pin that follows picks");
 
-    // A channel of the preview's own, stood in the slot the door sends on, so that what it sends is
-    // what this test reads and a later test's channel is not read here.
+    // A channel of the test's own in PREVIEW_SENDER: the door's send is what this test reads; the
+    // previous sender is put back.
     let (sender, answers) = channel();
     let previous_sender = PREVIEW_SENDER
         .lock()
@@ -3884,7 +3941,7 @@ fn a_second_pick_for_the_file_in_flight_is_dropped() {
     let dropped = answers.try_recv();
     let noted = pin_trace::noted_lines();
 
-    // A file that is not the one in flight is asked for, whatever the record says.
+    // Another file is sent (`PreviewMessage::PinUpdate`) regardless of the in-flight record.
     let another = PathBuf::from("another-file.mkv");
     update_pinned_preview(&another);
     let asked = answers.try_recv();
@@ -3912,13 +3969,11 @@ fn a_second_pick_for_the_file_in_flight_is_dropped() {
     );
 }
 
-/// **The update door is the hook's, and it refuses only for the reasons that are a refusal.**
-///
-/// A pin up nowhere is nothing to show a file in; the file a pin is already showing is not another file;
-/// a file the pin is on its way to is not one either — which the test above asks. Everything else is an
-/// ask, and the pin it is asked of is one window of the run's wherever it stands: the hook holds no pin
-/// window at all, so the door reads the published answers beside this process's own (see
-/// `update_pinned_preview` and `app::seam::the_pin_is_up`).
+/// `src/ui/preview_window/requests.rs::update_pinned_preview` refuses only: no pin up anywhere
+/// (`requests.rs::a_pin_is_up_anywhere` = `requests.rs::pinned()` || `app::seam::the_pin_is_up`),
+/// `!pin_update_enabled()` (Follow Selection off), the file the pin is showing, or the file in
+/// flight (`requests.rs::show_pinned_file`); every other file is an ask. The hook lives in the tray
+/// and holds no pin window, so the door reads the run's published facts beside this process's own.
 #[test]
 fn the_update_door_refuses_only_what_is_a_refusal() {
     let _room = the_room_to_itself();
@@ -3930,7 +3985,7 @@ fn the_update_door_refuses_only_what_is_a_refusal() {
         .ok()
         .and_then(|mut held| held.replace(sender));
 
-    // **No pin anywhere**: no window to show a file in, and nothing asked of one.
+    // No pin up anywhere: dropped.
     stand_pin(None);
     assert!(!pinned(), "no pin is up");
     update_pinned_preview(Path::new("a-file-nobody-pinned.png"));
@@ -3939,7 +3994,7 @@ fn the_update_door_refuses_only_what_is_a_refusal() {
         "a file offered while no pin is up is dropped rather than sent"
     );
 
-    // **A pin up**, on a file of its own.
+    // A pin up on a file of its own.
     stand_pin(Some(PinnedPreview {
         path: PathBuf::from("the-file-on-the-window.mkv"),
         ..PinnedPreview::for_test()
@@ -3967,10 +4022,10 @@ fn the_update_door_refuses_only_what_is_a_refusal() {
     stand_pin(previous_pin);
 }
 
-/// **The band a step takes is the topmost one, and it is given back when the new source has the
-/// picture**: the outgoing film must not be covered by the program the user stepped from while the
-/// incoming player opens its file, and the pin must be an ordinary window again once it is drawn
-/// (see `PIN_STEP_BAND_HELD`).
+/// A step on a non-Always-On-Top pin holds the topmost band (`pin_lifecycle::PIN_STEP_BAND_HELD`)
+/// so the program the user stepped from cannot cover the outgoing film while the incoming player
+/// opens its file; `pin_film_thumbnail::adopt_the_source` -> `pin_lifecycle::give_the_step_band_back`
+/// returns the pair to `band_place()` once the new source has the picture.
 #[test]
 fn a_step_holds_the_pins_band_until_the_new_source_is_adopted() {
     let _room = the_room_to_itself();
@@ -4000,8 +4055,9 @@ fn a_step_holds_the_pins_band_until_the_new_source_is_adopted() {
         "and the pair stands over the program the user stepped from"
     );
 
-    // The new player's own window is adopted as the source: that is the step's picture changing
-    // hands, and the band is the setting's again (see `pin_film_thumbnail::adopt_the_source`).
+    // The new player's own window is adopted as the source: the step's picture changes hands and
+    // `pin_lifecycle::give_the_step_band_back` restores the band
+    // (`pin_film_thumbnail::adopt_the_source`).
     let replacement = VIDEO_PID.load(Ordering::SeqCst);
     mpv_ipc::answer_a_read(
         replacement,
@@ -4031,8 +4087,9 @@ fn a_step_holds_the_pins_band_until_the_new_source_is_adopted() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A pin taken down in the middle of a step gives the band back before its host goes**, so a hold
-/// cannot outlive the pair it was taken for (see `take_down_the_pin_film_host`).
+/// A pin taken down mid-step gives the band back before its host goes
+/// (`pin_film_host::take_down_the_pin_film_host` -> `pin_lifecycle::give_the_step_band_back`), so a
+/// hold cannot outlive the pair it was taken for.
 #[test]
 fn a_pin_taken_down_in_a_step_clears_the_band_it_held() {
     let _room = the_room_to_itself();
@@ -4075,16 +4132,14 @@ fn a_pin_taken_down_in_a_step_clears_the_band_it_held() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A take-up whose listing is one of the pair's own windows is over its listing, by its own
-/// answer**, rather than chased for the whole of a press's grace.
-///
-/// The fault this is a regression test for: `the_listing_a_take_up_was_pressed_in` answers the pin
-/// itself when the foreground is empty or this app's own (pressing middle click a moment after the
-/// hover appeared is exactly that), and a middle press dispatched late is a middle press that
-/// follows it — so the chase asked the pair to stand over the pin's own window and the host's, and
-/// the walk up from the chrome never reaches them. Every tick of the answer raised the pair again:
-/// 201 chases and 132 band flips in 1.5 s of one trace, each flip a band given back under a picture
-/// that had not been repainted (see `keep_pin_at_the_front`).
+/// A take-up whose listing is one of the pair's own windows is over it by its own answer:
+/// `pin_lifecycle::the_pair_stands_over` answers true for `window == hwnd || window == band_holder`
+/// (`pin_film_host::the_pin_window_that_holds_the_band`, the host owning the chrome).
+/// Regression: `pin_lifecycle::the_listing_a_take_up_was_pressed_in` answers the pin itself when
+/// the foreground is empty or this app's own (a middle click right after the hover appeared); the
+/// chase then asked the pair to stand over the pin's own window and the host, which the walk up
+/// from the chrome never reaches, so every tick of the press's grace re-raised the pair and flipped
+/// the topmost band (`pin_lifecycle::keep_pin_at_the_front`).
 #[test]
 fn a_listing_of_the_pairs_own_windows_is_one_the_pair_stands_over() {
     let _room = the_room_to_itself();
@@ -4101,7 +4156,9 @@ fn a_listing_of_the_pairs_own_windows_is_one_the_pair_stands_over() {
          chrome it owns"
     );
 
-    // And a window that is none of the pair's is answered off the desktop's own order.
+    // A window that is neither the pin nor the band holder is answered off the desktop's z-order:
+    // the host is moved behind `in_front` (`SetWindowPos` insert-after) and the pair no longer
+    // stands over it.
     let in_front = unsafe {
         a_window_of_the_suite(
             WINDOW_EX_STYLE::default(),
@@ -4110,8 +4167,8 @@ fn a_listing_of_the_pairs_own_windows_is_one_the_pair_stands_over() {
             (NOWHERE, NOWHERE, NOWHERE + 320, NOWHERE + 240),
         )
     };
-    // Safety: both windows are this test's own, and the placement only reads and writes their
-    // z-order. The host is put behind it, and the chrome it owns goes with it.
+    // SAFETY: both windows are this test's own; the call only writes their z-order. The host goes
+    // behind `in_front` (hWndInsertAfter = `in_front`), and the chrome it owns with it.
     let _ = unsafe {
         SetWindowPos(
             host,
@@ -4133,9 +4190,10 @@ fn a_listing_of_the_pairs_own_windows_is_one_the_pair_stands_over() {
     unsafe { put_away_a_window_of_the_suite(in_front) };
 }
 
-/// **The film a step leaves behind is held where it stands**: mpv is told to pause the player the
-/// pin is keeping, so the picture under the incoming file's wait is the frame the user stepped away
-/// from rather than the frames that follow it (see `swap_pinned_media`).
+/// A step pauses the outgoing player it keeps: `pin_install::swap_pinned_media` calls
+/// `mpv_ipc::set_paused(pin_film_host::the_player_on_the_band(), true)` when `keeping_the_picture`,
+/// so the wait under the incoming file shows the frozen frame, not later frames
+/// (`mpv_ipc::noted_lines` carries `set_property pause true`).
 #[test]
 fn a_step_pauses_the_outgoing_mpv_player_it_keeps() {
     let _room = the_room_to_itself();
@@ -4165,21 +4223,19 @@ fn a_step_pauses_the_outgoing_mpv_player_it_keeps() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A pin that has been stepped and is closed leaves exactly what a pin that was never stepped
-/// leaves.** A step keeps the outgoing player on screen — a whole player, ended only once the one
-/// the step began has taken the picture over — so a pin closed with that wait still out is a pin
-/// that must end that player with itself: what it was being kept on screen for is the pin's
-/// (see `settle_the_retirement_for_a_pin_that_is_going`).
-///
-/// The two closes are asserted against each other field by field, because "a step leaves something
-/// behind" is precisely a difference between them: the wait still parked, a kill still waiting to
-/// be retried, and a player this app began still on the books for a pin that is gone.
+/// A pin that has been stepped and is closed leaves exactly what a pin that was never stepped
+/// leaves: `pin_window::end_pin` -> `pin_lifecycle::end_pin_beside_the_state` calls
+/// `video_retire::settle_the_retirement_for_a_pin_that_is_going`, which ends the parked outgoing
+/// player at close, so no wait, no owed kill and no `engine_processes::holds_a_player` record
+/// outlives the pin.
+/// CONTRACT: the two closes are compared field by field as `(VIDEO_RETIREMENT.retiring,
+/// orphaned_video_kills(), engine_processes::holds_a_player(player))`.
 #[test]
 fn a_pin_that_ends_after_a_step_leaves_what_a_pin_that_never_stepped_leaves() {
     let _room = the_room_to_itself();
 
-    // What a close leaves, with a step of the walk behind it or without one: the wait a step parked,
-    // the kills still owed, and whether the app still holds the player the step kept.
+    // What a close leaves with or without a step behind it: the parked retirement, the orphaned
+    // kills, and whether `engine_processes::holds_a_player` still holds the step's player.
     fn what_a_close_leaves(step: bool) -> (Option<u32>, Vec<u32>, bool) {
         let film = StandingFilm::new();
         let (_host, source) = unsafe { a_pin_showing_a_registered_film(&film) };
@@ -4190,8 +4246,8 @@ fn a_pin_that_ends_after_a_step_leaves_what_a_pin_that_never_stepped_leaves() {
                 matches!(a_step_onto_the_next_film(&film), PinSwap::Holding(_)),
                 "the step begins a player for the next film and holds the pin for its picture"
             );
-            // The player the step began is recorded the way every launch records one, so the record
-            // under test is one a real run makes.
+            // Record the step's player as every launch does (`engine_processes::record_player`), so
+            // the record under test is one a real run makes.
             engine_processes::record_player("mpv.exe", player);
             assert!(
                 VIDEO_RETIREMENT
@@ -4227,32 +4283,31 @@ fn a_pin_that_ends_after_a_step_leaves_what_a_pin_that_never_stepped_leaves() {
     );
 }
 
-/// **A pin closed while a take-up is still waiting for its film's first frame leaves nothing of that
-/// wait behind.** The take-up on a hover's film holds the hover where it stands and begins the pin's
-/// own player behind it (see `pin_film_host::FrozenHover`), and the loop's settle is what disarms the
-/// wait and ends the hover — a close is the other end of that wait, because the pin the picture was
-/// going to be handed to is not going to appear: the player was taken out of the media at the
-/// take-up, so the handover is the only call that would have ended the frozen hover.
-///
-/// What the close leaves is asserted against a pin that never waited, because "the handover leaves
-/// something behind" is exactly a difference between the two: the wait still armed, and a hover this
-/// app began still held on one frame.
+/// A pin closed while a take-up's handover is still waiting leaves nothing of that wait behind:
+/// `pin_window::end_pin` -> `pin_lifecycle::end_pin_beside_the_state` ->
+/// `pin_film_host::settle_the_handover_for_a_pin_that_is_going` takes
+/// the held `pin_film_host::FrozenHover`, disarms (`pin_film_host::disarm_pin_handover`) and
+/// retires it — the handover settle never runs once the pin is gone.
+/// CONTRACT: the close's `(pin_film_host::pin_handover_armed(), held_hover_for_a_test())` after a
+/// wait equals a never-waited pin's `(false, None)`; the waited state is the pin's own window hidden
+/// (`pin_film_host::pin_handover_armed` holds only while it is off screen) with the hover frozen
+/// at a second (`pin_film_host::hold_the_hover_for_the_handover`).
 #[test]
 fn a_pin_that_ends_during_a_take_ups_handover_leaves_what_a_pin_that_never_waited_leaves() {
     let _room = the_room_to_itself();
 
-    // What a close leaves after a take-up that waited and one that did not: the wait still armed,
-    // and the hover it froze where one was held.
+    // What a close leaves after a waited take-up vs one that did not:
+    // `(pin_film_host::pin_handover_armed(), held_hover_for_a_test())`.
     fn what_a_close_leaves(waited: bool) -> (bool, Option<(u32, f64)>) {
         let film = StandingFilm::new();
         let (_host, source) = unsafe { a_pin_showing_a_registered_film(&film) };
 
         if waited {
-            // The state the take-up leaves behind: **the pin's own window is down**, because the wait
-            // is a pin that is not on the screen yet and the arm is the question of whether it still
-            // is not (see `pin_film_host::pin_handover_armed`) — with the hover's player frozen on a
-            // second and the wait armed for the pin's player to report that same frame. The id is no
-            // process of this run's, so the end it asks for is the bookkeeping rather than a kill.
+            // The take-up's waiting state: the pin's own window hidden (`pin_film_host::pin_handover_armed`
+            // holds only while it is off screen), the hover frozen at a second
+            // (`pin_film_host::hold_the_hover_for_the_handover`) and the arm set. The frozen pid is
+            // not a real process, so the end is bookkeeping (`video_retire::retire_orphaned_player`
+            // finds it gone), not a kill.
             unsafe {
                 let _ = ShowWindow(film.pin_hwnd, SW_HIDE);
             }
@@ -4290,9 +4345,11 @@ fn a_pin_that_ends_during_a_take_ups_handover_leaves_what_a_pin_that_never_waite
     );
 }
 
-/// A pin that ends takes its FFmpeg film host down with it, and the picture the Shell drew goes
-/// before it: the source is the player's own window and outlives the pin, but no registration and no
-/// record of it is left behind (see `pin_film_thumbnail`).
+/// A pin that ends takes its FFmpeg film host down with it:
+/// `pin_film_host::take_down_the_pin_film_host` drops the thumbnail registration
+/// (`pin_film_thumbnail::the_source_is_up(pid)` false) and clears `film_host()` and
+/// `hosted_player_pid()`; the source window is the player's own and outlives the pin (the test
+/// puts it away).
 #[test]
 fn a_pin_that_ends_takes_its_ffplay_film_host_with_it() {
     let _room = the_room_to_itself();
@@ -4319,9 +4376,12 @@ fn a_pin_that_ends_takes_its_ffplay_film_host_with_it() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// A hosted player's window is a source and not a window of the desktop's to publish: the top-level
-/// roads neither enumerate it nor style it as one, and the invisibility the adoption put on it is
-/// left exactly as it was (see `pin_film_thumbnail::adopt_the_source`).
+/// A hosted player's window is a source, not a top-level window to publish:
+/// `ffplay_window::try_apply_noactivate_style` finds the host's source
+/// (`ffplay_window::host_for_a_hosted_player`) and answers false without publishing `VIDEO_HWND`;
+/// the style the monitor keeps is `pin_film_thumbnail::keep_the_source_invisible` (`WS_EX_LAYERED`,
+/// alpha `INVISIBLE_ALPHA` = 1), and `ffplay_window::apply_noactivate_to_hwnd` refuses the source
+/// (`pin_film_host::the_pinned_player_was_begun_in_the_host`).
 #[test]
 fn the_top_level_roads_leave_a_hosted_ffplay_player_alone() {
     let _room = the_room_to_itself();
@@ -4336,9 +4396,9 @@ fn the_top_level_roads_leave_a_hosted_ffplay_player_alone() {
         !unsafe { try_apply_noactivate_style(pid) },
         "the monitor finds the host's source rather than a window of the desktop's to publish"
     );
-    // **The one thing the monitor does to a source is keep it invisible** (see
-    // `pin_film_thumbnail::keep_the_source_invisible`), which is what a window of the desktop's is
-    // never given.
+    // The monitor's hosted branch only re-asserts `pin_film_thumbnail::keep_the_source_invisible`
+    // (`WS_EX_LAYERED`, alpha `INVISIBLE_ALPHA` = 1), which no top-level window of the desktop's is
+    // given; `apply_noactivate_to_hwnd` returns false for a hosted player's source.
     let ex = unsafe { GetWindowLongPtrW(source, GWL_EXSTYLE) };
     assert_eq!(
         ex & WS_EX_LAYERED.0 as isize,
@@ -4355,10 +4415,11 @@ fn the_top_level_roads_leave_a_hosted_ffplay_player_alone() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// FFmpeg's player has no pipe to say its video output is configured, so its adopted source is the
-/// frame's proof: that window is the player's whole picture and is adopted only after the player
-/// made and showed it (see `the_hosted_frame_is_up`). This is the fresh-pin, step and seek relaunch
-/// road — without it the chrome would stay hidden for the life of the pin.
+/// FFmpeg's player has no IPC pipe (`mpv_ipc::answers_properties(pid)` false), so its adopted
+/// source window is the frame proof in `pin_film_host::the_hosted_frame_is_up`;
+/// `pin_chrome_layout::refresh_pin_chrome` therefore sees no `film_window_without_a_picture` hold
+/// and the caption comes back over the child. Covers the fresh-pin, step and seek relaunch roads;
+/// without it the chrome would stay hidden for the life of the pin.
 #[test]
 fn a_hosted_ffplay_films_frame_is_its_source_and_the_chrome_comes_back() {
     let _room = the_room_to_itself();
@@ -4404,10 +4465,10 @@ fn a_hosted_ffplay_films_frame_is_its_source_and_the_chrome_comes_back() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// A `Hide` can already be in the channel when the pin key takes the window up — a hover's
-/// dismissal, or the abandoned load a hover left behind. It is not the pin's end: the window the
-/// pin stands in, the host its film is drawn through, and the media and film path the loop holds
-/// all stay exactly where the take-up put them.
+/// A `Hide` already in the channel when the pin key takes the window up (a hover's dismissal, or a
+/// hover's abandoned load) is not the pin's end: `pin_lifecycle::take_the_hover_down` hides the
+/// hover it names and, while `pin_lifecycle::a_pin_owns_the_window_a_hide_would_take_down` holds,
+/// leaves the pin's own window, its film host, `CURRENT_MEDIA`, the film path and the box alone.
 #[test]
 fn a_late_hide_leaves_the_pins_window_host_and_media_alone() {
     let _room = the_room_to_itself();
@@ -4466,14 +4527,15 @@ fn a_late_hide_leaves_the_pins_window_host_and_media_alone() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// With the pin drawn in the preview's own window nothing owns the window the hide takes down, so
-/// the whole old teardown stands: the hover's window, the media it was playing, the film path the
-/// tick follows and the hover's film host all go with it.
+/// With the pin drawn in the preview window `pin_lifecycle::a_pin_owns_the_window_a_hide_would_take_down`
+/// is false (`!pin_is_its_own_window()`), so `pin_lifecycle::take_the_hover_down` runs the whole
+/// hover teardown: hover window hidden, standing pin window hidden, `CURRENT_MEDIA` stopped, film
+/// path and box cleared, hover film host taken down.
 #[test]
 fn a_hide_with_the_pin_in_the_preview_window_takes_the_hover_down() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
-    // The take-up did not give this pin a window of its own: it is drawn in the preview's.
+    // The pin is drawn in the preview window (`pin_is_its_own_window` false).
     pin_stands_in_its_own_window(false);
     unsafe {
         let _ = ShowWindow(film.pin_hwnd, SW_SHOWNOACTIVATE);
@@ -4521,9 +4583,12 @@ fn a_hide_with_the_pin_in_the_preview_window_takes_the_hover_down() {
     drop(film);
 }
 
-/// The reveal tick must not depend on the hover's own film path: a pinned hosted film whose
-/// hover bookkeeping is empty is still owed the front, and the host is shown once the player's
-/// child is under it.
+/// The reveal tick does not depend on the hover's film path:
+/// `pin_film_host::the_video_window_is_owed_the_front(None)` is true for a pinned hosted film
+/// (`pinned() && pin_is_its_own_window() && film_host().is_some()`), and the reveal road
+/// (`video_playback::bring_the_video_window_to_the_front` ->
+/// `video_playback::ensure_video_window_topmost`) shows the host once
+/// `pin_film_host::the_host_is_drawing()`.
 #[test]
 fn a_pinned_hosted_film_is_revealed_without_a_hover_path() {
     let _room = the_room_to_itself();
@@ -4551,8 +4616,8 @@ fn a_pinned_hosted_film_is_revealed_without_a_hover_path() {
     unsafe { put_away_a_window_of_the_suite(child) };
 }
 
-/// The same for a film FFmpeg's player draws: the pin stands in its own window, the adopted child
-/// is under the host, and both the window and the host are on screen with no hover path at all.
+/// The same reveal for an FFmpeg film with `path = None`: the pin stands in its own window, the
+/// adopted child is under the host, and pin and host are both on screen once the reveal runs.
 #[test]
 fn a_pinned_ffplay_film_is_revealed_without_a_hover_path() {
     let _room = the_room_to_itself();
@@ -4585,18 +4650,19 @@ fn a_pinned_ffplay_film_is_revealed_without_a_hover_path() {
     drop(film);
     unsafe { put_away_a_window_of_the_suite(child) };
 }
-/// **A pin's mpv launch is asked not to take the foreground, exactly as a hover's is**: the same
-/// `--focus-on*` switch where this build parses one, and the same eager style handed to the monitor
-/// before the player's window is shown. The probe is stood at "this build parses it" here, so a pin
-/// that read its own answer instead would fail this (see
-/// `video_playback::start_mpv_video_playback` and `video_launch::hover_focus_switch`).
-///
-/// **The fault this is a regression test for.** A pin's launch was the one road given neither ask, on
-/// the reasoning that the pin's own window is the one that takes the foreground. It is not: a player's
-/// window is created activatable and shown by the player, so it took the front off the listing the
-/// click was made in — and adoption then stamped it `WS_EX_NOACTIVATE`, layered at 1/255 and bottom of
-/// the z-order, leaving no visible window active at all (see
-/// `pin_lifecycle::give_the_foreground_back_from`).
+/// A pin's mpv launch asks not to take the foreground as a hover's does: the same `--focus-on*`
+/// switch where the build parses one (`video_launch::hover_focus_switch` on
+/// `video_launch::the_focus_on_support()`, here seeded `Never` by
+/// `video_launch::pretend_the_build_answers`), and
+/// the eager before-show marker (`ffplay_window::note_a_player_about_to_show(pid, false)`, read by
+/// `ffplay_window::the_player_awaiting_its_show`) so the monitor styles the window before the
+/// player shows it (`video_playback::start_mpv_video_playback`).
+/// Regression: the pin launch once had neither ask on the reasoning that the pin's own window takes
+/// the foreground; a player's window is created activatable and shown by the player, so it took
+/// the front off the listing the click was made in, and adoption then stamped it
+/// `WS_EX_NOACTIVATE`, alpha 1/255 (`pin_film_thumbnail::INVISIBLE_ALPHA`), bottom of the z-order
+/// (`pin_film_thumbnail::adopt_the_source`), leaving no visible window active
+/// (`pin_lifecycle::give_the_foreground_back_from`).
 #[test]
 fn a_pin_mpv_launch_asks_for_the_same_no_focus_switch_and_eager_style_as_a_hover() {
     let _room = the_room_to_itself();
@@ -4657,11 +4723,11 @@ fn a_pin_mpv_launch_asks_for_the_same_no_focus_switch_and_eager_style_as_a_hover
 }
 
 /// A step onto an FFmpeg film begins one player, in the pin's host, and the show that follows
-/// takes that player up rather than beginning a second one at zero.
+/// takes it up (`restart_count() == 0`, no launch) instead of beginning a second at zero.
 ///
-/// **The fault this is a regression test for.** The swap takes the standing media down before the
-/// incoming film is begun, and the host question used to read the emptied slot: the first launch
-/// was unhosted, and the take-up that followed began a second player in the host at the start.
+/// Regression: the swap takes the standing media down before the incoming film is begun, and the
+/// host question read the emptied slot — the swap's launch was unhosted and the take-up that
+/// followed began a second player in the host at the start.
 #[test]
 fn a_step_into_an_ffplay_film_begins_it_in_the_pins_host_once() {
     let _room = the_room_to_itself();
@@ -4669,8 +4735,8 @@ fn a_step_into_an_ffplay_film_begins_it_in_the_pins_host_once() {
     unsafe { show_pinned_window(film.pin_hwnd) };
     let _host = pin_film_host::film_host().expect("the film's host");
 
-    // No standing player: this is the swap's own launch, and the source it is drawn from arrives
-    // with the player the install begins.
+    // No standing player (VIDEO_PID 0): the swap's launch is the one player, and the host's source
+    // comes from it.
     VIDEO_PID.store(0, Ordering::SeqCst);
     clear_restart_count();
     let _ = take_last_spawned_command();
@@ -4696,8 +4762,8 @@ fn a_step_into_an_ffplay_film_begins_it_in_the_pins_host_once() {
         PinSwap::Refused { .. } => panic!("the next film is a film"),
     };
 
-    // What the install writes on the tick the swap answers: the file is the pin's own and its
-    // media is what the take-up that follows is about (see `install_pinned_media`).
+    // What `pin_install::install_pinned_media` writes when the swap answers: `pin.path` and
+    // `CURRENT_MEDIA` become the new film before `show_pinned_window`'s take-up.
     with_pin(|pin| pin.path = next);
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(file.media);
@@ -4734,11 +4800,13 @@ fn a_step_into_an_ffplay_film_begins_it_in_the_pins_host_once() {
     );
 }
 
-/// A pin put away into the taskbar leaves the film standing for the still the Shell shows of a
-/// minimized window: only a handover host that is still a window of the desktop's is hidden.
-///
-/// **The fault this is a regression test for.** The FFmpeg arm hid the hosted picture before the
-/// minimize, so the last frame the Shell had to show was an empty band.
+/// A pin put away into the taskbar leaves the film standing for the Shell's still of a minimized
+/// window: `pin_bubble::collapse_pin_to(PinMinimizeTo::Taskbar)` ->
+/// `pin_bubble::put_the_pins_window_in_the_taskbar` minimizes the film host (the window wearing the
+/// pair's button), leaving it visible and iconic;
+/// `pin_bubble::hide_pinned_siblings` skips enumerating a hosted player's source windows
+/// (`pin_film_host::the_pinned_player_was_begun_in_the_host`). Regression: an FFmpeg hosted picture
+/// was hidden before the minimize, so the last frame the Shell had to show was an empty band.
 fn a_pin_put_away_in_the_taskbar_leaves_its_film_standing(ffplay: bool) {
     let film = if ffplay {
         ffplay_standing_film()
@@ -4759,8 +4827,8 @@ fn a_pin_put_away_in_the_taskbar_leaves_its_film_standing(ffplay: bool) {
 
     collapse_pin_to(PinMinimizeTo::Taskbar);
 
-    // **The window the Shell lists** is the film's host, whichever engine draws it: it owns the
-    // pin's chrome and carries the button (see `pin_film_host::own_the_pin_window`).
+    // The Shell's window for the pair is the film host whichever engine draws it: it owns the
+    // pin's chrome and wears the taskbar button (`pin_film_host::own_the_pin_window`).
     assert!(
         unsafe { IsIconic(host) }.as_bool(),
         "the window the Shell lists is the one it minimizes"
@@ -4785,15 +4853,15 @@ fn an_mpv_pin_put_away_in_the_taskbar_leaves_its_film_standing_for_the_shells_st
     a_pin_put_away_in_the_taskbar_leaves_its_film_standing(false);
 }
 
-/// **The Shell's own restore of a film host's button is the pin coming back**, and the film comes back
-/// with it.
+/// The Shell's own restore of a film host's button is the pin coming back with its film: the
+/// Shell's `SW_RESTORE` of the host (not this app's ask) delivers the size
+/// `pin_film_host::the_shell_brought_the_host_back` reads -> `PinCommand::CameBack`; then
+/// `pin_bubble::restore_pin(_, PinRestore::TheShell)` un-collapses the pin and
+/// `pin_film_host::bring_the_film_back` shows the host and its source again.
 ///
-/// The fault this is a regression test for: a pin whose chrome is owned by its film host is put away by
-/// minimizing *the host*, and the host answered nothing to the window coming back — so the pin stayed
-/// collapsed with its window on the screen: drag, resize, the chrome strips, playback and every row of
-/// its menu refused by a pin that believed it was away. And the band the restore placed was a black one,
-/// because the host and the source the Shell draws through it were hidden by the collapse and no road of
-/// the restore's showed either (see `the_pin_came_back`, `pin_film_host::bring_the_film_back`).
+/// Regression: the host answered nothing to the window coming back, so the pin stayed collapsed
+/// with its window on screen (drag, resize, chrome strips, playback and menu refused), and the
+/// restore left a black band because host and source stayed hidden.
 #[test]
 fn a_film_host_brought_back_is_the_pin_and_its_film_coming_back() {
     let _room = the_room_to_itself();
@@ -4827,8 +4895,8 @@ fn a_film_host_brought_back_is_the_pin_and_its_film_coming_back() {
         "the source goes down with the host it is drawn in"
     );
 
-    // What the button Windows draws for the host does when it is clicked: the Shell restores the window
-    // it holds, and nothing of this app's was pressed for it. What arrives is the size the gate reads.
+    // The Shell's own restore of the host (not this app's ask): `WM_SIZE`/`SIZE_RESTORED` is the
+    // message `pin_film_host::the_shell_brought_the_host_back` reads.
     unsafe {
         let _ = ShowWindow(host, SW_RESTORE);
     }
@@ -4842,7 +4910,7 @@ fn a_film_host_brought_back_is_the_pin_and_its_film_coming_back() {
          collapse holds back, and answers no minimize with anything"
     );
 
-    // The road the answer takes: the pin's own restore, without a window of the app's pressed for it.
+    // The command's road: `pin_bubble::restore_pin` with `PinRestore::TheShell` (no app press).
     restore_pin(&a_restored_window(), PinRestore::TheShell);
     assert!(!pin_is_collapsed(), "the pin is up again");
     assert!(
@@ -4858,19 +4926,14 @@ fn a_film_host_brought_back_is_the_pin_and_its_film_coming_back() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **The Shell's own minimize of a film host's button is the pin going away into the taskbar**, and it
-/// goes by the road the pin's own `Minimize → To Taskbar` takes.
-///
-/// The fault this is a regression test for: with `Pin Mode → Always On Top` off the pair's button is the
-/// film host's — the host owns the pin's chrome, so it is the window the Shell lists for the pair (see
-/// `own_the_pin_window`) — and clicking that button did nothing at all. The Shell's minimize of the host
-/// reached the default answer, which minimized the window and left `pin.collapsed == false`: a pin
-/// answering every press with no window of its own on the screen, and a button that could only ever
-/// bring that window back onto a pin that believed it had never gone.
-///
-/// The window is left standing by the answer, and the command is the whole of the ask: `DefWindowProcW`
-/// must not put the host down behind the pin's state, or the two would disagree for the whole of a
-/// collapse the pin never knew it was in (see `the_shell_put_the_host_down`).
+/// The Shell's own minimize of a film host's button is the pin going away into the taskbar, by the
+/// road `Minimize → To Taskbar` takes: `WM_SYSCOMMAND`/`SC_MINIMIZE` and `WM_SIZE`/`SIZE_MINIMIZED`
+/// on the host are `pin_film_host::the_shell_put_the_host_down`; `pin_film_host::answer_a_host`
+/// queues `PinCommand::MinimizeTo(PinMinimizeTo::Taskbar)` and returns 0 so `DefWindowProcW` does
+/// not touch the window — the queued command and the pin's state move together.
+/// Regression: with `Pin Mode → Always On Top` off the pair's button is the film host's
+/// (`pin_film_host::own_the_pin_window`); the Shell's minimize reached the default answer and left
+/// `pin.collapsed == false` with the host minimized.
 #[test]
 fn the_shells_minimize_of_a_films_host_puts_the_pin_away_in_the_taskbar() {
     let _room = the_room_to_itself();
@@ -4879,12 +4942,13 @@ fn the_shells_minimize_of_a_films_host_puts_the_pin_away_in_the_taskbar() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, and the setting is put back before it ends.
+    // SAFETY: the pin and its host are this test's own; `config.pin_always_on_top` is restored below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
     let _ = take_pin_command();
 
-    // What a second click on the pair's button (and a `Win`+`D`) sends the window it lists.
+    // What a second click on the pair's button (and Win+D) sends the window the Shell lists:
+    // `WM_SYSCOMMAND`/`SC_MINIMIZE`.
     unsafe { SendMessageW(host, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)) };
     assert_eq!(
         take_pin_command(),
@@ -4901,8 +4965,8 @@ fn the_shells_minimize_of_a_films_host_puts_the_pin_away_in_the_taskbar() {
         "so the pin's state has not moved yet either — the queued command is the whole of the ask"
     );
 
-    // And the size a window reports as it goes down, which is what a `ShowWindow(SW_MINIMIZE)` from
-    // anywhere at all delivers.
+    // And the size a minimize reports (`WM_SIZE`/`SIZE_MINIMIZED`), whatever road minimized the
+    // window.
     unsafe { SendMessageW(host, WM_SIZE, WPARAM(SIZE_MINIMIZED as usize), LPARAM(0)) };
     assert_eq!(
         take_pin_command(),
@@ -4915,14 +4979,12 @@ fn the_shells_minimize_of_a_films_host_puts_the_pin_away_in_the_taskbar() {
     }
 }
 
-/// **The pin's host is an ordinary, enabled window**, whether a take-up made it for the pin or a
-/// hover's was promoted into the pin: a disabled window is skipped by `WindowFromPoint`, but it is
-/// also a window the Shell can neither activate nor minimize, and this is the window the pair's
-/// taskbar button belongs to (see `create` and `promote_the_hover_film_host`).
-///
-/// The fault this is a regression test for: a real click on that button delivered nothing at all to
-/// the disabled host, and the Shell re-activated the pin's chrome — the host's owner — instead, so
-/// the button could only ever deactivate and re-activate the app.
+/// The pin's host is an ordinary enabled window both when a take-up makes it and when a hover's
+/// host is promoted into the pin (`pin_film_host::create`,
+/// `pin_film_host::promote_the_hover_film_host`): a disabled window is skipped by `WindowFromPoint`
+/// and the Shell can neither activate nor minimize it, and the host is the window the pair's
+/// taskbar button belongs to. Regression: a click on that button delivered nothing to the disabled
+/// host and the Shell re-activated the pin's chrome (the host's owner) instead.
 #[test]
 fn a_pins_host_is_enabled_after_a_take_up_and_after_a_promotion() {
     let _room = the_room_to_itself();
@@ -4931,11 +4993,11 @@ fn a_pins_host_is_enabled_after_a_take_up_and_after_a_promotion() {
         config.pin_always_on_top = false;
     }
 
-    // The host a take-up makes for the pin.
+    // The host a take-up makes for the pin: enabled from creation.
     {
         let film = StandingFilm::new();
         pin_stands_in_its_own_window(true);
-        // Safety: the pin and its host are this test's own, put back by the stand's drop.
+        // SAFETY: the pin and its host are this test's own; `StandingFilm`'s drop puts them back.
         unsafe { show_pinned_window(film.pin_hwnd) };
         let host = pin_film_host::film_host().expect("the film's host");
         assert!(
@@ -4945,7 +5007,7 @@ fn a_pins_host_is_enabled_after_a_take_up_and_after_a_promotion() {
         );
     }
 
-    // And a hover's host, which is made disabled and enabled as it becomes the pin's.
+    // A hover's host: disabled on the hover road (`hover_film_host::create`), enabled when promoted.
     {
         let film = StandingFilm::new();
         let path = PathBuf::from("a-film.mkv");
@@ -4956,7 +5018,7 @@ fn a_pins_host_is_enabled_after_a_take_up_and_after_a_promotion() {
              hover's press and no button of the pair's is worn there"
         );
         pin_stands_in_its_own_window(true);
-        // Safety: the take-up is on the hover this test stood, and both are put back by the drops.
+        // SAFETY: the take-up runs on the hover this test stood; both stands' drops put them back.
         unsafe { show_pinned_window(film.pin_hwnd) };
         assert_eq!(
             pin_film_host::film_host(),
@@ -4975,18 +5037,14 @@ fn a_pins_host_is_enabled_after_a_take_up_and_after_a_promotion() {
     }
 }
 
-/// **A press on the picture is kept for the pin by the hit test**, which is the job `WS_DISABLED`
-/// used to do here: the host answers `WM_NCHITTEST` with `HTTRANSPARENT`, the documented answer for
-/// "the window under this one, in this thread", and the pin's chrome stands under the host (see
-/// `answer_a_host`).
+/// A press on the picture is kept for the pin by the hit test, the job `WS_DISABLED` used to do:
+/// `pin_film_host::answer_a_host` answers `WM_NCHITTEST` with `HTTRANSPARENT` for the pin's own
+/// host (the documented answer for the window under this one in the same thread), and `None` for
+/// a hover's host or any window that is not the pin's host (`film_host() == Some(hwnd)`).
 ///
-/// A hover's host and a window that is not the pin's answer nothing at all: a hover's host is nobody's
-/// button and no pin's picture, and the default answer is the one a window of the desktop's gives.
-///
-/// **And the host is the pin for the app's own questions.** The window under the pointer over the
-/// band is this one now, so `is_preview_window` has to say it is a window of this app's that draws
-/// the pin — otherwise a press on a pin's own picture reads as a press on the desktop (see
-/// `is_preview_window`).
+/// The host is also the pin for `src/ui/preview_window/requests.rs::is_preview_window`: the window
+/// under the pointer on the band is the host now, so a press on the pin's picture must not read as
+/// a press on the desktop.
 #[test]
 fn a_press_on_the_band_is_kept_for_the_pin_by_the_hit_test() {
     let _room = the_room_to_itself();
@@ -4995,7 +5053,7 @@ fn a_press_on_the_band_is_kept_for_the_pin_by_the_hit_test() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, put back by the stand's drop.
+    // SAFETY: the pin and its host are this test's own; `StandingFilm`'s drop puts them back.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
     let hover = unsafe {
@@ -5024,15 +5082,16 @@ fn a_press_on_the_band_is_kept_for_the_pin_by_the_hit_test() {
         "and a window that is not the pin's host answers nothing of the pin's"
     );
 
-    // Through the window's own procedure, which is the road a real press is hit-tested on.
+    // Through the host's own window procedure (`SendMessageW` `WM_NCHITTEST`), not `answer_a_host`
+    // directly.
     assert_eq!(
         unsafe { SendMessageW(host, WM_NCHITTEST, WPARAM(0), LPARAM(0)) },
         LRESULT(HTTRANSPARENT as isize),
         "the answer is the procedure's, not the helper's"
     );
 
-    // **And the band is the pin for the app's own questions**, whatever `WindowFromPoint` answers
-    // there: the host is a window of this app's that draws the pin (see `is_preview_window`).
+    // `requests.rs::is_preview_window` answers true for the host (it draws the pin) and the pin's
+    // own window, false for the hover's host.
     assert!(
         is_preview_window(host.0 as isize),
         "a press on the band's picture is a press on the pin, for the drag, the hook and the hover"
@@ -5052,23 +5111,22 @@ fn a_press_on_the_band_is_kept_for_the_pin_by_the_hit_test() {
     }
 }
 
-/// **A model's band is the one band over a pin that is not the pin's**, and both halves of that are
-/// asked here. The press is the scene's, so the hit test answers `HTCLIENT` rather than the
-/// `HTTRANSPARENT` a film hands down — a band that handed a turn down would carry the window instead
-/// (see `f3d_player::answer_a_models_band`). And the host standing over the source follows the band a
-/// hand carries it to, because a picture left behind is a model that moves only once the hand lets go
-/// (see `place_pinned_siblings`).
+/// A model's band is the one band over a pin that is not the pin's:
+/// `f3d_player::answer_a_models_band` answers `WM_NCHITTEST` with `HTCLIENT` (a film host hands the
+/// press down with `HTTRANSPARENT`), because the press is the scene's. And the host over the source
+/// follows the pin's content box: `pin_lifecycle::place_pinned_siblings` ->
+/// `pin_film_host::place_the_pin_film_host` moves it.
 #[test]
 fn a_models_band_turns_the_scene_and_its_host_follows_the_pins_band() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, put back the stand's drop.
+    // SAFETY: the pin and its host are this test's own; `StandingFilm`'s drop puts them back.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the pin's host");
     let source = unsafe { a_source_of_the_host(host) };
 
-    // The kind is asked of the media on screen rather than of a flag, which is what every road below
-    // reads (see `f3d_player::the_models_window`).
+    // `MediaType::Model` on `CURRENT_MEDIA`: `f3d_player::the_models_window` asks
+    // `current_media_type_try()`, not a stored flag.
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         if let Some(media) = current.as_mut() {
             media.media_type = MediaType::Model;
@@ -5085,8 +5143,8 @@ fn a_models_band_turns_the_scene_and_its_host_follows_the_pins_band() {
         "and the scene is the source the pin's host is drawing"
     );
 
-    // A hand pulling the pin out to another box leaves nothing of the picture behind: the host *is*
-    // the band, and the band is where the Shell stretches the engine's own window into.
+    // The host is the band: moving the pin's content moves the host with it
+    // (`pin_lifecycle::place_pinned_siblings` -> `pin_film_host::place_the_pin_film_host`).
     let wider = (
         film.box_.0,
         film.box_.1,
@@ -5104,18 +5162,16 @@ fn a_models_band_turns_the_scene_and_its_host_follows_the_pins_band() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A turn ends when the button comes up, capture or no capture**: the engine takes the pointer on the
-/// down posted to it, so neither window of the pair may be sent the release — and a drag whose state goes
-/// without that release is a scene turning under a hand that is up (see
-/// `f3d_player::settle_a_models_drag`).
-///
-/// Two roads end it: the loop's ask of the level of the button, and a move that arrives after the button is
-/// up (see `answer_a_models_band`). Each posts the release to the engine before the drag's own state goes.
+/// A model turn ends when its button comes up even though neither window of the pair is sent the
+/// release: f3d takes capture on the posted down, so `f3d_player::settle_a_models_drag` (the loop
+/// tick) and `f3d_player::answer_a_models_band`'s move arm end the turn by the button level.
+/// `f3d_player::end_the_models_drag` posts the turn's release to the engine before clearing
+/// `MODEL_DRAG`/`MODEL_BUTTON`.
 #[test]
 fn a_release_no_window_of_the_pairs_was_sent_ends_a_models_turn() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, put back the stand's drop.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the pin's host");
     let source = unsafe { a_source_of_the_host(host) };
@@ -5136,8 +5192,9 @@ fn a_release_no_window_of_the_pairs_was_sent_ends_a_models_turn() {
         "and it is the press the engine is sent"
     );
 
-    // The engine's own capture on that press is what carries the rest of the drag, so this test's is given
-    // up: neither window of the pair is sent the release that follows (see `f3d_player::MODEL_DRAG`).
+    // The press arm took capture on `host` (`f3d_player::answer_a_models_band`); release it here as
+    // the engine's own capture does, so no capture delivers the release to a window of the pair
+    // (`f3d_player::MODEL_DRAG`).
     let _ = unsafe { ReleaseCapture() };
 
     f3d_player::settle_a_models_drag();
@@ -5152,8 +5209,8 @@ fn a_release_no_window_of_the_pairs_was_sent_ends_a_models_turn() {
         "and a drag ended once posts nothing more"
     );
 
-    // The same end from the road a move of the pin's own arrives on: a move of a drag whose button is
-    // already up is no move of a drag.
+    // Same end through the move arm of `f3d_player::answer_a_models_band`: a move whose button level
+    // is already up ends the drag (`None`) and posts the release.
     let again =
         unsafe { f3d_player::answer_a_models_band(host, WM_LBUTTONDOWN, WPARAM(0), at(4, 4)) };
     assert_eq!(again, Some(LRESULT(0)), "a second press is the scene's too");
@@ -5171,15 +5228,15 @@ fn a_release_no_window_of_the_pairs_was_sent_ends_a_models_turn() {
     );
 }
 
-/// **All three of a scene's buttons are the scene's**: f3d binds the middle press to its pan and the
-/// right to its own menu, so the band hands each press, the moves of its drag and its own release on —
-/// and a release of another button is no end of the turn in hand (see `f3d_player::BAND_BUTTONS` and
-/// `f3d_player::MODEL_BUTTON`).
+/// All three model-band buttons are the scene's: `f3d_player::BAND_BUTTONS` gives left/middle/right
+/// (f3d binds middle to pan, right to its own menu), so the band forwards each press, the drag's moves
+/// and its own release; a release of any other button is not the end of the turn in hand
+/// (`f3d_player::MODEL_BUTTON`).
 #[test]
 fn a_models_band_turns_on_each_of_its_three_buttons() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, put back by the stand's drop.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the pin's host");
     let source = unsafe { a_source_of_the_host(host) };
@@ -5208,7 +5265,7 @@ fn a_models_band_turns_on_each_of_its_three_buttons() {
             "and it is the press the engine is sent"
         );
 
-        // A release of the button that is not in hand is not the end of this turn.
+        // A release of another button (`WM_LBUTTONUP` while `WM_MBUTTONDOWN` is in hand) ends nothing.
         let other =
             unsafe { f3d_player::answer_a_models_band(host, WM_LBUTTONUP, WPARAM(0), at(4, 4)) };
         assert_eq!(
@@ -5233,9 +5290,9 @@ fn a_models_band_turns_on_each_of_its_three_buttons() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// The pointer messages waiting on this thread's queue for one window, taken off it: how a road that talks
-/// to another process's window is read (see `f3d_player::answer_a_models_band`). The range is the
-/// pointer's own, so a window that owes a paint is not asked for one on every look.
+/// Drain this thread's posted pointer messages for `window` (`WM_MOUSEFIRST..=WM_MOUSELAST`,
+/// `PM_REMOVE`) and return their ids. The range excludes `WM_PAINT`, so a pending paint is not
+/// consumed. XREF: `f3d_player::answer_a_models_band`.
 fn take_the_pointer_messages_posted_to(window: HWND) -> Vec<u32> {
     take_the_pointer_messages_and_their_points(window)
         .into_iter()
@@ -5243,8 +5300,8 @@ fn take_the_pointer_messages_posted_to(window: HWND) -> Vec<u32> {
         .collect()
 }
 
-/// The same messages with the point each one carries, for the roads that ask *which* point a move is
-/// posted at (see `f3d_player::carry_a_models_turn`).
+/// Same drain as `take_the_pointer_messages_posted_to`, with each message's point unpacked from
+/// `lParam` (`message_point`). XREF: `f3d_player::carry_a_models_turn`.
 fn take_the_pointer_messages_and_their_points(window: HWND) -> Vec<(u32, (i32, i32))> {
     let mut message = MSG::default();
     let mut taken = Vec::new();
@@ -5256,17 +5313,17 @@ fn take_the_pointer_messages_and_their_points(window: HWND) -> Vec<(u32, (i32, i
     taken
 }
 
-/// **A turn posts the last point the hand reached, and one move at a time**: the engine draws a whole
-/// frame for every message it is handed and coalesces nothing, so a move posted on every sample of a drag
-/// is a queue the engine is still draining after the hand has let go — a scene that "glides" on, and a
-/// band that answers nothing until it has (see `f3d_player::carry_a_models_turn`).
-///
-/// The press and the release still go as they land: they are what begins and ends the turn.
+/// A model turn posts one move at a time, and only the last point the hand reached:
+/// `f3d_player::carry_a_models_turn` (from `f3d_player::settle_a_models_drag` on the loop tick) posts
+/// the pending move only while the engine answers its `WM_NULL` pump probe
+/// (`f3d_player::the_engine_is_at_its_pump`). WHY: f3d draws a whole frame per posted message and
+/// coalesces nothing, so a move per pointer sample builds a queue that outlives the hand (the scene
+/// glides and the band stops answering). The press and the release are never coalesced.
 #[test]
 fn a_models_turn_posts_the_last_move_the_hand_reached_and_one_at_a_time() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, put back by the stand's drop.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the pin's host");
     let source = unsafe { a_source_of_the_host(host) };
@@ -5277,8 +5334,8 @@ fn a_models_turn_posts_the_last_move_the_hand_reached_and_one_at_a_time() {
     }
     let at = |x: i32, y: i32| LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as i32 as isize);
 
-    // A hand on the button for this test: the level of the real one is what the tick carries a turn by,
-    // and no test can press it (see `f3d_player::stand_a_button_for_a_test`).
+    // Stand in for the physical button level: `f3d_player::the_drags_button_is_down` reads
+    // `GetAsyncKeyState` outside this test override (`f3d_player::stand_a_button_for_a_test`).
     f3d_player::stand_a_button_for_a_test(Some(true));
     let _ = unsafe { f3d_player::answer_a_models_band(host, WM_LBUTTONDOWN, WPARAM(0), at(4, 4)) };
     assert_eq!(
@@ -5325,14 +5382,16 @@ fn a_models_turn_posts_the_last_move_the_hand_reached_and_one_at_a_time() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **The Shell's own minimize of the pin's chrome is the same put-away as one of its host.** A film
-/// pin's chrome is unowned and not a tool window, so the Shell sometimes lists it beside the host,
-/// and a real click has been seen deactivating and re-activating it: whichever window of the pair
-/// the Shell puts down, the pin's state and the collapse have to be the same (see `window_proc`'s
-/// `WM_SYSCOMMAND` and `WM_SIZE` arms).
+/// The Shell's own minimize of the pin's chrome is the same put-away as one of its host. A film pin's
+/// chrome is an owned, non-tool-window popup (`pin_real_window::real_pin_style`), so the Shell may list
+/// it beside the host, and a real click has been seen deactivating and re-activating it. Whichever
+/// window of the pair the Shell puts down, the pin's state and the collapse must be the same
+/// (`pin_film_host::the_shell_put_the_chrome_down`, called from
+/// `src/ui/preview_window/window_proc.rs::window_proc`'s `WM_SYSCOMMAND` and `WM_SIZE` arms).
 ///
-/// **And a pin with no host keeps the old answer**, which is what the chrome would otherwise lose: a
-/// window that is not part of a pair is put down by the default procedure, with the desktop.
+/// A pin with no host keeps the default answer: `pin_film_host::the_chrome_wears_the_pins_button`
+/// requires `film_host().is_some()`, so the command falls through to `DefWindowProcW` and minimizes
+/// natively.
 #[test]
 fn a_pin_whose_chrome_is_the_pairs_button_is_put_away_by_the_shells_minimize() {
     let _room = the_room_to_itself();
@@ -5341,12 +5400,12 @@ fn a_pin_whose_chrome_is_the_pairs_button_is_put_away_by_the_shells_minimize() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, put back by the stand's drop.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down (CONFIG restored below).
     unsafe { show_pinned_window(film.pin_hwnd) };
     let _ = pin_film_host::film_host().expect("the film's host");
     let _ = take_pin_command();
 
-    // The command the Shell sends the window it lists for the pair, here arriving at the chrome.
+    // The Shell's minimize of the chrome: `WM_SYSCOMMAND` / `SC_MINIMIZE` sent to the pin's own window.
     unsafe {
         SendMessageW(
             film.pin_hwnd,
@@ -5366,7 +5425,7 @@ fn a_pin_whose_chrome_is_the_pairs_button_is_put_away_by_the_shells_minimize() {
          is away, rather than the default answer putting it down behind the pin"
     );
 
-    // And the size a minimize reports, which is what a `ShowWindow(SW_MINIMIZE)` delivers.
+    // And the size a minimize reports: `WM_SIZE` / `SIZE_MINIMIZED`.
     unsafe {
         SendMessageW(
             film.pin_hwnd,
@@ -5381,8 +5440,9 @@ fn a_pin_whose_chrome_is_the_pairs_button_is_put_away_by_the_shells_minimize() {
         "the size a minimize reports is the same ask"
     );
 
-    // **`Always On Top` does not take the pair's button away**, so the chrome's minimize is still
-    // answered as the pin's own with the setting on (see `the_chrome_wears_the_pins_button`).
+    // `Pin Mode -> Always On Top` does not take the pair's button away, and
+    // `pin_film_host::the_chrome_wears_the_pins_button` reads no always-on-top bit: the chrome's
+    // minimize is still the pin's put-away with the setting on.
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = true;
     }
@@ -5404,8 +5464,8 @@ fn a_pin_whose_chrome_is_the_pairs_button_is_put_away_by_the_shells_minimize() {
         "and the Shell's minimize of the chrome is the pin's road into the taskbar under that setting too"
     );
 
-    // **A pin with no film host is no pair**, so the same command is the window's own again: the
-    // default procedure minimizes it, and the pin's state is not asked for anything.
+    // No film host -> no pair: `pin_film_host::the_chrome_wears_the_pins_button` is false, so the
+    // command reaches `DefWindowProcW` and the pin's state is not asked for anything.
     unsafe { pin_film_host::take_down_the_pin_film_host() };
     unsafe {
         SendMessageW(
@@ -5430,19 +5490,18 @@ fn a_pin_whose_chrome_is_the_pairs_button_is_put_away_by_the_shells_minimize() {
     }
 }
 
-/// **A second click on a film host's button is the pin's minimize**, and the first is still the keyboard
+/// A second click on a film host's button is the pin's minimize; the first is still the keyboard
 /// handover.
-///
 /// The Shell activates the window the pair's button belongs to on every click. The first arrives while
-/// the user is in another program, and it is the handover this window has always made (see
-/// `answer_an_activation_of_the_host`). The second arrives while the pin already holds that keyboard,
-/// and a window whose own button is clicked while the user is in it is a window being minimized — the
-/// toggle the pair was missing, and the same button brings the pin back by the Shell's restore (see
-/// `answer_a_second_click_on_the_hosts_button`).
-///
-/// **The keyboard is what tells the two clicks apart**, so the test measures it where Windows puts it.
-/// The claim a handover takes is dropped between the two clicks: a click answered as a handover would
-/// take it again and say so, and the minimize touches no keyboard at all.
+/// the user is in another program (`!pin_model::pin_is_focused()`): the caret handover
+/// (`pin_film_host::answer_an_activation_of_the_host`). The second arrives with the pin already holding
+/// the keyboard: a window whose own button is clicked while the user is in it is being minimized, the
+/// toggle this pair was missing (`pin_film_host::answer_a_second_click_on_the_hosts_button`); the same
+/// button brings the pin back through the Shell restore (`pin_lifecycle::the_pin_came_back`).
+/// The keyboard tells the two clicks apart: the test reads `GetFocus()` and
+/// `pin_window::pin_holds_a_keyboard()`, dropping the claim between the clicks with
+/// `pin_model::pin_release_focus` so a handover would take it again and say so; the minimize touches
+/// no keyboard.
 #[test]
 fn a_second_click_on_a_films_host_button_is_the_pins_minimize() {
     let _room = the_room_to_itself();
@@ -5451,7 +5510,7 @@ fn a_second_click_on_a_films_host_button_is_the_pins_minimize() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, and the setting is put back before it ends.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down, CONFIG restored below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
     let _ = take_pin_command();
@@ -5460,7 +5519,7 @@ fn a_second_click_on_a_films_host_button_is_the_pins_minimize() {
         "the pin begins with no keyboard, which is the state a take-up leaves it in"
     );
 
-    // The first click on the button: the handover, unchanged.
+    // First click: the pin holds no keyboard, so the activation is the caret handover.
     unsafe {
         SendMessageW(
             host,
@@ -5480,14 +5539,14 @@ fn a_second_click_on_a_films_host_button_is_the_pins_minimize() {
         "and a click that only hands the keyboard over asks for nothing else"
     );
 
-    // The claim goes, so that a second handover would be visible in what it takes again.
+    // Drop the claim the handover took, so a second handover would show in what it takes again.
     pin_release_focus();
     assert!(
         !pin_holds_a_keyboard(),
         "the claim the handover takes is the one thing this test reads the second click by"
     );
 
-    // The second click, with the pin the window the user is in.
+    // Second click: the pin is focused, so the activation is the button's minimize.
     unsafe {
         SendMessageW(
             host,
@@ -5522,17 +5581,15 @@ fn a_second_click_on_a_films_host_button_is_the_pins_minimize() {
     }
 }
 
-/// **The click that brings the pin back is not the click that puts it away.**
-///
-/// The fault this is a regression test for: the Shell's restore of a minimized host delivers several
-/// activations of it — this app's own caret handover pings one between the pin's chrome and the host — and
-/// the last of them arrives once the pin's state is up again, with the keyboard already the pin's, which is
-/// exactly the state a second click on the pair's button is read in. Read as one, the restore put the pin
-/// back into the taskbar a couple of milliseconds after it had brought it out (see
-/// `answer_a_second_click_on_the_hosts_button` and `the_restore_is_settling`).
-///
-/// The note a restore leaves is stood in the Shell's place here rather than waited for, twice: once as a
-/// restore leaves it, and once older than the settle a hand's next click is beyond.
+/// The restore click is not the minimize click: a Shell restore of a minimized host delivers an
+/// activation storm (`WM_QUERYOPEN`, the Shell activation, `SIZE_RESTORED`, caret-handover activations
+/// between chrome and host), and its last activation lands with the pin up and focused - the state a
+/// second click on the pair's button is read in
+/// (`pin_film_host::answer_a_second_click_on_the_hosts_button`). `pin_film_host::the_restore_is_settling`
+/// refuses those clicks inside `RESTORE_SETTLE`, so a restored pin is not put away again by its own
+/// restore. A click with no restore noted is still the minimize.
+/// The restore's note is stood in the Shell's place (`pin_film_host::stand_the_restore_noted_at`), once
+/// fresh (inside the settle) and once older than it.
 #[test]
 fn the_click_that_restored_the_pin_is_not_the_click_that_puts_it_away() {
     let _room = the_room_to_itself();
@@ -5541,7 +5598,7 @@ fn the_click_that_restored_the_pin_is_not_the_click_that_puts_it_away() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, and the setting is put back before it ends.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down, CONFIG restored below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
     let _ = take_pin_command();
@@ -5588,12 +5645,9 @@ fn the_click_that_restored_the_pin_is_not_the_click_that_puts_it_away() {
     }
 }
 
-/// **The question a minimized window is asked before it may be opened is the Shell's restore of the host**,
-/// and what the same restore goes on to deliver is not the user's second click.
-///
-/// `WM_QUERYOPEN` is no other message at all — only a window being opened is handed it — so it is the one
-/// note of a restore that needs no state read beside it (see `the_shell_brought_the_host_back`). The
-/// activation that follows it here is the one the restore's own storm delivers, and it is refused.
+/// `WM_QUERYOPEN` is the Shell's restore of a minimized host, noted with no state read beside it
+/// (`pin_film_host::the_shell_brought_the_host_back`); the activation the same restore delivers after
+/// it is refused by `pin_film_host::the_restore_is_settling`, so it does not put the pin away.
 #[test]
 fn the_shells_question_to_open_the_host_is_the_restore_noted() {
     let _room = the_room_to_itself();
@@ -5602,7 +5656,7 @@ fn the_shells_question_to_open_the_host_is_the_restore_noted() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, and the setting is put back before it ends.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down, CONFIG restored below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
     let _ = take_pin_command();
@@ -5636,12 +5690,13 @@ fn the_shells_question_to_open_the_host_is_the_restore_noted() {
     }
 }
 
-/// **The size a restore reports is the Shell's restore of the host too**, and it is read with
-/// `the_pin_came_back`'s own conjuncts: a pin already away, and no put-down of this app's in flight.
-///
-/// The pin is put away by the road the button's own click takes, so that the size arrives into the state it
-/// is a restore in, and the click that brings it back is then walked: the restore's own activation gives the
-/// pin the caret, and the one after it is the storm's last rather than a hand's next click.
+/// `WM_SIZE` / `SIZE_RESTORED` is the Shell's restore too, read with
+/// `pin_film_host::the_shell_brought_the_host_back`'s WM_SIZE conjuncts (`pin_model::pin_is_collapsed()` and
+/// `!pin_bubble::the_pin_is_being_put_down()`, the same ones as `pin_lifecycle::the_pin_came_back`).
+/// The pin is put away through the button's road (`pin_bubble::collapse_pin_to(PinMinimizeTo::Taskbar)`) so the size lands in the
+/// state a restore arrives into; `pin_bubble::restore_pin(.., PinRestore::TheShell)` then brings it back and the
+/// restore's activation storm is walked: the first activation gives the pin the caret, the next is
+/// refused as the storm's own.
 #[test]
 fn the_size_a_restore_reports_is_the_restore_noted() {
     let _room = the_room_to_itself();
@@ -5650,7 +5705,7 @@ fn the_size_a_restore_reports_is_the_restore_noted() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, and the setting is put back before it ends.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down, CONFIG restored below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
     let _ = take_pin_command();
@@ -5698,12 +5753,10 @@ fn the_size_a_restore_reports_is_the_restore_noted() {
     }
 }
 
-/// **A first click on a film host's button is still the pin's keyboard**, and it asks for nothing else.
-///
-/// The user is in another program, so the pin holds no keyboard and the click is the handover it has
-/// always been — the one case the new arm beside it must never take (see
-/// `answer_a_second_click_on_the_hosts_button`). Answered as a minimize, the button would put the pin
-/// away instead of bringing it to the front.
+/// First click on a film host's button is still the pin's keyboard handover and nothing else: the user
+/// is in another program (`!pin_is_focused()`), and
+/// `pin_film_host::answer_an_activation_of_the_host` takes the caret. Read as
+/// `pin_film_host::answer_a_second_click_on_the_hosts_button` it would minimize the pin instead.
 #[test]
 fn a_first_click_on_a_films_host_button_still_hands_the_pin_its_keyboard() {
     let _room = the_room_to_itself();
@@ -5712,7 +5765,7 @@ fn a_first_click_on_a_films_host_button_still_hands_the_pin_its_keyboard() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, and the setting is put back before it ends.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down, CONFIG restored below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
     let _ = take_pin_command();
@@ -5743,31 +5796,28 @@ fn a_first_click_on_a_films_host_button_still_hands_the_pin_its_keyboard() {
     }
 }
 
-/// **A message the film host is handed is written down with the state a reading of it depends on, and
-/// the decision the toggle made for that button beside it.** It is the diagnostic the button itself
-/// was landed with: what a real desktop delivers to these windows is the one thing the suite cannot
-/// hold, so the lines name the window, the pin's state and the answer rather than printing handles (see
-/// `pin_trace::note_a_message_of_a_window`).
-///
-/// Two of the three roads the click was assumed to take are walked here — the activation that hands
-/// the pin its keyboard, and the Shell's `SC_MINIMIZE` of the window the pair's button belongs to —
-/// and both are read back out of the trace's own seam rather than out of the log.
+/// The film host's messages are traced with the state a reading depends on and the decision made for
+/// the button: `pin_trace::note_a_message_of_a_window` names the window, the pin's state and the
+/// answer, and describes windows instead of printing handles.
+/// Two of the three messages a taskbar-button click is assumed to deliver are walked here - the
+/// `WM_ACTIVATE` that hands the pin its keyboard and the Shell's `SC_MINIMIZE` of the host - read back
+/// from the trace's test seam (`pin_trace::noted_lines`), not from a log file.
 #[test]
 fn a_message_the_host_is_handed_is_written_down_with_its_decision() {
     let _room = the_room_to_itself();
-    // The trace is one buffer for the whole process: a line an earlier test wrote is not this
-    // host's, and the first `film host created` read off it would be that one instead.
+    // The trace buffer is process-wide: clear it so an earlier test's `film host created` line is not
+    // the one read below.
     pin_trace::clear_noted();
     let before = pin_always_on_top();
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, and the setting is put back before it ends.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down, CONFIG restored below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
 
-    // The line the log is read from at its beginning: the host says what it was made as.
+    // The host's own `film host created ...` line says how it was made.
     let created = pin_trace::noted_lines()
         .into_iter()
         .find(|line| line.starts_with("film host created "))
@@ -5802,9 +5852,8 @@ fn a_message_the_host_is_handed_is_written_down_with_its_decision() {
         message.contains(" pinned=1 collapsed=0 pin-window=1 always-on-top=0 visible="),
         "and the pin's state beside it, which is what the same message means twice: {message}"
     );
-    // The two windows are described rather than printed, whatever this machine's desktop is doing:
-    // this app's own are named, and a window of nobody's is its class and pid rather than a handle
-    // (see `pin_trace::a_window_description`).
+    // `foreground=` and `focus=` are descriptions, never handles: this app's windows by name, foreign
+    // ones as `class:pid (image)` or `class:pid` (`pin_trace::a_window_description`).
     for field in ["foreground=", "focus="] {
         let value = message
             .split(field)
@@ -5854,10 +5903,12 @@ fn a_message_the_host_is_handed_is_written_down_with_its_decision() {
     }
 }
 
-/// **A hover's film host is never a pin's minimize**, though it is made from the same class and answered
-/// by the same procedure (see `answer_a_host`): the gate is the pin's own host, and a hover is nobody's
-/// button. The pin's own host is standing beside it here, so what says no is the window the message
-/// arrives at rather than there being no pin to put away.
+/// A hover's film host is never a pin's minimize: it is made from its own class
+/// (`hover_film_host::create`, `HOVER_FILM_HOST_CLASS`) and its procedure routes to
+/// `pin_film_host::answer_a_host`, but the minimize arm gates on
+/// `pin_film_host::the_host_wears_the_pins_button(hwnd)` (`film_host() == Some(hwnd)`) and a hover is
+/// nobody's button. The pin's own host stands beside it here, so what refuses is the window the
+/// message arrives at, not a missing pin.
 #[test]
 fn a_hover_film_host_is_never_a_pins_minimize() {
     let _room = the_room_to_itself();
@@ -5866,7 +5917,7 @@ fn a_hover_film_host_is_never_a_pins_minimize() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, and the hover's window is taken down below.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down, hover host below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let host = pin_film_host::film_host().expect("the film's host");
     let hover = unsafe {
@@ -5875,8 +5926,8 @@ fn a_hover_film_host_is_never_a_pins_minimize() {
     .expect("the hover's host");
     let _ = take_pin_command();
 
-    // The answer the shared procedure gives a hover's host is the default one: nothing of the app's
-    // claims its minimize for a pin.
+    // The shared procedure answers a hover's host with the default: neither the minimize message nor
+    // the size message is the pin's.
     assert!(
         unsafe {
             pin_film_host::answer_a_host(
@@ -5932,9 +5983,9 @@ fn a_hover_film_host_is_never_a_pins_minimize() {
     }
 }
 
-/// **A window that is not the pin's host is never a pin's minimize**, whatever it is sent: both of the
-/// arms the shell's own messages are answered by are gated on the window being the host the pair's
-/// button belongs to, and a stray handle is answered with nothing at all.
+/// A window that is not the pin's host is never a pin's minimize: both Shell-message arms
+/// (`WM_SYSCOMMAND`/`SC_MINIMIZE` and `WM_ACTIVATE`) are gated on `film_host() == Some(hwnd)`, so a
+/// stray handle is answered with `None` and no pin command is queued.
 #[test]
 fn a_window_that_is_not_the_pins_host_is_never_a_pins_minimize() {
     let _room = the_room_to_itself();
@@ -5943,7 +5994,7 @@ fn a_window_that_is_not_the_pins_host_is_never_a_pins_minimize() {
         config.pin_always_on_top = false;
     }
     let film = StandingFilm::new();
-    // Safety: the pin and its host are this test's own, and the setting is put back before it ends.
+    // SAFETY: pin and host are this test's own; `StandingFilm`'s drop takes the host down, CONFIG restored below.
     unsafe { show_pinned_window(film.pin_hwnd) };
     let _ = pin_film_host::film_host().expect("the film's host");
     let _ = take_pin_command();
@@ -5984,8 +6035,9 @@ fn a_window_that_is_not_the_pins_host_is_never_a_pins_minimize() {
     }
 }
 
-/// Let the shows a restore asks for land: the source is shown with `ShowWindowAsync`, which is a message
-/// to the thread that owns it — this one, in a test (see `pin_film_thumbnail::set_the_source_visible`).
+/// Drain this thread's queue so the shows a restore asks for land:
+/// `pin_film_thumbnail::set_the_source_visible` posts `ShowWindowAsync`, which delivers on the
+/// window's owning thread - this one in a test.
 pub(super) fn let_the_posted_shows_land() {
     let mut message = MSG::default();
     // SAFETY: this thread's own queue, drained of everything waiting on it; what is dispatched is a
@@ -5998,8 +6050,10 @@ pub(super) fn let_the_posted_shows_land() {
     }
 }
 
-/// A pin's own player that a step began as a window of the desktop's is adopted by the show that
-/// follows, at the same pid, rather than begun again at zero.
+/// A pin's own FFmpeg player left as a window of the desktop's is adopted as the film host's player by
+/// the next `show_pinned_window`, at the same pid, rather than begun again at zero
+/// (`pin_playback::begin_the_adopted_film_in_the_host` ->
+/// `pin_film_host::adopt_a_stranded_ffplay_into_the_pin_host`).
 #[test]
 fn a_show_adopts_the_pin_player_a_step_began_unhosted() {
     let _room = the_room_to_itself();
@@ -6046,14 +6100,15 @@ fn a_show_adopts_the_pin_player_a_step_began_unhosted() {
     );
 }
 
-/// **The road where the host owns the pin's chrome**: the film's host is a window of the desktop's
-/// rather than a child of the pin's, and the pin's own window is owned by it — which is the whole of
-/// what keeps the chrome over the film without this app moving either of them (see
-/// `pin_film_host::the_pins_chrome_is_owned`).
-///
-/// A `WS_CHILD` is always drawn above its parent's client area, and a layered parent cannot clip a
-/// hardware swapchain child; a window of the desktop's below an owned pin has the OS keep the order
-/// instead, so this asserts both halves of that pair rather than the picture, which no test can see.
+/// The film host is a desktop window (`WS_POPUP`, not `WS_CHILD`, not layered, `WS_EX_APPWINDOW`),
+/// and the pin's chrome becomes the host's owned window with no `WS_EX_APPWINDOW` of its own
+/// (`pin_film_host::the_pins_chrome_is_owned`, `pin_film_host::own_the_pin_window`).
+/// WHY: the OS keeps an owned window above its owner, so the chrome stays over the film without this
+/// app ordering the two; a `WS_CHILD` is drawn above its parent's client area and a layered parent
+/// cannot clip a hardware swapchain child. The test asserts styles and ownership, not the composed
+/// picture (no test can see it).
+/// On `pin_film_host::take_down_the_pin_film_host` the owner is cleared and the chrome gets
+/// `WS_EX_APPWINDOW` back.
 #[test]
 fn an_owned_pin_gets_a_window_of_the_desktop_that_owns_its_chrome() {
     let _room = the_room_to_itself();
@@ -6118,10 +6173,10 @@ fn an_owned_pin_gets_a_window_of_the_desktop_that_owns_its_chrome() {
     drop(film);
 }
 
-/// **The host is the band at every step of a grow and a shrink**, whichever of the two the step
-/// committed first: a window of the desktop's is not clipped by the pin, so a host left at the box
-/// the step came from is a film standing outside the chrome it belongs to (see `apply_pin_drag` and
-/// `pin_film_host::the_film_host_box`).
+/// The host is at the pin's band at every step of a grow and a shrink: a desktop window is not clipped
+/// by the pin, so a host left at the box the step came from stands outside the chrome it belongs to
+/// (`pin_geometry::apply_pin_drag` -> `pin_lifecycle::place_pinned_siblings` ->
+/// `pin_film_host::place_the_pin_film_host`, `the_film_host_box`).
 #[test]
 fn an_owned_pins_host_is_the_band_at_every_step_of_a_grow_and_a_shrink() {
     let _room = the_room_to_itself();
@@ -6130,8 +6185,8 @@ fn an_owned_pins_host_is_the_band_at_every_step_of_a_grow_and_a_shrink() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let film = StandingFilm::new();
     unsafe { show_pinned_window(film.pin_hwnd) };
-    // A step places the pin on the screen its box is clamped to: the window is hidden so the test
-    // owes the desktop no picture.
+    // A step clamps the box to the screen (`src/ui/preview_window/layout.rs::clamp_pinned_box`); the pin is hidden so the
+    // test owes no on-screen picture.
     unsafe {
         let _ = ShowWindow(film.pin_hwnd, SW_HIDE);
     }
@@ -6177,21 +6232,13 @@ fn an_owned_pins_host_is_the_band_at_every_step_of_a_grow_and_a_shrink() {
     with_pin(|pin| pin.dragging = None);
     drop(film);
 }
-/// **A pin and the film it owns stand in one band, whichever window of the pair is asked.**
-///
-/// The fault this is a regression test for: the band was asked of the pin's chrome alone, and
-/// Windows does not carry ownership's band upwards — a chrome put in the topmost band left the host
-/// that owns it in the ordinary one, and a chrome given the ordinary band left the host where it was.
-/// The pair was then half over another program's window and half behind it: the film under the
-/// program, and the chrome above it, taking every press in a band it is nearly transparent in. That
-/// is a pin mode window that looks behind a window and yet answers the hand.
-///
-/// What is asserted here is the pair as one unit: the band bits of the host and the chrome always
-/// agree, the band is taken and given back through the host, and both windows of the pair stand on
-/// the same side of a covering window — which is the order a press is delivered by, and the whole of
-/// what decides whether a click over the covered band is the pin's or that window's. The press
-/// itself, and `WindowFromPoint` over a desktop with somebody else's windows on it, is more than this
-/// suite can answer: what a press does with the order it is given is Windows'.
+/// The pin and its film host stand in one band: topmost, not topmost, and the same side of a covering
+/// window. The band is asked through `pin_film_host::place_the_pin_in_the_band` on the chrome handle,
+/// which resolves `pin_film_host::the_pin_window_that_holds_the_band` to the host and moves the pair in
+/// one HDWP transaction (`pin_film_host::place_pair_in_band_atomic`).
+/// WHY: Windows does not carry ownership's band upwards; asking the band of the chrome alone splits
+/// the pair (film behind another program's window, chrome over it taking every press at alpha 1).
+/// Out of a test's reach: the press itself and `WindowFromPoint` over a desktop with foreign windows.
 #[test]
 fn an_owned_pin_and_its_film_stand_in_one_band() {
     let _room = the_room_to_itself();
@@ -6204,9 +6251,9 @@ fn an_owned_pin_and_its_film_stand_in_one_band() {
         config.pin_always_on_top = true;
     }
 
-    // The pin's band somewhere on the screen, and a picture drawing in the host it is taken up with:
-    // the band is alpha 1 over a film in a window under it, so a press in it is the pin's only while
-    // the pin is the window Windows names at that point.
+    // The pin's band on screen with the film drawing in its host: the pin's band is alpha 1 over the
+    // host's film, so a press in it is the pin's only while the pin is the window Windows names there
+    // (`pin_film_host::the_pin_window_that_holds_the_band`).
     let at = (420, 320, 760, 600);
     with_pin(|pin| {
         pin.content = at;
@@ -6226,18 +6273,18 @@ fn an_owned_pin_and_its_film_stand_in_one_band() {
         "a pin that is Always On Top takes the band with the film it owns"
     );
 
-    // Out of the band together: the chrome's band is the owner's, so one call on the host is the
-    // whole pair, and the chrome is never left standing where the film is not.
+    // Out of the band together: one `pin_film_host::place_the_pin_in_the_band(pin, HWND_NOTOPMOST)`
+    // moves the host and its owned chrome, and the chrome is never left where the film is not.
     unsafe { pin_film_host::place_the_pin_in_the_band(film.pin_hwnd, HWND_NOTOPMOST) };
     assert!(
         !topmost(host) && !topmost(film.pin_hwnd),
         "and gives it back with it, rather than the chrome out of it alone"
     );
 
-    // Another program's window opened over the pin. The pair is moved behind it in one call, and the
-    // window a press over the band would go to is the one at the point — which is that window, because
-    // both windows of the pair are behind it. A window of the suite's own, standing where the listing
-    // the user picked in stood, and composited as nothing (see `a_window_of_the_suite`).
+    // Another program's window over the pin: the pair is put behind it in one call (the cover HWND as
+    // the insert-after argument; `pin_film_host::place_pair_in_band_atomic`), so both windows of the pair stand behind
+    // the cover (`pin_lifecycle::pin_stands_over` is false for each). The cover is a suite window
+    // composited as nothing (`a_window_of_the_suite`).
     let cover = unsafe {
         a_window_of_the_suite(
             WINDOW_EX_STYLE::default(),
@@ -6253,8 +6300,8 @@ fn an_owned_pin_and_its_film_stand_in_one_band() {
         "a pin put behind another window is behind it as one window: a press in the band is that          window's press, not a press on a pin that is not there"
     );
 
-    // And the pin put in its band takes the pair over that window: the press is the pin's again, and
-    // the film it is over is on the screen with it.
+    // Raised into its band (`HWND_TOPMOST`), the pair goes over the cover again: both windows stand
+    // over it.
     unsafe { pin_film_host::place_the_pin_in_the_band(film.pin_hwnd, HWND_TOPMOST) };
     assert!(
         unsafe { pin_stands_over(film.pin_hwnd, cover) } && unsafe { pin_stands_over(host, cover) },
@@ -6270,10 +6317,8 @@ fn an_owned_pin_and_its_film_stand_in_one_band() {
     }
     drop(film);
 }
-/// The window of the player's own that a thumbnail samples, on this test's own process: the source a
-/// launch without `--wid` gives mpv, with a box of its own so a placement has somewhere to land — a
-/// window of the suite's own, off every display and composited as nothing (see
-/// `a_window_of_the_suite`).
+/// Stand-in for the player's own window a thumbnail samples, on this test's process: a suite window
+/// (`a_window_of_the_suite`) off every display, 1920x1080 so the one placement has a box to land on.
 unsafe fn a_window_of_the_players_own() -> HWND {
     unsafe {
         a_window_of_the_suite(
@@ -6285,9 +6330,9 @@ unsafe fn a_window_of_the_players_own() -> HWND {
     }
 }
 
-/// Where a hover's film's own size comes from, when the player is one that answers nothing: the
-/// probe's measurement of the same film, held where the launch reads it (see `probed_as` in
-/// `video_hold`).
+/// Record the probe's measurement of `path` (`ProbedGeometry::Measured`) where
+/// `pin_film_thumbnail::the_films_own_size` reads it: the film's own size for a player that answers
+/// nothing. XREF: `src/ui/preview_window/tests/video_hold.rs::probed_as`.
 fn probed_at(path: &Path, width: u32, height: u32) {
     video_geometry_cache().insert(
         VideoGeometryKey {
@@ -6311,34 +6356,31 @@ fn probed_at(path: &Path, width: u32, height: u32) {
     );
 }
 
-/// A hover on the film road: its own host as the destination, its own source adopted into it, and
-/// the player's one placement made. Answers the host and the source the caller destroys.
-///
-/// `route` is the player drawing it: **mpv answers its own `video-params` and FFmpeg's player answers
-/// nothing at all**, so the film's own size comes from the probe instead (see
-/// `pin_film_thumbnail::the_films_own_size`).
+/// A hover on the film road: its own host, its own source adopted into it, and the player's one
+/// placement made. Returns `(host, source, pid)`; the caller destroys `source`.
+/// `route`: mpv answers its own `video-params`; FFmpeg's player answers nothing at all, so the film's
+/// own size comes from the probe instead (`pin_film_thumbnail::the_films_native_size` ->
+/// `the_films_own_size`, `probed_at`).
 unsafe fn a_hover_drawn_through_a_thumbnail(
     film: &StandingFilm,
     path: &Path,
     route: VideoRoute,
 ) -> (HWND, HWND, u32) {
     let pid = unsafe { GetCurrentProcessId() };
-    // **The adoption is this test's, and the pid it follows is what keeps it so.** The pass that
-    // watches a player is a thread of the whole process: the moment it finds the pid it follows with
-    // no source standing it adopts the largest window of this process it can see as the film's source
-    // (see `ffplay_window::ensure_noactivate_monitor`), and between the forget below and the adoption
-    // after it there is that state exactly — no source, and a stand which has already published this
-    // process as its player (see `StandingFilm::new`). The window it takes need not be this film's:
-    // every test's source is a window of the same process, one of them is bigger than a 1920x1080
-    // frame, and another test's window is created and destroyed beside this one. So the pid is taken
-    // off the pass for the length of the forget-and-adopt, and written back with the picture up.
+    // GOTCHA: no player-watch thread runs in a test build (`ffplay_window::ensure_noactivate_monitor`
+    // returns early under `cfg!(test)`), so no pass adopts a window of this process behind this
+    // helper's back; the adoption below is this test's own. `VIDEO_PID` is cleared across the
+    // forget-and-adopt and written back once `pin_film_thumbnail::adopt_the_source` has made the
+    // picture.
     VIDEO_PID.store(0, Ordering::SeqCst);
     let source = unsafe { a_window_of_the_players_own() };
-    // The stand begins from no picture at all: a registration left by another test is not this
-    // film's, and a source window's handle is a handle the system reuses.
+    // The stand begins from no picture: `pin_film_thumbnail::forget_the_thumbnail` drops any
+    // registration left by another test (a source HWND is reused by the system).
     pin_film_thumbnail::forget_the_thumbnail();
     let host = unsafe { hover_film_host::take_up_the_hover_film_host(film.box_) }
         .expect("the hover's own host");
+    // ORDER: name the hover's player before `adopt_the_source`: the source's own size is resolved
+    // through `pin_film_thumbnail::the_film_the_player_plays` -> `hover_film_host::the_hover_players_file`.
     hover_film_host::note_hover_film_host_player(pid, path);
     match route {
         VideoRoute::Mpv => {
@@ -6361,28 +6403,25 @@ unsafe fn a_hover_drawn_through_a_thumbnail(
     (host, source, pid)
 }
 
-/// A window of the players' own that the suite puts away when the guard goes out of scope, **the body
-/// of a test panicking included**.
-///
-/// The windows of the suite are owed by the test that made them (see `the_room_to_itself`), and a test
-/// that dies between its make and its own put-away leaves a 1920x1080 window on the desktop for every
-/// window test after it to trip over — the one assertion that failed turns into a run of failures that
-/// have nothing to do with it. This is the same road the test's own end takes and not a second one: what
-/// destroys the window is `put_away_a_window_of_the_suite`, so the ledger the tripwire reads stays
-/// honest.
+/// Destroys the player's-own window through `put_away_a_window_of_the_suite` on drop, a panicking test
+/// body included. The suite's windows are owed by the test that made them (`the_room_to_itself`); one
+/// left standing (a 1920x1080 window) beats the next test's window in the source picker and turns one
+/// failed assertion into a run of failures. Going through `put_away_a_window_of_the_suite` keeps the
+/// ledger the room's tripwire reads honest.
 struct AWindowOfThePlayersOwn(HWND);
 
 impl Drop for AWindowOfThePlayersOwn {
     fn drop(&mut self) {
-        // Safety: the window is one the suite holds and this is the call that takes it off the desktop.
+        // SAFETY: a suite window this guard owns; this is the call that takes it off the desktop.
         unsafe { put_away_a_window_of_the_suite(self.0) };
     }
 }
 
-/// **A film pinned from a hover on the thumbnail road is the same player and the same source.**
-/// The take-up begins nothing, asks the player for no box, and leaves the one registration where it
-/// already is — in the window that was the hover's host and is the pin's (see `pin_film_thumbnail`
-/// and `pin_lifecycle`). The pin's end takes the source and the registration down with it.
+/// A film pinned from a hover on the thumbnail road is the same player and the same source: the
+/// take-up (`pin_film_host::promote_the_hover_film_host`) begins no player, asks the player for no
+/// box, and leaves the one registration in the window that was the hover's host and is the pin's
+/// (`pin_film_thumbnail::the_registration_host`). `pin_film_host::take_down_the_pin_film_host` drops
+/// the source record and the registration.
 #[test]
 fn a_hover_drawn_through_a_thumbnail_is_taken_up_without_a_player_or_a_placement() {
     let _room = the_room_to_itself();
@@ -6451,9 +6490,9 @@ fn a_hover_drawn_through_a_thumbnail_is_taken_up_without_a_player_or_a_placement
     mpv_ipc::clear_reads();
 }
 
-/// **A hover that is never pinned leaves nothing behind it**: the source it adopted and the
-/// registration in its host go with the host, and no pin has to exist for either to be taken down
-/// (see `hover_film_host` and `pin_film_thumbnail::forget_the_thumbnail_of`).
+/// A hover that is never pinned leaves nothing behind: `hover_film_host::take_down_the_hover_film_host`
+/// unregisters the thumbnail (`pin_film_thumbnail::forget_the_thumbnail_of`) and drops the adopted
+/// source record, with no pin in existence.
 #[test]
 fn a_hover_drawn_through_a_thumbnail_that_is_never_pinned_leaves_no_source() {
     let _room = the_room_to_itself();
@@ -6480,33 +6519,31 @@ fn a_hover_drawn_through_a_thumbnail_that_is_never_pinned_leaves_no_source() {
     mpv_ipc::clear_reads();
 }
 
-/// **One source per film: placed once, never resized, never placed again.** A whole gesture — the
-/// hover, its take-up into the pin, the press that begins a resize, both directions of its drag, the
-/// release and the settle that follows it, and the teardown — leaves the source at the film's own
-/// size, with exactly one placement and no second ask (see `pin_film_thumbnail`).
+/// One source per film: placed once, never resized, never placed again. A whole gesture - hover moves,
+/// the take-up into the pin, resize-drag steps both ways, a release/settle box, and the teardown -
+/// leaves the source at the film's own 1920x1080, one placement and no second ask
+/// (`a_whole_gesture_places_a_source_once`, `pin_film_thumbnail`).
 #[test]
 fn a_film_is_placed_once_and_never_resized_across_a_whole_gesture() {
     let _room = the_room_to_itself();
     a_whole_gesture_places_a_source_once(StandingFilm::new(), VideoRoute::Mpv);
 }
 
-/// **The same gesture on the other engine**, which is the report this road was put under: dragging
-/// the pin, resizing it, moving it and clicking the picture all paused an FFmpeg film, because its
-/// window was fitted to the host on every step. Nothing on this road touches the source's geometry
-/// after the one placement — `size_the_source` is the only call that can size it, `move_the_source`
-/// is the only other that touches it and carries `SWP_NOSIZE`, and both are posted
-/// (`SWP_ASYNCWINDOWPOS`) so neither can block a drag on the player's thread. What a test can hold
-/// is the count and the box: one placement, no second ask, and the same size from the hover to the
-/// teardown.
+/// The same gesture on FFmpeg's player, the engine the road was reported for: dragging, resizing,
+/// moving and clicking the picture all paused an FFmpeg film when its window was fitted to the host on
+/// every step. Only `pin_film_thumbnail::size_the_source` (called from `pin_film_thumbnail::place_the_source` alone) can
+/// size the source; `move_the_source` carries `SWP_NOSIZE`, and both post with `SWP_ASYNCWINDOWPOS` so
+/// neither blocks a drag on the player's thread. What the test holds: one placement, no second ask,
+/// the same box from hover to teardown (`a_whole_gesture_places_a_source_once`).
 #[test]
 fn an_ffmpeg_film_is_placed_once_and_never_resized_across_a_whole_gesture() {
     let _room = the_room_to_itself();
     a_whole_gesture_places_a_source_once(ffplay_standing_film(), VideoRoute::Ffplay);
 }
 
-/// The gesture both engines' tests above are: hover, take-up, the steps of a resize drag, the
-/// release, the settle and the teardown, with the source's box and the placement count read at each
-/// of them (see `a_film_is_placed_once_and_never_resized_across_a_whole_gesture`).
+/// The gesture both tests above run: hover moves, take-up, resize-drag steps, the release, the settle
+/// and the teardown, reading the source's box and placement count at each
+/// (`a_film_is_placed_once_and_never_resized_across_a_whole_gesture`).
 fn a_whole_gesture_places_a_source_once(film: StandingFilm, route: VideoRoute) {
     let path = PathBuf::from("a-film.mkv");
     let (host, source, pid) = unsafe { a_hover_drawn_through_a_thumbnail(&film, &path, route) };
@@ -6596,15 +6633,14 @@ fn a_whole_gesture_places_a_source_once(film: StandingFilm, route: VideoRoute) {
     mpv_ipc::clear_reads();
 }
 
-/// **A window that replaced itself is a new source, and a new source is adopted once and takes the
-/// picture only when it can draw it.** FFmpeg's player can make its window again — and every relaunch
-/// of it is another process with another window — so the monitor's pass finds a pid whose picture it is
-/// not drawing, adopts the new window and places it once. What it must not do is take the picture down
-/// before that window can draw: the registration the host wears goes on drawing the window before it
-/// until the new source's client is the one the placement asked for and its output is configured for a
-/// frame, and then one swap is made — the new registration handed over before the old one is let go of
-/// (see `pin_film_thumbnail::hand_the_picture_over`). A pass that finds the source standing asks for
-/// nothing at all, which is what keeps one window from being placed twice.
+/// A window that replaced itself is a new source: adopted once, placed once, and handed the picture
+/// only when it can draw. A player can recreate its window under the same pid
+/// (`ffplay_window::try_apply_noactivate_style`, hosted branch); the watch pass finds the pid with no
+/// source up (`pin_film_thumbnail::the_source_is_up`), adopts the new window, and
+/// `pin_film_thumbnail::hand_the_picture_over` keeps the standing registration drawing the old window
+/// until the new client is the placed client and `pin_film_host::the_players_output_is_configured`
+/// answers; then one swap, the new registration made before the old is let go. A pass that finds the
+/// source standing asks for nothing.
 #[test]
 fn a_source_that_replaced_itself_is_adopted_once_and_takes_the_picture_when_it_is_ready() {
     let _room = the_room_to_itself();
@@ -6621,8 +6657,9 @@ fn a_source_that_replaced_itself_is_adopted_once_and_takes_the_picture_when_it_i
         "the film's first window is placed once and registered once"
     );
 
-    // The player's window goes and another takes its place, under the same pid: the pass that
-    // watches the player adopts what it finds, and only what it finds.
+    // The player's window goes and another takes its place under the same pid. `the_monitors_pass`
+    // stands in for the hosted branch of `ffplay_window::try_apply_noactivate_style`: adopt what the
+    // pid has when no source stands, else place + hand over.
     unsafe { put_away_a_window_of_the_suite(first) };
     let second = unsafe { a_window_of_the_players_own() };
     pin_film_thumbnail::clear_the_source_placements();
@@ -6637,8 +6674,8 @@ fn a_source_that_replaced_itself_is_adopted_once_and_takes_the_picture_when_it_i
         }
     };
     pin_trace::clear_noted();
-    // The pass that adopts the window the player made, and the pass after it — which is the one
-    // that asks whether the new source can draw yet (see `hand_the_picture_over`).
+    // First pass adopts the window the player made; second pass asks whether it can draw yet
+    // (`pin_film_thumbnail::hand_the_picture_over`).
     the_monitors_pass();
     the_monitors_pass();
 
@@ -6657,8 +6694,8 @@ fn a_source_that_replaced_itself_is_adopted_once_and_takes_the_picture_when_it_i
         0,
         "and is never asked for a second one"
     );
-    // **The picture standing is still the window before it**, which is the whole point: the player
-    // this window replaced has not had its frame taken off the screen to show one that is not there.
+    // The picture standing is still the old window: no registration made or released for a source that
+    // cannot draw yet, and the swap is what waits (`a_source_is_waiting_to_take_the_picture`).
     assert_eq!(
         pin_film_thumbnail::the_registrations(),
         0,
@@ -6690,8 +6727,7 @@ fn a_source_that_replaced_itself_is_adopted_once_and_takes_the_picture_when_it_i
         "and nothing has changed hands"
     );
 
-    // The player answers that its output is configured for a frame: the same pass the monitor makes
-    // hands the picture over, once.
+    // Output configured (`vo-configured`): the same pass now hands the picture over, once.
     mpv_ipc::answer_a_read(pid, "vo-configured", Some("true"));
     pin_trace::clear_noted();
     the_monitors_pass();
@@ -6721,7 +6757,7 @@ fn a_source_that_replaced_itself_is_adopted_once_and_takes_the_picture_when_it_i
         "and the swap is one line: old window, new window, how long the wait was"
     );
 
-    // The next pass finds the source standing and asks for nothing at all.
+    // Next pass: source already the picture - no adoption, placement or registration.
     pin_film_thumbnail::clear_the_source_placements();
     pin_film_thumbnail::clear_the_registrations();
     pin_film_thumbnail::clear_the_unregistrations();
@@ -6749,10 +6785,11 @@ fn a_source_that_replaced_itself_is_adopted_once_and_takes_the_picture_when_it_i
     pin_trace::clear_noted();
 }
 
-/// **A copy landing under a pin swaps nothing.** FFmpeg's player can be told nothing, so the copy is
-/// preloaded for the next relaunch rather than the picture changing hands for a subtitle: no player is
-/// begun, no registration is taken down or made, and the film on screen is the one it was (see
-/// `pin_playback::preload_the_subtitles_for_the_next_relaunch`).
+/// A subtitle copy landing under a pin swaps nothing: FFmpeg's player has no command channel, so the
+/// copy is preloaded for the next relaunch (`pin_playback::preload_the_subtitles_for_the_next_relaunch`,
+/// via `pin_playback::reload_pinned_subtitles`). No player begun, no registration made or taken down,
+/// no host hide, and the picture is the one it was; `pin_playback::restart_pinned_player` then carries
+/// the copy into its relaunch.
 #[test]
 fn a_late_subtitle_swaps_nothing_and_rides_the_relaunch_the_user_asks_for() {
     let _room = the_room_to_itself();
@@ -6771,10 +6808,9 @@ fn a_late_subtitle_swaps_nothing_and_rides_the_relaunch_the_user_asks_for() {
     pin_trace::clear_noted();
     let hides = pin_film_host::host_hides_asked();
 
-    // The pass that watches the player, run before the copy lands: the source the hover made is the
-    // picture and has drawn, so the adoption is nothing still waiting to be handed over (see
-    // `pin_film_thumbnail::hand_the_picture_over`). Without it the adoption itself would be waiting
-    // under an assertion that is about the copy.
+    // Run the handover pass before the copy lands: the hover's source is what is waiting to take the
+    // picture, and `pin_film_thumbnail::hand_the_picture_over` makes it current now rather than letting
+    // the adoption's wait show up under an assertion about the copy.
     pin_film_thumbnail::hand_the_picture_over(host);
     assert!(
         pin_film_thumbnail::the_standing_source_is_the_current_one(),
@@ -6828,7 +6864,7 @@ fn a_late_subtitle_swaps_nothing_and_rides_the_relaunch_the_user_asks_for() {
         pin_trace::noted_lines()
     );
 
-    // The relaunch the user asks for is where it is activated, and one line says it is being carried.
+    // The next relaunch consumes the preload (`pin_playback::take_the_pending_subtitles`) and traces it as carried.
     restart_pinned_player(&path, film.box_, 90.0, false, RestartReason::Seek);
     assert!(
         pin_trace::noted_lines()
@@ -6851,13 +6887,13 @@ fn a_late_subtitle_swaps_nothing_and_rides_the_relaunch_the_user_asks_for() {
     pin_trace::clear_noted();
 }
 
-/// **A seek is one read of the numbers the frame it lands on is drawn from, and nothing of the picture
-/// changes for it.** mpv is taken to the second while it runs, so there is no relaunch, no unregister
-/// and no handover: the source the host is drawing is the one it was, and the crop is still the client
-/// the one placement asked for — which is what says a frame drawn smaller than the pin's box on a seek
-/// would be a number in this line rather than a thing to guess at (see
-/// `pin_film_thumbnail::note_the_seek_picture`). FFmpeg's player is begun again, and what that costs is
-/// one player and no registration: the picture standing is kept for the window that replaces it.
+/// A seek changes nothing of the picture's hands: one `seek picture` trace read of what the engine
+/// reports drawing at the frame it landed on (`pin_film_thumbnail::note_the_seek_picture`).
+/// mpv: seeked over the pipe while playing - no relaunch, no unregister, no handover; the crop stays
+/// the placed client (1920x1080) and the trace line's `cli`/`pic`/`asked` agree (a smaller frame would
+/// show as `pic!=asked` there).
+/// FFmpeg: one relaunch (`RestartReason::Seek`) and no unregister; the standing registration keeps
+/// drawing the old source until the replacement can.
 #[test]
 fn a_seek_moves_the_second_and_not_the_picture_on_either_engine() {
     let _room = the_room_to_itself();
@@ -6989,12 +7025,12 @@ fn a_seek_moves_the_second_and_not_the_picture_on_either_engine() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A source that never reaches the client it was placed at is waited for and never blanks the pin.**
-/// A short or stuck window — a player that has not taken the box it was asked for, or one that came up at
-/// a size of its own — is a swap that never happens: the picture before it goes on drawing, the run says
-/// `thumbnail source not ready` with both numbers, and nothing is registered, unregistered or begun for
-/// it. The wait is bounded by the player-start wait, which hands the picture over anyway rather than
-/// leaving the one before it to a player that is ending (see `hand_the_picture_over`).
+/// A source that never reaches the client it was placed at is not swapped in and never blanks the pin:
+/// its client is not the placed client (a player that did not take the box it was given), so
+/// `pin_film_thumbnail::hand_the_picture_over` leaves the previous picture drawing, traces
+/// `thumbnail source not ready cli WxH asked WxH`, and registers/unregisters nothing.
+/// The wait ends at `VIDEO_START_WAIT_SECS`, where the picture changes hands anyway rather than being
+/// left to a player that is ending.
 #[test]
 fn a_source_that_never_reaches_its_asked_client_does_not_blank_the_pin() {
     let _room = the_room_to_itself();
@@ -7003,9 +7039,9 @@ fn a_source_that_never_reaches_its_asked_client_does_not_blank_the_pin() {
         a_hover_drawn_through_a_thumbnail(&film, &PathBuf::from("a-film.mkv"), VideoRoute::Mpv)
     };
 
-    // The player's window comes back and is adopted in the place of the one that was drawing — and
-    // then puts itself back at a box of its own, which is the client the placement did not ask for
-    // and the way a player that will not take the box it was given behaves.
+    // A new window is adopted in place of the one that was drawing (placed at 1920x1080), then the
+    // test moves it to 960x540 - the client the placement did not ask for, as a player that refuses
+    // the box it was given looks. `vo-configured` is true so only the client check fails.
     unsafe { put_away_a_window_of_the_suite(source) };
     let short = unsafe { a_window_of_the_players_own() };
     mpv_ipc::answer_a_read(pid, "vo-configured", Some("true"));
@@ -7036,8 +7072,8 @@ fn a_source_that_never_reaches_its_asked_client_does_not_blank_the_pin() {
         pin_trace::noted_lines()
     );
 
-    // **And the short window does not become the picture by being asked again**: the placement is
-    // the film's one, and the wait goes on rather than sizing the source a second time.
+    // Asking the late-placement pass again does not fit the source: the placement is the film's one
+    // (`pin_film_thumbnail::the_source_replacements` is 0) and the short window stays out of the picture.
     pin_film_thumbnail::place_the_source_when_the_player_answers(host);
     pin_film_thumbnail::hand_the_picture_over(host);
     assert_eq!(
@@ -7058,16 +7094,14 @@ fn a_source_that_never_reaches_its_asked_client_does_not_blank_the_pin() {
     pin_trace::clear_noted();
 }
 
-/// **The player on screen outlives its replacement, for every reason a relaunch has.** A relaunch begins
-/// another player behind the one that is drawing, adopts and places its source once, and only when the
-/// swap has made that source the picture does the loop's retirement end the one before it — so the pin's
-/// host is never handed the band while the registration it wears draws a window whose process is gone
-/// (see `retire_replaced_player`, `pin_film_thumbnail::hand_the_picture_over`).
-///
-/// The order is read out of the run's own lines rather than out of a clock: the relaunch's line names the
-/// player it replaced (`… from N to M`), the swap's line names both, and the retirement's line is written
-/// after it and only once the picture stands — so nothing had to be stopped for the test to see the
-/// order, and the one line that says a picture was ended while it stood is written by no reason at all.
+/// The player on screen outlives its replacement, for every `RestartReason`: a relaunch begins another
+/// player behind the one drawing, adopts and places its source once, and parks the old player
+/// (`video_retire::retire_replaced_player`); the loop's `video_retire::settle_video_retirement` ends it
+/// only once the swap made the new source the picture (`pin_film_thumbnail::hand_the_picture_over`).
+/// The order is read from trace lines, not a clock: `player restarted for <reason> from N to M`
+/// (`pin_playback::relaunch_pinned_player`), `thumbnail swapped old ... pid N new ... pid M`
+/// (`pin_film_thumbnail::hand_the_picture_over`), `player retired after the swap pid N` (`video_retire::note_the_retirement`).
+/// No `player ended while standing` line may appear (`video_retire::note_an_end_while_standing`).
 #[test]
 fn every_relaunch_ends_its_old_player_only_after_the_new_picture_stands() {
     let _room = the_room_to_itself();
@@ -7075,14 +7109,17 @@ fn every_relaunch_ends_its_old_player_only_after_the_new_picture_stands() {
     let path = PathBuf::from("a-film.mkv");
     let (host, first, old_pid) =
         unsafe { a_hover_drawn_through_a_thumbnail(&film, &path, VideoRoute::Ffplay) };
-    // The route a pinned film of this kind is relaunched on: FFmpeg's player, which answers nothing. The
-    // relaunches below begin noted players, so nothing of the desktop's is spawned for them.
+    // Relaunch route: FFmpeg's player (answers nothing). `stand_mpv_in(Some(false))`,
+    // `stand_ffplay_in(Some(true))` and `stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)))` make
+    // the relaunches below begin noted test players rather than spawn anything.
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
-    // **Nothing is frozen on the `off` road**: the registration the host already wears goes on drawing
-    // the outgoing player, which is the ordering of the retirement read here. `dc` ends that player at
-    // once and has no retirement to order (see `FreezeRoad`).
+    // GOTCHA: `pin_playback::FreezeRoad::Off` freezes nothing - the registration the host already wears
+    // goes on drawing the outgoing player, which is what gives the retirement an order to read here.
+    // `FreezeRoad::Dc` paints a cover and ends the outgoing player at once, so it has no retirement to
+    // order. `pin_playback::stand_the_freeze_road_in(Some(FreezeRoad::Off))` stands the road in because
+    // `RHP_FREEZE` is one value for the whole process.
     stand_the_freeze_road_in(Some(FreezeRoad::Off));
 
     let reasons = [
@@ -7110,8 +7147,8 @@ fn every_relaunch_ends_its_old_player_only_after_the_new_picture_stands() {
         assert_ne!(replacement, standing, "and it is another player");
         assert_eq!(last_restart_reason(), Some(reason));
 
-        // **Nothing is frozen and nothing painted before anything is begun over it**: the outgoing
-        // player goes on drawing, which is what the registration already wears (see `FreezeRoad`).
+        // `FreezeRoad::Off`: no freeze, no placeholder paint, no pause key posted, no mpv pause
+        // command, no unregister, no host hide - the registration goes on drawing the outgoing player.
         let lines = pin_trace::noted_lines();
         assert!(
             !lines
@@ -7235,10 +7272,10 @@ fn every_relaunch_ends_its_old_player_only_after_the_new_picture_stands() {
     pin_trace::clear_noted();
 }
 
-/// **A record that names the picture is not a relaunch in flight, and reaping it must not kill what it
-/// names.** The in-flight record is what a newer gesture ends before it can publish; a record left naming
-/// the source the host is drawing is the opposite of that, and it is forgotten rather than killed (see
-/// `reap_superseded_relaunch`).
+/// A relaunch record naming the standing picture is forgotten, not killed:
+/// `pin_playback::reap_superseded_relaunch` sees `pin_film_thumbnail::the_source_is_standing(pid)`,
+/// clears `PIN_PENDING_RELAUNCH` and returns `None` (the replacement retires it). Killing the picture
+/// would black the band for a decode.
 #[test]
 fn a_relaunch_record_that_names_the_picture_is_forgotten_rather_than_killed() {
     let _room = the_room_to_itself();
@@ -7282,10 +7319,11 @@ fn a_relaunch_record_that_names_the_picture_is_forgotten_rather_than_killed() {
     pin_trace::clear_noted();
 }
 
-/// **A window the right size is not a picture, on the engine that cannot say so.** A source placed at the
-/// client the one placement asked for is not handed the picture while its own pixels are dark — the window
-/// is the box, and nothing has been drawn into it — and it takes the picture on the pass it draws, with the
-/// wait written down once (see `pin_film_thumbnail::the_source_drew`).
+/// A window at the placed client is not a picture on an engine that cannot say otherwise: with the
+/// drawn probe stood at false (`pin_film_thumbnail::stand_the_drawn_probe_in`),
+/// `pin_film_thumbnail::the_source_drew` is false, so `pin_film_thumbnail::hand_the_picture_over` traces
+/// `thumbnail source not ready cli 1920x1080 asked 1920x1080` and keeps the old registration.
+/// On the pass the probe answers true, the swap happens and `thumbnail source drew after` is traced.
 #[test]
 fn a_source_at_the_asked_client_takes_the_picture_only_once_it_has_drawn() {
     let _room = the_room_to_itself();
@@ -7294,8 +7332,8 @@ fn a_source_at_the_asked_client_takes_the_picture_only_once_it_has_drawn() {
     let (host, first, pid) =
         unsafe { a_hover_drawn_through_a_thumbnail(&film, &path, VideoRoute::Ffplay) };
 
-    // The player's window goes and another takes its place, placed once at the same film's size — and not
-    // one pixel of a picture in it yet.
+    // The player's window goes and another takes its place, placed once at the same film's size (the
+    // placement's own client is right), with nothing drawn in it yet.
     unsafe { put_away_a_window_of_the_suite(first) };
     let second = unsafe { a_window_of_the_players_own() };
     pin_film_thumbnail::clear_the_registrations();
@@ -7352,9 +7390,10 @@ fn a_source_at_the_asked_client_takes_the_picture_only_once_it_has_drawn() {
     pin_trace::clear_noted();
 }
 
-/// **A source that never draws is waited for and then handed the picture anyway, out loud**: the start
-/// bound is the one answer that never leaves the old picture to a player that is ending, and the line that
-/// says so is the one a black opening frame is read from (see `pin_film_thumbnail::hand_the_picture_over`).
+/// A source that never draws is swapped at the start bound anyway, and says so: with the drawn probe
+/// false and the pending source's clock moved past `VIDEO_START_WAIT_SECS`
+/// (`pin_film_thumbnail::stand_the_pending_source_since`), `pin_film_thumbnail::hand_the_picture_over`
+/// makes it the picture and traces `thumbnail source never drew after Nms, swapping anyway`.
 #[test]
 fn a_source_that_never_draws_is_swapped_at_the_bound_and_says_so() {
     let _room = the_room_to_itself();
@@ -7398,22 +7437,20 @@ fn a_source_that_never_draws_is_swapped_at_the_bound_and_says_so() {
     pin_trace::clear_noted();
 }
 
-/// **The sample itself reads a lit client and a dark one**, which is the whole premise of the drawn
-/// readiness for a player with no pipe: a few points through the source's own DC, and one lit point is
-/// enough (see `pin_film_thumbnail::the_source_has_lit_pixels`).
+/// `pin_film_thumbnail::the_source_has_lit_pixels` samples a few points through the source's own DC and
+/// treats one lit point as drawn: a black client is not a picture, a white one is.
 #[test]
 fn the_drawn_sample_reads_a_lit_client_and_a_dark_one() {
     let _room = the_room_to_itself();
     let window = unsafe { a_window_of_the_players_own() };
-    // **A window off the desktop has no visible region to be written through**, so this one stands where
-    // it can be drawn in and is shown the way a player shows its own — small, and for the length of one
-    // test (see `an_erase_is_clipped_out_of_a_childs_box_where_the_window_asks_it_to_be`).
+    // GOTCHA: a window off the desktop has no visible region to be painted into, so this one is moved
+    // on-desktop at 320x240 and shown (`SW_SHOWNOACTIVATE`) for the length of the test
+    // (`an_erase_is_clipped_out_of_a_childs_box_where_the_window_asks_it_to_be`).
     unsafe {
         let _ = MoveWindow(window, 100, 100, 320, 240, true);
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
     }
 
-    // A client painted black is a window the right size with nothing drawn in it.
     unsafe { fill_the_client(window, COLORREF(0)) };
     assert!(
         !unsafe { pin_film_thumbnail::the_source_has_lit_pixels(window, (320, 240)) },
@@ -7429,8 +7466,8 @@ fn the_drawn_sample_reads_a_lit_client_and_a_dark_one() {
     unsafe { put_away_a_window_of_the_suite(window) };
 }
 
-/// Paint a window's whole client one colour, through the window's own DC: what a player would have had
-/// drawn into it, made a constant the drawn sample is asked about (see `the_source_has_lit_pixels`).
+/// Paint `window`'s whole client one colour through its own DC (`FillRect` + `GdiFlush`), so the drawn
+/// sample has a constant to read (`pin_film_thumbnail::the_source_has_lit_pixels`).
 unsafe fn fill_the_client(window: HWND, colour: COLORREF) {
     use windows::Win32::Graphics::Gdi::{
         CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, ReleaseDC,
@@ -7450,10 +7487,11 @@ unsafe fn fill_the_client(window: HWND, colour: COLORREF) {
     }
 }
 
-/// **A seek on FFmpeg's player leaves the picture where it is until the new one can draw it**: the ten
-/// lines a seek's band used to show came from a registration drawing the window of the player the seek had
-/// just killed, so the crop after the seek is asserted against the client the one placement asked for and
-/// the registration the host wears is asserted to be the same source it was (see
+/// A seek on FFmpeg's player leaves the picture standing until the replacement can draw: the former
+/// regression showed a seek's band blanking because the registration drew the window of the player the
+/// seek had just killed. Here: one relaunch (`RestartReason::Seek`), no unregister, the standing source
+/// still the picture with its window still up, the crop still the placed client (1920x1080), and no
+/// `player ended while standing` line (`pin_film_thumbnail::hand_the_picture_over`,
 /// `pin_film_thumbnail::note_the_seek_picture`).
 #[test]
 fn a_seek_on_ffplay_ends_no_standing_source_and_crops_by_the_placed_client() {
@@ -7514,9 +7552,9 @@ fn a_seek_on_ffplay_ends_no_standing_source_and_crops_by_the_placed_client() {
     mpv_ipc::clear_reads();
     pin_trace::clear_noted();
 }
-/// **The swap is the end of the relaunch it completes**: the in-flight record is forgotten by the step
-/// that hands the picture over, so a later relaunch cannot kill the player that is now the picture as a
-/// superseded one (see `pin_playback::settle_the_published_relaunch`).
+/// A swap ends its relaunch: `hand_the_picture_over` settles the in-flight record, so a later
+/// relaunch's reap cannot kill the player that is now the picture as a superseded one.
+/// XREF: `pin_playback::settle_the_published_relaunch`.
 #[test]
 fn the_swap_forgets_the_relaunch_that_put_the_picture_up() {
     let _room = the_room_to_itself();
@@ -7562,9 +7600,10 @@ fn the_swap_forgets_the_relaunch_that_put_the_picture_up() {
     pin_trace::clear_noted();
 }
 
-/// **The cover road is the run's own setting, read once, and the road that ships is `dc`.**
-/// `off` is the only other arm, and everything else — including nothing at all — is `dc`, because a
-/// value this build does not know must not silently turn the cover off (see `FreezeRoad`).
+/// Run's freeze road, read once from `RHP_FREEZE` (`pin_playback::FREEZE_ROAD`);
+/// `pin_playback::freeze_road_from` trims the value: only `off` -> `Off`; unset, `dc`, unknown and
+/// other case -> `Dc`.
+/// WHY: a value this build cannot read must not silently turn the cover off.
 #[test]
 fn the_freeze_road_is_the_runs_own_setting() {
     assert_eq!(freeze_road_from(None), FreezeRoad::Dc);
@@ -7574,12 +7613,10 @@ fn the_freeze_road_is_the_runs_own_setting() {
     assert_eq!(freeze_road_from(Some("anything else")), FreezeRoad::Dc);
 }
 
-/// **A player with no command channel is suspended where it stands, and the line says whether the
-/// frame it left survived** — the whole of what a take-up from an FFmpeg hover is bet on (see
-/// `pin_playback::freeze_the_outgoing_picture` and `pin_film_thumbnail::the_sources_picture_is_lit`).
-///
-/// The sample is what says whether the hold left a picture: `ok` is a window that still holds the frame
-/// the registration draws, and `black` is a window with nothing in it.
+/// FFmpeg's player has no command channel: a hold suspends its threads in place, and
+/// `pin_playback::freeze_the_outgoing_picture` traces `suspended threads N sample ok|black|none`.
+/// UNIT/sample (`pin_film_thumbnail::the_sources_picture_is_lit`): `ok` = window still holds the
+/// frame the registration draws; `black` = blank window; `none` = no source.
 #[test]
 fn a_player_with_no_command_channel_is_suspended_and_its_frame_sampled() {
     let _room = the_room_to_itself();
@@ -7623,8 +7660,8 @@ fn a_player_with_no_command_channel_is_suspended_and_its_frame_sampled() {
         "the registration goes on drawing the frame that is standing"
     );
 
-    // **A sample that comes back black is said out loud rather than read as a failed freeze**: the
-    // suspension happened, and what it left is a window with nothing in it for DWM to draw.
+    // GOTCHA: a black sample is reported, not treated as a failed freeze - the suspension happened,
+    // the window simply holds nothing for DWM to draw.
     pin_film_thumbnail::stand_the_drawn_probe_in(Some(false));
     pin_trace::clear_noted();
     assert!(freeze_the_outgoing_picture(pid));
@@ -7635,8 +7672,8 @@ fn a_player_with_no_command_channel_is_suspended_and_its_frame_sampled() {
         )]
     );
 
-    // **And the player is never left suspended**: the road that ends it forgets the suspension with it,
-    // so nothing this app froze outlives the end (see `terminate_player_pid`).
+    // The end road forgets the suspension too, so no frozen player outlives its end.
+    // XREF: `ffplay_window::terminate_player_pid` -> `forget_suspended_player`.
     retire_orphaned_player(pid);
     assert!(
         ffplay_window::suspended_players().is_empty(),
@@ -7652,12 +7689,10 @@ fn a_player_with_no_command_channel_is_suspended_and_its_frame_sampled() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **The cover is retained in the host, not painted once**: a resize in the middle of the gap re-crops
-/// the frame to the new client, and an erase fills nothing — the two ways a single paint would leave
-/// the pin black (see `pin_film_host::answer_the_paint_of_a_cover`).
-///
-/// The pixels are read out of a surface the paint was asked for, because the claim is about what the
-/// paint puts there and not about the bookkeeping around it.
+/// Retained host cover: a mid-gap resize re-crops the frame to the new client, and a host erase fills
+/// nothing while the cover stands - a single paint would leave the pin black on either.
+/// XREF: `pin_film_host::answer_the_paint_of_a_cover`, `pin_film_host::paint_the_cover`.
+/// Pixels are read from a surface the paint was asked for, not from bookkeeping.
 #[test]
 fn the_retained_cover_survives_a_resize_and_is_never_black() {
     let _room = the_room_to_itself();
@@ -7667,7 +7702,7 @@ fn the_retained_cover_survives_a_resize_and_is_never_black() {
     let mut client = RECT::default();
     let _ = unsafe { GetClientRect(host, &mut client) };
     let box_ = (client.right as u32, client.bottom as u32);
-    // The frame a `dc` capture puts in the host, as the paint that follows it finds it.
+    // Frame a `dc` capture puts in the host, as the following paint finds it.
     assert!(pin_film_host::put_the_cover_in(
         host,
         vec![0x80u8; box_.0 as usize * box_.1 as usize * 4],
@@ -7679,8 +7714,7 @@ fn the_retained_cover_survives_a_resize_and_is_never_black() {
         "the host holds the frame"
     );
 
-    // A resize in the middle of the gap: the pin is pulled wider, so the cover has to be cut to the
-    // new shape rather than stretched or dropped.
+    // Resize mid-gap: the cover must be re-cropped to the new client, not stretched or dropped.
     let erases = pin_film_host::host_erases();
     let wider = (((film.box_.2 - film.box_.0) as f64 * 1.5) as i32).max(1);
     unsafe {
@@ -7695,7 +7729,7 @@ fn the_retained_cover_survives_a_resize_and_is_never_black() {
         "the client the cover is painted into is a different shape now"
     );
 
-    // An erase fills nothing while the cover stands: that is the black it must never show.
+    // INVARIANT: host erase is a no-op while the cover stands (else black over the cover).
     let surface = a_surface_of(width as u32, height as u32, [0, 0, 0, 255]);
     unsafe { pin_film_host::paint_the_host_behind_the_film(host, surface.dc) };
     assert_eq!(
@@ -7704,7 +7738,6 @@ fn the_retained_cover_survives_a_resize_and_is_never_black() {
         "the host's erase does not run over a cover it owes the screen"
     );
 
-    // And the paint draws the retained frame, re-cropped to the client it is asked for.
     assert!(
         unsafe { pin_film_host::paint_the_cover(host, surface.dc) }.is_some(),
         "the cover paints into the resized client"
@@ -7736,13 +7769,12 @@ fn the_retained_cover_survives_a_resize_and_is_never_black() {
     drop(film);
 }
 
-/// **The road that ships takes the frame out of the source's own window, paints it as the pin's cover,
-/// and ends that player at once** — the whole of what `RHP_FREEZE=dc` is, and the one cover road there
-/// is (see `pin_film_thumbnail::stand_the_outgoing_picture_from_its_dc`).
-///
-/// The frame is read off the source's own client, which is the surface the readiness sample already
-/// reads lit through the very gap this cover is for, so the cover is painted at the release rather than
-/// decoded at the press.
+/// `RHP_FREEZE=dc` (`pin_playback::FreezeRoad::Dc`, default): BitBlt the frame off the source's own
+/// client DC, paint it as the host's cover, end the outgoing player at once.
+/// ORDER (`pin_film_thumbnail::stand_the_outgoing_picture_from_its_dc`): capture -> cover in host ->
+/// repaint without erase -> `DwmFlush` -> registration let go -> player ended.
+/// WHY the client DC: the source is layered at alpha 1/255, so the screen reads black; the readiness
+/// sample already reads the same client.
 #[test]
 fn the_dc_road_paints_the_sources_own_frame_and_ends_the_player_before_the_replacement() {
     let _room = the_room_to_itself();
@@ -7759,8 +7791,8 @@ fn the_dc_road_paints_the_sources_own_frame_and_ends_the_player_before_the_repla
     pin_film_thumbnail::forget_the_thumbnail();
     film.drawn_in_the_host(outgoing);
     let source = unsafe { a_window_of_the_players_own() };
-    // **A window off the desktop has no visible region to be written through**, so the source stands
-    // where it can be drawn in and is filled the way a player fills its own client.
+    // GOTCHA: a window off the desktop has no visible region to read back through `GetDC`, so the
+    // source is moved on-screen, shown, and filled the way a player fills its own client.
     unsafe {
         let _ = MoveWindow(source, 100, 100, 320, 240, true);
         let _ = ShowWindow(source, SW_SHOWNOACTIVATE);
@@ -7859,8 +7891,7 @@ fn the_dc_road_paints_the_sources_own_frame_and_ends_the_player_before_the_repla
         "nor is there a hold down a pipe"
     );
 
-    // The replacement draws, and the registration that takes the box over composes above the cover:
-    // the cover goes with it, and nothing has to erase anything.
+    // Replacement registration composes above the cover; the swap clears the cover with it, no erase.
     let second = unsafe { a_window_of_the_players_own() };
     unsafe { pin_film_thumbnail::adopt_the_source(second, replacement, host) };
     pin_film_thumbnail::hand_the_picture_over(host);
@@ -7890,10 +7921,10 @@ fn the_dc_road_paints_the_sources_own_frame_and_ends_the_player_before_the_repla
     pin_trace::clear_noted();
 }
 
-/// **A source with no picture in it paints nothing and leaves the old picture playing**: the dc road
-/// can lose a cover, but it cannot paint the black band it exists to prevent (see
-/// `pin_film_thumbnail::capture_the_sources_dc`). Nothing is painted, nothing unregistered and nothing
-/// ended, so that relaunch is `off` and the player before it goes on drawing until its replacement does.
+/// Dark-frame reject: `pin_film_thumbnail::capture_the_sources_dc` returns `None` below
+/// `THE_DC_STILL_MIN_LIT_SHARE`, so `stand_the_outgoing_picture_from_its_dc` returns false and the
+/// relaunch behaves as `Off` - nothing painted, unregistered or ended; the outgoing player keeps
+/// drawing until its replacement does, parked in `VIDEO_RETIREMENT` for the loop.
 #[test]
 fn a_source_with_no_lit_frame_paints_no_cover_and_leaves_the_old_picture_playing() {
     let _room = the_room_to_itself();
@@ -7995,8 +8026,8 @@ fn a_failed_handover_ends_the_player_it_suspended() {
     assert!(freeze_the_outgoing_picture(pid));
     assert_eq!(ffplay_window::suspended_players(), vec![pid]);
 
-    // The hover is held for a handover of a film mpv is meant to begin in the host, and no player of
-    // mpv's ever arrives: the wait ends the other way and the player it froze is ended with it.
+    // A handover whose hosted player never arrives fails in `pin_film_host::settle_pin_handover`; the
+    // frozen hover it recorded is retired, ending the suspended player with it.
     pin_film_host::hold_the_hover_for_the_handover(pid, 10.0);
     pin_film_host::arm_pin_handover();
     assert_eq!(
@@ -8022,8 +8053,11 @@ fn a_failed_handover_ends_the_player_it_suspended() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **`off` covers nothing, not even a player that would take a command**, and it is a stand-in for the
-/// run's own setting because `RHP_FREEZE` is one value for the whole process (see `freeze_road`).
+/// `pin_playback::FreezeRoad::Off` covers nothing, even for a command-capable player
+/// (`VideoRoute::Mpv`): no pause, no freeze line, no cover, registration never taken down for the
+/// wait.
+/// WHY the test override: `RHP_FREEZE` is process-wide; `pin_playback::stand_the_freeze_road_in`
+/// stands the road in per test.
 #[test]
 fn a_relaunch_on_the_off_road_freezes_nothing() {
     let _room = the_room_to_itself();
@@ -8084,16 +8118,15 @@ fn a_relaunch_on_the_off_road_freezes_nothing() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A posted key reaches a window wearing the source's own extended style.** The pause key the
-/// transport posts to an FFmpeg player (see `ffplay_window::video_key_pause_for`) is sent to the
-/// player's own window, and that window is the source — which wears `WS_EX_TRANSPARENT` and
-/// `WS_EX_NOACTIVATE` (see `player_ex_style_for`). Neither bit is about queued input: a key posted to
-/// a window is delivered to that window's queue whatever it is styled, and this is that measured rather
-/// than assumed. What a test cannot reach is the player's own reading of the key.
+/// GOTCHA: `WS_EX_TRANSPARENT` / `WS_EX_NOACTIVATE` do not block queued input - the pause key
+/// `ffplay_window::video_key_pause_for` posts to the player's own window still lands in its queue, in
+/// order. The window wears the source style `ffplay_window::player_ex_style_for` gives
+/// (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`).
+/// Out of a test's reach: the player's own reading of the key.
 #[test]
 fn a_posted_pause_key_reaches_a_window_wearing_the_sources_own_style() {
-    // A window of this process's own, and one the passes that look at this process's windows are
-    // answered with: it takes the suite's lock (see `PIN_TESTS_ONE_AT_A_TIME`).
+    // Window of this process's own (passes that enumerate this process's windows see it); destroyed
+    // below. The test holds the pin-test room (`the_room_to_itself` -> `pin_window::PIN_TESTS_ONE_AT_A_TIME`).
     let _room = the_room_to_itself();
     let window = unsafe {
         CreateWindowExW(
@@ -8130,8 +8163,8 @@ fn a_posted_pause_key_reaches_a_window_wearing_the_sources_own_style() {
 
     let mut seen = Vec::new();
     let mut message = MSG::default();
-    // SAFETY: the queue belongs to this thread and the two messages above are the only ones in this
-    // range, so the loop ends on them.
+    // SAFETY: the queue belongs to this thread; the `WM_KEYDOWN..=WM_KEYUP` filter admits only the two
+    // posted messages, so the loop ends.
     unsafe {
         while PeekMessageW(&mut message, window, WM_KEYDOWN, WM_KEYUP, PM_REMOVE).as_bool() {
             seen.push((message.message, message.lParam.0));
@@ -8145,14 +8178,12 @@ fn a_posted_pause_key_reaches_a_window_wearing_the_sources_own_style() {
     let _ = unsafe { DestroyWindow(window) };
 }
 
-/// **The picture that is standing is the one the tracker and the z-order follow, not the replacement
-/// that has made no window yet.** A relaunch records its new player and begins it; for the whole of the
-/// wait the player before it is still drawing — so the host is drawing, the fit and topmost re-assert
-/// keep working, and a seek is not the instant the pin is declared empty (see
-/// `pin_film_host::the_host_is_drawing` and `pin_film_thumbnail::the_standing_source_process`).
-///
-/// The `off` road is the one where that player stays on screen: `dc` ends it at once and stands on a
-/// cover of this app's own, which the host already owes the screen (see `FreezeRoad`).
+/// During a relaunch wait the standing source stays the picture: `pin_film_host::the_host_is_drawing`
+/// answers true for the outgoing player while the replacement has no window yet, so fit and topmost
+/// re-assert keep working and the pin is not declared empty at the seek.
+/// XREF: `pin_film_thumbnail::the_standing_source_process`.
+/// The `off` road keeps the outgoing player on screen; `dc` ends it at once and stands on a cover
+/// (`pin_playback::FreezeRoad`).
 #[test]
 fn the_standing_source_is_what_the_tracker_and_the_topmost_road_follow() {
     let _room = the_room_to_itself();
@@ -8166,7 +8197,7 @@ fn the_standing_source_is_what_the_tracker_and_the_topmost_road_follow() {
     let pid = unsafe { GetCurrentProcessId() };
     film.drawn_in_the_host(pid);
 
-    // The pin's own player, adopted and registered: the picture the host has.
+    // Pin's own player adopted and registered: the host's picture.
     let first = unsafe { a_source_of_the_host(host) };
     pin_film_thumbnail::the_band_was_placed(host);
     pin_trace::clear_noted();
@@ -8182,12 +8213,11 @@ fn the_standing_source_is_what_the_tracker_and_the_topmost_road_follow() {
         pin_trace::noted_lines()
     );
 
-    // A seek's relaunch: another player is recorded and begun, and it has made no window at all.
+    // Seek relaunch: replacement recorded and begun, no window yet.
     pin_trace::clear_noted();
     pin_film_thumbnail::clear_the_unregistrations();
     let hides = pin_film_host::host_hides_asked();
-    // **The road the outgoing player stays on screen under**: `dc` ends it and stands on a cover, which
-    // is a different question from the one this test asks (see `FreezeRoad`).
+    // Stood in `Off` so the outgoing player stays on screen; `dc` would end it and stand on a cover.
     stand_the_freeze_road_in(Some(FreezeRoad::Off));
     restart_pinned_player(&path, film.box_, 90.0, false, RestartReason::Seek);
     stand_the_freeze_road_in(None);
@@ -8243,23 +8273,20 @@ fn the_standing_source_is_what_the_tracker_and_the_topmost_road_follow() {
     pin_trace::clear_noted();
 }
 
-/// **A registration whose source window has gone is not a picture, and the host says so.** The
-/// registration outlives the window it draws: a player ended under it leaves the record naming a
-/// window that is gone, and the Shell composes nothing into the host for it. A host answering "a
-/// film is drawing" there is a pin's band painted as a claim on the pixel with nothing behind it —
-/// the desk showing through the whole card where the film was, for the ticks between one film's
-/// source going and the next one's registration standing (see `pin_film_host::the_host_is_drawing`
-/// and `paint::hosted_needs_cover`, which fills the band black rather than as a hole).
-///
-/// The record is the same one whichever engine is drawing: a film of mpv's and one of FFmpeg's
-/// player are both adopted as the host's source, and the registration names the source's window in
-/// either case. Both engines' stands are run, because the rare mpv flash is the same hole.
+/// A registration outlives the window it draws: an ended player leaves the record naming a dead
+/// window, the Shell composes nothing for it, and `pin_film_host::the_host_is_drawing` must answer
+/// false (`pin_film_thumbnail::the_standing_source_process` requires `IsWindow(registered)`).
+/// Otherwise the band is painted as the alpha-1 claim with nothing behind it and the desktop shows
+/// through the card; `pin_film_host::the_band_is_a_standing_host` then makes
+/// `src/ui/preview_window/paint.rs::render_pinned_preview_at` fill it with `fill_band_opaque`.
+/// INVARIANT: same answer for either engine - mpv's film and FFmpeg's player are both adopted as the
+/// host's source and named by the registration; both stands are run because the rare mpv flash is
+/// the same hole.
 #[test]
 fn a_registration_whose_source_has_gone_is_not_a_host_drawing() {
     let _room = the_room_to_itself();
 
-    // One engine's stand at a time, because each stands the pin's host and the pin's globals over
-    // again.
+    // One engine's stand at a time: each re-stands the pin's host and globals.
     let on_one_engine = |film: StandingFilm, engine: &str| {
         let (_host, _source) = unsafe { a_pin_showing_a_registered_film(&film) };
         let source =
@@ -8269,8 +8296,8 @@ fn a_registration_whose_source_has_gone_is_not_a_host_drawing() {
             "the host has a picture while its source is a window ({engine})"
         );
 
-        // The player is ended under the registration, which is what a step's outgoing film does
-        // once its replacement is the newer one the host records.
+        // End the player under the standing registration (as a step's outgoing film is ended once a
+        // newer replacement is recorded): the record keeps naming the dead window.
         unsafe { put_away_a_window_of_the_suite(source) };
 
         assert!(
@@ -8286,9 +8313,9 @@ fn a_registration_whose_source_has_gone_is_not_a_host_drawing() {
     on_one_engine(ffplay_standing_film(), "FFmpeg's player");
 }
 
-/// **`pic none` is nothing read, not a mismatch, and a picture that really disagrees stays loud.** A
-/// seek whose frame drawn by FFmpeg's player is written as one line, and the line a run is convicted by
-/// — `pic!=asked` — is only written where a picture was actually read (see `note_the_seek_picture`).
+/// `pin_film_thumbnail::note_the_seek_picture` contract: `pic none` (player answers nothing, e.g.
+/// FFmpeg's player) is not a mismatch; `pic!=asked` is written only when a picture was actually read.
+/// One `seek picture` line per seek.
 #[test]
 fn a_seeks_picture_line_calls_nothing_a_mismatch_that_was_never_read() {
     let _room = the_room_to_itself();
@@ -8304,8 +8331,8 @@ fn a_seeks_picture_line_calls_nothing_a_mismatch_that_was_never_read() {
     pin_film_thumbnail::clear_the_unregistrations();
     pin_trace::clear_noted();
 
-    // A seek's relaunch, and the swap onto the window that drew: FFmpeg's player answers nothing, so
-    // the picture of the frame cannot be read — and that is not the loud line.
+    // Seek relaunch + swap onto the drawn window: FFmpeg's player answers nothing -> `pic none`, no
+    // mismatch.
     restart_pinned_player(&path, film.box_, 90.0, false, RestartReason::Seek);
     let replacement = VIDEO_PID.load(Ordering::SeqCst);
     let second = unsafe { a_window_of_the_players_own() };
@@ -8334,8 +8361,8 @@ fn a_seeks_picture_line_calls_nothing_a_mismatch_that_was_never_read() {
         seek_lines[0]
     );
 
-    // A player that does answer, and answers with another size, is the loud line — asked of the player
-    // whose window is the one standing, which after the swap is the replacement.
+    // A player that answers with another size writes `pic!=asked`; `note_the_seek_picture` reads the
+    // standing source, which after the swap is the replacement.
     pin_trace::clear_noted();
     mpv_ipc::remember_pipe(replacement, "the-standing-pipe", false);
     mpv_ipc::answer_a_read(
@@ -8368,16 +8395,15 @@ fn a_seeks_picture_line_calls_nothing_a_mismatch_that_was_never_read() {
     unsafe { put_away_a_window_of_the_suite(first) };
 }
 
-/// The pin's own band as one paint left it: every pixel of it, and the row of the window it begins
-/// at — the rows between the caption's strip and the transport's, which is where the film shows
-/// through (see `pinned_band_rows`).
-///
-/// The arc a pin waiting on a file draws is taken down before the paint: it is drawn *over* the
-/// band, and what these tests read is the band's own fill rather than a spinner standing in it.
+/// Pin's band as one paint left it: `(pixels, top_row, rows)` from `pin_model::pinned_media_band_rows`
+/// (rows between the caption and transport strips where the film shows through; `top`/`rows` in
+/// window client px).
+/// The loading arc is cleared first (`pin_arc_set(None)`): it paints over the band and these tests
+/// read the band's own fill, not a spinner.
 fn the_band_one_paint_left(film: &StandingFilm) -> (Vec<[u8; 4]>, usize, usize) {
     pin_arc_set(None);
-    // The paint's own surface, read out of a window of the test's own rather than the pin's: what
-    // is asserted is the pixels the paint composed, not the window they were blitted to.
+    // Bare handle `HWND(0x1000)` keys the paint's layered surface (`ensure_layered_surface`); assertions
+    // read the composed pixels, not the pin window they would be blitted to.
     let hwnd = HWND(0x1000 as *mut _);
     unsafe { render_pinned_preview_at(hwnd, film.box_.0, film.box_.1) };
 
@@ -8411,10 +8437,10 @@ fn the_band_one_paint_left(film: &StandingFilm) -> (Vec<[u8; 4]>, usize, usize) 
     (band, top, rows)
 }
 
-/// **A host with nothing drawing in it still owes the pin's band the black it was filled with**, and
-/// that invariant is why the cover needed a condition rather than the fill being dropped: with no
-/// cover standing and no player drawing, the band is opaque rather than a hole to the desktop (see
-/// `fill_band_opaque`).
+/// INVARIANT: with a film host standing and no cover and no hosted player drawing, the pin's band is
+/// opaque black `[0, 0, 0, 255]` (`src/ui/preview_window/media_data.rs::fill_band_opaque`), not a hole
+/// to the desktop; the paint picks it over the alpha-1 claim via
+/// `pin_film_host::the_band_is_a_standing_host`.
 #[test]
 fn a_host_with_no_picture_owes_the_pins_band_black() {
     let _room = the_room_to_itself();
@@ -8445,15 +8471,15 @@ fn a_host_with_no_picture_owes_the_pins_band_black() {
     );
 }
 
-/// **A cover this app painted is the picture the host is standing, so the pin's band over it is a
-/// hole** (see `pin_film_host::the_cover_stands`). This is the whole of the bug the trace measured:
-/// the pin's next repaint — ~70 ms after the seek — filled that band black over the host's frame and
-/// the cover was off the screen for the rest of the gap.
+/// A standing cover (`pin_film_host::the_cover_stands`) is the host's picture, so the pin's band is
+/// the alpha-1 claim `[1, 1, 1, 1]` and the host's cover shows through it.
+/// WHY: measured bug - the pin's next repaint ~70 ms after the seek filled the band black over the
+/// host's frame for the rest of the gap.
 #[test]
 fn a_cover_standing_leaves_the_pins_band_to_the_host() {
     let _room = the_room_to_itself();
-    // FFmpeg's player is the road a relaunch's cover is painted on (see
-    // `pin_film_thumbnail::stand_the_outgoing_picture_from_its_dc`).
+    // FFmpeg's player is the road a relaunch's cover is painted on
+    // (`pin_film_thumbnail::stand_the_outgoing_picture_from_its_dc`).
     let film = ffplay_standing_film();
     with_pin(|pin| pin.transport_bar = true);
     unsafe { show_pinned_window(film.pin_hwnd) };
@@ -8467,9 +8493,8 @@ fn a_cover_standing_leaves_the_pins_band_to_the_host() {
         pin_film_host::put_the_cover_in(host, vec![60u8; 8 * 8 * 4], 8, 8),
         "the host takes the still it was decoded for"
     );
-    // **A cover is a picture the desktop is showing, so the host stands on the screen with it**: a
-    // host that is down composes nothing, and this app's black is what the band over it carries (see
-    // `pin_film_host::the_band_is_a_standing_host`).
+    // GOTCHA: a hidden host composes nothing - show it so the cover is on screen, else the band falls
+    // back to opaque black (`pin_film_host::the_band_is_a_standing_host`).
     let _ = unsafe { ShowWindow(host, SW_SHOWNOACTIVATE) };
 
     let (band, top, rows) = the_band_one_paint_left(&film);
@@ -8488,9 +8513,9 @@ fn a_cover_standing_leaves_the_pins_band_to_the_host() {
     pin_film_host::put_the_cover_away();
 }
 
-/// **The pin repainting in the middle of a relaunch's wait neither takes the cover down nor erases
-/// the host**: what a repaint of the pin's band writes is a hole, and nothing of the host's own erase
-/// runs while it holds a cover (see `pin_film_host::paint_the_host_behind_the_film`).
+/// Repaint under a cover: the pin's band repaint writes only the alpha-1 hole and never takes the cover
+/// down; the host's erase is a no-op while the cover stands
+/// (`pin_film_host::paint_the_host_behind_the_film`).
 #[test]
 fn a_pin_repainting_under_a_cover_leaves_the_host_alone() {
     let _room = the_room_to_itself();
@@ -8504,7 +8529,7 @@ fn a_pin_repainting_under_a_cover_leaves_the_host_alone() {
     );
     let erases = pin_film_host::host_erases();
 
-    // The pin's own repaints: the tick's, a settle's and a resize's all reach this one painter.
+    // Three repaints through the one painter the tick, settle and resize all reach.
     for _ in 0..3 {
         unsafe { render_pinned_preview_at(film.pin_hwnd, film.box_.0, film.box_.1) };
     }
@@ -8519,8 +8544,8 @@ fn a_pin_repainting_under_a_cover_leaves_the_host_alone() {
         "and nothing erases the host it is standing in"
     );
 
-    // The host's own paint is the cover rather than its black, re-cropped to the client it is asked
-    // for (see `pin_film_host::answer_the_paint_of_a_cover`).
+    // Host paint draws the cover re-cropped to the client, not its black
+    // (`pin_film_host::answer_the_paint_of_a_cover`).
     let mut client = RECT::default();
     let _ = unsafe { GetClientRect(host, &mut client) };
     let (width, height) = (client.right as u32, client.bottom as u32);
@@ -8550,9 +8575,9 @@ fn a_pin_repainting_under_a_cover_leaves_the_host_alone() {
     pin_film_host::put_the_cover_away();
 }
 
-/// **The engine makes no difference to the band**, because the condition is about the host and the
-/// cover and neither belongs to mpv: mpv's road answers exactly as it did before a cover was ever
-/// considered — opaque with no cover standing, and the cover's own pixels with one.
+/// Band road is engine-independent: `pin_film_host::the_band_is_a_standing_host` and
+/// `the_cover_stands` are about the host, not mpv. mpv's road stays opaque black with no cover,
+/// alpha-1 hole with one.
 #[test]
 fn an_mpv_film_takes_the_bands_answers_as_they_were() {
     let _room = the_room_to_itself();
@@ -8575,8 +8600,7 @@ fn an_mpv_film_takes_the_bands_answers_as_they_were() {
         pin_film_host::put_the_cover_in(host, vec![60u8; 8 * 8 * 4], 8, 8),
         "the host takes a cover of this app's"
     );
-    // The cover is a picture on the screen only with the host that carries it up (see
-    // `pin_film_host::the_band_is_a_standing_host`).
+    // Cover is on screen only with its host shown (`pin_film_host::the_band_is_a_standing_host`).
     let _ = unsafe { ShowWindow(host, SW_SHOWNOACTIVATE) };
     let (band, ..) = the_band_one_paint_left(&film);
     assert!(
@@ -8587,11 +8611,11 @@ fn an_mpv_film_takes_the_bands_answers_as_they_were() {
     pin_film_host::put_the_cover_away();
 }
 
-/// Whether `above` stands over `below` in the desktop's z-order right now: an ask of Windows rather
-/// than a reading of what this app meant to ask for (see `pin_bubble_space`).
+/// Whether `above` is over `below` in the live z-order: walks `GetWindow(GW_HWNDPREV)` from `below`
+/// toward the top - asks Windows, not the app's intended placement.
 ///
-/// Safety: both handles are windows of this test's or of this app's own, and the question is a
-/// measurement of them rather than a change.
+/// # Safety
+/// Both handles are windows of this test's or of this app's own; the walk only reads z-order.
 unsafe fn stands_over(above: HWND, below: HWND) -> bool {
     let mut walk = unsafe { GetWindow(below, GW_HWNDPREV) };
     while let Ok(window) = walk {
@@ -8606,18 +8630,13 @@ unsafe fn stands_over(above: HWND, below: HWND) -> bool {
     false
 }
 
-/// **The pin's window — and the chrome that is its children — stands over the film's host at every
-/// moment of a step**, and a step changes no box's answer.
-///
-/// A strip is only seen where the pin's window is above the host, because that is the window the
-/// picture is drawn in and the strips are the pin's own children (see `pin_chrome_strips`). What
-/// keeps them above is ownership: the host owns the pin's window, and Windows keeps an owned window
-/// over its owner — so the showing, re-placing and re-banding a step does to the host must leave that
-/// order alone (see `own_the_pin_window`, `place_the_pin_in_the_band` and `show_pinned_window`).
-///
-/// Both shapes of step are asked, because the box is not what that order rests on: a walk's step lays
-/// the incoming film out in a box of its own, and a maximized window's step is one whose box does not
-/// change at all.
+/// INVARIANT: the pin's window (and its child chrome strips, `pin_chrome_strips`) stands over the
+/// film's host at every moment of a step; the host never stands over the pin.
+/// WHY: strips are visible only where the pin window is above the host; Windows keeps an owned window
+/// over its owner, and the host owns the pin window (`pin_film_host::own_the_pin_window`). The
+/// showing, re-placing and re-banding a step does (`pin_film_host::place_the_pin_in_the_band`,
+/// `pin_lifecycle::show_pinned_window`) must leave that order alone.
+/// Both step shapes asked: walk (box of its own) and maximized (box unchanged).
 #[test]
 fn a_step_leaves_the_pin_standing_over_the_films_host() {
     let _room = the_room_to_itself();
@@ -8651,9 +8670,8 @@ fn a_step_leaves_the_pin_standing_over_the_films_host() {
 
     the_pair("the pin standing over its film");
 
-    // A walk's step, and the whole of its wait: the outgoing player is kept as the picture while the
-    // incoming one opens its file, the band is held for it, and the source it makes takes the picture
-    // over.
+    // Walk step and its wait: `a_step_onto_the_next_film` returns `PinSwap::Holding`; the outgoing
+    // player stays the picture until the incoming source takes over.
     assert!(
         matches!(a_step_onto_the_next_film(&film), PinSwap::Holding(_)),
         "the step begins a player for the next film and holds the pin for its picture"
@@ -8671,8 +8689,8 @@ fn a_step_leaves_the_pin_standing_over_the_films_host() {
     unsafe { show_pinned_window(film.pin_hwnd) };
     the_pair("the step's own show");
 
-    // And a step whose box does not change: a maximized pin fits every file to the room the window
-    // already fills, so the film it steps onto is laid out in the box it stands in.
+    // Maximized-pin step: box unchanged (`standing`), so the next film is laid out in the box it
+    // already stands in.
     let standing = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.content))
         .expect("a pin up");
@@ -8693,14 +8711,10 @@ fn a_step_leaves_the_pin_standing_over_the_films_host() {
     mpv_ipc::clear_reads();
     unsafe { put_away_a_window_of_the_suite(source) };
 }
-/// **A step's wait for its player's first frame does not take the hand's chrome down**: while the
-/// incoming player has a window under the host and no frame of it proved yet, the strip the hand is
-/// resting on stands over it (see `refresh_pin_chrome`).
-///
-/// The chrome that comes and goes with the picture is the arrival window's — a pin put up over a film
-/// that is not drawing yet — and a step is not an arrival: the hand was on the caption of the film
-/// just left and is on the caption of the film that replaced it, and what stands behind that caption
-/// is the picture the incoming player has begun rather than nothing at all.
+/// Step wait contract: while the incoming player's window is the host's source and its first frame is
+/// not proved yet, `pin_chrome_layout::refresh_pin_chrome` keeps the caption the hand rests on up.
+/// WHY: chrome hides only on an arrival (a pin over a film not drawing yet); a step is not an arrival -
+/// the hand stayed on the caption and a picture stands behind it.
 #[test]
 fn a_steps_wait_for_its_first_frame_leaves_the_hands_chrome_up() {
     let _room = the_room_to_itself();
@@ -8710,8 +8724,8 @@ fn a_steps_wait_for_its_first_frame_leaves_the_hands_chrome_up() {
     let _parked = AStepParkedTheOldPlayer::take();
     let caption = pin_chrome_strips::caption_strip().expect("the caption's strip of its own");
     let shows = |strip| unsafe { GetWindowLongPtrW(strip, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
-    // The window under the pointer is stood in, because a test's pin stands off the desktop and no
-    // hand is over it (see `pin_chrome_occluded`).
+    // Stood-in window under the pointer (`stand_window_at_point_in`): a test pin stands off the
+    // desktop and no hand is over it (`pin_chrome_layout::pin_chrome_occluded`).
     stand_window_at_point_in(Some(film.pin_hwnd.0 as isize));
     let hand_on_the_caption = || {
         let (left, top, ..) = pin_state()
@@ -8727,8 +8741,7 @@ fn a_steps_wait_for_its_first_frame_leaves_the_hands_chrome_up() {
         })
     };
 
-    // The film the pin is showing has proved its frame, and the hand is on the caption: the strip is
-    // the chrome the pointer asked for.
+    // Shown film has proved its frame; hand on the caption -> its strip is up.
     the_hosted_player_has_the_frame(VIDEO_PID.load(Ordering::SeqCst), "0.000000");
     assert_eq!(
         hand_on_the_caption(),
@@ -8738,8 +8751,8 @@ fn a_steps_wait_for_its_first_frame_leaves_the_hands_chrome_up() {
     unsafe { pin_chrome_strips::sync_the_chrome_strips() };
     assert!(shows(caption), "and the strip carrying it is on the screen");
 
-    // The step: the incoming player's own window is adopted as the source the host draws, and the
-    // frame it stands on is a wait of two properties away.
+    // Step: incoming player's window adopted as the host's source; its frame is still unproved
+    // (`the_hosted_player_is_drawing` true, `the_hosted_frame_is_up` false).
     assert!(
         matches!(a_step_onto_the_next_film(&film), PinSwap::Holding(_)),
         "the step begins a player for the next film and holds the pin for its picture"
@@ -8761,8 +8774,7 @@ fn a_steps_wait_for_its_first_frame_leaves_the_hands_chrome_up() {
         "and its frame is the wait this is about"
     );
 
-    // The tick under the hand: the pointer is where it was and the chrome is what it asked for, so
-    // the strip stays up over the picture that is still arriving.
+    // Tick under the stationary hand: strip stays up over the still-arriving picture.
     hand_on_the_caption();
     unsafe { pin_chrome_strips::sync_the_chrome_strips() };
     assert!(
@@ -8783,16 +8795,14 @@ fn a_steps_wait_for_its_first_frame_leaves_the_hands_chrome_up() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **The window a step's own player makes for itself is not a window standing over the pin**, even
-/// though the desktop answers it under the hand: a player begun for the pin is born at the band and
-/// shows itself there before the host has it (see `pin_film_thumbnail::the_source_launch_origin`),
-/// so the hand resting on the caption is over a window of the film the pin is showing rather than
-/// over somebody else's program — and the strip it is on stays up through that gap (see
-/// `pin_chrome_occluded`).
-///
-/// The other half is the rule itself: a window of another process under the same hand is still a
-/// window over the pin, and still hides the strip (see
-/// `a_pointer_over_a_window_covering_the_pin_shows_no_chrome`).
+/// A step's own player window under the hand counts as the pin's own, so the strip stays up:
+/// `pin_chrome_layout::a_window_of_the_pins_own` accepts any window of this app's process, a recorded
+/// player (`engine_processes::holds_a_player`) or the host's player (`pin_film_host::hosted_player_pid`).
+/// GOTCHA: a launched source is parked off-screen (`pin_film_thumbnail::the_source_launch_origin` ->
+/// `OFF_THE_SCREEN`) and placed once by `adopt_the_source`; the test stands a player window of its own
+/// process under the hand to represent the gap before the host has it.
+/// The other half is the rule: another process's window under the hand still hides the strip
+/// (`a_pointer_over_a_window_covering_the_pin_shows_no_chrome`, `pin_chrome_layout::pin_chrome_occluded`).
 #[test]
 fn a_steps_own_player_window_under_the_hand_is_not_a_window_over_the_pin() {
     let _room = the_room_to_itself();
@@ -8802,8 +8812,8 @@ fn a_steps_own_player_window_under_the_hand_is_not_a_window_over_the_pin() {
     let _parked = AStepParkedTheOldPlayer::take();
     let caption = pin_chrome_strips::caption_strip().expect("the caption's strip of its own");
     let shows = |strip| unsafe { GetWindowLongPtrW(strip, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
-    // The hand rests at the head of the caption, and the window under it is stood in: a test's pin
-    // stands off the desktop and no hand is over it (see `pin_chrome_occluded`).
+    // Hand rests at the head of the caption; window under it stood in: a test pin stands off the
+    // desktop and no hand is over it (`pin_chrome_layout::pin_chrome_occluded`).
     let the_hand_asks = || {
         let (left, top, ..) = pin_state()
             .and_then(|pinned| pinned.pin().map(|pin| pin.window_box()))
@@ -8819,7 +8829,7 @@ fn a_steps_own_player_window_under_the_hand_is_not_a_window_over_the_pin() {
         unsafe { pin_chrome_strips::sync_the_chrome_strips() };
     };
 
-    // The film the pin is showing has its frame, and the hand's caption is up over it.
+    // Shown film has its frame; hand's caption is up.
     the_hosted_player_has_the_frame(VIDEO_PID.load(Ordering::SeqCst), "0.000000");
     stand_window_at_point_in(Some(film.pin_hwnd.0 as isize));
     the_hand_asks();
@@ -8828,10 +8838,9 @@ fn a_steps_own_player_window_under_the_hand_is_not_a_window_over_the_pin() {
         "the caption the hand is resting on is the chrome the pin is showing"
     );
 
-    // The step, and the gap it leaves: the player it began has a window of its own at the band and
-    // is not the host's source yet, so the pin has no picture of it and nothing of it is proved.
-    // The player a test makes a window for is this process, which is the pid every stand in this
-    // file records (see `StandingFilm`).
+    // Step and the gap: the begun player is recorded (`pin_film_host::note_hosted_player`) and has a
+    // window of its own, but is not the host's source yet. The test's window is this process's, the
+    // pid every stand in this file records (`StandingFilm`).
     assert!(
         matches!(a_step_onto_the_next_film(&film), PinSwap::Holding(_)),
         "the step begins a player for the next film and holds the pin for its picture"
@@ -8845,8 +8854,8 @@ fn a_steps_own_player_window_under_the_hand_is_not_a_window_over_the_pin() {
         "the incoming player's window is not the picture the host is drawing yet"
     );
     let the_players_window = unsafe { a_players_own_window() };
-    // **The desktop answers the player's own window under the hand**, which is what stands at the
-    // band until the host has it: the pin's window is not what is under the pointer there.
+    // Desktop answers the player's own window under the hand: not the pin's window, not another
+    // process.
     stand_window_at_point_in(Some(the_players_window.0 as isize));
 
     the_hand_asks();
@@ -8864,7 +8873,7 @@ fn a_steps_own_player_window_under_the_hand_is_not_a_window_over_the_pin() {
         "which is what holds the player's raise off through the gap (see `player_order`)"
     );
 
-    // And a window of somebody else's under the same hand is still a window over the pin.
+    // Another process's window under the same hand is still over the pin.
     stand_window_at_point_in(Some(0x2000));
     the_hand_asks();
     assert!(
@@ -8881,17 +8890,12 @@ fn a_steps_own_player_window_under_the_hand_is_not_a_window_over_the_pin() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A window of a player this app began for a film is the pin's own at every tick of a step's
-/// handover**, whichever player the host happens to name at that tick: the strip a hand is resting
-/// on stays up while the host still names the outgoing player, while it names the incoming one, and
-/// while it names nobody at all (see `pin_chrome_occluded`).
-///
-/// The three are the three answers the desktop can give between a step's click and its player's
-/// first frame — the outgoing player is kept on screen until its replacement draws, so the window
-/// under the hand is whichever of the two happens to be in front, and for as long as a relaunch
-/// records its player before that player has a window the host names one that is not under the hand
-/// at all. A rule keyed on the one pid the host happens to hold answers two of those as somebody
-/// else's window, which is the intermittent strip that is being removed here.
+/// A player window this app began counts as the pin's own at every tick of a step's handover,
+/// whichever player `pin_film_host::note_hosted_player` names: outgoing player, incoming player, or
+/// nobody (0). Keeps the hand's strip up through the gap (`pin_chrome_layout::pin_chrome_occluded` ->
+/// `a_window_of_the_pins_own` -> `engine_processes::holds_a_player`).
+/// WHY: the host's one pid is not the window under the hand while two players overlap or the
+/// replacement has no window yet; keying on that one pid flickered the strip.
 #[test]
 fn the_window_a_step_puts_under_the_hand_is_the_films_own_at_every_tick_of_its_handover() {
     let _room = the_room_to_itself();
@@ -8901,8 +8905,8 @@ fn the_window_a_step_puts_under_the_hand_is_the_films_own_at_every_tick_of_its_h
     let _parked = AStepParkedTheOldPlayer::take();
     let caption = pin_chrome_strips::caption_strip().expect("the caption's strip of its own");
     let shows = |strip| unsafe { GetWindowLongPtrW(strip, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
-    // The hand rests at the head of the caption, and the window under it is stood in: a test's pin
-    // stands off the desktop and no hand is over it (see `pin_chrome_occluded`).
+    // Hand rests at the head of the caption; window under it stood in: a test pin stands off the
+    // desktop and no hand is over it (`pin_chrome_layout::pin_chrome_occluded`).
     let the_hand_asks = || {
         let (left, top, ..) = pin_state()
             .and_then(|pinned| pinned.pin().map(|pin| pin.window_box()))
@@ -8918,7 +8922,7 @@ fn the_window_a_step_puts_under_the_hand_is_the_films_own_at_every_tick_of_its_h
         unsafe { pin_chrome_strips::sync_the_chrome_strips() };
     };
 
-    // The film the pin is showing has its frame, and the hand's caption is up over it.
+    // Shown film has its frame; hand's caption is up.
     the_hosted_player_has_the_frame(VIDEO_PID.load(Ordering::SeqCst), "0.000000");
     stand_window_at_point_in(Some(film.pin_hwnd.0 as isize));
     the_hand_asks();
@@ -8927,9 +8931,8 @@ fn the_window_a_step_puts_under_the_hand_is_the_films_own_at_every_tick_of_its_h
         "the caption the hand is resting on is the chrome the pin is showing"
     );
 
-    // The step: a player begun for the pin, recorded the way every launch records one, and the
-    // window under the hand is its window — this process's, which is the player every stand in this
-    // file is (see `StandingFilm`).
+    // Step: the begun player is recorded the way every launch records one
+    // (`engine_processes::record_player`); the window under the hand is this process's.
     assert!(
         matches!(a_step_onto_the_next_film(&film), PinSwap::Holding(_)),
         "the step begins a player for the next film and holds the pin for its picture"
@@ -8941,9 +8944,7 @@ fn the_window_a_step_puts_under_the_hand_is_the_films_own_at_every_tick_of_its_h
     let the_players_window = unsafe { a_players_own_window() };
     stand_window_at_point_in(Some(the_players_window.0 as isize));
 
-    // **The handful of ticks the step's own player takes to draw, in the three shapes they come
-    // in**: the host naming the player that was on screen before the step, the one it began, and
-    // nobody at all.
+    // Three ticks the host can name: outgoing player, incoming player, nobody (0).
     for (host_names, timing) in [
         (
             11111,
@@ -8973,7 +8974,7 @@ fn the_window_a_step_puts_under_the_hand_is_the_films_own_at_every_tick_of_its_h
         );
     }
 
-    // And a window of somebody else's under the same hand is still a window over the pin.
+    // Another process's window under the same hand is still over the pin.
     stand_window_at_point_in(Some(0x2000));
     the_hand_asks();
     assert!(
@@ -8991,30 +8992,23 @@ fn the_window_a_step_puts_under_the_hand_is_the_films_own_at_every_tick_of_its_h
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A window of this app's own process is the pin, not a window standing over it.** With `Pin Mode →
-/// Always On Top` off a pin on the screen wears the taskbar stand-in, which is a window of this app's
-/// own standing wherever the Shell has put it — over the pin's caption, wherever the pin was dragged
-/// to — and the hand resting on a strip there is over a window of ours rather than over a program of
-/// somebody else's (see `pin_chrome_occluded`).
-///
-/// The rule is asked of the process a window belongs to, so it is one answer for both engines: a film
-/// of mpv's and one of FFmpeg's player are hosted the same way and the window over the hand in this
-/// test is neither of them. Each engine's stand is run anyway, because what the rule is asked about
-/// on a real screen — a stand-in, a bubble, the pin's own window — is the same window of ours
-/// whichever player the pin is showing.
+/// A window of this app's own process counts as the pin, not as somebody else's: with `Pin Mode ->
+/// Always On Top` off the pin wears the taskbar stand-in over its caption, a window of this process
+/// (`pin_chrome_layout::pin_chrome_occluded` -> `pin_lifecycle::pid_is_the_previews`).
+/// CONTRACT: engine-independent - both mpv's and FFmpeg's film stands are run; the window over the
+/// hand here is this process's (`a_hover_window_of_the_tests_own`), not a player's.
 #[test]
 fn a_window_of_this_apps_own_under_the_hand_is_not_a_window_over_the_pin() {
     let _room = the_room_to_itself();
-    // A window of this app's own process, of the kind the pin wears with Always On Top off: what the
-    // Shell lists and stands over the caption is the taskbar stand-in, and any window of ours stands
-    // for it here (see `pin_taskbar`).
+    // Window of this app's process standing in for the taskbar stand-in worn with Always On Top off
+    // (`pin_taskbar`).
     let ours = unsafe { a_hover_window_of_the_tests_own() };
-    // The record of the players this app began is not this test's to inherit: a record naming this
-    // process would make our own window a player's window, which is the rule that is being extended.
+    // Forget this process in the player record first: otherwise the window would pass as a player's
+    // window instead of testing the app-window rule.
     engine_processes::forget(unsafe { GetCurrentProcessId() });
     let shows = |strip| unsafe { GetWindowLongPtrW(strip, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
-    // The hand rests at the head of the caption, and the window under it is stood in: a test's pin
-    // stands off the desktop and no hand is over it (see `pin_chrome_occluded`).
+    // Hand rests at the head of the caption; window under it stood in: a test pin stands off the
+    // desktop and no hand is over it (`pin_chrome_layout::pin_chrome_occluded`).
     let the_hand_asks = || {
         let (left, top, ..) = pin_state()
             .and_then(|pinned| pinned.pin().map(|pin| pin.window_box()))
@@ -9030,18 +9024,15 @@ fn a_window_of_this_apps_own_under_the_hand_is_not_a_window_over_the_pin() {
         unsafe { pin_chrome_strips::sync_the_chrome_strips() };
     };
 
-    // One engine's stand at a time, because each stands the pin's host and the pin's globals over
-    // again.
+    // One engine's stand at a time: each re-stands the pin's host and globals.
     let on_one_engine = |film: StandingFilm, engine: &str| {
         with_pin(|pin| pin.transport_bar = true);
         unsafe { show_pinned_window(film.pin_hwnd) };
-        // The film the pin is showing is drawn by a player that is not this process, which is what
-        // every player of a real pin is.
+        // Film is drawn by a player pid that is not this process (as a real pin's player is).
         film.drawn_in_the_host(0x7FFF_FFF9);
         let caption = pin_chrome_strips::caption_strip().expect("the caption's strip of its own");
 
-        // A window of this app's own under the hand is the pin: the strip the hand is resting on
-        // stays up, over the window of ours that the Shell has put there.
+        // App-owned window under the hand: the strip the hand rests on stays up.
         stand_window_at_point_in(Some(ours.0 as isize));
         the_hand_asks();
         assert_eq!(
@@ -9059,7 +9050,7 @@ fn a_window_of_this_apps_own_under_the_hand_is_not_a_window_over_the_pin() {
             "which is what holds the player's raise off (see `player_order`) ({engine})"
         );
 
-        // And a window of somebody else's under the same hand is still a window over the pin.
+        // Another process's window under the same hand still hides the strip.
         stand_window_at_point_in(Some(0x2000));
         the_hand_asks();
         assert!(
@@ -9080,9 +9071,10 @@ fn a_window_of_this_apps_own_under_the_hand_is_not_a_window_over_the_pin() {
     mpv_ipc::clear_noted();
 }
 
-/// The strips go down with a step only for the kind change or the arrival a step is not (see
-/// `take_up_pinned_window`): the hand that stepped is still on the caption or the bar it stepped
-/// from, and what stands under it is the film that replaced the one it was watching.
+/// `pin_install::take_up_pinned_window_with_facts` carries the current chrome across a take-up when the
+/// new kind has the same chrome mode (`overlay` and `hides_chrome` unchanged); only a chrome-mode
+/// change or a fresh arrival resets it. A step is not an arrival: the hand stays on the caption or bar
+/// and the replaced film stands under it.
 #[test]
 fn a_step_leaves_the_hand_chrome_up_from_its_take_up_to_its_first_frame() {
     let _room = the_room_to_itself();
@@ -9093,11 +9085,11 @@ fn a_step_leaves_the_hand_chrome_up_from_its_take_up_to_its_first_frame() {
     let caption = pin_chrome_strips::caption_strip().expect("the caption's strip of its own");
     let transport = pin_chrome_strips::transport_strip().expect("the transport's strip of its own");
     let shows = |strip| unsafe { GetWindowLongPtrW(strip, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
-    // The window under the pointer is stood in, because a test's pin stands off the desktop and no
-    // hand is over it (see `pin_chrome_occluded`).
+    // Window under the pointer stood in: a test pin stands off the desktop and no hand is over it
+    // (`pin_chrome_layout::pin_chrome_occluded`).
     stand_window_at_point_in(Some(film.pin_hwnd.0 as isize));
-    // The hand rests at the head of the strip the pin stands at, read of the pin rather than of the
-    // box the film was asked for: a take-up keeps the window on the display.
+    // Hand rests at the head of the strip the pin stands at, read from the pin's window box (a take-up
+    // keeps the window on the display), not from the box the film was asked for.
     let the_hand_asks = || {
         let (left, top, ..) = pin_state()
             .and_then(|pinned| pinned.pin().map(|pin| pin.window_box()))
@@ -9112,13 +9104,11 @@ fn a_step_leaves_the_hand_chrome_up_from_its_take_up_to_its_first_frame() {
         });
         unsafe { pin_chrome_strips::sync_the_chrome_strips() };
     };
-    // The windows a step adopts as the film's source. **They outlive every step the test makes**: what
-    // the host's registration draws is one of them, and a source destroyed under a standing
-    // registration is a pin that has no picture for the next step to keep (see
-    // `pin_film_host::the_picture_stands_to_keep`).
+    // Source windows are kept alive until test end: the standing registration draws one of them, and
+    // destroying a source under a standing registration leaves the pin with no picture for the next
+    // step (`pin_film_host::the_picture_stands_to_keep` -> `the_host_is_drawing`).
     let mut sources: Vec<HWND> = Vec::new();
-    // A step of the walk's kind: the step is begun, the file it is for is taken up in the box it was
-    // laid out in, and the show paints that box.
+    // Walk step: begin the step, take up the next file in the laid-out box, show paints it.
     let the_step = |content: ScreenRegion, sources: &mut Vec<HWND>| {
         assert!(
             matches!(a_step_onto_the_next_film_at(content), PinSwap::Holding(_)),
@@ -9139,8 +9129,7 @@ fn a_step_leaves_the_hand_chrome_up_from_its_take_up_to_its_first_frame() {
             "the take-up that installs the next film leaves the caption the hand is on standing"
         );
 
-        // The incoming player's own window is the source the host draws, and the frame it stands on
-        // is the wait that follows.
+        // Incoming player's window adopted as the host's source; its first frame is still pending.
         let replacement = VIDEO_PID.load(Ordering::SeqCst);
         mpv_ipc::answer_a_read(
             replacement,
@@ -9163,7 +9152,7 @@ fn a_step_leaves_the_hand_chrome_up_from_its_take_up_to_its_first_frame() {
         );
     };
 
-    // The film the pin is showing has proved its frame, and the hand finds the caption.
+    // Shown film has proved its frame; hand finds the caption.
     the_hosted_player_has_the_frame(VIDEO_PID.load(Ordering::SeqCst), "0.000000");
     the_hand_asks();
     assert!(
@@ -9171,10 +9160,9 @@ fn a_step_leaves_the_hand_chrome_up_from_its_take_up_to_its_first_frame() {
         "the caption the hand is resting on is the chrome the pin is showing"
     );
 
-    // A walk's step, which lays the incoming film out in a box of its own.
+    // Walk step: incoming film laid out in a box of its own.
     the_step(film.box_, &mut sources);
-    // And a step whose box does not change: every file of a maximized pin is fitted to the room the
-    // window already fills.
+    // Maximized step: every file fitted to the room the window already fills (box unchanged).
     let standing = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.content))
         .expect("a pin up");
@@ -9191,14 +9179,10 @@ fn a_step_leaves_the_hand_chrome_up_from_its_take_up_to_its_first_frame() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **The chrome the pointer is resting on stays up across a step**, and nothing about the step can
-/// take a strip off the screen: a hand on the caption of the film just left is on the caption of the
-/// film that replaced it, so a strip that went down with the take-up and came back on the next tick
-/// is a caption blinking out from under that hand (see `take_up_pinned_window`).
-///
-/// Asked of both shapes of step, because the box is not what the chrome hangs on: a walk lays the
-/// incoming film out in a box of its own, and a maximized window fits every file to the room it
-/// already fills — a road that changes no box at all, and so answers the same way.
+/// A step leaves the chrome the pointer is resting on up: `pin_install::take_up_pinned_window_with_facts`
+/// carries chrome when the chrome mode (`overlay`/`hides_chrome`) is unchanged, so the strip does not
+/// blink out from under the hand that stepped.
+/// Both step shapes asked: walk (new box) and maximized (box unchanged).
 #[test]
 fn a_step_leaves_the_chrome_that_the_pointer_is_resting_on_up() {
     let _room = the_room_to_itself();
@@ -9207,11 +9191,11 @@ fn a_step_leaves_the_chrome_that_the_pointer_is_resting_on_up() {
     let caption = pin_chrome_strips::caption_strip().expect("the caption's strip of its own");
     let transport = pin_chrome_strips::transport_strip().expect("the transport's strip of its own");
     let shows = |strip| unsafe { GetWindowLongPtrW(strip, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
-    // The window under the pointer is stood in, because a test's pin stands off the desktop and no
-    // hand is over it (see `pin_chrome_occluded`).
+    // Window under the pointer stood in: a test pin stands off the desktop and no hand is over it
+    // (`pin_chrome_layout::pin_chrome_occluded`).
     stand_window_at_point_in(Some(film.pin_hwnd.0 as isize));
-    // The hand goes to the head or the foot of the strip the pin stands at, which is read of the
-    // pin rather than of the box the film was asked for: a take-up keeps the window on the display.
+    // Hand at the head or foot of the strip the pin stands at, read from the pin's window box (a
+    // take-up keeps the window on the display), not from the box the film was asked for.
     let rest_the_hand_at = |at_the_top: bool| {
         let (head, _, _, foot) = pin_state()
             .and_then(|pinned| pinned.pin().map(|pin| pin.window_box()))
@@ -9224,8 +9208,7 @@ fn a_step_leaves_the_chrome_that_the_pointer_is_resting_on_up() {
         unsafe { show_pinned_window(film.pin_hwnd) };
     };
 
-    // A hand on the caption, and a step of a walk: the take-up that installs the file in the box
-    // the swap laid it out in, and the show that paints it there.
+    // Hand on the caption + walk step: take-up installs the file in the swap's box, show paints it.
     rest_the_hand_at(true);
     assert!(
         shows(caption) && !shows(transport),
@@ -9246,9 +9229,8 @@ fn a_step_leaves_the_chrome_that_the_pointer_is_resting_on_up() {
         "a walk's step changes the film and the box, and takes no strip off the hand resting on it"
     );
 
-    // A hand on the bar at the foot, and a maximized window's step: every file of a maximized pin
-    // is fitted to the room the window already fills, so the box it lands in is the one it stands
-    // in — and the bar answers it exactly as the caption answered the walk.
+    // Hand on the foot bar + maximized step (box unchanged): the bar answers as the caption did for
+    // the walk.
     rest_the_hand_at(false);
     assert!(
         !shows(caption) && shows(transport),
@@ -9271,33 +9253,24 @@ fn a_step_leaves_the_chrome_that_the_pointer_is_resting_on_up() {
     stand_window_at_point_in(None);
 }
 
-/// **A step hands the foreground back by the window it was taken from.** A window of this app's — the
-/// pin's own, the page's, the player's the step replaced — gets the pin, because the pin is the window
-/// the user is working in. A window of somebody else's gets its own front back, because the user was in
-/// the listing (or in a browser) and a press there was what began the player.
-///
-/// **The fault this is a regression test for.** A standing pin was preferred whatever the front had been
-/// taken from, so a click that began a pin's player in the listing handed the front to the pin — from a
-/// process that was not in front, which is a `SetForegroundWindow` Windows usually refuses. What that
-/// left was the front on the player's window, which adoption had just made invisible, layered at 1/255
-/// and sent to the bottom of the z-order, with a topmost pin over it: no visible window active at all,
-/// so Explorer painted no caption and a browser stopped painting its UI until it was clicked again (see
-/// `pin_lifecycle::a_hand_back_goes_to` and `give_the_foreground_back_from`).
-///
-/// A collapsed pin is no window of the user's either: the window it would raise is a bubble on the
-/// desktop, so the recorded window is the only answer there is.
-///
-/// The foreground cannot be rearranged on a desktop a test may not take, so the hand-back's answers are
-/// asked of the choice itself. **The globals go back before anything is asserted**, so a failure here
-/// cannot leave a pin, or a window, standing in for the tests that follow.
+/// `pin_lifecycle::a_hand_back_goes_to`: a window of ours (this app's process or a recorded player)
+/// hands the front to the standing pin; a foreign window (e.g. Explorer) gets itself back. A
+/// collapsed pin is no window to raise: `a_pin_that_stands` is `None`, so the recorded window wins.
+/// WHY: measured bug - preferring a standing pin for a foreign `taken_from` asked
+/// `SetForegroundWindow` from a non-foreground process (usually refused) and left the front on the
+/// player's just-invisible layered window, so Explorer painted no caption and a browser stopped
+/// painting until clicked.
+/// XREF: `pin_lifecycle::give_the_foreground_back_from` -> `a_hand_back_goes_to`.
+/// The foreground cannot be rearranged on a test desktop, so the choice itself is asked; globals are
+/// restored before assertions so a failure cannot leak a pin or window into later tests.
 #[test]
 fn a_steps_hand_back_goes_by_the_window_the_foreground_was_taken_from() {
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
     let previous_window = pin_real_window::real_pin_window();
 
-    // The pin's own window, the listing the pin's last launch found in front, and a window of this
-    // app's own — which is the window a step made in the pin was recorded from.
+    // Pin window, foreign listing, and a window of this app's own (the recorded `taken_from` of a step
+    // made in the pin).
     let pin = HWND(0x2A00 as *mut _);
     let listing = HWND(0x2B00 as *mut _);
     let ours = unsafe { a_players_own_window() };
@@ -9312,13 +9285,12 @@ fn a_steps_hand_back_goes_by_the_window_the_foreground_was_taken_from() {
     let from_a_listing =
         pin_lifecycle::a_hand_back_goes_to(listing, pin_lifecycle::a_pin_that_stands());
 
-    // The same pin collapsed into its bubble: no window of the pin's own is standing for the front to
-    // be given to, and the recorded window is all there is.
+    // Same pin collapsed: no pin window stands, so the recorded window is all there is.
     with_pin(|pin| pin.collapsed = true);
     let from_ours_to_a_bubble =
         pin_lifecycle::a_hand_back_goes_to(ours, pin_lifecycle::a_pin_that_stands());
 
-    // Taken down altogether, there is nothing of the pin's to prefer either.
+    // Pin taken down: nothing of the pin's to prefer either.
     stand_pin(None);
     pin_real_window::stand_real_pin_window_for_a_test(None);
     let no_pin_at_all =
@@ -9352,22 +9324,18 @@ fn a_steps_hand_back_goes_by_the_window_the_foreground_was_taken_from() {
     );
 }
 
-/// **`Always On Top` is the pin's own band, and not only its host's.**
-///
-/// A pin whose chrome a film's host owns is banded through the host, and the pin's own window was
-/// never asked: the promotion wrote `HWND_NOTOPMOST` on it and no road after that named it again, so
-/// the pair stood on the desktop's own rule for an owned window - which is not a bit this app sets.
-/// The user's report is the pin appearing behind Explorer with the setting on.
-///
-/// So the band is asked of both windows of the pair, on every road that places it, and asked over both
-/// engines' hosts: this is the placement itself, over a created host and over a hover's promoted one,
-/// with the setting's two answers.
+/// INVARIANT: `Always On Top` is the band of both windows of the pair (film host and pin's own
+/// window) on every placement road - `pin_film_host::place_the_pin_in_the_band` writes and traces
+/// both (`pin_film_host::the_pin_window_that_holds_the_band` names the host when chrome is owned).
+/// WHY: previously only the host was banded; an owned window follows its owner into a band it was
+/// said not to be in, so the pin appeared behind Explorer with the setting on.
+/// Covers both engine stands and the setting-row road
+/// (`pin_lifecycle::place_the_pin_where_the_setting_names`) over a hover host promoted to the pin's.
 #[test]
 fn always_on_top_is_the_pins_own_band_and_not_only_the_hosts() {
     let _room = the_room_to_itself();
 
-    // Both engines are on the one host road (see `pin_film_host`), so both are asked: the picture is
-    // the same window either way, and what is under test is the pair's band.
+    // Both engines share one host road (`pin_film_host`); both stands are asked.
     for ffplay in [false, true] {
         let film = if ffplay {
             ffplay_standing_film()
@@ -9383,11 +9351,9 @@ fn always_on_top_is_the_pins_own_band_and_not_only_the_hosts() {
             "a film's host is the window that holds the pair's band"
         );
 
-        // **The state the promotion leaves the pair in**: the host in the topmost band, and the pin's
-        // own window put out of it - which is what `own_the_pin_window` wrote on the chrome. A window
-        // the app has said is *not* topmost is a window the desktop can leave in the ordinary band
-        // while its owner is in the topmost one, which is the pin behind the listing with the setting
-        // on: an owned window follows its owner into a band it is not standing in.
+        // Promotion state: host topmost, pin window put out of the band (as `own_the_pin_window`
+        // leaves the chrome). An owned window follows its owner into a band it was said not to be in -
+        // the reported pin-behind-Explorer bug.
         unsafe { pin_film_host::place_the_pin_in_the_band(pin, HWND_TOPMOST) };
         unsafe {
             SetWindowPos(
@@ -9406,7 +9372,7 @@ fn always_on_top_is_the_pins_own_band_and_not_only_the_hosts() {
             "a chrome put out of its owner's band is not in it, however the host stands"
         );
 
-        // The setting on: the band is the topmost one, and it is asked of both windows.
+        // Setting on: topmost asked of both windows.
         unsafe { pin_film_host::place_the_pin_in_the_band(pin, HWND_TOPMOST) };
         assert!(
             unsafe { window_holds_the_topmost_band(host) },
@@ -9418,7 +9384,7 @@ fn always_on_top_is_the_pins_own_band_and_not_only_the_hosts() {
             if ffplay { "ffplay" } else { "mpv" }
         );
 
-        // The setting off: an ordinary window on both sides, which the next click puts behind.
+        // Setting off: ordinary band on both windows.
         unsafe { pin_film_host::place_the_pin_in_the_band(pin, HWND_NOTOPMOST) };
         assert!(
             !unsafe { window_holds_the_topmost_band(host) }
@@ -9429,11 +9395,9 @@ fn always_on_top_is_the_pins_own_band_and_not_only_the_hosts() {
         unsafe { put_away_a_window_of_the_suite(source) };
     }
 
-    // **And the row that changes the setting is a placement of the pin that is on the screen.** This
-    // is the road the user's report names: a hover's host promoted as the pin's with the setting off,
-    // and the setting then turned on. It banded this app's *preview* window, which a pin standing in a
-    // window of its own has put down, so the pair stayed ordinary and the pin stood behind the listing
-    // it was asked for from however the setting read.
+    // Setting-row road (`pin_lifecycle::place_the_pin_where_the_setting_names`) over a hover host
+    // promoted to the pin's: setting off first, then on. Before the fix it banded the preview window
+    // (down while a pin stands in its own window), leaving the pair ordinary.
     let film = StandingFilm::new();
     let path = PathBuf::from("a-film.mkv");
     let hover = unsafe { HostedHover::up(&film, &path, 3.0) };
@@ -9454,7 +9418,7 @@ fn always_on_top_is_the_pins_own_band_and_not_only_the_hosts() {
         "a pin taken up with the setting off is an ordinary window"
     );
 
-    // The user turns `Always On Top` on with the pin standing.
+    // Setting turned on with the pin standing.
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = true;
     }
@@ -9465,7 +9429,7 @@ fn always_on_top_is_the_pins_own_band_and_not_only_the_hosts() {
         "the row puts the pin that is on the screen in the band it names, both windows of it"
     );
 
-    // And off again: the pair leaves the band rather than one half of it.
+    // And off again: both leave the band, not one half.
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = false;
     }
@@ -9482,11 +9446,11 @@ fn always_on_top_is_the_pins_own_band_and_not_only_the_hosts() {
     drop(hover);
 }
 
-/// **The row that turns `Always On Top` off takes the front rather than asking for the ordinary band a
-/// second time.** One `HWND_NOTOPMOST` demotes the pin to just under the window in front — the listing
-/// the user is working in — so the setting off put the pin behind Explorer. The road over that wall is
-/// the pair the press and the pick use: the topmost band taken and given straight back, which leaves the
-/// pin over every ordinary window without holding anything of the band.
+/// `pin_lifecycle::place_the_pin_where_the_setting_names` with `Always On Top` off takes the front by a
+/// round trip: `take_the_band_and_give_it_back` asks `HWND_TOPMOST` then `HWND_NOTOPMOST` on both
+/// windows of the pair, leaving the pin over ordinary windows without holding the band.
+/// WHY: a single `HWND_NOTOPMOST` demotes the pin to just under the window in front (the listing),
+/// putting it behind Explorer.
 #[test]
 fn the_row_that_turns_always_on_top_off_takes_the_front_instead_of_dropping_behind() {
     let _room = the_room_to_itself();
@@ -9508,7 +9472,7 @@ fn the_row_that_turns_always_on_top_off_takes_the_front_instead_of_dropping_behi
         "the pin never takes the keyboard, so the window in front is somebody else's"
     );
 
-    // The setting on: the topmost band is the front of itself, and one ask of each window is enough.
+    // Setting on: topmost is itself the front; one ask per window.
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = true;
     }
@@ -9523,8 +9487,8 @@ fn the_row_that_turns_always_on_top_off_takes_the_front_instead_of_dropping_behi
         );
     }
 
-    // The setting off: the ordinary band is taken and given back, not asked for once — the pin must
-    // end at the front of it rather than under the window in front.
+    // Setting off: topmost then not-topmost per window (took < gave), not one NOTOPMOST ask; nothing
+    // topmost is left held.
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = false;
     }
@@ -9551,13 +9515,13 @@ fn the_row_that_turns_always_on_top_off_takes_the_front_instead_of_dropping_behi
     drop(hover);
 }
 
-/// One placement as `place_the_pin_in_the_band` records it: the band it asked for and the window it
-/// asked it of (see `the_band_is_asked_of_the_pair_after_its_host_appears`).
+/// One trace line of `pin_film_host::place_the_pin_in_the_band`: `band <after> asked of <window>`
+/// (used by `the_band_is_asked_of_the_pair_after_its_host_appears`).
 fn a_band_write(window: HWND, band: HWND) -> String {
     format!("band {band:?} asked of {window:?}")
 }
 
-/// The index of the one line that is `line`, with the whole recorded run named where it is missing.
+/// Index of the line equal to `line`; panics naming the whole recorded run if absent.
 fn the_line(lines: &[String], line: String) -> usize {
     lines
         .iter()
@@ -9565,8 +9529,8 @@ fn the_line(lines: &[String], line: String) -> usize {
         .unwrap_or_else(|| panic!("`{line}` is not one of the lines this run wrote: {lines:?}"))
 }
 
-/// The index of the one line that begins with `named`, for a line whose tail is what the desktop
-/// answered about that moment rather than what the road asked it to do.
+/// Index of the line starting with `named` (its tail is a desktop answer, not the requested road);
+/// panics naming the run if absent.
 fn the_line_that_names(lines: &[String], named: &str) -> usize {
     lines
         .iter()
@@ -9574,10 +9538,8 @@ fn the_line_that_names(lines: &[String], named: &str) -> usize {
         .unwrap_or_else(|| panic!("no line this run wrote begins `{named}`: {lines:?}"))
 }
 
-/// Whether a word a line wrote is a window described rather than a handle printed (see
-/// `pin_trace::a_window_description`): this app's own by the name it knows them by, a window of
-/// anybody's as `class:pid` with the image the process runs in parentheses where Windows answers for
-/// it, and the two handles with nothing behind them as `none` and `invalid`.
+/// Whether `value` is a `pin_trace::a_window_description` word, not a printed handle: one of
+/// `pin|host|preview|bubble|stand-in|none|invalid`, or `class:pid` with an optional ` (image)` tail.
 fn is_a_window_description(value: &str) -> bool {
     if matches!(
         value,
@@ -9586,8 +9548,8 @@ fn is_a_window_description(value: &str) -> bool {
         return true;
     }
 
-    // The class the pid is asked beside: a handle printed into the line is a number with no class
-    // before it, and is what this refuses.
+    // Requires a `class:pid` prefix (the pid parses as u32); a bare handle number has no colon and is
+    // refused.
     let Some((class, rest)) = value.rsplit_once(':') else {
         return false;
     };
@@ -9598,19 +9560,12 @@ fn is_a_window_description(value: &str) -> bool {
             .is_some_and(|pid| pid.parse::<u32>().is_ok())
 }
 
-/// **The pair is put in its band after the host that carries the film is on the screen, and only on
-/// the appearance.**
-///
-/// The fault this is a regression test for: every band write of a solo pin and of a file step landed
-/// while the host was still hidden — a fresh host until its player draws, and the host a step hides
-/// for the wait of the next player — and both a band asked of a hidden window and a band asked of a
-/// window that is already ordinary are no raise at all (measured). The pin therefore came up behind
-/// whatever was in front of the listing or the arrow was pressed in, and the next pick "fixed" it only
-/// because by then the host was on the screen and the same call landed on live windows.
-///
-/// What is held here is the order the pair was asked in: the show of the host, and after it the raise
-/// that puts both windows of the pair where the setting names. A show of a host that is already up is
-/// no appearance, and the recorded run says so by writing nothing.
+/// ORDER: the pair's band (`HWND_NOTOPMOST` here) is asked after the host show, and only on an
+/// appearance - `host visible 1` before `band ... asked of` for both host and pin.
+/// WHY: measured - a band asked of a hidden window (fresh host until its player draws; host hidden for
+/// a step's wait) or of an already-ordinary window is no raise, so the pin came up behind Explorer.
+/// A show of an already-visible host is not an appearance and writes no band line
+/// (`pin_film_host::set_the_pin_film_host_visible`).
 #[test]
 fn the_band_is_asked_of_the_pair_after_its_host_appears() {
     let _room = the_room_to_itself();
@@ -9619,8 +9574,7 @@ fn the_band_is_asked_of_the_pair_after_its_host_appears() {
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = false;
     }
-    // Both engines are on the one host road, so both are asked: mpv's film and FFmpeg's are drawn
-    // into the same window by the same passes (see `pin_film_host`).
+    // Both engines share the one host road (`pin_film_host`); both are asked.
     for ffplay in [false, true] {
         let engine = if ffplay { "ffplay" } else { "mpv" };
         let film = if ffplay {
@@ -9641,7 +9595,7 @@ fn the_band_is_asked_of_the_pair_after_its_host_appears() {
              was still hidden ({engine})"
         );
 
-        // The player draws, and the tick is the road that shows the host the picture is in.
+        // Player draws; the tick's `video_playback::bring_the_video_window_to_the_front` shows the host.
         let pid = unsafe { GetCurrentProcessId() };
         film.drawn_in_the_host(pid);
         let picture = unsafe { a_source_of_the_host(host) };
@@ -9657,8 +9611,8 @@ fn the_band_is_asked_of_the_pair_after_its_host_appears() {
         );
 
         let lines = pin_trace::noted_lines();
-        // The show's own line carries what the desktop answered about that moment, so it is held by
-        // the show it names rather than by the whole line (see `trace_the_host_show`).
+        // Show line carries desktop answers about that moment, so match by prefix
+        // (`pin_film_host::trace_the_host_show`).
         let shown = the_line_that_names(&lines, &format!("host visible 1 {host:?} "));
         let asked_of_the_host = the_line(&lines, a_band_write(host, HWND_NOTOPMOST));
         let asked_of_the_pin = the_line(&lines, a_band_write(pin, HWND_NOTOPMOST));
@@ -9674,7 +9628,7 @@ fn the_band_is_asked_of_the_pair_after_its_host_appears() {
              topmost one ({engine})"
         );
 
-        // A show of a host already on the screen is no appearance: nothing is asked of the band.
+        // Show of an already-visible host: no appearance, no band line.
         pin_trace::clear_noted();
         unsafe { pin_film_host::set_the_pin_film_host_visible(true) };
         assert!(
@@ -9694,16 +9648,10 @@ fn the_band_is_asked_of_the_pair_after_its_host_appears() {
     }
 }
 
-/// **A pin whose host appears later is put over the ordinary window that was opened over it.**
-///
-/// The user's report, with `Pin Mode → Always On Top` off: the pin comes up behind Explorer from its
-/// first frame — after the solo pin, because the host that carries the film is only shown once its
-/// player draws, and after a file change, because the swap hides the host for the wait of the next
-/// player and the re-show is the tick's. The band is the setting's and the pin is an ordinary window,
-/// so what is owed is the place at the front of the ordinary band, taken at the appearance.
-///
-/// The window that stands for Explorer here is a window of the test's own, made after every window of
-/// the pin's, which is what puts it in front of them.
+/// With `Always On Top` off the pin is an ordinary window; when its film host appears (only once the
+/// player draws, or after a step's wait) the pair must be put at the front of the ordinary band, over
+/// the window opened since (here a test window standing in for Explorer).
+/// WHY: user report - the pin came up behind Explorer until the next pick re-ran the placement.
 #[test]
 fn a_pin_whose_host_appears_over_an_ordinary_window_is_put_in_front_of_it() {
     let _room = the_room_to_itself();
@@ -9723,9 +9671,7 @@ fn a_pin_whose_host_appears_over_an_ordinary_window_is_put_in_front_of_it() {
         let host = pin_film_host::film_host().expect("the film's host");
         let pin = pin_real_window::real_pin_window().expect("the pin's own window");
 
-        // The window opened over the pin after it, which is the listing the user picked in — a window
-        // of the suite's own, standing where the listing did and composited as nothing (see
-        // `a_window_of_the_suite`).
+        // Window opened after the pin (stands in for the listing picked in; `a_window_of_the_suite`).
         let listing = unsafe {
             a_window_of_the_suite(
                 WINDOW_EX_STYLE::default(),
@@ -9739,7 +9685,7 @@ fn a_pin_whose_host_appears_over_an_ordinary_window_is_put_in_front_of_it() {
             "the window opened after the pin's is the one in front of the film it is hiding ({engine})"
         );
 
-        // The picture arrives in the host, and the tick shows it.
+        // Picture arrives; the tick shows the host.
         let pid = unsafe { GetCurrentProcessId() };
         film.drawn_in_the_host(pid);
         let picture = unsafe { a_source_of_the_host(host) };
@@ -9767,22 +9713,18 @@ fn a_pin_whose_host_appears_over_an_ordinary_window_is_put_in_front_of_it() {
     }
 }
 
-/// **A model's band is the host's scene, and never the stand-in frame the loader left in the media.**
-///
-/// A model is the one kind whose band is a window of somebody else's on every road — f3d's, shown
-/// through the pin's host — and what the loader gives the hover to hold while the viewer starts is a
-/// rectangle of this app's own at the box that window will be (see `load_model_preview`). The pin's
-/// window is an *owned* window of the host, so it composites over the scene, and a band painted from
-/// that stand-in is the scene dimmed by a sixth where the backdrop is transparent (measured: 40 of
-/// 255 grey at alpha 40 over it, which is `+6` on every channel of every pixel) and covered
-/// altogether where it is not (see `a_models_band_is_a_hosts_picture`).
+/// A model's band is a host picture (f3d's own window shown through the pin host), never the stand-in
+/// frame `load_dispatch::load_model_preview` puts in media while the viewer starts (uniform BGRA 40).
+/// The pin window is owned by the host and composites over the scene: painting the stand-in dims the
+/// scene by a sixth when transparent (+6 per channel at 40/255 alpha 40) and covers it when opaque.
+/// XREF: `src/ui/preview_window/paint.rs::a_models_band_is_a_hosts_picture`.
 #[test]
 fn a_models_band_is_the_hosts_scene_and_not_the_stand_in_frame() {
     let _room = the_room_to_itself();
     let film = StandingFilm::new();
     with_pin(|pin| pin.transport_bar = true);
 
-    // The frame `load_model_preview` loads a model with: the box, and nothing of the scene.
+    // Stand-in frame `load_model_preview` loads: box only, nothing of the scene.
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(static_image_media(
             Arc::new(ImageFrame::new(vec![40u8; 64 * 48 * 4], 64, 48, 0)),
@@ -9819,8 +9761,8 @@ fn deferred_preview_hide_lifecycle_on_hover_to_pin() {
     };
     let prev_preview = PREVIEW_HWND.swap(preview.0 as isize, Ordering::SeqCst);
     pin_lifecycle::cancel_deferred_preview_hide();
-    // The hover's layered surface is the memory the take-up gives back: the hidden preview keeps
-    // nothing of the box it was drawn in once the pin has its own window.
+    // Hover's layered surface is returned when the deferred hide fires (`forget_layered_surface`); stood
+    // up here so its release is measured.
     assert!(ensure_layered_surface(preview.0 as isize, 64, 48).is_some());
 
     let film = StandingFilm::new();
@@ -9909,7 +9851,7 @@ fn deferred_preview_hide_cancelled_on_reuse_and_flushed_on_teardown() {
     unsafe { pin_lifecycle::schedule_deferred_preview_hide_at(preview, pin, t0) };
     assert!(pin_lifecycle::is_deferred_preview_hide_pending());
 
-    // Reusing PREVIEW_HWND for a new hover cancels the stale timer.
+    // Reuse of PREVIEW_HWND cancels the stale timer (`pin_lifecycle::cancel_deferred_preview_hide`).
     pin_lifecycle::cancel_deferred_preview_hide();
     assert!(!pin_lifecycle::is_deferred_preview_hide_pending());
     assert!(
@@ -9923,7 +9865,7 @@ fn deferred_preview_hide_cancelled_on_reuse_and_flushed_on_teardown() {
         "reused PREVIEW_HWND stays visible after cancellation"
     );
 
-    // Teardown / hide flushes a pending deferred hide immediately.
+    // Teardown/hide flushes a pending hide immediately (`pin_lifecycle::flush_deferred_preview_hide`).
     unsafe { pin_lifecycle::schedule_deferred_preview_hide_at(preview, pin, t0) };
     assert!(pin_lifecycle::is_deferred_preview_hide_pending());
     pin_lifecycle::flush_deferred_preview_hide();

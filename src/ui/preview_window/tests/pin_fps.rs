@@ -1,14 +1,17 @@
-//! A wheel turned over a pinned picture's pace control: the notch is the pace's and never the
-//! picture's zoom, it is a glide rather than a step, and a hand that takes the pace back re-bases it.
+//! Wheel notches over a pinned animated picture's pace control (`PinFps`): a notch inside
+//! `PIN_FPS_REGION` is the pace's, never the picture's zoom; it moves exactly one frame/s, applied as a
+//! glide (`set_pin_fps_target` -> `ramp_pin_fps`), and a hand-drag (`set_pin_fps`) re-bases the carry
+//! the next notch adds to.
 
 use super::*;
 
-// What the wheel hook is handed a message as (see `wheel_hook_proc`).
+// Message shape `src/shell/wheel_input.rs::wheel_hook_proc` receives for a low-level mouse message
+// (`HC_ACTION`, `WM_MOUSEWHEEL` plus `MSLLHOOKSTRUCT` in `lparam`).
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{HC_ACTION, MSLLHOOKSTRUCT, WM_MOUSEWHEEL};
 
-/// A picture that plays, pinned at a box, with its pace panel up: the state every notch below is
-/// turned over.
+/// Fixture: overlay-chrome pin at content `(100, 100, 500, 400)` with a settled `PinZoom` at 1.0, a
+/// `transport_animated` bar, `PinFps::detected = 24.0`, pace panel open per `open`.
 fn a_pinned_picture_with_its_pace_panel_up(open: bool) -> PinnedPreview {
     let content = (100, 100, 500, 400);
     let mut pin = with_pin_zoom(overlay_pin(content, PinChrome::always()), 1.0);
@@ -22,7 +25,8 @@ fn a_pinned_picture_with_its_pace_panel_up(open: bool) -> PinnedPreview {
     pin
 }
 
-/// Turn one notch at a point of the pin, answering what the hook said about it.
+/// Feed one upward notch (`mouseData = WHEEL_DELTA << 16`) at window-client `(x, y)` to
+/// `wheel_hook_proc(HC_ACTION, WM_MOUSEWHEEL, &info)` and return its answer (`LRESULT(1)` = swallowed).
 fn turn_a_notch_at(window: ScreenRegion, x: i32, y: i32) -> LRESULT {
     let info = MSLLHOOKSTRUCT {
         pt: POINT {
@@ -43,16 +47,20 @@ fn turn_a_notch_at(window: ScreenRegion, x: i32, y: i32) -> LRESULT {
     }
 }
 
-/// Stand the pin and the boxes the hook reads, and drain both counts so what is read below is this
-/// notch's (see `stand_pin` and `publish_pin_always_on_top`).
+/// Stand `pin` and the hook's facts for it, returning `(window_box, width, 0)`.
+/// `publish_pin_always_on_top(true)` stands `PIN_KEYS_TOPMOST` and `publish_preview_under_the_pointer(false)`
+/// clears the pointer rule, so `preview_takes_the_wheel` accepts the pin's published boxes without a
+/// real foreground window; `stand_pin` (`install`) publishes `PIN_FPS_REGION`. `PIN_ZOOM_REGION` is
+/// published to the whole pin box (`pin_zoom_keep_alive_try`), so the pace region has to win over it.
+/// Both deltas are drained so assertions below read only this notch.
 fn stand_the_pace_pin(pin: PinnedPreview) -> (ScreenRegion, i32, i32) {
     crate::app::seam::publish_pin_always_on_top(true);
     crate::app::seam::publish_preview_under_the_pointer(false);
     let window = pin.window_box();
     let (width, _) = pin.window_size();
     stand_pin(Some(pin));
-    // The box the picture's own zoom claims, which is the whole pin: the pace's box has to win over
-    // it for a notch over the panel to be anything but a zoom (see `PIN_ZOOM_REGION`).
+    // `PIN_ZOOM_REGION` claims the whole pin box (`pin_zoom_keep_alive_try`); the hook checks
+    // `PIN_FPS_REGION` before it (`wheel_hook_proc`), so a pace notch is never also a zoom.
     crate::app::seam::PIN_ZOOM_REGION.publish(pin_model::pin_zoom_keep_alive_try());
     let _ = crate::app::seam::take_pin_fps_delta();
     let _ = crate::app::seam::take_pin_zoom_delta();
@@ -66,14 +74,16 @@ fn put_the_room_back(previous_pin: Option<PinnedPreview>) {
     stand_pin(previous_pin);
 }
 
-/// The pace a wheel notch asks for, added to the pace the pin is at: the tick's own arithmetic, so
-/// what the glide below is driven from is the answer the loop would have asked for.
+/// Wheel-unit pace one notch asks for from `pace`, the tick's own arithmetic (`fps_wheel_base_units`
+/// -> `fps_after_wheel_delta(.., WHEEL_DELTA, current_animated_fps_max())`); one notch is
+/// `WHEEL_FPS_UNITS_PER_FRAME` = one frame/s.
 fn ask_for_a_notch(pace: u32, carry: Option<i64>) -> i64 {
     let base = fps_wheel_base_units(carry, pace);
     fps_after_wheel_delta(base, WHEEL_DELTA, current_animated_fps_max())
 }
 
-/// Run the glide to its end, answering how many ticks it took and the pace it landed on.
+/// Run `ramp_pin_fps` until `PinFps::target` clears (at most 60 ticks), answering `(ticks, pace())`;
+/// panics if the glide never lands.
 fn glide_to_the_end() -> (u32, u32) {
     let held = || {
         pin_state()
@@ -89,9 +99,9 @@ fn glide_to_the_end() -> (u32, u32) {
     panic!("the glide never landed");
 }
 
-/// The tick's half of a notch, driven the way the loop drives it: the count the hook left is turned
-/// into the pace the wheel asked for, and the glide below moves the slider toward it (see
-/// `set_pin_fps_target` and `ramp_pin_fps`).
+/// The tick's half of a notch (`event_loop::run_preview_window` fps drain): read `pin_fps_pace()`, add
+/// one `WHEEL_DELTA` through `ask_for_a_notch`, begin the glide with `set_pin_fps_target`; returns the
+/// pace before the notch.
 fn take_the_notch_the_hook_left() -> u32 {
     let pace = pin_fps_pace().expect("a pin's pace");
     let units = ask_for_a_notch(pace, None);
@@ -99,9 +109,11 @@ fn take_the_notch_the_hook_left() -> u32 {
     pace
 }
 
-/// A notch over the pace's own button is the pace's before it is the picture's zoom, and it is
-/// swallowed so the listing behind the pin does not move as well. One notch is one frame a second,
-/// and it is a glide that lands on it exactly (see `PinFps` and `ramp_pin_fps`).
+/// A notch over the pace button counts as `PIN_FPS_DELTA` (`WHEEL_DELTA`), not `PIN_ZOOM_DELTA`, is
+/// swallowed (`LRESULT(1)`) so the listing behind does not scroll, and the tick's glide lands on
+/// `pace + 1` within a handful of ticks.
+/// XREF: `src/ui/preview_window/pin_input.rs::publish_pin_fps_region`,
+/// `src/ui/preview_window/pin_chrome_layout.rs::ramp_pin_fps`.
 #[test]
 fn a_wheel_notch_over_the_pace_button_is_the_paces_and_moves_one_frame_a_notch() {
     let _room = the_room_to_itself();
@@ -133,8 +145,8 @@ fn a_wheel_notch_over_the_pace_button_is_the_paces_and_moves_one_frame_a_notch()
         "and it is not left for the listing behind the pin"
     );
 
-    // And the tick the count is read on asks for one frame more, which the glide lands on rather
-    // than stepping to: the notch is in flight for the first tick and on its pace after a handful.
+    // The notch is a glide, not a step: `target` is set on the first tick and `ramp_pin_fps` closes
+    // `PIN_VOLUME_RAMP_SHARE` of the gap per tick (at least one fine unit) until `pace + 1`.
     let pace = take_the_notch_the_hook_left();
     assert!(
         pin_state()
@@ -152,7 +164,9 @@ fn a_wheel_notch_over_the_pace_button_is_the_paces_and_moves_one_frame_a_notch()
     put_the_room_back(previous_pin);
 }
 
-/// The same notch over the open panel — which floats over the picture the zoom road claims whole.
+/// The same notch over the open pace panel: the panel floats over the picture `PIN_ZOOM_REGION` claims
+/// whole, so `PIN_FPS_REGION` (button + open panel, `publish_pin_fps_region`) must be asked first and
+/// take the notch as pace.
 #[test]
 fn a_wheel_notch_over_the_open_pace_panel_is_the_paces() {
     let _room = the_room_to_itself();
@@ -185,14 +199,16 @@ fn a_wheel_notch_over_the_open_pace_panel_is_the_paces() {
     put_the_room_back(previous_pin);
 }
 
-/// A notch anywhere else on the picture is the zoom's, and the pace is left alone.
+/// A notch elsewhere on the picture is the zoom's (`PIN_ZOOM_DELTA`), not the pace's, and is still
+/// swallowed.
 #[test]
 fn a_wheel_notch_over_the_picture_itself_is_still_the_zoom() {
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
 
-    // The panel is open, so the boundary is the panel's edge rather than the button's: a notch in
-    // the middle of the picture is neither.
+    // The panel is open, so `PIN_FPS_REGION` is the union of panel and button
+    // (`publish_pin_fps_region`); `(200, 20)` lies inside `PIN_ZOOM_REGION` (the whole pin box) and
+    // outside both.
     let pin = a_pinned_picture_with_its_pace_panel_up(true);
     let content = pin.content;
     let (window, _, _) = stand_the_pace_pin(pin);
@@ -214,9 +230,10 @@ fn a_wheel_notch_over_the_picture_itself_is_still_the_zoom() {
     put_the_room_back(previous_pin);
 }
 
-/// The pace a notch asks for glides: it climbs toward the wheel's fine target a tick at a time,
-/// never past it and never backwards, and lands on exactly one frame on — at either end of the
-/// slider as well (see `set_pin_fps_target` and `ramp_pin_fps`).
+/// A wheel-asked pace glides: `ramp_pin_fps` moves `PinFps::applied` toward `PinFps::target` one tick
+/// at a time, monotonically and never past the target, and lands on exactly one frame/s more; both
+/// ends clamp (bottom 1, ceiling `current_animated_fps_max()`).
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::{set_pin_fps_target, ramp_pin_fps}`.
 #[test]
 fn a_wheel_notchs_pace_glides_to_its_target_and_holds_at_the_ends() {
     let _room = the_room_to_itself();
@@ -268,8 +285,8 @@ fn a_wheel_notchs_pace_glides_to_its_target_and_holds_at_the_ends() {
         i64::from(pace + 1) * WHEEL_FPS_UNITS_PER_FRAME
     );
 
-    // And the two ends hold: the bottom of the slider is one frame a second and the top is the
-    // ceiling this app's own setting names.
+    // The clamps hold at both ends: `fps_after_wheel_delta` clamps to 1..=`current_animated_fps_max()`
+    // (`WHEEL_FPS_UNITS_PER_FRAME` per frame/s).
     let max = current_animated_fps_max();
     assert_eq!(
         fps_from_wheel_units(fps_after_wheel_delta(
@@ -290,7 +307,7 @@ fn a_wheel_notchs_pace_glides_to_its_target_and_holds_at_the_ends() {
         "and one up at the top stays at the ceiling"
     );
 
-    // A picture at the ceiling lands on it rather than past it.
+    // A pin already at the ceiling glides to the ceiling, not past it.
     set_pin_fps(max);
     let target = ask_for_a_notch(max, None);
     set_pin_fps_target(target);
@@ -300,9 +317,9 @@ fn a_wheel_notchs_pace_glides_to_its_target_and_holds_at_the_ends() {
     put_the_room_back(previous_pin);
 }
 
-/// A hand that takes the pace after a notch moved it drops the glide, and the next notch is added to
-/// the pace the hand left rather than to the one the wheel had asked for (see `set_pin_fps` and
-/// `fps_wheel_base_units`).
+/// A hand-drag after a notch (`set_pin_fps`) drops the glide (`target = None`, `applied` re-based in
+/// wheel units) and `fps_wheel_base_units(Some(carry), 40)` re-bases on the dragged pace because the
+/// old carry (25 frames) still rounds to 25 != 40, so the next notch adds to 40, not the old target.
 #[test]
 fn a_dragged_knob_after_a_notch_re_bases_the_wheel() {
     let _room = the_room_to_itself();
@@ -311,7 +328,7 @@ fn a_dragged_knob_after_a_notch_re_bases_the_wheel() {
     let pin = a_pinned_picture_with_its_pace_panel_up(true);
     stand_the_pace_pin(pin);
 
-    // A notch the loop has taken: its carry is where the wheel asked to go.
+    // A notch the loop has taken: `carry` is the wheel's target (`25 * WHEEL_FPS_UNITS_PER_FRAME`).
     let carry = ask_for_a_notch(24, None);
     set_pin_fps_target(carry);
     assert!(
@@ -321,8 +338,8 @@ fn a_dragged_knob_after_a_notch_re_bases_the_wheel() {
         "the glide is in flight"
     );
 
-    // And then a hand on the knob, which is a pace in hand rather than a request: nothing is left
-    // to glide toward, and the carry is re-based on it.
+    // A hand on the knob is a pace in hand, not a wheel request: `set_pin_fps` clears the glide and
+    // re-bases `applied`; the next notch's `fps_wheel_base_units` must re-base the stale carry on it.
     set_pin_fps(40);
     let held = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.fps))
@@ -343,7 +360,7 @@ fn a_dragged_knob_after_a_notch_re_bases_the_wheel() {
         "the pace the drag set plus one notch is that pace plus one"
     );
 
-    // And the glide a notch begins from there is the pace the drag left, with no jump.
+    // The next notch glides from 40 to 41 with no jump back to the old wheel target.
     set_pin_fps_target(units);
     let (_, landed) = glide_to_the_end();
     assert_eq!(landed, 41);
@@ -351,9 +368,10 @@ fn a_dragged_knob_after_a_notch_re_bases_the_wheel() {
     put_the_room_back(previous_pin);
 }
 
-/// A double press on the panel is the pace put back to the file's own: the pace a hand set is a pace
-/// a second press takes back, which is what the zero of a slider whose zero is the file means (see
-/// `reset_pin_fps`).
+/// A double press on the pace panel resets the pace to the file's own (`reset_pin_fps`): the pair's
+/// second press clears `wanted`/`target`, re-bases `applied` on `detected` (24) and clears
+/// `AnimationPlayback::wanted`, leaving the panel open; the release between presses is stood in by
+/// clearing `dragging`/`held` as `pinned_fps_release` does.
 #[test]
 fn a_double_press_on_the_pace_panel_puts_it_back_to_the_files_own() {
     let _room = the_room_to_itself();
@@ -381,9 +399,9 @@ fn a_double_press_on_the_pace_panel_puts_it_back_to_the_files_own() {
     let window = a_window_at(content);
     let (x, y) = ((panel.left + panel.right) / 2, panel.top + 40);
 
-    // Two presses in the same place inside the panel, the second of which is the pair. The release
-    // between them is stood in for here, since a pair is two presses of a slider whose knob was let go
-    // of in between (see `pinned_fps_release`).
+    // Two presses on the same panel point inside `SM_CXDOUBLECLK`/`GetDoubleClickTime`: the second is
+    // the pair (`pin_double_click_press` -> `pinned_fps_press(.., double_click = true)`). The release
+    // between them is stood in by clearing `dragging`/`held`, the state `pinned_fps_release` clears.
     assert!(unsafe { pinned_press_on(hwnd, x, y, &window) });
     with_pin(|pin| {
         pin.fps.dragging = false;
@@ -420,6 +438,7 @@ fn a_double_press_on_the_pace_panel_puts_it_back_to_the_files_own() {
     }
 }
 
+/// The pair left no `PinDrag` in hand (`PinnedPreview::dragging` is `None`).
 fn assert_nothing_is_carried() {
     assert!(
         pin_state()

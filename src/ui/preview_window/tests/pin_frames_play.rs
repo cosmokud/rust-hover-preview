@@ -1,11 +1,12 @@
-//! A pinned picture that plays: the bar it draws, the frames its track names, and the pace its
-//! own button sets.
+//! Pinned played-picture (GIF/APNG/WebP) tests: transport-bar gating, track-share frame mapping,
+//! playback pace, streaming windows, and take-up/relayout/capture-loss state handoffs.
 
 use super::*;
 
-/// The kinds a bar with a track of frames is drawn for, and the ones it is not: a picture that
-/// plays carries one, and a held sequence this app hands to the engine — a HEIF or an AVIF, or
-/// an animated JXL, none of which is decoded frame by frame here — does not.
+/// Played-picture gate: only app-decoded frame streams (GIF/APNG/WebP) get a transport bar with a
+/// frame track and no player-backed controls (`pin_transport_kind`, `is_played_picture`,
+/// `pin_transport_live`). Whole-file/engine sequences (HEIF/AVIF via `load_animated_heif`, JXL via
+/// `load_animated_jxl`) are not played pictures.
 #[test]
 fn only_the_pictures_this_app_decodes_itself_carry_a_bar_of_frames() {
     for kind in [
@@ -28,7 +29,8 @@ fn only_the_pictures_this_app_decodes_itself_carry_a_bar_of_frames() {
         assert!(!is_played_picture(Some(kind)), "{kind:?} is the engine's");
     }
 
-    // A film keeps its own bar and its own button, and a picture, a page and a sound carry none.
+    // Films (`Video`, `NativeVideo`) are live (player-backed controls); `Audio`, `StaticImage` and
+    // `None` have no transport kind.
     assert!(pin_transport_live(Some(MediaType::Video)));
     assert!(pin_transport_live(Some(MediaType::NativeVideo)));
     assert!(!pin_transport_kind(Some(MediaType::Audio)));
@@ -36,8 +38,9 @@ fn only_the_pictures_this_app_decodes_itself_carry_a_bar_of_frames() {
     assert!(!pin_transport_kind(None));
 }
 
-/// A picture that plays is pinned with the two things its bar is drawn from read off its own
-/// frames: how long its run is, and the pace it keeps.
+/// Bar values for a pinned played picture: `PinFps::pace()` opens at `detected` rounded to nearest
+/// whole frames/s (`12.5 -> 13`), and `pin_duration` reads the run length from
+/// `transport.duration` (UNIT: seconds).
 #[test]
 fn a_pinned_picture_takes_its_length_and_its_pace_from_its_own_frames() {
     let mut pin = overlay_pin((100, 100, 500, 400), PinChrome::always());
@@ -64,15 +67,18 @@ fn a_pinned_picture_takes_its_length_and_its_pace_from_its_own_frames() {
         "and its length is the run of its own frames"
     );
 
-    // A hand that moved the slider is the pace the picture plays at, and the file's own is what is
-    // under it — a picture put back to its own pace on every scrub would be a slider that snapped.
+    // WHY: `wanted` overrides `detected` in `PinFps::pace`; `keep_animation_place` carries
+    // `AnimationPlayback::wanted` across relayouts so a scrub does not snap the slider back to the
+    // file's own pace.
     pin.fps.wanted = Some(30);
     assert_eq!(pin.fps.pace(), 30);
 }
 
-/// The pace a hand asks for scales every frame's own delay rather than replacing it: a picture paced
-/// at twice its own rate halves every delay, and one paced at half of it doubles them, so the
-/// relationship between the frames stays where the file's author put it.
+/// Requested pace scales each frame's delay rather than replacing it: `delay_scale()` is
+/// `detected / wanted` (twice the file's rate -> 0.5x every delay, half -> 2x), preserving
+/// per-frame ratios. CONTRACT: scaled delay is floored at
+/// `min(1000 / wanted, source_delay_ms)`; GIF/APNG have no WebP config floor
+/// (`src/ui/preview_window/media_types.rs::effective_frame_delay_ms`).
 #[test]
 fn the_pace_a_hand_asks_for_scales_every_delay_the_file_gives() {
     let mut playback = AnimationPlayback {
@@ -112,9 +118,9 @@ fn the_pace_a_hand_asks_for_scales_every_delay_the_file_gives() {
         "half the pace is twice the wait"
     );
 
-    // And a picture whose own pace was never read — a file whose container could not be walked —
-    // plays at the delays it was given, whatever a hand asked for: a pace has no base to scale
-    // against, and a guessed base would be a picture played at a rate nobody chose.
+    // `detected == 0.0` when `crate::formats::animation_frames::timeline` could not walk the file:
+    // `delay_scale()` stays 1.0 whatever `wanted` asks (no base to scale against), so authored
+    // delays are kept.
     let unknown = AnimationPlayback {
         detected: 0.0,
         wanted: Some(30),
@@ -126,7 +132,8 @@ fn the_pace_a_hand_asks_for_scales_every_delay_the_file_gives() {
     );
 }
 
-/// The frame a share of the bar names is a place in the file rather than a second of a player.
+/// Track share maps to a file frame index, not a player second: `FrameTimeline::index_at_share` is
+/// time-based over `starts_ms` (clamped `0.0..=1.0`; 0.0 -> frame 0, 1.0 -> last frame).
 #[test]
 fn a_share_of_the_track_names_a_frame_of_the_file() {
     let two_frames = crate::formats::animation_frames::FrameTimeline::of_delays(&[100, 100]);
@@ -140,22 +147,21 @@ fn a_share_of_the_track_names_a_frame_of_the_file() {
     assert_eq!(two_frames.index_at_share(0.5), 1, "half way is the second");
     assert_eq!(two_frames.index_at_share(1.0), 1, "and its end is the last");
 
-    // A run of a single frame is not one a track can be dragged along, which is what the press's
-    // own gate refuses (see `pin_frame_share`).
+    // Single-frame run: `pin_frame_share` requires `frames() > 1` and returns `None` otherwise, so
+    // `pinned_transport_press` declines the press (no track to drag).
     let one_frame = crate::formats::animation_frames::FrameTimeline::of_delays(&[100]);
     assert_eq!(one_frame.frames(), 1);
     assert_eq!(one_frame.index_at_share(1.0), 0);
 }
 
-/// **A hand on the track paints the frame it named and never replaces the media**: a frame the
-/// scrub holds is shown beside the run in hand rather than in place of it, so the playhead the
-/// picture plays from stays where the file left it — and a release drops the frame it was shown
-/// and plays on from the nearest frame the file has given it (see `show_the_frame_of` and
-/// `settle_the_picture_on`).
+/// Track scrub never replaces `CURRENT_MEDIA`: an exact in-run frame moves the playhead
+/// (`MediaData::show_the_frame`); a frame held by `pin_scrub`/`pin_index` is painted beside the
+/// run via `shown_for_the_hand` (playhead untouched). `settle_the_picture_on` drops
+/// `shown_for_the_hand` and lands the playhead on the nearest frame of the media's own run.
 #[test]
 fn a_hand_on_the_track_paints_the_frame_it_named_without_replacing_the_media() {
-    // The media and the runs beside it are one set for the whole process, so the tests that stand
-    // their own media in it take the room to themselves (see `the_room_to_itself`).
+    // GOTCHA: `CURRENT_MEDIA` and `pin_scrub` are process-global; tests that swap them serialize
+    // via `src/ui/preview_window/tests.rs::the_room_to_itself`.
     let _room = the_room_to_itself();
     let folder = std::env::temp_dir().join("pin-scrub-shown-tests");
     std::fs::create_dir_all(&folder).expect("a fixture folder");
@@ -195,16 +201,15 @@ fn a_hand_on_the_track_paints_the_frame_it_named_without_replacing_the_media() {
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     pin_scrub::forget();
 
-    // A frame of the run in hand is a playhead put down on it, which is the cheapest answer there
-    // is and the one place a hand moves the picture itself.
+    // Step 1 of `show_the_frame_of`: the frame is in the media's own run -> `show_the_frame` moves
+    // the playhead (cheapest answer, clears `shown_for_the_hand`) and returns true.
     stand(a_run(&[40, 41, 42]));
     assert!(show_the_frame_of(&path, 41), "a frame of the run in hand");
     assert_eq!(playhead(), Some(41), "and the playhead is on it");
     assert_eq!(shown(), None, "with no frame painted beside the run");
 
-    // A frame this pin decoded before is that frame *shown*, and the media is untouched: the run
-    // of the file is not walked again for a place this pin has already been, and the playhead the
-    // picture plays from stays where it was.
+    // Step 2: `pin_scrub` (or `pin_index`) holds the exact frame -> `shown_for_the_hand = Some(..)`,
+    // media run and playhead untouched, no file re-walk.
     pin_scrub::remember(&path, &a_run(&[10, 11, 12]).frames);
     stand(a_run(&[40, 41, 42]));
     assert!(
@@ -226,9 +231,8 @@ fn a_hand_on_the_track_paints_the_frame_it_named_without_replacing_the_media() {
         "and the run in hand is the whole of what the media holds"
     );
 
-    // And a frame nothing at all holds is the nearest frame of the run in hand, which is the one
-    // place a hand moves the picture itself: there is nothing to paint beside it, so the playhead is
-    // put down where the file has got to and the caller is told the exact frame is not there yet.
+    // Step 3: nothing holds the exact place -> `nearest_frame_to` of the media run (300 -> 42,
+    // 5 -> 40); own-run nearest moves the playhead and returns false (not the exact frame).
     pin_scrub::forget();
     stand(a_run(&[40, 41, 42]));
     assert!(
@@ -249,9 +253,8 @@ fn a_hand_on_the_track_paints_the_frame_it_named_without_replacing_the_media() {
     assert_eq!(shown(), None);
     assert_eq!(playhead(), Some(40), "the nearest frame of the run");
 
-    // **A release settles on the frame in hand**: the frame painted beside the run is dropped, and
-    // the playhead goes to the nearest frame the file has given the picture — nothing is decoded,
-    // and no media is installed for it.
+    // `settle_the_picture_on`: `shown_for_the_hand = None`; playhead moves to
+    // `nearest_frame_to(5)` = 40. No decode, no media replacement.
     settle_the_picture_on(5);
     assert_eq!(shown(), None, "the hand's frame goes with the hand");
     assert_eq!(
@@ -266,10 +269,9 @@ fn a_hand_on_the_track_paints_the_frame_it_named_without_replacing_the_media() {
     }
 }
 
-/// **A picture the button at the start of its bar holds stands on the frame it was held on**, and
-/// letting go plays on from that frame rather than from where its own clock had got to: the walk
-/// is not asked to move a held picture at all, and the catch-up a late playhead is given is not
-/// run on through the frames a hold lasted (see `hold_the_picture_itself` and `advance_frame`).
+/// `MediaData::paused` holds the playhead (`advance_frame` returns false without moving
+/// `current_frame` however late `last_frame_time` is); releasing rebases `last_frame_time` via
+/// `hold_the_picture_itself(false)` so the hold stretch is not caught up as a burst of frames.
 #[test]
 fn a_picture_held_by_its_button_stands_on_its_frame_and_plays_on_from_it() {
     let frames = |delays: &[u32]| {
@@ -301,7 +303,7 @@ fn a_picture_held_by_its_button_stands_on_its_frame_and_plays_on_from_it() {
 
     let mut media = frames(&[16, 16, 16, 16]);
 
-    // Held: the walk leaves it where it is, however long the hold lasts.
+    // Paused: `advance_frame` leaves `current_frame` at 0 despite a 5 s late clock.
     media.paused = true;
     media.last_frame_time = Instant::now() - Duration::from_secs(5);
     assert!(
@@ -310,8 +312,7 @@ fn a_picture_held_by_its_button_stands_on_its_frame_and_plays_on_from_it() {
     );
     assert_eq!(media.current_frame, 0, "and stands where it was held");
 
-    // Let go: it plays on from that frame rather than running through the ones a hold would have
-    // played, which is what re-basing the clock on the release is for.
+    // Released with a rebased clock (20 ms ago): advances one 16 ms frame, not the held stretch.
     media.paused = false;
     media.last_frame_time = Instant::now() - Duration::from_millis(20);
     assert!(media.advance_frame(), "and one nobody holds plays on");
@@ -321,10 +322,10 @@ fn a_picture_held_by_its_button_stands_on_its_frame_and_plays_on_from_it() {
     );
 }
 
-/// **A run that has played to its end wraps round to its own first frame**, which is the loop a
-/// picture that fits the pin's budget plays for as long as it is up: the run is held whole, plays
-/// from beginning to end, and starts again at the frame the file's order starts at — never at the
-/// frame after the one it happened to end on (see `MediaData::advance_frame`).
+/// End-of-run wrap (`MediaData::advance_frame`): `current_frame = 0` when `is_fully_loaded` or
+/// `has_all_file_frames`, `!frames_were_released()`, and `frame_of_file_start()` finds a
+/// `file_index == 0` frame. An unreleased run is kept sorted by `file_index`, so index 0 is its
+/// first place: the file's head when contiguous from 0, its own first place for a part-way run.
 #[test]
 fn a_run_that_has_played_to_its_end_wraps_round_to_its_own_first_frame() {
     let a_run = |indices: &[usize]| {
@@ -338,14 +339,14 @@ fn a_run_that_has_played_to_its_end_wraps_round_to_its_own_first_frame() {
         media.all_frames_loaded = Some(Arc::new(AtomicBool::new(true)));
         media
     };
-    // The clock owes one frame and not a stretch of them: a playhead left late is caught up through
-    // several frames at once, and what wraps is the one it lands on (see `advance_frame`).
+    // Sets a 100 ms frame late for 100 ms delays: one frame is due per call (`last_frame_time +=
+    // delay` in `advance_frame`; a larger debt skips several frames in one call).
     let a_frame_later = |media: &mut MediaData| {
         media.last_frame_time = Instant::now() - Duration::from_millis(100);
         assert!(media.advance_frame(), "a run at its end plays on");
     };
 
-    // A run the file's own order: it starts again at the frame the file begins with.
+    // Run [0,1,2,3] from its last index: wraps to index 0 = file frame 0.
     let mut media = a_run(&[0, 1, 2, 3]);
     media.current_frame = 3;
     a_frame_later(&mut media);
@@ -355,10 +356,9 @@ fn a_run_that_has_played_to_its_end_wraps_round_to_its_own_first_frame() {
         "the picture starts again at the frame the file begins with"
     );
 
-    // A run whose places are not the file's first ones — a decode begun part-way through the file
-    // answers its tail and then its head — starts again at its own first place, so the whole of it
-    // plays round: its head is not replayed on its own, which is the boomerang a wrap onto the
-    // frame carrying `0` used to leave the picture in.
+    // Part-way run [180,181,0,1] from its last index: wraps to its own index 0 (180), so the whole
+    // run cycles in order. Wrapping to the `file_index == 0` frame instead would replay only the
+    // head (0,1,0,1,...).
     let mut media = a_run(&[180, 181, 0, 1]);
     media.current_frame = 3;
     let mut played = Vec::new();
@@ -373,9 +373,9 @@ fn a_run_that_has_played_to_its_end_wraps_round_to_its_own_first_frame() {
     );
 }
 
-/// **A run whose head was never delivered holds its last frame instead of replaying its own tail**,
-/// which is the cycle a cancelled head pass used to turn into: the run holds the file's tail and no
-/// frame carrying `0`, so there is no start to wrap to and nothing wraps (see `advance_frame`).
+/// Tail-only run (`frame_of_file_start()` is `None`: head never delivered, e.g. a cancelled head
+/// pass) holds its last frame: `advance_frame` refuses the wrap arm rather than replaying the tail
+/// from its own index 0.
 #[test]
 fn a_run_whose_head_was_never_delivered_holds_its_last_frame_instead_of_replaying_it() {
     let mut media = static_image_media(
@@ -407,17 +407,16 @@ fn a_run_whose_head_was_never_delivered_holds_its_last_frame_instead_of_replayin
         "the last frame of the tail is the frame it holds"
     );
 
-    // And it holds it however long it is asked again: nothing here walks the tail round.
+    // Repeated calls stay put: nothing wraps a tail-only run.
     media.last_frame_time = Instant::now() - Duration::from_millis(500);
     assert!(!media.advance_frame());
     assert_eq!(media.current_frame_of_file(), Some(199));
 }
 
-/// **A run whose stream was cancelled holds its last frame as well**, which is the shape the fault
-/// took: a decode begun at a place answered the file's tail, its head pass was stopped part-way, and
-/// the flag the decoder leaves behind on its way out says the file is fully loaded — so the walk
-/// takes the wrap arm with a run that holds no head at all (see `cancel_background_work` and
-/// `MediaData::frame_of_file_start`).
+/// Cancelled stream (`stream_cancel` set, thread `finished`, `all_frames_loaded` false): neither
+/// `is_fully_loaded` nor `has_all_file_frames` holds, so `advance_frame` takes the hold arm and
+/// stays on the tail's last frame — never wrapping to the run's own first frame (old bug: reading
+/// thread exit as "all frames loaded"; see `cancel_background_work`, `frame_of_file_start`).
 #[test]
 fn a_run_whose_stream_was_cancelled_holds_its_last_frame_and_never_returns_to_its_tail() {
     let mut media = static_image_media(
@@ -439,8 +438,8 @@ fn a_run_whose_stream_was_cancelled_holds_its_last_frame_and_never_returns_to_it
         queue: VecDeque::new(),
         released: false,
         decoded: false,
-        // The thread has left without decoding the file whole: the flag the decoder writes as it
-        // goes says the file is not all in hand (see `load_animated_gif`).
+        // Thread left without `all_frames_loaded` ever being set (`finished` is written by the
+        // `FrameStreamFinished` drop guard, `load_animated_gif`).
         finished: true,
         total_frames: None,
     })));
@@ -470,15 +469,15 @@ fn a_run_whose_stream_was_cancelled_holds_its_last_frame_and_never_returns_to_it
     );
 }
 
-/// **A pinned picture's held run is its own budget, and a hover keeps the constant**: the room a
-/// release gives frames back in is the tray's `Performance → Memory → Animated Image` for a picture
-/// that has been pinned — which is what lets the player hold a run whole and serve a drag from it —
-/// and the module's constant for a hover, which is never dragged (see `MediaData::retained_room`).
+/// `MediaData::retained_room`: a pinned animation gets the tray's
+/// `Performance → Memory → Animated Image` budget
+/// (`crate::config::config::animated_webp_budget_bytes` minus `pin_index::held_bytes`) so a
+/// fitting run is held whole for track drags; hover and non-animation media get
+/// `ANIMATION_RETAINED_BYTES` (128 MiB).
 #[test]
 fn a_pinned_pictures_retained_room_is_its_own_budget_and_a_hover_keeps_the_constant() {
-    // The room is this test's while it stands a pin, as it is every other test's that does (see
-    // `the_room_to_itself`): the pin a neighbour's test would read here is the budget of a room this
-    // one has just changed.
+    // GOTCHA: `PIN_STATE` and `CURRENT_MEDIA` are process-global; `the_room_to_itself` serializes
+    // tests that stand a pin or replace the media.
     let _room = the_room_to_itself();
     let a_picture = |kind: MediaType| {
         static_image_media(Arc::new(ImageFrame::new(vec![0u8; 4], 1, 1, 0)), kind)
@@ -486,14 +485,14 @@ fn a_pinned_pictures_retained_room_is_its_own_budget_and_a_hover_keeps_the_const
     let budget = crate::config::config::animated_webp_budget_bytes();
     let previous_pin = take_pin_for_a_test();
 
-    // A hover: a picture that plays, held to the constant every hover's animation is held to.
+    // Hover (no pin): room is the fixed `ANIMATION_RETAINED_BYTES`.
     assert_eq!(
         a_picture(MediaType::AnimatedGif).retained_room(),
         ANIMATION_RETAINED_BYTES,
         "a hover's run keeps the constant it always had"
     );
 
-    // A pin: the same picture, held to the budget the tray's own row names.
+    // Pinned (`stand_pin`): room is `animated_webp_budget_bytes()` (tray row `Animated Image`).
     let mut pin = overlay_pin((100, 100, 400, 340), PinChrome::always());
     pin.path = std::env::temp_dir()
         .join("pin-index-tests")
@@ -511,8 +510,7 @@ fn a_pinned_pictures_retained_room_is_its_own_budget_and_a_hover_keeps_the_const
     );
     stand_pin(None);
 
-    // And a still is a picture that does not play: it is held whole either way, so its room is
-    // the constant and never the budget of a run it does not have.
+    // Still (`StaticImage`): not an animation, so room stays `ANIMATION_RETAINED_BYTES`.
     assert_eq!(
         a_picture(MediaType::StaticImage).retained_room(),
         ANIMATION_RETAINED_BYTES
@@ -521,16 +519,13 @@ fn a_pinned_pictures_retained_room_is_its_own_budget_and_a_hover_keeps_the_const
     stand_pin(previous_pin);
 }
 
-/// **A release seeks after a resize, and it seeks exactly, whether or not the file has finished
-/// streaming into the run.** A box change leaves the whole of the run the pin was playing, with the
-/// frames its own decode answers with taking their places in it (see `keep_animation_place`), so the
-/// place a hand lets go on is a frame the run holds — and a release that left the playhead alone
-/// while the stream was still filling left the picture playing on from wherever the resize had put
-/// it, which is a release that sought nowhere at all.
+/// `settle_the_picture_on` after a resize: `keep_animation_place` merges the old run with the new
+/// box's decode by `file_index` (`merge_the_run`), so the run holds every place the hand can name
+/// even while `all_frames_loaded` is false; the release lands the playhead exactly on the named
+/// place (299). Leaving the playhead untouched on a filling run sought nowhere.
 #[test]
 fn a_release_after_a_resize_seeks_to_the_frame_the_hand_left() {
-    // The media is one slot for the whole process, so the tests that stand their own in it take the
-    // room to themselves (see `the_room_to_itself`).
+    // GOTCHA: `CURRENT_MEDIA` is process-global; serialize via `the_room_to_itself`.
     let _room = the_room_to_itself();
     let frame = |file_index: usize, side: u32| {
         let mut frame = ImageFrame::new(vec![0u8; 4], side, side, 100);
@@ -539,8 +534,8 @@ fn a_release_after_a_resize_seeks_to_the_frame_the_hand_left() {
     };
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
 
-    // The run the box change left: the file's places, the frame the pin was on drawn at the box the
-    // window is now, and a stream still filling the rest of it.
+    // Run a box-change merge leaves: places 0..300, frame 140 at the new 8x8 box (others 4x4),
+    // stream still filling (`all_frames_loaded` false).
     let mut media = static_image_media(frame(140, 8), MediaType::AnimatedGif);
     media.frames = (0..300).map(|index| frame(index, 4)).collect();
     media.frames[140] = frame(140, 8);
@@ -579,14 +574,13 @@ fn a_release_after_a_resize_seeks_to_the_frame_the_hand_left() {
     }
 }
 
-/// **And a hand that names a place mid-drag is shown that place as soon as the run holds it**, rather
-/// than only once the whole of the file has streamed into the run: the decode a box change asks for
-/// is answered a frame at a time, and every place the file has is a place the run the resize left
-/// still holds (see `show_the_frame_of`).
+/// Track scrub while the stream still fills: `show_the_frame_of` step 1 answers from the media run
+/// (`MediaData::show_the_frame`) before waiting for `all_frames_loaded`, because
+/// `keep_animation_place` merged the old run's places into the new media. Both 10 and 200 are in
+/// the run -> exact answers, playhead moved, `shown_for_the_hand` stays `None`.
 #[test]
 fn a_hand_on_the_track_is_shown_the_place_it_names_while_the_stream_is_still_filling() {
-    // The media is one slot for the whole process, so the tests that stand their own in it take the
-    // room to themselves (see `the_room_to_itself`).
+    // GOTCHA: `CURRENT_MEDIA` is process-global; serialize via `the_room_to_itself`.
     let _room = the_room_to_itself();
     let frame = |file_index: usize, side: u32| {
         let mut frame = ImageFrame::new(vec![0u8; 4], side, side, 100);
@@ -655,11 +649,10 @@ fn a_hand_on_the_track_is_shown_the_place_it_names_while_the_stream_is_still_fil
     }
 }
 
-/// **A decode that ended short of the file is not the file**, and the three answers it feeds are
-/// three different facts: the thread is gone (so nothing is streaming and no spinner turns for it),
-/// the file is *not* in hand whole (so the playhead has no start to wrap to), and the run the pin
-/// holds is one it cannot play as it stands (see `MediaData::stream_has_finished`,
-/// `is_fully_loaded` and `run_stopped_short`).
+/// Short decode answers three distinct facts: `stream_has_finished` true (thread gone -> not
+/// `is_streaming`, no spinner), `is_fully_loaded` false (run cannot wrap) and `run_stopped_short`
+/// true (pin take-up forces its own run; see `MediaData::stream_has_finished`, `is_fully_loaded`,
+/// `run_stopped_short`).
 #[test]
 fn a_decode_that_ended_short_stops_streaming_without_the_file_being_whole() {
     let mut media = static_image_media(
@@ -678,8 +671,7 @@ fn a_decode_that_ended_short_stops_streaming_without_the_file_being_whole() {
         })
         .collect();
     media.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
-    // A pass still running: the thread has not left, and the file it is filling is a picture that
-    // plays as it always did.
+    // Stream still running (`finished` false): `is_streaming` true, `run_stopped_short` false.
     media.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
         queue: VecDeque::new(),
         released: false,
@@ -696,9 +688,9 @@ fn a_decode_that_ended_short_stops_streaming_without_the_file_being_whole() {
         "and one that has not stopped short"
     );
 
-    // The pass is cancelled on its way out — the thread leaves without the whole file ever arriving.
-    // The run is short of the file, and the player must not read the thread's end as "all frames
-    // loaded": that lie is what a run of the file's tail wrapped round to its own first frame for.
+    // Thread leaves without setting `all_frames_loaded` (finished = true, flag stays false);
+    // `cancel_background_work` only sets the stop flag. Reading thread exit as "all frames loaded"
+    // is what let a tail-only run wrap to its own first frame.
     if let Some(shared) = media.shared_frames.as_ref() {
         if let Ok(mut streamed) = shared.lock() {
             streamed.finished = true;
@@ -724,39 +716,39 @@ fn a_decode_that_ended_short_stops_streaming_without_the_file_being_whole() {
     );
 }
 
-/// **A picture a pin takes up from its hover is decoded again only where the hover left it short**:
-/// a decode that stopped, one that gave frames back under the hover's smaller room, and a frame too
-/// small for the band the pin draws it in. A run that is none of those is the picture the pin would
-/// decode for itself, and a second decode of it is the same frames paid for twice.
+/// `a_pinned_picture_needs_its_own_run` = `stopped_short || released || held < content` on either
+/// axis (held/content in pixels): a pin decodes its own run only when the hover media stopped
+/// short, released frames, or is smaller than the content band. Otherwise the hover run is already
+/// the run the pin would decode.
 #[test]
 fn a_pinned_picture_asks_for_its_own_run_only_where_the_hover_left_it_short() {
-    // A run whose decode stopped short, whatever size its frames are.
+    // stopped_short = true: decode ended before the whole file, any frame size.
     assert!(
         a_pinned_picture_needs_its_own_run((400, 300), (400, 300), true, false),
         "a decode that ended without the file is a run the pin cannot play"
     );
-    // A run that gave frames back under the hover's room: the pin's own budget would have kept them.
+    // released = true: frames were given back under the hover room (`frames_were_released`);
+    // they cannot be recovered.
     assert!(
         a_pinned_picture_needs_its_own_run((400, 300), (400, 300), false, true),
         "a released run is short of the frames the pin's own room would have held"
     );
-    // A frame smaller than the band the pin draws the picture in.
+    // held 200x150 < content 400x300 on both axes -> own decode for the band's pixels.
     assert!(
         a_pinned_picture_needs_its_own_run((200, 150), (400, 300), false, false),
         "a frame smaller than the band is a picture drawn soft where the file has the pixels"
     );
-    // And the healthy, large-enough run: nothing is owed.
+    // Healthy 800x600 run >= 400x300 content -> false (nothing owed).
     assert!(
         !a_pinned_picture_needs_its_own_run((800, 600), (400, 300), false, false),
         "a run the hover finished at a size that covers the band is the run the pin would decode"
     );
 }
 
-/// **A relayout of a picture the pin cannot play as it stands is installed even where its frames are
-/// no bigger than the ones in hand.** `adds_nothing` exists to keep a healthy run from being replaced
-/// by the same pixels for a box it already covers; a run whose decode stopped short, or one that gave
-/// frames back, is not that run — and dropping the answer is a frozen picture the decode was asked
-/// for to unfreeze (see `take_pin_relayout`).
+/// `take_pin_relayout`'s `adds_nothing` gate (skip an animation answer no bigger than the held
+/// frame on both axes) is bypassed when `held_is_short` (`run_stopped_short()` or
+/// `frames_were_released()`) holds: an equal-size answer still installs, since dropping it would
+/// leave the stopped-short run frozen (it cannot advance without a whole decode).
 #[test]
 fn a_relayout_replaces_a_run_that_stopped_short_however_small_its_answer_is() {
     let _room = the_room_to_itself();
@@ -774,7 +766,8 @@ fn a_relayout_replaces_a_run_that_stopped_short_however_small_its_answer_is() {
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The run the hover left: the file's tail, its head pass cancelled, at the band's own size.
+    // Held run left by the hover: tail 180..199, stream finished without `all_frames_loaded`,
+    // 400x400 frames (>= the 400x300 band).
     let mut held = static_image_media(frame(400, 180), MediaType::AnimatedGif);
     held.frames = (180..200).map(|index| frame(400, index)).collect();
     held.current_frame = 0;
@@ -790,7 +783,7 @@ fn a_relayout_replaces_a_run_that_stopped_short_however_small_its_answer_is() {
         *current = Some(held);
     }
 
-    // An answer of exactly the size in hand, which a healthy run's box change is dropped for.
+    // Answer frames are 400x400 (same as held): `adds_nothing` would drop this for a healthy run.
     let (answer, answers) = channel();
     let mut decoded = static_image_media(frame(400, 180), MediaType::AnimatedGif);
     decoded.frames = (180..185).map(|index| frame(400, index)).collect();
@@ -831,17 +824,18 @@ fn a_relayout_replaces_a_run_that_stopped_short_however_small_its_answer_is() {
     stand_pin(previous_pin);
 }
 
-/// **A run held at its room with nothing ahead of the playhead still advances**, which is the
-/// deadlock two frames as large as the whole room used to be: the window refused to drain a frame it
-/// had no room for, and the release was gated behind a frame behind the playhead it did not have — so
-/// the picture stood on its last frame while the decoder parked in `await_frame_queue_room` (see
-/// `MediaData::sync_shared_frames` and `release_played_frames`).
+/// Starved-playhead release: two frames each just over half of `ANIMATION_RETAINED_BYTES` are
+/// together over the room, and the playhead sits on the last frame held. `sync_shared_frames` sees
+/// `frames.len() <= current_frame + 1` (`starved`), calls `release_played_frames(true)` (skips the
+/// `ANIMATION_RELEASE_BYTES` threshold, keeps only the playhead frame) and drains queued frames —
+/// without this the decoder parked in `await_frame_queue_room` (frozen picture).
 #[test]
 fn two_frames_as_large_as_the_whole_room_still_advance_one_frame_at_a_time() {
     let _room = the_room_to_itself();
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
 
-    // A hover's room, which is the smaller of the two: two frames are the whole of it.
+    // Not pinned: `retained_room()` = `ANIMATION_RETAINED_BYTES` (128 MiB); each large frame is
+    // 64 MiB + 1 byte, so two exceed it.
     let large_side = ANIMATION_RETAINED_BYTES / 2 + 1;
     let large = |file_index: usize| {
         let mut frame = ImageFrame::new(vec![0u8; large_side], 1, 1, 50);
@@ -856,7 +850,7 @@ fn two_frames_as_large_as_the_whole_room_still_advance_one_frame_at_a_time() {
 
     let mut media = static_image_media(large(0), MediaType::AnimatedGif);
     media.frames = vec![large(0), large(1)];
-    // The playhead stands on the last frame the run holds, which is the frame the deadlock was.
+    // Playhead on the last held frame (index 1 -> file place 1): the starved case.
     media.current_frame = 1;
     media.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
     media.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
@@ -887,7 +881,7 @@ fn two_frames_as_large_as_the_whole_room_still_advance_one_frame_at_a_time() {
         "on the frame the queue has been waiting to hand over"
     );
 
-    // And the next tick goes on from there rather than stalling again.
+    // Next tick: queued frames already drained; advances to file place 3, keeping the release.
     media.last_frame_time = Instant::now() - Duration::from_millis(60);
     assert!(media.advance_frame(), "and it goes on moving");
     assert_eq!(
@@ -905,10 +899,10 @@ fn two_frames_as_large_as_the_whole_room_still_advance_one_frame_at_a_time() {
     }
 }
 
-/// **A media put down stops its stream**, whichever road dropped it: a hover replaced by another, a
-/// pin taken down, a load answered for a window that has gone. A decoder left running for a picture
-/// nothing draws is a thread parked in `await_frame_queue_room` for the rest of the run (see
-/// `MediaData`'s `Drop`).
+/// `Drop for MediaData` calls `cancel_background_work`, setting the held `stream_cancel` flag
+/// (Release) whichever road dropped the media (hover replaced, pin taken down, load for a gone
+/// window) — an uncancelled decoder would stay parked in
+/// `src/ui/preview_window/animated.rs::await_frame_queue_room`.
 #[test]
 fn a_media_put_down_stops_the_stream_behind_it() {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -926,10 +920,11 @@ fn a_media_put_down_stops_the_stream_behind_it() {
     );
 }
 
-/// **A pin taken up is a pin to the hover's own dismissals.** The middle-click that pins a file is a
-/// click on the item — it raises the listing and moves the focus — and every hide the Explorer hook
-/// sends behind it would otherwise stop the animation the pin is inheriting, leaving the file frozen
-/// on the frame the press landed on (see `PinnedTakeUp` and `requests::hide_preview`).
+/// `PinnedTakeUp` (RAII guard on `pin_take_up_in_flight`) makes
+/// `src/ui/preview_window/requests.rs::hide_preview` early-return
+/// for the in-flight take-up: the pinning middle-click raises the listing and moves focus, and the
+/// Explorer hook's hides behind it would otherwise cancel the inherited animation and freeze it on
+/// the press frame. The guard clears the flag on drop however the take-up ends.
 #[test]
 fn a_hovers_dismissal_leaves_a_take_up_in_flight_alone() {
     let _room = the_room_to_itself();
@@ -973,10 +968,11 @@ fn a_hovers_dismissal_leaves_a_take_up_in_flight_alone() {
     stand_pin(previous_pin);
 }
 
-/// **A capture taken mid-scrub settles the picture where the hand left it.** A scrub abandoned by a
-/// lost capture never reaches its release, so the frame painted beside the media and the hold across
-/// the playhead would both be left standing — a picture frozen on a frame it was only being shown
-/// while the hand was on the track (see `pin_capture_lost` and `settle_the_picture_on`).
+/// `src/ui/preview_window/pin_drag.rs::pin_capture_lost` mid-scrub: a lost capture never reaches
+/// `pinned_transport_release`,
+/// so the captured `fps.seeking_frame` is read before state clears, `settle_the_picture_on(frame)`
+/// drops `shown_for_the_hand` and lands the playhead on the nearest run frame, and
+/// `hold_the_picture_on_its_frame(false)` releases the picture hold.
 #[test]
 fn a_capture_taken_mid_scrub_settles_the_picture_where_the_hand_left_it() {
     let _room = the_room_to_itself();
@@ -990,7 +986,7 @@ fn a_capture_taken_mid_scrub_settles_the_picture_where_the_hand_left_it() {
     };
     let mut media = static_image_media(frame(0), MediaType::AnimatedGif);
     media.frames = (0..5).map(frame).collect();
-    // The frame the hand was being shown, painted beside the run rather than in it.
+    // Frame painted beside the run (not in it): `shown_for_the_hand`.
     media.shown_for_the_hand = Some(frame(3));
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(media);
@@ -1043,10 +1039,9 @@ fn a_capture_taken_mid_scrub_settles_the_picture_where_the_hand_left_it() {
     stand_pin(previous_pin);
 }
 
-/// **A swap lets go of a drag that was aimed at the file it is leaving.** The pin standing until the
-/// take-up lands is still the outgoing file's, and its aim is a frame of that file's run: left
-/// standing, the incoming file's bar is drawn at — and seeked to — a place the old one named (see
-/// `reconcile_swap_take_up`).
+/// `reconcile_swap_take_up` clears outgoing-file drag state (`PinFps::seeking`, `seeking_frame`,
+/// `dragging`, `held`; `PinTransport::seeking`, `pressed`) before the take-up replaces the pin:
+/// left standing, the incoming file's bar would paint/seek at the outgoing file's frame/second.
 #[test]
 fn a_swap_lets_go_of_a_drag_aimed_at_the_file_it_is_leaving() {
     let _room = the_room_to_itself();
@@ -1083,12 +1078,13 @@ fn a_swap_lets_go_of_a_drag_aimed_at_the_file_it_is_leaving() {
     stand_pin(previous_pin);
 }
 
-/// The place in the file each frame in hand carries, in the order the run holds them.
+/// `file_index` of each frame in `media.frames`, in run order.
 fn places_of_the_run(media: &MediaData) -> Vec<usize> {
     media.frames.iter().map(|frame| frame.file_index).collect()
 }
 
-/// Answer the stream in hand with the given places, as a decoder that has just decoded them does.
+/// Push one 1x1 frame per `place` (as `file_index`) onto `media.shared_frames` queue like a fresh
+/// decoder answer, then drain it into the run via `MediaData::sync_shared_frames`.
 fn the_stream_answers(media: &mut MediaData, places: impl IntoIterator<Item = usize>) {
     let shared = media.shared_frames.as_ref().expect("a stream").clone();
     if let Ok(mut streamed) = shared.lock() {
@@ -1101,15 +1097,14 @@ fn the_stream_answers(media: &mut MediaData, places: impl IntoIterator<Item = us
     media.sync_shared_frames();
 }
 
-/// **A hover's released run taken up into a pin is the file in its own order again**, which is the
-/// boomerang a take-up used to leave behind: the hover's room gave the file's head back, the pin
-/// merged the tail it inherited with its own resumed decode, and the head the stream answered last
-/// was pushed behind that tail — so the playhead had nowhere to go but round the head it happened to
-/// end on, for ever (see `keep_animation_place`, `MediaData::sync_shared_frames` and `advance_frame`).
+/// Take-up merge (`keep_animation_place` -> `merge_the_run`): hover run 14..=25 (released; head
+/// 0..=13 given back under the hover room) merged with resumed answer places 15,16 stays 14..=25 in
+/// file order. The stream then answers 26..=59 and the head 0..=13: unreleased `sync_shared_frames`
+/// inserts each absent place at its sorted `file_index`, so the run becomes 0..=59 with the
+/// playhead still on place 15 and `advance_frame` cycles the whole file.
 #[test]
 fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_loops_its_head() {
-    // The media is one slot for the whole process, so this test takes the room to itself (see
-    // `the_room_to_itself`).
+    // GOTCHA: `CURRENT_MEDIA` is process-global; serialize via `the_room_to_itself`.
     let _room = the_room_to_itself();
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let frame = |file_index: usize| {
@@ -1118,8 +1113,8 @@ fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_lo
         Arc::new(frame)
     };
 
-    // The hover: the file from its 14th place onward, the places before it given back under the room
-    // a hover holds its animations to, and a playhead on the file's 15th place.
+    // Hover: frames 14..=25, `released: true` (head 0..=13 given back), playhead index 1 = file
+    // place 15.
     let mut hover = static_image_media(frame(14), MediaType::AnimatedGif);
     hover.frames = (14..=25).map(frame).collect();
     hover.current_frame = 1;
@@ -1134,8 +1129,8 @@ fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_lo
         *current = Some(hover);
     }
 
-    // The pin's own decode of the box it now has, begun at the place the pin was at: what it answers
-    // is the frames from that place onward, and the run it is put into is the one the hover played.
+    // Pin's resumed decode: startup answer places 15,16 (`ANIMATION_STARTUP_FRAMES` = 2), merged into
+    // the hover run by `keep_animation_place`.
     let mut resumed = static_image_media(frame(15), MediaType::AnimatedGif);
     resumed.frames = (15..15 + ANIMATION_STARTUP_FRAMES).map(frame).collect();
     resumed.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
@@ -1158,7 +1153,7 @@ fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_lo
         "and the playhead is where the hover's was"
     );
 
-    // The rest of the file's tail, which is what a decode begun at the 15th place goes on answering.
+    // Tail after the resume place: stream answers 26..=59; playhead stays on place 15.
     the_stream_answers(&mut media, 26..=59);
     assert_eq!(
         media.current_frame_of_file(),
@@ -1166,7 +1161,8 @@ fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_lo
         "frames arriving after the playhead do not move it"
     );
 
-    // And then the head the hover had given back, which the stream answers last.
+    // Head the hover gave back: stream answers 0..=13; sorted insert shifts the playhead index to
+    // keep place 15.
     the_stream_answers(&mut media, 0..=13);
     assert_eq!(
         places_of_the_run(&media),
@@ -1181,8 +1177,8 @@ fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_lo
          its index and not itself"
     );
 
-    // The decode finished the file, so the run is the file entire and plays round as many times as it
-    // is up for.
+    // `all_frames_loaded = true`: 120 calls at 150 ms against 100 ms delays advance one frame each
+    // (`last_frame_time += 100` leaves 50 ms), from place 15 -> 16..=59, 0..=59, 0..=15.
     media.all_frames_loaded = Some(Arc::new(AtomicBool::new(true)));
     let mut played = Vec::new();
     for _ in 0..120 {
@@ -1202,10 +1198,10 @@ fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_lo
     }
 }
 
-/// **A released run is the file played round out of the decoder's queue**, so a head pass is not one
-/// to stop at the place a resumed decode began: the pass that follows begins at the file's first
-/// frame, and the head would be delivered a second time before the tail was ever reached — the head
-/// played twice over rather than the file once (see the pass rule in `load_animated_gif`).
+/// Released resumed decode pass rule (`load_animated_gif`): once `released` is set the head pass
+/// must NOT stop at `resume_at` (`stop_at = None`); the replay pass runs from frame 0 through the
+/// whole file, delivering 6..=19 then 0..=19 cycled — not stopping the head at `resume_at` and
+/// re-delivering `0..resume_at` before the full replay from 0.
 #[test]
 fn a_released_resumed_decode_delivers_the_files_head_and_tail_once_and_in_order() {
     let folder = std::env::temp_dir().join("pin-frames-play-stream-tests");
@@ -1229,9 +1225,9 @@ fn a_released_resumed_decode_delivers_the_files_head_and_tail_once_and_in_order(
         "the startup answer is the frames from the place onward"
     );
 
-    // **The decoder parks once its queue is full**, which is the one moment it can be shown a release
-    // before the pass it is in ends: the tail is decoded into a queue that is not being taken, and the
-    // thread waits there.
+    // Decoder parks once its queue reaches `ANIMATION_QUEUE_FRAMES` (6): the tail pass has filled
+    // the queue with 6..11 and blocks in `await_frame_queue_room`, so setting `released` here is
+    // seen before its pass ends.
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         let queued = shared
@@ -1252,8 +1248,8 @@ fn a_released_resumed_decode_delivers_the_files_head_and_tail_once_and_in_order(
         streamed.released = true;
     }
 
-    // The stream owes the file from the frame after the startup answer onward, and then the file's
-    // head and its whole of it round again.
+    // After startup answer 4,5 the stream owes 6..=19, then 0..=19 cycled twice (40 frames): the
+    // released pass replays from frame 0.
     let answered_from = 4 + ANIMATION_STARTUP_FRAMES;
     let mut delivered = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1265,8 +1261,7 @@ fn a_released_resumed_decode_delivers_the_files_head_and_tail_once_and_in_order(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    // A released run is decoded round and round for as long as the picture is up, so the stream is
-    // stopped rather than waited on.
+    // Released run replays indefinitely; cancel the decoder instead of waiting for it to stop.
     media.cancel_background_work();
 
     assert_eq!(
@@ -1282,10 +1277,9 @@ fn a_released_resumed_decode_delivers_the_files_head_and_tail_once_and_in_order(
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A pass that fails part-way through a file is not the file**, and the three answers the run feeds
-/// are three different facts: the thread has left (so nothing is streaming and no spinner turns for
-/// it), the file is *not* in hand whole, and the run the pin holds is one it cannot play as it stands
-/// (see `MediaData::stream_has_finished`, `is_fully_loaded` and `run_stopped_short`).
+/// Truncated-file pass: the decoder fails mid-file (`failed` -> no replay, `decoded_whole` false),
+/// so `stream_has_finished` is true, `is_fully_loaded` false and `run_stopped_short` true (see
+/// `MediaData::stream_has_finished`, `is_fully_loaded`, `run_stopped_short`).
 #[test]
 fn a_pass_that_fails_part_way_through_a_file_never_marks_the_file_whole() {
     let folder = std::env::temp_dir().join("pin-frames-play-broken-tests");
@@ -1293,8 +1287,8 @@ fn a_pass_that_fails_part_way_through_a_file_never_marks_the_file_whole() {
     let path = folder.join("broken.gif");
     a_gif_of_places(&path, 8);
 
-    // Six bytes off the end is inside the image data of the frame the file ends on: a decoder answers
-    // the frames before it and then fails rather than reaching a clean end of file.
+    // Truncate 6 bytes off the GIF end: inside the last frame's image data, so the decoder yields
+    // the earlier frames then hits a read error (`failed`) instead of a clean EOF.
     let whole = std::fs::read(&path).expect("the fixture read back");
     std::fs::write(&path, &whole[..whole.len() - 6]).expect("a truncated file");
 
@@ -1328,12 +1322,10 @@ fn a_pass_that_fails_part_way_through_a_file_never_marks_the_file_whole() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A run that already holds every place of a file plays round before the pass that sharpens the
-/// file's head has ended**, which is what a take-up of a hover that decoded the file whole leaves:
-/// the frames are the file entire and the pass still running is only redrawing places already in
-/// hand. Reading the file as short until that pass ended froze the picture on the file's last frame,
-/// with the seekbar a frame shy of its end, until the sharpening finished (see
-/// `has_all_file_frames`).
+/// `has_all_file_frames` lets a run wrap before `all_frames_loaded`: with
+/// `streamed.total_frames = Some(12)` from the pass that reached EOF and `frames` the contiguous
+/// file 0..12 with no release, `advance_frame` wraps to frame 0 while the head pass still runs.
+/// Waiting for `all_frames_loaded` froze the last frame.
 #[test]
 fn a_run_of_the_whole_file_wraps_while_its_head_is_still_being_sharpened() {
     let frame = |file_index: usize| {
@@ -1346,8 +1338,8 @@ fn a_run_of_the_whole_file_wraps_while_its_head_is_still_being_sharpened() {
     media.frames = (0..12).map(frame).collect();
     media.current_frame = 11;
     media.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
-    // The resume the take-up asked for reached the end of the file, so its length is known — and the
-    // pass that answers the file's head is the one still to run.
+    // Resume read to EOF (`total_frames = Some(12)`) while `finished`/`decoded` stay false: head pass
+    // still running.
     media.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
         queue: VecDeque::new(),
         released: false,
@@ -1376,15 +1368,13 @@ fn a_run_of_the_whole_file_wraps_while_its_head_is_still_being_sharpened() {
     );
 }
 
-/// **A warm hover taken up into a pin carries the length of its file with it.** The hover's run is the
-/// file entire, so its length is the run's own, and the answer the take-up brings has not read the
-/// file to its end yet: without the length the merged run holds every place of the file and still
-/// reads as short of it, which is the picture stopped on its last frame until the resume ends (see
-/// `keep_animation_place` and `known_frame_count`).
+/// `keep_animation_place` carries `known_frame_count()` across a take-up: a fully loaded hover run
+/// 0..12 yields `known_total = Some(12)`; the resumed answer (places 3,4; not read to EOF) inherits
+/// it in `known_total_frames`. Without it the merged 0..12 run reads as short
+/// (`known_frame_count` None) and `advance_frame` holds its last frame instead of wrapping.
 #[test]
 fn a_warm_hover_taken_up_into_a_pin_carries_the_length_of_its_file() {
-    // The media is one slot for the whole process, so this test takes the room to itself (see
-    // `the_room_to_itself`).
+    // GOTCHA: `CURRENT_MEDIA` is process-global; serialize via `the_room_to_itself`.
     let _room = the_room_to_itself();
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let frame = |file_index: usize| {
@@ -1393,8 +1383,7 @@ fn a_warm_hover_taken_up_into_a_pin_carries_the_length_of_its_file() {
         Arc::new(frame)
     };
 
-    // The hover: the file decoded whole at its own box, so its run is the file and its length is the
-    // run's own.
+    // Hover: whole file 0..12 already decoded (`all_frames_loaded = true`), playhead on place 3.
     let mut hover = static_image_media(frame(0), MediaType::AnimatedGif);
     hover.frames = (0..12).map(frame).collect();
     hover.current_frame = 3;
@@ -1403,8 +1392,8 @@ fn a_warm_hover_taken_up_into_a_pin_carries_the_length_of_its_file() {
         *current = Some(hover);
     }
 
-    // The answer the take-up brings: a decode begun at the place the pin was at, with nothing of the
-    // file read to its end yet.
+    // Take-up answer: resumed at place 3 (startup frames 3,4), `all_frames_loaded = false`, no total
+    // yet.
     let mut resumed = static_image_media(frame(3), MediaType::AnimatedGif);
     resumed.frames = (3..3 + ANIMATION_STARTUP_FRAMES).map(frame).collect();
     resumed.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
@@ -1446,10 +1435,9 @@ fn a_warm_hover_taken_up_into_a_pin_carries_the_length_of_its_file() {
     }
 }
 
-/// **A run of a file nothing has read to its end holds the last frame it has.** A stream still filling
-/// is not a place to wrap from: the frames in hand are the file's beginning and the rest of it is
-/// still arriving, so wrapping is the picture starting the file over at every tick (see
-/// `advance_frame` and `known_frame_count`).
+/// Incomplete stream (`all_frames_loaded` false, `total_frames` None): `known_frame_count()` None
+/// and `has_all_file_frames()` false, so `advance_frame` holds the last frame (place 5) rather
+/// than wrapping the prefix while the rest arrives.
 #[test]
 fn an_incomplete_stream_holds_its_last_frame_until_the_rest_of_the_file_arrives() {
     let frame = |file_index: usize| {
@@ -1486,21 +1474,20 @@ fn an_incomplete_stream_holds_its_last_frame_until_the_rest_of_the_file_arrives(
     );
     assert_eq!(media.current_frame_of_file(), Some(5));
 
-    // And it holds it for as long as the rest of the file is still to come.
+    // Fresh 500 ms debt: still holds place 5.
     media.last_frame_time = Instant::now() - Duration::from_millis(500);
     assert!(!media.advance_frame());
     assert_eq!(media.current_frame_of_file(), Some(5));
 }
 
-/// **A run missing the file's head holds its last frame until that head arrives, and then plays the
-/// whole of the file round** — even though the pass that sharpens the places between is still to run.
-/// A released hover hands a pin the file's tail; the resumed decode says how long the file is; and the
-/// places before the tail are what make the run the file, not the sharpening of the places it already
-/// holds (see `keep_animation_place`, `has_all_file_frames`).
+/// Taken-up tail run and late head (`keep_animation_place`): hover run 10..20 merged with resumed
+/// answer places 12,13; `streamed.total_frames = Some(20)` is copied by `sync_shared_frames` into
+/// `known_total_frames` (queue empty) while head places 0..=9 are missing, so `has_all_file_frames()`
+/// is false and `advance_frame` holds place 19. Once 0..=9 arrive (sorted insert) the run is 0..20
+/// and wraps to 0, though `all_frames_loaded` is still false.
 #[test]
 fn a_taken_up_run_missing_its_head_holds_and_then_plays_the_whole_file_round() {
-    // The media is one slot for the whole process, so this test takes the room to itself (see
-    // `the_room_to_itself`).
+    // GOTCHA: `CURRENT_MEDIA` is process-global; serialize via `the_room_to_itself`.
     let _room = the_room_to_itself();
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let frame = |file_index: usize| {
@@ -1509,8 +1496,8 @@ fn a_taken_up_run_missing_its_head_holds_and_then_plays_the_whole_file_round() {
         Arc::new(frame)
     };
 
-    // The hover: the file from its 11th place onward, the places before it given back under the room
-    // a hover holds its animations to.
+    // Hover: frames 10..19, `released: true` (head 0..9 given back), playhead index 2 = file place
+    // 12.
     let mut hover = static_image_media(frame(10), MediaType::AnimatedGif);
     hover.frames = (10..20).map(frame).collect();
     hover.current_frame = 2;
@@ -1526,7 +1513,7 @@ fn a_taken_up_run_missing_its_head_holds_and_then_plays_the_whole_file_round() {
         *current = Some(hover);
     }
 
-    // The answer the take-up brings: a decode begun at the place the pin was at.
+    // Take-up answer: resumed decode at place 12 (startup frames 12,13).
     let mut resumed = static_image_media(frame(12), MediaType::AnimatedGif);
     resumed.frames = (12..12 + ANIMATION_STARTUP_FRAMES).map(frame).collect();
     resumed.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
@@ -1544,14 +1531,14 @@ fn a_taken_up_run_missing_its_head_holds_and_then_plays_the_whole_file_round() {
         "the run the pin inherits is the hover's own places"
     );
 
-    // The resume reads the file to its end, so the file's length is known — and its head has not been
-    // decoded yet, so the run is short of the file by exactly the places before it.
+    // Resume reached EOF: `streamed.total_frames = Some(20)`; head 0..9 not decoded yet, so the run
+    // holds only 10..19.
     let shared = media.shared_frames.clone().expect("a stream");
     if let Ok(mut streamed) = shared.lock() {
         streamed.total_frames = Some(20);
     }
-    // Nothing is in the queue to take — the resumed pass had answered every frame it pushes before it
-    // reached the end — and the length is the media's own all the same.
+    // Queue empty: `sync_shared_frames` still copies `streamed.total_frames` into
+    // `known_total_frames` under the shared lock.
     media.sync_shared_frames();
     assert_eq!(
         media.known_total_frames,
@@ -1568,8 +1555,8 @@ fn a_taken_up_run_missing_its_head_holds_and_then_plays_the_whole_file_round() {
     );
     assert_eq!(media.current_frame_of_file(), Some(19));
 
-    // The head arrives, in the file's own order, and the run is the file entire the moment it does —
-    // the pass that sharpens the places between is still to run.
+    // Stream answers head 0..=9: sorted insert puts 0..9 before the tail; playhead index shifts +10
+    // to keep place 19.
     the_stream_answers(&mut media, 0..=9);
     assert_eq!(
         places_of_the_run(&media),
@@ -1582,8 +1569,7 @@ fn a_taken_up_run_missing_its_head_holds_and_then_plays_the_whole_file_round() {
         "and the playhead stays on the place it was on"
     );
 
-    // The clock owes one frame and not a stretch of them, which is what the walk catches up through
-    // (see `advance_frame`).
+    // Fresh 150 ms debt for 100 ms delays: one frame due -> wrap to frame 0.
     media.last_frame_time = Instant::now() - Duration::from_millis(150);
     assert!(
         media.advance_frame(),
@@ -1600,10 +1586,9 @@ fn a_taken_up_run_missing_its_head_holds_and_then_plays_the_whole_file_round() {
     }
 }
 
-/// **A pass that reads a file to its end says how long the file is, and a pass that was stopped short
-/// says nothing.** The count is the file's only once every frame of it has been read: a run told the
-/// length of a fragment holds it as the whole file and wraps there (see
-/// `StreamedFrames::total_frames`).
+/// `StreamedFrames::total_frames` is written only by a non-cancelled, non-failed pass that ran to
+/// EOF with `stop_at = None` (not a head pass stopped at `resume_at`); a fragment's end never records
+/// a length.
 #[test]
 fn a_pass_that_reads_a_file_to_its_end_says_how_long_the_file_is() {
     let folder = std::env::temp_dir().join("pin-frames-play-total-tests");
@@ -1611,8 +1596,8 @@ fn a_pass_that_reads_a_file_to_its_end_says_how_long_the_file_is() {
     let path = folder.join("resumed.gif");
     a_gif_of_places(&path, 8);
 
-    // A decode begun at the file's fifth place: two startup frames in hand, and the two frames after
-    // them are the whole of the resumed pass, which runs to the end of the file.
+    // Resume at place 4: startup answer 4,5; pass 1 continues at 6, decodes 6,7 to EOF and records
+    // total 8.
     let mut media = load_animated_gif(
         &path,
         64,
@@ -1641,9 +1626,9 @@ fn a_pass_that_reads_a_file_to_its_end_says_how_long_the_file_is() {
         "the file's own length, read off the pass that reached its end"
     );
 
-    // And a pass that is stopped short of its file never says the file is that long: a file longer
-    // than the decoder's queue parks on the frames it has answered, and the count it reached is the
-    // count of a fragment.
+    // Pass cancelled before EOF records no total: only an uncancelled EOF pass sets `total_frames`
+    // (pass rule in `src/ui/preview_window/animated.rs`), so this 20-frame file stays unknown when
+    // stopped short.
     let path = folder.join("a-file-longer-than-the-queue.gif");
     a_gif_of_places(&path, 20);
     let mut media = load_animated_gif(
@@ -1681,10 +1666,10 @@ fn a_pass_that_reads_a_file_to_its_end_says_how_long_the_file_is() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A relayout whose decode has stopped short of the place the pin has played to is put down rather
-/// than waited on for ever.** The answer holds the file's tail and nothing will deliver the places
-/// between, so holding the relayout is the picture frozen on the frame the box change found it on
-/// (see `take_pin_relayout`).
+/// `take_pin_relayout` drops a pending answer whose stream finished without `is_fully_loaded`
+/// (`stream_has_finished && !is_fully_loaded` = `run_stopped_short`) while lacking a frame at or past
+/// the pin's file place (wanted 34; answer holds 30..32): `relayout.take()` runs `Drop` (sets
+/// `cancel`, cancels the decoded media) instead of holding the relayout forever.
 #[test]
 fn a_relayout_that_stopped_short_of_the_place_the_pin_played_to_is_put_down() {
     let _room = the_room_to_itself();
@@ -1701,8 +1686,7 @@ fn a_relayout_that_stopped_short_of_the_place_the_pin_played_to_is_put_down() {
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The picture the pin is showing: the file from its 31st place, playing, with its playhead well
-    // past the places the box change's answer has decoded.
+    // Pin media: frames 30..59, playhead index 4 = file place 34, stream unfinished.
     let mut held = static_image_media(frame(30), MediaType::AnimatedGif);
     held.frames = (30..60).map(frame).collect();
     held.current_frame = 4;
@@ -1718,8 +1702,8 @@ fn a_relayout_that_stopped_short_of_the_place_the_pin_played_to_is_put_down() {
         *current = Some(held);
     }
 
-    // The answer: a decode begun at the 30th place whose pass stopped part-way, so the frame the pin
-    // has played to is one it will never hold.
+    // Answer: resumed at 30, frames 30..32 only, stream finished without `all_frames_loaded` -> never
+    // holds 34.
     let (answer, answers) = channel();
     let mut decoded = static_image_media(frame(30), MediaType::AnimatedGif);
     decoded.frames = (30..33).map(frame).collect();
@@ -1728,7 +1712,7 @@ fn a_relayout_that_stopped_short_of_the_place_the_pin_played_to_is_put_down() {
         queue: VecDeque::new(),
         released: false,
         decoded: false,
-        // The thread has left without the file: the frames it answered are all there will be.
+        // `finished = true` from the `FrameStreamFinished` drop guard; no more frames will arrive.
         finished: true,
         total_frames: None,
     })));
@@ -1768,14 +1752,13 @@ fn a_relayout_that_stopped_short_of_the_place_the_pin_played_to_is_put_down() {
     stand_pin(previous_pin);
 }
 
-/// **A decode that finished the whole of a file is installed even where the place the pin has played
-/// to is one the file does not have**, which is a file replaced under the pin by a shorter one. Waiting
-/// for a place nothing will ever hold is the answer held for ever, on a picture left showing the file
-/// that is gone (see `take_pin_relayout`).
+/// `take_pin_relayout` installs a decode that finished the whole file (`is_fully_loaded`; fixture
+/// `all_frames_loaded: None`) even when the pin's place (40) is past every frame of a shorter
+/// replacement file (0..7): the `caught_up` gate passes on `is_fully_loaded`, so the answer installs
+/// instead of waiting for a place that never comes.
 #[test]
 fn a_whole_file_decode_is_installed_even_where_the_pin_played_past_the_end_of_the_file() {
-    // The media is one slot for the whole process, so this test takes the room to itself (see
-    // `the_room_to_itself`).
+    // GOTCHA: `CURRENT_MEDIA` is process-global; serialize via `the_room_to_itself`.
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
@@ -1790,8 +1773,8 @@ fn a_whole_file_decode_is_installed_even_where_the_pin_played_past_the_end_of_th
     pin.path = path.clone();
     stand_pin(Some(pin));
 
-    // The picture the pin is showing: the file it stood on before it was replaced, its playhead past
-    // every place the file under it now has.
+    // Held media: prior file frames 40..47, playhead index 0 = place 40, past the replacement file's
+    // last place 7.
     let mut held = static_image_media(frame(4, 40), MediaType::AnimatedGif);
     held.frames = (40..48).map(|index| frame(4, index)).collect();
     held.current_frame = 0;
@@ -1800,7 +1783,8 @@ fn a_whole_file_decode_is_installed_even_where_the_pin_played_past_the_end_of_th
         *current = Some(held);
     }
 
-    // The answer: the whole of the shorter file, drawn at the box the pin has.
+    // Answer: whole shorter file 0..8 at 8x8 (`all_frames_loaded: None` -> `is_fully_loaded()` true),
+    // larger than the held 4x4 so `adds_nothing` is false too.
     let (answer, answers) = channel();
     let mut decoded = static_image_media(frame(8, 0), MediaType::AnimatedGif);
     decoded.frames = (0..8).map(|index| frame(8, index)).collect();
@@ -1836,10 +1820,10 @@ fn a_whole_file_decode_is_installed_even_where_the_pin_played_past_the_end_of_th
     stand_pin(previous_pin);
 }
 
-/// A GIF of `frames` four-by-four frames written by the `gif` crate's own encoder: a real file of real
-/// frame records, which is what the loader is handed.
+/// Writes a GIF of `frames` 4x4 frames at `path` via the `gif` crate's encoder (delay 5 cs = 50 ms;
+/// pixel index `place % 4`) — real GIF frame records, what `load_animated_gif` reads.
 fn a_gif_of_places(path: &Path, frames: usize) {
-    // Black, white, red and blue, as GIF colour indices 0 to 3.
+    // GIF palette indices 0..=3: black, white, red, blue (RGB triples).
     const PALETTE: [u8; 12] = [0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255];
     let mut bytes = Vec::new();
     {
@@ -1859,15 +1843,15 @@ fn a_gif_of_places(path: &Path, frames: usize) {
     std::fs::write(path, bytes).expect("a written GIF");
 }
 
-/// **A shrink of an animated WebP's frame reads libwebp's own buffer** rather than a copy of it
-/// swapped into RGBA and back: the four bytes of a pixel move together, so a target pixel is the
-/// source pixel its centre lands in, taken straight out of the buffer (see
-/// `decode_webp_animation_frame_to_image`).
+/// Shrink path of `decode_webp_animation_frame_to_image`: when `frame_resize_filter` picks Nearest
+/// (neither target axis exceeds source), `nearest_shrink` copies whole 4-byte BGRA pixels straight
+/// from libwebp's buffer (no RGBA swap): each target pixel takes the source pixel its centre lands
+/// in.
 #[test]
 fn a_shrunken_webp_frame_is_the_nearest_pixels_of_the_frame_libwebp_filled() {
     let (orig_width, orig_height) = (4u32, 4u32);
-    // Every source pixel says where it is in the frame: blue is its row, green its column, and red
-    // the value that says the pixel was moved whole rather than through a channel swap.
+    // BGRA bytes `[200, column, row, 255]`: G is the column, R the row, B is constant 200 so a
+    // channel swap or byte reorder is detectable.
     let mut bgra = Vec::new();
     for row in 0..orig_height {
         for column in 0..orig_width {
@@ -1892,11 +1876,10 @@ fn a_shrunken_webp_frame_is_the_nearest_pixels_of_the_frame_libwebp_filled() {
     );
 }
 
-/// **An enlarged frame is bit for bit the frame the channel swaps made.** A `Triangle` filter weights
-/// each of the four byte lanes on its own, so resizing the frame as four-byte pixels answers what the
-/// swap to RGBA, the resize and the swap back answered — two full-frame loops and their buffers for
-/// pixels that were already the ones the resize wanted (see
-/// `decode_webp_animation_frame_to_image`).
+/// Enlarged WebP frame (`Triangle` filter): `image::imageops::resize` filters each byte lane
+/// independently and alpha sits at byte 3 in both BGRA and RGBA, so resizing libwebp's BGRA bytes
+/// as `RgbaImage` (no swaps) is bit-for-bit the old swap-to-RGBA -> resize -> swap-back path
+/// (`decode_webp_animation_frame_to_image`).
 #[test]
 fn an_enlarged_webp_frame_is_bit_for_bit_the_frame_the_channel_swaps_made() {
     let (orig_width, orig_height) = (5u32, 3u32);
@@ -1915,7 +1898,7 @@ fn an_enlarged_webp_frame_is_bit_for_bit_the_frame_the_channel_swaps_made() {
     let frame = decode_webp_animation_frame_to_image(&bgra, orig_width, orig_height, 13, 9, 16)
         .expect("a frame of the size the buffer holds");
 
-    // The road the frame took before its channels were left alone: swap to RGBA, resize, swap back.
+    // Reference path: BGRA -> RGBA -> Triangle resize -> BGRA.
     let mut rgba = Vec::with_capacity(bgra.len());
     for chunk in bgra.as_chunks::<4>().0 {
         rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
@@ -1939,10 +1922,10 @@ fn an_enlarged_webp_frame_is_bit_for_bit_the_frame_the_channel_swaps_made() {
     );
 }
 
-/// **A decode resumed at a place carries on from the frame its own startup answer stopped at.** The
-/// file used to be opened a second time and every frame before the place decoded again before the
-/// pass that answers the file's head could begin, so a take-up held the picture while a walk it had
-/// already paid for was repeated (see `load_animated_gif`).
+/// Resumed GIF decode continues the startup decoder: pass 1 starts at
+/// `skip_frames = resume_at + ANIMATION_STARTUP_FRAMES` (6) and answers 6,7, then the head pass
+/// answers 0..3 up to `resume_at` — all 8 places once over two passes instead of reopening the file
+/// and re-decoding frames 0..5 to reach the resume place (`load_animated_gif`).
 #[test]
 fn a_resumed_decode_carries_on_from_the_frame_its_own_startup_answer_stopped_at() {
     let folder = std::env::temp_dir().join("pin-frames-play-handoff-tests");
@@ -1966,7 +1949,8 @@ fn a_resumed_decode_carries_on_from_the_frame_its_own_startup_answer_stopped_at(
     );
     let shared = media.shared_frames.clone().expect("a stream");
 
-    // The pass the startup answer handed over, and then the pass that answers the file's head.
+    // Stream answers 6,7 (pass 1 continuing the startup decoder), then head 0..3 (pass 2); 6 frames
+    // drained.
     let delivered = the_places_the_stream_answers(&shared, 6);
     let deadline = Instant::now() + Duration::from_secs(20);
     while !media.is_fully_loaded() && Instant::now() < deadline {
@@ -2005,9 +1989,9 @@ fn a_resumed_decode_carries_on_from_the_frame_its_own_startup_answer_stopped_at(
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **An APNG's resume carries on from the frame its startup answer stopped at too**: the frame
-/// iterator the startup read stopped in is the one the pass that follows reads from, rather than the
-/// file opened again and every frame before the place decoded again (see `load_animated_apng`).
+/// Resumed APNG decode likewise continues the startup `ThreadFrames` iterator (`load_animated_apng`):
+/// resume at 1 -> startup answer 1,2; pass 1 continues at 3 (answers 3), head pass answers 0 up to
+/// `resume_at` 1 -> delivered [3, 0]; both passes together cover 0..4.
 #[test]
 fn a_resumed_apng_carries_on_from_the_frame_its_own_startup_answer_stopped_at() {
     let folder = std::env::temp_dir().join("pin-frames-play-apng-handoff-tests");
@@ -2060,10 +2044,10 @@ fn a_resumed_apng_carries_on_from_the_frame_its_own_startup_answer_stopped_at() 
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A WebP's startup answer and the pass that follows are one decode of the file.** libwebp's
-/// decoder is made once for the startup read and carried into the pass that continues from it, so a
-/// resumed decode answers the file's tail and then its head without the file being decoded twice (see
-/// `load_animated_webp`).
+/// Resumed WebP decode shares one libwebp `webp_animation::Decoder` iterator from startup fill into
+/// pass 1 (`load_animated_webp`, local `startup_iterator`): resume 0 answers startup 0,1 then pass 1
+/// 2,3; resume 2 answers startup 2,3 then pass 1 (at EOF) and replay head pass 0,1 — one decode per
+/// pass, never re-decoding the startup frames.
 #[test]
 fn a_resumed_webp_carries_on_from_the_decoder_its_own_startup_answer_stopped_in() {
     let folder = std::env::temp_dir().join("pin-frames-play-webp-handoff-tests");
@@ -2071,7 +2055,7 @@ fn a_resumed_webp_carries_on_from_the_decoder_its_own_startup_answer_stopped_in(
     let path = folder.join("resumed.webp");
     a_webp_of_places(&path, 4);
 
-    // The file's first frame: the startup answer is its head, and the stream says the rest.
+    // Resume 0: startup answer 0,1; pass 1 continues the same iterator at 2.
     let mut media = load_animated_webp(
         &path,
         64,
@@ -2110,8 +2094,8 @@ fn a_resumed_webp_carries_on_from_the_decoder_its_own_startup_answer_stopped_in(
     );
     media.cancel_background_work();
 
-    // And a decode begun at the file's last two frames: the startup answer is its tail, and the pass
-    // that follows answers the head up to the place the decode began at.
+    // Resume 2: startup answer 2,3; pass 1 starts at 4 (EOF, records total 4), replay head pass
+    // delivers 0,1 (stops at resume_at).
     let mut media = load_animated_webp(
         &path,
         64,
@@ -2145,9 +2129,9 @@ fn a_resumed_webp_carries_on_from_the_decoder_its_own_startup_answer_stopped_in(
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A WebP decode asked for a place the file does not reach is read from its first frame instead**,
-/// and the answer is the same run a decode begun at the file would have given: nothing of the place
-/// is left standing in the run (see `keep_animation_place` and `load_animated_webp`).
+/// `load_animated_webp` retries from frame 0 when the resume place yields nothing playable
+/// (`nothing_to_play`: no startup frames, or EOF within one frame of the place) and `resume_at > 0`;
+/// resume 3 on a 4-frame file is the latter, so the answer is the whole-file startup run 0,1.
 #[test]
 fn a_webp_decode_begun_past_the_end_of_the_file_is_read_from_its_first_frame() {
     let folder = std::env::temp_dir().join("pin-frames-play-webp-place-tests");
@@ -2155,8 +2139,8 @@ fn a_webp_decode_begun_past_the_end_of_the_file_is_read_from_its_first_frame() {
     let path = folder.join("a-place-past-the-end.webp");
     a_webp_of_places(&path, 4);
 
-    // The file's last frame is the place the decode begins at, so the file ends within a frame of it:
-    // a run of that frame alone is nothing to play.
+    // Resume 3 on a 4-frame file: startup fills [3] then hits EOF (len <= 1) -> nothing_to_play ->
+    // retry at frame 0.
     let mut media = load_animated_webp(
         &path,
         64,
@@ -2182,9 +2166,9 @@ fn a_webp_decode_begun_past_the_end_of_the_file_is_read_from_its_first_frame() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A decode whose cancel was raised before it began answers nothing at all**, whether the caller or
-/// the startup fill's own thread reads it: the answer comes back over a channel either way, so a file
-/// nobody is waiting for a picture of is never a look that never returns (see `load_animated_webp`).
+/// `load_animated_webp` with `cancel` already set returns `None`: the caller-side check returns
+/// before the buffer is read or the thread spawned, and the thread's own cancel checks return early
+/// (dropping `startup_tx`), so `startup_rx.recv()` yields `None` — no blocking look.
 #[test]
 fn a_webp_decode_cancelled_before_it_begins_answers_nothing() {
     let folder = std::env::temp_dir().join("pin-frames-play-webp-cancel-tests");
@@ -2208,8 +2192,8 @@ fn a_webp_decode_cancelled_before_it_begins_answers_nothing() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// The places the stream answers, taken as they arrive, until it has answered `count` of them or the
-/// wait runs out — what the player's own tick draws out of the queue.
+/// Drain `shared.queue` (`file_index` places) once per lock until `count` answered or the 20 s
+/// deadline (can overshoot `count` by one drain); mimics the loop tick's `sync_shared_frames` drain.
 fn the_places_the_stream_answers(shared: &Arc<Mutex<StreamedFrames>>, count: usize) -> Vec<usize> {
     let mut answered = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -2223,8 +2207,8 @@ fn the_places_the_stream_answers(shared: &Arc<Mutex<StreamedFrames>>, count: usi
     answered
 }
 
-/// A four-by-four-eight WebP animation of `frames` frames, each frame flat at a shade of its own place
-/// in the run, written by the same libwebp that reads it back.
+/// Writes an 8x8 animated WebP of `frames` frames at `path` via libwebp: frame `i` flat RGBA grey
+/// `i * 40`, timestamp `i * 100` ms (final timestamp `frames * 100`).
 fn a_webp_of_places(path: &Path, frames: usize) {
     let dimensions = (8u32, 8u32);
     let mut encoder = webp_animation::Encoder::new(dimensions).expect("a WebP encoder");
@@ -2245,11 +2229,11 @@ fn a_webp_of_places(path: &Path, frames: usize) {
     std::fs::write(path, bytes.as_ref()).expect("a written WebP");
 }
 
-/// An animated PNG of `frames` two-by-two frames, written by hand: the `image` crate reads an APNG but
-/// writes only a still one, and a fixture that is not a real APNG would prove nothing about the
-/// decoder's own frame walk. Every frame's fallback colour is its place in the run.
+/// Writes a hand-built APNG of `frames` 2x2 frames at `path` (`image` reads APNG but cannot write
+/// one): each frame's red channel is its place, green its column. Real `acTL`/`fcTL`/`fdAT` chunks
+/// so the `image` APNG frame walk is exercised.
 fn an_apng_of_places(path: &Path, frames: usize) {
-    /// The CRC-32 every PNG chunk is sealed with.
+    /// PNG chunk CRC-32 (reflected polynomial `0xEDB8_8320`, init/final `0xFFFF_FFFF`).
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
         for byte in bytes {
@@ -2262,7 +2246,8 @@ fn an_apng_of_places(path: &Path, frames: usize) {
         !crc
     }
 
-    /// One chunk: its length, its kind and body, and the CRC over both.
+    /// One PNG chunk: `body.len()` big-endian u32, 4-byte kind + body, CRC-32 over kind+body
+    /// (big-endian).
     fn chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut sealed = kind.to_vec();
         sealed.extend_from_slice(body);
@@ -2273,8 +2258,8 @@ fn an_apng_of_places(path: &Path, frames: usize) {
         chunk
     }
 
-    /// A frame's two rows as the zlib stream an image chunk carries: a stored deflate block, which is
-    /// the bytes themselves with a length in front of them.
+    /// Two 2-pixel rows as a zlib stream for an image chunk: `0x78 0x01` header, 0x01 (BFINAL=1,
+    /// BTYPE=00 stored) block, LEN/NLEN little-endian u16, raw rows, Adler-32 big-endian.
     fn a_frame_of_place(place: u8) -> Vec<u8> {
         let mut rows = Vec::new();
         for _ in 0..2 {
@@ -2299,7 +2284,7 @@ fn an_apng_of_places(path: &Path, frames: usize) {
     let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let mut image = 2u32.to_be_bytes().to_vec();
     image.extend_from_slice(&2u32.to_be_bytes());
-    // Eight bits a channel, RGBA, and the three methods a PNG has only one of.
+    // IHDR tail: bit depth 8, colour type 6 (RGBA), compression 0, filter 0, interlace 0.
     image.extend_from_slice(&[8, 6, 0, 0, 0]);
     bytes.extend(chunk(b"IHDR", &image));
 
@@ -2307,11 +2292,11 @@ fn an_apng_of_places(path: &Path, frames: usize) {
     control.extend_from_slice(&0u32.to_be_bytes()); // looping for ever
     bytes.extend(chunk(b"acTL", &control));
 
-    // Every frame's control and image chunks share one running sequence number.
+    // fcTL and fdAT share one running sequence number (IDAT carries none).
     let mut sequence = 0u32;
     for place in 0..frames {
-        // A two-by-two frame at the canvas's own origin, a tenth of a second long, disposed of by
-        // leaving it and blended by covering what is under it.
+        // Frame at (0,0), 2x2, delay 1/10 s; dispose_op 0 (NONE, leave as-is), blend_op 0 (SOURCE,
+        // overwrite).
         let mut frame_control = sequence.to_be_bytes().to_vec();
         sequence += 1;
         frame_control.extend_from_slice(&2u32.to_be_bytes());
@@ -2324,8 +2309,8 @@ fn an_apng_of_places(path: &Path, frames: usize) {
         bytes.extend(chunk(b"fcTL", &frame_control));
 
         if place == 0 {
-            // The first frame is the file's own image, so the animation begins at the file's head
-            // rather than at a thumbnail the decoder would have to step over.
+            // Frame 0 goes in IDAT (the PNG default image), so the APNG's first frame is the file's
+            // head; later frames use fdAT.
             bytes.extend(chunk(b"IDAT", &a_frame_of_place(place as u8)));
         } else {
             let mut data = sequence.to_be_bytes().to_vec();

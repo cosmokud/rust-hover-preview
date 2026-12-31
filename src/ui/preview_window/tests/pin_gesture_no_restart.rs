@@ -1,14 +1,16 @@
 use super::*;
 
-// **A gesture does not touch the film.** The pinned film is a thumbnail of a source window nothing
-// a hand does moves, so a press, a move, a drag, a resize and their ends are this app's own window
-// work: no key is posted, no player is killed or begun again, nothing is hidden, and no reason line
-// is written.
-// The only relaunches left are the ones a user action needs on a player that cannot be told
-// anything — a seek, a level, a subtitle, the end of a file, and the engine's own take-up (see
-// `RestartReason`).
+// INVARIANT: a gesture does not touch the film. The pinned film is a DWM thumbnail of a source window
+// a gesture never re-places or resizes (`pin_film_thumbnail::place_the_source`; `the_source_placements`
+// stays 0), so a press, move, drag, resize and their ends are this app's own window work: no key
+// posted, no player killed or begun again, nothing hidden, no `RestartReason` line written.
+// The only relaunches left are the ones `RestartReason` names: `Seek` (ffplay seek relaunch),
+// `Subtitle`, `End` (pass-end rewind), `Engine` (handover / adopted begin / hold-release fallback) and
+// `Sound` (silent-film ladder); `Volume` has no production producer and no gesture/resize reason
+// exists (`src/ui/preview_window/pin_playback.rs::RestartReason`).
 
-/// A video behind the pin, with the given FFmpeg/mpv answer: the media slot the press road reads.
+/// Stand a `MediaType::Video` in `CURRENT_MEDIA` and the route stand-ins (`stand_ffplay_in`,
+/// `stand_mpv_in`) at the given answers; returns the previous media slot for cleanup.
 fn stand_video_media(ffplay: bool, mpv: bool) -> Option<MediaData> {
     stand_ffplay_in(Some(ffplay));
     stand_mpv_in(Some(mpv));
@@ -21,7 +23,8 @@ fn stand_video_media(ffplay: bool, mpv: bool) -> Option<MediaData> {
     previous
 }
 
-/// A playing pin on a film, as a gesture finds it.
+/// A playing film pin at `content`: overlay chrome, `path = film`, `PinTransport::begun(30.0, up=true,
+/// holding=false)`, duration 200 s, `PinVolume::level = playing_at = 40`.
 fn a_playing_film_pin(film: &str, content: ScreenRegion) -> PinnedPreview {
     let mut pin = overlay_pin(content, PinChrome::always());
     pin.path = PathBuf::from(film);
@@ -32,8 +35,8 @@ fn a_playing_film_pin(film: &str, content: ScreenRegion) -> PinnedPreview {
     pin
 }
 
-/// Nothing of the film was touched by the gesture: the player is the one that was there, nothing
-/// was begun, and nothing of the picture was hidden.
+/// Assert the gesture left the film alone: `VIDEO_PID` is still `pid`, `restart_count() == 0` and
+/// `last_restart_reason() == None` (no `relaunch_pinned_player`, so no relaunch cover either).
 fn nothing_of_the_film_was_touched(pid: u32, what: &str) {
     assert_eq!(
         VIDEO_PID.load(Ordering::SeqCst),
@@ -52,9 +55,9 @@ fn nothing_of_the_film_was_touched(pid: u32, what: &str) {
     );
 }
 
-/// **A press that never moves is a press and a release, and it does nothing to the film** — on
-/// either route: same pid, no relaunch, no reason line, no cover, and the pin is still the pin that
-/// was pressed.
+/// A press that never moves is a press plus its release and touches no player on either route
+/// (FFmpeg/ffplay and mpv): same `VIDEO_PID`, `restart_count() == 0`, `last_restart_reason() == None`,
+/// and the pin stays up, pressed and then released.
 #[test]
 fn a_press_with_no_movement_does_nothing_to_the_film_on_either_route() {
     let _room = the_room_to_itself();
@@ -88,7 +91,7 @@ fn a_press_with_no_movement_does_nothing_to_the_film_on_either_route() {
         assert!(pinned(), "the pin is still up after the press ({what})");
         nothing_of_the_film_was_touched(101, what);
 
-        // No step of a hand: the release is the whole of the rest of it.
+        // No move between press and release: the release alone ends the drag cleanly.
         assert!(
             finish_pin_drag(HWND(0x1000 as *mut _), &window),
             "the release is the drag's own ({what})"
@@ -110,9 +113,10 @@ fn a_press_with_no_movement_does_nothing_to_the_film_on_either_route() {
     }
 }
 
-/// **A full drag and a resize of an FFmpeg film leave the player alone from the press to the
-/// settle**: the same pid throughout, no reason line, no cover, and the thumbnail road is never
-/// asked for a source placement — so the film the pin is drawing has no gap in it.
+/// A full drag and a resize of an FFmpeg film keep the same player from press to release: same
+/// `VIDEO_PID`, no restart or reason, and no source re-placement (`the_source_placements` counts
+/// `pin_film_thumbnail::place_the_source`; the source is sized once at adoption and a gesture changes
+/// only the pin/host box, so the film the pin draws has no gap).
 #[test]
 fn a_drag_and_a_resize_keep_the_same_player_throughout() {
     let _room = the_room_to_itself();
@@ -196,10 +200,12 @@ fn a_drag_and_a_resize_keep_the_same_player_throughout() {
     }
 }
 
-/// **A button-down handed to the window again, with the hand never letting go of it, is the same
-/// gesture rather than a second one.** It was seen arriving every 25 ms of a drag of a pinned film,
-/// and each one anchored the drag over at the pointer's new place, so the window followed the hand
-/// only by the sliver between the last one and the release — a pin that could not be dragged.
+/// A repeated button-down arriving during a drag is the same gesture, not a new one: `begin_pin_drag`
+/// ignores it while a drag is in hand and the hand still reads down (`the_hand_is_on_the_button`) or
+/// this window still holds capture (`the_window_holds_the_pointer`). Re-anchoring `from`/`window`
+/// would leave `apply_pin_drag` zero travel, so the window would follow only the sliver since the
+/// last echo.
+/// XREF: `src/ui/preview_window/pin_drag.rs::begin_pin_drag`.
 #[test]
 fn a_button_down_handed_again_does_not_anchor_the_drag_over() {
     let _room = the_room_to_itself();
@@ -213,7 +219,8 @@ fn a_button_down_handed_again_does_not_anchor_the_drag_over() {
     )));
     let window = a_window_at(before);
 
-    // The hand is on the button, and the press begins the drag from where it landed.
+    // Published left-down true (`publish_pin_media_press`), so `the_hand_is_on_the_button` holds; the
+    // press begins the drag from where the pointer is (`step_the_pin_drag_by` moves `from` back).
     publish_pin_media_press(true, false);
     assert!(left_button_down(), "the hand is on the button");
     begin_pin_drag(HWND(0x1000 as *mut _), &window, PinDragAction::Move, true);
@@ -227,7 +234,8 @@ fn a_button_down_handed_again_does_not_anchor_the_drag_over() {
         "the window is the hand's for the travel from the press"
     );
 
-    // The same button-down arrives again, with the pointer already carried out to 120, 80.
+    // A second `begin_pin_drag` for the same button, with the pointer now reported at 120, 80 travel
+    // (`step_the_pin_drag_by` re-anchors `from` to `at - (120, 80)`).
     super::probes::step_the_pin_drag_by(120, 80);
     begin_pin_drag(HWND(0x1000 as *mut _), &window, PinDragAction::Move, true);
     assert!(
@@ -235,8 +243,8 @@ fn a_button_down_handed_again_does_not_anchor_the_drag_over() {
         "and the gesture is still the one in hand"
     );
 
-    // Nothing moves the pointer for the echo, and the window still owes the hand the travel it has
-    // already made from the press — an echo that anchored the drag over would owe it none of it.
+    // No pointer move for the echo: the echo guard keeps `from`, so `apply_pin_drag` still measures
+    // the full `(120, 80)` from the original press; re-anchoring would make it zero.
     unsafe { apply_pin_drag(HWND(0x1000 as *mut _)) };
     assert_eq!(
         pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.window_box())),
@@ -252,11 +260,11 @@ fn a_button_down_handed_again_does_not_anchor_the_drag_over() {
     stand_pin(previous_pin);
 }
 
-/// **The pointer a window holds is a hand that has not let go, whatever the published state
-/// says.** A cold film's player is begun on this machine while the Explorer hook's tick is the one
-/// behind, so the button's published state can still read *up* under a hand that is holding the
-/// window — and a press read as a new gesture anchors the drag where the pointer is now, so the
-/// window follows the hand by nothing at all. The capture the press took is the reading that holds.
+/// A window that holds the capture is a hand that has not let go, whatever the published button says:
+/// `begin_pin_drag`'s echo guard accepts `the_window_holds_the_pointer` as well as
+/// `the_hand_is_on_the_button`. The hook-published level can be a tick stale while a cold player
+/// builds its first frame (`the_left_button_is_down_now`); a press read as new would anchor the drag
+/// at the current pointer and the window would follow by nothing.
 #[test]
 fn a_press_under_a_held_pointer_does_not_anchor_the_drag_over_on_a_stale_button() {
     let _room = the_room_to_itself();
@@ -270,7 +278,7 @@ fn a_press_under_a_held_pointer_does_not_anchor_the_drag_over_on_a_stale_button(
     let window = a_window_at(content);
     let pin_window = HWND(0x1000 as *mut _);
 
-    // The press takes the pointer for the drag it begins.
+    // The press takes the pointer for the drag it begins (probe: `the_pointer_is_held_by`).
     publish_pin_media_press(true, false);
     super::probes::the_pointer_is_held_by(pin_window);
     begin_pin_drag(pin_window, &window, PinDragAction::Move, true);
@@ -289,16 +297,15 @@ fn a_press_under_a_held_pointer_does_not_anchor_the_drag_over_on_a_stale_button(
         "the window is the hand's for the travel it has made from the press"
     );
 
-    // The hook's tick has not caught up with the hand: its published state still says the button
-    // is up, while the window holds the pointer the press took.
+    // Hook tick is behind: published left-down is false while the window still holds the pointer.
     publish_pin_media_press(false, false);
     assert!(!left_button_down(), "the published state is a tick behind");
 
     begin_pin_drag(pin_window, &window, PinDragAction::Move, true);
     assert!(pin_is_dragging(), "the gesture is still the one in hand");
 
-    // Nothing moves the pointer for the press, and the window still owes the hand the travel it
-    // has already made — a press that anchored the drag over would owe it none of it.
+    // The echo guard must still fire on the capture alone: `apply_pin_drag` keeps the full
+    // `(90, 50)` travel from the original press.
     unsafe { apply_pin_drag(pin_window) };
     assert_eq!(
         pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.window_box())),
@@ -320,10 +327,11 @@ fn a_press_under_a_held_pointer_does_not_anchor_the_drag_over_on_a_stale_button(
     stand_pin(previous_pin);
 }
 
-/// **A pointer taken from a hand that is still on the button does not end the gesture.** A player a
-/// step begins makes its own window on this desktop and can take the capture as it starts, and a drag
-/// dropped there is a pin that cannot be moved or resized while the film is loading — the press still
-/// answers with a drag, and the drag is dead before the hand has moved.
+/// Capture taken while the hand is still on the button does not end the gesture: `pin_capture_lost`
+/// keeps the drag and marks it hook-carried (`delivered = false`) when `the_hand_is_on_the_button()`,
+/// because a player a step begins makes its own window and can take capture as it starts. Dropping
+/// the drag there would leave a pin that cannot be moved or resized while the film is loading.
+/// XREF: `src/ui/preview_window/pin_drag.rs::{pin_capture_lost, settle_pinned_engine_drag}`.
 #[test]
 fn a_capture_taken_mid_drag_leaves_the_gesture_in_the_loops_hands() {
     let _room = the_room_to_itself();
@@ -365,8 +373,8 @@ fn a_capture_taken_mid_drag_leaves_the_gesture_in_the_loops_hands() {
         "so the window still follows the hand, capture or no capture"
     );
 
-    // The hand lets go: the button's own state is what ends it, since its release is somebody's
-    // message other than this window's.
+    // Release: the hook-published button level ends a carried drag (`settle_pinned_engine_drag` ->
+    // `finish_pin_drag`); this window never sees a `WM_LBUTTONUP` for the capture it lost.
     publish_pin_media_press(false, false);
     unsafe { settle_pinned_engine_drag(HWND(0x1000 as *mut _)) };
     assert!(!pin_is_dragging(), "and the release is the gesture's end");
@@ -374,8 +382,9 @@ fn a_capture_taken_mid_drag_leaves_the_gesture_in_the_loops_hands() {
     stand_pin(previous_pin);
 }
 
-/// **A level let go of on an FFmpeg film begins no player**: the level is its mixer session's (see
-/// `audio_session::ask_the_mixer`), so the same pid stands and no reason line is written.
+/// A level change on an FFmpeg film begins no player: `settle_pin_volume` settles `MediaType::Video`
+/// through `pin_level_settled_by` (the `Mixed` arm: `ask_the_ffplay_its_level` ->
+/// `audio_session::ask_the_mixer`) and records `playing_at = level`; no relaunch, no `RestartReason`.
 #[test]
 fn a_volume_change_begins_no_player() {
     let _room = the_room_to_itself();
@@ -417,12 +426,10 @@ fn a_volume_change_begins_no_player() {
     }
 }
 
-/// **A hand the machine says is still down is a hand on the button, whatever the hook published**,
-/// and a hand the machine says is up ends the drag even where the published state is a tick behind.
-///
-/// The two readings are one question asked of two clocks, and either one saying *down* is the
-/// safe answer: a drag ended on a tick-old *up* is a window let go of under a hand that is still
-/// holding it (see `the_hand_is_on_the_button`).
+/// `the_hand_is_on_the_button` is `the_left_button_is_down_now() || left_button_down()`: the live
+/// `GetKeyState` reading and the hook-published level are one question asked of two clocks, and
+/// either saying down wins (a drag ended on a tick-old up is a window dropped under a live hand).
+/// XREF: `src/ui/preview_window/pin_drag.rs::the_hand_is_on_the_button`.
 #[test]
 fn the_button_itself_is_asked_as_well_as_the_one_the_hook_published() {
     let _room = the_room_to_itself();
@@ -439,7 +446,7 @@ fn the_button_itself_is_asked_as_well_as_the_one_the_hook_published() {
         "and the machine's own answer is a hand on the button, published or not"
     );
 
-    // And the other way round: the published state alone is still an answer.
+    // Live reading back on the published fallback; published alone is still an answer.
     super::probes::let_the_button_answer_for_itself();
     publish_pin_media_press(true, false);
     assert!(the_hand_is_on_the_button(), "the hook's word is a hand too");
