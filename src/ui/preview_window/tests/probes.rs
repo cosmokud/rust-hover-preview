@@ -1,27 +1,27 @@
 use super::*;
 
-/// A press the Explorer hook publishes reaches the pin's own press handling, and a tick
-/// that publishes no press leaves the count where it was.
+/// A published press reaches the pin's press handling; a tick publishing no press leaves state and count alone.
 ///
-/// This is the whole of what the count is for. The hook polls faster than this loop does,
-/// so a press published as a bit would be overwritten by the next tick's "no press" before
-/// this side ever looked, and a click that began and ended between two ticks here would
-/// be a press nothing ever saw — which is the drag that would never begin, and, through
-/// the press bit it was reading to find that out, the click in the Explorer listing behind
-/// the pin that `Pin Mode → Update Preview` follows (see `left_button_down`).
+/// WHY a monotonic count, not a bit: the Explorer hook polls faster than the preview tick
+/// (`src/ui/preview_window/pin_drag.rs::publish_pin_media_press`), so a press published as a bit
+/// would be overwritten by the next tick's "no press" before this side looked, and a click that
+/// began and ended between two ticks would be a drag that never began. The hook is the single
+/// `GetAsyncKeyState` reader; reading the press bit here took listing clicks (`Pin Mode → Update Preview`)
+/// away from it (`left_button_down`, `src/shell/explorer_hook/input.rs`).
 #[test]
 fn a_published_press_is_not_missed_by_a_slower_poll() {
     let _room = the_room_to_itself();
 
-    // The two are one set for the whole process, so this test stands in with the others
-    // that publish the machine's own state rather than racing them.
+    // GOTCHA: `PIN_MEDIA_LEFT_DOWN`/`PIN_MEDIA_LEFT_PRESSES` are process-global; the room serializes
+    // every test that publishes them (`src/ui/preview_window/tests/pin_gesture_no_restart.rs`), and
+    // `POINTER_STAND_IN` (`src/ui/preview_window/tests.rs`) is held beside it as the other stand-in tests do.
     let _stand_in = POINTER_STAND_IN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let before = pin_media_press_count();
 
-    // A tick that finds nothing pressed leaves both the state and the count alone.
+    // A tick with no press changes neither the published level nor the count.
     publish_pin_media_press(false, false);
     assert!(!left_button_down(), "and the button is up");
     assert_eq!(
@@ -30,21 +30,18 @@ fn a_published_press_is_not_missed_by_a_slower_poll() {
         "a tick with no press in it publishes no press"
     );
 
-    // A press moves the count, which is what this side asks about, and leaves the button
-    // down while the hand is on it.
+    // A press advances the count and publishes the button down while the hand is on it.
     publish_pin_media_press(true, true);
     let pressed = pin_media_press_count();
     assert!(pressed > before, "a press is a count that moved");
     assert!(left_button_down(), "and the button is down under the hand");
 
-    // The hand lets go and nothing else happens: the count stays where the press left it,
-    // so the next poll knows that press has already been given rather than reading the
-    // button being down as a second one.
+    // Release leaves the count where the press left it, so the next poll does not read the
+    // still-down level as a second press.
     publish_pin_media_press(false, false);
     assert_eq!(pin_media_press_count(), pressed, "a release is not a press");
 
-    // And a second press is a second move, which is what a second click has to be for the
-    // drag to be begun twice.
+    // A second press advances the count again: a second click must begin a second drag.
     publish_pin_media_press(true, true);
     assert!(
         pin_media_press_count() > pressed,
@@ -52,11 +49,8 @@ fn a_published_press_is_not_missed_by_a_slower_poll() {
     );
 }
 
-/// The whole app path for one file, without Explorer: the preview loop is started,
-/// the file is shown the way a hover shows it, and what happens next is reported.
-/// Ignored, and driven by `RHP_APP_PROBE` —
-/// `$env:RHP_APP_PROBE = "C:\art\clock.svg"; cargo test -- --ignored --nocapture app_hover_probe`
-/// — for a document whose preview does not appear.
+/// Whole app path for one file without Explorer: starts the preview loop, shows the file as a hover does, prints what follows.
+/// Ignored; driven by `RHP_APP_PROBE` (`$env:RHP_APP_PROBE = "<document>.svg"; cargo test -- --ignored --nocapture app_hover_probe`).
 #[test]
 #[ignore = "shows a preview window"]
 fn app_hover_probe() {
@@ -76,11 +70,12 @@ fn app_hover_probe() {
         "document: {}",
         crate::engines::webview_preview::draws(&path)
     );
-    // Which engine would play a video here, asked the way the app asks it: whether FFmpeg's
-    // player is installed, which settles it on its own where it is, and — where it is not —
-    // whether this file is one the media engine is asked about and can decode. Reported for
-    // every file rather than only for a video, because a probe is run to find out what the
-    // machine is doing. The machine's own half of it is reported by `video_engine_probe`.
+    // XREF: `media_engine_plays` = `video_route(path) == VideoRoute::MediaEngine`
+    // (`src/ui/preview_window/video_hw.rs::video_route`: chosen engine + fallback order, installed
+    // players, and `named_for_the_media_engine` + can-decode only for a Native candidate);
+    // `ffplay_available` reports the FFmpeg player install. Printed for every file, not only videos:
+    // a probe reports the machine. Machine-only counterpart: `video_engine_probe`
+    // (`src/ui/preview_window/tests/video_engine.rs`).
     println!(
         "video: the media engine plays it = {}, and ffplay is installed = {}",
         media_engine_plays(&path),
@@ -102,9 +97,9 @@ fn app_hover_probe() {
                     media.current_height(),
                     media.frames.len(),
                     media.media_type.is_native_video(),
-                    // Whether the placeholder a video preview is opened with has been
-                    // replaced by a frame of it, which is the one thing a video that
-                    // plays and a video that does not look different in.
+                    // Whether any pixel left the uniform BGRA 40 placeholder a video preview opens
+                    // with (`src/ui/preview_window/load.rs::load_video_thumbnail`) — the one visible
+                    // difference between a video that plays and one that does not.
                     media
                         .current_pixels()
                         .as_chunks::<4>()
@@ -127,8 +122,8 @@ fn app_hover_probe() {
         }
     }
 
-    // Kept up long enough for the screen to be looked at, for the probes that
-    // measure what is on it rather than how long it took to get there.
+    // Optional hold (`RHP_APP_PROBE_HOLD_MS`) for probes that measure what is on screen rather
+    // than how long it took to get there.
     let hold = std::env::var("RHP_APP_PROBE_HOLD_MS")
         .ok()
         .and_then(|ms| ms.trim().parse().ok())
@@ -145,13 +140,13 @@ fn app_hover_probe() {
     );
 }
 
-/// Put the pointer at a point on the screen, as a hand would: a real `SendInput` move,
-/// because a drag is a sequence of moves delivered to whatever window is under the pointer
-/// and nothing less is one.
+/// Move the real pointer to a screen point via `SendInput`, as a hand would.
 ///
-/// Only the `#[ignore]`d drag probes use this, because a real move is the user's own pointer
-/// teleported and left wherever the probe finished: a plain test takes its step with
-/// `step_the_pin_drag_by` instead, which asks the machine nothing but where the cursor already is.
+/// WHY: a drag is a sequence of moves delivered to whatever window is under the pointer, so nothing
+/// less than a real move is one.
+/// GOTCHA: only `#[ignore]`d probes call this — it teleports the user's real pointer and leaves it
+/// where the probe finished. Plain tests step with `step_the_pin_drag_by`, which reads the cursor
+/// without moving it.
 pub(super) fn send_pointer_to(x: i32, y: i32) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -178,11 +173,11 @@ pub(super) fn send_pointer_to(x: i32, y: i32) {
     }
 }
 
-/// The window the pointer is held by, as a stand-in for the machine's own capture.
+/// Window the pointer is held by, stand-in for the machine's own capture (`GetCapture`).
 ///
-/// A test window is a stand-in and not a window, so `GetCapture` answers about a desktop the
-/// test is not standing on. This is the same question the pin's gesture asks of it, written by
-/// the test instead (see `pin_drag::the_window_holds_the_pointer`).
+/// A test window is not a window on the desktop capture is asked about; under cfg(test)
+/// `src/ui/preview_window/pin_drag.rs::the_window_holds_the_pointer` reads this slot through
+/// `the_pointer_is_held`.
 static POINTER_HELD_BY: AtomicIsize = AtomicIsize::new(0);
 
 pub(super) fn the_pointer_is_held_by(hwnd: HWND) {
@@ -197,14 +192,12 @@ pub(in crate::ui::preview_window) fn the_pointer_is_held() -> isize {
     POINTER_HELD_BY.load(Ordering::SeqCst)
 }
 
-/// Whether the left button is down right now, as a stand-in for the machine's own answer.
+/// Stand-in for the machine's live left-button reading (`GetKeyState`): `-1` = answer with the published level, `0`/`1` = explicit up/down.
 ///
-/// `GetKeyState` reports the button the desktop's hand is on, and a test has no hand: left
-/// unanswered, it would be whatever the person at the keyboard happens to be doing, which is a
-/// suite whose answer depends on whether its owner is clicking something. So the stand-in answers
-/// the *published* state unless a test says otherwise — that is what a test that says nothing is
-/// standing up — and a test of the two readings disagreeing writes its own answer here (see
-/// `pin_drag::the_left_button_is_down_now`).
+/// A test has no hand, so the unanswered reading would depend on whether the user happens to be
+/// clicking. `src/ui/preview_window/pin_drag.rs::the_left_button_is_down_now` reads this slot
+/// under cfg(test) via `the_button_is_pressed_now`; a test of the two readings disagreeing sets
+/// its own answer with `the_button_is_down_now`.
 static BUTTON_DOWN_NOW: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 
 pub(super) fn the_button_is_down_now(down: bool) {
@@ -222,21 +215,19 @@ pub(in crate::ui::preview_window) fn the_button_is_pressed_now(published: bool) 
     }
 }
 
-/// Take a step of `(dx, dy)` with a drag that is going, without moving the pointer: a step is
-/// `(where the cursor is) - (the drag's own anchor)`, and the cursor is the one end of that a
-/// stand-in window cannot answer for — `apply_pin_drag` reads `GetCursorPos` itself
-/// (see `PinWindow::pointer`). So the anchor is put a step's travel behind wherever the cursor
-/// really is, the callers' own `apply_pin_drag` measures the step from there, and the hand's
-/// pointer stays where the user's hand left it — which is what a plain `cargo test` owes the
-/// desktop (see `a_border_stroke` in the edges' own tests).
+/// Step a drag in progress by `(dx, dy)` without moving the pointer: a step is `cursor - drag.from`, and `apply_pin_drag` reads the live cursor itself (`src/ui/preview_window/pin_geometry.rs::apply_pin_drag` -> `PinWindow::pointer` -> `GetCursorPos`).
+///
+/// The anchor is put `(dx, dy)` behind the real cursor; callers' `apply_pin_drag` measures the step
+/// from there and the user's pointer stays where it was, which is what a plain `cargo test` owes
+/// the desktop (see `src/ui/preview_window/tests/pin_edges.rs::a_border_stroke`).
 pub(super) fn step_the_pin_drag_by(dx: i32, dy: i32) {
     let at = cursor_screen_point().expect("the pointer is somewhere on the desktop");
     let mut anchored = false;
     with_pin(|pin| {
         if let Some(drag) = pin.dragging.as_mut() {
             drag.from = (at.0 - dx, at.1 - dy);
-            // The guard reads the point the last step was measured at, and a hand that has not
-            // moved would otherwise be read as the same point twice and the step dropped.
+            // GOTCHA: `drag.carried` holds the last measured cursor point; an unmoved cursor would
+            // early-return in `apply_pin_drag` and drop the step, so reset it to the sentinel.
             drag.carried = (i32::MIN, i32::MIN);
             anchored = true;
         }
@@ -256,8 +247,8 @@ fn send_left_button(down: bool) {
     )]);
 }
 
-/// The pin key, as a hand would press it — the low-level hook counts real key-downs and this
-/// is the only way to give it one without a hand.
+/// Press and release the pin key (VK 0x20) via `SendInput`; the low-level keyboard hook
+/// (`src/shell/key_input.rs`) counts real key-downs, so this is the only way to give it one without a hand.
 fn send_pin_key() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBDINPUT, KEYBD_EVENT_FLAGS, VIRTUAL_KEY};
 
@@ -310,8 +301,7 @@ fn send_inputs(inputs: &[INPUT]) {
     }
 }
 
-/// The document the drag probe drags: whatever `RHP_APP_PROBE` names, and a plain drawing
-/// written out where it names nothing, so the probe can be run with nothing set up at all.
+/// Document the drag probe drags: `RHP_APP_PROBE`, else `<temp>/rhp-pin-drag-probe.svg`; a plain SVG is written to the path when it does not exist, so the probe runs with nothing set up.
 fn probe_document() -> PathBuf {
     let path = match std::env::var("RHP_APP_PROBE") {
         Ok(path) => PathBuf::from(path),
@@ -329,9 +319,8 @@ fn probe_document() -> PathBuf {
     path
 }
 
-/// Stand a document up in a pin the way a hover and then the pin key would, and hand back the
-/// box its drawing is in — which is the place a hand that means to carry the window puts
-/// itself, since a press anywhere on the media of a pin means to move it (`pinned_engine_press_action`).
+/// Hover a document, pin it with the pin key, and return the drawing's box; asserts the engine window is at its centre.
+/// The box is where a hand carrying the window presses: `pinned_engine_press_action` resizes on frame edges and moves on the media interior.
 fn pin_a_document(path: &std::path::Path) -> ScreenRegion {
     std::thread::spawn(run_preview_window);
     std::thread::sleep(Duration::from_millis(500));
@@ -374,32 +363,17 @@ fn pin_a_document(path: &std::path::Path) -> ScreenRegion {
     content
 }
 
-/// The whole of a pinned drawing's fault, end to end and without a hand: a document the
-/// engine draws is taken up in a pin, a press is made over the drawing and carried across
-/// it at the hand's own rate, and the pin is then asked to answer a press on its own caption.
+/// End-to-end pinned-drawing fault probe (ignored, needs a desktop): pins a document the engine draws, drags over the drawing at hand rate, then presses the caption's close button.
 ///
-/// The last question is the one that matters and the one nothing else can answer. A drag of
-/// the drawing is *supposed* to move the window, so a window that moved says nothing about
-/// whether it can be moved again; a caption button that answers afterwards says the window is
-/// still a window. The two symptoms are what a hand reports — the drawing comes away in the
-/// cursor, the window follows it for a while, and afterwards nothing on the window answers.
+/// Questions checked, in order:
 ///
-/// The middle question is the one before it, and it is a question of rate rather than of
-/// arrival: the press is carried on, but carried by the loop rather than by messages, so the
-/// window follows the hand at whatever pace the loop turns at (`drag_places_per_second`). Both
-/// halves are in this one probe because both are the same fault read two ways — a drawing whose
-/// press is taken by somebody else's window — and because the engine is a per-process
-/// singleton, so a second probe standing up its own document could not have got this far.
+/// 1. The drag moves the pin window — a drag of the drawing is supposed to move it; a fix that simply refused the drag would discard the feature.
+/// 2. Rate: the drawing's press is taken by the engine's browser window, so the pin's own window gets no `WM_MOUSEMOVE`. The drag is hook-carried (`src/ui/preview_window/pin_drag.rs::carry_pin_drag_with_the_hand`) and must follow the pointer at pointer rate (`drag_places_per_second`), not at the tick's `STATIC_PIN_WAIT_MS` pace.
+/// 3. The window still answers afterwards: a caption close click closes it. Both 2 and 3 are the same fault (a press over the drawing taken by somebody else's window) read two ways; one probe covers both because the engine is a per-process singleton (`ENGINE` in `src/engines/webview_preview/api.rs`), so a second probe could not stand up its own document.
 ///
-/// The press over the drawing is published rather than waited for. What the Explorer hook
-/// does is count presses and publish the button's state (`publish_pin_media_press`), and the
-/// loop answers that publication rather than a message, because the engine's window is
-/// somebody else's and a message of this window's never arrives. A probe with no Explorer
-/// behind it publishes what the hook would have published, and everything downstream of that
-/// is the production path.
+/// The press is published, not waited for: the Explorer hook counts presses and publishes the button level (`publish_pin_media_press`), and the loop answers that publication because the engine window is another process's and never delivers the pin a message. A probe with no Explorer publishes what the hook would; everything downstream is production code.
 ///
-/// Ignored, and driven by `RHP_APP_PROBE` —
-/// `$env:RHP_APP_PROBE = "C:\art\clock.svg"; cargo test -- --ignored --nocapture pin_drawing_drag_probe`
+/// Ignored; driven by `RHP_APP_PROBE` (`$env:RHP_APP_PROBE = "<document>.svg"; cargo test -- --ignored --nocapture pin_drawing_drag_probe`).
 #[test]
 #[ignore = "drives the pointer over a pinned drawing"]
 fn pin_drawing_drag_probe() {
@@ -412,7 +386,7 @@ fn pin_drawing_drag_probe() {
     let before = pinned_window_box().map(|(window, ..)| window);
     let latched = |()| pin_state().and_then(|state| state.pin().map(|pin| pin.dragging.is_some()));
 
-    // The drag: a press on the drawing, carried across it a step at a time, and let go of.
+    // The drag: press on the drawing, carry across it step by step, release.
     let (cx, cy) = ((content.0 + content.2) / 2, (content.1 + content.3) / 2);
     send_pointer_to(cx, cy);
     std::thread::sleep(Duration::from_millis(120));
@@ -435,34 +409,29 @@ fn pin_drawing_drag_probe() {
         latched(()),
     );
 
-    // A drag of the drawing is what a hand on a drawing means, so the window following it is
-    // not the bug — it is the feature, and the feature is what a fix that simply refused the
-    // drag would have thrown away with it. Asserted before the window is asked anything else,
-    // because a window that has followed a hand is a window that was listening.
+    // A drag of the drawing must move the window (the feature); assert it before anything else —
+    // a window that followed the hand was listening.
     assert!(
         before != after,
         "a drag of the drawing did not move the window"
     );
 
-    // And now the question: is this still a window?
+    // And afterwards: is it still a window?
     assert!(
         pinned(),
         "the pin did not survive a drag of its own drawing — it was taken down rather than left"
     );
 
-    // The second drag is the other fault, and the one a hand complains about first. That the
-    // window moved at all is not in question any more; how it moved is. A drawing is carried by
-    // the loop rather than by messages delivered to the window, so the rate it follows the hand
-    // at is the rate the loop turns at — and the loop turns every `STATIC_PIN_WAIT_MS` for a
-    // pinned static document, which is a window thrown after the pointer rather than carried by
-    // it. Asked of the drawing's *current* place, since the drag above moved it.
+    // Fault guarded: a hand-carried drag paced by the tick (`STATIC_PIN_WAIT_MS` = 50 ms for a
+    // pinned static page, ~20 places/s) is the window thrown after the pointer;
+    // `carry_pin_drag_with_the_hand` must keep it at pointer rate. Asked of the drawing's current
+    // place, since the drag above moved it.
     let Some(content) = pinned_content() else {
         panic!("a pinned window with no media box");
     };
     let rate = drag_places_per_second(((content.0 + content.2) / 2, (content.1 + content.3) / 2));
-    // The hand was moved faster than any display turns, so a window that kept up with it was
-    // put at a new place at very nearly the pointer's own rate. A window carried at the loop's
-    // pace instead is put at one place per tick, however fast the hand is going.
+    // Pointer is stepped 3,2 px every 4 ms (250 places/s, faster than any display refresh): a
+    // carry loop that keeps up lands near pointer rate; a tick-paced carry (~20/s) falls below the bar.
     assert!(
         rate >= 100.0,
         "a pinned drawing followed the pointer at only {rate:.0} places a second"
@@ -471,9 +440,8 @@ fn pin_drawing_drag_probe() {
     let close = close_button_on_screen();
     send_pointer_to(close.0, close.1);
     std::thread::sleep(Duration::from_millis(120));
-    // A button that is not under the pointer after the pointer was put there is a button the
-    // window cannot be asked about, and that is the same answer however it was arrived at -
-    // so it is said rather than left to be the close click's own confusing failure.
+    // Say so explicitly: a missing close button would otherwise surface only as the confusing
+    // failure of the close click itself.
     assert_eq!(
         cursor_screen_point(),
         Some(close),
@@ -499,22 +467,12 @@ fn pin_drawing_drag_probe() {
     hide_preview();
 }
 
-/// How many places a second the pinned window was actually put at while a hand carried it from
-/// a point, which is the rate a hand reads as smooth and which nothing else here can report.
+/// Distinct places per second the pinned window was put at while carried from `from`.
 ///
-/// Every other kind of pinned window has its drag carried by `WM_MOUSEMOVE` messages
-/// delivered to it, and the wait at the end of the loop wakes the moment one is queued, so it
-/// follows at the pointer's own rate whatever that rate is. A drawing's press is taken by the
-/// engine's window, so its drag is carried by the loop instead, and a loop carries a drag at
-/// the loop's own pace — one place per tick, and a tick of a pinned static document is
-/// `STATIC_PIN_WAIT_MS` away. The count is therefore a direct reading of the fault, and of
-/// nothing else.
+/// A delivered Move drag applies each `WM_MOUSEMOVE` (`pin_input::pinned_mouse_move` -> `apply_pin_drag`; resize moves are capped to one per tick in `event_loop`) and wakes `wait_preview_channel` at once, so it follows the pointer at pointer rate. A drawing's press is taken by the engine's browser window, so its drag is hook-carried: `src/ui/preview_window/pin_drag.rs::carry_pin_drag_with_the_hand` spins while the hand moves and applies the live pointer. Regression guarded: a tick-paced carry (`STATIC_PIN_WAIT_MS` = 50 ms -> ~20 places/s) throws the window after the pointer instead.
 ///
-/// So what is counted is distinct places the window stood at, watched from a thread of its own
-/// so that what is measured is the window rather than the loop that is meant to be moving it.
-/// The sampler polls far faster than the app can move the window, so every place the app put
-/// the window in is one the sampler sees; and the pointer is stepped faster than any display
-/// turns, so what the count is bounded by is the loop and not the hand.
+/// Counted from a sampler thread (500 us) reading `window_origin`, so the window is measured rather
+/// than the loop; the pointer is stepped every 4 ms so a loop that keeps up sees each step.
 fn drag_places_per_second(from: (i32, i32)) -> f64 {
     const STEPS: i32 = 120;
     const STEP_EVERY: Duration = Duration::from_millis(4);
@@ -549,9 +507,8 @@ fn drag_places_per_second(from: (i32, i32)) -> f64 {
 
     let began = Instant::now();
     for step in 1..=STEPS {
-        // To the right and down, where the pin has room to go: a hand that walks a window off
-        // the edge of the screen stops moving for reasons that have nothing to do with the pace
-        // being measured.
+        // Move right and down, where the pin has room: walking a window off-screen stops it for
+        // reasons unrelated to the pace being measured.
         send_pointer_to(cx + step * 3, cy + step * 2);
         publish_pin_media_press(true, false);
         std::thread::sleep(STEP_EVERY);
@@ -573,10 +530,7 @@ fn drag_places_per_second(from: (i32, i32)) -> f64 {
     rate
 }
 
-/// Where the caption's close button is on the screen right now, found by asking the chrome
-/// that draws it rather than by a metric that would be right only on this display, and
-/// placed against where the window *is* rather than where the pin's state last said it was:
-/// a click is delivered to a real window, and to nothing else.
+/// Screen point of the caption's close button, found by asking the chrome that draws it (`pin_chrome::button_at` via `pinned_caption_geometry`) and placed against the live window box (`window_origin`), not the pin state: a click is delivered to a real window under the pointer and nothing else.
 fn close_button_on_screen() -> (i32, i32) {
     let hwnd = HWND(PREVIEW_HWND.load(Ordering::SeqCst) as *mut _);
     let Some((left, top, width, _)) = window_origin(hwnd) else {
@@ -603,20 +557,17 @@ fn close_button_on_screen() -> (i32, i32) {
         panic!("no close button on this caption")
     };
 
-    // The middle of the button rather than its first pixel: the band along the top of a
-    // framed window is a resize, and it is asked about before the caption is (see
-    // `pinned_press`), so a press on the button's outermost column is a resize rather than a
-    // click on it.
+    // Middle of the button, not its first pixel: on a framed pin the frame edge is asked before
+    // the caption (`pin_input::pinned_press_on`), so a press on the outermost column resizes
+    // instead of clicking.
     (left + (span.0 + span.1) / 2, top + y)
 }
 
-/// A video replaced in place is probed again rather than cropped and sized by
-/// the answer about the file it used to be: the version is part of what a probed
-/// geometry is held for.
+/// A video replaced in place is re-probed rather than cropped and sized from the old file's answer: `VideoGeometryKey` carries `file_version`.
 #[test]
 fn keys_a_probed_geometry_by_the_files_version() {
-    // A folder of this module's own: the tests run beside each other, and one
-    // of them clearing its fixtures must not take another's with it.
+    // Own fixture folder under `<temp>/rust-hover-preview-video-tests/geometry`: tests run in
+    // parallel, and one clearing its fixtures must not remove another's.
     let folder = std::env::temp_dir()
         .join("rust-hover-preview-video-tests")
         .join("geometry");
@@ -638,13 +589,9 @@ fn keys_a_probed_geometry_by_the_files_version() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A whole 1920x1080 picture is not a letterbox, however the detector floors it: eight
-/// rows off one axis is codec padding, and a pin sized to 1920x1072 draws a 4-px band of
-/// desktop above and below it on a 1080-row screen. A real 1.85:1 letterbox inside the
-/// 10% cap is still cropped to.
+/// 1920x1080 is not a letterbox, however cropdetect floors it: 8 rows off one axis is codec padding (below `VIDEO_CROP_MIN_AXIS_TRIM_PX` = 16), and a pin sized 1920x1072 would show a 4-px desktop band above and below on a 1080-row screen.
 ///
-/// A 2.40:1 picture (280 rows off) is refused by `VIDEO_CROP_MAX_AXIS_TRIM_RATIO`, not
-/// here: the cap is 10% of the axis, and that guard is unchanged.
+/// A real 1.85:1 letterbox inside the 10% cap is still accepted; a 2.40:1 picture (280 rows off) is refused by `VIDEO_CROP_MAX_AXIS_TRIM_RATIO` (0.10 of the axis, `src/ui/preview_window/video_probe.rs`), not here.
 #[test]
 fn refuses_a_crop_that_is_only_codec_padding() {
     assert!(
@@ -676,18 +623,13 @@ fn refuses_a_crop_that_is_only_codec_padding() {
     );
 }
 
-/// The detector floors to 8, not 16: every common frame height is a multiple of 8, so a
-/// whole frame reports zero trim and is refused, where round 16 floored 1080 to 1072.
+/// Detector floors to 8, not 16: common frame heights (480/720/1080/1440/2160) are multiples of 8, so a whole frame reports zero trim and `validate_detected_crop` refuses it; round 16 floored 1080 to 1072 (`src/ui/preview_window/video_probe.rs::VIDEO_CROPDETECT_ROUND`).
 #[test]
 fn asks_the_detector_to_floor_to_eight() {
     assert_eq!(video_cropdetect_filter(), "cropdetect=24:8:0");
 }
 
-/// The report an `ffprobe` pass writes is read for the sound in it and nothing of the
-/// picture before it: a film with a soundtrack is not a sound, and the fields a card is
-/// drawn with are the ones the sound's own stream carries. A stream's codec name is
-/// written ahead of the `codec_type` line that says what the stream is, which is the
-/// order an `ffprobe` pass writes its fields in.
+/// `audio_track_from_report` parses only the audio stream: fields are read while `in_audio`; `codec_name` arrives before `codec_type`, so the name is held (`held_codec`) and adopted or dropped at the type line. No `codec_type=audio` stream -> `None` (`src/ui/preview_window/audio_engine.rs::audio_track_from_report`).
 #[test]
 fn reads_a_sound_out_of_an_ffprobe_report() {
     let report = "codec_name=h264\ncodec_type=video\nwidth=1920\n\
@@ -709,15 +651,12 @@ fn reads_a_sound_out_of_an_ffprobe_report() {
     );
 }
 
-/// What this machine has for the sounds named in `RHP_AUDIO_PROBE`, and what their cards
-/// come out as.
+/// Prints what the audio probe and card pipeline report for the files in `RHP_AUDIO_PROBE` (semicolon-separated), with the painted card size.
 ///
-/// Ignored by default, like every other probe here: it reads real files, it starts no
-/// player and it plays nothing — what it asks is the question a hover asks before a card is
-/// drawn, and what it prints is the answer beside the size the card was painted at.
+/// Ignored; reads real files. For a track whose player is `Player::Native` it also starts the media engine audio session (`video_player::play_audio`), prints playing state/position/duration and stops it.
 ///
 /// ```text
-/// $env:RHP_AUDIO_PROBE = "C:\music\track.flac;C:\music\podcast.opus"
+/// $env:RHP_AUDIO_PROBE = "<sound>.flac;<sound>.opus"
 /// cargo test audio_probe -- --ignored --nocapture
 /// ```
 #[test]
@@ -745,8 +684,8 @@ fn audio_probe() {
         let probed = probe_audio_track(&path);
         println!("probe: {probed:?} ({} ms)", started.elapsed().as_millis());
 
-        // A container of a video's name is the case the whole verdict exists for: what the
-        // video probe finds in it, and what the router says once that probe has answered.
+        // A container with a video's name is what the verdict exists for: what the video probe
+        // finds in it and what the router says once that probe has answered.
         let named_video = named_as(&path, PreviewType::Videos);
         if named_video {
             println!(
@@ -795,15 +734,14 @@ fn audio_probe() {
             );
         }
 
-        // And what the engine actually does with the file, which is the question the probe
-        // beside it does not answer: a probe says this machine has a decoder, and what a
-        // hover needs is a player that gets somewhere. The two came apart once — a name the
-        // engine resolved as a URL was refused after `Play` had already answered, so a file
-        // probed as playable drew a card whose clock never moved (see `Session::begin`) —
-        // and what tells that apart from a file that plays is the position below: a session
-        // that failed reports a state of not playing and a position stuck at nothing, and
-        // one that is playing reports both moving. Only the engine is asked: FFmpeg's
-        // player is a process of its own and nothing on this side is drawn from it.
+        // What the engine actually does with the file — the probe beside it does not answer this:
+        // a probe says this machine has a decoder, a hover needs a player that gets somewhere. They
+        // came apart once: a name the engine resolved as a URL was refused after `Play` had already
+        // answered, so a file probed as playable drew a card whose clock never moved
+        // (`src/readers/video_player/session.rs::Session::begin`). The position below tells them
+        // apart: a failed session reports not playing and position stuck at 0; a playing one reports
+        // both moving. Engine only: FFmpeg's player is a separate process and nothing here draws
+        // from it.
         if track.player == Player::Native {
             let volume = current_audio_volume().max(1);
             let seek = current_audio_seek();
@@ -829,29 +767,20 @@ fn audio_probe() {
     }
 }
 
-/// The player's window, stood in for the one mpv would be drawing in: a real window of this
-/// app's own, because the box a player's window is carried to is only ever asked of the
-/// machine — `ensure_pinned_sibling_box` moves a window this app does not own and keeps no
-/// record of the box it asked for anywhere a test can read.
+/// Stand-in for the player window mpv would draw in: a real window of this app's own, because the box a player window is carried to is readable only from the machine — `ensure_pinned_sibling_box` moves a window this app does not own and records no box anywhere a test can read.
 ///
-/// A `STATIC` popup of the machine's own class, so nothing has to be registered; it is never
-/// shown by the stand-in itself, and the placement that is being watched is the only thing that
-/// can put it on screen.
+/// A `STATIC` popup of the system class (nothing to register), created hidden via `a_window_of_the_suite_kept_back`; the stand-in never shows it, so only a placement under test can put it on screen.
 ///
-/// A window of the suite's own, kept back rather than shown (see `a_window_of_the_suite`): the
-/// box it stands at is on the desktop, which is what a placement is asked about, and whenever a
-/// road does put it on screen it is a window composited as nothing and one that takes no
-/// activation from the user's keyboard.
+/// A suite window kept hidden rather than shown (`src/ui/preview_window/tests.rs::a_window_of_the_suite_kept_back`): its box is on the desktop (what a placement is asked about), and any road that shows it gets a window composited as nothing that takes no activation.
 unsafe fn stand_a_player_window(box_: ScreenRegion) -> HWND {
     use windows::core::w;
 
-    // The pin's own creation style, which is what puts a window in the topmost band on a
-    // machine that is refusing raises: the shell answers `HWND_TOPMOST` in `SetWindowPos`
-    // only to a window that owns the foreground, and a stand-in raised that way — a plain
-    // popup — is left in the ordinary band with the bit set but the order refused, so two
-    // stand-ins never stand in any order at all. Born topmost, both are in the band from the
-    // first placement on, the way the pin and the film it stands over are (see
-    // `show_pinned_window`).
+    // GOTCHA: pin's own creation ex-style (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`; cf. the preview
+    // window create in `src/ui/preview_window/event_loop.rs` and `show_pinned_window`'s
+    // `band_place`). On a machine refusing raises, `SetWindowPos(HWND_TOPMOST)` is honoured only
+    // for a foreground-owning window: a plain popup stays in the ordinary band with the topmost bit
+    // set but no order, so two stand-ins never order against each other. Born topmost, both are in
+    // the band from the first placement.
     a_window_of_the_suite_kept_back(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         w!("STATIC"),
@@ -860,41 +789,21 @@ unsafe fn stand_a_player_window(box_: ScreenRegion) -> HWND {
     )
 }
 
-/// Where a window stands on the screen right now, read back off the machine — the very box
-/// `ensure_video_window_topmost` asks for with its one `SetWindowPos`.
+/// Screen box of a window read back from the machine (`GetWindowRect` via `window_origin`) — the box `ensure_video_window_topmost` -> `place_player_window` asks for in its single `SetWindowPos`.
 fn window_box_on_screen(hwnd: HWND) -> ScreenRegion {
     let (left, top, width, height) = window_origin(hwnd).expect("a window standing somewhere");
     (left, top, left + width, top + height)
 }
 
-/// A hand carrying an mpv'd pin by its chrome: the player's own window goes with the band on
-/// every step, because nothing else stands in the band for it — mpv is left drawing, nothing is
-/// parked, and the band over it is a hole.
+/// Dragging an mpv pin by its chrome carries the player's window with the band on every step: mpv keeps drawing, so its window is the band's picture and nothing else stands in the band.
 ///
-/// **What it proves.** `apply_pin_drag` moves the pin and then asks `ensure_pinned_sibling_box`
-/// to put whatever stands in the media band at the band's new box; for a film mpv is drawing,
-/// that window *is* the picture, and a step that does not carry it leaves the band's hole over
-/// bare desktop — the video goes, the desktop shows behind it, and it comes back when the drag
-/// ends. The player's window is stood in by a real window of this app's own, and its box is read
-/// back off the machine, because the place a player's window is put at is asked of the machine
-/// and nothing else in this view keeps it. The record of which player's window that is says mpv,
-/// which is the answer the placement is read off, and `VIDEO_PID` is left zero with it so the style
-/// monitor is not asked to find a window of a player's process and cannot take the stand-in's
-/// handle away (see `note_player_process`, `try_apply_noactivate_style`).
+/// WHAT IT PROVES: `apply_pin_drag` moves the pin window, then `place_pinned_siblings` -> `ensure_pinned_sibling_box` moves the media sibling to the band's new box. For a film mpv draws, the player's window is the picture: a step that leaves it behind leaves the band's hole over bare desktop (video gone, desktop showing, video back when the drag ends). The player's window is stood in by a real suite window (`stand_a_player_window`) and its box is read back from the machine (`window_box_on_screen`), because nothing in this view records where a player window was placed. `note_player_process(0, MPV_IMAGE_NAME)` makes the recorded player mpv — the one condition `ensure_pinned_sibling_box`'s mpv arm reads (`video_process_image`) — and `VIDEO_PID` is left 0 so `ensure_video_window_topmost` skips `try_apply_noactivate_style` (its `pid != 0` guard).
 ///
-/// **Why it is a plain test.** It spawns no player and takes no player's window: the box it
-/// carries is a stand-in window of this app's own, and which player that window belongs to is
-/// stood in, so the whole of the loop is arithmetic, a pointer move and one `SetWindowPos` per
-/// step. What it does touch is the machine's own pointer, because a drag is measured from where
-/// the cursor is (`send_pointer_to`), which is why it takes the pointer's own lock:
+/// WHY a plain test: it spawns no player and takes no real player window; the stand-in is a suite window and the player image is noted, so the loop is arithmetic plus a `SetWindowPos` per step. GOTCHA: it reads the live cursor (`step_the_pin_drag_by` anchors the drag behind `cursor_screen_point`), which is why it holds `POINTER_STAND_IN`.
 ///
 /// `cargo test --lib a_dragged_mpv_pin_carries_its_players_window_on_every_move_step`
 ///
-/// **What a red result discriminates.** It is red if the player's window is left behind while the
-/// band moves, which is the first hypothesis: `ensure_video_window_topmost` refusing every
-/// placement while the pin's chrome is up, with no arm that keeps a window mpv is drawing moving
-/// with the band. It is green under the hide-the-player hypotheses — a park, or an `SW_HIDE` the
-/// mpv gate missed — because a window that is hidden still carries the box this asserts.
+/// RED discriminates: the player's window left behind while the band moves — `ensure_video_window_topmost` holds placement off while the pin's chrome is up (`player_order` -> `Leave`: a visible window is left standing), and only `ensure_pinned_sibling_box`'s mpv arm keeps it moving with the band. GREEN under hide-the-player hypotheses (an `SW_HIDE` the mpv gate missed): a hidden window still reports its box via `window_origin` (`GetWindowRect` ignores visibility).
 #[test]
 fn a_dragged_mpv_pin_carries_its_players_window_on_every_move_step() {
     let _room = the_room_to_itself();
@@ -910,16 +819,16 @@ fn a_dragged_mpv_pin_carries_its_players_window_on_every_move_step() {
 
     let content = (100, 80, 420, 320);
 
-    // The player's window, the one thing here that can be asked where the film is.
+    // Suite-window stand-in for the player's window; its box is read back off the machine.
     let player = unsafe { stand_a_player_window(content) };
     VIDEO_HWND.store(player.0 as isize, Ordering::SeqCst);
 
-    // And whose window it is, as the placement reads it: this app writes the player down as it
-    // begins one, and nothing here begins one (see `note_player_process`).
+    // Whose window it is, as the placement reads it: the app writes the player down when it begins
+    // one; nothing here begins one (`note_player_process`).
     note_player_process(0, MPV_IMAGE_NAME);
 
-    // The mpv route, chrome up: the press leaves the film playing and its window the one the
-    // drag moves — nothing is parked, which is what puts the band's hole over the desktop.
+    // mpv route, chrome up: mpv keeps drawing and its window is the band's picture; a step that
+    // leaves it behind exposes the desktop through the band's hole.
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
@@ -928,9 +837,9 @@ fn a_dragged_mpv_pin_carries_its_players_window_on_every_move_step() {
     pin.path = PathBuf::from("a-pin-whose-player-is-mpv.mkv");
     pin.transport.begun(30.0, true, false);
     stand_pin(Some(pin));
-    // **A film pin stands in a window of its own**, which is where its host is made: the film is
-    // drawn through that host rather than being the player's window over the band (see
-    // `pin_film_host`).
+    // GOTCHA: own-window film pin, but the hosted path is not engaged (`VIDEO_PID` is 0 and no host
+    // holds the player — `pin_film_host::the_pinned_player_was_begun_in_the_host`), so the top-level
+    // player window is the picture the drag carries.
     pin_stands_in_its_own_window(true);
 
     let mut video = create_loading_media(320, 240);
@@ -952,11 +861,10 @@ fn a_dragged_mpv_pin_carries_its_players_window_on_every_move_step() {
         let (dx, dy) = (step * 20, step * 10);
         step_the_pin_drag_by(dx, dy);
 
-        // The stand-in is re-asserted here rather than left standing across the pair, because the
-        // record of a player's window is the whole process's and not this test's: the monitor
-        // thread that follows `VIDEO_PID` forgets the window it names the moment it sees a player
-        // end, and in a run of the whole suite the player it sees end is another test's (see
-        // `ensure_noactivate_monitor`).
+        // GOTCHA: `VIDEO_HWND` is process-global and a concurrent test can clear/overwrite it
+        // (`clear_video_process_state`, `is_video_process_running`, `video_window_for`; the
+        // no-activate monitor spawns no thread under cfg(test) — `ensure_noactivate_monitor`), so
+        // re-store the stand-in right before `apply_pin_drag`.
         VIDEO_HWND.store(player.0 as isize, Ordering::SeqCst);
 
         unsafe { apply_pin_drag(hwnd) };
@@ -985,18 +893,11 @@ fn a_dragged_mpv_pin_carries_its_players_window_on_every_move_step() {
     }
 }
 
-/// A resize drag asks for the pin's band where it begins and where it ends, and never on a step
-/// between the two.
+/// Resize drag asks for the pin's band at press and release only, never on a step between.
 ///
-/// **The fault this is a regression test for is a `SetWindowPos` per pointer move.** The band a pin
-/// belongs in is a question about the setting rather than about its box (`band_place`), so a resize
-/// that re-asserted it on every step was a DWM reorder per move for a window already in the band it
-/// named. What a drag owes is the band at its press and at its release — so this reads both, one
-/// direction for each setting, and reads the band a step leaves behind in between.
+/// Regression guarded: a `SetWindowPos` per pointer move. The band a pin belongs in comes from settings, not its box (`band_place`), so re-asserting it per step was a DWM reorder per move for a window already in the band it named. `begin_pin_drag` and `finish_pin_drag` place the pin in `band_place()`; `apply_pin_drag` never does. This reads both directions (setting off, then on) and the band a step leaves behind.
 ///
-/// The window is a real one of this app's own (the same stand-in the player placements are read
-/// off), because a band is a fact about a window and nothing in this view keeps a record of it: the
-/// raised state is read back off the machine with `window_holds_the_topmost_band`.
+/// The window is a real suite window (the same stand-in the player placements use), because a band is a fact about a window and this view keeps no record of it: `window_holds_the_topmost_band` reads it from the machine.
 #[test]
 fn a_resize_drag_bands_the_pin_at_its_two_ends_and_not_on_a_step_between_them() {
     let _room = the_room_to_itself();
@@ -1010,9 +911,8 @@ fn a_resize_drag_bands_the_pin_at_its_two_ends_and_not_on_a_step_between_them() 
     let always_on_top = pin_always_on_top();
 
     let content = (100, 80, 420, 320);
-    // A real window of the machine's own, born topmost — the state this test puts the pin in the
-    // wrong band of is its own, so what is read after the press is this app's answer and not the
-    // window's creation.
+    // Real suite window, born topmost: the wrong band the test puts it in is the test's own doing,
+    // so a band read after the press is this app's answer, not the window's creation.
     let pin_window = unsafe { stand_a_player_window(content) };
     assert!(
         unsafe { window_holds_the_topmost_band(pin_window) },
@@ -1020,9 +920,9 @@ fn a_resize_drag_bands_the_pin_at_its_two_ends_and_not_on_a_step_between_them() 
          was put there by the drag"
     );
 
-    // **`Always On Top` off: the press and the release are the band's, and a step's is not.** The
-    // band is put back in the topmost one by hand mid-drag, which is any road that put the window in
-    // the band `band_place` does not name: a step that re-asked the band would take it away again.
+    // `Always On Top` off: the press and release own the band, a step does not. Put the window back
+    // in the topmost band mid-drag by hand (any road that put it in a band `band_place` does not
+    // name): a step that re-asked the band would take it away.
     let banded = |window: HWND| unsafe { window_holds_the_topmost_band(window) };
     let band_the_pin = |window: HWND, band: HWND| unsafe {
         let _ = SetWindowPos(
@@ -1076,9 +976,8 @@ fn a_resize_drag_bands_the_pin_at_its_two_ends_and_not_on_a_step_between_them() 
          band however a step left it"
     );
 
-    // **`Always On Top` on: the same two ends, the other way.** The window is put in the ordinary
-    // band first, so the topmost read at each end is the drag's answer rather than the band it began
-    // in.
+    // `Always On Top` on: same two ends, other direction. The window is put in the ordinary band
+    // first, so each end's topmost read is the drag's answer.
     if let Ok(mut request) = PIN_BOX_REQUEST.lock() {
         *request = None;
     }
@@ -1128,20 +1027,11 @@ fn a_resize_drag_bands_the_pin_at_its_two_ends_and_not_on_a_step_between_them() 
     }
 }
 
-/// Only a window mpv is drawing is moved with a dragged pin where the pin's chrome is up: every
-/// other answer the placement can give is the one it gave before.
+/// With the pin's chrome up, only an mpv player window is moved with a dragged pin; every other placement answer stays as before.
 ///
-/// **Why it is asked of the placement rather than of a drag.** The move `ensure_pinned_sibling_box` makes is
-/// one condition — whether the recorded player's window is mpv's (`video_process_image`) — and the
-/// answers it is not are the ones the hold-off is for. FFmpeg's window is the film a park hides and
-/// a strip of the pin's chrome stands over, so it is left where it is; and a band with no window of
-/// a player's in it, which is every preview this app draws itself, has nothing to place at all. The
-/// move travels without a raise, so the pin stays over the film it was standing over and no frame
-/// puts the film over the chrome. A drag for each would be the same arithmetic three times, so the
-/// drag the mpv arm gets is the one above and the rest are pinned here.
+/// WHY asked of the placement, not a drag: `ensure_pinned_sibling_box` moves the media sibling on one condition — `video_process_image() == MPV_IMAGE_NAME` — and the other answers belong to the hold-off. FFmpeg's window is left where it stands when visible (`player_order` -> `Leave` -> `put_a_player_that_is_not_on_screen_back`); a band with no player window (`VIDEO_HWND == 0`, every preview this app draws itself into its own window) has nothing to place. The mpv move travels without a raise (`SWP_NOZORDER` when already in the band, or inserted below the pin), so the pin stays over the film and no frame puts the film over the chrome. One drag covers the mpv arm (`a_dragged_mpv_pin_carries_its_players_window_on_every_move_step`); the rest are pinned here.
 ///
-/// Both windows are stand-ins of this app's own (`stand_a_player_window`) and `VIDEO_PID` is left
-/// zero, so no player's process is looked for and nothing of this machine's is styled.
+/// Both windows are suite stand-ins (`stand_a_player_window`) and `VIDEO_PID` is 0, so no player process is looked for and nothing on this machine is styled.
 #[test]
 fn only_an_mpv_players_window_is_placed_with_the_pins_chrome_up() {
     let _room = the_room_to_itself();
@@ -1154,8 +1044,7 @@ fn only_an_mpv_players_window_is_placed_with_the_pins_chrome_up() {
     let content = (100, 80, 420, 320);
     let moved = (200, 180, 520, 420);
 
-    // The pin the placement is asked about: a strip of its chrome is up over the band, which is
-    // the whole of the hold-off the mpv film is an exception to.
+    // Pin asked about: a chrome strip is up over the band — the hold-off the mpv film is the exception to.
     stand_pin(Some(overlay_pin(content, PinChrome::always())));
 
     let mpv_player = unsafe { stand_a_player_window(content) };
@@ -1172,10 +1061,9 @@ fn only_an_mpv_players_window_is_placed_with_the_pins_chrome_up() {
 
     VIDEO_HWND.store(ffplay_player.0 as isize, Ordering::SeqCst);
     note_player_process(0, FFPLAY_IMAGE_NAME);
-    // On screen, the way the film this stands for is, and that is the whole of what the answer
-    // below is about: what the hold-off refuses FFmpeg's window is the *place*, while a window that
-    // is not on screen is owed one wherever the chrome is (see
-    // `put_a_player_that_is_not_on_screen_back`).
+    // Shown, as the film this stands for is: the hold-off refuses FFmpeg's window the *place* only
+    // while it is on screen; a hidden window is still put back in the band wherever the chrome is
+    // (`put_a_player_that_is_not_on_screen_back`).
     unsafe {
         let _ = ShowWindow(ffplay_player, SW_SHOWNOACTIVATE);
     }
@@ -1187,9 +1075,8 @@ fn only_an_mpv_players_window_is_placed_with_the_pins_chrome_up() {
          chrome covers the band it was standing in"
     );
 
-    // And there is nothing to place where there is no window of a player's in the band at all,
-    // which is every preview this app draws into its own window — the media engine's route, where
-    // a pin's band is this app's own pixels rather than a hole onto somebody else's.
+    // No player window to place with `VIDEO_HWND == 0` — every preview this app draws into its own
+    // window (the media engine's route: the band is this app's own pixels, not a hole onto another window).
     VIDEO_HWND.store(0, Ordering::SeqCst);
     note_player_process(0, MPV_IMAGE_NAME);
     assert!(
@@ -1206,17 +1093,11 @@ fn only_an_mpv_players_window_is_placed_with_the_pins_chrome_up() {
     stand_pin(previous_pin);
 }
 
-/// The band a hold-off still owes: a player's window that is not on screen goes back into it, with
-/// the raise held off and with a window that is already standing there left exactly where it stands.
+/// What a hold-off still owes: a hidden player window goes back into the band (raise held off), while a window already on screen is left exactly where it stands.
 ///
-/// **This is the state a park leaves behind, and the swap out of one is made of this place** (see
-/// `put_a_player_that_is_not_on_screen_back`): a seek parks the film and hides its window, the cover
-/// comes down and the band under it is this app's own transparent rows — a place that only raised a
-/// window would leave the desktop standing in the band, which is what a pinned film does now while a
-/// strip of its chrome is up and the pointer is on it, that being where a seek starts.
+/// WHY: `put_a_player_that_is_not_on_screen_back` sets a hidden `VIDEO_HWND` window into the band with `SWP_SHOWWINDOW | SWP_NOZORDER`; a band left empty shows the desktop, because the band's rows are this app's own alpha-1 transparent pixels painted for a player window to show through (`paint::film_band_is_hit_testable`). Visible windows are left untouched. A hidden player window arises from `src/ui/preview_window/pin_bubble.rs::hide_pinned_siblings` on collapse, from `src/ui/preview_window/pin_playback.rs::revalidate_shown_replacement` hiding a condemned replacement, or from a stand-in created hidden.
 ///
-/// The window is a stand-in of this app's own (`stand_a_player_window`), which is never shown by
-/// itself: what is asked here is whether the placement shows it, and at which box.
+/// The window is a suite stand-in (`stand_a_player_window`), never shown by itself: the test asks whether the placement shows it, and at which box.
 ///
 /// `cargo test --lib a_players_window_that_is_not_on_screen_is_put_back_in_the_band`
 #[test]
@@ -1231,8 +1112,7 @@ fn a_players_window_that_is_not_on_screen_is_put_back_in_the_band() {
     let content = (100, 80, 420, 320);
     let band = (200, 180, 520, 420);
 
-    // The pin the placement is asked about: a strip of its chrome is up over the band, which is the
-    // hold-off this window is owed the band through.
+    // Pin asked about: a chrome strip up over the band — the hold-off this hidden window is owed the band through.
     stand_pin(Some(overlay_pin(content, PinChrome::always())));
     let _ = take_pin_re_raises();
 
@@ -1260,9 +1140,8 @@ fn a_players_window_that_is_not_on_screen_is_put_back_in_the_band() {
         "and nothing was put back over a raise that was never made"
     );
 
-    // A window that is standing there already is left exactly where it stands: what the hold-off
-    // refuses for a film on screen is the place as well as the raise, which is what the chrome being
-    // up over the band means.
+    // A window already on screen is left exactly where it stands: with the chrome up the hold-off
+    // refuses the place as well as the raise.
     let _ = ensure_video_window_topmost(
         content.0,
         content.1,
@@ -1281,16 +1160,9 @@ fn a_players_window_that_is_not_on_screen_is_put_back_in_the_band() {
     stand_pin(previous_pin);
 }
 
-/// A collapsed pin places nothing: its band went with the window, so even a hidden film is left
-/// hidden rather than put back into a band nobody can see.
+/// A collapsed pin places nothing: its band went with the window, so even a hidden film stays hidden rather than being put back into a band nobody can see.
 ///
-/// A collapsed pin has two asks of every road that puts a player's window somewhere: `hide_pinned_windows`
-/// takes the film off the screen with the window, and what must then not happen is any road
-/// putting it back — the tick's re-assertion, the monitor's pass, or a drag's move — because a
-/// place at the pin's box is a chrome-less film over Explorer beside the bubble. Both roads are
-/// asked here through the same stand-in window the band tests stand: the tick's road through
-/// `ensure_video_window_topmost` and a drag's through `ensure_pinned_sibling_box` (see
-/// `hide_pinned_windows`).
+/// INVARIANT: with a collapsed pin every road refuses to place a player window: `hide_pinned_windows` took the film off the screen at collapse, and `ensure_video_window_topmost` / `ensure_pinned_sibling_box` return early while `pin_is_collapsed()` (guarding even `put_a_player_that_is_not_on_screen_back`). A place at the pin's box would be a chrome-less film over Explorer beside the bubble. Both roads are asked here through the same stand-in: tick road `ensure_video_window_topmost`, drag road `ensure_pinned_sibling_box` (`src/ui/preview_window/pin_bubble.rs::hide_pinned_windows`).
 #[test]
 fn a_collapsed_pin_places_no_players_window() {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
@@ -1305,13 +1177,13 @@ fn a_collapsed_pin_places_no_players_window() {
     let content = (100, 80, 420, 320);
     let band = (200, 180, 520, 420);
 
-    // The pin as a collapse leaves it: up, with its window off the screen.
+    // Pin as a collapse leaves it: up, its window off the screen.
     let mut pin = overlay_pin(content, PinChrome::always());
     pin.collapsed = true;
     stand_pin(Some(pin));
     note_player_process(0, MPV_IMAGE_NAME);
 
-    // The tick's road, over a film that is still on screen.
+    // Tick road, over a film still on screen.
     let player = unsafe { stand_a_player_window(content) };
     VIDEO_HWND.store(player.0 as isize, Ordering::SeqCst);
     unsafe {
@@ -1327,8 +1199,7 @@ fn a_collapsed_pin_places_no_players_window() {
         "and a film on screen is not moved into a band nobody can see"
     );
 
-    // And the hold-off's own exception, over a film that is not: a hidden window is still owed no
-    // band while the pin is collapsed.
+    // Hidden film: with the pin collapsed the hold-off's put-back is skipped too, so it stays hidden.
     unsafe {
         let _ = ShowWindow(player, SW_HIDE);
     }
@@ -1341,7 +1212,7 @@ fn a_collapsed_pin_places_no_players_window() {
         "so a hidden film stays hidden"
     );
 
-    // A drag's move asks the same question of the same pin and gets the same answer.
+    // Drag road asks the same question of the same pin: same answer.
     unsafe {
         let _ = ShowWindow(player, SW_SHOWNOACTIVATE);
     }
@@ -1359,23 +1230,14 @@ fn a_collapsed_pin_places_no_players_window() {
     stand_pin(previous_pin);
 }
 
-/// Whether a window carries the extended style that makes a press on it fall through to whatever is
-/// behind it, read back off the machine rather than remembered from what was asked for.
+/// Whether `hwnd` carries `WS_EX_TRANSPARENT` (click-through), read back off the window.
 fn is_click_through(hwnd: HWND) -> bool {
     unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize != 0 }
 }
 
-/// A film begun *while the pin is a bubble* comes off the screen, which is the half of a collapse
-/// that `hide_pinned_windows` cannot do: that call hides the window the collapse found, and a player
-/// begun afterwards — a walk's next file, an end-of-file step — puts up a window of its own that
-/// nothing else hides.
+/// A player begun while the pin is a bubble is taken off the screen by the monitor pass — the half of a collapse `hide_pinned_windows` cannot do: that call hides the window the collapse found, and a player begun afterwards (a walk's next file, an end-of-file step) puts up a window of its own that nothing else hides.
 ///
-/// **The road is the monitor's, because it is the one that finds a window a player showed itself.**
-/// Neither player takes a switch that means "come up off the screen", so the film a walk lands on
-/// behind a bubble stands chrome-less at the box the pin's own band had, with the bubble beside it
-/// painting the same film out of frames read from the file. What a *windowed* pin is owed is the
-/// opposite — the same pass leaves it on the screen it is shown in, and that is asserted here too,
-/// because the hide is a fact about the bubble and not about a player's window.
+/// WHY: `apply_noactivate_to_hwnd` checks `pin_is_collapsed()` before the order hold-offs and hides the window; neither player takes a switch meaning "come up off the screen", so a film a walk lands on behind a bubble stands chrome-less at the pin's old box while the bubble beside it paints the same film from frames read from the file. A windowed pin is owed the opposite: the same pass leaves it visible (asserted here too), so the hide is the bubble's rule, not a fact about a player's window.
 #[test]
 fn a_collapsed_pin_takes_a_players_window_off_the_screen() {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
@@ -1391,7 +1253,7 @@ fn a_collapsed_pin_takes_a_players_window_off_the_screen() {
     let player = unsafe { stand_a_player_window(content) };
     VIDEO_HWND.store(player.0 as isize, Ordering::SeqCst);
 
-    // The pin as a collapse leaves it, over a film a player has just put its window up for.
+    // Pin as a collapse leaves it, over a film a player just put its window up for.
     let mut pin = overlay_pin(content, PinChrome::always());
     pin.collapsed = true;
     stand_pin(Some(pin));
@@ -1411,8 +1273,8 @@ fn a_collapsed_pin_takes_a_players_window_off_the_screen() {
          read beside the player, and a chrome-less film beside it is a second picture of one film"
     );
 
-    // And the pin put back up: the same pass places the film in the band it is shown in rather than
-    // hiding it, so what was asserted above is the bubble's rule and not the monitor's.
+    // Pin put back up: the same pass reaches no hide — chrome is up so `player_order` answers `Leave`
+    // and the window stays visible — the hide above is the bubble's rule, not the monitor's.
     let mut up = take_pin_for_a_test().expect("the pin is up");
     up.collapsed = false;
     stand_pin(Some(up));
@@ -1435,13 +1297,9 @@ fn a_collapsed_pin_takes_a_players_window_off_the_screen() {
     stand_pin(previous_pin);
 }
 
-/// A player begun behind a bubble is begun off the desktop, which is what keeps its window from
-/// being seen at all: the monitor's hide is a pass of a thread later, and a window that has just
-/// been shown is a black rectangle over the desktop in the meantime (see `bubble_players_box`).
+/// A player begun behind a bubble is begun off the desktop, so its window is never seen: the monitor's hide is a pass of a thread later, and a freshly shown window is a black rectangle over the desktop until then (`bubble_players_box`, `src/ui/preview_window/video_playback.rs`).
 ///
-/// What the box is *not* is a different size: a player renders at the size it was begun at, so the
-/// width the band has is kept and only the place moves — and a box asked for with no bubble up, or
-/// with a pin that is not a bubble, is the box it always was.
+/// CONTRACT: only the place moves, not the size — a player renders at the size it was begun at, so the band's width is kept. With no pin or a non-collapsed pin the box is unchanged.
 #[test]
 fn a_player_begun_behind_a_bubble_is_begun_off_the_desktop() {
     let _room = the_room_to_itself();
@@ -1450,7 +1308,7 @@ fn a_player_begun_behind_a_bubble_is_begun_off_the_desktop() {
     let content = (100, 80, 420, 320);
     let width = content.2 - content.0;
 
-    // No pin at all: a hover's player, at the box the preview was laid out at.
+    // No pin: a hover's player, at the box the preview was laid out at.
     stand_pin(None);
     assert_eq!(
         bubble_players_box(content.0, content.1, width),
@@ -1458,7 +1316,7 @@ fn a_player_begun_behind_a_bubble_is_begun_off_the_desktop() {
         "a hover's player is the picture and is begun where the preview was laid out"
     );
 
-    // A pin whose window is up: the film's window stands in the band, which is where it goes.
+    // Pin window up: the film's window stands in the band, which is where it goes.
     stand_pin(Some(overlay_pin(content, PinChrome::always())));
     assert_eq!(
         bubble_players_box(content.0, content.1, width),
@@ -1466,7 +1324,7 @@ fn a_player_begun_behind_a_bubble_is_begun_off_the_desktop() {
         "a windowed pin's player is begun in the band it is watched in"
     );
 
-    // And a collapsed pin: the same box, moved clear of every display the desktop has.
+    // Collapsed pin: same box, shifted wholly clear of every display.
     let mut pin = overlay_pin(content, PinChrome::always());
     pin.collapsed = true;
     stand_pin(Some(pin));
@@ -1484,14 +1342,9 @@ fn a_player_begun_behind_a_bubble_is_begun_off_the_desktop() {
     stand_pin(previous_pin);
 }
 
-/// A press on the film of a pin whose player is mpv is a move of the pin, from the pin's own box.
+/// A press on the film of a pin whose player is mpv moves the pin from the pin's own box.
 ///
-/// This is the far end of the band such a pin now wins the point of: what a press that arrives
-/// there becomes. It is the road every other pin's body already takes — a media press is the pin's
-/// by `pinned_content_is_the_pins`, and the caption, the buttons, the edges and the corners are
-/// asked about first and win where they are drawn — so the film is a handle rather than a gesture
-/// of its own. Nothing is parked and nothing is held, because mpv's window *is* the film and is
-/// carried rather than put away: a gesture asks nothing of the player.
+/// Every other pin body already takes this road: a media press is the pin's by `pinned_content_is_the_pins`, and caption, buttons, edges and corners are asked first and win where drawn — the film is a handle, not a gesture of its own. Nothing is sent to the player: mpv's window is the film and is carried.
 #[test]
 fn a_press_on_the_film_of_an_mpv_pin_moves_the_pin_from_its_own_box() {
     let _room = the_room_to_itself();
@@ -1504,8 +1357,8 @@ fn a_press_on_the_film_of_an_mpv_pin_moves_the_pin_from_its_own_box() {
 
     let content = (100, 80, 420, 320);
 
-    // The mpv route with a pin's own file: the press leaves the film playing and the drag is a move
-    // of the window it already has (see `stand_mpv_in`).
+    // mpv route with a pin's own file: the press leaves the film playing; the drag is a move of the
+    // window it already has (`stand_mpv_in`).
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
@@ -1514,12 +1367,11 @@ fn a_press_on_the_film_of_an_mpv_pin_moves_the_pin_from_its_own_box() {
     pin.path = PathBuf::from("a-film-mpv-draws.mkv");
     let caption = pin.caption;
     stand_pin(Some(pin));
-    // **A film pin stands in a window of its own**, which is where its host is made (see
-    // `pin_film_host`).
+    // GOTCHA: own-window film pin; no host is engaged (`VIDEO_PID` is 0), so the player's top-level
+    // window is the picture the drag carries (`pin_film_host::the_pinned_player_was_begun_in_the_host`).
     pin_stands_in_its_own_window(true);
 
-    // This app writes the player down as it begins one, and nothing here begins one (see
-    // `note_player_process`).
+    // App writes the player down when it begins one; nothing here begins one (`note_player_process`).
     note_player_process(0, MPV_IMAGE_NAME);
 
     let mut video = create_loading_media(320, 240);
@@ -1528,8 +1380,8 @@ fn a_press_on_the_film_of_an_mpv_pin_moves_the_pin_from_its_own_box() {
         *current = Some(video);
     }
 
-    // A point inside the picture rather than on the strip above it: the caption is a handle of its
-    // own, and the press this test is about is the one the band now lets through.
+    // A point inside the picture below the caption strip: the caption is its own handle; this press
+    // is the band's.
     let (x, y) = (content.0 + 10, content.1 + caption + 10);
     let hwnd = HWND(0x1000 as *mut _);
     assert!(
@@ -1543,9 +1395,9 @@ fn a_press_on_the_film_of_an_mpv_pin_moves_the_pin_from_its_own_box() {
          no button, whatever is drawn there"
     );
 
-    // The road that press takes, begun from a box a test can name: `pinned_press` answers a press
-    // through `Win32PinWindow`, which reads the machine for the real pointer and the real window,
-    // so what the drag reports is asked here instead.
+    // The drag record `pinned_press` cannot show: it reads the machine through `Win32PinWindow` (real
+    // cursor and live window box; a fake `hwnd` yields no box), so the drag is begun from a
+    // test-named box and the record checked here.
     let window = a_window_at(content);
     begin_pin_drag(hwnd, &window, PinDragAction::Move, true);
 
@@ -1581,14 +1433,11 @@ fn a_press_on_the_film_of_an_mpv_pin_moves_the_pin_from_its_own_box() {
     }
 }
 
-/// The window a player draws in keeps the style that makes a press fall through it, through every
-/// road this app takes to that window.
+/// A player window keeps the click-through style (`WS_EX_TRANSPARENT`) that lets a press on the film reach the pin (`paint::film_band_is_hit_testable`), across the roads that touch its ex-style.
 ///
-/// That bit is what lets a press on the film past the player and into the pin (see
-/// `film_band_is_hit_testable`), and four roads write that window's extended style: the monitor's
-/// re-assert, a tick, a drag's own step and a re-assert again. Each is asked here to keep what it
-/// found rather than to re-decide it — none of them may take the bit away, and the player is
-/// created without it, which is what makes the four assertions mean anything.
+/// The style list (`player_ex_style_for`) carries the bit, and the player's window is created without it. Roads asked: monitor re-assert (`apply_noactivate_to_hwnd`), a tick (`ensure_video_window_topmost`), a drag step (`apply_pin_drag` -> `place_pinned_siblings` -> `ensure_pinned_sibling_box`), and a re-assert over what the drag left. None may clear the bit.
+///
+/// GOTCHA: the pin's chrome is up here (`PinChrome::always()`), so the tick takes the `Leave` hold-off and the mpv arm of `ensure_pinned_sibling_box` moves the window without writing the ex-style; those two assertions prove the bit is preserved, not re-applied.
 #[test]
 fn a_players_window_keeps_its_click_through_style_through_a_tick_a_drag_and_a_re_assert() {
     let _room = the_room_to_itself();
@@ -1620,14 +1469,14 @@ fn a_players_window_keeps_its_click_through_style_through_a_tick_a_drag_and_a_re
         *current = Some(video);
     }
 
-    // The list this app asserts on a player's window carries the bit, which is what makes the roads
-    // below unable to be the road that loses it.
+    // The style list this app asserts on a player's window carries the bit; the roads below can only
+    // keep it.
     assert!(
         player_ex_style_for(0) & WS_EX_TRANSPARENT.0 as isize != 0,
         "the style this app puts on a player's window is click-through among the rest"
     );
 
-    // As a player creates its window, and this app is the only thing that ever puts the bit on.
+    // As a player creates its window: this app is the only thing that ever puts the bit on.
     unsafe { SetWindowLongPtrW(player, GWL_EXSTYLE, WS_EX_TOOLWINDOW.0 as isize) };
     assert!(
         !is_click_through(player),
@@ -1635,14 +1484,14 @@ fn a_players_window_keeps_its_click_through_style_through_a_tick_a_drag_and_a_re
          this app and not by the machine"
     );
 
-    // The monitor's own road.
+    // Monitor road (`apply_noactivate_to_hwnd`).
     unsafe { apply_noactivate_to_hwnd(player) };
     assert!(
         is_click_through(player),
         "the monitor's re-assert is what puts the click-through style on"
     );
 
-    // A tick.
+    // Tick road (`ensure_video_window_topmost`): hold-off path, must leave the bit.
     ensure_video_window_topmost(
         content.0,
         content.1,
@@ -1654,16 +1503,17 @@ fn a_players_window_keeps_its_click_through_style_through_a_tick_a_drag_and_a_re
         "a tick re-asserts the three bits it knows about and leaves the rest of the style alone"
     );
 
-    // A drag, and one step of it.
+    // Drag road, one step (`apply_pin_drag`).
     let hwnd = HWND(0x1000 as *mut _);
     let window = a_window_at(content);
     begin_pin_drag(hwnd, &window, PinDragAction::Move, true);
     assert!(pin_is_dragging(), "the hand is carrying the window");
     step_the_pin_drag_by(20, 10);
 
-    // The stand-in is re-asserted here rather than left standing across the pair, because the
-    // record of a player's window is the whole process's and not this test's (see
-    // `ensure_noactivate_monitor`).
+    // GOTCHA: `VIDEO_HWND` is process-global; a concurrent test can clear/overwrite it
+    // (`video_window_for`/`is_video_process_running`/`clear_video_process_state`;
+    // `ensure_noactivate_monitor` spawns no thread under cfg(test)), so re-store the stand-in right
+    // before `apply_pin_drag`.
     VIDEO_HWND.store(player.0 as isize, Ordering::SeqCst);
 
     unsafe { apply_pin_drag(hwnd) };
@@ -1673,7 +1523,7 @@ fn a_players_window_keeps_its_click_through_style_through_a_tick_a_drag_and_a_re
          which is what the band's press has to reach the pin through"
     );
 
-    // And a re-assert over what the drag left.
+    // Re-assert over what the drag left.
     unsafe { apply_noactivate_to_hwnd(player) };
     assert!(
         is_click_through(player),
@@ -1694,28 +1544,11 @@ fn a_players_window_keeps_its_click_through_style_through_a_tick_a_drag_and_a_re
     }
 }
 
-/// A pinned film mpv draws is raised like every other film — and held off like every other film.
+/// A pinned mpv film is raised like every other film, and held off like every other film (`player_order`).
 ///
-/// **The band a film mpv draws stands in is the pin's own pixel** (see `film_band_is_hit_testable`),
-/// so what a press on the picture lands in is the pin, whatever band the player's window is in — the
-/// player's window being click-through besides (see `player_ex_style_for`). A player left anywhere
-/// but the topmost band is therefore not a pin that keeps the press: it is a film Explorer covers
-/// the moment the user clicks into it, with the band over it going on taking the press. The raise
-/// is asked for on every road while nothing of the pin's own is drawn over the band, and the pin
-/// is put back over the raised film in the same breath (see `place_player_window`).
+/// The band an mpv film stands in is the pin's own pixel (`paint::film_band_is_hit_testable`) and the player window is click-through (`player_ex_style_for`), so the press on the picture lands in the pin whatever band the player window is in. A player left outside the topmost band is covered by Explorer the moment the user clicks into it while the band over it keeps taking the press. Raise is asked on every road while nothing of the pin's own is drawn over the band, and the pin is put back over the raised film in the same placement (`place_player_window`).
 ///
-/// **A strip of the pin's chrome, the volume popup and the card's menu hold the raise off for mpv's
-/// film as they do for FFmpeg's**: a raise there puts the film over what the user is looking at,
-/// then the pin back over it — a two-step reorder that blinks the chrome, and one that blinks a
-/// menu's panel every time a raise lands between one of `render_pin_menu`'s raises and the next.
-/// What keeps the film visible under them
-/// instead is mpv's own window holding its band (`--ontop`), and what keeps the press the pin's is
-/// the pin's own raise; what a band that has moved still owes is the *place*, which travels without
-/// a raise (see `only_an_mpv_players_window_is_placed_with_the_pins_chrome_up`). A park is refused
-/// for every window there is, and the media engine's route draws its band in this app's own window
-/// and begins no player, so the decision never reaches it. This asserts the decision alone; the
-/// raisers that read it are asked in
-/// `a_pinned_mpv_film_is_placed_by_a_tick_a_drag_and_a_monitor_pass`.
+/// Hold-offs (a strip of the pin's chrome, the volume popup, the card's menu) apply to mpv's film as to FFmpeg's: a raise there puts the film over the user's chrome and then the pin back over it — a two-step reorder that blinks the chrome, and for a menu blinks the panel on any raise landing between one `render_pin_menu` raise and the next. What keeps the film visible under them is mpv's own `--ontop` band (`src/ui/preview_window/video_launch.rs::mpv_args`); what keeps the press the pin's is the pin's own raise; what a moved band still owes is the place, which travels without a raise (`ensure_pinned_sibling_box`). The media engine's route paints its band into this app's own window and begins no player, so the decision never reaches it. This test asserts the decision only; the raisers that read it are asked in `a_pinned_mpv_film_is_placed_by_a_tick_a_drag_and_a_monitor_pass`.
 #[test]
 fn a_pinned_film_mpv_draws_is_raised_like_every_other_film() {
     assert_eq!(
@@ -1773,17 +1606,9 @@ fn a_pinned_film_mpv_draws_is_raised_like_every_other_film() {
         );
     }
 }
-/// A player's window is asserted the styles **with** the topmost bit, and the click-through style
-/// besides. The film is topmost for as long as the pin is Always On Top, because a pin's band is the
-/// band its film stands in (see `pin_holds_the_front`).
+/// A player window's asserted style (`player_ex_style_for`) includes the topmost bit when `!pinned()` (hover) or `pin_holds_the_front()` (Always On Top or following band), and keeps the click-through bit besides.
 ///
-/// Topmost is what keeps a film above every ordinary window — Explorer, and whatever else the user
-/// brings up — which is the whole of why a band painted over a film is not a band over a film nobody
-/// can see. The press on the picture is the pin's because the band is the pin's own pixel and the
-/// pin is put back over the film right after it is raised (see `film_band_is_hit_testable`,
-/// `place_player_window`), so what the style must not do is drop the click-through bit the press
-/// falls through the player by. The raise half of the same invariant is
-/// `a_pinned_players_placement_puts_the_pin_back_over_it`; the style half is this test.
+/// Topmost keeps a film above ordinary windows (Explorer and anything the user activates), so the band painted over it is not a band over a hidden film. The press on the picture is the pin's because the band is the pin's own pixel and the pin is put back over the raised film (`paint::film_band_is_hit_testable`, `place_player_window`), so the style must not drop `WS_EX_TRANSPARENT`. Raise half: `a_pinned_players_placement_puts_the_pin_back_over_it`; style half: this test.
 #[test]
 fn a_players_window_is_asserted_topmost() {
     let _room = the_room_to_itself();
@@ -1833,20 +1658,9 @@ fn a_players_window_is_asserted_topmost() {
     stand_pin(previous_pin);
 }
 
-/// The film of a pinned mpv preview is placed where the band is, and put under the pin, through
-/// the roads that put a player's window somewhere.
+/// A pinned mpv film is placed where its band is through the roads that put a player window somewhere.
 ///
-/// The tick's re-assertion and the monitor's pass are the two roads that raise a player's window
-/// somewhere, and each is asked here to have read the placement decision (see `player_order`): the
-/// answer it came to is recorded for a test's eye, because a test run has no screen to read a
-/// z-order off and the answer is the whole of what a raiser decides before it places. A drag's move
-/// carries the film without reading it — the band's new box with the order left alone (see
-/// `ensure_pinned_sibling_box`) — so what this asks of the drag is the carry the sibling test pins
-/// down, and the decision it asserts is the one the tick and the monitor came to. A `Leave` in any
-/// one of them is what this catches — a film left where it stands is a film
-/// under Explorer the moment the user clicks into it, while the band painted over it goes on taking
-/// the press — and what the answer does with the placement is
-/// `a_pinned_players_placement_puts_the_pin_back_over_it`.
+/// The tick (`ensure_video_window_topmost`) and the monitor pass (`apply_noactivate_to_hwnd`) each read `player_order` and record the answer in the thread-local `LAST_PLAYER_ORDER` (`last_player_order`), because a test run has no screen to read a z-order from. A drag step (`apply_pin_drag`) goes through `ensure_pinned_sibling_box`'s mpv arm, which moves the window without calling `player_order` (order left alone, `SWP_NOZORDER`), so its assertion shows the thread-local was not overwritten with `Leave`; the carry itself is pinned by `a_dragged_mpv_pin_carries_its_players_window_on_every_move_step`. A `Leave` from either raiser is the fault this catches: a film left standing is under Explorer when the user clicks into it while the band above keeps taking the press. What the answer does with the placement is `a_pinned_players_placement_puts_the_pin_back_over_it`.
 #[test]
 fn a_pinned_mpv_film_is_placed_by_a_tick_a_drag_and_a_monitor_pass() {
     let _room = the_room_to_itself();
@@ -1862,8 +1676,7 @@ fn a_pinned_mpv_film_is_placed_by_a_tick_a_drag_and_a_monitor_pass() {
 
     let content = (100, 80, 420, 320);
 
-    // The mpv route under a pin whose chrome is down — the band and the film and nothing of the
-    // pin's own over it.
+    // mpv route under a pin whose chrome is down: the band and the film, nothing of the pin's own over it.
     note_player_process(0, MPV_IMAGE_NAME);
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
@@ -1886,7 +1699,7 @@ fn a_pinned_mpv_film_is_placed_by_a_tick_a_drag_and_a_monitor_pass() {
         *current = Some(video);
     }
 
-    // The tick's own re-assertion.
+    // Tick's own re-assertion.
     let _ = ensure_video_window_topmost(
         content.0,
         content.1,
@@ -1900,7 +1713,7 @@ fn a_pinned_mpv_film_is_placed_by_a_tick_a_drag_and_a_monitor_pass() {
          is put back over it with it"
     );
 
-    // The monitor's pass, the one nobody can hold off from outside.
+    // Monitor's pass, the one nobody can hold off from outside.
     let hwnd = HWND(0x1000 as *mut _);
     unsafe { apply_noactivate_to_hwnd(hwnd) };
     assert_eq!(
@@ -1910,7 +1723,7 @@ fn a_pinned_mpv_film_is_placed_by_a_tick_a_drag_and_a_monitor_pass() {
          reach the same way"
     );
 
-    // A drag's move: the player travels with the band rather than being left behind it.
+    // Drag's move: the player travels with the band rather than being left behind it.
     let window = a_window_at(content);
     begin_pin_drag(hwnd, &window, PinDragAction::Move, true);
     step_the_pin_drag_by(10, 10);
@@ -1934,20 +1747,11 @@ fn a_pinned_mpv_film_is_placed_by_a_tick_a_drag_and_a_monitor_pass() {
     }
 }
 
-/// A player's window is raised and the pin is put back over it — and a hover's, or an answer that
-/// places nothing, is not.
+/// A player window raise puts the pin back over it — and a hover's raise, or an answer that places nothing, does not.
 ///
-/// **This is the half of the invariant that has nothing but a screen to be read off**: both windows
-/// end up topmost, so which of the two stands in front is the window manager's answer and a test run
-/// has no screen. What is asked instead is the decision the placement came to, counted where it is
-/// made (see `place_player_window`, `take_pin_re_raises`). The pin's window is the one that has to
-/// be put back there, because what the film would otherwise cover is the pin's own pixels — the
-/// caption and the transport bar drawn into the band over the media, and the press on the picture.
+/// Which of two topmost windows is in front is the window manager's answer and a test run has no screen, so the test counts the decision where it is made (`place_player_window`, `take_pin_re_raises`). The pin must be put back because the film would otherwise cover the pin's own pixels in the band: caption, transport bar and the press on the picture.
 ///
-/// The answers that are *not* a pinned raise are asked with it, because they are the whole reason
-/// the count is taken at the raisers rather than of `player_order`: a `Leave` never reaches a
-/// placement at all (both raisers refuse it before asking), and a hover's raise has no pin to put
-/// over anything.
+/// The non-raise answers are asked too, which is why the count is taken at the raisers rather than of `player_order`: a `Leave` never reaches `place_player_window` (both raisers refuse it first), and a hover's raise has no pin to put over anything.
 #[test]
 fn a_pinned_players_placement_puts_the_pin_back_over_it() {
     let _room = the_room_to_itself();
@@ -1957,8 +1761,8 @@ fn a_pinned_players_placement_puts_the_pin_back_over_it() {
     let previous_image = video_process_image();
     let previous_pin = take_pin_for_a_test();
     let always_on_top = pin_always_on_top();
-    // The pair the re-raise is about is a Topmost one: a pin with the setting off puts its film
-    // *below* itself, so there is nothing to put the pin back over (see `place_player_window`).
+    // Re-raise concerns a topmost pair: with Always On Top off the film goes *below* the pin, so
+    // there is nothing to put the pin back over (`place_player_window`).
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = true;
     }
@@ -1969,8 +1773,8 @@ fn a_pinned_players_placement_puts_the_pin_back_over_it() {
 
     let _ = take_pin_re_raises();
 
-    // A pinned film mpv draws, with nothing of the pin's own up: raised, and the pin put back
-    // over the film in the same placement — which is where the pin's chrome is drawn.
+    // Pinned mpv film with no pin chrome up: raised, and the pin put back over it in the same
+    // placement — which is where the pin's chrome is drawn.
     note_player_process(0, MPV_IMAGE_NAME);
     stand_pin(Some(overlay_pin(
         content,
@@ -1996,7 +1800,7 @@ fn a_pinned_players_placement_puts_the_pin_back_over_it() {
          picture are a raise of the pin's own window and not a fact about the film"
     );
 
-    // A hover: the same raise, and nothing to put over it.
+    // Hover: same raise, nothing to put over it.
     stand_pin(None);
     let _ = ensure_video_window_topmost(
         content.0,
@@ -2010,8 +1814,8 @@ fn a_pinned_players_placement_puts_the_pin_back_over_it() {
         "a hover's player is raised and nothing is put over it: there is no pin standing there"
     );
 
-    // And an answer that places nothing is followed by nothing: either player's window with a
-    // strip of the pin's chrome up is held off before the placement (see `player_order`).
+    // An answer that places nothing is followed by nothing: either player's window with the pin's
+    // chrome up is held off before placement (`player_order`).
     note_player_process(0, FFPLAY_IMAGE_NAME);
     stand_pin(Some(overlay_pin(content, PinChrome::always())));
     assert!(
@@ -2030,9 +1834,9 @@ fn a_pinned_players_placement_puts_the_pin_back_over_it() {
         "and nothing was placed, so nothing was put back over anything"
     );
 
-    // mpv's film with the same strip up is held off the same way: the chrome would blink under a
-    // raise, mpv's own window holds the band, and the pin's own raise carries the press — while a
-    // band that has moved is placed without a raise (see `ensure_pinned_sibling_box`).
+    // mpv film with the same strip up is held off the same way: a raise would blink the chrome,
+    // mpv's own window holds the band, the pin's own raise carries the press; a moved band is placed
+    // without a raise (`ensure_pinned_sibling_box`).
     note_player_process(0, MPV_IMAGE_NAME);
     stand_pin(Some(overlay_pin(content, PinChrome::always())));
     assert!(
@@ -2051,10 +1855,9 @@ fn a_pinned_players_placement_puts_the_pin_back_over_it() {
         "and nothing was placed, so nothing was put back over anything either"
     );
 
-    // And the card's menu is a hold-off of the same kind, for a window of its own: every raise the
-    // panel gets is `render_pin_menu`'s own, and a raise here would leave the film over the panel
-    // until the next one — the blink a hand reads off the rows of the menu that stand over the
-    // picture (see `pin_menu_open`).
+    // Card menu is the same kind of hold-off for its own window: raises are `render_pin_menu`'s own;
+    // a raise here would leave the film over the panel until the next one, the blink a hand reads off
+    // the rows (`pin_menu_open`).
     note_player_process(0, MPV_IMAGE_NAME);
     let mut with_menu = overlay_pin(
         content,
@@ -2091,19 +1894,9 @@ fn a_pinned_players_placement_puts_the_pin_back_over_it() {
     }
 }
 
-/// The answer the chrome block's raise is asked against: whether the player's window is standing
-/// over the pin, which is a fact of the machine's z-order rather than of this app's bookkeeping —
-/// and one that changes without this app doing anything, because the film stands itself back up on
-/// its own band (see `player_stands_over_the_pin`, `mpv_args`).
+/// `player_stands_over_the_pin` answers whether the player window currently stands over the pin in the live z-order — not app bookkeeping, and it changes without this app acting, because mpv re-raises its own `--ontop` band (`player_stands_over_the_pin`, `src/ui/preview_window/video_launch.rs::mpv_args`).
 ///
-/// **Two windows of this app's own are what the answer is read off.** Both raisers put the film
-/// *under* the pin and leave it there, so the state that has the chrome covered is one no placement
-/// road reaches; it is put in here with the one thing that does reach it, a raise of the film, and
-/// the two answers are asked against each other. What a red result discriminates: a walk that goes
-/// the wrong way down the z-order answers `true` for the order both raisers put in, which is a raise
-/// of the pin per tick instead of none — the churn the hold-offs are for — and the other way round
-/// it answers `false` for a film that is over the chrome, which is the chrome left under the film
-/// until the pointer asks for a strip of it again.
+/// Two suite windows are what the answer is read off. Both raisers put the film *under* the pin and leave it there, so the covered state is not reached by any placement road; it is put in here by raising the film, and the two answers are asked against each other. RED discriminates: a wrong-direction z-order walk answers `true` for the order both raisers leave (a pin raise per tick — the churn hold-offs exist for), or `false` for a film over the chrome (chrome left under the film until the pointer asks for a strip again).
 ///
 /// `cargo test --lib the_player_stands_over_the_pin_only_while_it_is_raised_over_it`
 #[test]
@@ -2119,9 +1912,9 @@ fn the_player_stands_over_the_pin_only_while_it_is_raised_over_it() {
     let player = unsafe { stand_a_player_window(content) };
     VIDEO_HWND.store(player.0 as isize, Ordering::SeqCst);
 
-    // A raise, asked of the machine the way `place_player_window` asks it: top of the band for a
-    // window that is already in it, its own box, and on screen — a window that was never shown is
-    // not one that covers anything, which is the stand-in's own answer further down.
+    // Raise asked of the machine the way `place_player_window` asks it: top of the band for a window
+    // already in it, its own box, on screen — a window never shown covers nothing (the stand-in's
+    // answer further down).
     unsafe fn raise(hwnd: HWND, content: ScreenRegion) {
         let _ = SetWindowPos(
             hwnd,
@@ -2134,17 +1927,16 @@ fn the_player_stands_over_the_pin_only_while_it_is_raised_over_it() {
         );
     }
 
-    // A window put in the topmost band at all, which one `HWND_TOPMOST` does not do: the first
-    // raise puts a window that is not yet topmost at the *foot* of that band, and the raise after
-    // it is the ordering raise both raisers make (see `place_player_window`). Both of the app's two
-    // windows are in the band from their first placement on, so this is the state each of the
-    // stand-ins is put in before anything is asked about their order.
+    // Getting a window into the topmost band at all is two raises: the first `HWND_TOPMOST` puts a
+    // window not yet topmost at the *foot* of the band; the second is the ordering raise both raisers
+    // make (`place_player_window`). Both app windows are in the band from their first placement, so
+    // each stand-in is put in that state before their order is asked.
     unsafe fn make_topmost(hwnd: HWND, content: ScreenRegion) {
         raise(hwnd, content);
         raise(hwnd, content);
     }
 
-    // The order both raisers put in: the film placed, and the pin put back over it.
+    // Order both raisers leave: the film placed, the pin put back over it.
     unsafe {
         make_topmost(player, content);
         make_topmost(pin, content);
@@ -2155,9 +1947,8 @@ fn the_player_stands_over_the_pin_only_while_it_is_raised_over_it() {
          for it is a raise the chrome already has"
     );
 
-    // And the film standing itself back up over the pin, which is what mpv's own band does from the
-    // first frame it draws: the pin owes a raise for as long as a strip of its chrome is up, which
-    // is the raise the chrome block makes.
+    // Film standing itself back over the pin, as mpv's own band does from its first frame: with a
+    // chrome strip up the pin owes a raise (the chrome block's raise).
     unsafe { raise(player, content) };
     assert!(
         unsafe { player_stands_over_the_pin(pin) },
@@ -2165,8 +1956,7 @@ fn the_player_stands_over_the_pin_only_while_it_is_raised_over_it() {
          pin draws into the band over it"
     );
 
-    // The pin put back over the film: the film is under it again, and there is nothing to raise
-    // for until the film stands itself up again.
+    // Pin put back over the film: film under it again, nothing to raise until the film stands up again.
     unsafe { raise(pin, content) };
     assert!(
         !unsafe { player_stands_over_the_pin(pin) },
@@ -2174,8 +1964,8 @@ fn the_player_stands_over_the_pin_only_while_it_is_raised_over_it() {
          raise left standing"
     );
 
-    // A film's window that is not on screen covers nothing — the answer a drag's own moves owe
-    // while the window is hidden (see `player_stands_over_the_pin`).
+    // Hidden film window covers nothing — the answer a drag's moves owe while hidden
+    // (`player_stands_over_the_pin`).
     unsafe {
         raise(player, content);
         let _ = ShowWindow(player, SW_HIDE);
@@ -2185,8 +1975,7 @@ fn the_player_stands_over_the_pin_only_while_it_is_raised_over_it() {
         "a hidden film stands over nothing, whatever its place in the band"
     );
 
-    // And a band with no player's window in it at all: a hover, or the media engine painting this
-    // app's own rows.
+    // No player window at all (`VIDEO_HWND` = 0): a hover, or the media engine painting this app's own rows.
     VIDEO_HWND.store(0, Ordering::SeqCst);
     assert!(
         !unsafe { player_stands_over_the_pin(pin) },
@@ -2200,35 +1989,27 @@ fn the_player_stands_over_the_pin_only_while_it_is_raised_over_it() {
     VIDEO_HWND.store(previous_hwnd, Ordering::SeqCst);
 }
 
-/// The rule a press on a document the engine draws is read by, without a desktop under it: a
-/// window the engine's own browser owns is the page, whatever the host's tree answers for.
+/// Pure rule `the_engines_window` (`src/ui/preview_window/pin_drag.rs`): a window the engine's browser owns is the page, whatever the host's tree answers for.
 ///
-/// The case that matters is the third one. A press on a picture was read as a press on somebody
-/// else's window because the browser's window is not a child of the host's in the tree the walk
-/// sees, and the pin was left where it was by a click that was meant to bring it forward.
+/// The third case is the one that matters: a press on a picture was read as somebody else's window because the browser's window is not a child of the host in the tree the walk sees, and the pin stayed put on a click meant to bring it forward.
 #[test]
 fn a_window_of_the_engines_browser_is_the_page() {
-    // The host window itself, and a window drawn inside it.
+    // Host window itself, and a window drawn inside it (child).
     assert!(the_engines_window(true, false, 4242, 4242));
     assert!(the_engines_window(false, true, 0, 4242));
-    // The browser's own window, which the host's tree does not answer for.
+    // Browser's own window (matching browser pid), which the host's tree does not answer for.
     assert!(the_engines_window(false, false, 4242, 4242));
-    // Another program's window, a browser this app never started, and nothing at all.
+    // Another program's window, an unknown browser pid (0 never matches), and nothing at all.
     assert!(!the_engines_window(false, false, 9001, 4242));
     assert!(!the_engines_window(false, false, 4242, 0));
     assert!(!the_engines_window(false, false, 0, 0));
 }
 
-/// How long one arrow press takes to reach the screen on a pinned page: the hook's count, the loop's
-/// wake, the settling of the caret and the frame that shows it.
+/// Time one arrow press takes to reach the screen on a pinned page: hook count, loop wake, caret settle and the frame that shows it.
 ///
-/// A page is pinned the way the pin key pins one — a real hover, a real low-level key count, a real
-/// loop — and an arrow is sent to the desktop with `SendInput`, so what is measured is what a hand
-/// pays. The caret is watched on the media it is settled into, and the frame on `PIN_PAINTS`, which
-/// moves when `UpdateLayeredWindow` has run: a press whose count has moved but whose paint has not is
-/// a press the loop has not answered.
+/// Pins a page the way the pin key pins one (real hover, real low-level key count via `src/shell/key_input.rs`, real loop) and sends an arrow to the desktop with `SendInput`, so it measures what a hand pays. Caret is watched on the media's text state (`text_caret::caret_now`), the frame on `PIN_PAINTS` — incremented at the end of `render_pinned_preview_at`, even when `UpdateLayeredWindow` fails (`src/ui/preview_window/paint.rs::PIN_PAINTS`), and not by hover paints. A press whose count moved but whose paint did not is a press the loop has not answered.
 ///
-/// Ignored, and driven by `RHP_APP_PROBE` naming a text file to pin, or by a page written out here.
+/// Ignored; driven by `RHP_APP_PROBE` naming a text file to pin, else a generated page.
 /// `cargo test -- --ignored --nocapture pin_text_caret_lag_probe`
 #[test]
 #[ignore = "pins a page and drives the desktop's keyboard"]
@@ -2251,8 +2032,9 @@ fn pin_text_caret_lag_probe() {
     std::thread::sleep(Duration::from_millis(500));
     show_preview(&path, 200, 200, None);
 
-    // The hover carries no caret of its own — a text state is what full mode gives a page, and
-    // full mode is the pin's — so the pin is what puts a page on screen with one.
+    // Hover carries no caret: `text_state` is built only when `TextPreviewOptions::full_mode` is set,
+    // and hover's is `pinned()` false (`src/ui/preview_window/media_data.rs::current_text_options`);
+    // the pin is what puts a page on screen with one.
     let mut hovered = false;
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(50));
@@ -2308,9 +2090,8 @@ fn pin_text_caret_lag_probe() {
     assert!(shown, "the page never reached the preview");
     std::thread::sleep(Duration::from_millis(300));
 
-    // The pin takes the keyboard on its press, and a page's arrows are the pin's own only while the
-    // caret is in it — so the page is pressed the way a hand presses it, which is what puts the
-    // keyboard in the pin rather than in whatever was in front of it.
+    // The pin takes the keyboard on its press, and a page's arrows are the pin's only while the caret
+    // is in it — press the page as a hand would, which puts the keyboard in the pin.
     let content = pinned_content().expect("a pinned page");
     send_pointer_to((content.0 + content.2) / 2, (content.1 + content.3) / 2);
     std::thread::sleep(Duration::from_millis(120));
@@ -2325,8 +2106,7 @@ fn pin_text_caret_lag_probe() {
         pinned_window(),
     );
 
-    // How often the loop is painting when nothing is being pressed, which says which band of the
-    // cadence this page is in.
+    // Idle paint rate says which cadence band this page is in (`wait_before_the_next_tick`).
     let idle_before = PIN_PAINTS.load(Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(1000));
     let idle = PIN_PAINTS.load(Ordering::Relaxed) - idle_before;
@@ -2364,8 +2144,8 @@ fn pin_text_caret_lag_probe() {
     );
     println!("frame painted after {paint_ms:?} ms");
 
-    // A press that scrolls, which is the one that lays the page out again: the caret is walked to
-    // the last row the frame shows and one press further is the frame moved a line.
+    // Scrolling presses: the one that re-lays the page out. Prints first_line/visible_lines, times
+    // the scrolled frame render three times, then measures 12 arrow-down presses (caret settle, paint).
     let (first, visible) = CURRENT_MEDIA
         .lock()
         .ok()
@@ -2460,9 +2240,8 @@ fn pin_text_caret_lag_probe() {
     }
     println!("scrolling presses painted after {scrolled_ms:?} ms");
 
-    // A held arrow, which is the press a hand makes when it wants to go a page down rather than a
-    // line: thirty presses at auto-repeat's own rate, and then nothing. What is counted is where the
-    // caret was when the last of them was sent, and how long after that it was still moving.
+    // Held arrow (a hand going a page down rather than a line): thirty presses at auto-repeat rate,
+    // then nothing. Counts where the caret was at release and how long after that it was still moving.
     let line_now = || text_caret::caret_now().map(|place| place.0);
     let began = Instant::now();
     let from = line_now();

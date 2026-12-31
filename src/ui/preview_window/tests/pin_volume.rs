@@ -1,13 +1,16 @@
 use super::*;
 
-// What the wheel hook is handed a message as (see `wheel_hook_proc`).
+// Win32 message types matching the wheel hook's signature (`src/shell/wheel_input.rs::wheel_hook_proc`).
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{HC_ACTION, MSLLHOOKSTRUCT, WM_MOUSEWHEEL};
 
-/// The volume popup belongs to the button that opened it and to nothing else: it is kept while
-/// the pointer is anywhere in that control — the panel itself, or the strip the button sits in
-/// — held while the knob is being dragged, and put away once the pointer has left the whole of
-/// it, which is a repaint the window owes.
+/// Volume popup lifetime (`refresh_pin_chrome` -> `refresh_pin_volume`): kept while the pointer is
+/// on the button rect, the panel rect expanded by `PIN_CHROME_NEAR_PIXELS` (DPI-scaled) or either
+/// `pin_chrome_near` band, and held while `PinVolume::dragging`; closed once the pointer leaves
+/// all of them, which returns true (repaint owed).
+///
+/// CONTRACT: `refresh_pin_chrome` forces the bar on while `transport_bar && volume.open`; when the
+/// popup closes that force drops, so the closing poll reports a change (true).
 #[test]
 fn a_volume_popup_is_kept_on_its_control_and_put_away_once_the_pointer_has_left_it() {
     let _room = the_room_to_itself();
@@ -40,9 +43,9 @@ fn a_volume_popup_is_kept_on_its_control_and_put_away_once_the_pointer_has_left_
         window.1 + (popup.panel.top + popup.panel.bottom) / 2,
     ));
 
-    // A hand on the panel keeps it, and the strip it came out of stays showing with it — the
-    // popup is drawn in this window's own rows above that strip, and a bar that went away
-    // underneath it would take the button that opened it with it.
+    // Pointer on the panel keeps the popup open, and `volume.open` forces the transport bar back on
+    // (`refresh_pin_chrome` bar rule): the popup is drawn in the pin window's rows above that strip,
+    // and a hidden bar would take the button that opened it with it.
     pin.chrome = PinChrome {
         caption: false,
         bar: false,
@@ -52,31 +55,34 @@ fn a_volume_popup_is_kept_on_its_control_and_put_away_once_the_pointer_has_left_
     assert!(pin.volume.open);
     assert!(pin.chrome.bar);
 
-    // The button's own strip keeps it too: the pointer is on the control, one row below the
-    // panel.
+    // Pointer on the bottom transport strip (button rect / `pin_chrome_near` bottom band) keeps it:
+    // no change, so `refresh_pin_chrome` returns false.
     let at_the_button = Some((window.0 + width - 20, window.1 + height - 15));
     assert!(!refresh_pin_chrome(&mut pin, now, at_the_button));
     assert!(pin.volume.open);
 
-    // A knob being held keeps it wherever the pointer has got to: a drag that has left the
-    // panel is a level being taken to an end, not a popup being dismissed.
+    // `dragging`: `refresh_pin_volume` early-returns false, so a held knob keeps the popup wherever
+    // the pointer goes (a drag off the panel is a level taken to an end, not a dismissal).
     pin.volume.dragging = true;
     assert!(!refresh_pin_chrome(&mut pin, now, far));
     assert!(pin.volume.open);
 
-    // And a pointer away from the whole of it puts it away, which is the repaint.
+    // Pointer far from button, panel and chrome bands: `refresh_pin_volume` clears `open`; the
+    // forced bar drops; `refresh_pin_chrome` returns true (repaint owed).
     pin.volume.dragging = false;
     assert!(refresh_pin_chrome(&mut pin, now, far));
     assert!(!pin.volume.open);
 
-    // A window whose box has changed has no popup left to put away, and asking again is not a
-    // change: a popup that has gone costs nothing to keep gone.
+    // Popup already closed: `refresh_pin_volume` early-returns false (`!open`) and nothing else
+    // changed, so the second poll returns false.
     assert!(!refresh_pin_chrome(&mut pin, now, far));
     assert!(!pin.volume.open);
 }
 
-/// The level a pin is given is the tray's at the moment it is taken up, and what a hand does to
-/// it afterwards is that window's own: nothing of it is written back to `Volume → Video`.
+/// With both `Remember Level` rows off, a level moved on a standing pin is the pin's own:
+/// `set_pin_volume(12)` moves `pinned_volume_level` to 12 while `Volume → Video` keeps its setting.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::remember_pin_volume` writes `CONFIG` only
+/// when the matching Remember switch is on.
 #[test]
 fn a_level_moved_on_a_pin_is_the_pins_and_not_the_setting() {
     let _room = the_room_to_itself();
@@ -84,9 +90,8 @@ fn a_level_moved_on_a_pin_is_the_pins_and_not_the_setting() {
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let previous_pin = take_pin_for_a_test();
 
-    // The `Remember` rows are the test's subject by negation: with them off, a level moved
-    // on the pin is the pin's own and the settings are left where they were, whatever the
-    // machine the test runs on remembers (see `PinLevels::remembering`).
+    // `PinLevels::remembering(false, false)` clears both Remember rows regardless of the machine's
+    // defaults; the snapshotted levels are restored on drop.
     let mut _levels = PinLevels::set(100, 100);
     _levels.remembering(false, false);
 
@@ -113,9 +118,12 @@ fn a_level_moved_on_a_pin_is_the_pins_and_not_the_setting() {
     }
 }
 
-/// A detached window's volume belongs to that window: a level moved on its pin moves neither the
-/// shared setting nor the file, and a level moved in the shared setting — by a normal pin or the
-/// tray — reaches no pin in it.
+/// Detached window (`detach_the_pinned_window`) owns its volume: its pin inherits `PinVolume.level`
+/// for its kind and the shared setting for the other kind; `set_pin_volume` + `settle_pin_volume`
+/// move the window's own level without touching `CONFIG`, the config file or `config_generation`,
+/// and later `tray_volume_moved` rows reach nothing.
+/// CONTRACT: even with both `Remember` rows on, no `CONFIG` field, config file byte or
+/// `config_generation` changes.
 #[test]
 fn a_detached_window_keeps_its_own_volume_and_writes_no_setting() {
     let _room = the_room_to_itself();
@@ -197,7 +205,7 @@ fn a_detached_window_keeps_its_own_volume_and_writes_no_setting() {
         "and no configuration generation was published by the knob"
     );
 
-    // A normal pin or a tray row moving the shared setting later reaches no pin in this window.
+    // Shared setting moved later (`set_levels`) plus both tray rows: detached levels stay 12 / 20.
     levels.set_levels(90, 85);
     tray_volume_moved(false);
     tray_volume_moved(true);
@@ -224,9 +232,12 @@ fn a_detached_window_keeps_its_own_volume_and_writes_no_setting() {
     }
 }
 
-/// The levels a detached window inherits come from the standing pin — including a level no
-/// `Remember` row ever wrote down — and survive the pin being taken up again in that window. The
-/// normal setting and the next normal pin are left at the setting's own level.
+/// Detach seeds the window's kind levels from the standing pin
+/// (`src/ui/preview_window/pin_detach.rs::detach_the_pinned_window` -> `pin_level_for`), even an
+/// unremembered 33 while
+/// `Volume → Video` says 70; the window keeps its own 0 through `pin_volume_taken_up(None, false)`.
+/// After `DetachedForTheTest` drops, the shared setting, `current_video_volume()` and the next
+/// normal take-up are back at 70.
 #[test]
 fn a_detached_window_keeps_its_level_through_a_retake_and_leaves_the_normal_next_pin_the_settings()
 {
@@ -243,7 +254,7 @@ fn a_detached_window_keeps_its_level_through_a_retake_and_leaves_the_normal_next
         *media = Some(video);
     }
 
-    // A pin standing at 33 while the setting says 70 and nothing is remembered.
+    // Standing pin at 33, `Volume → Video` at 70, both Remember rows off.
     let mut pin = overlay_pin((100, 100, 420, 340), PinChrome::always());
     pin.volume = PinVolume {
         audio: false,
@@ -262,7 +273,7 @@ fn a_detached_window_keeps_its_level_through_a_retake_and_leaves_the_normal_next
         "the window inherits the pin's level, not the setting it never wrote"
     );
 
-    // A knob moved to silence is the window's own, and a pin taken up again in it starts there.
+    // Knob to 0: the detached window's own film level; its next take-up starts at 0.
     set_pin_volume(0);
     assert_eq!(current_video_volume(), 0);
     stand_pin(None);
@@ -272,7 +283,7 @@ fn a_detached_window_keeps_its_level_through_a_retake_and_leaves_the_normal_next
         "the window's next pin starts at the window's own level"
     );
 
-    // In an ordinary process the setting and its next pin still answer 70.
+    // After `drop(detached)`: ordinary process, setting and next take-up answer 70 again.
     drop(detached);
     assert_eq!(current_video_volume(), 70);
     assert_eq!(
@@ -292,8 +303,9 @@ fn a_detached_window_keeps_its_level_through_a_retake_and_leaves_the_normal_next
     }
 }
 
-/// A detached sound's card owns its level too: moving it changes neither `Volume → Audio` nor
-/// the file, and the save a normal pin would make on release writes nothing there.
+/// Detached sound card: `set_pin_volume(55)` + `save_remembered_pin_volume(55)` move only the
+/// window's own audio level (55) and leave `Volume → Audio` (40), `Volume → Video` (70) and the
+/// config file bytes untouched; the save road early-returns when detached.
 #[test]
 fn a_detached_sounds_level_is_its_own_and_writes_nothing() {
     let _room = the_room_to_itself();
@@ -363,8 +375,9 @@ fn a_detached_sounds_level_is_its_own_and_writes_nothing() {
     }
 }
 
-/// An ordinary pin's knob still behaves as it always has: with `Remember Level` on, the level
-/// reaches the shared setting, is written to the file, and the next normal pin starts there.
+/// Ordinary pin with `Remember Level` on: `set_pin_volume(77)` + `settle_pin_volume` move
+/// `Volume → Video`, save `video_volume=77` to the config file, and the next take-up starts at 77.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::{remember_pin_volume, save_remembered_pin_volume}`.
 #[test]
 fn a_normal_pins_level_still_reaches_the_setting_and_the_next_pin() {
     let _room = the_room_to_itself();
@@ -413,18 +426,19 @@ fn a_normal_pins_level_still_reaches_the_setting_and_the_next_pin() {
     }
 }
 
-/// The tray's two levels, for a test that is about which of them a pin is holding. Put back when
-/// the guard is dropped, so a test beside this one is answered with the machine's own.
+/// `CONFIG`'s `video_volume`/`audio_volume` override guard for one test: `set` snapshots the
+/// machine's values and overrides both; `Drop` restores them (even on panic).
 struct PinLevels {
     video: u32,
     audio: u32,
-    /// The two `Remember` rows beside them, put where `remembering` says and put back with the
-    /// levels (see `pin_level_is_remembered`).
+    /// `(remember_audio_volume, remember_video_volume)` as `remembering` set them; `None` until
+    /// `remembering` runs, restored by `Drop`.
     remember: Option<(bool, bool)>,
 }
 
-/// A process declared a window of its own for the length of a test, putting the flip and the
-/// window's remembered volume levels back when the guard is dropped, including on a panic.
+/// Detached-window state guard for one test: `Drop` calls
+/// `src/app/detach.rs::forget_this_window_is_its_own` (clears the flag, remembered always-on-top
+/// and both detached volume latches) even on a panic.
 struct DetachedForTheTest;
 
 impl Drop for DetachedForTheTest {
@@ -447,8 +461,8 @@ impl PinLevels {
         was
     }
 
-    /// The two `Remember` rows under the two levels, for a test whose subject is what a level
-    /// moved on a pin's own knob outlives (see `PinVolume::kept`).
+    /// Override `config.remember_audio_volume` / `config.remember_video_volume` (args in that
+    /// order), storing the previous pair in `self.remember` for `Drop`.
     fn remembering(&mut self, audio: bool, video: bool) {
         if let Ok(mut config) = CONFIG.lock() {
             self.remember = Some((config.remember_audio_volume, config.remember_video_volume));
@@ -457,8 +471,8 @@ impl PinLevels {
         }
     }
 
-    /// The two levels moved again under a guard already taken, which is what reading the setting
-    /// back out of the file looks like to the pin holding it.
+    /// Overwrite `config.video_volume` / `config.audio_volume` without touching the snapshot `set`
+    /// stored; models a setting read back from elsewhere (`Drop` still restores the snapshot).
     fn set_levels(&mut self, video: u32, audio: u32) {
         if let Ok(mut config) = CONFIG.lock() {
             config.video_volume = video;
@@ -480,9 +494,9 @@ impl Drop for PinLevels {
     }
 }
 
-/// A pin's level is the level of the kind it is playing: a sound's card at `Volume → Audio` is
-/// not what a film stepped onto from it is played at, and the film the tray has muted is
-/// played at `Volume → Video` — silent, whatever the sound it replaces was at.
+/// A pin's level is per kind (`pin_level_for`): a sound pin at `Volume → Audio` 100% resolves
+/// `pinned_audio_level()` 100 but `pinned_volume_level()` (film kind) 0, because `Volume → Video`
+/// is 0%; a film pin holding `audio: false, level: 12` resolves `pinned_volume_level()` 12.
 #[test]
 fn a_film_stepped_onto_from_a_sound_is_played_at_the_films_own_level() {
     let _room = the_room_to_itself();
@@ -490,7 +504,7 @@ fn a_film_stepped_onto_from_a_sound_is_played_at_the_films_own_level() {
     let _levels = PinLevels::set(0, 100);
     let previous_pin = take_pin_for_a_test();
 
-    // The pin is up on a sound, which the tray has at 100%.
+    // Sound pin up at `Volume → Audio` 100%.
     stand_pin(Some(PinnedPreview {
         transport_animated: false,
         transport_controllable: false,
@@ -515,8 +529,8 @@ fn a_film_stepped_onto_from_a_sound_is_played_at_the_films_own_level() {
         "the film that replaces it is at `Volume → Video`, so it is silent"
     );
 
-    // A knob turned on a film's own bar is still that film's, and is kept for the next film —
-    // which is the half of this that is not about the two settings being one.
+    // Film-kind pin (`audio: false`, level 12): `pinned_volume_level()` reads the pin's own level,
+    // not `Volume → Video` — the per-kind half, not the step from a sound.
     stand_pin(Some(PinnedPreview {
         volume: PinVolume {
             audio: false,
@@ -536,10 +550,9 @@ fn a_film_stepped_onto_from_a_sound_is_played_at_the_films_own_level() {
     stand_pin(previous_pin);
 }
 
-/// The other half of the same thing, and the half a knob has to do for it: a pin that walked off
-/// a sound is still holding the sound's level, and a knob turned on the film's bar makes that
-/// level the film's own. Without this the level moved is read as the sound's and dropped, so the
-/// film a hand set the knob on is the one film it is kept for (see `set_pin_volume`).
+/// `set_pin_volume` records the media kind in `PinVolume::audio` (`current_media_type()`), so a
+/// knob turned while the pin still holds a sound pin's volume (`audio: true, level: 100`) makes
+/// the level the film's own: `pinned_volume_level()` 30, `pinned_audio_level()` stays 100.
 #[test]
 fn a_level_moved_on_a_films_bar_is_the_films_and_not_the_sounds() {
     let _room = the_room_to_itself();
@@ -548,7 +561,7 @@ fn a_level_moved_on_a_films_bar_is_the_films_and_not_the_sounds() {
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let previous_pin = take_pin_for_a_test();
 
-    // A film the media engine is drawing, with the pin behind it still holding the sound's level.
+    // `CURRENT_MEDIA` is `NativeVideo` (non-Audio kind) while the pin's volume still says `audio: true`.
     let mut video = create_loading_media(320, 240);
     video.media_type = MediaType::NativeVideo;
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
@@ -564,7 +577,7 @@ fn a_level_moved_on_a_films_bar_is_the_films_and_not_the_sounds() {
         ..overlay_pin((100, 100, 420, 340), PinChrome::always())
     }));
 
-    // The knob is turned on the film's bar, so the level in hand is the film's.
+    // Knob moved on the film: `set_pin_volume` sets `audio = false`.
     set_pin_volume(30);
 
     assert_eq!(
@@ -584,23 +597,21 @@ fn a_level_moved_on_a_films_bar_is_the_films_and_not_the_sounds() {
     }
 }
 
-/// The round trip a sound's card makes through a film, both ways round: with
-/// `Volume → Audio`'s `Remember` on a level a hand left on that card is the level the next sound
-/// is played at and a film stepped onto in between does not throw it away, and with the row off
-/// the knob goes with the sound it was turned on and every switch is the setting's own.
+/// Sound card -> film -> sound round trip, both Remember settings:
+/// - `Volume → Audio` Remember on (`levels.remembering(true, false)`): the knob's 100% on the sound
+///   is recorded in `PinVolume::kept` as `Some((true, 100))` by `pin_volume_taken_up` when the film
+///   is taken up; the in-memory `audio_volume` is then reset to 10% (`set_levels`, modelling a
+///   read-back), yet the returning sound still resolves 100 via `pin_level_for`'s `kept` arm
+///   (sound Remember still on).
+/// - Both Remember rows off: `kept` is `None`, nothing is written to `CONFIG`; every switch
+///   resolves the tray setting (10%), so the returning sound plays at 10%.
 ///
-/// The step in the middle of the remembered half is the whole of it.
-/// `remember_pin_volume` puts the level into the configuration as the knob moves, but
-/// `save_remembered_pin_volume` writes the file only where the two disagree — and they never do,
-/// because the first of those has just made them agree — so the file still says what the tray
-/// said before the drag. Anything that reads the setting back hands the pin a tray at 10% again:
-/// the watcher after `config.ini` is edited, or the next run. One slot cannot answer for both
-/// kinds at once, so a pin holding only the film's 0% by then plays the returning sound at 10%,
-/// out of a card its own knob was left at 100%.
+/// INVARIANT: `kept` is the only place a kind-walk level survives while the setting is re-read;
+/// `pin_level_is_remembered(kind)` gates both its write and its read.
 #[test]
 fn a_sound_stepped_back_onto_from_a_film_is_at_the_level_its_own_card_was_left_at() {
-    // Serialized with the pin tests: this stands pins and takes the media, which unlocked is a
-    // window another test's pin is standing in.
+    // Serialize against every other pin test (`src/ui/preview_window/tests.rs::the_room_to_itself`)
+    // before standing pins and taking `CURRENT_MEDIA`.
     let _room = the_room_to_itself();
 
     let mut levels = PinLevels::set(0, 10);
@@ -614,7 +625,8 @@ fn a_sound_stepped_back_onto_from_a_film_is_at_the_level_its_own_card_was_left_a
         *media = Some(sound);
     }
 
-    // The pin comes up on a sound at the tray's 10%, and a hand turns its knob to 100%.
+    // Sound pin up at the tray's 10%; knob turned to 100% (`remember_pin_volume` writes the
+    // in-memory `audio_volume`, no file save here).
     stand_pin(Some(PinnedPreview {
         volume: PinVolume {
             audio: true,
@@ -626,7 +638,8 @@ fn a_sound_stepped_back_onto_from_a_film_is_at_the_level_its_own_card_was_left_a
     }));
     set_pin_volume(100);
 
-    // A film is stepped onto, at `Volume → Video`, which the tray has at 0%.
+    // Film stepped onto: `pin_volume_taken_up(holding, false)` resolves `Volume → Video` 0% and
+    // stores the sound's 100% in `kept`.
     stand_pin(Some(PinnedPreview {
         volume: pin_volume_taken_up(pin_holding(), false),
         ..overlay_pin((100, 100, 420, 340), PinChrome::always())
@@ -637,10 +650,11 @@ fn a_sound_stepped_back_onto_from_a_film_is_at_the_level_its_own_card_was_left_a
         "the film is at `Volume → Video`, so it is silent"
     );
 
-    // The setting is read back out of the file the release never wrote, and says 10% again.
+    // Model a setting read-back: `set_levels(0, 10)` resets `CONFIG` (including `audio_volume` to
+    // 10%) as if re-read from the file (no `save_remembered_pin_volume` ran in this fixture).
     levels.set_levels(0, 10);
 
-    // And the sound is stepped onto from it, which is the whole of the round trip.
+    // Sound stepped back onto (`pin_volume_taken_up(holding, true)`): `kept` restores 100%.
     stand_pin(Some(PinnedPreview {
         volume: pin_volume_taken_up(pin_holding(), true),
         ..sound_pin()
@@ -651,9 +665,8 @@ fn a_sound_stepped_back_onto_from_a_film_is_at_the_level_its_own_card_was_left_a
         "the sound is at the level its own card was left at, and not at what the setting says"
     );
 
-    // The same round trip with the row off, where none of the above is written down at all: a
-    // knob belongs to the window it was turned on and to no other file whatever, so the setting
-    // is what every switch is answered by (see `pin_level_is_remembered`).
+    // Same round trip with both Remember rows off: `pin_level_is_remembered` stores no `kept` and
+    // `remember_pin_volume` writes no config value, so every switch resolves the setting (10%).
     levels.remembering(false, false);
     stand_pin(Some(PinnedPreview {
         volume: PinVolume {
@@ -691,21 +704,19 @@ fn a_sound_stepped_back_onto_from_a_film_is_at_the_level_its_own_card_was_left_a
     }
 }
 
-/// What the pin that is up is holding, as the take-up reads it before the file it is coming up
-/// on is known.
+/// Standing pin's `PinVolume` (`None` with no pin), passed as `holding` to `pin_volume_taken_up`.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::pin_volume_taken_up`.
 fn pin_holding() -> Option<PinVolume> {
     pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.volume))
 }
 
-/// `Volume → Audio`'s `Remember` is a claim about `config.ini`, and this is the claim: the level
-/// in hand is put where the file will be asked for it again, and the file is written.
-///
-/// The level is already in the configuration before the question is asked, and it always is —
-/// `remember_pin_volume` put it there on every step of the drag, and again on the click that
-/// moved nothing before the release — so a question shaped as "is the file out of step with the
-/// level?" is answered no every time, and the file was never written by either of the two rows
-/// (`a_level_moved_on_a_pin_is_the_pins_and_not_the_setting` covers the half that keeps the
-/// level in hand, which is a different thing entirely from writing it down).
+/// `put_remembered_pin_volume` decides a config save purely from the Remember switch for the
+/// kind, never from whether `config` already holds `level`:
+/// CONTRACT: matching Remember on -> `true` (even with `audio_volume == 100` / `video_volume == 0`
+/// already equal); switch off or kind without its own slot (`MediaType::Pdf`) -> `false`.
+/// WHY: `remember_pin_volume` writes `level` into the same in-memory `CONFIG` on every drag step
+/// (and on a no-op click before release), so a "differs?" test would always say no and the file
+/// would never be saved. XREF: `src/ui/preview_window/pin_chrome_layout.rs::put_remembered_pin_volume`.
 #[test]
 fn a_remembered_level_is_written_even_where_the_configuration_already_holds_it() {
     let mut config = AppConfig {
@@ -727,7 +738,7 @@ fn a_remembered_level_is_written_even_where_the_configuration_already_holds_it()
         "and a film's own row is asked the same question of its own level"
     );
 
-    // A level that is not remembered is the window's own and there is nothing to write down.
+    // Remember switches off: the knob moves only the window, nothing to save.
     config.remember_audio_volume = false;
     config.remember_video_volume = false;
     assert!(
@@ -735,20 +746,26 @@ fn a_remembered_level_is_written_even_where_the_configuration_already_holds_it()
         "with the row off the knob moves the window alone"
     );
 
-    // And a kind with no row of its own is neither half's answer.
+    // `MediaType::Pdf` has no Remember row: false.
     assert!(
         !put_remembered_pin_volume(&mut config, Some(MediaType::Pdf), 100),
         "a page has no level to remember"
     );
 }
 
-/// A level moved on a pinned film: mpv is told it while it runs, and FFmpeg's player is told it at
-/// its mixer session — the gate this ticket turns on, asserted on both routes.
+/// A level moved on a pinned film is told to the running player and begins no new player
+/// (`restart_count` stays 0):
+/// - FFmpeg route: `pin_level_is_immediate()` is false in this fixture (`CURRENT_MEDIA` has
+///   `video_process: None`, so `ffplay_holds_the_level()` is false), so `set_pin_volume(70)` sets
+///   no `pending`; `settle_pin_volume` picks `PinLevelSettling::Mixed`
+///   (`pin_is_playing` true via `VIDEO_PID` 101), calls `ask_the_ffplay_its_level` (gated by
+///   `ffplay_holds_the_level`, a no-op here) and sets `playing_at = level`. No mpv pipe write.
+/// - mpv route: `mpv_takes_a_level_as_it_moves()` is true; `flush_pin_volume_level` writes
+///   `set_property volume` over the remembered pipe 101 and moves `playing_at`; a stale-claim
+///   `settle_pin_volume` re-asserts over the pipe and still begins nothing.
+/// - `NativeVideo`: `pin_level_is_immediate()` is true (`pending` set), nothing written to mpv's pipe.
 ///
-/// Neither route's settle begins a player: mpv takes the level as it plays, so the knob itself is
-/// the write, and FFmpeg's level is its session's (see `set_pin_volume` and `settle_pin_volume`).
-/// The `Remember` rows are stood off so that a test never writes the configuration file a level
-/// would be remembered into.
+/// Both Remember rows off: the test never writes the config file.
 #[test]
 fn a_level_moved_on_a_pinned_player_is_told_to_it_and_begins_nothing() {
     let _room = the_room_to_itself();
@@ -780,7 +797,8 @@ fn a_level_moved_on_a_pinned_player_is_told_to_it_and_begins_nothing() {
     clear_restart_count();
     mpv_ipc::clear_noted();
 
-    // FFmpeg's player takes a level at its mixer session, so nothing is begun again.
+    // FFmpeg route (`stand_video_engine_in(Ffmpeg)`): `settle_pin_volume` takes the `Mixed` arm
+    // (`playing_at = level`), writes no mpv pipe line and begins nothing.
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
@@ -802,14 +820,16 @@ fn a_level_moved_on_a_pinned_player_is_told_to_it_and_begins_nothing() {
         "and the claim moves, because the player was told"
     );
 
-    // mpv is told the level while it runs, and neither the knob nor the settle begins anything.
+    // mpv route (`stand_video_engine_in(Mpv)` + `remember_pipe(101, "test-pipe", false)`):
+    // `set_pin_volume` sets `pending`; `flush_pin_volume_level` writes `volume` over the pipe and
+    // moves `playing_at`; neither knob nor settle begins a player.
     clear_restart_count();
     mpv_ipc::clear_noted();
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
-    // The ffplay half above began a player, which wrote its own pid down: this half is about the
-    // player this app was holding before that.
+    // `VIDEO_PID` must be the piped player 101 (`set_the_pin_players_level` loads it); the FFmpeg
+    // half left it at 101, so this store only makes the dependency explicit.
     VIDEO_PID.store(101, Ordering::SeqCst);
     mpv_ipc::remember_pipe(101, "test-pipe", false);
     stand(70, 40);
@@ -826,7 +846,8 @@ fn a_level_moved_on_a_pinned_player_is_told_to_it_and_begins_nothing() {
     );
     assert_eq!(restart_count(), 0, "and the knob begins nothing");
 
-    // The settle the knob's release makes is a no-op on mpv even where the claim is stale.
+    // `settle_pin_volume` with a stale claim (`playing_at` 40 vs `level` 70): the mpv arm
+    // re-asserts over the pipe, moves `playing_at` and begins nothing.
     stand(70, 40);
     settle_pin_volume();
     assert_eq!(
@@ -835,8 +856,8 @@ fn a_level_moved_on_a_pinned_player_is_told_to_it_and_begins_nothing() {
         "mpv takes a level while it runs, so its settle begins nothing again"
     );
 
-    // The machine's own engine: the level is its own while it runs, so the knob is the write and
-    // nothing is begun again — the arm this pins alongside FFmpeg's player's relaunch.
+    // Native media engine: `set_pin_volume` marks `pending` (`NativeVideo` is immediate) but
+    // writes nothing to mpv's pipe and begins nothing.
     stand_native_video_media();
     clear_restart_count();
     mpv_ipc::clear_noted();
@@ -865,16 +886,14 @@ fn a_level_moved_on_a_pinned_player_is_told_to_it_and_begins_nothing() {
     clear_restart_count();
 }
 
-/// **A level dragged up from nothing on a pinned mpv film turns the player's audio on**, which is
-/// what makes the drag do anything at all: a film begun at `Volume → Video` 0% is given no audio
-/// rather than a level of nothing (see `mpv_args`), so a level set on its player is one nothing
-/// plays at and the knob that moved it went on being silent. The track is asked back for by the
-/// player's own road — `aid` set to `auto`, after the level so that the audio opens at the level
-/// in hand (see `mpv_ipc::set_volume`) — and the asking is the player's own fact rather than the
-/// drag's: the rest of the drag, and the settle, are the level alone.
-///
-/// The `Remember` rows are stood off so that a test never writes the configuration file a level
-/// would be remembered into.
+/// A level dragged up from 0 on a pinned mpv film asks the audio track back: a film begun at
+/// `Volume → Video` 0% gets `--aid=no` rather than a silent track
+/// (`src/ui/preview_window/video_launch.rs::mpv_args` / `launched_without_audio`), so a volume
+/// property write alone would stay silent.
+/// ORDER (`src/ui/preview_window/mpv_ipc.rs::set_volume`): write `set_property volume` first, then
+/// if `level > 0` and `HeldPlayer::audio_off`, write `set_property aid auto` (`ask_for_a_track`)
+/// and clear `audio_off`; later drag steps write `volume` only. `playing_at` moves only with a
+/// landed write. Both Remember rows off: the test never writes the config file.
 #[test]
 fn a_level_moved_up_from_nothing_on_a_pinned_mpv_asks_the_track_back() {
     let _room = the_room_to_itself();
@@ -903,8 +922,8 @@ fn a_level_moved_up_from_nothing_on_a_pinned_mpv_asks_the_track_back() {
         stand_pin(Some(pin));
     };
 
-    // The player behind the pin is one a level of nothing began — a pipe to be told on, and no
-    // track at all, which is the launch `mpv_args` makes of that level.
+    // Fake the player `mpv_args` launches at level 0: pipe 101 remembered with `audio_off = true`
+    // (`--aid=no`, no track).
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
@@ -914,8 +933,8 @@ fn a_level_moved_up_from_nothing_on_a_pinned_mpv_asks_the_track_back() {
     mpv_ipc::clear_noted();
     stand(0, 0);
 
-    // A hand takes the knob up, and the level is heard: the property first, and the track the
-    // level opens at asked for after it.
+    // Knob to 60: `flush_pin_volume_level` sends `volume` then `aid auto` (ORDER in
+    // `src/ui/preview_window/mpv_ipc.rs::set_volume`), and `playing_at` follows the landed write.
     set_pin_volume(60);
     flush_pin_volume_level();
     assert_eq!(
@@ -938,8 +957,8 @@ fn a_level_moved_up_from_nothing_on_a_pinned_mpv_asks_the_track_back() {
         "and the claim of what the player is playing at moves only with a level it was told"
     );
 
-    // The rest of the drag is the level alone — the track is a fact of the player now — and the
-    // release begins nothing: mpv took the level as it played.
+    // Next step (80): `audio_off` is cleared, so only `volume` is written; `settle_pin_volume`
+    // begins nothing (`restart_count` 0).
     set_pin_volume(80);
     flush_pin_volume_level();
     assert_eq!(
@@ -971,15 +990,13 @@ fn a_level_moved_up_from_nothing_on_a_pinned_mpv_asks_the_track_back() {
     clear_restart_count();
 }
 
-/// A level moved on one of the tray's two `Volume` rows is given to the pin that is already
-/// up, which is the one road a pin's own level does not open on its own.
-///
-/// A pin plays at the level it was taken up at and at whatever a hand has done on its knob since,
-/// and a row moved in the tray used to be the setting's alone: the film on screen went on being
-/// heard at what it was until the pin was closed and taken up again, which reads as a tray that
-/// has stopped working (see `tray_volume_moved`). Every route answers with what it always has,
-/// because it is the knob's own road and not a second one. The `Remember` rows are stood off so
-/// that a test never writes the configuration file a level would be remembered into.
+/// A tray `Volume → Audio/Video` row moved while a pin is up is applied to that pin at once by
+/// `tray_volume_moved` -> `set_pin_volume(row_level)` + `settle_pin_volume()` (the knob's own
+/// road; without it the pin keeps its take-up level and the tray row reads as dead).
+/// CONTRACT: a row of the pin's own kind moves it (FFmpeg route via `Mixed`, mpv route via the
+/// pipe); the other kind's row leaves the film untouched; a sound row on a sound pin sets
+/// `PIN_AUDIO_VOLUME` for the loop's next tick (`settle_pinned_audio_volume`), not a player begun
+/// here. Both Remember rows off: the test never writes the config file.
 #[test]
 fn a_level_moved_in_the_tray_is_given_to_the_pin_that_is_up() {
     let _room = the_room_to_itself();
@@ -1008,8 +1025,9 @@ fn a_level_moved_in_the_tray_is_given_to_the_pin_that_is_up() {
         stand_pin(Some(pin));
     };
 
-    // FFmpeg's player, whose level is its mixer session's: the film the tray has turned down to
-    // nothing is told at the mixer, and nothing is begun again.
+    // Film pin (100) + FFmpeg route: row turns `Volume → Video` to 0; `tray_volume_moved(false)`
+    // runs `set_pin_volume(0)` + `settle_pin_volume`: `Mixed` arm calls `ask_the_ffplay_its_level`
+    // (gated by `ffplay_holds_the_level`, a no-op with no noted process here) and sets `playing_at` 0.
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
@@ -1029,14 +1047,14 @@ fn a_level_moved_in_the_tray_is_given_to_the_pin_that_is_up() {
         "and the claim moves with the level the player was told"
     );
 
-    // mpv's, which can be told one while it plays: the level is written down its own pipe and
-    // nothing is begun again.
+    // mpv route: the row is written down the remembered pipe 101 (`set_property volume`) during
+    // `settle_pin_volume`'s flush and nothing is begun again.
     clear_restart_count();
     stand_ffplay_in(Some(false));
     stand_mpv_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Mpv, true)));
-    // The player above was begun again, which wrote its own pid down: this half is about the one
-    // this app was holding before that.
+    // `VIDEO_PID` must be the piped player 101 (`set_the_pin_players_level` loads it); the FFmpeg
+    // half left it at 101, so this store only makes the dependency explicit.
     VIDEO_PID.store(101, Ordering::SeqCst);
     mpv_ipc::remember_pipe(101, "tray-live-volume-pipe", false);
     mpv_ipc::clear_noted();
@@ -1054,8 +1072,9 @@ fn a_level_moved_in_the_tray_is_given_to_the_pin_that_is_up() {
     );
     assert_eq!(restart_count(), 0, "and nothing is begun again");
 
-    // And the other half's row, which is about a sound: the film under it is left exactly where
-    // it is, the same answer a film stepped onto from a sound is given (see `pinned_level`).
+    // Other kind's row (`tray_volume_moved(true)` on a film pin): `pin.volume.audio != audio`, so
+    // `tray_volume_moved` is a no-op for a standing pin; the film stays at 100 and no pipe line is
+    // written.
     mpv_ipc::forget_pipe(101);
     mpv_ipc::clear_noted();
     clear_restart_count();
@@ -1073,10 +1092,9 @@ fn a_level_moved_in_the_tray_is_given_to_the_pin_that_is_up() {
         "and nothing is written to a pipe for it"
     );
 
-    // And a sound's own row, which is the same road for a card: the level is the pin's own at
-    // once, and the player a card begins is owed the new one — the clock behind a card and its
-    // player are the loop's, so this is the loop's flag rather than a player begun here (see
-    // `settle_pinned_audio_volume`).
+    // Sound pin + sound row: `set_pin_volume(0)` moves `pinned_audio_level` to 0 at once;
+    // `settle_pin_volume`'s Audio arm sets `PIN_AUDIO_VOLUME` (no engine road: the card's ffplay
+    // player is the loop's, drained next tick by `settle_pinned_audio_volume`).
     let mut sound = create_loading_media(320, 240);
     sound.media_type = MediaType::Audio;
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
@@ -1116,8 +1134,9 @@ fn a_level_moved_in_the_tray_is_given_to_the_pin_that_is_up() {
     clear_restart_count();
 }
 
-/// A hand holding the knob owns the level: no publisher moves the thumb under the pointer, the
-/// tray's own `Volume` row included (see `tray_volume_moved`).
+/// `PinVolume::dragging` owns the level: `tray_volume_moved` early-returns while `dragging`, so a
+/// tray row (`Volume → Video` moved to 80) leaves `pinned_volume_level()`, `playing_at` (37) and
+/// the open popup untouched.
 #[test]
 fn a_tray_row_moved_while_the_knob_is_held_leaves_the_level_in_hand() {
     let _room = the_room_to_itself();
@@ -1167,9 +1186,9 @@ fn a_tray_row_moved_while_the_knob_is_held_leaves_the_level_in_hand() {
     }
 }
 
-/// The media behind the pin, as the machine's own engine rather than a player of its own: the
-/// native arms of `set_pin_volume` and `settle_pin_volume` are read off the media's kind, so this
-/// is what a test about the other routes pins them with.
+/// Set the standing `CURRENT_MEDIA` type to `MediaType::NativeVideo` (media engine road);
+/// `pin_level_is_immediate`, `remember_pin_volume` and `settle_pin_volume` dispatch on
+/// `current_media_type()`.
 fn stand_native_video_media() {
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(media) = media.as_mut() {
@@ -1178,9 +1197,11 @@ fn stand_native_video_media() {
     }
 }
 
-/// A sound's filter is the file's own measured gain and **never the app's level**, which is the
-/// session's (see `audio_session::ask_the_mixer`): a file nothing has measured is played as the file
-/// holds it, and a measured one is normalised at every level including nothing.
+/// `audio_gain_filter` formats the file's measured gain only (`volume=<gain:.4>`), never the app's
+/// level (that goes to the mixer session, `src/ui/preview_window/audio_session.rs::ask_the_mixer`).
+/// CONTRACT: `None` (unmeasured) -> `None` (no `-af` filter, file plays as-is); a measured gain
+/// formats, even `1.0` (`volume=1.0000`) or at level 0.
+/// XREF: `src/ui/preview_window/audio_engine.rs::audio_gain_filter`.
 #[test]
 fn a_sounds_filter_is_the_files_gain_and_never_the_apps_level() {
     assert_eq!(audio_gain_filter(None), None);
@@ -1195,9 +1216,10 @@ fn a_sounds_filter_is_the_files_gain_and_never_the_apps_level() {
     );
 }
 
-/// The box on screen a wheel notch over the volume control belongs to: the transport strip's
-/// button while the popup is closed, that button and the panel above it once it is open, and a
-/// sound's card button where the pin has no strip at all (see `crate::app::seam::PIN_VOLUME_REGION`).
+/// `crate::app::seam::PIN_VOLUME_REGION` is the screen-space box of the volume control: the
+/// transport strip's button alone while closed, the union of button and panel (`pinned_volume_panel`)
+/// while `volume.open`, the sound card's button when there is no strip, and `None` with no pin.
+/// XREF: `src/ui/preview_window/pin_input.rs::publish_pin_volume_region`.
 #[test]
 fn a_wheel_notch_over_the_volume_control_is_answered_by_the_box_that_control_is_drawn_in() {
     let _room = the_room_to_itself();
@@ -1221,8 +1243,8 @@ fn a_wheel_notch_over_the_volume_control_is_answered_by_the_box_that_control_is_
         "a closed popup leaves the notch the button's own box"
     );
 
-    // And opening the panel widens the answer to take it in: the level is turned on the panel
-    // above the button without the hand having to find the button again.
+    // Opening the panel (`volume.open = true`) widens the region to button ∪ panel: a notch
+    // anywhere on the panel turns the level without finding the button again.
     let mut pin = take_pin_for_a_test().expect("the pin the test stands");
     pin.volume.open = true;
     let popup = pinned_volume_panel(&pin).expect("a panel to hang off the button");
@@ -1239,7 +1261,8 @@ fn a_wheel_notch_over_the_volume_control_is_answered_by_the_box_that_control_is_
         "an open popup is the panel and the button it hangs from"
     );
 
-    // A sound has no strip, and its card's own button is the control the same panel hangs off.
+    // Sound card (`transport_bar` false, `PinFrame::None`): `pinned_volume_button` falls back to
+    // the card's own volume button; the region is that button's box.
     let sound = PinnedPreview {
         content,
         zoom: Some(PinZoom::filling(content)),
@@ -1273,10 +1296,10 @@ fn a_wheel_notch_over_the_volume_control_is_answered_by_the_box_that_control_is_
     stand_pin(previous);
 }
 
-/// A notch over the volume control is the level's before it is the pin's zoom: the button sits
-/// inside the box the zoom road claims whole, and the panel can float over a page that scrolls,
-/// so the hook has to ask the volume first and leave neither count behind (see
-/// `wheel_hook_proc`).
+/// `wheel_hook_proc` checks `PIN_VOLUME_REGION` before `PIN_ZOOM_REGION`: the button lies inside
+/// the pin box zoom claims whole and the panel can float over a scrolling page, so the notch over
+/// the volume control lands only in `PIN_VOLUME_DELTA` (zoom delta 0) and is swallowed (`LRESULT(1)`).
+/// XREF: `src/shell/wheel_input.rs::wheel_hook_proc`.
 #[test]
 fn a_wheel_notch_over_the_volume_control_is_the_levels_and_not_the_pins_zoom() {
     let _room = the_room_to_itself();
@@ -1334,9 +1357,8 @@ fn a_wheel_notch_over_the_volume_control_is_the_levels_and_not_the_pins_zoom() {
     stand_pin(previous);
 }
 
-/// A wheel turned over the sound card's own volume button opens the panel, and the panel does not
-/// close on the next tick while the pointer is still on the button that opened it (see
-/// `refresh_pin_volume`).
+/// `refresh_pin_volume`: a sound card's popup stays open while the cursor is on the card's volume
+/// button itself (`pinned_volume_button` rect tested exactly), returning false (no change).
 #[test]
 fn a_volume_popup_opened_over_a_sounds_button_is_kept_while_the_pointer_is_on_it() {
     let content = (100, 100, 500, 400);
@@ -1364,8 +1386,10 @@ fn a_volume_popup_opened_over_a_sounds_button_is_kept_while_the_pointer_is_on_it
     assert!(sound.volume.open, "and the panel the notch opened stays up");
 }
 
-/// A notch moves the level by five percent of the range, a smooth wheel's smaller messages add up
-/// to the same, and both stop at the ends `set_pin_volume` draws (see `volume_after_wheel_delta`).
+/// `volume_after_wheel_delta` / `volume_from_wheel_units`: one `WHEEL_DELTA` notch = +5%
+/// (`WHEEL_LEVEL_UNITS_PER_PERCENT` units/percent), smooth sub-notch deltas accumulate exactly, and
+/// both ends clamp to 0..=100.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::volume_after_wheel_delta`.
 #[test]
 fn a_wheel_notch_steps_the_level_by_five_percent_and_stops_at_the_ends() {
     let notch = |level: u32, notches: i64| {
@@ -1381,8 +1405,8 @@ fn a_wheel_notch_steps_the_level_by_five_percent_and_stops_at_the_ends() {
     assert_eq!(notch(2, -1), 0, "and so does nothing");
     assert_eq!(notch(50, -100), 0, "however far the wheel turns");
 
-    // Twelve 10-unit messages are one notch, exactly: a smooth wheel's travel is not lost to a
-    // whole-notch carry, and does not overshoot the +5% a notched wheel lands on.
+    // Twelve 10-unit messages = one `WHEEL_DELTA` notch (120 units): smooth-wheel travel is kept in
+    // wheel units with no per-message rounding and lands on exactly +5%.
     let mut units = 50 * WHEEL_LEVEL_UNITS_PER_PERCENT;
     for _ in 0..(WHEEL_DELTA / 10) {
         units = volume_after_wheel_delta(units, 10);
@@ -1412,34 +1436,34 @@ fn a_wheel_notch_steps_the_level_by_five_percent_and_stops_at_the_ends() {
     );
 }
 
-/// A notch arrives on a carry built from a level a drag, a tray row or a key has since moved: the
-/// notch is added to the level in hand rather than to that older position, which is what used to
-/// step the thumb back to where the hand had been. A carry the wheel is still gliding toward is
-/// kept whole instead, so sub-notch travel survives a ramp (see `wheel_base_units`).
+/// `wheel_base_units`: the carry is kept only when `glide_pending` or it still rounds to `level`
+/// (`volume_from_wheel_units(carry) == level`); otherwise re-based to `level * per`, so a drag,
+/// tray row or key move is not overridden by an older carry.
+/// GOTCHA: `glide_pending` keeps the carry whole even while the drawn `level` differs (sub-notch
+/// travel survives a `ramp_pin_volume` glide).
 #[test]
 fn a_wheel_notch_starts_from_the_level_in_hand_unless_a_glide_is_still_running() {
     let per = WHEEL_LEVEL_UNITS_PER_PERCENT;
     let fresh = 60 * per;
 
-    // A drag raised the level under a carry left three notches below it.
+    // Level moved to 60 while the carry still sits at 30%: re-based to 60%.
     assert_eq!(wheel_base_units(Some(30 * per), 60, false), fresh);
-    // And lowered it under a carry above it.
+    // Carry above the drawn level (90% vs 60%): also re-based.
     assert_eq!(wheel_base_units(Some(90 * per), 60, false), fresh);
-    // A carry built from the level in hand is that carry, sub-notch travel and all.
+    // Carry that still rounds to `level` (60% + 5 fine units) is kept, sub-notch fraction included.
     let travelling = fresh + 5;
     assert_eq!(volume_from_wheel_units(travelling), 60);
     assert_eq!(wheel_base_units(Some(travelling), 60, false), travelling);
-    // A glide in flight is the wheel's own level still on its way, so its carry outlives a level
-    // that would otherwise re-base it.
+    // `glide_pending` keeps the 30% carry whole though it does not round to 60%.
     assert_eq!(wheel_base_units(Some(30 * per), 60, true), 30 * per);
-    // Nothing carried is the level itself.
+    // No carry -> fresh, whichever `glide_pending`.
     assert_eq!(wheel_base_units(None, 60, false), fresh);
     assert_eq!(wheel_base_units(None, 60, true), fresh);
 }
 
-/// A drag or a wheel burst asks for a level on every message, but the engine hears it once per
-/// preview tick, and what it hears is the level the hand stopped on — never a queue of stale ones
-/// (see `flush_pin_volume_level`).
+/// `flush_pin_volume_level` coalesces a burst: three `set_pin_volume` calls (41, 55, 70) in one tick
+/// write nothing until the flush, then one mpv `set_property volume` line for 70, with `playing_at`
+/// following it; a second flush sends nothing.
 #[test]
 fn a_level_burst_reaches_mpv_once_per_tick_with_the_latest_level() {
     let _room = the_room_to_itself();
@@ -1473,7 +1497,7 @@ fn a_level_burst_reaches_mpv_once_per_tick_with_the_latest_level() {
     clear_restart_count();
     mpv_ipc::clear_noted();
 
-    // Three steps of one drag, one tick.
+    // Three `set_pin_volume` steps in one tick (no flush between them).
     set_pin_volume(41);
     set_pin_volume(55);
     set_pin_volume(70);
@@ -1497,7 +1521,7 @@ fn a_level_burst_reaches_mpv_once_per_tick_with_the_latest_level() {
         "the claim follows the one level that was actually told"
     );
 
-    // A second flush in the same tick sends nothing: the burst is spent.
+    // `pending` cleared by the first flush: a second flush writes nothing.
     flush_pin_volume_level();
     assert_eq!(mpv_ipc::noted_lines().len(), 1, "no second command");
 
@@ -1514,9 +1538,10 @@ fn a_level_burst_reaches_mpv_once_per_tick_with_the_latest_level() {
     clear_restart_count();
 }
 
-/// **A wheel burst and a release begin no player at all**: FFmpeg's level is its mixer session's, so
-/// the quiet window is the claims' settling and nothing is replaced at either end of it (see
-/// `settle_pin_volume_after_quiet` and `settle_pin_volume`).
+/// A wheel burst and a knob release begin no player on the FFmpeg route: each `set_pin_volume`
+/// restarts `PinVolume::quiet` (`PIN_VOLUME_SETTLE_TICKS`), `settle_pin_volume_after_quiet` only
+/// counts it down then calls `settle_pin_volume` (which moves `playing_at`), and `restart_count`
+/// stays 0 throughout.
 #[test]
 fn a_wheel_burst_and_a_release_begin_no_player() {
     let _room = the_room_to_itself();
@@ -1548,7 +1573,7 @@ fn a_wheel_burst_and_a_release_begin_no_player() {
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
     clear_restart_count();
 
-    // A normal wheel's notches arrive with gaps between ticks; every one resets the countdown.
+    // One notch per tick: each `set_pin_volume` resets `quiet`, then one quiet step counts it down.
     for level in [45, 50, 55, 60, 65] {
         set_pin_volume(level);
         settle_pin_volume_after_quiet();
@@ -1560,7 +1585,8 @@ fn a_wheel_burst_and_a_release_begin_no_player() {
     }
     assert_eq!(restart_count(), 0, "a burst of notches begins nothing");
 
-    // Then the hand stops, the quiet window passes, and the level is told at the mixer.
+    // Hand stops: `PIN_VOLUME_SETTLE_TICKS` quiet steps reach `quiet == 1` and call
+    // `settle_pin_volume` (FFmpeg `Mixed` arm, `playing_at` moves); nothing begun.
     for _ in 0..PIN_VOLUME_SETTLE_TICKS {
         settle_pin_volume_after_quiet();
     }
@@ -1570,7 +1596,7 @@ fn a_wheel_burst_and_a_release_begin_no_player() {
         "the level is the session's, so nothing is begun for it"
     );
 
-    // A release settles at once, however recently the knob moved, and begins nothing either.
+    // Release (`settle_pin_volume`) settles immediately regardless of `quiet`, and begins nothing.
     set_pin_volume(80);
     settle_pin_volume();
     assert_eq!(
@@ -1590,10 +1616,10 @@ fn a_wheel_burst_and_a_release_begin_no_player() {
     clear_restart_count();
 }
 
-/// The box a wheel notch over the volume control is answered by is published, not resolved: the
-/// wheel hook asks it while `PIN_STATE` is held by the preview thread, which is half of the notches
-/// of a turned wheel falling through to Explorer (see `publish_pin_volume_region` and
-/// `PIN_VOLUME_REGION`).
+/// `PIN_VOLUME_REGION` is published (`publish_pin_volume_region`), not resolved from `PIN_STATE`:
+/// with `PIN_STATE` held for the whole call, the hook still answers a notch from the published box
+/// (a try-lock fallback would drop notches to Explorer).
+/// XREF: `src/shell/wheel_input.rs::wheel_hook_proc`, `src/app/seam.rs::PIN_VOLUME_REGION`.
 #[test]
 fn a_wheel_notch_is_answered_by_the_volume_box_while_the_pin_state_is_held() {
     let _room = the_room_to_itself();
@@ -1610,7 +1636,8 @@ fn a_wheel_notch_is_answered_by_the_volume_box_while_the_pin_state_is_held() {
     crate::app::seam::publish_preview_under_the_pointer(false);
     let _ = crate::app::seam::take_pin_volume_delta();
 
-    // The lock the hook used to wait on, held for the whole of the question.
+    // Hold `PIN_STATE` (std `Mutex`, non-reentrant) across both the region read and the hook call:
+    // the hook must not wait on it.
     let held = pin_state().expect("the pin state the test published");
 
     assert_eq!(
@@ -1654,9 +1681,9 @@ fn a_wheel_notch_is_answered_by_the_volume_box_while_the_pin_state_is_held() {
     stand_pin(previous);
 }
 
-/// The level a wheel asks for is a glide: it climbs toward the wheel's fine target a step a tick,
-/// never past it and never backwards, and lands on the exact level the notch names (see
-/// `ramp_pin_volume`).
+/// `set_pin_volume_target` + `ramp_pin_volume`: one 120-unit notch from 50% glides `applied`
+/// monotonically to the target in under 60 ticks, never past it, lands on exactly 55% and clears
+/// `target` (`PIN_VOLUME_RAMP_SHARE` 0.35 of the gap per tick, at least 1 unit).
 #[test]
 fn a_wheel_notchs_level_glides_to_its_target_and_lands_on_it_exactly() {
     let _room = the_room_to_itself();
@@ -1726,7 +1753,7 @@ fn a_wheel_notchs_level_glides_to_its_target_and_lands_on_it_exactly() {
         );
     }
 
-    // One 120-unit notch is five percent, exactly: 50 -> 55, not 54 or 56.
+    // Landing check: one 120-unit notch is exactly 5% (50 -> 55).
     assert_eq!(
         i64::from(held().level) * per,
         target,
@@ -1737,9 +1764,9 @@ fn a_wheel_notchs_level_glides_to_its_target_and_lands_on_it_exactly() {
     stand_pin(previous);
 }
 
-/// A knob dragged on the popup, a tray row and a key are levels in hand rather than requests: they
-/// are applied at once, and a glide a wheel left behind is dropped rather than carried on with (see
-/// `set_pin_volume` and `ramp_pin_volume`).
+/// `set_pin_volume` applies at once and drops a pending wheel glide: `target = None`, `applied`
+/// re-based to the new level; a `set_pin_volume_target` issued mid-drag is replaced by the next
+/// `set_pin_volume` and `ramp_pin_volume` then has nothing to glide toward.
 #[test]
 fn a_dragged_knob_moves_the_level_at_once_and_drops_a_wheels_glide() {
     let _room = the_room_to_itself();
@@ -1765,7 +1792,8 @@ fn a_dragged_knob_moves_the_level_at_once_and_drops_a_wheels_glide() {
     assert_eq!(held().level, 64, "the drag is heard at once");
     assert_eq!(held().target, None, "with nothing left to glide toward");
 
-    // A wheel request mid-drag is replaced by the hand that came after it.
+    // Wheel target set after the drag's 64: `set_pin_volume_target` moves only `target`; the next
+    // `set_pin_volume(20)` replaces it.
     let per = WHEEL_LEVEL_UNITS_PER_PERCENT;
     set_pin_volume_target(volume_after_wheel_delta(64 * per, WHEEL_DELTA));
     assert_eq!(held().level, 64, "the request alone moves no level");
@@ -1783,8 +1811,9 @@ fn a_dragged_knob_moves_the_level_at_once_and_drops_a_wheels_glide() {
     stand_pin(previous);
 }
 
-/// Every notch of a burst moves the wheel's target five percent on, and the applied level stays
-/// behind it until the ticks catch up (see `set_pin_volume_target` and `ramp_pin_volume`).
+/// Three `set_pin_volume_target` notches: each adds one `WHEEL_DELTA` to `target` while `level`
+/// stays 50 (`applied` re-based to `50 * per` each call, never advanced here); the target ends at
+/// 65%.
 #[test]
 fn a_burst_of_wheel_notches_moves_the_target_five_percent_a_notch() {
     let _room = the_room_to_itself();
@@ -1820,10 +1849,10 @@ fn a_burst_of_wheel_notches_moves_the_target_five_percent_a_notch() {
     stand_pin(previous);
 }
 
-/// A notch is chrome on every kind, and a film's thumb is drawn in the strip a repaint reaches:
-/// the flag a notch sets is drained once a tick, so the thumb steps at the cadence the wheel holds
-/// the loop at rather than on whatever incidental repaint comes next — and a sound's card, whose
-/// paint is the card rather than chrome, is left to its own arm (see `pin_chrome_owes_a_repaint`).
+/// `pin_chrome_owes_a_repaint`: `AUDIO_CARD_DIRTY` (set by `set_pin_volume_target`) drains once
+/// per call for non-`PreviewType::Audio` pins, so many notches in one tick cost one repaint; an
+/// audio card is excluded (its paint is the card, redrawn by its own arm) and keeps the flag.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::pin_chrome_owes_a_repaint`.
 #[test]
 fn a_wheel_notch_on_a_film_owes_one_chrome_repaint_a_tick() {
     let _room = the_room_to_itself();
@@ -1847,7 +1876,7 @@ fn a_wheel_notch_on_a_film_owes_one_chrome_repaint_a_tick() {
     stand_pin(Some(pin));
     AUDIO_CARD_DIRTY.store(false, Ordering::Release);
 
-    // Two notches inside the one tick: the level moves twice, and the tick still owes one paint.
+    // Two target sets in one tick: `AUDIO_CARD_DIRTY` set twice; the first drain owes one repaint.
     let per = WHEEL_LEVEL_UNITS_PER_PERCENT;
     set_pin_volume_target(50 * per);
     set_pin_volume_target(55 * per);
@@ -1860,8 +1889,8 @@ fn a_wheel_notch_on_a_film_owes_one_chrome_repaint_a_tick() {
         "and the notch after it is the same repaint, not another"
     );
 
-    // A sound's card is refreshed by its own arm before this one is asked: the drain here leaves
-    // its flag standing rather than repainting a card the window's paint does not rebuild.
+    // Audio kind: `pin_chrome_owes_a_repaint` returns false without draining, leaving
+    // `AUDIO_CARD_DIRTY` for the card's own arm.
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(media) = media.as_mut() {
             media.media_type = MediaType::Audio;
@@ -1884,13 +1913,12 @@ fn a_wheel_notch_on_a_film_owes_one_chrome_repaint_a_tick() {
     }
 }
 
-/// **A dragged knob on a pin FFmpeg plays is heard on every tick of the drag**, a film's and a
-/// sound's alike: the level is owed the mixer session while the hand is still moving rather than
-/// only from the release, so `PinVolume::pending` is set by each step, `flush_pin_volume_level`
-/// spends it, and the claim follows it (see `pin_level_is_immediate` and `ffplay_holds_the_level`).
-///
-/// The player is a noted one that never ends, which is what `is_video_process_running` needs of it,
-/// and nothing is begun at either end of the drag: the level is a session's.
+/// A dragged knob on an FFmpeg-played pin reaches the mixer session on every tick of the drag, for
+/// a film and a sound card alike: each `set_pin_volume` sets `PinVolume::pending` (through
+/// `pin_level_is_immediate` -> `ffplay_holds_the_level`), `flush_pin_volume_level` spends it via
+/// `ask_the_ffplay_its_level`, and `playing_at` follows.
+/// Fixture: `PlayerProcess::Noted(101)` + `note_player_process(101, FFPLAY_IMAGE_NAME)` keep
+/// `is_video_process_running()` true; `restart_count` stays 0 (the level is a session's).
 #[test]
 fn a_dragged_level_on_a_pin_ffmpeg_plays_reaches_it_tick_by_tick() {
     let _room = the_room_to_itself();
@@ -1928,7 +1956,7 @@ fn a_dragged_level_on_a_pin_ffmpeg_plays_reaches_it_tick_by_tick() {
         "the player on screen is FFmpeg's and still holds a process"
     );
 
-    // Three steps of one drag, each with its own tick between them.
+    // Film: three drag steps, each followed by its own flush tick.
     for level in [45, 55, 70] {
         set_pin_volume(level);
         assert_eq!(held().level, level, "the step {level} is heard at once");
@@ -1945,7 +1973,7 @@ fn a_dragged_level_on_a_pin_ffmpeg_plays_reaches_it_tick_by_tick() {
         );
     }
 
-    // A sound's card is the other FFmpeg route, and the level is its session's just the same.
+    // Sound card (`MediaType::Audio`): same per-tick `pending`/flush road.
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(media) = media.as_mut() {
             media.media_type = MediaType::Audio;
@@ -1990,9 +2018,9 @@ fn a_dragged_level_on_a_pin_ffmpeg_plays_reaches_it_tick_by_tick() {
     clear_restart_count();
 }
 
-/// A drag measures the hand against the panel it began on, whatever the pin's chrome or card does
-/// under it: the box is frozen at the press, so the groove and the thumb drawn in it stay where the
-/// pointer found them, and the freeze goes with the release (see `PinVolume::held`).
+/// `PinVolume::held`: while `dragging`, `pinned_volume_panel` returns the box captured at the press
+/// verbatim even after `chrome`/`transport_bar` change under the hand (unfrozen layout is a
+/// different box, here `None`); `close_pin_volume` clears `dragging` and `held`.
 #[test]
 fn a_drag_keeps_the_popup_it_began_on_while_the_pins_chrome_relays_out() {
     let _room = the_room_to_itself();
@@ -2009,7 +2037,7 @@ fn a_drag_keeps_the_popup_it_began_on_while_the_pins_chrome_relays_out() {
     let frozen = pinned_volume_panel(&pin).expect("a strip carries a volume panel");
     stand_pin(Some(pin));
 
-    // The press takes hold of this box and the strip it hung from goes away under the hand.
+    // Press: capture the box in `held`, start dragging, and drop chrome + `transport_bar`.
     with_pin(|pin| {
         pin.volume.dragging = true;
         pin.volume.held = Some(frozen);
@@ -2029,8 +2057,8 @@ fn a_drag_keeps_the_popup_it_began_on_while_the_pins_chrome_relays_out() {
         "the panel and the groove the hand is measured against are the press's own"
     );
 
-    // What the layout would answer unfrozen is another box altogether, which is the jump this
-    // freeze is for.
+    // Unfrozen layout answers a different box (`None`: no strip and no card button), the jump the
+    // freeze prevents.
     with_pin(|pin| pin.volume.dragging = false);
     let unfrozen = pin_state()
         .and_then(|pinned| pinned.pin().map(pinned_volume_panel))
@@ -2041,7 +2069,7 @@ fn a_drag_keeps_the_popup_it_began_on_while_the_pins_chrome_relays_out() {
         "the chrome's own layout has moved the panel out from under the hand"
     );
 
-    // Letting go of the knob drops the freeze with it, so the next press takes the box it finds.
+    // `close_pin_volume` ends the drag and clears `held` with it.
     assert!(close_pin_volume(), "the popup was open");
     let after = pin_holding().expect("the pin the test stands");
     assert!(!after.dragging, "and the knob is no longer held");
