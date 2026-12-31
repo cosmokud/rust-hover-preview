@@ -1066,8 +1066,11 @@ pub(super) fn current_pin_pass_end() -> PinPassEnd {
     pinned_pass_end(current_pin_mode_audio_end_of_file())
 }
 
-/// Pass end for a pinned sound played by the Windows media engine: `Some(end)` once the engine
-/// reports EOF, `None` otherwise (not pinned / different path / not playing / not ended / looping).
+/// Pass end for a pinned sound played by the Windows media engine: `Some(Walk)` or `Some(Held)`
+/// once the engine reports EOF, `None` otherwise (not pinned / different path / not playing / not
+/// ended / looping). Never `Some(Wrap)`: a self-looping engine sound (`pin_audio_loops` true) never
+/// ends, so `Wrap` maps to `None` (the clock at the loop seam is ignored); callers match `Walk` and
+/// `Held` and treat every other answer as no pass end.
 ///
 /// `start_audio_playback_at` starts the engine with `loop_ = pin_audio_loops()`; when
 /// `pin_audio_loops` is false it plays once and

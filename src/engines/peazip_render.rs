@@ -330,7 +330,10 @@ fn list(path: &Path) -> Option<crate::readers::archive_listing::Listing> {
 /// GOTCHA: spawned through `supervisor::hidden_command` (`CREATE_NO_WINDOW`, see
 /// `src/app/engine_processes.rs::CREATE_NO_WINDOW`), so console archivers show no console window
 /// over the pointer; `adopt(child.id())` puts the child in the job object
-/// (`src/app/engine_processes.rs::adopt`) without a disk record (short-lived listing).
+/// (`src/app/engine_processes.rs::adopt`) without a disk record (short-lived listing). A listing
+/// that outruns the give-up bound is ended by `supervisor::end_hung` via `terminate_verified`
+/// with the image + start time `supervisor::begin` captured (no record exists for
+/// `terminate_owned` to verify).
 /// ORDER: spawn -> adopt -> stdout reader thread (`supervisor::read_stdout_within_budget` with
 /// `decode_budget()`) -> `supervisor::begin(Adapter::PeaZip, source, pid)` -> `supervisor::wait`
 /// with `engine_give_up()`/`LISTING_POLL` -> `supervisor::stop` -> `recv_timeout(OUTPUT_WAIT)`.
@@ -366,7 +369,9 @@ fn contents(backend: Backend, program: &Path, source: &Path) -> Option<(String, 
 
     // GOTCHA: adopted into the job object without a disk record: a listing lives a fraction of a
     // second, so recording it would write and strike a record inside the hover, while the job still
-    // answers for a process left behind (`src/app/engine_processes.rs::adopt`).
+    // answers for a process left behind (`src/app/engine_processes.rs::adopt`). `begin` below
+    // captures the child's image + start time so `supervisor::end_hung` can verify and end a listing
+    // that outruns the give-up bound without a record.
     crate::app::engine_processes::adopt(child.id());
 
     let output = child.stdout.take()?;

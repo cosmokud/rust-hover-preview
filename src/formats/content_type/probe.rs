@@ -256,8 +256,8 @@ pub fn answer(probe: &Probe, config: &AppConfig) -> Content {
 /// check -> `answered` with `facts.key()` and a `Probe::borrowed`.
 ///
 /// Caller: `src/shell/explorer_hook/probe_trace.rs::is_media_file_with_facts` (reached from
-/// `src/shell/explorer_hook/locations.rs::normalize_media_path`), which holds the `CONFIG`
-/// guard across this call. No entry re-read for the head; the borrowed probe keeps
+/// `src/shell/explorer_hook/locations.rs::normalize_media_path`), which passes an owned `CONFIG`
+/// snapshot with no guard held. No entry re-read for the head; the borrowed probe keeps
 /// `facts: None`, so a window read later (`window_of`) falls back to `head::full(path)`.
 pub fn of_with_facts(
     path: &Path,

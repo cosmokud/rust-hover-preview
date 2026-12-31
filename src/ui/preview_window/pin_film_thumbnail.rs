@@ -334,7 +334,7 @@ pub(super) fn stand_the_pending_source_since(since: Option<Instant>) {
 ///
 /// GOTCHA: mpv adds its own work-area origin to the geometry it is given (`options/m_option.c`'s
 /// `m_geometry_apply`, `video/out/win_state.c`), (0, 0) unless the taskbar is docked on the primary's
-/// left/top edge; at -32000 that offset is immaterial, so `the_primary_work_area` is not consulted.
+/// left/top edge; at -32000 that offset is immaterial, so the work area is not consulted.
 ///
 /// `at` (the film's target corner, passed by `video_playback`) is ignored: every caller gets the same
 /// parked origin. Kept in the signature so call sites still state where the film belongs.

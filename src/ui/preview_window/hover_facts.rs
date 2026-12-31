@@ -403,8 +403,8 @@ pub(super) fn current_hover_scales() -> HoverScales {
 /// box, wait state) used to read the directory entry and lock `CONFIG` again each time —
 /// around twenty `fs::metadata` calls per hover on the preview message-pump thread (a pin's
 /// caption dispatches there too). `Probe` carries the single entry/front read, `route` the one
-/// routing answer, and the fields beside them the list/gate/scale answers read under the same
-/// `CONFIG` lock. Pinned by
+/// routing answer, and the fields beside them the list/gate/scale answers, all read from the
+/// same `CONFIG` snapshot (`AppConfig::clone` under one short lock). Pinned by
 /// `src/ui/preview_window/tests/hover.rs::a_hover_reads_the_files_entry_once`.
 ///
 /// Callers without a `HoverFacts` call `HoverFacts::read(path)` (dimensions, media types, pin
@@ -412,17 +412,18 @@ pub(super) fn current_hover_scales() -> HoverScales {
 /// `fs::metadata` per call; head bytes and content answer hit caches keyed by file version after
 /// the first read (`src/formats/head.rs::HEADS`, `src/formats/content_type/probe.rs::ANSWERS`).
 ///
-/// GOTCHA: `read` holds `CONFIG` across `src/formats/routing.rs::resolve`, which can `File::open` `.ts`/`.mts`
-/// through `claim_video` -> `src/formats/video_formats.rs::matches_any_video_list`, despite
-/// `src/formats/routing.rs::resolve`'s INVARIANT against it; and `src/formats/native_formats.rs::job_for` runs
-/// under a second `CONFIG` guard and may open a picture head, archive probe or `.ai` header.
+/// GOTCHA: `read` snapshots `CONFIG` and drops the guard before any routing or file I/O, because
+/// `src/formats/routing.rs::resolve` can `File::open` `.ts`/`.mts` through `claim_video` ->
+/// `src/formats/video_formats.rs::matches_any_video_list` (forbidden under the lock) and
+/// `src/formats/native_formats.rs::job_for` may open a picture head, archive probe or `.ai`
+/// header.
 pub(super) struct HoverFacts {
     pub(super) probe: crate::formats::content_type::Probe,
     /// The file's full routing answer (`src/formats/routing.rs::resolve`): bytes `content`,
     /// list-claimed `named` kind, book `page`, `drawing` half, `drawn_by`. Predicates below read
     /// these fields instead of re-deriving per-kind answers.
     pub(super) route: crate::formats::routing::Route,
-    /// Name-list claims captured under the same `CONFIG` read (`!excluded && <list>.claims`):
+    /// Name-list claims captured from the same `CONFIG` snapshot (`!excluded && <list>.claims`):
     /// `audio_named` (`AUDIO`), `archive_named` (`ARCHIVE`), `peazip_named` (`PEAZIP`), used by
     /// `is_audio`, `is_painted_page` and `engine_archive` in their `Content::Unknown` arms.
     /// Video/ffmpeg lists are not cached here: `.ts`/`.mts` need the bytes probe and `route.named`
@@ -430,7 +431,7 @@ pub(super) struct HoverFacts {
     pub(super) audio_named: bool,
     pub(super) archive_named: bool,
     pub(super) peazip_named: bool,
-    /// Tray gates (`PreviewType::enabled_in`) captured under the same `CONFIG` read, checked in
+    /// Tray gates (`PreviewType::enabled_in`) captured from the same `CONFIG` snapshot, checked in
     /// `is_video`, `is_a_model`, `is_audio`, and `is_text`'s `Unknown` arm. The hook admission
     /// gate asks the same switches
     /// (`src/shell/explorer_hook/probe_trace.rs::is_media_file_with_facts`).
@@ -438,10 +439,10 @@ pub(super) struct HoverFacts {
     pub(super) model_enabled: bool,
     pub(super) audio_enabled: bool,
     pub(super) text_enabled: bool,
-    /// Native reader from `native_formats::job_for(path, route.named, …)`: `job_for` requires
-    /// the caller to hold `CONFIG` (`HoverFacts::read` re-locks for the call) and may still
-    /// `File::open` (picture head, archive probe, `.ai` header). `None` when `route.named` is
-    /// `None`, the kind has no native job, or `CONFIG` was poisoned.
+    /// Native reader from `native_formats::job_for(path, route.named, &config, …)`:
+    /// `HoverFacts::read` calls it with the owned `CONFIG` snapshot and no lock held; it may
+    /// still `File::open` (picture head, archive probe, `.ai` header). `None` when `route.named`
+    /// is `None`, the kind has no native job, or `CONFIG` was poisoned.
     pub(super) native_job: Option<native_formats::NativeJob>,
     pub(super) scales: HoverScales,
     pub(super) follow_cursor: bool,
@@ -465,16 +466,25 @@ pub(super) fn content_names_another_kind(path: &Path, kind: PreviewType) -> bool
 impl HoverFacts {
     /// Read everything one hover of one file needs.
     ///
-    /// ORDER: `Probe::read` (entry + head bytes, no lock); then `CONFIG` lock; `src/formats/routing.rs::resolve`
-    /// plus list/gate/scale reads under it; drop that guard; then re-lock `CONFIG` around
-    /// `src/formats/native_formats.rs::job_for` (which requires the guard held).
-    /// GOTCHA: `src/formats/routing.rs::resolve` under the guard can `File::open` `.ts`/`.mts` (`claim_video` ->
-    /// `src/formats/video_formats.rs::matches_any_video_list`), which `src/formats/routing.rs::resolve`
-    /// documents as forbidden under `CONFIG`; the lock is still held there in this code.
+    /// ORDER: `Probe::read` (entry + head bytes, no lock); then one short `CONFIG` lock clones
+    /// the `AppConfig` snapshot and the guard drops at the end of that statement;
+    /// `src/formats/routing.rs::resolve`, the list-claim/gate/scale reads and
+    /// `src/formats/native_formats.rs::job_for` all run against that owned snapshot with no lock
+    /// held.
+    /// GOTCHA: `src/formats/routing.rs::resolve` can `File::open` `.ts`/`.mts` (`claim_video` ->
+    /// `src/formats/video_formats.rs::matches_any_video_list`) and `job_for` can open a picture
+    /// head, archive probe or `.ai` header, so neither may run under the global `CONFIG` mutex.
     pub(super) fn read(path: &Path) -> Self {
         let probe = crate::formats::content_type::Probe::read(path);
 
-        let Ok(config) = CONFIG.lock() else {
+        // Snapshot `CONFIG` under one short lock and release the guard at the end of this
+        // statement, before any routing or file I/O: `routing::resolve` opens `.ts`/`.mts`
+        // (`claim_video` -> `matches_any_video_list`) and `native_formats::job_for` may open a
+        // picture head, archive probe or `.ai` header, and the global `CONFIG` mutex must never
+        // be held across file I/O (`src/formats/routing.rs::resolve` INVARIANT).
+        let snapshot = CONFIG.lock().map(|config| config.clone()).ok();
+
+        let Some(config) = snapshot else {
             // Poisoned `CONFIG`: all list answers and gates false, defaults for the scales and
             // chrome, `native_job` `None`; `route` still resolves against `AppConfig::default()`.
             // NOTE: `PreviewType::enabled` falls back to `true` on a poisoned lock; the gates
@@ -534,20 +544,15 @@ impl HoverFacts {
         let hover_chrome_transparency = crate::config::config::sanitize_hover_chrome_transparency(
             config.hover_chrome_transparency,
         );
-        drop(config);
 
-        // ORDER: after the first guard drops, a fresh `CONFIG` guard wraps `job_for`
-        // (`src/formats/native_formats.rs::job_for` requires callers to hold `CONFIG`). It may
-        // still `File::open` (picture head, archive probe, `.ai` offset). `probe.facts()` is the
-        // entry already read, so no second `fs::metadata`. A poisoned lock or unclaimed name
-        // leaves `native_job` `None`, which `book_job` answers as `NativeJob::Pdf`
+        // ORDER: `job_for` runs against the owned snapshot with no `CONFIG` guard held (it may
+        // still `File::open`: picture head, archive probe, `.ai` offset). `probe.facts()` is the
+        // entry already read, so no second `fs::metadata`. A poisoned lock (handled above) or
+        // unclaimed name leaves `native_job` `None`, which `book_job` answers as `NativeJob::Pdf`
         // (`src/formats/native_formats.rs::page_job`).
-        let native_job = route.named.and_then(|kind| {
-            CONFIG
-                .lock()
-                .ok()
-                .and_then(|config| native_formats::job_for(path, kind, &config, probe.facts()))
-        });
+        let native_job = route
+            .named
+            .and_then(|kind| native_formats::job_for(path, kind, &config, probe.facts()));
 
         Self {
             probe,

@@ -167,7 +167,9 @@ fn create_job() -> Option<usize> {
 /// and gain `ffmpeg` in `src/ui/preview_window/audio_engine.rs`; `magick` conversion in
 /// `src/engines/imagemagick_render.rs`; listing in `src/engines/peazip_render.rs`; bubble stream in
 /// `src/ui/preview_window/bubble_stream.rs`). Recording one would be a record written and struck
-/// off inside the same hover.
+/// off inside the same hover. An adopt-only engine child that hangs is still ended:
+/// `src/engines/supervisor.rs::begin` captures its executable file name and start time, and
+/// `end_hung` re-verifies them with `terminate_verified` (never a bare pid kill).
 pub fn adopt(pid: u32) -> bool {
     let Some(job) = job() else {
         return false;
@@ -318,6 +320,9 @@ pub fn forget(pid: u32) {
 /// is already absent. Calls `terminate_verified` then `is_running_match`; `forget`s when gone;
 /// returns `requested || gone`. `false` means a process still holds the pid and no kill was
 /// requested/succeeded: its record stays for the caller's retry or `end_recorded`.
+/// GOTCHA: adopt-only engine children (`imagemagick_render`, `peazip_render`) have no record, so
+/// this is a no-op for them; `src/engines/supervisor.rs::end_hung` ends those with
+/// `terminate_verified` using the identity `begin` captured instead of going through here.
 pub fn terminate_owned(pid: u32) -> bool {
     let Some((image, created)) = record_of(pid) else {
         return true;

@@ -2,6 +2,9 @@
 //!
 //! Consolidates film host HWND creation/destruction, DWM thumbnail registration/update/teardown,
 //! resize, display/DPI move and chrome ownership sync behind one testable seam.
+//! GOTCHA: `Win32FilmSurface` is unused scaffolding (`#[allow(dead_code)]`); production drives
+//! `pin_film_host` directly. `FilmHostSession` is exercised headless by tests through
+//! `RecordedFilmSurface` only (`src/ui/preview_window/pin_window/tests.rs`).
 //! INVARIANT: `HostGuard`/`ThumbnailGuard` guarantee 1:1 create/destroy and register/unregister
 //! parity across normal teardown, source swap and error/early-return paths.
 
@@ -20,6 +23,9 @@ use super::{pin_film_host, ScreenRegion};
 
 /// Platform seam for film host HWNDs and their DWM thumbnail registrations.
 /// UNIT: handles are `isize`; `0` = invalid/none, so headless tests run without Win32 windows.
+/// GOTCHA: `Win32FilmSurface` is unused scaffolding; its doc lists which trait parameters
+/// (`always_on_top`, `dpi`, `host`) have no Win32 counterpart. `RecordedFilmSurface` (tests)
+/// records them all.
 pub(super) trait FilmSurface {
     fn create_host(&self, always_on_top: bool) -> Option<isize>;
     fn destroy_host(&self, host: isize) -> bool;
@@ -424,10 +430,23 @@ impl FilmHostSession {
 
 /// Real Win32/DWM adapter for [`FilmSurface`].
 ///
-/// GOTCHA: `create_host` ignores `always_on_top` (`pin_film_host::create_raw_host` always sets
-/// `WS_EX_APPWINDOW`); `sync_chrome` ignores `host` and drives the process-global film host via
-/// `pin_film_host::sync_chrome_ownership` / `pin_film_host::set_the_pin_film_host_visible`;
-/// `move_display` ignores `dpi` and just calls `resize_host`.
+/// GOTCHA (test scaffolding, not a production road): `Win32FilmSurface` has no production caller
+/// (`#[allow(dead_code)]`; `FilmHostSession` is driven headless only by `RecordedFilmSurface` in
+/// tests) — production calls `pin_film_host` directly. The trait's advisory parameters therefore
+/// do not all map to Win32 calls:
+/// - `create_host(always_on_top)`: ignored. `pin_film_host::create_raw_host` always sets
+///   `WS_EX_APPWINDOW` (the host carries the pair's taskbar button regardless of Always On Top)
+///   and creates a hidden ordinary window; topmost band placement happens on show through
+///   `place_the_pin_in_the_band`/`own_the_pin_window`, not at creation, so `always_on_top` has no
+///   creation-time counterpart.
+/// - `sync_chrome(host, owned, visible)`: `host` ignored. Production owns one process-global film
+///   host (`pin_film_host::film_host()`); `sync_chrome_ownership` /
+///   `set_the_pin_film_host_visible` act on that one host and cannot target another HWND.
+/// - `move_display(host, region, dpi)`: `dpi` ignored. `region` is physical screen px, so
+///   `resize_host` (`SetWindowPos`) puts the host on the target display; the per-monitor DPI change
+///   arrives as `WM_DPICHANGED` on the host's window procedure (`pin_film_host::answer_a_host`
+///   applies the suggested rect and re-syncs the pin), and the `dpi` value is recorded only in
+///   `FilmHostSession::dpi` for the seam's state.
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(super) struct Win32FilmSurface;

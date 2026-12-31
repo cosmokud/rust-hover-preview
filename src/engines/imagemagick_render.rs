@@ -588,7 +588,9 @@ fn convert(program: &Path, source: &Path, room: (u32, u32)) -> Option<Vec<u8>> {
 
     // Put the child in the app's kill-on-close job object
     // (`src/app/engine_processes.rs::adopt`) so exiting or crashing the app ends it; not
-    // recorded on disk because it is short-lived.
+    // recorded on disk because it is short-lived. A run that outruns the give-up bound is ended
+    // by `supervisor::end_hung` via `terminate_verified` with the image + start time
+    // `supervisor::begin` captured below (no record exists for `terminate_owned` to verify).
     crate::app::engine_processes::adopt(child.id());
 
     // Read stdout on its own thread while the child runs: prevents pipe-buffer deadlock.

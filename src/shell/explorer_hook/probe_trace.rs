@@ -480,11 +480,13 @@ pub(super) fn is_media_file(path: &Path) -> bool {
 ///    starts); `Content::Unknown` -> fall through to the name;
 /// 5. `formats::routing::kind_of(path, &config).is_some_and(|kind| kind.enabled_in(&config))`.
 ///
-/// CONTRACT (locking): one `CONFIG` guard is held across steps 2-5 (a poisoned lock -> `false`);
-/// `is_custom_preview`, `of_with_facts` and `kind_of` take `&config` and never lock `CONFIG` (a
-/// non-reentrant `Mutex`; a second lock on this thread would deadlock). `of_with_facts` reuses
-/// `facts`; `kind_of` passes `entry: None` and so re-reads `Facts` (`kind_of_with_facts` is the
-/// no-re-read form).
+/// CONTRACT (locking): `CONFIG` is cloned into an owned snapshot under one short lock and the
+/// guard is dropped before steps 2-5 run (a poisoned lock -> `false`). `is_custom_preview`,
+/// `of_with_facts` and `kind_of` take `&config` and never lock `CONFIG`; running them against
+/// the snapshot keeps the global `CONFIG` mutex off `of_with_facts`'s head-window reads and
+/// `kind_of`'s `.ts`/`.mts` `File::open` probe (`src/formats/routing.rs::kind_of` INVARIANT).
+/// `of_with_facts` reuses `facts`; `kind_of` passes `entry: None` and so re-reads `Facts`
+/// (`kind_of_with_facts` is the no-re-read form).
 ///
 /// XREF: the kinds' switches are the tray `Preview Types` rows (`src/config/config/setting_types.rs::PreviewType::enabled_in`);
 /// content override in `src/formats/content_type.rs`.
@@ -493,7 +495,11 @@ pub(super) fn is_media_file_with_facts(path: &Path, facts: &crate::formats::head
         return false;
     }
 
-    let Ok(config) = CONFIG.lock() else {
+    // Snapshot `CONFIG` under one short lock and drop the guard at the end of this statement:
+    // steps 2-5 can read the head window (`of_with_facts` -> `window_of`) and `File::open` a
+    // `.ts`/`.mts` (`kind_of` -> `video_formats::matches_any_video_list`), and the global
+    // `CONFIG` mutex must never be held across file I/O. A poisoned lock rejects every file.
+    let Some(config) = CONFIG.lock().ok().map(|config| config.clone()) else {
         return false;
     };
 

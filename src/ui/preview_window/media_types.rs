@@ -26,9 +26,10 @@ pub(super) const MIN_ANIMATION_FRAME_DELAY_MS: u32 = 16;
 /// Frames the streaming startup fill decodes before the preview opens.
 ///
 /// Two: the first frame is what the preview opens on, and a larger startup buffer delays first
-/// paint. Two is also the minimum keeping the `reached_end` EOF branch unreachable
-/// (`animated.rs`, `keep_animation_place`). Handover only decides when the preview opens, not how
-/// much plays: the decoder keeps filling the queue ahead of playback.
+/// paint. `animated.rs` pins this value with a compile-time assert because the three streaming
+/// startup fills assume EOF leaves at most one frame (see their `reached_end` handling); raise it
+/// there first. Handover only decides when the preview opens, not how much plays: the decoder
+/// keeps filling the queue ahead of playback.
 pub(super) const ANIMATION_STARTUP_FRAMES: usize = 2;
 /// UNIT: ms. Cap on the streaming spinner overlay: shown only while streaming, at most one frame
 /// held, and within this elapsed time since `loading_start`

@@ -1,5 +1,6 @@
 //! Engine session API (play/stop/pause/seek/resize/volume/ended) and the file-level probes
-//! (`header`, `can_play`/`plays`, `dimensions`) that decide whether a session starts.
+//! (`header`, `can_play`/`plays`) that decide whether a session starts; `dimensions` is a
+//! test-only `header` wrapper reporting the displayed shape.
 //! XREF: parent module doc `src/readers/video_player.rs` for engine/decoding rationale.
 
 use super::frame_copy::{open_stream, presentation_duration, surface, unpack_pair};
@@ -160,15 +161,15 @@ thread_local! {
 /// Displayed size of `path` (`displayed_shape` of the raw frame and its pixel aspect); `None`
 /// if the media stack cannot open the file (no video media type, zero frame size, MF down).
 ///
-/// Test/perf-only: `src/readers/video_player.rs` re-exports it under `#[cfg(test)]` only and
-/// non-test builds mark it `allow(dead_code)`. Production geometry goes through `header` in
+/// Test-only: compiled under `#[cfg(test)]` only (the `src/readers/video_player.rs` re-export is
+/// `#[cfg(test)]` too). Production geometry goes through `header` in
 /// `src/ui/preview_window/video_probe.rs::probe_video_geometry` (and
 /// `src/ui/preview_window/custom_preview.rs::base_size`). Only caller: `tests::video_take_cost`
 /// (a bare size for a perf run of the frame pipeline).
 ///
 /// `header` opens a source reader, reads the first video stream's native media type and drops
 /// it: a header parse, no player or decoder chain.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let header = header(path)?;
 

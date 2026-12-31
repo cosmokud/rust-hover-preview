@@ -20,6 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, WS_MINIMIZEBOX};
 
 /// Window class name for the bubble: registered once in `event_loop.rs` (`bubble_class`, wndproc
 /// `pin_bubble_proc`, no `CS_DBLCLKS`) and passed to `CreateWindowExW` in `pin_bubble_window`.
+/// GOTCHA: the class carries no `CS_DBLCLKS`, so Windows never posts `WM_LBUTTONDBLCLK`: a double
+/// press arrives as two `WM_LBUTTONDOWN`/`WM_LBUTTONUP` pairs and restores through
+/// `bubble_click_restores` on the second release (`pin_bubble_proc` has no `WM_LBUTTONDBLCLK` arm).
 pub(super) const PIN_BUBBLE_CLASS: PCWSTR = w!("RustHoverPreviewPinBubble");
 
 /// The bubble window handle (`crate::app::seam::PIN_BUBBLE_HWND`), `0` before the run's first
@@ -2113,7 +2116,7 @@ pub(super) unsafe fn pin_bubble_window() -> Option<HWND> {
         let hwnd = HWND(existing as *mut _);
         // `DragAcceptFiles` is idempotent: arm drops on the reuse path too, so a window created
         // before the first arming is not a window the Shell refuses drops at
-        // (`pin_drop::take_files_dropped_on`).
+        // (`pin_drop::take_files_dropped_on`; `pin_bubble_proc` answers `WM_DROPFILES`).
         super::pin_drop::take_files_dropped_on(hwnd);
         return Some(hwnd);
     }
@@ -2136,12 +2139,11 @@ pub(super) unsafe fn pin_bubble_window() -> Option<HWND> {
     .ok()?;
 
     PIN_BUBBLE_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    // GOTCHA: the bubble asks for drops (`DragAcceptFiles`; idempotent, runs on create and reuse
-    // paths, and without it the Shell refuses drops with no cursor change and no `WM_DROPFILES`),
-    // but `pin_bubble_proc` has no `WM_DROPFILES` arm and `src/ui/preview_window/window_proc.rs`
-    // serves only `PREVIEW_CLASS`/`REAL_PIN_CLASS` while pinned: a drop on the collapsed bubble is
-    // armed only, the handler is missing (code gap; `DroppedOn::put_away` in `pin_drop.rs` expects
-    // one).
+    // The bubble asks for drops (`DragAcceptFiles`; idempotent, runs on create and reuse paths,
+    // and without it the Shell refuses drops with no cursor change and no `WM_DROPFILES`).
+    // `pin_bubble_proc` answers `WM_DROPFILES` itself: the shared proc serves
+    // `PREVIEW_CLASS`/`REAL_PIN_CLASS`, which are hidden while the pin is collapsed and the bubble
+    // is what sits under the pointer (`pin_drop.rs` module contract).
     super::pin_drop::take_files_dropped_on(hwnd);
     Some(hwnd)
 }
@@ -2520,7 +2522,9 @@ pub(super) fn bubble_thumbnail(media: &MediaData, side: u32) -> Option<Vec<u8>> 
 /// Bubble window procedure. Left click on an unfocused bubble only focuses it; an unmoved left click
 /// on an already-focused bubble restores the pin (`bubble_click_restores`). Drag carries the bubble
 /// (`carry_bubble_drag`); Space runs `bubble_space_command`; right click opens `open_bubble_menu`;
-/// Escape closes an open menu; WM_PAINT repaints; `WM_CHAR` is swallowed.
+/// Escape closes an open menu; a file dropped on the bubble goes through `pin_drop::take_drop` into
+/// `pin_drop::PIN_DROP` (`put_away = pin_is_collapsed()`, true for the bubble) and wakes the preview
+/// loop; WM_PAINT repaints; `WM_CHAR` is swallowed.
 pub(super) unsafe extern "system" fn pin_bubble_proc(
     hwnd: HWND,
     msg: u32,
@@ -2612,6 +2616,28 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
             }
             LRESULT(0)
         }
+        WM_DROPFILES => {
+            // Drop on the collapsed bubble: the pin's own window is hidden while collapsed, so the
+            // bubble is what the Shell drops on (`pin_bubble_window` armed `DragAcceptFiles`). Same
+            // road as `window_proc.rs` `WM_DROPFILES`: `pin_drop::take_drop` consumes the `HDROP`
+            // (calls `DragFinish` on every road) and keeps only a showable path; the drop is stored
+            // in `pin_drop::PIN_DROP` with the collapsed state and the loop is woken. Its next
+            // tick restores the pin (`restore_pin(..., PinRestore::Update)` when `put_away`) and
+            // installs the file by the ordinary pick road
+            // (`src/ui/preview_window/event_loop.rs::run_preview_window`). Nothing reaches
+            // `DefWindowProcW` (the `HDROP` is already released).
+            let path = super::pin_drop::take_drop(HDROP(wparam.0 as _));
+            if let Some(path) = path {
+                if let Ok(mut slot) = super::pin_drop::PIN_DROP.lock() {
+                    *slot = Some(super::pin_drop::DroppedOn {
+                        path,
+                        put_away: pin_is_collapsed(),
+                    });
+                }
+                crate::app::seam::wake_preview_loop();
+            }
+            LRESULT(0)
+        }
         windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
             // Capture loss ends the drag where it stands: no capture = not carried
             // (`carry_bubble_drag` exits on `GetCapture() != hwnd` or `!bubble_is_being_dragged()`).
@@ -2624,13 +2650,6 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
             // Right click opens the bubble's themed menu (`open_bubble_menu`); row presses become
             // `PinCommand`s answered by the loop (`bubble_menu_press` -> `shared_menu_row_press`).
             open_bubble_menu(hwnd);
-            LRESULT(0)
-        }
-        windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK => {
-            // GOTCHA: bubble_class (`src/ui/preview_window/event_loop.rs`) is registered without `CS_DBLCLKS`, so Windows
-            // never posts `WM_LBUTTONDBLCLK`; a double press arrives as the second
-            // WM_LBUTTONDOWN/UP and restores via `bubble_click_restores`. Unreachable in production.
-            ask_pin(PinCommand::Restore);
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {

@@ -513,6 +513,15 @@ struct Page {
     padding: i32,
 }
 
+/// Entries the page's note counts as hidden: everything the tree holds (`total_entries`, uncapped
+/// — includes rows `Tree::rows` dropped past `MAX_ROWS`) minus the `covers` of the first `shown`
+/// rows. An unshown row's entries are counted once here (its `covers`), never again as an extra
+/// row count.
+fn hidden_entries(rows: &[TreeRow], shown: usize, total_entries: usize) -> usize {
+    let covered: usize = rows.iter().take(shown).map(|row| row.covers).sum();
+    total_entries.saturating_sub(covered)
+}
+
 fn build_page(
     listing: &Listing,
     name: &str,
@@ -615,12 +624,11 @@ fn build_page(
         fits
     };
 
-    // GOTCHA: `hidden` = uncovered row `covers` + unshown row count, so unshown rows are counted
-    // twice; rows dropped by `MAX_ROWS` are absent from `rows` and never counted.
+    // `total_entries` is every entry the tree holds (`files + folders`, uncapped: rows dropped
+    // past `MAX_ROWS` are included); `hidden` is what the first `shown` rows do not cover. Unshown
+    // rows count once through their own `covers` in this subtraction, never again as a row count.
     let shown = rows.len().min(capacity);
-    let total: usize = rows.iter().map(|row| row.covers).sum();
-    let covered: usize = rows.iter().take(shown).map(|row| row.covers).sum();
-    let hidden = total.saturating_sub(covered) + rows.len().saturating_sub(shown);
+    let hidden = hidden_entries(&rows, shown, files + folders);
 
     let content_right = width as i32 - padding;
     let name_room = content_right - size_column - gap;
@@ -1095,3 +1103,114 @@ fn face_installed(dc: HDC, face: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Unit tests for `hidden_entries` (the archive page's "… and N more items" count), inline here
+/// because this file owns the formula; rendering tests stay in `src/text/archive_preview/tests.rs`.
+#[cfg(test)]
+mod hidden_tests {
+    use super::*;
+    use crate::readers::archive_listing::ArchiveEntry;
+
+    /// One plain file entry per name; a list of these builds a tree whose rows all have
+    /// `covers == 1`.
+    fn files(names: &[&str]) -> Vec<ArchiveEntry> {
+        names
+            .iter()
+            .map(|name| ArchiveEntry {
+                name: (*name).to_string(),
+                size: 10,
+                packed: None,
+                is_dir: false,
+                encrypted: false,
+            })
+            .collect()
+    }
+
+    /// `hidden` counts unshown entries once: a shown row covers its own `covers` (a collapsed
+    /// folder chain covers more than one entry) and every entry left outside the shown rows is
+    /// counted by `total - covered`, not once more as an unshown row.
+    #[test]
+    fn hidden_counts_each_unshown_entry_once() {
+        let rows = vec![
+            TreeRow {
+                depth: 0,
+                name: "a/b".to_string(),
+                is_dir: true,
+                size: 0,
+                encrypted: false,
+                covers: 2,
+            },
+            TreeRow {
+                depth: 0,
+                name: "one.txt".to_string(),
+                is_dir: false,
+                size: 1,
+                encrypted: false,
+                covers: 1,
+            },
+            TreeRow {
+                depth: 0,
+                name: "two.txt".to_string(),
+                is_dir: false,
+                size: 1,
+                encrypted: false,
+                covers: 1,
+            },
+        ];
+
+        assert_eq!(
+            hidden_entries(&rows, 1, 4),
+            2,
+            "the two unshown entries count once each, not once as entries and again as rows"
+        );
+        assert_eq!(
+            hidden_entries(&rows, 3, 4),
+            0,
+            "every row shown hides nothing"
+        );
+        assert_eq!(
+            hidden_entries(&rows, 0, 4),
+            4,
+            "no row shown hides every entry"
+        );
+    }
+
+    /// `total_entries` is the uncapped tree count (`files + folders`): a 150-entry listing whose
+    /// hover rows stop at `MAX_ROWS` (100) still reports the entries past the cap as hidden.
+    #[test]
+    fn hidden_counts_entries_dropped_past_the_row_cap() {
+        let names: Vec<String> = (0..150)
+            .map(|index| format!("entry{index:03}.txt"))
+            .collect();
+        let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
+        let tree = Tree::build(&files(&borrowed));
+        let (files_count, folders_count) = tree.counts();
+        let total_entries = files_count + folders_count;
+        let rows = tree.rows();
+
+        assert_eq!(
+            total_entries, 150,
+            "the tree holds every entry, capped rows or not"
+        );
+        assert_eq!(
+            tree.every_row().len(),
+            150,
+            "every_row holds all 150 entries"
+        );
+        assert_eq!(
+            rows.len(),
+            MAX_ROWS,
+            "the hover card still caps its rows at MAX_ROWS"
+        );
+        assert_eq!(
+            hidden_entries(&rows, rows.len(), total_entries),
+            150 - MAX_ROWS,
+            "entries dropped past MAX_ROWS are hidden, not zero"
+        );
+        assert_eq!(
+            hidden_entries(&rows, 10, total_entries),
+            140,
+            "ten shown rows leave 140 entries hidden"
+        );
+    }
+}

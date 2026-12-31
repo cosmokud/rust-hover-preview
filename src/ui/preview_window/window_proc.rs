@@ -375,8 +375,8 @@ pub(super) unsafe extern "system" fn window_proc(
         WM_DROPFILES => {
             // Only a standing pin accepts a drop: this procedure serves the hover preview window and
             // the real pin window (`src/ui/preview_window/pin_real_window.rs::REAL_PIN_CLASS`), not
-            // the bubble (which has its own `pin_bubble_proc`), and with no pin there is nothing to
-            // show a file.
+            // the collapsed bubble (its `pin_bubble_proc` has its own `WM_DROPFILES` arm), and with
+            // no pin there is nothing to show a file.
             //
             // `pin_drop::take_drop` consumes the `HDROP` and calls `DragFinish` (the list belongs to
             // this thread); only the path is stored in `pin_drop::PIN_DROP` with the current
@@ -865,8 +865,9 @@ pub(super) unsafe extern "system" fn window_proc(
             // Right-click on a pin: the window's own card menu at the asked point (card rows:
             // `pin_menu::pinned_menu_paint` gives a sound card `menu_rows`, other kinds page-own
             // rows plus `bubble_menu_chrome_rows`). The press does not dismiss the preview. Not
-            // pinned (hover): falls to `DefWindowProcW`; a hover text preview's own menu opens on
-            // `WM_RBUTTONUP`.
+            // pinned (hover): falls to `DefWindowProcW`; a hover has no right-click menu (a hover
+            // text preview is look-only: no `text_state`, so `TEXT_PREVIEW_HOLDING` is false there;
+            // see `WM_RBUTTONUP`).
             //
             // With `Pin Mode -> QoL -> Plain Right Click Navigates` on
             // (`config.pin_ctrl_right_click_menu`, default off) a plain right-click navigates Body
@@ -965,9 +966,18 @@ pub(super) unsafe extern "system" fn window_proc(
                 }
             }
             let (x, y) = message_point(lparam);
-            // Right release for a hover text preview: its own `Select All` / `Copy` menu opens here
-            // (not on the press). A pinned page's menu (`pin_menu::pin_right_click_page` `Text` page)
-            // already opened on `WM_RBUTTONDOWN`.
+            // GOTCHA: dead hover-menu road, kept only so `text_selection::show_text_preview_menu`
+            // (and its `ID_TEXT_PREVIEW_*` ids) stays referenced and `clippy -- -D warnings` stays
+            // green. `TEXT_PREVIEW_HOLDING` is published from `CURRENT_MEDIA.text_state`
+            // (`pointer.rs::publish_pointer_hold`); `text_state` is built only when
+            // `options.full_mode` (`load.rs::painted_text_media`) and `current_text_options` sets
+            // `full_mode = pinned()` (`media_data.rs`), so holding is only ever true while
+            // `pinned()`: a pinned text page opens its own menu (`pin_menu::pin_right_click_page`
+            // `Text` page) on `WM_RBUTTONDOWN`, and hover shows are suppressed while a pin stands
+            // (`requests.rs::show_preview`). A hover text preview is look-only (no selection, no
+            // menu), so `TEXT_PREVIEW_HOLDING && !pinned()` is unreachable in steady state;
+            // removing this branch needs `show_text_preview_menu` plus the two `ID_TEXT_PREVIEW_*`
+            // constants deleted from `text_selection.rs` in the same change.
             if TEXT_PREVIEW_HOLDING.load(Ordering::Acquire) && !pinned() {
                 show_text_preview_menu(hwnd, x, y);
             }

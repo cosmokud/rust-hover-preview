@@ -111,14 +111,14 @@ pub fn is_pdf_file(path: &Path) -> bool {
 }
 
 /// `is_pdf_file` with the caller's already-held `ebook_extensions` list (the form the hook asks
-/// in: `src/shell/explorer_hook/probe_trace.rs::is_media_file_with_facts` holds `CONFIG` and
-/// routes through `src/formats/routing.rs::page_of`, which calls `is_pdf_file_in_of` or this).
+/// in: `src/shell/explorer_hook/probe_trace.rs::is_media_file_with_facts` passes an owned `CONFIG`
+/// snapshot to `src/formats/routing.rs::page_of`, which calls `is_pdf_file_in_of` or this).
 ///
-/// GOTCHA: must not re-lock `CONFIG`: the hook thread already holds it, and re-locking a
-/// non-reentrant `Mutex` on the same thread deadlocks it — stalling the Explorer watcher and
-/// every other thread queued behind it. The cloud check is one `fs::metadata`
-/// (`src/shell/cloud_files.rs::needs_download`); callers holding `Facts` call
-/// `is_pdf_file_in_of` with `Facts::needs_download` instead.
+/// GOTCHA: must not re-lock `CONFIG`: callers hold it or derive from a snapshot (`is_pdf_file`
+/// above calls this with the guard held), and re-locking a non-reentrant `Mutex` on the same
+/// thread deadlocks it — stalling the Explorer watcher and every other thread queued behind it.
+/// The cloud check is one `fs::metadata` (`src/shell/cloud_files.rs::needs_download`); callers
+/// holding `Facts` call `is_pdf_file_in_of` with `Facts::needs_download` instead.
 pub fn is_pdf_file_in(path: &Path, extensions: &[String]) -> bool {
     is_pdf_file_in_of(path, extensions, cloud_files::needs_download(path))
 }

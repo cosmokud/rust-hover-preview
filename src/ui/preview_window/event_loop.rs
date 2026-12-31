@@ -1889,8 +1889,9 @@ pub fn run_preview_window() {
                             );
 
                             // Windows-engine sound played once (`PinPassEnd` != Wrap):
-                            // `pinned_native_audio_end` returns Some once `audio_ended()`. Walk ->
-                            // stop session (else end re-read every tick) + ask next file +
+                            // `pinned_native_audio_end` returns `Some(Walk)` / `Some(Held)` once
+                            // `audio_ended()`, never `Some(Wrap)` (Wrap maps to `None` there). Walk
+                            // -> stop session (else end re-read every tick) + ask next file +
                             // `PinWait` (same as caption Next). Held (Pause) -> stop,
                             // `audio_paused` = `Some(0.0)`, dirty card: card stands at 0:00 and its
                             // play button restarts from there.
@@ -1905,10 +1906,11 @@ pub fn run_preview_window() {
                                     audio_paused = Some(0.0);
                                     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
                                 }
-                                // INVARIANT: `pinned_native_audio_end` maps Wrap to None;
-                                // Some(Wrap) unreachable; None = not ended, not pinned path, or
-                                // loop.
-                                Some(PinPassEnd::Wrap) | None => {}
+                                // INVARIANT: `pinned_native_audio_end` maps Wrap to None, so the
+                                // only other answer is None (not ended, not pinned path, or loop).
+                                // `_` keeps the match exhaustive because rustc cannot see that
+                                // `Some(Wrap)` is never produced.
+                                _ => {}
                             }
                         }
 

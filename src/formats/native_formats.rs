@@ -118,8 +118,9 @@ pub enum NativeJob {
 /// header on disk), `drawing_job` to `src/formats/routing.rs::drawing_of` (name only);
 /// `design_job` uses `src/readers/psd_image.rs::is_psd_file`.
 ///
-/// INVARIANT: callers such as `src/ui/preview_window/hover_facts.rs::HoverFacts::read` call
-/// this with the `CONFIG` lock held; pass `config` into callees and never lock `CONFIG` here.
+/// INVARIANT: never locks `CONFIG`: callers pass an `AppConfig` snapshot (e.g.
+/// `src/ui/preview_window/hover_facts.rs::HoverFacts::read` clones `CONFIG` under one short lock
+/// and drops the guard before calling); pass `config` into callees.
 ///
 /// `facts` is the hover's already-read directory entry (`src/formats/head.rs::Facts`): only
 /// `page_job` -> `src/formats/routing.rs::page_of` consumes it (`needs_download` for a cloud

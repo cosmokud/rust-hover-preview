@@ -22,8 +22,10 @@
 //! UNIT: seconds, default 60, clamp 1..=3600 in
 //! `src/config/config/defaults.rs::sanitize_engine_give_up_secs`), shared by every adapter. It is
 //! a hard stop, not a trim: `wait` ends descendants via `engine_processes::terminate_verified` then
-//! `Child::kill`; `end_hung` calls `engine_processes::terminate_owned` on the in-flight pid
-//! (recorded pids only). Requests are type-erased (`Box<dyn FnOnce()>`), so the adapter's request
+//! `Child::kill`; `end_hung` ends the in-flight pid — a recorded engine (`calibre_render`,
+//! `libreoffice_render`) through `engine_processes::terminate_owned`, an adopt-only engine child
+//! (`imagemagick_render`, `peazip_render`) through `terminate_verified` with the image + start
+//! time `begin` captured. Requests are type-erased (`Box<dyn FnOnce()>`), so the adapter's request
 //! shape stays in its closure and the supervisor never encodes payload shapes.
 
 use crate::app::engine_processes;
@@ -182,14 +184,24 @@ impl Worker {
 
 // ---------------------------------------------------------------- the run in flight
 
-/// One adapter's in-flight run: source path, child pid, start instant.
-/// CONTRACT: this table is only the query/identity handoff for `running_source` and `hung`;
-/// process records, identity re-verification (image + start time) and termination belong to
-/// `src/app/engine_processes.rs` (`terminate_owned`, `terminate_verified`), never a bare pid kill.
+/// One adapter's in-flight run: source path, child pid, identity captured at `begin`, start
+/// instant.
+/// CONTRACT: this table is only the query/identity handoff for `running_source`, `hung` and
+/// `end_hung`; process records, identity re-verification (image + start time) and termination
+/// belong to `src/app/engine_processes.rs` (`terminate_owned`, `terminate_verified`), never a bare
+/// pid kill.
+/// WHY `image`/`created`: `imagemagick_render` and `peazip_render` only `adopt` their children
+/// into the job object (no disk record), so `terminate_owned` has no record to re-verify for them;
+/// capturing the live child's executable file name and start time at `begin` gives `end_hung` the
+/// expected identity `terminate_verified` checks before killing.
 /// Keyed by `Adapter`: one entry per adapter, one table shared by all four.
 struct InFlight {
     source: PathBuf,
     pid: u32,
+    /// Executable file name of `pid` (`QueryFullProcessImageNameW`), `None` when unreadable.
+    image: Option<String>,
+    /// Start time of `pid` in FILETIME ticks (`process_created`), `None` when unreadable or 0.
+    created: Option<u64>,
     started: Instant,
 }
 
@@ -208,13 +220,22 @@ pub(crate) static IN_FLIGHT_TAKEN: Mutex<()> = Mutex::new(());
 
 /// Publish `adapter`'s in-flight run (`source`, `pid`, start `Instant`) for threads that detect a
 /// hung run (`hung`/`end_hung`) or dedupe a request (`running_source`) while the worker waits.
+/// ORDER: the child's identity (`image_path_of` -> file name, `process_created`) is read before
+/// the table lock is taken; it is captured once here, right after spawn, so `end_hung` verifies
+/// the process this run started and never a recycled pid.
 pub fn begin(adapter: Adapter, source: &Path, pid: u32) {
+    let image = engine_processes::image_path_of(pid)
+        .and_then(|path| Path::new(&path).file_name()?.to_str().map(str::to_string));
+    let created = engine_processes::process_created(pid).filter(|&created| created != 0);
+
     if let Ok(mut in_flight) = IN_FLIGHT.lock() {
         in_flight.insert(
             adapter,
             InFlight {
                 source: source.to_path_buf(),
                 pid,
+                image,
+                created,
                 started: Instant::now(),
             },
         );
@@ -240,31 +261,64 @@ pub fn running_source(adapter: Adapter) -> Option<PathBuf> {
         .map(|run| run.source.clone())
 }
 
+/// One in-flight run that has outrun `give_up`: its pid plus the identity `begin` captured.
+struct HungRun {
+    pid: u32,
+    image: Option<String>,
+    created: Option<u64>,
+}
+
+/// `adapter`'s in-flight run once its elapsed time has reached `give_up`, with the identity
+/// captured at `begin`.
+fn hung_run(adapter: Adapter, give_up: Duration) -> Option<HungRun> {
+    let in_flight = IN_FLIGHT.lock().ok()?;
+    let run = in_flight.get(&adapter)?;
+    if !outran(run.started, give_up) {
+        return None;
+    }
+
+    Some(HungRun {
+        pid: run.pid,
+        image: run.image.clone(),
+        created: run.created,
+    })
+}
+
 /// Pid of `adapter`'s in-flight run once its elapsed time has reached `give_up`, else `None`.
 /// WHY it returns the pid instead of ending: `src/engines/libreoffice_render.rs::end_hung_engine`
 /// must first release the kept engine (`let_go`, which ends the engine child behind the
 /// launcher) before ending the recorded launcher pid itself.
 pub fn hung(adapter: Adapter, give_up: Duration) -> Option<u32> {
-    let in_flight = IN_FLIGHT.lock().ok()?;
-    let run = in_flight.get(&adapter)?;
-
-    outran(run.started, give_up).then_some(run.pid)
+    hung_run(adapter, give_up).map(|run| run.pid)
 }
 
-/// End `adapter`'s in-flight run if it has outrun `give_up`, via
-/// `engine_processes::terminate_owned(pid)`.
-/// CONTRACT: `terminate_owned` acts only on a pid recorded by `engine_processes::record` and
-/// re-verifies image + start time; an unrecorded pid is a no-op. `imagemagick_render` and
-/// `peazip_render` only `adopt` their children (never `record`), so this path does not kill their
-/// runs; `calibre_render` and `libreoffice_render` record theirs.
-/// GOTCHA: does not clear the in-flight entry; when the pid was recorded and killed, the worker's
-/// `wait` sees the child exit and returns `Some(status)` (not its own timeout `None`), and the
-/// adapter then calls `stop`.
+/// End `adapter`'s in-flight run if it has outrun `give_up`.
+/// CONTRACT: a recorded engine (`calibre_render`, `libreoffice_render` — the adapters that call
+/// `engine_processes::record`) goes through `engine_processes::terminate_owned(pid)`, which
+/// re-verifies the recorded image + start time and forgets the record once gone. An adopt-only
+/// engine child (`imagemagick_render`, `peazip_render` — `adopt` without a record) has nothing for
+/// `terminate_owned` to verify, so it is ended by `engine_processes::terminate_verified(pid,
+/// image, Some(created))` using the identity `begin` captured; a missing image or start time is
+/// never killed by pid alone. `imagemagick_render`/`peazip_render` must still `begin` right after
+/// spawn or this path has no identity to check.
+/// GOTCHA: does not clear the in-flight entry; when the pid was killed, the worker's `wait` sees
+/// the child exit and returns `Some(status)` (not its own timeout `None`), and the adapter then
+/// calls `stop`.
 pub fn end_hung(adapter: Adapter, give_up: Duration) {
-    if let Some(pid) = hung(adapter, give_up) {
-        // `terminate_owned` re-verifies the recorded image + start time before killing (never kill
-        // by pid alone; see `src/app/engine_processes.rs::terminate_owned`).
-        engine_processes::terminate_owned(pid);
+    let Some(run) = hung_run(adapter, give_up) else {
+        return;
+    };
+
+    if engine_processes::recorded_created(run.pid).is_some() {
+        // `terminate_owned` re-verifies the recorded image + start time before killing (never
+        // kill by pid alone; see `src/app/engine_processes.rs::terminate_owned`).
+        engine_processes::terminate_owned(run.pid);
+        return;
+    }
+
+    // Adopt-only child: re-verify the image file name and start time captured at `begin`.
+    if let (Some(image), Some(created)) = (run.image.as_deref(), run.created) {
+        engine_processes::terminate_verified(run.pid, image, Some(created));
     }
 }
 
@@ -739,6 +793,52 @@ mod tests {
         );
 
         stop(Adapter::LibreOffice);
+        let _ = engine.wait();
+    }
+
+    /// `end_hung` end-to-end with an adopt-only `ping.exe` stand-in: `imagemagick_render` and
+    /// `peazip_render` call `adopt` but never `record`, so `terminate_owned` has no record for
+    /// them. `begin` captures the child's image + start time, and `end_hung` ends it through
+    /// `terminate_verified` with that identity once the run outruns the bound; a fresh run stays
+    /// alive. Holds `STAND_IN` and `IN_FLIGHT_TAKEN` (process-wide test locks).
+    #[test]
+    fn an_adopted_run_without_a_record_is_ended_once_it_has_outrun_its_give_up() {
+        let _stand_in = engine_processes::STAND_IN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _in_flight = IN_FLIGHT_TAKEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut engine = crate::app::engine_processes::hidden_command("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("a process to stand in for the engine");
+        let pid = engine.id();
+
+        // Stands in for the adopt-only children of `imagemagick_render`/`peazip_render`: in the
+        // job object, deliberately without a `record` for `terminate_owned` to re-verify.
+        engine_processes::adopt(pid);
+        assert!(
+            engine_processes::recorded_created(pid).is_none(),
+            "the stand-in has no record, as an adopt-only engine child has none"
+        );
+
+        begin(Adapter::ImageMagick, Path::new("shot.nef"), pid);
+        end_hung(Adapter::ImageMagick, Duration::from_secs(30));
+        assert!(
+            engine_processes::is_running(pid),
+            "a run that has just begun is a conversion being drawn, and is left to it"
+        );
+
+        end_hung(Adapter::ImageMagick, Duration::ZERO);
+        assert!(
+            !engine_processes::is_running(pid),
+            "an adopt-only child that has outrun its bound is ended by its captured identity"
+        );
+
+        stop(Adapter::ImageMagick);
         let _ = engine.wait();
     }
 

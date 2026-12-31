@@ -1,14 +1,14 @@
 //! Files dropped on a pinned window: read on the UI thread, one showable file per drop.
 //!
 //! CONTRACT: the real pin window (`src/ui/preview_window/pin_real_window.rs::real_pin_window_at`)
-//! calls `DragAcceptFiles` through `take_files_dropped_on`; the shared window procedure
-//! (`src/ui/preview_window/window_proc.rs`) serves `PREVIEW_CLASS`/`REAL_PIN_CLASS` and answers
-//! `WM_DROPFILES` only while `pinned()`.
-//! GOTCHA: the collapsed bubble also calls `take_files_dropped_on`
-//! (`src/ui/preview_window/pin_bubble.rs::pin_bubble_window`), but it uses `pin_bubble_proc`, which
-//! has no `WM_DROPFILES` arm: a drop on the bubble is armed only, the handler is missing (code gap;
-//! `DroppedOn::put_away` below expects one).
-//! ORDER: `src/ui/preview_window/window_proc.rs` calls `take_drop` on `WM_DROPFILES`: reads entry 0, calls
+//! and the collapsed bubble (`src/ui/preview_window/pin_bubble.rs::pin_bubble_window`) call
+//! `DragAcceptFiles` through `take_files_dropped_on`. Each window's procedure answers
+//! `WM_DROPFILES` itself: the shared window procedure (`src/ui/preview_window/window_proc.rs`)
+//! serves `PREVIEW_CLASS`/`REAL_PIN_CLASS` and answers only while `pinned()`; `pin_bubble_proc`
+//! serves `PIN_BUBBLE_CLASS` (the collapsed pin's window, shown while the pin's own window is
+//! hidden) and answers unconditionally, writing `put_away` from `pin_is_collapsed()` and waking the
+//! loop.
+//! ORDER: both procedures call `take_drop` on `WM_DROPFILES`: reads entry 0, calls
 //! `DragFinish` on every road, filters with `the_pin_can_show`, stores `DroppedOn` in
 //! `PIN_DROP`, wakes the preview loop (`crate::app::seam::wake_preview_loop`). The loop's tick
 //! drains `take_dropped_on` at the top of the pick arm into the same `pin_pick` slot a listing
@@ -36,7 +36,8 @@ use std::os::windows::ffi::OsStringExt;
 ///
 /// WHY a slot: the window procedure answers `WM_DROPFILES` and returns before the loop's next
 /// tick plans a pick; the `HDROP` is consumed at arrival and only the path crosses.
-/// XREF: written in `src/ui/preview_window/window_proc.rs` `WM_DROPFILES`; drained in
+/// XREF: written in `src/ui/preview_window/window_proc.rs` and
+/// `src/ui/preview_window/pin_bubble.rs` `WM_DROPFILES`; drained in
 /// `src/ui/preview_window/event_loop.rs` beside `pin_pick`.
 pub(super) static PIN_DROP: Lazy<Mutex<Option<DroppedOn>>> = Lazy::new(|| Mutex::new(None));
 
@@ -47,7 +48,8 @@ pub(super) static PIN_DROP: Lazy<Mutex<Option<DroppedOn>>> = Lazy::new(|| Mutex:
 /// `src/ui/preview_window/event_loop.rs`).
 pub(super) struct DroppedOn {
     pub(super) path: PathBuf,
-    /// True when the pin was collapsed (bubble) at drop time: the loop restores it with
+    /// True when the pin was collapsed (bubble) at drop time (`pin_is_collapsed()` at arrival in
+    /// either `WM_DROPFILES` proc): the loop restores it with
     /// `restore_pin(&Win32PinWindow, PinRestore::Update)` before installing the file
     /// (`src/ui/preview_window/event_loop.rs`; see
     /// `src/ui/preview_window/pin_bubble.rs::restore_pin`).
@@ -148,12 +150,12 @@ unsafe fn read_dropped_file(drop: HDROP) -> Option<PathBuf> {
 /// Tell the Shell this window accepts dropped files; idempotent.
 ///
 /// ORDER: called on both create and reuse paths for the real pin window
-/// (`src/ui/preview_window/pin_real_window.rs::real_pin_window_at`), so a reused window that
-/// predates the call is told again. The bubble also calls it
-/// (`src/ui/preview_window/pin_bubble.rs::pin_bubble_window`), but `pin_bubble_proc` has no
-/// `WM_DROPFILES` arm: drops on the bubble are armed only (code gap). A window that never calls
-/// `DragAcceptFiles` gets no drop: the Shell refuses it with no cursor change, no `WM_DROPFILES`,
-/// and the drop goes to the window behind.
+/// (`src/ui/preview_window/pin_real_window.rs::real_pin_window_at`) and the collapsed bubble
+/// (`src/ui/preview_window/pin_bubble.rs::pin_bubble_window`), so a reused window that predates
+/// the call is told again. Both windows' procedures answer `WM_DROPFILES`
+/// (`src/ui/preview_window/window_proc.rs` while `pinned()`, `pin_bubble_proc` for the bubble). A
+/// window that never calls `DragAcceptFiles` gets no drop: the Shell refuses it with no cursor
+/// change, no `WM_DROPFILES`, and the drop goes to the window behind.
 /// SAFETY: `hwnd` is this thread's window (null handles are ignored).
 pub(super) unsafe fn take_files_dropped_on(hwnd: HWND) {
     // Null handle: not a window the Shell can be told about (test stand-in road).

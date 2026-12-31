@@ -235,6 +235,43 @@ fn a_file_git_ignores_is_not_read() {
     );
 }
 
+/// Fields `git log --format` asks for per commit, in order: `%h`, `%B`, `%an`, `%ae`, `%cn`,
+/// `%ce` (short hash, message, author name/email, committer name/email).
+const COMMIT_FIELDS: usize = 6;
+
+/// Parse `git log HEAD -z --format=%h%x00%B%x00%an%x00%ae%x00%cn%x00%ce%x00` output into one
+/// `[hash, message, author name, author email, committer name, committer email]` per commit.
+///
+/// INVARIANT: with `-z` git terminates every record (the last one included) with a NUL after the
+/// format's own trailing `%x00`, so each commit contributes `COMMIT_FIELDS` fields plus one empty
+/// separator field and the text ends on the `-z` NUL (one trailing empty split item). `None`
+/// when the text does not have that exact shape: a misaligned record must fail the history scan,
+/// never be skipped (the old newline-terminated `chunks(7)` walk shifted one field per record and
+/// dropped the final short chunk, so it under-checked every commit after the first).
+fn commit_records(text: &str) -> Option<Vec<[&str; COMMIT_FIELDS]>> {
+    let mut fields: Vec<&str> = text.split('\0').collect();
+    if fields.last() == Some(&"") {
+        fields.pop();
+    }
+    if fields.is_empty() {
+        return Some(Vec::new());
+    }
+    if !fields.len().is_multiple_of(COMMIT_FIELDS + 1) {
+        return None;
+    }
+
+    let mut records = Vec::new();
+    for chunk in fields.chunks(COMMIT_FIELDS + 1) {
+        let (record, separator) = chunk.split_at(COMMIT_FIELDS);
+        if separator.len() != 1 || !separator[0].is_empty() {
+            return None;
+        }
+        records.push(record.try_into().ok()?);
+    }
+
+    Some(records)
+}
+
 /// INVARIANT: `git log HEAD` messages (`%B`) and author/committer names and emails (`%an`, `%ae`,
 /// `%cn`, `%ce`) contain no profile-rooted path; a path in a message reaches every clone like one
 /// in a fixture, and a file scan cannot see it.
@@ -242,10 +279,9 @@ fn a_file_git_ignores_is_not_read() {
 /// Only HEAD's ancestry is walked: commits on other branches or tags are not its ancestors and
 /// are invisible here. Scanning every ref would be stronger but could never pass — an immutable
 /// tag is not a fix that is available.
-/// GOTCHA: git terminates each `--format` record with a newline after the trailing NUL, so
-/// `chunks(7)` aligns only the first record; later chunks shift by one field and the final short
-/// chunk is skipped (`commit.len() < 7`). The scan skips one field per chunk (e.g. the second
-/// commit's `%B`), so it under-checks history.
+/// CONTRACT: `-z` makes every record NUL-terminated (no newline between commits); `commit_records`
+/// refuses any text whose records do not split into `COMMIT_FIELDS` fields plus one empty
+/// separator, so the test fails instead of silently skipping a shifted field.
 #[test]
 fn no_commit_message_names_an_account_directory() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -255,6 +291,7 @@ fn no_commit_message_names_an_account_directory() {
         .args([
             "log",
             "HEAD",
+            "-z",
             "--format=%h%x00%B%x00%an%x00%ae%x00%cn%x00%ce%x00",
         ])
         .current_dir(root)
@@ -269,19 +306,17 @@ fn no_commit_message_names_an_account_directory() {
     }
 
     let text = String::from_utf8_lossy(&history.stdout);
-    let fields: Vec<&str> = text.split('\0').collect();
+    let records = commit_records(&text)
+        .expect("every commit record splits into six fields plus its NUL separator");
     let mut commits = Vec::new();
 
-    for commit in fields.chunks(7) {
-        if commit.len() < 7 {
-            continue;
-        }
-        let named = commit[1..]
+    for record in &records {
+        let named = record[1..]
             .iter()
             .flat_map(|field| field.lines())
             .any(|line| is_a_leak(&collapse(line.as_bytes()), &shapes));
         if named {
-            commits.push(commit[0]);
+            commits.push(record[0]);
         }
     }
 
@@ -292,5 +327,59 @@ fn no_commit_message_names_an_account_directory() {
          `git log -1 <commit>` to see the line. A message is not a file, so nothing else in \
          this repository is watching it.",
         commits.join("\n")
+    );
+}
+
+/// `commit_records` keeps every commit (last one included) in six fields of its own and rejects a
+/// misaligned record instead of skipping a field.
+#[test]
+fn git_log_records_split_into_commits_with_six_fields_each() {
+    // Written as `git log -z --format=%h%x00%B%x00%an%x00%ae%x00%cn%x00%ce%x00` lays it out:
+    // six NUL-terminated fields per commit, then `-z`'s record NUL (the empty separator field).
+    let text = concat!(
+        "aaa\0first subject\0Ann\0ann@example.test\0Ann\0ann@example.test\0\0",
+        "bbb\0second subject\n\nsecond body\0Bob\0bob@example.test\0Bob\0bob@example.test\0\0",
+    );
+    let records = commit_records(text).expect("six fields plus a NUL separator per commit");
+
+    assert_eq!(
+        records.len(),
+        2,
+        "every commit is read, the last one included"
+    );
+    assert_eq!(
+        records[0],
+        [
+            "aaa",
+            "first subject",
+            "Ann",
+            "ann@example.test",
+            "Ann",
+            "ann@example.test"
+        ]
+    );
+    assert_eq!(
+        records[1][0], "bbb",
+        "the second commit's hash is its own field"
+    );
+    assert_eq!(
+        records[1][1], "second subject\n\nsecond body",
+        "a multi-line message stays in its `%B` field"
+    );
+    assert_eq!(
+        records[1][5], "bob@example.test",
+        "and the last commit is scanned whole"
+    );
+
+    assert_eq!(
+        commit_records(""),
+        Some(Vec::new()),
+        "no commits, no records"
+    );
+    // One NUL short of the separator: the shape a shifted `chunks` walk cannot notice.
+    assert_eq!(
+        commit_records("aaa\0first subject\0Ann\0ann@example.test\0Ann\0ann@example.test\0"),
+        None,
+        "a record without its separator field is refused rather than skipped"
     );
 }

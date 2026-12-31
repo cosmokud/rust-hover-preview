@@ -113,20 +113,6 @@ pub(super) fn work_area_at(x: i32, y: i32) -> ScreenBounds {
     display_at(&DESKTOPS, x, y).work_area
 }
 
-/// `work_area_at(0, 0)` under a name that means "the primary" — dead code, no callers.
-///
-/// GOTCHA: `work_area_at(0, 0)` resolves the display nearest the origin, which is not
-/// necessarily the primary when another monitor sits left of or above it. Films are launched
-/// off-screen and moved onto their box during adoption
-/// (`src/ui/preview_window/pin_film_thumbnail.rs::adopt_the_source` -> `place_the_source`), before
-/// the source draws (`the_source_drew`), so no geometry offsets by a work-area origin (see
-/// `src/ui/preview_window/pin_film_thumbnail.rs::the_source_launch_origin`, which returns the
-/// fixed `OFF_THE_SCREEN` origin).
-#[allow(dead_code)]
-pub(super) fn the_primary_work_area() -> ScreenBounds {
-    work_area_at(0, 0)
-}
-
 /// Display beside `from` on `side`, chosen by work-area horizontal middle: among displays whose
 /// middle lies left/right of `from`'s middle, the nearest; `None` when none qualifies.
 ///

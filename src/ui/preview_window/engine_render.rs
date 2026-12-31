@@ -487,28 +487,31 @@ pub(super) fn request_calibre_render(path: &Path, generation: u64) -> Option<(Pa
 
 /// Ask the first due reader in `path`'s kind chain and return its `(path, generation)` wait.
 ///
-/// ORDER: under one `CONFIG` lock, `routing::kind_of(path, &config)` -> `routing::readers_for`
-/// (installed, non-refused readers in `routing::chain(kind)` order). Walk that list; each
-/// `request_*` re-checks its own due predicate and returns `None` when already cached/not due;
-/// the first `Some` is returned. `None` if no reader requested work.
+/// ORDER: snapshot `CONFIG` (`AppConfig::clone` under one short lock, guard dropped at the end
+/// of that statement), then `routing::kind_of(path, &config)` -> `routing::readers_for`
+/// (installed, non-refused readers in `routing::chain(kind)` order) against the owned snapshot.
+/// Walk that list; each `request_*` re-checks its own due predicate and returns `None` when
+/// already cached/not due; the first `Some` is returned. `None` if no reader requested work.
 /// CONTRACT: no blocking wait here - every request queues on an engine thread; completion
 /// arrives by message (`notify_*_ready`) or by page-polling (`engine_page_answer`).
 /// CONTRACT: `room` = display room px, forwarded only to `request_office_render(path, generation,
 /// room.0, room.1)` (`Reader::Office`) and `request_magick_render(path, generation, room)`
 /// (`Reader::ImageMagick`); the other requests take no room.
-/// GOTCHA: holds `CONFIG` across `kind_of` and `readers_for`; `readers_for` is built for that
-/// (`src/formats/routing/readers.rs`), but `routing::kind_of` can `File::open` a `.ts`/`.mts`
-/// probe (`video_formats::matches_any_video_list`) despite its own doc forbidding the lock.
+/// GOTCHA: `routing::kind_of` can `File::open` a `.ts`/`.mts` probe
+/// (`video_formats::matches_any_video_list`) despite its own doc forbidding the lock, so the
+/// `CONFIG` guard is dropped before `kind_of`/`readers_for` run; both take `&AppConfig` and
+/// never lock `CONFIG` (`src/formats/routing/readers.rs`).
 pub(super) fn request_engine_render(
     path: &Path,
     generation: u64,
     room: (u32, u32),
 ) -> Option<(PathBuf, u64)> {
-    let readers = {
-        let config = CONFIG.lock().ok()?;
-        let kind = crate::formats::routing::kind_of(path, &config)?;
-        crate::formats::routing::readers_for(kind, path, &config)
-    };
+    // Snapshot `CONFIG` under one short lock and drop the guard at the end of this statement:
+    // `kind_of` can open `.ts`/`.mts` for the MPEG-TS probe and must run with no lock held
+    // (`src/formats/routing.rs::kind_of` INVARIANT).
+    let config = CONFIG.lock().ok().map(|config| config.clone())?;
+    let kind = crate::formats::routing::kind_of(path, &config)?;
+    let readers = crate::formats::routing::readers_for(kind, path, &config);
 
     for reader in readers {
         let requested = match reader {

@@ -23,7 +23,9 @@ use windows::Win32::Foundation::RECT;
 pub(super) const VOLUME_PANEL_WIDTH: i32 = 24;
 /// Volume popup panel height; UNIT: logical px. Painters recover popup scale from the built panel
 /// height divided by this (`paint_volume_popup`, `paint_fps_popup`, `volume_popup_bounds`).
-const VOLUME_PANEL_HEIGHT: i32 = 98;
+/// `pub(super)` so `src/text/pin_chrome/tests/transport.rs` asserts the built panel height against
+/// the same constant `popup_from_button` scales.
+pub(super) const VOLUME_PANEL_HEIGHT: i32 = 98;
 /// Gap above and below the pace figure at the top of the FPS popup; UNIT: logical px (see
 /// `fps_popup_text_rect` and the `top_inset_extra` computed in `fps_popup_from_button`).
 pub(super) const FPS_PANEL_TEXT_GAP: i32 = 6;
@@ -384,6 +386,10 @@ pub(crate) fn fps_popup_from_button(button: RECT, width: i32, dpi: u32) -> Volum
 ///
 /// `top_inset_extra` pushes the groove's top down (clamped so the groove stays at the plain inset);
 /// the bottom inset stays fixed, shortening the groove instead of moving it.
+/// CONTRACT: horizontal extent stays inside `0..=width` for any `width >= 0`: the panel is
+/// centered on the button and clamped, and a window narrower than the panel shrinks the panel to
+/// the window width (`panel_width.min(width.max(0))`) so `right` never passes `width`; the groove
+/// is likewise never wider than the panel.
 fn popup_from_button(
     button: RECT,
     width: i32,
@@ -398,8 +404,11 @@ fn popup_from_button(
     let gap = text_paint::scaled(VOLUME_PANEL_GAP, scale).max(1);
 
     // Panel centered on the button's midpoint, then clamped to the window: a narrow window pins the
-    // panel to its edge instead of letting it hang off-screen.
+    // panel to its edge instead of letting it hang off-screen. A window narrower than the panel
+    // shrinks the panel to `width` (`width.max(0)` keeps a zero-width window non-negative), so
+    // `left == 0` and `right == width` rather than `left + panel_width > width`.
     let center = (button.left + button.right) / 2;
+    let panel_width = panel_width.min(width.max(0));
     let left = (center - panel_width / 2).clamp(0, width.saturating_sub(panel_width).max(0));
     let right = left + panel_width;
     // Panel sits `gap` px above the button (never over it) and clamps to the window top via
@@ -412,8 +421,11 @@ fn popup_from_button(
         bottom,
     };
 
-    // Groove: inset from panel ends by `inset`, at least 8 px tall.
-    let track_width = text_paint::scaled(VOLUME_TRACK_WIDTH, scale).max(2);
+    // Groove: inset from panel ends by `inset`, at least 8 px tall, and at most the panel's own
+    // width so a window shrunk below the panel keeps the groove inside it.
+    let track_width = text_paint::scaled(VOLUME_TRACK_WIDTH, scale)
+        .max(2)
+        .min(panel.right - panel.left);
     let inset = text_paint::scaled(VOLUME_PANEL_INSET, scale)
         .min(((panel.bottom - panel.top) - 8) / 2)
         .max(1);

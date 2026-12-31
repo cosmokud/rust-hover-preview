@@ -3498,25 +3498,18 @@ pub(super) unsafe fn keep_pin_at_the_front(
     // to another program inside the grace — `give_the_band_back` lowers the pin behind the
     // foreground.
     //
-    // Own-window pin at `band_until`: the band is released here, the debt is not dropped.
-    // GOTCHA: the `now >= until && (...)` guard inside this branch is unreachable — the earlier
-    // `now >= until` return already covers that case — so the debt survives until `until`, and
-    // `band_was_the_desktops` is read only by that dead guard. When the desktop never applied the
-    // band (see `raise_pinned_preview`), `give_the_band_back` returns at its own
-    // `!window_holds_the_topmost_band` check and the chase below re-raises without keeping a band.
+    // Own-window pin at `band_until`: the band is released here, the debt is not dropped — the
+    // `now >= until` return at the top of the function is the only place the debt ends. When the
+    // desktop never applied the band (see `raise_pinned_preview`), `give_the_band_back` returns at
+    // its own `!window_holds_the_topmost_band` check and the chase below re-raises without keeping
+    // a band.
     if pin_is_its_own_window() && now >= band_until {
-        let band_was_the_desktops = window_holds_the_topmost_band(hwnd);
         give_the_band_back(hwnd, where_the_band_goes_back(foreground, listing));
         // Two clocks: `band_until` releases the band, `until` ends the debt. For a pick they are
         // the same moment; for an arrival hold (or an extended pick grace) `until` is the later
         // one, and what remains after the band goes is the chase below — a listing Explorer
         // activates after the band is gone would otherwise land over the pin (see
-        // `A_PRESS_BAND_IS_HELD_FOR`). `until` is checked at the top of the function.
-        if now >= until && (band_was_the_desktops || unsafe { the_pair_stands_over(hwnd, listing) })
-        {
-            *owed = None;
-            return;
-        }
+        // `A_PRESS_BAND_IS_HELD_FOR`).
     }
 
     if !unsafe { the_pair_stands_over(hwnd, listing) } {

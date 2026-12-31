@@ -4,6 +4,16 @@
 
 use super::*;
 
+// COMPILE-TIME INVARIANT: the GIF/APNG/WebP startup fills below stop as soon as
+// `ANIMATION_STARTUP_FRAMES` frames are in hand, so EOF during startup leaves at most
+// `ANIMATION_STARTUP_FRAMES - 1` frames. Their `reached_end` handling assumes that is <= 1
+// (`initial_frames.is_empty()` / `reached_end && initial_frames.len() <= 1`); if this constant
+// ever changes, revisit the `reached_end` handling in all three loaders.
+const _: () = assert!(
+    ANIMATION_STARTUP_FRAMES == 2,
+    "ANIMATION_STARTUP_FRAMES must be 2: animated.rs startup fills assume EOF leaves <= 1 frame"
+);
+
 /// Block a decoder thread until the stream queue has room, or `cancel` is set.
 /// CONTRACT: true when queued frames < `ANIMATION_QUEUE_FRAMES` (also on lock poison); false when cancelled. Polls every 5 ms.
 pub(super) fn await_frame_queue_room(
@@ -155,35 +165,14 @@ pub(super) fn load_animated_gif(
 
     // CONTRACT: EOF within one frame of the resume place has nothing to play -> retry from frame 0 so
     // ids keep the place (`keep_animation_place`); at `resume_at == 0` one frame -> `None` (still path).
+    // INVARIANT: with `ANIMATION_STARTUP_FRAMES == 2` (compile-time asserted at the top of this file)
+    // the fill loop stops at two frames, so EOF during startup always leaves `len <= 1`: this branch
+    // returns for every startup EOF and the streaming path below only runs with a full startup answer.
     if reached_end && initial_frames.len() <= 1 {
         if resume_at == 0 {
             return None;
         }
         return load_animated_gif(path, max_width, max_height, preview_scale, cancel, 0);
-    }
-
-    if reached_end {
-        // Reached only if the startup fill hits EOF with >= 2 frames: with `ANIMATION_STARTUP_FRAMES == 2`,
-        // EOF leaves len <= 1 and is handled above, so this branch is currently unreachable; if reached,
-        // returns `initial_frames` as a finished run (no shared queue). `file_index` lets `keep_animation_place`
-        // replace a prior run's places.
-        return Some(MediaData {
-            frames: initial_frames,
-            shared_frames: None,
-            all_frames_loaded: None,
-            known_total_frames: None,
-            current_frame: 0,
-            last_frame_time: Instant::now(),
-            media_type: MediaType::AnimatedGif,
-            stream_cancel: Some(cancel),
-            video_process: None,
-            loading_start: None,
-            text_state: None,
-            audio_scale: None,
-            animation: AnimationPlayback::detected(path),
-            paused: false,
-            shown_for_the_hand: None,
-        });
     }
 
     let shared = Arc::new(Mutex::new(StreamedFrames {
@@ -522,37 +511,14 @@ pub(super) fn load_animated_apng(
 
     // CONTRACT: EOF within one frame of the resume place has nothing to play -> retry from frame 0 so
     // ids keep the place (`keep_animation_place`); at `resume_at == 0` one frame -> `None` (still path).
+    // INVARIANT: with `ANIMATION_STARTUP_FRAMES == 2` (compile-time asserted at the top of this file)
+    // the fill loop stops at two frames, so EOF during startup always leaves `len <= 1`: this branch
+    // returns for every startup EOF and the streaming path below only runs with a full startup answer.
     if reached_end && initial_frames.len() <= 1 {
         if resume_at == 0 {
             return None;
         }
         return load_animated_apng(path, max_width, max_height, preview_scale, cancel, 0);
-    }
-
-    if reached_end {
-        // Reached only if the startup fill hits EOF with >= 2 frames: with `ANIMATION_STARTUP_FRAMES == 2`,
-        // EOF leaves len <= 1 and is handled above, so this branch is currently unreachable; if reached,
-        // returns `initial_frames` as a finished run (no shared queue). `file_index` lets `keep_animation_place`
-        // replace a prior run's places.
-        let mut frames = initial_frames;
-        frames.sort_by_key(|frame| frame.file_index);
-        return Some(MediaData {
-            frames,
-            shared_frames: None,
-            all_frames_loaded: None,
-            known_total_frames: None,
-            current_frame: 0,
-            last_frame_time: Instant::now(),
-            media_type: MediaType::AnimatedApng,
-            stream_cancel: Some(cancel),
-            video_process: None,
-            loading_start: None,
-            text_state: None,
-            audio_scale: None,
-            animation: AnimationPlayback::detected(path),
-            paused: false,
-            shown_for_the_hand: None,
-        });
     }
 
     let shared = Arc::new(Mutex::new(StreamedFrames {
@@ -961,6 +927,10 @@ pub(super) fn load_animated_webp(
                 // CONTRACT: unreachable resume place (file replaced/shrank) or EOF within one frame of it ->
                 // retry whole file from frame 0 so `keep_animation_place` lands the place; at 0 this is a file
                 // with no run -> `None` (still path).
+                // INVARIANT: with `ANIMATION_STARTUP_FRAMES == 2` (compile-time asserted at the top of this
+                // file) the fill loop stops at two frames, so EOF during startup leaves `len <= 1` and is
+                // `nothing_to_play`; after the return below, only a full startup answer (`!reached_end`)
+                // reaches the streaming send.
                 nothing_to_play =
                     initial_frames.is_empty() || (reached_end && initial_frames.len() <= 1);
                 if !nothing_to_play || effective_resume_at == 0 {
@@ -971,33 +941,6 @@ pub(super) fn load_animated_webp(
 
             // CONTRACT: nothing playable even from frame 0 -> return without sending -> `None` (still path).
             if nothing_to_play {
-                return;
-            }
-
-            if reached_end {
-                // Reached only if the startup fill hits EOF with >= 2 frames: with `ANIMATION_STARTUP_FRAMES == 2`,
-                // EOF leaves len <= 1 and is handled above, so this branch is currently unreachable; if reached,
-                // returns `initial_frames` as a finished run (no shared queue). `file_index` lets `keep_animation_place`
-                // replace a prior run's places.
-                let mut frames = initial_frames;
-                frames.sort_by_key(|frame| frame.file_index);
-                let _ = startup_tx.send(Some(MediaData {
-                    frames,
-                    shared_frames: None,
-                    all_frames_loaded: None,
-                    known_total_frames: None,
-                    current_frame: 0,
-                    last_frame_time: Instant::now(),
-                    media_type: MediaType::AnimatedWebP,
-                    stream_cancel: Some(Arc::clone(&cancel_clone)),
-                    video_process: None,
-                    loading_start: None,
-                    text_state: None,
-                    audio_scale: None,
-                    animation,
-                    paused: false,
-                    shown_for_the_hand: None,
-                }));
                 return;
             }
 

@@ -72,6 +72,16 @@ pub(super) fn wait_bounded(mut child: Child, timeout: Duration) -> Option<Output
 ///
 /// `probe_video_header` fills this from FFprobe (no `-select_streams`, all needed fields);
 /// `video_player::header` fills the native/mpv arms.
+///
+/// GOTCHA (mpv subtitles): the mpv arm deliberately runs no FFprobe subtitle pass — mpv draws
+/// its own embedded/sidecar tracks (`mpv_args`: `--sub-auto=fuzzy` / `--sid=no --sub-auto=no`),
+/// FFprobe is the only reader of subtitle streams (`video_player::header` exposes none), and
+/// spawning it would re-couple every cold mpv hover to an FFmpeg install and slow it for a
+/// copied-subtitle pipeline mpv never uses (`subtitle_files::request_extraction` is only called
+/// on the ffplay launch arm, and `probe_the_geometry` forces `derived = None` for mpv). So the
+/// common mpv header carries empty `subtitles`/`subtitle_codecs`/`attachment_codecs` by design;
+/// only the `probe_video_header` fallback for a container the media stack cannot open fills them,
+/// and even then no copy is resolved or extracted for mpv.
 pub(super) struct VideoHeader {
     /// Width in pixels. CONTRACT: raw frame width on the FFprobe/mpv arms (apply `aspect` via
     /// `displayed_shape`); already the displayed shape on the native arm (`engine_header`,
@@ -762,10 +772,18 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
     // frames with no filter chain.
     //
     // `mpv` arm: mpv draws uncropped and handles its own subtitles (Subtitles on:
-    // `--sub-auto=fuzzy`; off: `--sid=no --sub-auto=no`, see `mpv_args`), so it wants a header and
-    // neither FFmpeg pass. Media stack (`video_player::header`) gives shape and container duration
-    // without FFmpeg; `probe_video_header` is only the fallback for a container the stack will not
-    // open, keeping mpv independent of FFmpeg installs.
+    // `--sub-auto=fuzzy` picks its own tracks and sidecars; off: `--sid=no --sub-auto=no`, see
+    // `mpv_args`), so it wants a header and neither FFmpeg pass. Media stack
+    // (`video_player::header`) gives shape and container duration without FFmpeg;
+    // `probe_video_header` is only the fallback for a container the stack will not open, keeping
+    // mpv independent of FFmpeg installs. Deliberately NO subtitle-stream probe on this arm:
+    // FFprobe is the only reader of subtitle streams and spawning it per cold mpv hover would
+    // slow the arm and re-couple it to an FFmpeg install, for a copied-subtitle pipeline mpv
+    // never uses (the mpv launch arm returns before `subtitle_files::request_extraction` and
+    // `derived` below is forced `None`; `mpv_args` draws embedded/sidecar tracks itself). The
+    // mpv branches in `pin_playback::{add_the_subtitles_to_the_player,reload_pinned_subtitles,
+    // reload_adopted_subtitles}` are defensive for a copy that exists from another state/route,
+    // not fed by this arm.
     let native = {
         // Latched choice for the preview being built, not the live setting: same read
         // `video_hw::engine_choice` / `video_route` make
@@ -824,7 +842,10 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
         (engine_header(), Default::default(), None)
     } else if mpv {
         // Media stack first (needs nothing installed); `probe_video_header` only for a container
-        // the stack will not open, else the file gets no box and no length.
+        // the stack will not open, else the file gets no box and no length. No FFprobe subtitle
+        // pass on the common path: the empty lists are the deliberate mpv design (see the `mpv`
+        // arm note above and `VideoHeader`'s GOTCHA); only the `probe_video_header` fallback can
+        // fill them, and `derived` stays `None` either way.
         (
             video_player::header(path)
                 .map(|header| VideoHeader {
@@ -956,8 +977,11 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
     let derived = if native || mpv || !subtitles_wanted() {
         // Native/mpv or Subtitles off: no folder read for copied tracks. Native draws no
         // subtitles; mpv handles its own tracks/sidecars (`mpv_args`: `--sub-auto=fuzzy` when
-        // on, `--sid=no --sub-auto=no` when off) and its launch arm returns before
-        // `request_extraction`. `subtitle_files::resolve` re-checks `subtitles_wanted` too.
+        // on, `--sid=no --sub-auto=no` when off), its launch arm returns before
+        // `request_extraction`, and its geometry carries no subtitle facts on the common
+        // `video_player::header` path (see the `mpv` arm note above), so `extraction_due` /
+        // `video_copy_ready` / `add_the_subtitles_to_the_player` / `reload_adopted_subtitles`
+        // are never fed by an mpv probe. `subtitle_files::resolve` re-checks `subtitles_wanted`.
         None
     } else {
         subtitle_files::resolve(path, &subtitle_codecs)

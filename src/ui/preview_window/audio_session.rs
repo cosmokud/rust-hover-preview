@@ -367,9 +367,10 @@ pub(super) fn watch_the_mixer(pid: u32) {
             for _ in 1..MIXER_WALKS {
                 // ORDER: stop at the first walk that found the player's session; otherwise retry — a
                 // walk refused by the audio service (`Enumerator`/`Endpoints`) may succeed once the
-                // service comes up with the player. `Refusal::Apartment` is handled before this loop
-                // (`walk_the_mixer` never yields it; the check is defensive).
-                if probe.theirs.is_some() || probe.refused == Some(Refusal::Apartment) {
+                // service comes up with the player. The apartment was taken and checked before this
+                // loop (a refusal returned above), and `walk_the_mixer` only reports
+                // `Enumerator`/`Endpoints`, so the refusal needs no check here.
+                if probe.theirs.is_some() {
                     break;
                 }
                 std::thread::sleep(BETWEEN_WALKS);

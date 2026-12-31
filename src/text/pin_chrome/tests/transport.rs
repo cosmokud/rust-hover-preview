@@ -1,3 +1,4 @@
+use super::super::transport::VOLUME_PANEL_HEIGHT;
 use super::*;
 
 /// Test bar fixture: `clock` fixed to `clock_width(None, dpi)` (room for "--:--"), not the
@@ -116,14 +117,17 @@ fn the_popup_hung_from_a_button_is_the_one_the_transport_bar_opens() {
             assert!(panel.panel.right <= width && panel.panel.left >= 0);
             // ORDER: panel above button (`bottom <= button.top`) unless `button.top - gap < panel_height`,
             // where `popup_from_button`'s floor pins `panel.top == 0`.
-            // GOTCHA: the height assert compares a value captured from the same rect (dead check).
-            let panel_height = panel.panel.bottom - panel.panel.top;
             assert!(
                 panel.panel.bottom <= button.top || panel.panel.top == 0,
                 "the panel is not hung over the button it came out of"
             );
-            assert!(
-                panel.panel.bottom - panel.panel.top == panel_height,
+            // POPUP HEIGHT: the panel is `scaled(VOLUME_PANEL_HEIGHT, scale).max(8)` px tall, the
+            // same formula both placement paths use (not a value read back from the same rect).
+            let scale = DpiScale::from_dpi(dpi).factor();
+            let expected_height = text_paint::scaled(VOLUME_PANEL_HEIGHT, scale).max(8);
+            assert_eq!(
+                panel.panel.bottom - panel.panel.top,
+                expected_height,
                 "{width}x{height} at dpi {dpi}"
             );
         }
@@ -419,8 +423,9 @@ fn a_volume_popup_is_centered_on_its_button() {
 }
 
 /// Narrow-window fixture (width 30 at 96 dpi, panel width 24): panel stays inside `0..=width`
-/// and non-empty, track inside the panel with `track.bottom > track.top`.
-/// GOTCHA: `popup_from_button` clamps `left` only — `width < panel_width` still overflows right.
+/// and non-empty, track inside the panel with `track.bottom > track.top`. A window narrower than
+/// the panel (`width < scaled(VOLUME_PANEL_WIDTH)`) is covered by
+/// `a_volume_popup_shrinks_to_a_window_narrower_than_its_panel` below.
 #[test]
 fn a_volume_popup_is_kept_inside_a_narrow_window() {
     let width = 30;
@@ -430,6 +435,48 @@ fn a_volume_popup_is_kept_inside_a_narrow_window() {
     assert!(popup.panel.right > popup.panel.left);
     assert!(popup.track.left >= popup.panel.left);
     assert!(popup.track.bottom > popup.track.top);
+}
+
+/// A window narrower than the popup panel (`width < scaled(VOLUME_PANEL_WIDTH)`) shrinks the panel
+/// to the window instead of letting its right edge overflow `width`: `panel.left == 0`,
+/// `panel.right == width`, the groove stays inside the panel, and the panel keeps its height.
+#[test]
+fn a_volume_popup_shrinks_to_a_window_narrower_than_its_panel() {
+    let button = RECT {
+        left: 5,
+        top: 100,
+        right: 25,
+        bottom: 130,
+    };
+    for (width, dpi) in [(20, 96), (12, 96), (30, 144), (20, 144)] {
+        let scale = DpiScale::from_dpi(dpi).factor();
+        let panel_width = text_paint::scaled(VOLUME_PANEL_WIDTH, scale);
+        assert!(
+            width < panel_width,
+            "the fixture is narrower than the panel: {width} < {panel_width} at dpi {dpi}"
+        );
+
+        let popup = volume_popup_from_button(button, width, dpi);
+
+        assert_eq!(
+            popup.panel.left, 0,
+            "a shrunk panel starts at the window's left edge at dpi {dpi}"
+        );
+        assert_eq!(
+            popup.panel.right, width,
+            "and ends at the window's right edge instead of overflowing it at dpi {dpi}"
+        );
+        assert!(
+            popup.track.left >= popup.panel.left && popup.track.right <= popup.panel.right,
+            "the groove stays inside the shrunk panel at dpi {dpi}"
+        );
+        assert_eq!(
+            popup.panel.bottom - popup.panel.top,
+            text_paint::scaled(VOLUME_PANEL_HEIGHT, scale).max(8),
+            "the panel keeps the popup height at dpi {dpi}"
+        );
+        assert!(popup.track.bottom > popup.track.top);
+    }
 }
 
 #[test]
