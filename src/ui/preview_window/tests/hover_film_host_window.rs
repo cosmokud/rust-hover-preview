@@ -1,9 +1,10 @@
-//! The top-level host a hovered film is drawn in, before a pin ever takes it: made for the hover
-//! only where Pin Mode is on and the file is a film, placed at the hover's own box, revealed only
-//! when the player's source is adopted, and destroyed on every road the hover ends.
+//! The top-level host a hovered film or model is drawn in before a pin takes it over: taken up only
+//! where Pin Mode is on and the hover is hostable (`the_hover_film_is_kept_in_a_host`), placed at
+//! the hover's own box, revealed only once the Shell has composed the adopted source in it
+//! (`the_hover_picture_is_ready`), and destroyed on every hover end (`take_down_the_hover_film_host`).
 //!
-//! No real player is begun here — the suite's `spawn_player` notes one instead — and every window
-//! is stood off the user's desktop.
+//! No real player is begun here (`video_playback::spawn_player` notes the command in tests); every
+//! window is a suite window off every display (`src/ui/preview_window/tests.rs::a_window_of_the_suite`).
 
 use super::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -15,9 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const NOWHERE: i32 = -32000;
 
-/// A hover's machine stood where a test needs it, with every global put back on the way out: the
-/// Pin Mode switch the route is read from, mpv as the film's player, and the two handles a player
-/// is found by.
+/// Hover globals stood for one test and restored in `Drop`: `CONFIG.pin_enabled` (the switch
+/// `the_hover_film_is_kept_in_a_host` reads), the mpv/ffplay/video-engine stands, `VIDEO_PID`,
+/// `VIDEO_HWND` and `CURRENT_MEDIA`; `new` also takes down any hover film host left standing.
 struct HoverHostStand {
     pin_enabled: bool,
     previous_pid: u32,
@@ -37,7 +38,7 @@ impl HoverHostStand {
         if let Ok(mut config) = CONFIG.lock() {
             config.pin_enabled = pin_enabled;
         }
-        // A host left by a test that failed before its guard ran is a handle to nothing by now.
+        // A host left by a test that failed before its guard ran is a dead handle by now.
         unsafe { hover_film_host::take_down_the_hover_film_host() };
         stand_mpv_in(Some(true));
         stand_ffplay_in(Some(false));
@@ -84,15 +85,12 @@ fn window_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
     (rect.left, rect.top, rect.right, rect.bottom)
 }
 
-/// The film drawing in the hover's host, on the road both engines are on: a window of the player's
-/// own, adopted as the source the Shell draws into it (see `pin_film_thumbnail`). It is this
-/// process's window, which is the player every stand in this file records, and the caller destroys
-/// it — a window of the suite's own, off every display and composited as nothing, since a player's
-/// window is no part of what the user is meant to see here (see `a_window_of_the_suite`).
-///
-/// **It is adopted rather than only recorded**, because that is what a host is shown for: the
-/// registration made here is the picture, and the host a hover reveals is one the Shell has
-/// composed that registration in (see `pin_film_thumbnail::the_picture_is_composed_in`).
+/// A player's own window (a suite window, parked off every display and composited as nothing)
+/// adopted as the hover host's source (`pin_film_thumbnail::adopt_the_source`) and handed over
+/// (`hand_the_picture_over`) so `the_hover_player_is_drawing` answers true; the caller destroys it.
+/// Adoption (not just `note_the_source`) is what makes the source a picture: a recorded source is a
+/// registration the Shell has composed nothing in, and the host must not be shown on it
+/// (`src/ui/preview_window/pin_film_thumbnail.rs::the_picture_is_composed_in`).
 unsafe fn a_source_of_the_host(pid: u32) -> HWND {
     let source = unsafe {
         a_window_of_the_suite(
@@ -104,15 +102,17 @@ unsafe fn a_source_of_the_host(pid: u32) -> HWND {
     };
     let host = hover_film_host::hover_film_host().expect("the hover's host to adopt into");
     unsafe { pin_film_thumbnail::adopt_the_source(source, pid, host) };
-    // **And the pass that watches the player answers whether it has drawn**, which is what a host's
-    // show waits on: the adoption is the registration, and the drawn answer is the road's own (see
-    // `pin_film_thumbnail::hand_the_picture_over` and `the_picture_is_composed_in`).
+    // The adoption makes the registration; `hand_the_picture_over` is the monitor pass that answers
+    // "has drawn" (`the_source_drew`), which the host's show waits on apart from the registration
+    // itself (`pin_film_thumbnail::the_picture_is_composed_in`).
     pin_film_thumbnail::hand_the_picture_over(host);
     source
 }
 
-/// An mpv hover is begun with `--wid` into a top-level host of the app's own only with Pin Mode
-/// on: with it off the hover keeps today's `--ontop --geometry` launch, and no host is made.
+/// With Pin Mode on, an mpv `.mkv` hover is kept in the app's top-level host
+/// (`the_hover_film_is_kept_in_a_host`): mpv still launches its own `--geometry` window (no `--wid`;
+/// the host is only a DWM-thumbnail destination), the host sits at the hover's box, and ending the
+/// player takes it down. With Pin Mode off no host is made and the player is not begun in one.
 #[test]
 fn an_mpv_hover_is_begun_in_a_host_with_pin_mode_on_and_top_level_with_it_off() {
     let _room = the_room_to_itself();
@@ -223,8 +223,9 @@ fn an_mpv_hover_is_begun_in_a_host_with_pin_mode_on_and_top_level_with_it_off() 
     }
 }
 
-/// The host follows the hover's box, stays off the screen until a shown child is in it, and is
-/// what every "is the player's window up" road answers with while it is.
+/// The host follows the hover's box (`place_the_hover_film_host`), stays hidden until the composed
+/// picture is in it (`reveal_the_hover_film_host`), and answers `the_players_window_is_up` /
+/// `video_window_for` from the adopted source; a source put away stops both.
 #[test]
 fn the_hover_host_follows_the_box_and_answers_for_the_players_window() {
     let _room = the_room_to_itself();
@@ -300,9 +301,10 @@ fn the_hover_host_follows_the_box_and_answers_for_the_players_window() {
     );
 }
 
-/// The loop keeps a hover's video place as `(x, y, width, height)` and the host it reveals is placed
-/// at a region: revealed from the loop's own box, the host ends at `(x, y, x + w, y + h)` rather than
-/// at the box's own numbers, which is the wrong size the reveal used to put up for a frame.
+/// UNIT: the loop's hover video box is `(x, y, width, height)`; window placements take a
+/// `ScreenRegion` `(left, top, right, bottom)`. `the_hover_box_as_a_region` is the one conversion:
+/// a `(x, y, 320, 180)` box reveals the host at `(x, y, x + w, y + h)`, never the raw box read as a
+/// region (a wrong-size frame).
 #[test]
 fn the_loops_hover_box_reveals_the_host_at_the_hovers_own_size() {
     let _room = the_room_to_itself();
@@ -341,9 +343,9 @@ fn the_loops_hover_box_reveals_the_host_at_the_hovers_own_size() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// A hosted hover's visible surface is the hover's own host, and a pin key over it takes that box up:
-/// the preview's window is hidden behind the host and a hosted player has no window of the desktop's,
-/// so neither of the two the rect used to know about is on screen.
+/// A hosted hover's visible preview surface is the hover host: `requests::preview_screen_rect`
+/// checks `hover_film_host::hover_film_host()` ahead of `PREVIEW_HWND`/`VIDEO_HWND`, and a pin key
+/// over it (`pin_lifecycle::pin_what_is_on_screen`) takes that host's rect up with `arriving: true`.
 #[test]
 fn a_visible_hover_host_is_the_rect_a_pin_takes_up() {
     let _room = the_room_to_itself();
@@ -402,9 +404,9 @@ fn a_visible_hover_host_is_the_rect_a_pin_takes_up() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// Teardown is owner-aware: ending another player leaves the hover's host standing, and only the
-/// player it holds takes it down. A new player replaces the old one in the same host rather than
-/// making a second.
+/// Owner-aware teardown (`take_down_the_hover_film_host_if_it_held`): `kill_player_process` of any
+/// pid but the host's recorded player leaves the host standing; a new hover player reuses the same
+/// host and becomes its owner (`note_hover_film_host_player`); killing that owner destroys the host.
 #[test]
 fn the_hover_host_goes_down_only_with_the_player_it_holds() {
     let _room = the_room_to_itself();
@@ -416,7 +418,7 @@ fn the_hover_host_goes_down_only_with_the_player_it_holds() {
     let first_pid = first.id();
     let host = hover_film_host::hover_film_host().expect("the hover's host");
 
-    // Another player's end is no reason to take this host down.
+    // Another pid ending: no reason to take this host down.
     let mut other = video_media();
     other.video_process = Some(PlayerProcess::Noted(first_pid.wrapping_sub(4)));
     kill_player_process(&mut other);
@@ -426,7 +428,7 @@ fn the_hover_host_goes_down_only_with_the_player_it_holds() {
         "a player the host does not hold leaves it standing"
     );
 
-    // The next hover player is begun into the same host, which now belongs to it.
+    // The next hover player is begun into the same host and becomes its owner.
     let second = start_hover_video_playback(&path, 0, 0, 320, 180, 0.0, false, 0, None, None)
         .expect("a noted player");
     assert_eq!(
@@ -453,10 +455,10 @@ fn the_hover_host_goes_down_only_with_the_player_it_holds() {
     );
 }
 
-/// An FFmpeg video hover is kept in the app's top-level host while Pin Mode is on, exactly as
-/// mpv's is: the player makes its own window and the host shows it through the Shell's thumbnail,
-/// so a pin can take the running picture up without a second launch. A sound, the media engine and
-/// a picture keep the route they have.
+/// An FFmpeg video hover is kept in the app's top-level host while Pin Mode is on, exactly as mpv's
+/// is: ffplay makes its own window and the host shows it through the Shell's thumbnail, so a pin can
+/// promote the running host/player without a second launch. A sound, the media-engine video and a
+/// picture keep their own routes (`the_hover_film_is_kept_in_a_host`).
 #[test]
 fn an_ffplay_video_hover_is_kept_in_a_host_and_an_audio_hover_is_not() {
     let _room = the_room_to_itself();
@@ -501,18 +503,17 @@ fn an_ffplay_video_hover_is_kept_in_a_host_and_an_audio_hover_is_not() {
         ));
     }
 
-    // A sound's route is FFmpeg's too, and a sound is not a film to take out of a host: the media
-    // on screen is what the take-up asks before it moves anything.
+    // A sound plays through FFmpeg too, but take-up gates on the media on screen
+    // (`the_hover_film_to_adopt`), so an audio hover is never adopted into a film's pin.
     let _stand = HoverHostStand::new(true);
     stand_ffplay_in(Some(true));
     stand_mpv_in(Some(false));
     let pid = unsafe { GetCurrentProcessId() };
     let host = unsafe { hover_film_host::take_up_the_hover_film_host((0, 0, 320, 180)) }
         .expect("a host standing for an FFmpeg player");
-    // **The box the take-up places the host at is on the desktop**, and a host an earlier test left
-    // on screen is a black rectangle of the app's over it: the host is composited as nothing for the
-    // whole of this test, whether this take-up is what put it up or a test before this one did (see
-    // `keep_a_window_of_the_suite_unseen`).
+    // GOTCHA: the take-up places the host at (0, 0, 320, 180) on the desktop; alpha-0 it
+    // (`keep_a_window_of_the_suite_unseen`) so a shown host cannot paint a black rectangle over the
+    // desktop.
     unsafe { keep_a_window_of_the_suite_unseen(host) };
     hover_film_host::note_hover_film_host_player(pid, &path);
     let source = unsafe { a_source_of_the_host(pid) };
@@ -529,10 +530,11 @@ fn an_ffplay_video_hover_is_kept_in_a_host_and_an_audio_hover_is_not() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// A hosted hover's FFmpeg launch is the same one a hosted pin gets: the composed renderer, whose
-/// blt-model present the desktop compositor copies and whose swapchain no display's adaptive sync can
-/// follow, with vsync off, and borderless so that the window's box is the client the crop is cut
-/// from. A plain top-level hover is begun the same way.
+/// Every FFmpeg launch, hosted or top-level, asks for the composed D3D9 renderer
+/// (`SDL_RENDER_DRIVER = video_playback::the_renderer_asked_for(None)` = `direct3d`: a blt-model
+/// present the desktop compositor copies, with no flippable swapchain for adaptive sync to follow),
+/// vsync off (`SDL_RENDER_VSYNC=0`), and `-noborder` (window box == client rect, the rectangle the
+/// thumbnail crop is cut from).
 #[test]
 fn every_hover_ffplay_launch_asks_for_the_composed_renderer_and_vsync_off() {
     let _room = the_room_to_itself();
@@ -593,11 +595,12 @@ fn every_hover_ffplay_launch_asks_for_the_composed_renderer_and_vsync_off() {
     }
 }
 
-/// **A hover's mpv is asked not to take the foreground with the one switch the installed build
-/// parses, and a build that parses neither is asked for nothing** — the two asks this app could not
-/// make before are now made where they can be, and nowhere else (see
-/// `video_launch::hover_focus_switch`). The answer is stood here rather than measured, so this holds
-/// the launch's own command line and never runs a player.
+/// A hover's mpv launch gets the one `--focus-on*` switch the installed build parses
+/// (`video_launch::hover_focus_switch`: `--focus-on=never`, else `--focus-on-open=no`); a build
+/// parsing neither gets no switch — an unknown option fails mpv's start. Support is stood in
+/// (`video_launch::pretend_the_build_answers`), so this inspects the recorded argv only. The switch
+/// is not hover-only: every `must_not_activate` launch and `mpv_resident` append it.
+/// XREF: `src/ui/preview_window/video_launch.rs::hover_focus_switch`.
 #[test]
 fn a_hover_mpv_launch_asks_for_the_focus_switch_the_build_parses() {
     let _room = the_room_to_itself();
@@ -645,8 +648,9 @@ fn a_hover_mpv_launch_asks_for_the_focus_switch_the_build_parses() {
     ffplay_window::forget_the_player_awaiting_its_show();
 }
 
-/// A hover that ends without a pin takes the FFmpeg host and its player down with it, and only the
-/// player the host holds may do so.
+/// A hover that ends without a pin ends its FFmpeg player (`kill_player_process`): the host it owned
+/// is destroyed (`take_down_the_hover_film_host_if_it_held`), not left as a black rectangle, and
+/// only the player the host holds can do it.
 #[test]
 fn hover_end_takes_the_ffplay_host_down() {
     let _room = the_room_to_itself();
@@ -673,11 +677,11 @@ fn hover_end_takes_the_ffplay_host_down() {
     );
 }
 
-/// **A hover's FFmpeg player is shown without being activated**, which is the whole of what keeps a
-/// hovered film from taking the foreground off the listing it was begun from. It is asked through
-/// the child's own environment because that is the one ask this player honours: a launch at
-/// `SW_SHOWNOACTIVATE` still comes up activated (measured, `GetWindowPlacement().showCmd` 1), while
-/// this hint leaves the foreground where it was (see `start_hover_video_playback`).
+/// A hover's FFmpeg player is shown without activation (`SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN=1` in
+/// the child's environment), keeping the foreground on the listing the hover came from.
+/// WHY not the show style: ffplay's SDL window ignores `STARTUPINFO.wShowWindow` —
+/// `SW_SHOWNOACTIVATE` still comes up activated (measured, `GetWindowPlacement().showCmd` 1) — and
+/// honours this hint instead. XREF: `src/ui/preview_window/video_playback.rs::start_video_playback_where`.
 #[test]
 fn a_hover_ffplay_launch_is_shown_without_activation() {
     let _room = the_room_to_itself();
@@ -697,9 +701,10 @@ fn a_hover_ffplay_launch_is_shown_without_activation() {
     );
 }
 
-/// A hosted hover has exactly one ordinary relaunch behind it: alive, not yet fallen back, and
-/// begun in the host. The relaunch itself makes no host, so a second failure has nothing left to
-/// try (see `restart_hover_video_without_a_host`).
+/// A hosted hover gets exactly one top-level relaunch:
+/// `video_playback::the_hover_host_fallback_is_owed` is `hosted && !fell_back && alive`, and
+/// `restart_hover_video_without_a_host` launches with `allow_the_hover_host = false`, so the
+/// relaunched player is not in a host and a second failure has nothing left to try.
 #[test]
 fn a_hosted_hover_that_never_draws_falls_back_once_without_a_host() {
     let _room = the_room_to_itself();
@@ -722,8 +727,8 @@ fn a_hosted_hover_that_never_draws_falls_back_once_without_a_host() {
     let path = a_film();
     let host = unsafe { hover_film_host::take_up_the_hover_film_host((0, 0, 320, 180)) }
         .expect("the host the first player was begun in");
-    // The host is placed on the desktop by the take-up, so it is made composited-as-nothing here for
-    // the reason the other take-up on this box gives (see `keep_a_window_of_the_suite_unseen`).
+    // GOTCHA: the take-up places the host at (0, 0, 320, 180) on the desktop; alpha-0 it
+    // (`keep_a_window_of_the_suite_unseen`) so a shown host cannot paint a black rectangle.
     unsafe { keep_a_window_of_the_suite_unseen(host) };
     let process = restart_hover_video_without_a_host(&path, 0, 0, 320, 180, 0.0, false, 0, None)
         .expect("a noted player");
@@ -733,10 +738,10 @@ fn a_hosted_hover_that_never_draws_falls_back_once_without_a_host() {
     );
 }
 
-/// **The host is shown on the picture, not on the window.** A source merely recorded is a
-/// registration that is not there and a compositor that has drawn nothing, and a host shown with
-/// nothing composed in it is its own black erase — the rectangle a cold model's hover put up before
-/// its scene (see `pin_film_thumbnail::the_picture_is_composed_in`).
+/// The hover host is shown on the composed picture, not on the window: a source only recorded
+/// (`pin_film_thumbnail::note_the_source`) makes `the_hover_player_is_drawing` true but
+/// `the_hover_picture_is_ready` false, so `reveal_the_hover_film_host` refuses (an empty host is its
+/// own black erase). Adoption + `hand_the_picture_over` open the gate (`pin_film_thumbnail`).
 #[test]
 fn the_host_is_shown_on_a_composed_picture_and_never_on_a_window_that_exists() {
     let _room = the_room_to_itself();
@@ -774,8 +779,8 @@ fn the_host_is_shown_on_a_composed_picture_and_never_on_a_window_that_exists() {
         "and the spinner is what stays on the screen"
     );
 
-    // The adoption is what makes the source a picture, the registration is what the Shell draws, and
-    // the pass that watches the player is the answer that it has drawn in it.
+    // Adoption makes the source the registration the Shell draws; `hand_the_picture_over` is the
+    // monitor pass that records it has drawn (`the_source_drew`), opening the composed gate.
     unsafe { pin_film_thumbnail::adopt_the_source(source, pid, host) };
     pin_film_thumbnail::hand_the_picture_over(host);
     assert!(
@@ -787,10 +792,11 @@ fn the_host_is_shown_on_a_composed_picture_and_never_on_a_window_that_exists() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A model hovered once is a viewer kept warm**, which is the whole of what makes the second
-/// hover of the same file one instant transition: the f3d and its host go off the screen together
-/// and stay, registration intact, until the hover comes back — or until whatever let the engine go
-/// takes the host down with it (see `hover_film_host::keep_a_model_warm`).
+/// A model hovered once keeps its f3d viewer warm: `keep_a_model_warm` (from `kill_player_process`)
+/// hides the host and keeps the process and registration, so the next hover of the same file
+/// re-shows the same host (`the_warm_model_is_back`) with no launch; `take_the_hover_down` clears the
+/// hover's film path/box while the model stays warm, and letting the engine go takes the host down.
+/// XREF: `src/ui/preview_window/hover_film_host.rs::keep_a_model_warm`.
 #[test]
 fn a_model_is_kept_warm_and_a_repeat_hover_puts_the_same_host_back() {
     let _room = the_room_to_itself();
@@ -824,10 +830,9 @@ fn a_model_is_kept_warm_and_a_repeat_hover_puts_the_same_host_back() {
         "and still a window, with the registration the Shell draws through"
     );
 
-    // **The road the run measured, replayed**: the hide cleared the hover's own record of the player
-    // (`current_video_path` is nothing here, as it is after `hide_preview`), and the same file is shown
-    // again. A kept model makes that no launch on its own — the pid the hover road used to ask by is
-    // exactly what the hide took away.
+    // The road the run measured, replayed: the hover's own record of the player is gone
+    // (`current_video_path` is nothing here, as it is after the hover's take-down), so the warm file
+    // is the only fact left; `should_start_a_hover_player` asks it and answers no launch.
     assert!(
         hover_film_host::the_warm_model_holds(&path),
         "the record is found by the file, which is the one thing the hide left standing"
@@ -845,10 +850,9 @@ fn a_model_is_kept_warm_and_a_repeat_hover_puts_the_same_host_back() {
         "and a file no viewer is kept for is begun as it always was"
     );
 
-    // **The hover's own film path and box go with the hover while the model stays warm.** A go
-    // that keeps the viewer warm leaves the hover's bookkeeping clear for the empty-screen gate
-    // and the idle release, which would otherwise wait forever on a path no frame is coming from
-    // (see `take_the_hover_down`).
+    // `take_the_hover_down` clears the hover's film path and box even when the model stays warm: a
+    // stale `current_video_path` would keep the empty-screen gate and idle release waiting for a
+    // frame that is not coming (`pin_lifecycle::take_the_hover_down`).
     let hover = unsafe {
         a_window_of_the_suite(
             WINDOW_EX_STYLE::default(),
@@ -896,10 +900,11 @@ fn a_model_is_kept_warm_and_a_repeat_hover_puts_the_same_host_back() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **The `Engine → F3D TTL` setting is read on the terms every other kept engine is**: `Away` is
-/// the away timer's run clock or the model's own off-screen time reaching that timer, `Never
-/// (0 seconds)` lets it go the moment the hover ends, `Indefinitely` never does, and a number of
-/// seconds keeps it that long (see `EngineIdle`).
+/// `Engine → F3D TTL` (`EngineIdle`) follows the shared rule `afk::engine_is_idle`: `Seconds(n)`
+/// expires at `idle_for >= n` (`Seconds(0)` = `Never (0 seconds)`, lets go at once), `Indefinite`
+/// never, and `Away` on either the run's away clock or `idle_for >= afk_timer_seconds`.
+/// XREF: `src/config/config/setting_types.rs::EngineIdle`,
+/// `src/app/afk.rs::engine_is_idle`.
 #[test]
 fn the_f3d_ttl_lets_a_kept_model_go_on_the_terms_every_other_engine_is_kept_by() {
     use crate::config::config::EngineIdle;
@@ -963,9 +968,9 @@ fn the_f3d_ttl_lets_a_kept_model_go_on_the_terms_every_other_engine_is_kept_by()
     crate::app::afk::reset_activity_for_test();
 }
 
-/// **A kept model whose TTL has run out is let go with its host on the tick that notices** — the
-/// process and the window a registration is drawn through, together, so nothing is left standing
-/// behind a hover that has gone (see `hover_film_host::tick_the_warm_model`).
+/// A kept model whose TTL has run out is let go on the tick that notices
+/// (`hover_film_host::tick_the_warm_model` -> `let_go_of_the_warm_model`): the process and the host
+/// window its registration is drawn through go together, so nothing is left standing.
 #[test]
 fn a_kept_model_is_let_go_on_the_tick_its_ttl_runs_out() {
     use crate::config::config::EngineIdle;
@@ -1010,9 +1015,11 @@ fn a_kept_model_is_let_go_on_the_tick_its_ttl_runs_out() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **A warm model that is the hover's picture on screen is not let go by its TTL**, however low the
-/// setting is: the clock counts the time it is off the screen, starting again when it is hidden
-/// (see `hover_film_host::the_warm_model_is_back` and `hide_the_hover_film_host`).
+/// A warm model that is the hover's picture on screen is not let go by its TTL, however low the
+/// setting is: `idle_since` is `None` while shown (`the_warm_model_is_back` clears it) and is
+/// stamped again only when `hide_the_hover_film_host` takes it off screen, so the clock counts
+/// off-screen time.
+/// XREF: `src/ui/preview_window/hover_film_host.rs::tick_the_warm_model`.
 #[test]
 fn a_warm_model_on_screen_is_not_let_go_by_its_ttl_until_it_is_hidden_again() {
     use crate::config::config::EngineIdle;

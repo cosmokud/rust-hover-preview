@@ -1,23 +1,22 @@
 use super::*;
 
-// The stand-in for the machine's own `ReleaseCapture` re-entrancy, shared with
-// the tests about the roads a release ends (see `pin_input`).
+// Stand-in for the machine's synchronous `WM_CAPTURECHANGED` re-entrancy on `ReleaseCapture`;
+// shared with the tests about the roads a release ends.
+// XREF: `src/ui/preview_window/tests/pin_input.rs::CapturingWindow`
 use super::pin_input::CapturingWindow;
 
-/// The two settings a sound's card's font is read from — the Audio
-/// Scaling share and the text font size — stood where a test asks and
-/// put back when the guard is dropped, so a test beside this one is
-/// answered with the machine's own whatever this one asserts, even one
-/// that fails on the way (the house pattern: `PinLevels` in
-/// `pin_volume`).
+/// Test guard for `CONFIG.audio_scale` and `CONFIG.text_font_scale_percent`; restores both on
+/// drop (panic-safe). Stands them so a test can show an audio card's font follows
+/// `audio_scale` (`audio_font_scale_percent`) and ignores `text_font_scale_percent`.
+/// XREF: guard pattern also in `src/ui/preview_window/tests/pin_volume.rs::PinLevels`.
 struct CardFontSettings {
     audio_scale: PreviewScale,
     text_font_scale_percent: u32,
 }
 
 impl CardFontSettings {
-    /// Stands the share and the text font size where a test wants them,
-    /// holding what the machine's own settings were to put back.
+    /// Stands `CONFIG.audio_scale` and `CONFIG.text_font_scale_percent`; returns the previous pair
+    /// for `Drop`.
     fn stood_at(audio_scale: PreviewScale, text_font_scale_percent: u32) -> Self {
         let mut config = crate::CONFIG.lock().expect("the configuration");
         let was = CardFontSettings {
@@ -30,8 +29,8 @@ impl CardFontSettings {
         was
     }
 
-    /// Stands the share where a test wants it, the text font size left
-    /// alone, holding what the machine's own settings were to put back.
+    /// Stands only `CONFIG.audio_scale`, leaving `text_font_scale_percent`; returns the previous
+    /// pair for `Drop`.
     fn stood_the_share_at(audio_scale: PreviewScale) -> Self {
         let mut config = crate::CONFIG.lock().expect("the configuration");
         let was = CardFontSettings {
@@ -53,19 +52,15 @@ impl Drop for CardFontSettings {
     }
 }
 
-/// The theme a sound's card is painted with, stood where a test wants it
-/// and put back when the guard is dropped, the way `CardFontSettings`
-/// stands the share and the text font size. The theme is the one setting
-/// a repaint of a card on screen still answers to, so the test that
-/// exercises that stands it where it is not, and a test that fails on the
-/// way still leaves the machine's own theme behind it.
+/// Test guard for `CONFIG.theme`: stands it and restores it on drop (panic-safe).
+/// NOTE: theme and `audio_mark_offset_y` are re-read live by card repaints/relayouts
+/// (`audio_options_of`); only the font scale share is pinned to `MediaData::audio_scale`.
 struct CardThemeSettings {
     theme: TextTheme,
 }
 
 impl CardThemeSettings {
-    /// Stands the theme where a test wants it, holding what the machine's
-    /// own theme was to put back.
+    /// Stands `CONFIG.theme`; returns the previous theme for `Drop`.
     fn stood_at(theme: TextTheme) -> Self {
         let mut config = crate::CONFIG.lock().expect("the configuration");
         let was = CardThemeSettings {
@@ -85,12 +80,10 @@ impl Drop for CardThemeSettings {
     }
 }
 
-/// A sound on disk, probed and remembered the way a hover finds one: the
-/// card a test paints is the card of a file the audio track cache knows,
-/// with a length and four facts a card is worth showing.
-///
-/// The folder is named per test, so a test's file is its own, and the
-/// file is the test's to take away when it is done with it.
+/// Writes a 16-byte MP3 stub named `song.mp3` in the test's own temp subfolder and remembers it
+/// in `audio_track::remember` as FFmpeg MP3, 44.1 kHz stereo, 192 kbit/s, 180.0 s: the probed
+/// track a hover finds in the audio track cache. Caller removes the returned file.
+/// UNIT: `rate` Hz, `bitrate` bit/s, `duration` seconds.
 fn a_remembered_sound(folder: &str) -> PathBuf {
     let folder = std::env::temp_dir().join(folder);
     std::fs::create_dir_all(&folder).expect("a test folder");
@@ -111,13 +104,12 @@ fn a_remembered_sound(folder: &str) -> PathBuf {
     path
 }
 
-/// The three things a pin's end settles that are not the pin, from every road out of it.
-///
-/// The walk the planner is working on, the bubble's drag latch and the box a drag had left
-/// the window at are each somebody else's state, so each has its own owner and its own lock —
-/// but they are settled from the one exit rather than by each road remembering to, which is
-/// the same drift the pin's own state had: a road that forgot one left it standing for a pin
-/// that was gone.
+/// Every pin-end road (`Reason::{Closed, Asked, SwitchedOff, MediaGone, Hung}`) clears the
+/// non-pin state through the single exit `end_pin` -> `end_pin_beside_the_state`. Covered here:
+/// planner slot `PIN_JOBS.0`, bubble latches `PIN_BUBBLE_MOVED`/`PIN_BUBBLE_DRAG`, pending
+/// `PIN_BOX_REQUEST`, static frame hold `PICTURE_HELD_ON_ITS_FRAME`.
+/// WHY: state owned by other locks must not outlive a pin; a road that forgot one would leak
+/// stale drag/box/hold state into the next pin.
 #[test]
 fn no_road_out_of_a_pin_leaves_what_it_left_behind_standing() {
     let _room = the_room_to_itself();
@@ -131,8 +123,8 @@ fn no_road_out_of_a_pin_leaves_what_it_left_behind_standing() {
     ] {
         install(PinnedPreview::for_test());
         PIN_BUBBLE_MOVED.store(true, Ordering::Release);
-        // A hand holding a picture on its frame is the other thing a pin can leave standing: the
-        // hold is a static rather than a field of the pin, so only the take-down can let go of it (see
+        // `PICTURE_HELD_ON_ITS_FRAME` is a process static, not a pin field, so only the pin end can
+        // release it; left held, the next pin of the picture stays frozen (see
         // `hold_the_picture_on_its_frame`).
         hold_the_picture_on_its_frame(true);
         if let Ok(mut drag) = PIN_BUBBLE_DRAG.lock() {
@@ -184,9 +176,8 @@ fn no_road_out_of_a_pin_leaves_what_it_left_behind_standing() {
 fn a_pinned_windows_box_is_its_media_plus_the_room_its_chrome_needs() {
     let content = (100, 130, 500, 600);
 
-    // The box the window stands in is the media's, with a caption taken above it and, for a
-    // kind that plays, a transport bar below it — and the same box read back the other way
-    // round is the media again.
+    // Window box = media box + caption above + transport below; overlay kinds return media as is.
+    // `content_box_of` is the inverse.
     assert_eq!(
         pinned_window_box_of(content, 96, false, false, pinned_caption_height(96, None)),
         (100, 100, 500, 600)
@@ -207,20 +198,19 @@ fn a_pinned_windows_box_is_its_media_plus_the_room_its_chrome_needs() {
         content
     );
 
-    // A kind whose chrome is drawn over its media is its own box: there is no room to take
-    // beside a picture for something painted on top of it.
+    // Overlay chrome (`overlay = true`): window box is the media box; no band room is taken.
     assert_eq!(
         pinned_window_box_of(content, 96, true, true, pinned_caption_height(96, None)),
         content
     );
 
-    // And where each part of the window is drawn: the media between the two bands, or under
-    // the chrome the whole of the window down, with the strips over its first and last rows.
+    // `pinned_band_rows(height, caption, transport, overlay, playlist)`: non-overlay media band is
+    // `(caption, height - caption - transport - playlist)`; overlay is `(0, height)`.
     assert_eq!(pinned_band_rows(500, 30, 30, false, 0), (30, 440));
     assert_eq!(pinned_band_rows(500, 30, 30, true, 0), (0, 500));
 
-    // What the room of a display is follows from the same answer: a pin that keeps its chrome
-    // inside its own box has the whole work area to be placed in.
+    // `pinned_room` insets the work area by caption + transport for non-overlay kinds; overlay
+    // gets the whole work area.
     let bounds = ScreenBounds {
         left: 0,
         top: 0,
@@ -237,14 +227,10 @@ fn a_pinned_windows_box_is_its_media_plus_the_room_its_chrome_needs() {
     );
 }
 
-/// A sound is given no caption at all, which is what makes its card the whole of its window.
-///
-/// The caption a banded kind carries is a band of the window above the media: room for a name
-/// and a row of buttons, and the hand has to be on it to move the window. A sound's card is its
-/// own size, carries its own name at its own top and its own controls on its own row, so a
-/// caption above it would be a second name over the first with a close button on it — and there
-/// would be nothing left of the window under it but the card, which is the whole of what the
-/// window was for.
+/// `pinned_caption_height(dpi, Some(MediaType::Audio)) == 0`: a sound card is the whole window,
+/// so no caption band (name + buttons + window-drag area) sits above it.
+/// CONTRACT: every non-Audio kind and `None` keep the dpi-scaled caption height
+/// (`PIN_CAPTION_PIXELS` logical px); window/band math below also holds with caption 0.
 #[test]
 fn a_sound_is_given_no_caption_above_its_card() {
     assert_eq!(
@@ -253,7 +239,7 @@ fn a_sound_is_given_no_caption_above_its_card() {
         "the card is the whole of a pinned sound's window"
     );
 
-    // Every other kind, and nothing pinned, keep the caption where it has always been.
+    // Every non-Audio kind (and None) returns the same caption height as None.
     for kind in [
         Some(MediaType::StaticImage),
         Some(MediaType::Text),
@@ -269,15 +255,14 @@ fn a_sound_is_given_no_caption_above_its_card() {
         );
     }
 
-    // Which is a band of the window and not a change of what is drawn in it: a sound's window
-    // is the card's box, read back the other way round it is the card again, and the band the
-    // card is drawn in is the whole of the window rather than the rows below a caption.
+    // Round trip with caption 0: window box == media box, `content_box_of` returns it unchanged,
+    // `pinned_band_rows(600, 0, 0, false, 0)` gives `(0, 600)` (whole window).
     let window = pinned_window_box_of((100, 100, 500, 600), 96, false, false, 0);
     assert_eq!(window, (100, 100, 500, 600));
     assert_eq!(content_box_of(window, 96, false, false, 0, 0), window);
     assert_eq!(pinned_band_rows(600, 0, 0, false, 0), (0, 600));
 
-    // A picture's band begins below the caption it has always had.
+    // A picture's band starts below its caption: `(caption, 600 - caption)`.
     let caption = pinned_caption_height(96, None);
     assert_eq!(
         pinned_band_rows(600, caption, 0, false, 0),
@@ -285,8 +270,9 @@ fn a_sound_is_given_no_caption_above_its_card() {
     );
 }
 
-/// There is no band above a sound's card, and so there is no title bar for a press there to be
-/// answered by: what a hand lands on is the card's own row, which is the whole of the window.
+/// `pinned_caption_height(dpi, Some(Audio)) == 0` reaches `pinned_caption_geometry` as
+/// `height == 0`, so the `y < caption.height` caption arm in `pin_input::pinned_press_on` never
+/// matches; presses above the card's rows are answered by the card (or playlist band).
 #[test]
 fn a_sound_with_no_caption_above_it_has_no_band_to_press_in() {
     let _room = the_room_to_itself();
@@ -305,16 +291,18 @@ fn a_sound_with_no_caption_above_it_has_no_band_to_press_in() {
     let caption = pinned_caption_geometry().expect("a caption for a pin that is up");
     assert_eq!(caption.height, 0, "and nothing of one to be in");
 
-    // Every press above the card's own row is the card's own, because there is no row above it
-    // that is anything else (see `pinned_press`).
+    // `(0..caption.height)` is empty: no caption row exists, so `pinned_press_on`'s caption arm is
+    // dead for this pin.
     assert!((0..caption.height).is_empty());
 
     stand_pin(previous_pin);
 }
 
-/// The middle of the card's volume button, in *screen* coordinates: what the cursor has to be
-/// at for the card to answer with that button, and it is read of the card's own arithmetic
-/// rather than counted out here — which is the whole of what the two tests below are about.
+/// Centre of the card's Volume control in screen px:
+/// `audio_preview::control_box(Volume, content width, dpi, current_audio_options(), true)` +
+/// `window_box()` origin + media band top.
+/// NOTE: `sound_pin()` has `audio_scale: None`, so `pinned_audio_options` == `current_audio_options`.
+/// Used by the two hover tests below.
 fn sound_pin_volume_button(pin: &PinnedPreview) -> (i32, i32) {
     let button = audio_preview::control_box(
         CardControl::Volume,
@@ -333,9 +321,9 @@ fn sound_pin_volume_button(pin: &PinnedPreview) -> (i32, i32) {
     )
 }
 
-/// A pointer that has walked off a sound's card leaves no button lit: the card is a media
-/// frame rather than chrome, so what shows the wash is the card's own paint, and the tick that
-/// notices the pointer has gone has to ask for that card rather than for the window.
+/// Pointer off a sound card clears `audio_hovered` and marks `AUDIO_CARD_DIRTY`: the card is a
+/// media frame, not chrome, so `refresh_pin_chrome` returning true is not enough — the card's
+/// own paint must be redone (`render_layered_preview` alone reuses the cached frame).
 #[test]
 fn a_hover_off_the_card_leaves_its_buttons_unlit() {
     let _room = the_room_to_itself();
@@ -348,9 +336,9 @@ fn a_hover_off_the_card_leaves_its_buttons_unlit() {
 
     let now = Instant::now();
 
-    // A pointer on the button lights it, and the caption stays up: for a banded kind the band
-    // is the whole of the window, so a hand anywhere on it has asked for the caption (see
-    // `pin_chrome_near`).
+    // Pointer arrives on the Volume button: `refresh_pin_chrome` returns true because card hover
+    // changed (`pin_audio_hover_refresh`). GOTCHA: a sound pin has `hides_chrome == false`, so the
+    // strip branch (`pin_chrome_near`) never runs for it.
     assert!(
         pin_state().and_then(|mut pinned| {
             let pin = pinned.pin_mut()?;
@@ -364,8 +352,8 @@ fn a_hover_off_the_card_leaves_its_buttons_unlit() {
         "and the button it is on is what the card is painted from"
     );
 
-    // And away from the whole of it, which is where the question is actually answered: the
-    // button is put out, and the card is asked to be painted again.
+    // Pointer off the card: hover clears, `refresh_pin_chrome` true and `AUDIO_CARD_DIRTY` set
+    // (card paint, not chrome).
     AUDIO_CARD_DIRTY.store(false, Ordering::Release);
     assert!(
         pin_state().and_then(|mut pinned| {
@@ -388,16 +376,17 @@ fn a_hover_off_the_card_leaves_its_buttons_unlit() {
     stand_pin(previous_pin);
 }
 
-/// The facts line of a card travels only under a pointer resting on it: the row it is drawn in is
-/// the card's own — stored in the card's pixels, and taken to the card by the media band's top row,
-/// the same subtraction a press on one of its buttons is answered by (see `pin_audio_facts_at`).
+/// The facts line engages only under a pointer resting on it: `pin.audio_facts_rect` is stored
+/// in card px (`note_audio_facts_rect`), and `pin_audio_facts_at` subtracts the media band top
+/// (same transform as `pin_audio_control_at`). `audio_facts_hovered` drives
+/// `audio_facts_line_engaged` -> `NameScroll::set_engaged`; leaving winds the line home.
 #[test]
 fn the_facts_line_is_engaged_by_a_pointer_on_its_own_row() {
     let _room = the_room_to_itself();
 
     let previous_pin = take_pin_for_a_test();
     let mut pin = sound_pin();
-    // The row the take-up writes down, in the card's own pixels (see `note_audio_facts_rect`).
+    // Facts row in card px as `note_audio_facts_rect` stores it: `(left, top, right, bottom)`.
     pin.audio_facts_rect = Some((8, 24, 380, 40));
     let (top, _) = pinned_media_band_rows(&pin);
     let window = pin.window_box();
@@ -430,7 +419,8 @@ fn the_facts_line_is_engaged_by_a_pointer_on_its_own_row() {
         "and the card is asked to be painted again, as much as a lit button does"
     );
 
-    // And off it, which lets the line go: what the loop's own step winds back to the first fact.
+    // Pointer off the line: `audio_facts_hovered` false -> `NameScroll::set_engaged(false)` walks
+    // the marquee home to offset 0 (first fact).
     pin_state().and_then(|mut pinned| {
         let pin = pinned.pin_mut()?;
         Some(refresh_pin_chrome(pin, now, Some((-1000, -1000))))
@@ -444,9 +434,10 @@ fn the_facts_line_is_engaged_by_a_pointer_on_its_own_row() {
     stand_pin(previous_pin);
 }
 
-/// A pin of a sound keeps the box its hover had: the card a hover is measured with and the card a
-/// pin shows are the same size, because the row of buttons on the pinned one is the bar's own row
-/// and the bar is what they are carved out of.
+/// A pinned sound keeps its hover's box: the pinned card's controls (row buttons, window
+/// buttons) fit inside the bar row (`src/text/audio_preview/page.rs::bar_row`,
+/// `control_boxes`), so `audio_preview::measure` returns the same `(width, height)` for the
+/// hover card and the pinned card, and `pinned_audio_card_box` gives the hover's box back.
 #[test]
 fn a_pin_of_a_sound_is_given_the_box_its_controls_fit_inside() {
     let _room = the_room_to_itself();
@@ -491,8 +482,8 @@ fn a_pin_of_a_sound_is_given_the_box_its_controls_fit_inside() {
     let (pinned_width, pinned_height) =
         audio_preview::measure(&pinned, 4096, 2160, 96, options).expect("a measured card");
 
-    // The card a hover is shown and the card a pin shows are the same card, and the controls are
-    // carved out of the bar rather than added to it — so the pin is the hover's box.
+    // Pinned card and hover card measure to the same box: controls are carved out of the bar row,
+    // not added to the card's height.
     assert_eq!(
         (pinned_width, pinned_height),
         (hover_width, hover_height),
@@ -500,11 +491,10 @@ fn a_pin_of_a_sound_is_given_the_box_its_controls_fit_inside() {
              {hover_width}x{hover_height}"
     );
 
-    // Which is the whole of what the take-up re-measures for: the box a pin is
-    // given holds every control its card carries. The box is the audio room —
-    // the room the Audio Scaling setting gives the display the hover stands
-    // on — because that is the room the hover's own card is measured at (see
-    // `audio_box`), and a pin is given the very box its hover was given.
+    // Take-up re-measures the pinned card at the hover's room: `audio_box` measured the hover in
+    // `audio_box_room(work_area, current_audio_scale(), dpi)` (`src/ui/preview_window/dimensions.rs`);
+    // `pinned_audio_card_box` measures the pinned card in the same room at the share pinned from
+    // `MediaData::audio_scale`.
     let room = audio_box_room(work_area_at(100, 100), current_audio_scale(), 96);
     let (room_width, room_height) =
         audio_preview::measure(&hover, room.width, room.height, 96, options)
@@ -519,11 +509,10 @@ fn a_pin_of_a_sound_is_given_the_box_its_controls_fit_inside() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// The card's font is the share's own — the default text size at the
-/// 10% anchor, scaled by the share's fraction of it — and not the text
-/// font size, which sizes every other painted preview: a change to
-/// Text Preview → Font Size leaves a sound's card where it is at every
-/// share.
+/// Audio-card font follows `audio_scale` only: `audio_font_scale_percent` =
+/// `DEFAULT_TEXT_FONT_SCALE_PERCENT` (125) * share / 0.10 (anchor `DEFAULT_AUDIO_SCALE`, 10%),
+/// rounded; `text_font_scale_percent` (`Preview Settings → Text → Font Size`) is ignored.
+/// CONTRACT: 5% -> 63, 25% -> 313 regardless of `text_font_scale_percent`.
 #[test]
 fn a_card_is_built_at_the_share_s_font_not_the_text_s() {
     let _room = the_room_to_itself();
@@ -545,9 +534,9 @@ fn a_card_is_built_at_the_share_s_font_not_the_text_s() {
     );
 }
 
-/// The card a take-up is measured for is drawn again at the box the measurement came to: a pin is
-/// given the box the hover it came from had, and a frame left at some other size is a card
-/// drawn smaller than the window that is showing it.
+/// Take-up redraws the card at the pinned box: `relayout_pinned_media(..., TakeUp)` ->
+/// `MediaData::relayout_audio_card` renders `CURRENT_MEDIA` at the box's `(width, height)`, so
+/// the frame matches the window given it rather than keeping the hover's frame size.
 #[test]
 fn a_taken_up_sound_lays_its_card_out_again_for_the_box_it_is_given() {
     let _room = the_room_to_itself();
@@ -570,7 +559,7 @@ fn a_taken_up_sound_lays_its_card_out_again_for_the_box_it_is_given() {
         },
     );
 
-    // The card the hover drew, which is the card a pin inherits until it lays its own out.
+    // Hover card in `CURRENT_MEDIA` at its measured size: the frame a pin inherits until relayout.
     let hover = audio_card(&path, None, None, 0, 0, None).expect("a card");
     let (width, height) = audio_preview::measure(&hover, 4096, 2160, 96, current_audio_options())
         .expect("a measured card");
@@ -578,8 +567,7 @@ fn a_taken_up_sound_lays_its_card_out_again_for_the_box_it_is_given() {
         *slot = load_audio_card(&path, width, height, 96);
     }
 
-    // And the box a pin of it is measured for, which is the hover's own box: the card a pin shows is
-    // the card a hover drew, controls and all.
+    // Pin box set to the hover's measured box; asserted equal to `pin.content` below.
     let mut pin = sound_pin();
     pin.content = (100, 100, 100 + width as i32, 100 + height as i32);
     let content = pin.content;
@@ -596,10 +584,9 @@ fn a_taken_up_sound_lays_its_card_out_again_for_the_box_it_is_given() {
         content.2 - content.0
     );
 
-    // The clock a take-up hands over: where the player is, how far a name has been scrolled,
-    // and what the row of controls is saying. What is under the last of them is written here
-    // rather than read of a standing pin, because a test that stands one shares a value the
-    // whole process is reading (see `pin_window::PIN_TESTS_ONE_AT_A_TIME`).
+    // `AudioCardClock` as the loop hands it over: player position (`started`/`from`/`paused`),
+    // marquee offsets, dpi and the `CardChrome` controls snapshot. `chrome` is written inline
+    // because `pinned_audio_chrome` reads the standing pin (`PIN_STATE`), not this local one.
     relayout_pinned_media(
         &path,
         content,
@@ -641,15 +628,10 @@ fn a_taken_up_sound_lays_its_card_out_again_for_the_box_it_is_given() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A repaint of a card on screen keeps the frame it was painted
-/// at: the options a sound's card is drawn with are part of the
-/// drawing, so the clock-and-bar repaint paints with the options
-/// the frame was first painted with, and a change to Audio
-/// Scaling — the configuration moved on to another share — reaches
-/// the next hover and the next pin only, the bargain every other
-/// Scaling setting already makes. The card's clock and its creeping
-/// bar keep their own cadence; only the size they are painted at
-/// stays where it was.
+/// A repaint of a card on screen keeps its font share: `MediaData::audio_scale` is captured at
+/// `load_audio_card`, and `refresh_audio_card` paints with `audio_options_of(scale)` (font from
+/// that share; theme and `audio_mark_offset_y` re-read live from `CONFIG`). An Audio Scaling
+/// change reaches the next hover/pin only, never a frame already on screen.
 #[test]
 fn a_repaint_keeps_the_frame_it_was_painted_at() {
     let _room = the_room_to_itself();
@@ -657,8 +639,8 @@ fn a_repaint_keeps_the_frame_it_was_painted_at() {
 
     let path = a_remembered_sound("rust-hover-preview-pin-sound-repaint");
 
-    // The card a hover shows, loaded into the media slot: the
-    // frame's first painting, at the anchor's share.
+    // Hover card loaded at the anchor share: `load_audio_card` records
+    // `audio_scale: Some(current_audio_scale())` — the frame's first painting.
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let painted_with = current_audio_scale();
     let hover = audio_card(&path, None, None, 0, 0, None).expect("a card");
@@ -674,12 +656,11 @@ fn a_repaint_keeps_the_frame_it_was_painted_at() {
         .and_then(|mut media| media.take())
         .expect("a card in the media slot");
 
-    // The configuration moves on to another share.
+    // Config moves to another share (25%).
     drop(_settings);
     let _moved = CardFontSettings::stood_the_share_at(PreviewScale::Percent(25));
 
-    // The clock-and-bar repaint, handed a clock, a chrome and a
-    // name offset the way the loop hands them over.
+    // Clock-and-bar repaint (`refresh_audio_card`) with the clock/chrome/offsets the loop passes.
     let chrome = Some(CardChrome {
         detached: false,
         playing: false,
@@ -694,13 +675,9 @@ fn a_repaint_keeps_the_frame_it_was_painted_at() {
         "the card is repainted"
     );
 
-    // The frame it leaves is the frame the anchor's font paints:
-    // the same box, and the same pixels as a render of the same
-    // card into the same box at the anchor's options — with the
-    // theme the configuration now answers, which is the one
-    // setting a repaint still follows. A render is deterministic,
-    // so the pixel equality holds, and it is the assertion that
-    // the repaint did not follow the configuration.
+    // Expected frame: same box and pixels as a render of the same card at
+    // `audio_options_of(painted_with)` (anchor font + live theme/mark offset). Equality proves the
+    // repaint kept the anchor share, not the moved 25% share.
     let frame = media.frames.first().expect("a frame").clone();
     assert_eq!(
         (frame.width, frame.height),
@@ -722,15 +699,13 @@ fn a_repaint_keeps_the_frame_it_was_painted_at() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A pin answers its controls at the share it was taken up at:
-/// the options the card was taken up with are the options the
-/// card is drawn at for as long as the pin is up, so the card's
-/// own arithmetic — the control a press is answered with, the
-/// window buttons' band, the volume popup's geometry — is
-/// answered against the layout the card is drawn in after the
-/// configuration has moved on to another share, so a press lands
-/// on the control as drawn. A walk is a fresh take-up — its media
-/// is freshly loaded — so it takes up the new share.
+/// A pin answers its controls at the font share it was taken up at (`pin.audio_scale`, copied
+/// from `MediaData::audio_scale`): `pinned_audio_options` keeps that share's
+/// `font_scale_percent` while theme/mark offset stay live, so press hit-testing
+/// (`pin_audio_control_at`), the window-button band (`pin_audio_window_buttons_at`) and volume
+/// popup geometry (`pinned_audio_volume_popup`) follow the drawn layout after `CONFIG.audio_scale`
+/// moves. A walk is a fresh take-up over freshly loaded media (`load_audio_card`), so it picks
+/// up the new share.
 #[test]
 fn a_pin_answers_its_controls_at_the_share_it_was_taken_up_at() {
     let _room = the_room_to_itself();
@@ -740,9 +715,8 @@ fn a_pin_answers_its_controls_at_the_share_it_was_taken_up_at() {
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let previous_pin = take_pin_for_a_test();
 
-    // A card in the media slot at the anchor, which is what a
-    // take-up of a sound takes its options from: the frame's
-    // first painting, at the share the card is to be drawn at.
+    // Hover card at the anchor share loaded into `CURRENT_MEDIA`; `load_audio_card` stores
+    // `audio_scale: Some(anchor)`, which `take_up_pinned_window` copies to `pin.audio_scale`.
     let hover = audio_card(&path, None, None, 0, 0, None).expect("a card");
     let (width, height) = audio_preview::measure(&hover, 4096, 2160, 96, current_audio_options())
         .expect("a measured card");
@@ -752,15 +726,12 @@ fn a_pin_answers_its_controls_at_the_share_it_was_taken_up_at() {
     let pin = take_up_pinned_window(&path, (100, 100, 100 + width as i32, 100 + height as i32));
     let anchor = current_audio_scale();
 
-    // The configuration moves on to another share.
+    // Config moves to 25%.
     drop(_settings);
     let _moved = CardFontSettings::stood_the_share_at(PreviewScale::Percent(25));
 
-    // The control a press is answered with, at the centre of the
-    // anchor's volume button: the button the card's own
-    // arithmetic puts there at the share the card is drawn at,
-    // which is the share the pin remembers rather than the share
-    // the configuration now answers.
+    // Volume button box at anchor options; a press at its centre (window coords = card + band top)
+    // is answered against the drawn layout, not the 25% config.
     let button = audio_preview::control_box(
         CardControl::Volume,
         (pin.content.2 - pin.content.0).max(1) as u32,
@@ -780,10 +751,8 @@ fn a_pin_answers_its_controls_at_the_share_it_was_taken_up_at() {
         "the press is answered against the layout the card is drawn in"
     );
 
-    // The window buttons' band is the anchor's: a hand in the
-    // band the anchor's buttons stand in and across their columns
-    // is a hand near the buttons, and a hand one row past it is
-    // not.
+    // Window-button band from anchor options: `x` is the AlwaysOnTop button's centre; `band - 1`
+    // satisfies `y < window_button_band`, `band` is one row past it.
     let band = audio_preview::window_button_band(pin.dpi, audio_options_of(anchor));
     let on_a_button = audio_preview::control_box(
         CardControl::AlwaysOnTop,
@@ -803,9 +772,8 @@ fn a_pin_answers_its_controls_at_the_share_it_was_taken_up_at() {
         "while a hand one row below it is a hand past the buttons"
     );
 
-    // And the volume popup hangs off the anchor's button box —
-    // the panel floating over the very button it was opened from,
-    // not over where the moved share's button would have been.
+    // Volume popup hangs off the anchor's Volume box (`pinned_audio_volume_button` uses
+    // `pinned_audio_options`), not off where the moved share would put the button.
     let popup = pinned_audio_volume_popup(&pin).expect("a popup over the card's own button");
     let expected = pin_chrome::volume_popup_from_button(
         RECT {
@@ -821,11 +789,8 @@ fn a_pin_answers_its_controls_at_the_share_it_was_taken_up_at() {
     );
     assert_eq!(popup.track, expected.track, "and its groove with it");
 
-    // Then walk: the media slot is given a card freshly loaded at
-    // the moved share, and the pin taken up over it is a fresh
-    // take-up, which asks the configuration — the next pin gets
-    // the new share, and its controls are answered at the new
-    // share's layout.
+    // Walk: `CURRENT_MEDIA` reloaded at the moved share, `take_up_pinned_window` again -> new
+    // `pin.audio_scale`; controls then answer at the new share's layout.
     stand_pin(Some(pin));
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
         *slot = load_audio_card(&path, width, height, 96);
@@ -858,12 +823,10 @@ fn a_pin_answers_its_controls_at_the_share_it_was_taken_up_at() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A repaint still follows the Theme setting: what the remembered
-/// options freeze is the size the card is drawn at, not the theme,
-/// so a change to the theme re-styles a card on screen — the
-/// repaint composes the configuration's theme over the remembered
-/// font size — even as a change to the share leaves the card
-/// where it is.
+/// A repaint follows the live theme: `audio_options_of(scale)` re-reads `CONFIG.theme` (and
+/// `audio_mark_offset_y`) on every paint while the font share stays pinned to
+/// `MediaData::audio_scale`. A theme change restyles a card on screen; an Audio Scaling change
+/// does not resize it.
 #[test]
 fn a_repaint_still_follows_the_theme_setting() {
     let _room = the_room_to_itself();
@@ -871,7 +834,7 @@ fn a_repaint_still_follows_the_theme_setting() {
 
     let path = a_remembered_sound("rust-hover-preview-pin-sound-theme");
 
-    // The frame's first painting, at the anchor's share.
+    // First painting at the anchor share.
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let painted_with = current_audio_scale();
     let painted_theme = current_audio_theme();
@@ -888,10 +851,8 @@ fn a_repaint_still_follows_the_theme_setting() {
         .and_then(|mut media| media.take())
         .expect("a card in the media slot");
 
-    // The share moved on, and the theme stood where it is not: the
-    // configuration's opposite of the painted one, so the repaint
-    // has a theme to follow that the frame it is repainting did
-    // not paint with.
+    // Share moves to 25% and theme is set to the opposite of the painted one (Dark <-> Light;
+    // Custom -> Dark), so the repaint has a new theme to follow.
     drop(_settings);
     let _moved = CardFontSettings::stood_the_share_at(PreviewScale::Percent(25));
     let opposite = match painted_theme {
@@ -919,11 +880,9 @@ fn a_repaint_still_follows_the_theme_setting() {
         "the card is repainted"
     );
 
-    // The pixels are a render at the *configuration's* theme over
-    // the *remembered* font size — the composition, externally. A
-    // render at the moved share's font, or at the painted theme,
-    // is a different painting, so the equality is the assertion
-    // that the repaint followed the theme and nothing else.
+    // Expected pixels: render at `audio_options_of(painted_with)` = live (opposite) theme + anchor
+    // font. A render at the moved 25% font or the painted theme would differ, so equality proves
+    // the repaint followed the theme and kept the font share.
     let frame = media.frames.first().expect("a frame").clone();
     let card = audio_card(&path, Some(67.0), Some(180.0), 0, 0, chrome).expect("a card");
     let (pixels, ..) =
@@ -940,15 +899,10 @@ fn a_repaint_still_follows_the_theme_setting() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A pin taken up after a change to Audio Scaling keeps the
-/// hover's size: the box a pin of a sound is given is the box
-/// of the card as it is drawn — at the share its frame was
-/// painted at — and not the box the share the configuration
-/// now answers names, so a hover whose card is on screen when
-/// the setting moves is pinned at the size it was showing at,
-/// and the window pinning it is not resized by the pinning.
-/// The pin's controls answer at the anchor's layout, the
-/// layout the card is drawn in.
+/// A pin taken up after Audio Scaling moves keeps the hover's size:
+/// `take_up_pinned_window_with_facts` re-measures the card at `MediaData::audio_scale` (the
+/// frame's painted share), not `current_audio_scale()`, so the pinning window is not resized by
+/// the moved config; its controls answer at that same pinned share.
 #[test]
 fn a_pin_taken_up_after_a_change_keeps_the_hovers_size() {
     let _room = the_room_to_itself();
@@ -958,9 +912,7 @@ fn a_pin_taken_up_after_a_change_keeps_the_hovers_size() {
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let previous_pin = take_pin_for_a_test();
 
-    // The hover's card, loaded into the media slot at the
-    // anchor, and the hover's box measured at the anchor: the
-    // box the hover was given.
+    // Hover card loaded at anchor; hover box measured at the anchor in `audio_box_room`.
     let hover = audio_card(&path, None, None, 0, 0, None).expect("a card");
     let anchor = current_audio_scale();
     let room = audio_box_room(work_area_at(100, 100), anchor, 96);
@@ -982,16 +934,13 @@ fn a_pin_taken_up_after_a_change_keeps_the_hovers_size() {
         *slot = load_audio_card(&path, hover_width, hover_height, 96);
     }
 
-    // The configuration moves on to another share, and the
-    // hover — whose card is on screen at the anchor — is
-    // pinned over the box it was showing at.
+    // Config moves to 25%; the hover is pinned over `hover_box` at the anchor.
     drop(_settings);
     let _moved = CardFontSettings::stood_the_share_at(PreviewScale::Percent(25));
     let pin = take_up_pinned_window(&path, hover_box);
 
-    // The pin's box is the hover's box — the box the hover
-    // was given — and not the box the moved share names,
-    // which is a bigger window around the same card.
+    // Measure at the moved share gives a different box (`moved_box != hover_box`); the pin's
+    // `content` equals `hover_box`.
     let moved_room = audio_box_room(work_area_at(100, 100), current_audio_scale(), 96);
     let (moved_width, moved_height) = audio_preview::measure(
         &hover,
@@ -1021,9 +970,7 @@ fn a_pin_taken_up_after_a_change_keeps_the_hovers_size() {
         "the pin's window is not resized to the box the moved share names"
     );
 
-    // The pin's controls still answer at the anchor's layout:
-    // the volume button the anchor's font puts there is the
-    // control a press at its centre lands on.
+    // Volume button at anchor options; a press at its centre maps to `CardControl::Volume`.
     let button = audio_preview::control_box(
         CardControl::Volume,
         (pin.content.2 - pin.content.0).max(1) as u32,
@@ -1050,13 +997,9 @@ fn a_pin_taken_up_after_a_change_keeps_the_hovers_size() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A relayout of a card on screen keeps the share it was
-/// painted at: the layout a maximize or a resize asks for is
-/// asked of the frame as it stands, so the card is laid out
-/// again into the new box at the share its frame was first
-/// painted at — at the anchor's font — and not at the share
-/// the configuration has moved on to. The window the card is
-/// in changes size; the card stays one card at its own share.
+/// Relayout of a card on screen (maximize/resize) keeps the share its frame was painted at:
+/// `relayout_audio_card` renders the new box with `audio_options_of(self.audio_scale)`, not
+/// `current_audio_scale()`. The window box changes; the card's font share stays.
 #[test]
 fn a_relayout_of_a_card_on_screen_keeps_the_share_it_was_painted_at() {
     let _room = the_room_to_itself();
@@ -1064,7 +1007,7 @@ fn a_relayout_of_a_card_on_screen_keeps_the_share_it_was_painted_at() {
 
     let path = a_remembered_sound("rust-hover-preview-pin-sound-relayout-share");
 
-    // The frame's first painting, at the anchor's share.
+    // First painting at the anchor share.
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let anchor = current_audio_scale();
     let hover = audio_card(&path, None, None, 0, 0, None).expect("a card");
@@ -1079,13 +1022,11 @@ fn a_relayout_of_a_card_on_screen_keeps_the_share_it_was_painted_at() {
         .and_then(|mut media| media.take())
         .expect("a card in the media slot");
 
-    // The configuration moves on to another share.
+    // Config moves to 25%.
     drop(_settings);
     let _moved = CardFontSettings::stood_the_share_at(PreviewScale::Percent(25));
 
-    // The relayout a maximize or a resize asks for, at a box
-    // of a different size than the frame's, with the clock
-    // the loop hands over.
+    // Relayout to a different box (`width + 120`, `height + 60`) with the loop's clock snapshot.
     let chrome = Some(CardChrome {
         detached: false,
         playing: false,
@@ -1115,13 +1056,8 @@ fn a_relayout_of_a_card_on_screen_keeps_the_share_it_was_painted_at() {
         "the card is laid out again"
     );
 
-    // The frame it leaves is a render of the same card into
-    // that same box at the anchor's options — the theme the
-    // configuration now answers over the font the anchor's
-    // share names — and not a render at the moved share's
-    // font. A render is deterministic, so the pixel equality
-    // holds, and it is the assertion that the relayout did
-    // not follow the configuration.
+    // Expected frame: render into `size` at `audio_options_of(anchor)` (live theme + anchor font),
+    // not the moved share's font; pixel equality proves the relayout kept the share.
     let frame = media.frames.first().expect("a frame").clone();
     assert_eq!(
         (frame.width, frame.height),
@@ -1142,9 +1078,9 @@ fn a_relayout_of_a_card_on_screen_keeps_the_share_it_was_painted_at() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// The band a `Audio → Pin Mode → Playlist → Always Open Playlist` opens is the one a press opens:
-/// a sound taken up pinned comes up with it under the card, and nothing of another kind's window
-/// grows for a row that is only ever a sound's.
+/// Test guard for `CONFIG.pin_mode_audio_playlist_always_open`
+/// (`Preview Settings → Audio → Pin Mode → Playlist → Always Open Playlist`): restores on drop.
+/// The row gates `pin_playlist::open_for_the_card` at `pin_window::install` for sound cards only.
 struct AlwaysOpenPlaylist(bool);
 
 impl AlwaysOpenPlaylist {
@@ -1165,12 +1101,11 @@ impl Drop for AlwaysOpenPlaylist {
     }
 }
 
-/// A band under a pinned sound's card grows the window downward and leaves the card exactly where
-/// it was: the same box, the same first row, and the same media band — the rows the band takes are
-/// window the card never had, not rows of the card given away.
-///
-/// The band is the session's rather than the pin's (it is remembered so that the next pin comes up
-/// with it), so the test puts it back down before it ends.
+/// A band under a pinned sound grows `window_box()` downward and leaves `pin.content` alone:
+/// band top == card height, media band stays `(0, card height)` (no card stretch), and `toggle`
+/// marks `DIRTY` so the tick owes a repaint on open (grow) and close (shrink).
+/// NOTE: `OPEN`/`HEIGHT` are session statics, not pin fields; the test toggles the band down
+/// before ending.
 #[test]
 fn a_band_under_a_card_grows_the_window_and_leaves_the_card_alone() {
     let _room = the_room_to_itself();
@@ -1219,8 +1154,8 @@ fn a_band_under_a_card_grows_the_window_and_leaves_the_card_alone() {
         "and the card's own box is the one it was taken up with"
     );
 
-    // The media band is the card's rows and no more of them: what the band took is window the card
-    // was never drawn in, which is what keeps `compose_media_into_band` from stretching it.
+    // Media band is only the card's rows: `pinned_band_rows` subtracts `playlist_rows`, keeping
+    // `compose_media_into_band` from stretching the card into band rows.
     let (top, rows) = pinned_media_band_rows(&pin);
     assert_eq!(
         top, 0,
@@ -1241,9 +1176,9 @@ fn a_band_under_a_card_grows_the_window_and_leaves_the_card_alone() {
     );
 }
 
-/// `Always Open Playlist` is what gives a sound taken up pinned its band with no press behind it:
-/// the window comes up grown the way a press grows it, and the band put away by a hand stays away
-/// until the card is taken up again.
+/// `Always Open Playlist` on: `pin_window::install` -> `pin_playlist::open_for_the_card` opens the
+/// band on a sound take-up (height > 0, no press). A band closed by hand stays closed until the
+/// next take-up; a take-up with the row off opens nothing.
 #[test]
 fn always_open_playlist_gives_a_sound_its_band_at_the_take_up() {
     let _room = the_room_to_itself();
@@ -1281,12 +1216,11 @@ fn always_open_playlist_gives_a_sound_its_band_at_the_take_up() {
     stand_pin(previous_pin);
 }
 
-/// A window carried is a place and not a size, and the band under a card is the window's: the box a
-/// move reads back out of the window it left is the card's own.
-///
-/// A move that read the band back as content would hand the card the rows of its own playlist, and
-/// then measure the window as that taller card plus a band again — a card stretched down a window
-/// that walks off the screen one drag at a time (see `content_box_of`).
+/// Moving a banded window reads content back through
+/// `content_box_of(carried, dpi, transport_bar, overlay, caption, band)`: band rows come off the
+/// window, so the card keeps its size and only moves. Treating band rows as content would grow
+/// the card and window by a band on every drag.
+/// INVARIANT: `pinned_window_box_of(content, ...) + band == carried`.
 #[test]
 fn a_move_over_a_band_leaves_the_card_the_box_it_had() {
     let _room = the_room_to_itself();
@@ -1295,7 +1229,7 @@ fn a_move_over_a_band_leaves_the_card_the_box_it_had() {
     pin_playlist::toggle(&pin);
     let (_, band) = pin_playlist::pin_playlist_band(&pin).expect("the band the hand just opened");
 
-    // The window carried a hundred pixels right and two hundred down.
+    // Window carried +100 px right, +200 px down.
     let window = pin.window_box();
     let carried = (
         window.0 + 100,
@@ -1323,7 +1257,7 @@ fn a_move_over_a_band_leaves_the_card_the_box_it_had() {
         "and it was carried where the hand carried it"
     );
 
-    // And the two roads are one: the window that content stands in is the window the drag left.
+    // Round trip: `pinned_window_box_of(content, ...)` + band rows == the carried window.
     let measured = pinned_window_box_of(
         content,
         pin.dpi,
@@ -1340,12 +1274,10 @@ fn a_move_over_a_band_leaves_the_card_the_box_it_had() {
     pin_playlist::toggle(&pin);
 }
 
-/// A press the band took is a press the band gives back, and only that one: the flag a release is
-/// answered by is spent where it is read.
-///
-/// A flag left standing is the release of every drag, every caption button and every seek the card
-/// begins afterwards, taken for a press the band is still holding — a window left carrying the
-/// pointer for the rest of the run, and a bar that never lets go of a seek.
+/// A press the band took is answered by the next release once, then the flag is spent:
+/// `pin_playlist::release` consumes `pressed` (`std::mem::take`) and returns false when it was
+/// clear. A leftover `pressed` would make later releases (card drag/seek/caption) answer as the
+/// band's; only `resizing`/`thumb`/`selecting` release capture.
 #[test]
 fn a_press_the_band_took_is_given_back_by_the_release_that_follows_it() {
     let _room = the_room_to_itself();
@@ -1361,8 +1293,8 @@ fn a_press_the_band_took_is_given_back_by_the_release_that_follows_it() {
         "the band owes a paint for the rows it just built"
     );
 
-    // A row of the band, and a press on it: the band's own, and not the window's to carry. The row
-    // is taken past the band's own pad, which is the part of it a press picks nothing in.
+    // Press inside band row 0: local y = `row_height(1.0) / 2 + 12` = 34, past the 10 px `rows_top`
+    // pad and inside row 0 (10..54 at 96 dpi).
     let row = band_top + pin_chrome::playlist_row_height(1.0) / 2 + 12;
     assert!(row < band_top + band_height, "a row inside the band");
     assert!(
@@ -1370,8 +1302,8 @@ fn a_press_the_band_took_is_given_back_by_the_release_that_follows_it() {
         "a press on a row is the band's"
     );
 
-    // The release that follows it is the band's too — once, and only once: the press it answers is
-    // spent by it, so the next release the window is sent is the window's again.
+    // First release is the band's and consumes `pressed`; a second release with no press behind it
+    // returns false (the window's).
     assert!(
         unsafe { pin_playlist::release(HWND::default()) },
         "the release of a press the band took is the band's"
@@ -1381,24 +1313,23 @@ fn a_press_the_band_took_is_given_back_by_the_release_that_follows_it() {
         "and a release with no press behind it is the window's"
     );
 
-    // And the band is put back down, so the next test does not come up with one.
+    // Close the band (session `OPEN`) before restoring the previous pin.
     let opened = pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     assert!(opened.is_some(), "the pin the test stood up");
     stand_pin(previous_pin);
 }
 
-/// A pointer in the band is the row of the band it is over, read off the screen row the tick reads
-/// the cursor at: the band begins at the window's own row `band_top`, and a row counted in the
-/// window's rows instead is one that far down the list — a band no hand is ever on, and a name
-/// nothing carries (see `pin_playlist::pin_playlist_hover_refresh`).
+/// Tick hover in the band: `pin_playlist_hover_refresh(pin, hwnd, cursor)` maps the screen cursor
+/// through the live window (`pin_input::the_point_in_the_window`) and `hover_at_the_band`
+/// subtracts the band's `top` once, so a pointer at window row `band_top + row_height/2` names
+/// band row 0. A marquee exists only for names wider than the name column (`name_travel`).
 #[test]
 fn a_pointer_in_the_band_is_a_row_of_the_band() {
     let _room = the_room_to_itself();
 
     let previous_pin = take_pin_for_a_test();
     let mut pin = sound_pin();
-    // A name the band's column has no room for, so that the row the hand is on is a name that
-    // marquees rather than one drawn once and held.
+    // Overflowing file name (unique to this test) so row 0 gets a marquee.
     pin.path = PathBuf::from(
         "a mixdown of a very long name indeed, and one no column of a band holds.mp3",
     );
@@ -1407,16 +1338,15 @@ fn a_pointer_in_the_band_is_a_row_of_the_band() {
         pin_playlist::pin_playlist_band(&pin).expect("the band the hand just opened");
     let window = pin.window_box();
     let row = pin_chrome::playlist_row_height(pin.dpi as f32 / 96.0) / 2;
-    // The window a pointer's own place is read against, standing where the pin's box says it does:
-    // a screen row is a row of a window only the window itself can answer (see
-    // `pin_input::the_point_in_the_window`).
+    // Suite window placed at `window_box()`: the tick reads rows from the real client rect, not
+    // from arithmetic on the pin's projected box (`pin_input::the_point_in_the_window`).
     let hwnd = unsafe {
         a_window_of_the_suite(WINDOW_EX_STYLE::default(), w!("STATIC"), WS_POPUP, window)
     };
     stand_pin(Some(pin));
     pin_playlist::refresh_the_rows();
 
-    // The pointer inside the band's own first row, as the screen row the tick reads it at.
+    // Screen point inside band row 0 (client y = band_top + row_height/2).
     let cursor = Some((window.0 + 40, window.1 + band_top + row));
     let asked = |cursor| {
         pin_state()
@@ -1435,9 +1365,8 @@ fn a_pointer_in_the_band_is_a_row_of_the_band() {
         Some(scroll),
         "the pointer in the band's first row is on the row the band draws first"
     );
-    // The name the hand is on is one the band carries: a marquee is only ever set up for a name the
-    // column has no room for, so a row that has one is a row wider than the band (see
-    // `pin_playlist::set_the_marquee`).
+    // `set_the_marquee` creates a marquee only for names that overflow (`name_travel` is `Some`
+    // only when travel > 0), so a marquee row is a name wider than the band.
     assert!(
         pin_playlist::the_marquees_in_hand()
             .iter()
@@ -1446,27 +1375,25 @@ fn a_pointer_in_the_band_is_a_row_of_the_band() {
     );
     assert!(!asked(cursor), "the same row again is no change");
 
-    // SAFETY: the window is the suite's own, and this is the road one is put away down.
+    // SAFETY: `hwnd` is this test's suite window (`a_window_of_the_suite`); this is its teardown.
     unsafe { put_away_a_window_of_the_suite(hwnd) };
     let opened = pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     assert!(opened.is_some(), "the pin the test stood up");
     stand_pin(previous_pin);
 }
 
-/// **A row the hand is on is the row the tick is on**, whichever of the two roads reads the pointer:
-/// the move the window is sent carries its own rows, and the tick reads the cursor off the screen.
-/// Two readings of the band's geometry were two answers, and the tick's — counted from the window's
-/// own top rather than from the band's — cleared the row the move had just named, so a name
-/// travelling across a row the hand was merely *on* stopped while one on a row it had *picked* went
-/// on (see `pin_playlist::hover` and `pin_playlist::pin_playlist_hover_refresh`).
+/// Both pointer roads must name the same band row: move (`pin_playlist::hover`, client coords)
+/// and tick (`pin_playlist::pin_playlist_hover_refresh`, screen cursor mapped by
+/// `pin_input::the_point_in_the_window`) both go through `hover_at_the_band`, which subtracts
+/// the band's `top` once. GOTCHA: counting rows from the window's own top clears the row the
+/// move named, stopping marquee travel on a hovered/shown row.
 #[test]
 fn a_row_the_hand_is_on_survives_the_tick_that_reads_the_pointer() {
     let _room = the_room_to_itself();
 
     let previous_pin = take_pin_for_a_test();
     let mut pin = sound_pin();
-    // A name the band's column has no room for, and one no other test of a band names: the row a
-    // hand is on is only a name that marquees for a row the band had to build afresh.
+    // Overflowing name unique to this test so the hovered row gets a marquee.
     pin.path =
         PathBuf::from("a mixdown long enough that no column of a band holds the whole of it.mp3");
     pin_playlist::toggle(&pin);
@@ -1496,8 +1423,7 @@ fn a_row_the_hand_is_on_survives_the_tick_that_reads_the_pointer() {
         "and that is the row the name is set up for, held at its resting place"
     );
 
-    // The tick that reads the same pointer off the screen: the row is the row, so there is
-    // nothing to change and the name is still the name.
+    // Tick reads the same client row back from its screen point: no change, hovered stays Some(0).
     let at = |at| {
         pin_state()
             .and_then(|pinned| {
@@ -1523,8 +1449,7 @@ fn a_row_the_hand_is_on_survives_the_tick_that_reads_the_pointer() {
         "and the name the tick has to carry is still on it"
     );
 
-    // And carried on: a tick past the row's hold moves the name along it, which is the whole of
-    // what a tick that cleared the hover would have stopped.
+    // Tick past `NAME_HOLD`: `the_tick_is_owed_a_repaint` advances the marquee on row 0 (offset > 0).
     std::thread::sleep(audio_preview::NAME_HOLD + std::time::Duration::from_millis(60));
     pin_playlist::the_tick_is_owed_a_repaint();
     let offset = pin_playlist::the_marquees_in_hand()
@@ -1534,10 +1459,9 @@ fn a_row_the_hand_is_on_survives_the_tick_that_reads_the_pointer() {
         .expect("the name still marqueed on the row the hand is on");
     assert!(offset > 0, "and it has moved along it");
 
-    // A pointer that has left the window is on no row at all — and the name it was carrying is not
-    // stopped where it stands, nor given up: it is on its way back to its resting place, and the row
-    // the pin is showing is one the band carries whatever the hand does (see
-    // `pin_playlist::set_the_marquee`).
+    // Pointer left the window -> no row (`hovered = None`), but the marquee on row 0 stays: row 0
+    // is also `showing`, and `set_the_marquee` travels `[hovered, picked, showing, named]`, so a
+    // showing row stays engaged.
     assert!(
         at(Some((window.0 - 10, window.1 + band_top + row))),
         "a pointer beside the window is on nothing of it"
@@ -1554,18 +1478,16 @@ fn a_row_the_hand_is_on_survives_the_tick_that_reads_the_pointer() {
         "and the name it left behind is still the band's to carry"
     );
 
-    // SAFETY: the window is the suite's own, and this is the road one is put away down.
+    // SAFETY: `hwnd` is this test's suite window (`a_window_of_the_suite`); this is its teardown.
     unsafe { put_away_a_window_of_the_suite(hwnd) };
     let opened = pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     assert!(opened.is_some(), "the pin the test stood up");
     stand_pin(previous_pin);
 }
 
-/// **A row is a row of the window, at the scale the window is drawn at**: a display at 144% is where
-/// the box the pin's content projects and the rect the window really rests in stop being the same
-/// numbers, and the tick that read the row off the box instead cleared the one the move had named —
-/// a name on a row the hand was merely *on* stopped, while one on a row it had *picked* went on (see
-/// `pin_playlist::pin_playlist_hover_refresh` and `pin_input::the_point_in_the_window`).
+/// Tick hover reads rows from the window's live client rect, not from `pin.window_box()`: at
+/// 144% DPI (`pin.dpi = 144`) the window can stand at a different screen origin than the
+/// projected box (test places it +213/+307). Move and tick must still name the same row.
 #[test]
 fn a_row_the_hand_is_on_is_a_row_of_the_window_at_any_scale() {
     let _room = the_room_to_itself();
@@ -1582,9 +1504,8 @@ fn a_row_the_hand_is_on_is_a_row_of_the_window_at_any_scale() {
         pin_playlist::pin_playlist_band(&pin).expect("the band the hand just opened");
     let row = pin_chrome::playlist_row_height(pin.dpi as f32 / 96.0) / 2;
 
-    // The window stands a window's own distance away from the box the pin is laid out in, and is the
-    // size the pin asks its window to be: what the tick reads back is the window's rows, and a box
-    // it cannot be asked about.
+    // Suite window at the pin's size but offset from `window_box()` (+213, +307): the tick must
+    // map through the window itself (`pin_input::the_point_in_the_window`), not the projected box.
     let window = pin.window_box();
     let (width, height) = pin.window_size();
     let stands_at = (
@@ -1619,8 +1540,8 @@ fn a_row_the_hand_is_on_is_a_row_of_the_window_at_any_scale() {
         "the name is set up for the row the move named, at 144%"
     );
 
-    // The same pointer read off the screen, the way the tick reads it: the window's own client point
-    // is that same row, so nothing of the band's changes and the name is still the name.
+    // Same client point taken to screen and back through `the_point_in_the_window`: row 0, no
+    // change.
     let at = |at| {
         pin_state()
             .and_then(|pinned| {
@@ -1657,20 +1578,18 @@ fn a_row_the_hand_is_on_is_a_row_of_the_window_at_any_scale() {
         .expect("the name still marqueed on the row the hand is on");
     assert!(offset > 0, "and it has moved along it");
 
-    // SAFETY: the window is the suite's own, and this is the road one is put away down.
+    // SAFETY: `hwnd` is this test's suite window (`a_window_of_the_suite`); this is its teardown.
     unsafe { put_away_a_window_of_the_suite(hwnd) };
     let opened = pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     assert!(opened.is_some(), "the pin the test stood up");
     stand_pin(previous_pin);
 }
 
-/// **A name the band lets go of parks rather than snapping home.** A row the hand has left is a name
-/// on its way back to its resting place — the card's own rule for the line beside its name — so what
-/// the eye sees is the name walking back under its column rather than jumping to the front of it (see
-/// `pin_playlist::set_the_marquee` and `audio_preview::NameScroll::set_engaged`).
-///
-/// The row travelled here is one the pin is **not** showing, because a highlighted row and a playing
-/// one travel whatever the hand does: only a row the hand alone was carrying is ever let go of.
+/// A released marquee walks home smoothly instead of jumping to 0: `set_the_marquee` calls
+/// `NameScroll::set_engaged(false)`, and `NameScroll::advance` then moves monotonically toward
+/// 0 with holds ignored until `moves()` is false (dropped from `marquees`).
+/// NOTE: the travelled row must be neither `showing` nor `picked` — those stay engaged whatever
+/// the hand does; only a purely hovered row is released.
 #[test]
 fn a_name_the_band_lets_go_of_parks_before_it_stops() {
     let _room = the_room_to_itself();
@@ -1683,8 +1602,8 @@ fn a_name_the_band_lets_go_of_parks_before_it_stops() {
         folder.join("a third mixdown.mp3"),
     ];
 
-    // The pin stands on the first of the three, so the row a hand comes to is neither the row the pin
-    // is showing nor one any pick has made its own.
+    // Pin stands on sounds[0] (showing = row 0), walk = the three sounds; hovering row 1 (the
+    // long name) targets a row that is neither showing nor picked.
     let mut pin = sound_pin();
     pin.path = sounds[0].clone();
     pin_playlist::toggle(&pin);
@@ -1708,7 +1627,7 @@ fn a_name_the_band_lets_go_of_parks_before_it_stops() {
         "the band builds the rows of the walk"
     );
 
-    // The band's second row: the one name of the three the column has no room for.
+    // Band row 1 (local y = row_height + row_height/2 = 66, rows_top 10): the only overflowing name.
     assert!(
         unsafe { pin_playlist::hover(40, band_top + row_height + row_height / 2) },
         "a row a hand has come to is a change"
@@ -1727,7 +1646,7 @@ fn a_name_the_band_lets_go_of_parks_before_it_stops() {
         "and its name is the one name the band carries"
     );
 
-    // A tick past the row's hold carries the name along it, so that there is somewhere to park from.
+    // Tick past `NAME_HOLD` moves the marquee along row 1 (offset > 0).
     std::thread::sleep(audio_preview::NAME_HOLD + std::time::Duration::from_millis(60));
     pin_playlist::the_tick_is_owed_a_repaint();
     let carried = pin_playlist::the_marquees_in_hand()
@@ -1737,8 +1656,8 @@ fn a_name_the_band_lets_go_of_parks_before_it_stops() {
         .expect("the name still carried on the row the hand is on");
     assert!(carried > 0, "and it has moved along the row");
 
-    // The hand leaves the band, and the name it was carrying is not stopped where it stands: it is
-    // still the band's to carry, and it is on its way back to its resting place.
+    // Hand leaves the band (`hover(40, band_top - 1)` -> local -1 = no row): `hovered` clears; the
+    // row-1 marquee stays at `carried` and is released by `set_the_marquee` (engaged false).
     assert!(
         unsafe { pin_playlist::hover(40, band_top - 1) },
         "a hand above the band is on no row of it"
@@ -1764,15 +1683,17 @@ fn a_name_the_band_lets_go_of_parks_before_it_stops() {
     assert!(homeward < carried, "and it has walked back towards home");
     assert!(homeward > 0, "and it is not home yet");
 
-    // And the band is put back down, so the next test does not come up with one.
+    // Band down before restoring the previous pin.
     let opened = pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     assert!(opened.is_some(), "the pin the test stood up");
     stand_pin(previous_pin);
 }
 
-/// A `Return` in a pinned sound's card plays the row the band has picked, and asks for nothing at all
-/// where there is no band up or no row picked: the file is the hand's own pick, and a key that guessed
-/// one would start a file nobody asked for (see `pin_playlist::play_the_pick`).
+/// `Return` (`PinCommand::PlayRow`) in a pinned sound card plays the band's picked row:
+/// `pin_playlist::play_the_pick` -> `show_pinned_file` -> `PreviewMessage::PinUpdate`.
+/// CONTRACT: no band, or band with no `picked` row -> `play_the_pick` false -> no `PinUpdate`;
+/// `pin_geometry::pin_command_request` then falls through to `open_the_pinned_file` when
+/// `pin_open_includes_plain_enter()` (default open key `enter`), else no-op.
 #[test]
 fn a_return_plays_the_row_a_sounds_band_has_picked() {
     let _room = the_room_to_itself();
@@ -1781,8 +1702,7 @@ fn a_return_plays_the_row_a_sounds_band_has_picked() {
     let folder = PathBuf::from("a folder of two sounds for the return key");
     let sounds = [folder.join("a.mp3"), folder.join("b.mp3")];
 
-    // The pin's walk is two files of which it is showing the first, so the row a hand picks is one
-    // that names a file the pin is not already on: a pick of the file on screen has nothing to ask.
+    // Walk of two files showing sounds[0]; picking row 1 asks for a file other than the pinned one.
     let pin = sound_pin();
     let mut standing = sound_pin();
     standing.path = sounds[0].clone();
@@ -1803,8 +1723,8 @@ fn a_return_plays_the_row_a_sounds_band_has_picked() {
         "the band builds the rows of the walk"
     );
 
-    // A pin is a window onto something, and what the drain below asks before it answers a key: the
-    // media slot is stood with a card so that the pin is not read as one that came apart.
+    // `CURRENT_MEDIA` stood with an Audio entry: `pin_command_request` ends the pin with
+    // `Reason::MediaGone` when `pin_media_is_alive` finds no media in the slot.
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
         let mut media = create_loading_media(40, 24);
@@ -1812,9 +1732,8 @@ fn a_return_plays_the_row_a_sounds_band_has_picked() {
         *slot = Some(media);
     }
 
-    // A channel of the preview's own, stood in the slot a pick is sent on, so that what the key asks
-    // for is what this test reads and a later test's channel is not read here (see
-    // `show_pinned_file`).
+    // Test's own preview channel in `PREVIEW_SENDER`; `note_the_pin_file_in_flight(None)` clears the
+    // in-flight gate in `show_pinned_file` so the pick is not dropped as a duplicate.
     let (sender, answers) = channel();
     let previous_sender = PREVIEW_SENDER
         .lock()
@@ -1822,7 +1741,7 @@ fn a_return_plays_the_row_a_sounds_band_has_picked() {
         .and_then(|mut held| held.replace(sender));
     note_the_pin_file_in_flight(None);
 
-    // One `Return`, through the loop's own drain, which is where a key is answered.
+    // One `Return`: `ask_pin(PinCommand::PlayRow)` + `pin_command_request` (the loop's own drain).
     let a_return = || {
         ask_pin(PinCommand::PlayRow);
         let mut request = None;
@@ -1845,26 +1764,24 @@ fn a_return_plays_the_row_a_sounds_band_has_picked() {
         answers.try_recv()
     };
 
-    // A band that is down is no list for a key to be in, whatever row it was left on.
+    // Band down -> `play_the_pick` false whatever stale pick remains.
     assert!(
         a_return().is_err(),
         "a `Return` with no band up asks for no file"
     );
 
-    // And a band that is up with nothing picked is a band no row of the hand's own.
+    // Band up with `picked == None` -> false.
     pin_playlist::toggle(&pin);
-    // The band's own turn over asks the walk behind it again, and that is not the key's answer
-    // (see `PreviewMessage::PinWalkAgain`).
+    // `toggle` sends `PreviewMessage::PinWalkAgain`; discard it — it is not the key's answer.
     let _ = answers.try_recv();
     assert!(
         a_return().is_err(),
         "and one with no row picked asks for none either"
     );
 
-    // The row a `Down` arrow picks is the row the key plays, and it is the second of the walk. The
-    // hand is put on the band's own first row first, which is where a hand reading the list is. The
-    // band's own row is read and the pin's lock let go of before the move is answered: the pin is
-    // not asked twice on one thread (see `the_band_of_the_pin`).
+    // Hover row 0, then `step_the_pick(1)`: starts from `showing` (row 0) -> position 1 ->
+    // `picked = Some(1)` (sounds[1]). Band top is read via `pin_state()` before `pin_playlist::hover`
+    // (`the_band_of_the_pin` takes and drops `PIN_STATE` itself).
     let band_top = pin_state()
         .and_then(|pinned| pinned.pin().and_then(pin_playlist::pin_playlist_band))
         .expect("the band")
@@ -1896,16 +1813,18 @@ fn a_return_plays_the_row_a_sounds_band_has_picked() {
     );
 }
 
-/// The band is the width of the walk behind it: opening it narrows a sound's playlist to the
-/// folder's sounds and closing it puts the setting's own order back, and neither is a press —
-/// the band turned over is the only thing that asks, and the file the pin is showing is the file
-/// it keeps (see `pin_walk::ask_the_walk_again` and `pin_navigation::nav_mode_for`).
+/// Band open narrows a sound's walk: `pin_playlist::toggle` sends `PreviewMessage::PinWalkAgain`
+/// and the loop calls `pin_walk::ask_the_walk_again` (step 0). With the band open
+/// `pin_navigation::nav_mode_for(Audio, ..., true)` forces `PinNavFileTypes::Category` (sounds
+/// only); closed it uses `config.pin_nav_audio`. Both answers keep `at == from` (the pinned file),
+/// so nothing the pin shows moves; `pin_walk_synced_its_playlist` copies the order onto the held
+/// walk and `refresh_the_rows` rebuilds the band's rows.
 #[test]
 fn a_band_turned_over_asks_the_walk_behind_it_again() {
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
-    // A folder of a test's own, because a walk of one is read off the disk: a sound with a picture
-    // beside it is the whole question the band asks.
+    // Own folder: a walk is read off disk; a sound with a picture beside it distinguishes Category
+    // (sounds only) from All (folder end to end).
     let folder = std::env::temp_dir().join("rust-hover-preview-band-asks-the-walk");
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).expect("a folder a test can write to");
@@ -1915,7 +1834,7 @@ fn a_band_turned_over_asks_the_walk_behind_it_again() {
     let sound = folder.join("a.mp3");
     let picture = folder.join("a.png");
 
-    // `Audio -> All`: the pin's own walk is the folder end to end, the picture with the sounds.
+    // `pin_nav_audio = All` (band closed): walk is the folder end to end, picture included.
     let was = {
         let mut config = CONFIG.lock().expect("the configuration");
         let was = (
@@ -1953,15 +1872,15 @@ fn a_band_turned_over_asks_the_walk_behind_it_again() {
         "the band builds the rows it has a walk for"
     );
 
-    // A channel of the test's own, stood where the loop's is: what the band asks the loop for is
-    // what this test reads (see `show_pinned_file`).
+    // Test's own preview channel in `PREVIEW_SENDER`: `pin_playlist::toggle` sends
+    // `PreviewMessage::PinWalkAgain` through `crate::app::seam::send_preview`.
     let (sender, asked) = channel();
     let previous_sender = PREVIEW_SENDER
         .lock()
         .ok()
         .and_then(|mut held| held.replace(sender));
 
-    // The band up: the toggle asks the walk again, and the loop asks the planner for it.
+    // Band up: `toggle` sends `PinWalkAgain`; `ask_the_walk_again` queues `PinJob::Walk { step: 0 }`.
     pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     assert!(
         matches!(asked.try_recv(), Ok(PreviewMessage::PinWalkAgain)),
@@ -1994,8 +1913,8 @@ fn a_band_turned_over_asks_the_walk_behind_it_again() {
         "the band's own walk is the folder's sounds: {:?}",
         audio_only.order
     );
-    // What the loop does with that answer: its order goes onto the pin's walk, which is what the
-    // rows are built from (see `PreviewMessage::PinAnswered`).
+    // Loop's handling (`PreviewMessage::PinAnswered`): `pin_walk_synced_its_playlist` copies the
+    // order onto the held walk; `refresh_the_rows` rebuilds rows -> true (order moved).
     pin_walk_synced_its_playlist(&audio_only);
     assert!(
         pin_playlist::refresh_the_rows(),
@@ -2007,7 +1926,7 @@ fn a_band_turned_over_asks_the_walk_behind_it_again() {
         "which is the audio-only walk the band asked for"
     );
 
-    // And the band down: the order the setting asks for comes back, by the same road.
+    // Band down: same road restores the configured order (`full.order`), still at the same file.
     pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     assert!(
         matches!(asked.try_recv(), Ok(PreviewMessage::PinWalkAgain)),
@@ -2049,14 +1968,13 @@ fn a_band_turned_over_asks_the_walk_behind_it_again() {
     stand_pin(previous_pin);
 }
 
-/// A band opened over a pin nothing has stepped draws a playlist rather than the one row the pin
-/// is standing on: the order the walk answers with is taken whole onto a pin that holds no walk,
-/// and the first **Next** after it steps that order instead of drawing another (see
-/// `pin_walk_synced_its_playlist` and `ask_the_bands_playlist`).
-///
-/// The shuffle is stood on, because a playlist drawn once and stepped is the whole of what a
-/// shuffle is here: an order spawned by the press would be a second draw, and the rows the band was
-/// showing would be a list nothing walks.
+/// A band opened over a pin with no walk draws the walk's whole order, not the single
+/// `vec![pin.path]` fallback: `ask_the_walk_again` answers step 0 / `direction == 0` /
+/// `to_the_end: None`, and `pin_walk_synced_its_playlist` stores the whole walk when the pin holds
+/// none. The first `step: 1` (`Next`) then steps that stored playlist (`session: Some(held)`)
+/// instead of spawning a second order from the folder.
+/// NOTE: shuffle is on because the spawned playlist is built around the pinned file (its head);
+/// a press-time spawn would be a second shuffled draw.
 #[test]
 fn a_band_opened_over_a_pin_that_holds_no_walk_is_the_playlist_the_first_press_steps() {
     let _room = the_room_to_itself();
@@ -2072,8 +1990,8 @@ fn a_band_opened_over_a_pin_that_holds_no_walk_is_the_playlist_the_first_press_s
     let was = {
         let mut config = CONFIG.lock().expect("the configuration");
         let was = (config.pin_nav_audio, config.pin_mode_audio_shuffle);
-        // `Audio -> All`: without the band the walk would be the folder end to end, pictures and
-        // all, so what the band's own order is says which list it was built from.
+        // `pin_nav_audio = All` with band closed would be the folder end to end (pictures included);
+        // band-open Category gives sounds only, so the answer shows which mode was used.
         config.pin_nav_audio = PinNavFileTypes::All;
         config.pin_mode_audio_shuffle = true;
         was
@@ -2089,7 +2007,7 @@ fn a_band_opened_over_a_pin_that_holds_no_walk_is_the_playlist_the_first_press_s
         "a pin nothing has stepped holds no walk"
     );
 
-    // The band up: the walk behind it is asked for its order, with no step asked for.
+    // Band up: toggle sends `PinWalkAgain`; `ask_the_walk_again` asks step 0 (order only).
     pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     ask_the_walk_again();
     let job = PIN_JOBS
@@ -2122,8 +2040,8 @@ fn a_band_opened_over_a_pin_that_holds_no_walk_is_the_playlist_the_first_press_s
         "the setting the playlist is drawn by was stood on"
     );
 
-    // What the loop does with that answer: the playlist goes onto a pin that holds no walk, so the
-    // rows the band is drawing are the ones it will be walked along.
+    // `pin_walk_synced_its_playlist` stores the whole answered walk on a pin that holds none; rows
+    // rebuild from it.
     pin_walk_synced_its_playlist(&spawned);
     let held = pin_state()
         .and_then(|state| state.walk().cloned())
@@ -2138,8 +2056,8 @@ fn a_band_opened_over_a_pin_that_holds_no_walk_is_the_playlist_the_first_press_s
         "the rows banded are the rows of the playlist that landed"
     );
 
-    // And the first press steps that playlist: the next file of the order in hand rather than a
-    // second draw of the folder.
+    // First `Next` (`step: 1` with `session: Some(held)`): planner steps the stored order -> same
+    // order, `at == order[1]` (file after the pinned one).
     let stepped = match answer_pin_job(&PinJob::Walk {
         at: sound.clone(),
         step: 1,
@@ -2161,7 +2079,7 @@ fn a_band_opened_over_a_pin_that_holds_no_walk_is_the_playlist_the_first_press_s
         "and it lands on the file after the one the pin was standing on"
     );
 
-    // A band put back down, so the tests beside this one are answered what they stood.
+    // Band down, restore config, folder and previous pin.
     pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_nav_audio = was.0;
@@ -2171,10 +2089,10 @@ fn a_band_opened_over_a_pin_that_holds_no_walk_is_the_playlist_the_first_press_s
     stand_pin(previous_pin);
 }
 
-/// A pin that comes up under a band that is already up asks the walk behind it for its playlist, and
-/// one that comes up with the band down, or over anything but a sound's card, asks nothing: the band
-/// is what the order is for, and a walk carried onto the file is the playlist already (see
-/// `ask_the_bands_playlist`).
+/// `pin_walk::ask_the_bands_playlist` asks the walk for its order only when the band is open, the
+/// pin shows a sound card (`pin_shows_an_audio_card`) and holds no walk. An existing walk is the
+/// playlist already; a non-sound card has no band; a closed band draws its order on the press
+/// that steps it.
 #[test]
 fn a_pin_that_comes_up_under_a_band_asks_the_walk_for_its_playlist() {
     let _room = the_room_to_itself();
@@ -2193,8 +2111,8 @@ fn a_pin_that_comes_up_under_a_band_asks_the_walk_for_its_playlist() {
     pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     let _ = PIN_JOBS.0.lock().expect("the pin's job slot").take();
 
-    // A pin taken up over another one with the band already up: nothing of the walk the last one
-    // held comes with it, so the band would be a list of one row.
+    // Fresh pin over one with band open: `install` carries no walk (old pin had none) -> held walk
+    // None; `ask_the_bands_playlist` queues `PinJob::Walk { step: 0 }`.
     let mut standing = sound_pin();
     standing.path = sound.clone();
     stand_pin(Some(standing));
@@ -2208,8 +2126,7 @@ fn a_pin_that_comes_up_under_a_band_asks_the_walk_for_its_playlist() {
     );
     let _ = PIN_JOBS.0.lock().expect("the pin's job slot").take();
 
-    // A pin that carries a walk is the playlist already, and asking again would draw a second one
-    // over the rows the band is showing.
+    // Pin holding a walk (`stand_pin_walk`): `ask_the_bands_playlist` does nothing (no second order).
     stand_pin_walk(Some(PinStep {
         at: sound.clone(),
         from: sound.clone(),
@@ -2227,8 +2144,7 @@ fn a_pin_that_comes_up_under_a_band_asks_the_walk_for_its_playlist() {
         "a pin that holds a walk asks for nothing"
     );
 
-    // A card that is not a sound's carries no band, so nothing is asked for even where the session's
-    // band was left up.
+    // Non-sound card (`overlay_pin`, `pin_shows_an_audio_card` false): no ask even with `OPEN` true.
     stand_pin(Some(overlay_pin((100, 100, 500, 300), PinChrome::always())));
     ask_the_bands_playlist();
     assert!(
@@ -2236,8 +2152,7 @@ fn a_pin_that_comes_up_under_a_band_asks_the_walk_for_its_playlist() {
         "a band is drawn under a sound's card and nothing else"
     );
 
-    // And with the band put away, a pin of a sound's card asks for nothing either: the order the
-    // setting asks for is drawn by the press that steps it.
+    // Band closed (toggled down): no ask; the closed-band order comes from the press's own walk ask.
     let mut standing = sound_pin();
     standing.path = sound.clone();
     stand_pin(Some(standing));
@@ -2253,14 +2168,13 @@ fn a_pin_that_comes_up_under_a_band_asks_the_walk_for_its_playlist() {
     stand_pin(previous_pin);
 }
 
-/// A band opens on the file the pin came up on rather than on the top of the folder it walks: the
-/// camera goes to the middle of the band where the list has rows above and below to put there, and
-/// to the nearer end where it has not — a row in the first half has nothing above it to be centred
-/// against and one in the last half nothing below (see `park_the_showing_row`).
+/// `pin_playlist::the_row_a_band_opens_on(rows, showing, visible)` =
+/// `showing.saturating_sub(visible / 2).min(rows.saturating_sub(visible))`: centres `showing`
+/// where both sides have room, clamps to 0 / max at the ends and when all rows fit.
 #[test]
 fn the_camera_of_a_band_opens_on_the_file_the_pin_came_up_on() {
-    // Ten rows in sight: the middle of the band is the fifth row of them, and a row that has four
-    // above it is the first that can stand there.
+    // 10 visible rows: scroll = showing - 5, clamped to [0, rows - 10]: 20 -> 15, 0/4 -> 0,
+    // 39/38 -> 30; a 6-row list fits -> 0.
     assert_eq!(
         pin_playlist::the_row_a_band_opens_on(40, 20, 10),
         15,
@@ -2293,10 +2207,10 @@ fn the_camera_of_a_band_opens_on_the_file_the_pin_came_up_on() {
     );
 }
 
-/// A band that opens over a folder the pin is deep in is drawn around the pin's own row: the walk's
-/// order lands whole on the pin, the rows are built, and the camera is parked on the file the pin is
-/// showing rather than on the folder's first file — and reopening the band puts it back there after
-/// a wheel has left it somewhere else (see `park_the_showing_row`).
+/// Opening a band over a deep folder parks the camera on the pin's row: after
+/// `pin_walk_synced_its_playlist` + `refresh_the_rows` (`moved` -> `park_the_showing_row`),
+/// scroll == `the_row_a_band_opens_on(SOUNDS, showing, visible)`; closing and reopening the band
+/// parks on it again after a wheel moved the scroll.
 #[test]
 fn a_band_drawn_over_a_walk_parks_its_camera_on_the_row_the_pin_is_showing() {
     let _room = the_room_to_itself();
@@ -2305,8 +2219,7 @@ fn a_band_drawn_over_a_walk_parks_its_camera_on_the_row_the_pin_is_showing() {
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).expect("a folder a test can write to");
 
-    // A folder longer than any band is tall at any scale, so the rows have to scroll to be in sight
-    // of each other at all.
+    // 40 sounds: more than a band's `visible` rows at any scale, so scrolling is required.
     const SOUNDS: usize = 40;
     for index in 0..SOUNDS {
         std::fs::write(folder.join(format!("{index:02}.mp3")), vec![0u8; 8])
@@ -2317,8 +2230,7 @@ fn a_band_drawn_over_a_walk_parks_its_camera_on_the_row_the_pin_is_showing() {
     let was = {
         let mut config = CONFIG.lock().expect("the configuration");
         let was = config.pin_mode_audio_shuffle;
-        // The folder's own order, so which row the pin's file is on is the folder's answer rather
-        // than a draw's.
+        // Shuffle off so the row of `deep` is the folder's own order, not a draw.
         config.pin_mode_audio_shuffle = false;
         was
     };
@@ -2327,9 +2239,8 @@ fn a_band_drawn_over_a_walk_parks_its_camera_on_the_row_the_pin_is_showing() {
     standing.path = deep.clone();
     stand_pin(Some(standing));
 
-    // The band up, the walk behind it asked for its order, and the playlist taken whole onto a pin
-    // that holds no walk — the road a band opened over a pin is (see
-    // `pin_walk_synced_its_playlist`).
+    // Band up, walk order asked (`ask_the_walk_again`), playlist stored on the walk-less pin
+    // (`pin_walk_synced_its_playlist`) and rows rebuilt.
     pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     ask_the_walk_again();
     let job = PIN_JOBS
@@ -2352,7 +2263,7 @@ fn a_band_drawn_over_a_walk_parks_its_camera_on_the_row_the_pin_is_showing() {
         "the rows banded are the rows of the playlist that landed"
     );
 
-    // How many rows the band draws, which is the display's answer rather than a test's.
+    // Visible rows computed from `pin_chrome::playlist_layout` at this display's band height.
     let visible = pin_state()
         .and_then(|pinned| {
             let pin = pinned.pin()?;
@@ -2387,8 +2298,8 @@ fn a_band_drawn_over_a_walk_parks_its_camera_on_the_row_the_pin_is_showing() {
         "a file in the middle of the folder is not left at the top of the band, but at {scroll}"
     );
 
-    // A wheel carries the camera away from it, and a band put away and up again is a band opened on
-    // the pin's file once more.
+    // Wheel -1200 (10 notches down; rows = notches * 3 / 120) moves scroll past `opened_on`; close +
+    // reopen re-parks on the showing row.
     assert!(
         pin_playlist::step_the_notches_for_a_test(-1200),
         "a wheel over the band is the band's"
@@ -2410,7 +2321,7 @@ fn a_band_drawn_over_a_walk_parks_its_camera_on_the_row_the_pin_is_showing() {
         "a band reopened is a band opened on the file the pin is showing"
     );
 
-    // The band down, so the tests beside this one are answered what they stood.
+    // Band down, restore shuffle and previous pin.
     pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_mode_audio_shuffle = was;
@@ -2419,12 +2330,10 @@ fn a_band_drawn_over_a_walk_parks_its_camera_on_the_row_the_pin_is_showing() {
     stand_pin(previous_pin);
 }
 
-/// The band's two edges are the window's two edges, and a press on either is the height being
-/// dragged rather than a row being picked: the card is never resized, and the band is the only thing
-/// a pinned sound's window has to be resized by.
-///
-/// And the card's own window buttons keep the rows they stand on, because a border that answered for
-/// them would be a border that ate the close button.
+/// Band edges are the window's own first/last `EDGE_PIXELS` rows and drag height only (the card
+/// never resizes). `the_edge_is_the_cards` exempts the Top edge where the card's four window
+/// buttons stand (`pin_audio_window_buttons_at`), so the border cannot swallow Close. A
+/// bottom-edge drag grows the band to whole rows (`snapped_playlist_height`); `pin.content` stays.
 #[test]
 fn the_bands_edges_drag_the_height_and_the_cards_buttons_keep_their_rows() {
     let _room = the_room_to_itself();
@@ -2437,11 +2346,11 @@ fn the_bands_edges_drag_the_height_and_the_cards_buttons_keep_their_rows() {
     let width = pin.window_size().0;
     let card = pin.content;
     stand_pin(Some(pin));
-    // The rows are the band's own and are built for whatever order the pin holds; a test that runs
-    // after another one of this pin's is a band whose rows are already there (see `THE_PLAYLIST`).
+    // `THE_PLAYLIST` persists between tests; reconcile rows for this pin before pressing.
     pin_playlist::refresh_the_rows();
 
-    // The bottom edge is the window's own last rows, and the top edge its first ones.
+    // Bottom edge = last rows of the window (`band_top + band_height - 1`); top edge = first rows
+    // (`(4, 1)` is away from the card's buttons at the right).
     assert_eq!(
         pin_playlist::edge_at(width / 2, band_top + band_height - 1),
         Some(pin_chrome::PlaylistEdge::Bottom)
@@ -2452,8 +2361,8 @@ fn the_bands_edges_drag_the_height_and_the_cards_buttons_keep_their_rows() {
         "the window's first rows are its top edge, away from the card's own buttons"
     );
 
-    // And where the card's window buttons stand the edge is not the band's at all: they are four
-    // buttons in the window's own first rows and they keep them.
+    // Card window buttons own the first rows at their columns: first x where
+    // `pin_audio_window_buttons_at(pin, x, 1)` is true; `edge_at` returns None there.
     let buttons = pin_state()
         .and_then(|pinned| {
             let pin = pinned.pin()?;
@@ -2469,8 +2378,7 @@ fn the_bands_edges_drag_the_height_and_the_cards_buttons_keep_their_rows() {
         "the band's top edge took the rows the card's window buttons stand on"
     );
 
-    // A press on the bottom edge is the height's, and dragging it down grows the band and leaves the
-    // card exactly where it was.
+    // Press on the bottom edge + drag 40 px down: band resize gesture, card content unchanged.
     let edge = band_top + band_height - 1;
     assert!(
         unsafe { pin_playlist::press(HWND::default(), width / 2, edge, false) },
@@ -2480,8 +2388,8 @@ fn the_bands_edges_drag_the_height_and_the_cards_buttons_keep_their_rows() {
         unsafe { pin_playlist::drag(HWND::default(), width / 2, edge + 40) },
         "and the drag that follows it is the band's too"
     );
-    // **A drag lands on whole rows**: the band grew by the row the travel asked for rather than by the
-    // travel's own pixels (see `pin_chrome::snapped_playlist_height`).
+    // Height snaps to whole rows + 2*pad (`snapped_playlist_height`): 40 px travel -> nearest row
+    // multiple (44 at 96 dpi), within row/2 of the travel.
     let grew =
         pin_playlist::pin_playlist_band(pin_state().expect("the pin").pin().expect("the pin"))
             .expect("the band")
@@ -2503,37 +2411,29 @@ fn the_bands_edges_drag_the_height_and_the_cards_buttons_keep_their_rows() {
     );
     assert!(unsafe { pin_playlist::release(HWND::default()) });
 
-    // And the band is put back down, so the next test does not come up with one.
+    // Band down before restoring the previous pin.
     let opened = pin_state().and_then(|pinned| pinned.pin().map(pin_playlist::toggle));
     assert!(opened.is_some(), "the pin the test stood up");
     stand_pin(previous_pin);
 }
 
-/// A pinned sound's window is the card's own box and the card is drawn from its first row, so
-/// every control on the card is inside the window rather than under its edge — which is what a
-/// press on the bar needs and what a window a band taller than its card would have taken from
-/// it.
-///
-/// The three are one answer rather than three: a caption above a sound would put the card's
-/// own rows that much further down (see `pinned_caption_height`), and a window shorter than the
-/// card would put its last rows outside itself (see `pinned_audio_card_box`). Either one leaves
-/// the bar at the bottom of the card answering nothing, and a bar that answers nothing is a
-/// sound nobody can move through.
+/// A pinned sound's window is the card's box (`window_box() == content`) and the media band
+/// starts at row 0: no caption (`pinned_caption_height(Audio) == 0`) and no transport strip.
+/// INVARIANT: every `audio_preview::control_box` lies inside `window_size()`, and
+/// `pin_audio_control_at` at its centre returns that control; `bar_share_at` on the Seek box
+/// returns a 0..=1 share. A caption above or a window shorter than the card would push the
+/// card's rows outside the window and leave the bar answering nothing.
 #[test]
 fn a_pinned_sounds_bar_is_answered_from_the_card_and_not_from_below_it() {
     let _room = the_room_to_itself();
 
-    // The window is a fixed box, and the box a 400-by-200 window holds is the
-    // card at the anchor's font — the 10% share's own — so the share is stood
-    // at the anchor for the test and put back when the guard is dropped: what
-    // the test is about is where the card's controls sit inside the window
-    // they are drawn in, which is the anchor's answer whatever share the
-    // machine is set to.
+    // Share stood at the anchor (10%) so the control layout is the anchor's whatever the machine is
+    // configured to; restored on drop. `sound_pin()` is the fixed 400x200 box.
     let _settings = CardFontSettings::stood_the_share_at(DEFAULT_AUDIO_SCALE);
 
     let pin = sound_pin();
 
-    // The window is the card's box: no caption above it, no transport strip below it.
+    // Window == content: caption 0, transport false.
     assert_eq!(pin.window_box(), pin.content);
     let (width, height) = pin.window_size();
     let (top, _) = pinned_media_band_rows(&pin);
@@ -2542,8 +2442,7 @@ fn a_pinned_sounds_bar_is_answered_from_the_card_and_not_from_below_it() {
         "and the card is drawn from the window's own first row"
     );
 
-    // Every control is where the card's own arithmetic puts it, in the card's own coordinates,
-    // which are the window's because there is no band above them.
+    // Card coords == window coords because the media band top is 0 (`pinned_media_band_rows`).
     for control in [
         CardControl::Previous,
         CardControl::Play,
@@ -2575,8 +2474,7 @@ fn a_pinned_sounds_bar_is_answered_from_the_card_and_not_from_below_it() {
         );
     }
 
-    // The bar in particular is answered with a share of the file rather than with nothing at
-    // all: this is the one control a hand uses to move through a sound.
+    // Seek box: `bar_share_at` at its centre returns Some share in 0..=1 (the bar spans the file).
     let bar = audio_preview::control_box(
         CardControl::Seek,
         (pin.content.2 - pin.content.0) as u32,
@@ -2601,9 +2499,10 @@ fn a_pinned_sounds_bar_is_answered_from_the_card_and_not_from_below_it() {
     );
 }
 
-/// The card's own paint is what shows the wash under a pointer, and the hover path is where
-/// that is asked for — `AUDIO_CARD_DIRTY` is set rather than the window merely repainted, and
-/// the distinction is the whole of why a sound's buttons light up at all.
+/// `pin_audio_hover_refresh` returns true and marks `AUDIO_CARD_DIRTY` when the hovered control,
+/// window-button band or facts line changes; the same pointer twice -> false, no dirty.
+/// WHY the flag: a bare window repaint reuses the cached card frame (old button wash); the loop
+/// must repaint the card itself.
 #[test]
 fn the_card_asks_to_be_repainted_when_its_hover_changes() {
     let _room = the_room_to_itself();
@@ -2630,8 +2529,8 @@ fn the_card_asks_to_be_repainted_when_its_hover_changes() {
         "and the tick owes the window a repaint as well"
     );
 
-    // Nothing changed, nothing is asked for: a pointer resting on the same button is not a
-    // repaint a quarter of a second.
+    // Same pointer again: unchanged -> false and no `AUDIO_CARD_DIRTY` (no repaint on the 250 ms
+    // `AUDIO_CARD_REPAINT` cadence).
     AUDIO_CARD_DIRTY.store(false, Ordering::Release);
     let changed = pin_state().and_then(|mut pinned| {
         let pin = pinned.pin_mut()?;
@@ -2647,8 +2546,9 @@ fn the_card_asks_to_be_repainted_when_its_hover_changes() {
         "and nothing is asked of the card"
     );
 
-    // And a pin brought up by a key has no pointer anywhere near it, which is why the arrival
-    // window is the one every other kind gets (see `pin_hides_chrome`).
+    // `cursor = None` (pin summoned with no pointer near): hover refresh returns false and marks
+    // nothing. `PinChrome::on_arrival` is test-only timed strips; `pin_audio_hover_refresh` never
+    // reads `chrome` (and `for_test`'s `PinFrame::Shaped` is not an audio card).
     let mut arrived = PinnedPreview::for_test();
     arrived.chrome = PinChrome::on_arrival(now);
     arrived.hides_chrome = true;
@@ -2658,19 +2558,16 @@ fn the_card_asks_to_be_repainted_when_its_hover_changes() {
     stand_pin(previous_pin);
 }
 
-/// A sound has no transport strip and no caption, and that is the whole of the design in one
-/// line: its controls are the card's own, drawn on the card's own row, and the window is the
-/// card and nothing else around it.
-///
-/// These three answers are a set, and the set is what keeps a sound from growing a second set
-/// of controls on a strip of its own — a strip that came and went with the pointer would be a
-/// caption hiding the very buttons it existed to reach.
+/// A sound card has no transport strip, no caption and is not framed:
+/// `pin_transport_kind(Audio) == false`, `pin_hides_chrome(Audio, _, _) == false` (so
+/// `pin_overlay_chrome` is false: band kind) and `pin_frame(Audio, _) == PinFrame::None`.
+/// CONTRACT: `pin_shows_an_audio_card` gates every sound-card question on
+/// `!collapsed && !transport_bar && !overlay && frame == PinFrame::None`.
 #[test]
 fn a_sound_has_no_transport_strip_and_no_caption() {
-    // The video the media engine plays: a strip of chrome over a picture, both of which the
-    // pointer asks for. A video FFmpeg plays is asked for the same way: the band is the whole
-    // of its window, and the pin's own window is the one on top for as long as any strip of
-    // its chrome is showing (see `pin_overlay_chrome`).
+    // Videos are overlay kinds: media-engine `NativeVideo` (frames drawn in this window) and
+    // external-player `Video` (mpv/ffplay window kept behind the pin while any strip shows).
+    // `pin_hides_chrome` is true for both, false for `None`.
     assert!(pin_transport_kind(Some(MediaType::NativeVideo)));
     assert!(pin_hides_chrome(Some(MediaType::NativeVideo), false, true));
     assert!(pin_transport_kind(Some(MediaType::Video)));
@@ -2686,13 +2583,12 @@ fn a_sound_has_no_transport_strip_and_no_caption() {
         "and it is given no caption to hide, so its chrome never comes or goes"
     );
 
-    // The card is its own size and is not framed into one either way (see `pin_frame`).
+    // Sound card is its own size: `pin_frame(Some(Audio), _) == PinFrame::None`.
     assert_eq!(pin_frame(Some(MediaType::Audio), true), PinFrame::None);
     assert!(!pin_overlay_chrome(Some(MediaType::Audio), false, true));
 
-    // And those three facts together are what says "this pin is showing a sound's card",
-    // which is the gate every question about the card's controls is behind (see
-    // `pin_shows_an_audio_card`).
+    // `pin_shows_an_audio_card(&sound_pin())` true (not collapsed, no transport, no overlay,
+    // `PinFrame::None`); `overlay_pin` is overlay + Shaped -> false.
     assert!(pin_shows_an_audio_card(&sound_pin()));
     assert!(!pin_shows_an_audio_card(&overlay_pin(
         (100, 100, 500, 300),
@@ -2702,10 +2598,9 @@ fn a_sound_has_no_transport_strip_and_no_caption() {
 
 #[test]
 fn the_chrome_is_drawn_over_the_media_of_the_kinds_this_app_draws_itself() {
-    // A picture, a texture, an animation, a drawing, and either video there is — the one the media
-    // engine decodes and the one FFmpeg's player plays: the band of every one of them is this app's
-    // to paint a strip of chrome over (the player's own window stands behind the pin's for as long
-    // as any strip is showing, see `pin_overlay_chrome`).
+    // Overlay kinds (chrome painted over media, `pin_overlay_chrome` true regardless of
+    // `page_runs`): app-drawn pictures StaticImage/Dds/AnimatedGif/Design/Vector and both videos
+    // (NativeVideo, Video). All are `PinFrame::Shaped`.
     for kind in [
         MediaType::StaticImage,
         MediaType::Dds,
@@ -2719,18 +2614,15 @@ fn the_chrome_is_drawn_over_the_media_of_the_kinds_this_app_draws_itself() {
         assert!(pin_overlay_chrome(Some(kind), true, true), "{kind:?}");
     }
 
-    // The kinds that keep their chrome in bands around the media: a page that is laid out to
-    // whatever box it is given, a sound's card, and a page of HTML the browser runs — the last of
-    // which is a window standing in front of the pin rather than a picture under its chrome.
+    // Band kinds (`pin_overlay_chrome` false regardless of `page_runs`): Text and Archive
+    // (`PinFrame::Free`), Audio (`PinFrame::None`); chrome stays in strips around the media.
     for kind in [MediaType::Text, MediaType::Archive, MediaType::Audio] {
         assert!(!pin_overlay_chrome(Some(kind), false, true), "{kind:?}");
         assert!(!pin_overlay_chrome(Some(kind), true, true), "{kind:?}");
     }
-    // A PDF is the one document whose chrome depends on the mode the pin stands in: Full Mode
-    // hands the band to Chromium's viewer, whose live window a layered window can never paint
-    // over, so the caption keeps to strips around it; Preview Mode draws the single raster page
-    // the hover shows, a picture whose chrome floats over it like any other picture's (see
-    // `pin_frame`, which answers a document's frame and so its bands).
+    // PDF is mode-dependent (`pin_frame(Pdf, document_is_full)`): Full Mode -> Free and the band is
+    // Chromium's live viewer -> overlay false (strips around it); Preview Mode -> Shaped raster
+    // page -> overlay true. `page_runs` is ignored for non-engine kinds.
     assert!(
         !pin_overlay_chrome(Some(MediaType::Pdf), false, true),
         "a Full Mode PDF's band is Chromium's viewer"
@@ -2762,12 +2654,16 @@ fn the_chrome_is_drawn_over_the_media_of_the_kinds_this_app_draws_itself() {
     assert!(!pin_overlay_chrome(None, true, true));
 }
 
-/// The caption's popup is the two kinds the Shell composes into the pin and no other, it joins the
-/// pin's own band because an owned window inherits none, and a pin that is minimized or off the screen
-/// cannot show it (see `the_caption_popup_at`, `the_popup_band` and `the_pin_can_show_it`).
+/// Caption popup: `the_caption_rides_in_a_popup(overlay, hides_chrome, kind)` is true only for
+/// `EngineSvg`/`EngineFont` with both flags true (= non-running page drawn as a Shell/DWM
+/// thumbnail over the pin's content and child windows, so the caption must be a top-level owned
+/// popup). `the_popup_band` mirrors always-on-top (`HWND_TOPMOST`/`HWND_NOTOPMOST`, never
+/// `HWND_TOP`: owned windows do not inherit the owner's band); `the_pin_can_show_it` =
+/// `!minimized && visible`.
+/// XREF: `src/ui/preview_window/pin_chrome_strips.rs::{the_caption_rides_in_a_popup, the_popup_band, the_pin_can_show_it}`
 #[test]
 fn the_caption_popup_rides_with_the_pin_and_only_for_a_page_the_shell_composes() {
-    // Band mirrored both ways, and never `HWND_TOP`.
+    // Band mirrors always-on-top either way; never `HWND_TOP`.
     assert_eq!(pin_chrome_strips::the_popup_band(true), HWND_TOPMOST);
     assert_eq!(pin_chrome_strips::the_popup_band(false), HWND_NOTOPMOST);
 
@@ -2781,8 +2677,7 @@ fn the_caption_popup_rides_with_the_pin_and_only_for_a_page_the_shell_composes()
         "hidden"
     );
 
-    // Every kind but the two the Shell composes keeps the child strip it always had, whatever the two
-    // flags say.
+    // Every other kind (and None) stays on the child strip regardless of the two flags.
     for kind in [
         MediaType::StaticImage,
         MediaType::Dds,
@@ -2817,7 +2712,8 @@ fn the_caption_popup_rides_with_the_pin_and_only_for_a_page_the_shell_composes()
         true, true, None
     ));
 
-    // And the two it is for need both flags: a page that runs, and a pin that draws its own picture.
+    // For EngineSvg/EngineFont both flags must be true (non-running page: `pin_overlay_chrome` =
+    // `!page_runs`); either false -> false.
     for kind in [MediaType::EngineSvg, MediaType::EngineFont] {
         assert!(pin_chrome_strips::the_caption_rides_in_a_popup(
             true,
@@ -2837,11 +2733,15 @@ fn the_caption_popup_rides_with_the_pin_and_only_for_a_page_the_shell_composes()
     }
 }
 
-/// **A page the browser draws is the pin's picture until it runs**, and the whole of the difference
-/// is visible in the window a pin is taken up with: a drawing's caption floats over its picture, in
-/// a window that is the media's own box, and a page of HTML's caption is a band above one.
-///
-/// Both are `EngineSvg`, so nothing but the page itself can say which (see `pin_overlay_chrome`).
+/// `EngineSvg` chrome mode follows `page_runs`, not the kind: a non-running page (`.svg`, `.ttf` fixture)
+/// is overlay (`overlay`/`hides_chrome` true, window box == media box, media band `(0, height)`); a
+/// running HTML page (`render_html = true`) is a band kind (`overlay`/`hides_chrome` false, caption band
+/// above content, `chrome = PinChrome::always()`); `.ttf` is `EngineFont` in production but shares the
+/// `EngineSvg | EngineFont => !page_runs` arm.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::pin_overlay_chrome`,
+/// `src/ui/preview_window/pin_install.rs::take_up_pinned_window_with_facts`.
+/// INVARIANT: `stand_pin(Some(..))` + take-up switches chrome mode; chrome is carried only when
+/// `overlay` and `hides_chrome` are unchanged.
 #[test]
 fn a_pinned_page_floats_its_chrome_over_the_picture_unless_the_page_runs() {
     let _room = the_room_to_itself();
@@ -2860,7 +2760,7 @@ fn a_pinned_page_floats_its_chrome_over_the_picture_unless_the_page_runs() {
     let page = folder.join("page.html");
     std::fs::write(&page, b"<!doctype html><title>a page</title>").expect("a written page");
 
-    // An engine page in the media slot, which is the kind a drawing and a page of HTML both are.
+    // Fixture media slot: one `MediaType::EngineSvg` entry for the `.svg`, `.ttf` and `.html` takes.
     let stand_an_engine_page = || {
         if let Ok(mut current) = CURRENT_MEDIA.lock() {
             let mut media = create_loading_media(40, 24);
@@ -2894,14 +2794,13 @@ fn a_pinned_page_floats_its_chrome_over_the_picture_unless_the_page_runs() {
         "and the page it frames is drawn the whole window down"
     );
 
-    // A specimen is the same kind of thing, drawn by the same engine on the same road.
+    // `.ttf` fixture: same `pin_overlay_chrome` arm (engine kind), `page_runs` false for non-HTML.
     stand_pin(None);
     stand_an_engine_page();
     let font = take_up_pinned_window(&specimen, content);
     assert!(font.overlay && font.hides_chrome, "a specimen is a picture");
 
-    // And a page of HTML, with the switch that draws one on, is the other answer: a window in
-    // front of the pin, whose band this app cannot paint a caption over.
+    // `render_html = true` + `.html` -> `webview_preview::page_runs` true -> band kind, caption above media.
     if let Ok(mut config) = crate::CONFIG.lock() {
         config.render_html = true;
     }
@@ -2920,8 +2819,9 @@ fn a_pinned_page_floats_its_chrome_over_the_picture_unless_the_page_runs() {
         "with the caption in a band of its own above it"
     );
 
-    // A step between the two is a step between the two answers, and the chrome arrives with the
-    // answer rather than carried from the file just left (see `take_up_pinned_window`).
+    // Chrome mode change resets chrome (`take_up_pinned_window_with_facts`): hides-chrome ->
+    // `PinChrome::hidden()`, band kind -> `PinChrome::always()`; same-mode swaps keep the standing
+    // chrome (with `until: None`).
     stand_pin(Some(running));
     stand_an_engine_page();
     let back = take_up_pinned_window(&drawing, content);
@@ -2956,8 +2856,8 @@ fn a_pins_chrome_is_asked_for_one_strip_at_a_time() {
     let caption = pinned_caption_height(96, None);
     let pin = overlay_pin((100, 100, 500, 400), PinChrome::always());
 
-    // The caption's strip and the room beside it: a pointer over the picture's first rows, or
-    // just above the window, is a pointer that has come for the title bar.
+    // Top band: y in `[window.1 - margin, window.1 + caption + margin]`, `margin = logical_px(dpi, 24)`;
+    // x must also be in `[window.0 - margin, window.2 + margin]`.
     assert_eq!(pin_chrome_near(&pin, Some((300, 100))), (true, false));
     assert_eq!(pin_chrome_near(&pin, Some((300, 90))), (true, false));
     assert_eq!(
@@ -2973,15 +2873,14 @@ fn a_pins_chrome_is_asked_for_one_strip_at_a_time() {
         (false, false)
     );
 
-    // And out in the picture, which is where the chrome is out of the way: a hand there is
-    // reading the file rather than looking for its buttons. A hand out beside the window is not
-    // near anything of it either, whichever end it is level with.
+    // Middle of the window; x = window.2 + 25 is past `margin` (24 at 96 dpi);
+    // `None` cursor -> `(false, false)`.
     assert_eq!(pin_chrome_near(&pin, Some((300, 300))), (false, false));
     assert_eq!(pin_chrome_near(&pin, Some((500 + 25, 100))), (false, false));
     assert_eq!(pin_chrome_near(&pin, None), (false, false));
 
-    // A kind that plays carries the bar across the bottom, and *that* is what a hand down there
-    // has asked for: the title bar is the other end of the window, and it stays where it is.
+    // `transport_bar = true`: bottom band y in `[window.3 - transport - margin, window.3 + margin]`;
+    // the two bands answer independently as `(near_caption, near_bar)`.
     let mut playing = pin;
     playing.transport_bar = true;
     assert_eq!(
@@ -3000,9 +2899,10 @@ fn a_pins_chrome_is_asked_for_one_strip_at_a_time() {
     assert_eq!(pin_chrome_near(&playing, Some((300, 100))), (true, false));
 }
 
-/// The near answer the loop keeps its short cadence for is the chrome's own bands and nothing else:
-/// a pointer near the top or the bottom of the pin, where a strip is drawn, and not one resting in
-/// the middle of the picture, which is asking the pin for nothing.
+/// `pointer_is_near_the_pin_box`: fixed 48 px margin (`POINTER_NEAR_PIN_PIXELS`, not DPI-scaled); top band
+/// y in `[w.1 - 48, w.1 + 96]`, bottom band y in `[w.3 - 96, w.3 + 48]`, x in `[w.0 - 48, w.2 + 48]`;
+/// window middle is false.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::pointer_is_near_the_pin_box`.
 #[test]
 fn the_pointer_is_near_a_pin_only_at_the_ends_its_chrome_stands_at() {
     let window = (100, 100, 500, 400);
@@ -3033,9 +2933,10 @@ fn the_pointer_is_near_a_pin_only_at_the_ends_its_chrome_stands_at() {
     ));
 }
 
-/// A pinned picture at rest asks the pointer for nothing: its chrome hidden, no button hovered, no
-/// tooltip, panel, menu or drag up means the loop has nothing to poll and may sleep until a message
-/// or a wake arrives. Each thing that is asked of the pointer is what keeps the short cadence.
+/// `a_pin_asks_the_pointer` is false for an overlay pin at rest (chrome hidden, no hover/tooltip/panel/menu/
+/// drag), so the pinned loop may sleep (`the_pin_asks_the_pointer`); each state toggled below flips it true
+/// and keeps the short cadence.
+/// XREF: `src/ui/preview_window/pin_chrome_layout.rs::a_pin_asks_the_pointer`.
 #[test]
 fn an_idle_pin_asks_the_pointer_for_nothing() {
     let mut pin = overlay_pin((100, 100, 500, 400), PinChrome::hidden());
@@ -3098,9 +2999,8 @@ fn a_pins_chrome_is_shown_and_hidden_by_where_the_pointer_is() {
     let far = Some((-1000, -1000));
     let near = Some((300, 100 + pinned_caption_height(96, None) / 2));
 
-    // A pin comes up with the whole of its chrome showing, and it stays that way for a moment
-    // whether or not the pointer is anywhere near it — the moment a hand looks for the buttons
-    // in — and nothing about that costs a repaint: it is already drawn.
+    // `PinChrome::on_arrival(now)` (test-only) shows both strips until `now + PIN_CHROME_ARRIVAL_SECONDS`
+    // (1.5 s) regardless of pointer; 1400 ms is inside the window -> unchanged -> no repaint owed.
     let mut pin = overlay_pin(content, PinChrome::on_arrival(now));
     pin.transport_bar = true;
     assert!(pin.chrome.caption && pin.chrome.bar);
@@ -3111,13 +3011,13 @@ fn a_pins_chrome_is_shown_and_hidden_by_where_the_pointer_is() {
     ));
     assert!(pin.chrome.caption && pin.chrome.bar);
 
-    // Then the strips left alone are gone, in the tick that notices rather than over a fade of
-    // them, and the answer having changed is the repaint that shows the picture in their place.
+    // At 1500 ms the arrival window expires (`until = None`): strips drop to `(false, false)` in one tick (no
+    // fade); `refresh_pin_chrome` returns true because the strip state changed.
     let leaving = now + Duration::from_millis(1500);
     assert!(refresh_pin_chrome(&mut pin, leaving, far));
     assert!(!pin.chrome.caption && !pin.chrome.bar);
 
-    // And asking again is not a change: a strip that has gone costs nothing to keep gone.
+    // Same state again (`far`): no change -> returns false.
     assert!(!refresh_pin_chrome(
         &mut pin,
         leaving + Duration::from_secs(1),
@@ -3125,9 +3025,8 @@ fn a_pins_chrome_is_shown_and_hidden_by_where_the_pointer_is() {
     ));
     assert!(!pin.chrome.caption && !pin.chrome.bar);
 
-    // A hand coming for the title bar gets the title bar — and not the bar at the other end of
-    // the window, which is what it did not ask for. A hand at the bottom is answered the same
-    // way round.
+    // Pointer at the caption band (top) returns `(true, false)`; pointer at the transport bar (bottom)
+    // returns `(false, true)`: each strip is asked for by its own band only.
     assert!(refresh_pin_chrome(
         &mut pin,
         leaving + Duration::from_secs(2),
@@ -3143,7 +3042,7 @@ fn a_pins_chrome_is_shown_and_hidden_by_where_the_pointer_is() {
     ));
     assert!(!pin.chrome.caption && pin.chrome.bar);
 
-    // A strip that is already showing is not a change, and neither is one that leaves.
+    // Same pointer twice is not a change (`false`); a strip leaving IS a change (`true`, hide repaint).
     assert!(!refresh_pin_chrome(
         &mut pin,
         leaving + Duration::from_secs(4),
@@ -3156,10 +3055,8 @@ fn a_pins_chrome_is_shown_and_hidden_by_where_the_pointer_is() {
     ));
     assert!(!pin.chrome.caption && !pin.chrome.bar);
 
-    // A press or a drag is a hand on the picture rather than a hand asking for a title bar, so
-    // the chrome is not brought out by one — what is asked is where the pointer is and nothing
-    // else. What holds a button is a pointer that is on the strip the button is in, which is
-    // where the pointer has to be for the press to have landed on it at all.
+    // `refresh_pin_chrome` reads only `chrome.until`, the pointer (`pin_chrome_near`) and occlusion;
+    // `pressed`/`dragging` are ignored, so a press/drag with the pointer far leaves strips hidden -> false.
     let mut pressed = overlay_pin(content, PinChrome::always());
     pressed.chrome = PinChrome {
         caption: false,
@@ -3177,8 +3074,9 @@ fn a_pins_chrome_is_shown_and_hidden_by_where_the_pointer_is() {
     assert!(!refresh_pin_chrome(&mut pressed, now, far));
     assert!(!pressed.chrome.caption && !pressed.chrome.bar);
 
-    // A pin whose chrome is not drawn over its media has nothing to show or hide and nothing it
-    // is asked: a text preview's caption and bar are where they have always been, always there.
+    // `hides_chrome == false` (band kinds: None/Audio/Text/Archive/Peazip/full Pdf/running engine page):
+    // the strip block in `refresh_pin_chrome` is skipped, so `PinChrome::always()` stays caption && bar
+    // and the call returns false.
     let mut text = overlay_pin(content, PinChrome::always());
     text.overlay = false;
     text.hides_chrome = false;
@@ -3186,17 +3084,12 @@ fn a_pins_chrome_is_shown_and_hidden_by_where_the_pointer_is() {
     assert!(text.chrome.caption && text.chrome.bar);
 }
 
-/// A caption's two hand-off buttons say what they are, and say it only after the pointer has
-/// settled on one.
-///
-/// The two are the pair a glyph cannot tell apart — one icon for "open this" and one for
-/// "open this with something else" is a question asked twice with the same picture — so
-/// each names itself, and the name of the default is the program the machine would really
-/// use, which is the one fact a hand cannot work out from the icon.
-///
-/// The wait is the other half of it: a name that appeared as the pointer crossed the strip
-/// would be a word left behind on every button the pointer passed, and a caption is where
-/// the pointer is already moving through on its way to somewhere else.
+/// `PinTooltip::text_for` names the two hand-off buttons: `OpenWith` -> `Open With {default_app}` (the Shell
+/// default program, one fact the icon cannot convey), `OpenWithList` -> `Open With...`. `Previous`/`Next`/
+/// `Minimize`/`Maximize`/`Close` -> `None`.
+/// `refresh_with_text`: a name appears only after `PIN_TOOLTIP_DELAY` (500 ms) of rest; moving to another
+/// button clears `shown` at once and restarts its wait from that tick.
+/// XREF: `src/ui/preview_window/pin_model.rs::PinTooltip::text_for`.
 #[test]
 fn the_two_hand_off_buttons_name_themselves_once_the_pointer_settles() {
     let now = Instant::now();
@@ -3208,26 +3101,26 @@ fn the_two_hand_off_buttons_name_themselves_once_the_pointer_settles() {
         ..Default::default()
     };
 
-    // The default's own name, which is the one a hand cannot get from the icon.
+    // `OpenWith` + non-empty `default_app` -> "Open With Adobe Photoshop" (`pin.caption.open_with`).
     assert_eq!(
         pin.tooltip
             .text_for(pin_chrome::CaptionButton::OpenWith)
             .as_deref(),
         Some("Open With Adobe Photoshop")
     );
-    // And the list, which says what it is rather than what it would open with.
+    // `OpenWithList` -> "Open With..." (`pin.caption.open_with_list`), independent of `default_app`.
     assert_eq!(
         pin.tooltip
             .text_for(pin_chrome::CaptionButton::OpenWithList)
             .as_deref(),
         Some("Open With...")
     );
-    // A button whose glyph already says what it is does not say it again in words.
+    // `Close` / `Next`: `text_for` -> `None` (self-explanatory glyphs carry no tooltip).
     assert_eq!(pin.tooltip.text_for(pin_chrome::CaptionButton::Close), None);
     assert_eq!(pin.tooltip.text_for(pin_chrome::CaptionButton::Next), None);
 
-    // Arriving is not saying: the pointer has to rest before the name is written, and every
-    // tick before that is the same answer and costs no repaint.
+    // Arrival stamps `since = now`; before `PIN_TOOLTIP_DELAY` (500 ms) `shown` stays None and `refresh`
+    // returns false (no repaint owed).
     pin.hovered = Some(pin_chrome::CaptionButton::OpenWith);
     assert!(!pin.tooltip.refresh(pin.hovered, now));
     assert!(!pin
@@ -3235,7 +3128,7 @@ fn the_two_hand_off_buttons_name_themselves_once_the_pointer_settles() {
         .refresh(pin.hovered, now + PIN_TOOLTIP_DELAY / 2));
     assert_eq!(pin.tooltip.shown, None);
 
-    // And then it is said, once, and the tick after that says nothing new.
+    // At exactly `PIN_TOOLTIP_DELAY`: `shown` becomes `Some(OpenWith)` and `refresh` returns true once.
     let said = now + PIN_TOOLTIP_DELAY;
     assert!(pin.tooltip.refresh(pin.hovered, said));
     assert_eq!(pin.tooltip.shown, Some(pin_chrome::CaptionButton::OpenWith));
@@ -3243,8 +3136,8 @@ fn the_two_hand_off_buttons_name_themselves_once_the_pointer_settles() {
         .tooltip
         .refresh(pin.hovered, said + Duration::from_secs(1)));
 
-    // Moving on puts it away at once rather than waiting out the delay a second time, and
-    // a different button starts its own wait from scratch.
+    // Target change -> `shown` None (returns true) and `since` restarts now; another button waits a full
+    // `PIN_TOOLTIP_DELAY` from its own arrival tick.
     pin.hovered = Some(pin_chrome::CaptionButton::OpenWithList);
     assert!(pin
         .tooltip
@@ -3262,13 +3155,11 @@ fn the_two_hand_off_buttons_name_themselves_once_the_pointer_settles() {
         Some(pin_chrome::CaptionButton::OpenWithList)
     );
 
-    // A caption that has gone takes the name with it: a button that is not drawn is not a
-    // button a hand is on, and a name left over would be a caption naming nothing.
+    // Target None (pointer left the caption): `shown` clears (returns true), then stays None.
     assert!(pin.tooltip.refresh(None, said + Duration::from_secs(3)));
     assert_eq!(pin.tooltip.shown, None);
 
-    // And a machine with nothing filed against the format has no program to name, so the
-    // default's button says nothing rather than saying "Open With" on its own.
+    // Empty `default_app` (no association): `OpenWith` -> None; `OpenWithList` still says "Open With...".
     let unnamed = PinTooltip::default();
     assert_eq!(unnamed.text_for(pin_chrome::CaptionButton::OpenWith), None);
     assert_eq!(
@@ -3280,8 +3171,9 @@ fn the_two_hand_off_buttons_name_themselves_once_the_pointer_settles() {
     );
 }
 
-/// The Full Mode button names the mode a press switches to, the way the standing document's own
-/// menu row does: the highlighted state already says which mode holds the pin now.
+/// `PinTooltip::text_for(CaptionButton::FullMode)` names the mode a press switches to: `tray.preview_mode`
+/// ("Preview Mode") while `the_pinned_document_is_full()`, else `tray.pdf_full_mode` ("Full Mode"); same
+/// keys as `src/ui/preview_window/pin_bubble.rs::bubble_menu_row_label`.
 #[test]
 fn the_full_mode_caption_button_names_the_mode_a_press_switches_to() {
     let _room = the_room_to_itself();
@@ -3307,14 +3199,11 @@ fn the_full_mode_caption_button_names_the_mode_a_press_switches_to() {
     set_the_pins_document_full(was);
 }
 
-/// Every kind of pin says the name of its two hand-off buttons — not only the kinds whose
-/// caption the pointer has to ask for.
-///
-/// The two kinds of pin are different in one way only: whether the pointer can bring the
-/// caption out. A kind whose caption is in bands around its media has it always, which is
-/// no reason for it to be a caption that says nothing — and it carries the same two buttons
-/// and answers a press on both the same way, so a hand on a text preview's "Open With..."
-/// has as much to learn from a name as a hand on a picture's.
+/// Tooltip naming through `refresh_pin_chrome` works for both caption placements (`overlay` true/false):
+/// pointer in the caption band + `pin.hovered = Some(button)` shows the name after `PIN_TOOLTIP_DELAY` and
+/// keeps no repaint owed while unchanged.
+/// GOTCHA: fixture sets only `pin.overlay` (`hides_chrome` stays true from `overlay_pin`); only
+/// `pinned_caption_height(dpi, None)` and `window_box()` differ between the two cases.
 #[test]
 fn a_caption_says_its_name_whatever_kind_of_pin_it_is_on() {
     let _room = the_room_to_itself();
@@ -3326,23 +3215,20 @@ fn a_caption_says_its_name_whatever_kind_of_pin_it_is_on() {
         pin.overlay = overlay;
         pin.hovered = Some(pin_chrome::CaptionButton::OpenWithList);
 
-        // The caption is in a different place on the two kinds: over the picture's own first
-        // rows, and in a strip of its own above them. The pointer is put where each kind
-        // actually carries it, because the question a name is asked on is the same one for
-        // both and it is about where the pointer is.
+        // Caption band placement differs: overlay -> window == media box (over first media rows);
+        // band kind -> `window_box()` starts `caption` above content (`PinnedPreview::window_box`).
         let window = pin.window_box();
         let on_the_caption = Some((
             window.0 + 300,
             window.1 + pinned_caption_height(pin.dpi, None) / 2,
         ));
 
-        // The first tick also settles the chrome itself, which is a repaint of its own; the
-        // name is measured from where the pointer was noticed, so it is asked about on the
-        // next one rather than this.
+        // First tick returns true for the chrome settle (bar true -> false, `transport_bar` false) and stamps
+        // `tooltip.button`'s `since = now`; `shown` is still None (arriving is not saying).
         let _ = refresh_pin_chrome(&mut pin, now, on_the_caption);
         assert_eq!(pin.tooltip.shown, None, "{name}: arriving is not saying");
 
-        // And once the wait is over, the name is written on both kinds alike.
+        // At `now + PIN_TOOLTIP_DELAY`: `shown = Some(OpenWithList)` in both cases; returns true.
         let said_at = now + PIN_TOOLTIP_DELAY;
         assert!(
             refresh_pin_chrome(&mut pin, said_at, on_the_caption),
@@ -3354,8 +3240,7 @@ fn a_caption_says_its_name_whatever_kind_of_pin_it_is_on() {
             "{name}: the button under the pointer names itself"
         );
 
-        // And asking again while nothing has moved is not a change, which is what keeps a
-        // name up without the tick repainting the window sixty times a second for it.
+        // Same pointer and state on the next tick: `refresh_with_text` returns false (unchanged).
         assert!(!refresh_pin_chrome(
             &mut pin,
             said_at + Duration::from_secs(1),
@@ -3364,9 +3249,9 @@ fn a_caption_says_its_name_whatever_kind_of_pin_it_is_on() {
     }
 }
 
-/// The text runs of a caption say their whole wording as a tooltip after the same wait a button's
-/// name waits, and only one of them is ever on screen: moving from one target to another puts the
-/// first away at once, the way a button's name does.
+/// `PinTooltip::refresh_with_text`: written-line targets (`CaptionTextPart::Detail` / `Filename`) use the
+/// same `PIN_TOOLTIP_DELAY` (500 ms) as button names; one tooltip slot only (`text` wins over `button`),
+/// and a target change clears the shown tooltip immediately then waits from scratch.
 #[test]
 fn a_caption_text_tooltip_waits_a_moment_and_hands_over() {
     let now = Instant::now();
@@ -3374,7 +3259,7 @@ fn a_caption_text_tooltip_waits_a_moment_and_hands_over() {
     let detail = pin_chrome::CaptionTextPart::Detail;
     let filename = pin_chrome::CaptionTextPart::Filename;
 
-    // Arriving is not saying; the pointer has to rest before the wording is written.
+    // Target `Detail` arrives: `text_shown` stays None until `PIN_TOOLTIP_DELAY`; refresh false.
     assert!(!tooltip.refresh_with_text(None, Some(detail), now));
     assert!(!tooltip.refresh_with_text(None, Some(detail), now + PIN_TOOLTIP_DELAY / 2));
     assert_eq!(tooltip.text_shown, None);
@@ -3384,7 +3269,7 @@ fn a_caption_text_tooltip_waits_a_moment_and_hands_over() {
     assert_eq!(tooltip.text_shown, Some(detail));
     assert!(!tooltip.refresh_with_text(None, Some(detail), said + Duration::from_secs(1)));
 
-    // Moving on puts it away at once, and the new target starts its own wait from scratch.
+    // Target change to `Filename`: old `text_shown` clears at once (true); new wait starts at this tick.
     assert!(tooltip.refresh_with_text(None, Some(filename), said + Duration::from_secs(1)));
     assert_eq!(tooltip.text_shown, None);
     assert!(!tooltip.refresh_with_text(
@@ -3399,7 +3284,8 @@ fn a_caption_text_tooltip_waits_a_moment_and_hands_over() {
     ));
     assert_eq!(tooltip.text_shown, Some(filename));
 
-    // A button takes the one tooltip slot from the text, and leaving the caption clears it all.
+    // Button target wins the one slot: text clears; after `PIN_TOOLTIP_DELAY` `shown` = button; target None
+    // clears both `shown` and `text_shown`.
     let button = pin_chrome::CaptionButton::OpenWithList;
     assert!(tooltip.refresh_with_text(Some(button), None, said + Duration::from_secs(2)));
     assert_eq!(tooltip.text_shown, None);
@@ -3414,11 +3300,9 @@ fn a_caption_text_tooltip_waits_a_moment_and_hands_over() {
     assert_eq!(tooltip.text_shown, None);
 }
 
-/// The middle of one of the two window buttons a pinned sound's card
-/// carries in its top margin, in the window's own coordinates: the box
-/// is asked of the card's own arithmetic rather than reproduced here,
-/// and the middle of the box a press is answered against is inside the
-/// box the button is drawn in.
+/// Centre of a sound card window button (`AlwaysOnTop`, `Detach`, `Minimize`, `Close`) in window coords,
+/// from `audio_preview::control_box` (hit box: top 0 .. `window_button_reach`), not a copied layout.
+/// UNIT: window/card px (a sound card has no caption/transport, `pinned_media_band_rows().0 == 0`).
 fn a_sound_window_button_point(pin: &PinnedPreview, control: CardControl) -> (i32, i32) {
     let (width, _) = pin.window_size();
     let box_ = audio_preview::control_box(
@@ -3433,10 +3317,9 @@ fn a_sound_window_button_point(pin: &PinnedPreview, control: CardControl) -> (i3
     ((box_.left + box_.right) / 2, (box_.top + box_.bottom) / 2)
 }
 
-/// The two window buttons a pinned sound's card carries in its top
-/// margin, and the cushion each is answered against: the box reaches
-/// the window's own top edge above the drawn button and a little below
-/// it, which is what makes a mark this small a thing a hand can hit.
+/// Window-button hit boxes (`audio_preview::control_box` hit variant): answered from `y = 0` (window top edge)
+/// through `box_.bottom - 1` (`window_button_reach` = drawn bottom + cushion), not at `box_.bottom` itself
+/// (half-open); checked for `AlwaysOnTop`, `Minimize`, `Close`.
 #[test]
 fn a_sounds_window_buttons_are_answered_over_the_margin_they_stand_in() {
     let _room = the_room_to_itself();
@@ -3460,9 +3343,7 @@ fn a_sounds_window_buttons_are_answered_over_the_margin_they_stand_in() {
         .expect("a box on a card that carries its controls");
         let middle = (box_.left + box_.right) / 2;
 
-        // The middle of the button, and the window's own top row
-        // above it: the cushion the hit box reaches to is part of the
-        // button.
+        // Button middle and window's own top row (y = 0): hit box starts at window top (`window_button_boxes`).
         assert_eq!(
             pin_audio_control_at(&pin, middle, (box_.top + box_.bottom) / 2),
             Some(control),
@@ -3474,8 +3355,7 @@ fn a_sounds_window_buttons_are_answered_over_the_margin_they_stand_in() {
             "and so is the window's own top row, where the cushion reaches"
         );
 
-        // The cushion's last row under the drawn button, and nothing
-        // past it.
+        // Cushion is inside the hit box: `box_.bottom - 1` answers, `box_.bottom` is card margin -> None.
         assert_eq!(
             pin_audio_control_at(&pin, middle, box_.bottom - 1),
             Some(control),
@@ -3489,17 +3369,15 @@ fn a_sounds_window_buttons_are_answered_over_the_margin_they_stand_in() {
     }
 }
 
-/// What a press left armed on the pin's card, if anything.
+/// Test probe: `pin.audio_pressed` (card control a press armed), `None` when no pin is up.
 fn the_pressed_control() -> Option<CardControl> {
     pin_state().and_then(|pinned| pinned.pin().and_then(|pin| pin.audio_pressed))
 }
 
-/// A press on one of the two window buttons arms it, and a release on
-/// it asks the pin's own command — the minimize that shrinks the pin
-/// into its bubble and the close that ends the pin, the player and the
-/// window together. A press on a button is not a hand carrying the
-/// window: the buttons win over the drag, which is what the `dragging`
-/// assertion below is about.
+/// Press on a sound card's `Minimize`/`Close` arms `pin.audio_pressed` (no command, `dragging` stays None);
+/// held release on the same box clears the arm and queues `PinCommand::Minimize`/`Close`.
+/// `Minimize` -> `collapse_pin()` (bubble or taskbar per `pin_minimize_to`); `Close` -> `Reason::Closed`
+/// (`src/ui/preview_window/pin_geometry.rs::pin_command_request`).
 #[test]
 fn a_sounds_window_buttons_ask_the_pin_for_its_two_ways_out() {
     let _room = the_room_to_itself();
@@ -3509,10 +3387,9 @@ fn a_sounds_window_buttons_ask_the_pin_for_its_two_ways_out() {
         (CardControl::Minimize, PinCommand::Minimize),
         (CardControl::Close, PinCommand::Close),
     ] {
-        // The window buttons are controls only while they are
-        // showing, which is the state a hand near the buttons
-        // themselves — the hand that is about to press one —
-        // leaves the pin in (see `pin_audio_window_buttons_at`).
+        // Fixture sets `audio_window_buttons = true` (hover state near the buttons); GOTCHA:
+        // `pin_audio_control_at` -> `audio_preview::control_at` answers window buttons even when false —
+        // the flag gates paint and hover, not hit-testing.
         let mut shown = sound_pin();
         shown.audio_window_buttons = true;
         stand_pin(Some(shown));
@@ -3581,8 +3458,9 @@ fn a_sounds_always_on_top_button_toggles_pin_always_on_top() {
         unsafe { pinned_release(HWND(0x1000 as *mut _), x, y, &window) },
         "the release triggers AlwaysOnTop toggle"
     );
-    // The release asks the tray side for the flip rather than making it, because the setting is a row of
-    // that side's with a file behind it (see `crate::app::seam::TrayMessage::TogglePinAlwaysOnTop`).
+    // Release only queues `TrayMessage::TogglePinAlwaysOnTop`; the tray side owns the setting write
+    // (`src/shell/explorer_hook/main_loop.rs::answer_what_the_preview_side_asked` ->
+    // `src/shell/tray/commands/toggles.rs::toggle_pin_always_on_top`).
     crate::shell::explorer_hook::answer_what_the_preview_side_asked();
     assert_eq!(
         pin_always_on_top(),
@@ -3591,7 +3469,7 @@ fn a_sounds_always_on_top_button_toggles_pin_always_on_top() {
     );
     assert_eq!(the_pressed_control(), None, "and the button is let go of");
 
-    // Toggle back to restore initial state
+    // Press/release again + answer restores the original `pin_always_on_top()` (`before`).
     assert!(unsafe { pinned_press(HWND(0x1000 as *mut _), x, y) });
     assert!(unsafe { pinned_release(HWND(0x1000 as *mut _), x, y, &window) });
     crate::shell::explorer_hook::answer_what_the_preview_side_asked();
@@ -3600,8 +3478,8 @@ fn a_sounds_always_on_top_button_toggles_pin_always_on_top() {
     stand_pin(previous_pin);
 }
 
-/// The two `Always on Top` switches, stood where a test asks and put back on drop — the house
-/// pattern (`CardFontSettings`).
+/// Test guard for `config.pin_always_on_top` and `config.pin_always_on_top_affect_detached_window`
+/// (tray row Shared Across Windows); restores both on drop.
 struct PinAlwaysOnTopSettings {
     always_on_top: bool,
     affect_detached_window: bool,
@@ -3629,8 +3507,9 @@ impl Drop for PinAlwaysOnTopSettings {
     }
 }
 
-/// A process declared a window of its own for the length of a test, with the answer it was
-/// detached with remembered; dropping it forgets both.
+/// Test guard marking this process a detached window (`app::detach::this_window_is_its_own`) plus
+/// `remember_the_detached_windows_always_on_top(always_on_top)`; `Drop` calls `forget_this_window_is_its_own`
+/// (clears detached flag, remembered always-on-top and both volume latches).
 struct DetachedWindowForTheTest;
 
 impl DetachedWindowForTheTest {
@@ -3647,18 +3526,18 @@ impl Drop for DetachedWindowForTheTest {
     }
 }
 
-/// **A detached window's own `Always on Top` button moves only its own answer unless `Affect
-/// Detached Window` is on.** With the row off the button flips the window's own remembered
-/// state and asks its own loop to repaint — no tray toggle, no configuration write, no effect
-/// on the parent or on a normal pin. With the row on the button still asks the tray, and the
-/// global setting flips for the detached window to follow.
+/// Detached sound card `AlwaysOnTop` button: with `pin_always_on_top_affect_detached_window` off it flips the
+/// window's own remembered answer (`detached_always_on_top()`), sends `PreviewMessage::PinChanged` via
+/// `refresh_pin` — no `ConfigChanged`, no tray toggle; global `pin_always_on_top` and config stay put.
+/// With the row on it queues `TrayMessage::TogglePinAlwaysOnTop`; the tray flips the global setting and the
+/// detached window follows it (`pin_always_on_top_for`).
 #[test]
 fn a_detached_sounds_always_on_top_button_moves_only_its_own_answer_unless_affect_detached_window_is_on(
 ) {
     let _room = the_room_to_itself();
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
-    // A press the band answered and left standing in an earlier test is spent here, or the
-    // release the card's button asks for is read as that press's and the button is never clicked.
+    // Drain any `pin_playlist.pressed` left by an earlier test: `pinned_release` asks the band first
+    // (`pin_playlist::release`), so a stale press would swallow this release.
     let _ = unsafe { pin_playlist::release(HWND(0x1000 as *mut _)) };
     let previous_pin = take_pin_for_a_test();
     let _settings = PinAlwaysOnTopSettings::stood_at(true, false);
@@ -3670,7 +3549,7 @@ fn a_detached_sounds_always_on_top_button_moves_only_its_own_answer_unless_affec
     let (x, y) = a_sound_window_button_point(&sound_pin(), CardControl::AlwaysOnTop);
     let window = CapturingWindow::around(RecordedPinWindow::new(0x1000));
 
-    // Detached, Shared Across Windows off: only the window's own answer moves.
+    // Shared Across Windows off, detached: only this window's remembered answer moves.
     {
         let _detached = DetachedWindowForTheTest::detached_with(true);
         crate::app::seam::take_tray_messages();
@@ -3722,8 +3601,7 @@ fn a_detached_sounds_always_on_top_button_moves_only_its_own_answer_unless_affec
         assert_eq!(the_pressed_control(), None, "and the button is let go of");
     }
 
-    // Detached, Shared Across Windows on: the button asks the tray and the global setting
-    // flips for the detached window to follow.
+    // Shared Across Windows on, detached: button -> tray toggle -> global setting flips; window follows.
     {
         let _detached = DetachedWindowForTheTest::detached_with(true);
         {
@@ -3757,11 +3635,10 @@ fn a_detached_sounds_always_on_top_button_moves_only_its_own_answer_unless_affec
     stand_pin(previous_pin);
 }
 
-/// The two window buttons come and go with the hand's every move, on both
-/// axes: a pointer move onto them — in the top band, the band as tall as the
-/// buttons' own hit boxes, and across the columns they stand in — brings them
-/// up and asks for the card again, and a move off them puts them away and asks
-/// for it again too.
+/// Move road (`pinned_mouse_move`): `refresh_pin_chrome` -> `pin_audio_hover_refresh` (screen point from the
+/// `window_box()` origin) and the inline audio hover arm both apply the two-axis test: x in
+/// `window_button_span` AND y in `window_button_band`; leaving either axis hides the buttons. A change sets
+/// `pin.audio_window_buttons` and `AUDIO_CARD_DIRTY` (card repaint owed).
 #[test]
 fn a_hand_near_the_top_border_brings_a_sounds_window_buttons_up() {
     let _room = the_room_to_itself();
@@ -3773,9 +3650,7 @@ fn a_hand_near_the_top_border_brings_a_sounds_window_buttons_up() {
     let band = audio_preview::window_button_band(96, current_audio_options());
     let (x, on_a_button) = a_sound_window_button_point(&pin, CardControl::AlwaysOnTop);
 
-    // A hand in the top band but hard against the card's own left
-    // border: the band is the whole width and the buttons are not, so
-    // this is a hand near neither and nothing changes.
+    // In the band (y = 1) but at card x = 1 (outside `window_button_span` left margin): no button near -> false.
     AUDIO_CARD_DIRTY.store(false, Ordering::Release);
     unsafe { pinned_mouse_move(HWND(0x1000 as *mut _), 1, 1) };
     assert_eq!(
@@ -3788,8 +3663,7 @@ fn a_hand_near_the_top_border_brings_a_sounds_window_buttons_up() {
         "and asks the card for nothing"
     );
 
-    // A hand on the buttons themselves: they come up, and the card is
-    // asked for again, which is what shows them.
+    // On the AlwaysOnTop hit box (both axes): buttons up, `AUDIO_CARD_DIRTY` set.
     unsafe { pinned_mouse_move(HWND(0x1000 as *mut _), x, on_a_button) };
     assert_eq!(
         pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.audio_window_buttons)),
@@ -3801,9 +3675,7 @@ fn a_hand_near_the_top_border_brings_a_sounds_window_buttons_up() {
         "and the buttons coming up is a change of the card, which is what shows them"
     );
 
-    // A hand one row below the band, at the buttons' own column: out of
-    // it, so the buttons go away and the name's corner is the card's own
-    // again.
+    // y == window_button_band (half-open band): buttons off, card repaint owed.
     unsafe { pinned_mouse_move(HWND(0x1000 as *mut _), x, band) };
     assert_eq!(
         pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.audio_window_buttons)),
@@ -3818,10 +3690,9 @@ fn a_hand_near_the_top_border_brings_a_sounds_window_buttons_up() {
     stand_pin(previous_pin);
 }
 
-/// The tick asks the same question of the pointer the move asks: a
-/// screen cursor on the buttons brings a sound's two window buttons
-/// up, and a cursor in the top band at the card's own left — or below
-/// the band, or off the window — puts them away.
+/// Tick road (`pin_audio_hover_refresh(pin, Some(screen_cursor))`): window-local `(x, y)` from
+/// `window_box()` origin; same two-axis test (`pin_audio_window_buttons_at`) and same `AUDIO_CARD_DIRTY` on
+/// change. Cursor off the window or answer unchanged -> false, not dirty.
 #[test]
 fn the_tick_asks_for_the_window_buttons_where_a_hand_is_near_the_top_border() {
     let _room = the_room_to_itself();
@@ -3835,9 +3706,7 @@ fn the_tick_asks_for_the_window_buttons_where_a_hand_is_near_the_top_border() {
     let on_a_button = (window.0 + x, window.1 + y);
     stand_pin(Some(pin));
 
-    // A screen cursor in the top band, in the window's own left
-    // margin: in the band and across the card from the buttons, so
-    // nothing changes.
+    // Top band at window left margin (x = 10, outside span): false, unchanged, not dirty.
     let in_the_band = (window.0 + 10, window.1 + 1);
     AUDIO_CARD_DIRTY.store(false, Ordering::Release);
     let changed = pin_state().and_then(|mut pinned| {
@@ -3851,8 +3720,7 @@ fn the_tick_asks_for_the_window_buttons_where_a_hand_is_near_the_top_border() {
     );
     assert_eq!(changed, Some(false), "and nothing is asked of the card");
 
-    // A cursor on the buttons themselves is a hand near them: they come
-    // up and the card is asked for.
+    // Screen cursor on AlwaysOnTop hit box: `audio_window_buttons = true`, changed, dirty.
     AUDIO_CARD_DIRTY.store(false, Ordering::Release);
     let changed = pin_state().and_then(|mut pinned| {
         let pin = pinned.pin_mut()?;
@@ -3873,7 +3741,7 @@ fn the_tick_asks_for_the_window_buttons_where_a_hand_is_near_the_top_border() {
         "and the card is asked for by name"
     );
 
-    // The same cursor resting there is not a change worth a repaint.
+    // Same cursor again: `changed == false`, `AUDIO_CARD_DIRTY` stays false.
     let changed = pin_state().and_then(|mut pinned| {
         let pin = pinned.pin_mut()?;
         Some(pin_audio_hover_refresh(pin, Some(on_a_button)))
@@ -3888,8 +3756,7 @@ fn the_tick_asks_for_the_window_buttons_where_a_hand_is_near_the_top_border() {
         "and nothing is asked of the card"
     );
 
-    // A cursor one row below the band, at the buttons' own column: the
-    // buttons go away.
+    // y == window_button_band (half-open band): buttons off, changed, dirty.
     let below_the_band = (window.0 + x, window.1 + band);
     let changed = pin_state().and_then(|mut pinned| {
         let pin = pinned.pin_mut()?;
@@ -3910,8 +3777,7 @@ fn the_tick_asks_for_the_window_buttons_where_a_hand_is_near_the_top_border() {
         "and the card is asked for by name"
     );
 
-    // A cursor off the window is a hand nowhere near the border:
-    // nothing changes, because the buttons are already away.
+    // x < window.0 (off the window): already hidden -> no change, not dirty.
     let off_the_window = (window.0 - 10, window.1 + 1);
     let changed = pin_state().and_then(|mut pinned| {
         let pin = pinned.pin_mut()?;
@@ -3922,16 +3788,15 @@ fn the_tick_asks_for_the_window_buttons_where_a_hand_is_near_the_top_border() {
     stand_pin(previous_pin);
 }
 
-/// The two axes a hand asks for a sound's card window buttons on, at a display's own
-/// scale: the band as tall as the buttons' own hit boxes, and the columns from the
-/// leftmost button to the rightmost widened by a hand's margin. A hand in the band at
-/// the card's own left is near neither; a hand on a button is near both; and a hand a
-/// pixel past the margin is past the buttons, whatever its row.
+/// `pin_audio_window_buttons_at` both axes at 96 and 192 dpi: `y < window_button_band` (hit-box height =
+/// `window_button_reach`) AND `left <= x < right` from `window_button_span` (`always_on_top.drawn.left -
+/// margin`, `close.drawn.right + margin`, `margin = 16` logical px).
+/// Edge pixels: `left`, `right - 1` true; `left - 1`, `right` false; x = 1 false; `y == band` false.
 #[test]
 fn a_sounds_window_buttons_are_asked_for_on_both_axes() {
-    // The options the span and the band are measured from are the configuration's, and this test
-    // asks them twice — once for the test's own `right` and once inside `pin_audio_window_buttons_at`
-    // — so a test that folded a card with another scale in between is a span the two disagree about.
+    // `pinned_audio_options(&pin)` falls back to config `audio_scale` (sound_pin stores none); both the
+    // test's span and `pin_audio_window_buttons_at` re-read it, so `_room` keeps another test from changing
+    // the config scale between the two reads.
     let _room = the_room_to_itself();
     for dpi in [96u32, 192] {
         let mut pin = sound_pin();
@@ -3978,18 +3843,16 @@ fn a_sounds_window_buttons_are_asked_for_on_both_axes() {
     }
 }
 
-/// A press on a window button that slides off it asks for nothing: the
-/// release is answered where the pointer is rather than where the press
-/// was, and no pressed state is left standing.
+/// `pinned_audio_control_release`: the release activates only when `pin_audio_control_at` still names the
+/// pressed control under the pointer; it returns true whenever a press was armed, with no `PinCommand`
+/// queued and `pin.audio_pressed` cleared.
 #[test]
 fn a_press_that_slides_off_a_sounds_window_button_asks_for_nothing() {
     let _room = the_room_to_itself();
     let previous_pin = take_pin_for_a_test();
 
-    // The window buttons are controls only while they are
-    // showing, which is the state a hand near the buttons
-    // themselves — the hand that is about to press one —
-    // leaves the pin in (see `pin_audio_window_buttons_at`).
+    // Fixture sets `audio_window_buttons = true`; GOTCHA: hit-testing does not require it
+    // (`audio_preview::control_at` answers window buttons regardless; the flag gates paint/hover).
     let mut shown = sound_pin();
     shown.audio_window_buttons = true;
     stand_pin(Some(shown));
@@ -3999,7 +3862,7 @@ fn a_press_that_slides_off_a_sounds_window_button_asks_for_nothing() {
         "a hand on the minimize button is the card's to act on"
     );
 
-    // The pointer walks off the button and off the card entirely.
+    // Pointer off the window entirely (-1000, -1000): `pin_audio_control_at` -> None != pressed.
     unsafe { pinned_mouse_move(HWND(0x1000 as *mut _), -1000, -1000) };
     let window = CapturingWindow::around(RecordedPinWindow::new(0x1000));
     assert!(
@@ -4017,9 +3880,9 @@ fn a_press_that_slides_off_a_sounds_window_button_asks_for_nothing() {
     stand_pin(previous_pin);
 }
 
-/// The bubble a pinned sound's minimize leaves stands where the button
-/// did: the minimize's own box at the top-right corner of the window,
-/// which is the corner every other pin's bubble stands in.
+/// `pinned_minimize_box` anchors the bubble: sound card -> `CardControl::Minimize` hit box from
+/// `audio_preview::control_box` (`box_.1 == window.1`, centre in window's right and top halves); other pins
+/// -> caption `CaptionButton::Minimize` rect from `pin_chrome::button_boxes` (not the window corner).
 #[test]
 fn a_sounds_bubble_takes_the_place_of_the_minimize_button() {
     let _room = the_room_to_itself();
@@ -4049,10 +3912,8 @@ fn a_sounds_bubble_takes_the_place_of_the_minimize_button() {
         "the bubble is centred on the minimize's own box"
     );
 
-    // The box the bubble is centred on begins at the window's own top
-    // edge — its hit box reaches it — so the bubble stands in the
-    // window's top-right corner: its centre is in the top half and the
-    // right half of the window, a button's own width from each edge.
+    // Hit box top is 0 (`window_button_boxes` `hit`), so the anchor starts at `window.1`; its centre lies in
+    // the window's right and top halves (the two assertions below; no fixed edge offset).
     assert_eq!(
         box_.1, window.1,
         "the bubble's box begins at the window's own top edge"
@@ -4064,11 +3925,8 @@ fn a_sounds_bubble_takes_the_place_of_the_minimize_button() {
     );
     assert!(centre.1 < (window.1 + window.3) / 2, "and in its top half");
 
-    // Every other kind keeps the bubble it has always had: one centred
-    // on the caption's own minimize button, which is a button a kind
-    // with a caption carries — a sound is the one kind whose window
-    // has no caption, and whose bubble stands where the card's own
-    // minimize did instead.
+    // Non-audio pin: anchor is the caption's `CaptionButton::Minimize` box from
+    // `pin_chrome::button_boxes(width, caption, dpi, framed, full_mode_offered = false)`.
     let picture = overlay_pin((100, 100, 500, 300), PinChrome::always());
     let picture_window = picture.window_box();
     let caption_minimize = pin_chrome::button_boxes(
@@ -4093,12 +3951,12 @@ fn a_sounds_bubble_takes_the_place_of_the_minimize_button() {
     );
 }
 
-/// A play pressed on the bubble of a collapsed sound, with `Pin Mode → Pause on Minimize` on:
-/// the park is given back the road a restore gives it back, and the tick that parked it does not
-/// park the sound again over the hand that asked for it.
-///
-/// Its old road was a dead one, which was the whole of the fault: the park ends the player, so a
-/// press found no player behind the card and let go of nothing at all.
+/// Bubble play on a collapsed sound with Preview Settings -> Audio -> Pin Mode -> Pause on Minimize
+/// (`pin_pause_audio = true`): `toggle_pinned_by_key` gives back `BubblePause::Player(12.5)` via
+/// `put_back_bubble_playback` (starts FFmpeg player at 12.5, clears the park) and sets `bubble_run = true`,
+/// so the same tick's `settle_bubble_playback` does not re-park it.
+/// A second press is an ordinary hold (ends the player); `restore_pin` clears `collapsed`/`bubble_run` and
+/// leaves the hold standing (a pointer-asked hold is not a collapse park).
 #[test]
 fn a_play_on_a_collapsed_pins_bubble_begins_the_parked_sound_again() {
     let _room = the_room_to_itself();
@@ -4110,8 +3968,8 @@ fn a_play_on_a_collapsed_pins_bubble_begins_the_parked_sound_again() {
     let previous_pin = take_pin_for_a_test();
     let previous_pid = VIDEO_PID.swap(0, Ordering::SeqCst);
 
-    // The card the pin is showing, with no player behind it: the park ended the one the collapse
-    // found playing (see `bubble_playback_to_park`).
+    // Card media with no player behind it: the park killed the collapse's FFmpeg player
+    // (`bubble_playback_to_park`), so `CURRENT_MEDIA.video_process` is None.
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
         *slot = load_audio_card(&path, 240, 80, 96);
     }
@@ -4145,7 +4003,7 @@ fn a_play_on_a_collapsed_pins_bubble_begins_the_parked_sound_again() {
         .unwrap_or(false);
     assert!(running, "and it is behind the card");
 
-    // And the tick that parked it stands down over it.
+    // Tick after the press: `settle_bubble_playback` returns early because `pin.bubble_run` is true.
     settle_bubble_playback(&mut started, &mut offset);
     assert!(
         started.is_some(),
@@ -4157,8 +4015,7 @@ fn a_play_on_a_collapsed_pins_bubble_begins_the_parked_sound_again() {
         "and the bubble still holds no park"
     );
 
-    // A second press is the ordinary hold, and it outlives the pin coming back up: a hold the hand
-    // asked for is not a park the collapse made.
+    // Second press (no park now): `toggle_the_player_on_screen` -> `toggle_pinned_audio` ends the player.
     toggle_pinned_by_key(&mut started, &mut offset, &mut None);
     assert!(
         started.is_none(),
@@ -4184,10 +4041,11 @@ fn a_play_on_a_collapsed_pins_bubble_begins_the_parked_sound_again() {
         std::fs::remove_dir_all(std::env::temp_dir().join("rust-hover-preview-pin-bubble-play"));
 }
 
-/// The card's command bar is asked out by a hand near the row its controls stand in, and by
-/// nothing else: a hand on the artwork's own rows — the top-left of the card — leaves the row
-/// unlit, and a hand one row past the band's margin is no longer near it. Asked at two display
-/// scales because the row and its margin are read at the display's own scale.
+/// `pin_audio_command_bar_band` at 96 and 192 dpi: band = union of `Seek` bar and `Previous` row boxes
+/// +/- `AUDIO_COMMAND_BAR_REVEAL_PIXELS` (16 logical px); test checks the same via `Play` + `Seek` boxes
+/// (row buttons share top/bottom). `pin_audio_hover_refresh` gives `audio_hovered = None` on artwork
+/// (1, 1) and one row above `top`, `Some(Seek)` on the bar row and `Some(control)` on each of the four
+/// window buttons (`pin_audio_control_revealed` is unconditional for those four).
 #[test]
 fn a_hand_on_the_artwork_does_not_ask_the_cards_command_bar_out() {
     let _room = the_room_to_itself();
@@ -4235,14 +4093,14 @@ fn a_hand_on_the_artwork_does_not_ask_the_cards_command_bar_out() {
             })
         };
 
-        // The artwork's own top-left corner: a hand on the card, nowhere near its row.
+        // Artwork top-left (1, 1): inside the card, outside every control -> `audio_hovered = None`.
         assert_eq!(
             hovered_at(window.0 + 1, window.1 + 1),
             Some(None),
             "a hand on the artwork asks for nothing at {dpi} dpi"
         );
 
-        // The row itself, where the bar is drawn: the hand is near it and the row is lit.
+        // Centre of the Seek bar box: inside `pin_audio_command_bar_band` -> `Some(Seek)`.
         assert_eq!(
             hovered_at(
                 window.0 + (bar.left + bar.right) / 2,
@@ -4252,10 +4110,8 @@ fn a_hand_on_the_artwork_does_not_ask_the_cards_command_bar_out() {
             "a hand on the command bar's own row is a hand on its bar at {dpi} dpi"
         );
 
-        // And the four window buttons in the card's own corner, the detach among them, are answered
-        // wherever they are drawn: they stand in a band of their own at the top of the card, above
-        // the bar's row, and a hand on one is a hand on that button (see
-        // `pin_audio_control_revealed`).
+        // The four window buttons (AlwaysOnTop, Detach, Minimize, Close): `pin_audio_control_revealed`
+        // returns true for them with no y-band gate; a pointer on one yields that control.
         for control in [
             CardControl::AlwaysOnTop,
             CardControl::Detach,
@@ -4275,7 +4131,7 @@ fn a_hand_on_the_artwork_does_not_ask_the_cards_command_bar_out() {
             );
         }
 
-        // One row past the band's margin: near the row, and no longer near enough.
+        // y = top - 1 (one row above the band): outside `top..bottom` -> None.
         assert_eq!(
             hovered_at(window.0 + (bar.left + bar.right) / 2, window.1 + top - 1),
             Some(None),
@@ -4286,13 +4142,11 @@ fn a_hand_on_the_artwork_does_not_ask_the_cards_command_bar_out() {
     stand_pin(previous_pin);
 }
 
-/// The Explorer hook's own reading of a sound card's button: the screen point the always-on-top
-/// button's press lands on is the pin's chrome, not a pick of the file the pin stands over — a
-/// press on it must not arrive with the file under the card (see `pin_button_covers`).
-///
-/// A sound has no caption, so the controls it carries in its card's place are the only buttons it
-/// has: without them asked here, the hook reads the press as a pick of the listing and the preview
-/// switches to whatever file is under the card.
+/// Explorer hook path: `publish_pin_button_boxes` publishes `pin_audio_control_rects` (nine card control
+/// hit boxes in screen coords; no caption strip since `caption = 0`); `pin_button_covers` is true on the
+/// AlwaysOnTop box and false on card artwork, so the hook does not read the press as a listing pick.
+/// XREF: `src/ui/preview_window.rs::publish_pin_button_boxes`, `src/app/seam.rs::pin_button_covers`,
+/// `src/shell/explorer_hook/pin_watch.rs::PinUpdateWatch::follow`.
 #[test]
 fn a_sounds_always_on_top_button_is_the_pins_own_and_not_a_file_under_it() {
     let _room = the_room_to_itself();
@@ -4310,8 +4164,7 @@ fn a_sounds_always_on_top_button_is_the_pins_own_and_not_a_file_under_it() {
         "the always-on-top button is the pin's own chrome"
     );
 
-    // And the card's artwork, which is not a button of the pin's, keeps the pass-through a click
-    // on a pinned window has.
+    // Card artwork (1, height / 2): no published button box -> false (press passes to the listing).
     assert!(
         !pin_button_covers((window.0 + 1, window.1 + height / 2)),
         "while the card's artwork is the listing's, not the chrome's"
@@ -4320,13 +4173,12 @@ fn a_sounds_always_on_top_button_is_the_pins_own_and_not_a_file_under_it() {
     stand_pin(previous_pin);
 }
 
-/// A band's search field is the pin's own field, and the three things a hand does with it are one
-/// answer each: a press inside it puts the caret there and picks no row, a character typed into it
-/// hides the rows its query does not name, and `Esc` gives the whole list back and lets the caret go.
-///
-/// The pin is stood on a walk of three sounds rather than on a folder of the disk's own, because the
-/// rows are what a query filters and a folder a test cannot see the whole of is a folder it cannot
-/// assert on.
+/// Band search field basics: a press on the pill focuses it (empty query, caret in, no row picked); typing
+/// `m` filters `shown` by `PlaylistRow::name` stem substring (`[0, 2]`, row 1 hidden, scroll 0); arrows step
+/// only visible positions (`step_the_pick`: picked None + showing hidden -> from scroll 0 + 1 -> row 2,
+/// clamped there); `Esc` clears the query then blurs; band height is unchanged by the query.
+/// WHY synthetic `PinStep` walk: `shown` is built from `PinStep.order`, so a known path list is needed to
+/// assert row indices.
 #[test]
 fn a_query_in_the_bands_field_hides_the_rows_it_does_not_name() {
     let _room = the_room_to_itself();
@@ -4367,7 +4219,7 @@ fn a_query_in_the_bands_field_hides_the_rows_it_does_not_name() {
         "a band with no query draws the whole walk"
     );
 
-    // The field's own box, in the window's rows: it is inside the band and nowhere else.
+    // Field rows `(field_top, field_bottom)` from `the_field_rows`: inside the band top and window height.
     let (field_top, field_bottom) =
         pin_playlist::the_field_rows().expect("a band with its field on screen");
     assert!(
@@ -4376,8 +4228,8 @@ fn a_query_in_the_bands_field_hides_the_rows_it_does_not_name() {
     );
     let field = (field_top + field_bottom) / 2;
 
-    // A press on the field is the caret's and picks nothing — and it is a press on a field a hand has
-    // reached for, since a field parked under the edge is a field nothing can press.
+    // Hover the pill (target true), run 14 x 20 ms ticks so slide reaches 1.0 (`SEARCH_SLIDE_MS` 200 ms),
+    // then press: the pill takes presses only while `search_slide > 0.0`.
     assert!(
         unsafe { pin_playlist::hover(40, field) },
         "the hand reaches for the field"
@@ -4405,8 +4257,8 @@ fn a_query_in_the_bands_field_hides_the_rows_it_does_not_name() {
         "and a press on the field picks no row of the list"
     );
 
-    // Typed through the road `WM_CHAR` answers the field down: the rows the query does not name are
-    // hidden, and the row the pin is showing is one of those that go.
+    // `WM_CHAR` road (`src/ui/preview_window/window_proc.rs` -> `type_into_the_search`): 'm' hides row 1
+    // (stem "an interlude", no m); `shown == [0, 2]`, scroll resets to 0.
     pin_playlist::type_into_the_search('m');
     assert_eq!(
         pin_playlist::the_query_in_hand(),
@@ -4424,9 +4276,8 @@ fn a_query_in_the_bands_field_hides_the_rows_it_does_not_name() {
         "and the band is scrolled to the first row it still draws"
     );
 
-    // A row the query hides is a row the pick cannot be on, so the arrows step the positions the
-    // query lets through: the row the pin is showing is one of those it hides, so the first press
-    // starts on the band's first row in sight and lands one past it.
+    // `playlist_step_pick` steps positions of `shown`: picked None + showing hidden -> from = scroll (0) + 1
+    // -> position 1 -> row 2; second press clamps at the last visible position (row 2 again).
     assert!(
         pin_playlist::step_the_pick(1),
         "the band takes the arrow over it"
@@ -4446,7 +4297,7 @@ fn a_query_in_the_bands_field_hides_the_rows_it_does_not_name() {
         "which holds on the last row in sight rather than stepping onto one the query hides"
     );
 
-    // `Esc` gives the whole list back and takes the caret out of the field.
+    // `Esc` -> `key_while_the_search_has_focus`: `clear_the_query()` then `let_the_field_go()` (focus off).
     assert!(
         pin_playlist::key_while_the_search_has_focus(VK_ESCAPE.0 as i32),
         "the field has the caret, so `Esc` is its"
@@ -4466,8 +4317,7 @@ fn a_query_in_the_bands_field_hides_the_rows_it_does_not_name() {
         "so the keys are the pin's again"
     );
 
-    // And the window's own box is the one it was: the field is inside the band rather than rows the
-    // window grew for it.
+    // Band height after Esc equals the height before the query: the pill floats over rows, it reserves no strip.
     let (_, after) =
         pin_playlist::pin_playlist_band(pin_state().expect("the pin").pin().expect("the pin"))
             .expect("the band");
@@ -4481,12 +4331,11 @@ fn a_query_in_the_bands_field_hides_the_rows_it_does_not_name() {
     stand_pin(previous_pin);
 }
 
-/// A press anywhere on the pin that is not the field is the hand leaving it: the query it typed stays
-/// applied — the list under the press is the list it asked for — and the caret goes, so the keys are
-/// the pin's again.
-///
-/// And the field itself does not move or change size for it: it is a constant of the layout rather than
-/// a box the query grows.
+/// Press outside the pill (here one row above the band) is not the band's (`press` returns false); in
+/// production `pin_input::pinned_press_on` calls `pin_playlist::blur_the_search()` for a pin press the band
+/// did not take: `search_focused` false, query text stays applied (`shown == [1]`).
+/// A band bottom-edge drag (`edge.1 - 1` press -> `edge.1 + 40` drag) resizes via `snapped_playlist_height`
+/// (whole rows): field bottom moves with the band (`grew > 0`, `grew % row == 0`), field height fixed.
 #[test]
 fn a_press_beside_the_field_blurs_it_and_leaves_the_query_it_typed() {
     let _room = the_room_to_itself();
@@ -4527,8 +4376,7 @@ fn a_press_beside_the_field_blurs_it_and_leaves_the_query_it_typed() {
         "the row the query does not name is hidden"
     );
 
-    // A press on the card above the band is not the band's at all, and it is still the press that
-    // takes the caret out of the field.
+    // One row above the band: not the band's (false); `blur_the_search` then drops the caret, keeping "i".
     let band_top = pin_state()
         .and_then(|pinned| pinned.pin().and_then(pin_playlist::pin_playlist_band))
         .map(|(top, _)| top)
@@ -4549,7 +4397,7 @@ fn a_press_beside_the_field_blurs_it_and_leaves_the_query_it_typed() {
         "and the list under the press is the list the query asked for"
     );
 
-    // The field's box is the same box, whatever the band's own height has become.
+    // Field box before the band height drag (for the whole-row and fixed-height checks below).
     let field_rows = pin_playlist::the_field_rows().expect("the field");
     let edge = pin_state()
         .and_then(|pinned| pinned.pin().and_then(pin_playlist::pin_playlist_band))
@@ -4565,12 +4413,10 @@ fn a_press_beside_the_field_blurs_it_and_leaves_the_query_it_typed() {
     );
     assert!(unsafe { pin_playlist::release(HWND::default()) });
 
-    // The drag was taken one row above the band's last and carried forty rows past it, so the band
-    // grew by the whole of that travel and the field — its last rows — moved with it.
+    // Press on the bottom edge strip (`edge.1 - 1`), drag to `edge.1 + 40`: travel 41 px, clamped and snapped
+    // by `snapped_playlist_height`; the pill is anchored to the band bottom, so its rows move with it.
     let grown = pin_playlist::the_field_rows().expect("the field");
-    // **A drag lands on whole rows**: the band grew by the rows the travel asked for rather than by the
-    // travel's own last pixel, and the field moved with the band's last row (see
-    // `pin_chrome::snapped_playlist_height`).
+    // Snapped band height is whole rows: `grew % playlist_row_height(1.0) == 0`; field height unchanged.
     let grew = grown.1 - field_rows.1;
     let row = pin_chrome::playlist_row_height(1.0);
     assert!(
@@ -4588,9 +4434,10 @@ fn a_press_beside_the_field_blurs_it_and_leaves_the_query_it_typed() {
     stand_pin(previous_pin);
 }
 
-/// **A press in the field is not only a place the caret goes.** Carried across the text it takes a
-/// range, the wash under it says so (see `pin_chrome::paint_search`), and the keys that cut text take
-/// that range rather than the character beside the caret.
+/// Drag inside the focused pill selects a byte range: press at `search_text_left + 1` places the caret
+/// (anchor), drag to `search_text_left + 12` extends the selection (`pin_playlist::drag` `selecting` arm);
+/// `selection` has `start < end`, query text unchanged, and Backspace deletes the selected bytes
+/// (`text_find_field::Field::backspace`).
 #[test]
 fn a_press_carried_across_the_field_selects_the_range_it_crosses() {
     let _room = the_room_to_itself();
@@ -4622,8 +4469,7 @@ fn a_press_carried_across_the_field_selects_the_range_it_crosses() {
         "the band builds the rows of the walk"
     );
 
-    // A field a hand has reached for, since a field parked under the band's edge is a field nothing
-    // can press.
+    // Reach the pill and let it land (14 x 20 ms ticks > `SEARCH_SLIDE_MS` 200 ms) before pressing.
     let (field_top, field_bottom) =
         pin_playlist::the_field_rows().expect("a band with its field on screen");
     let field = (field_top + field_bottom) / 2;
@@ -4646,10 +4492,8 @@ fn a_press_carried_across_the_field_selects_the_range_it_crosses() {
         "a caret with nothing selected is no range"
     );
 
-    // The press places the caret, and the drag that follows carries the caret away from the anchor
-    // the press left: the two ends of a selection, and no edit of the query. The two columns are the
-    // field's own — before the query's first character and a character or two into it — because a
-    // press past the end of the run names the end of it either way.
+    // `text_left = layout.search_text_left` (query's first column); press +1, drag +12 inside "mixdown":
+    // selection spans anchor -> drag end (`start < end`) and is not an edit of the query.
     let (text_left, _) = pin_playlist::the_field_text_columns().expect("a field on screen");
     assert!(unsafe { pin_playlist::press(HWND::default(), text_left + 1, field, false) });
     assert!(unsafe { pin_playlist::drag(HWND::default(), text_left + 12, field) });
@@ -4662,8 +4506,7 @@ fn a_press_carried_across_the_field_selects_the_range_it_crosses() {
     );
     assert!(unsafe { pin_playlist::release(HWND::default()) });
 
-    // The keys that cut text take the range the wash showed, rather than the one character beside
-    // the caret they would have taken with nothing selected.
+    // Backspace with a selection cuts `query[..start] + query[end..]` instead of the char beside the caret.
     assert!(
         pin_playlist::key_while_the_search_has_focus(VK_BACK.0 as i32),
         "the field has the caret, so `Backspace` is its"
@@ -4682,9 +4525,9 @@ fn a_press_carried_across_the_field_selects_the_range_it_crosses() {
     stand_pin(previous_pin);
 }
 
-/// **A double press in the field takes the word it landed on**, and a second double press on that word
-/// takes the whole query — a field in a list is a text field, and a word a hand picks out of it is a
-/// range the keys that cut text act on (see `text_find_field::Field::select_word`).
+/// Double press in the pill selects via `text_find_field::Field::select_word`: first double press on "cute"
+/// -> `Some((0, 4))`; a second double press on the same selection -> `select_all` `Some((0, 8))`; another
+/// double press later in the line ("cat") selects that word only (shorter than the query).
 #[test]
 fn a_double_press_in_the_field_takes_its_word_and_the_second_one_the_whole_query() {
     let _room = the_room_to_itself();
@@ -4730,7 +4573,7 @@ fn a_double_press_in_the_field_takes_its_word_and_the_second_one_the_whole_query
         pin_playlist::type_into_the_search(character);
     }
 
-    // A press on the query's own first column is a press inside its first word.
+    // Double press at `text_left + 1` (inside "cute"): `select_word` selects bytes 0..4.
     let (text_left, _) = pin_playlist::the_field_text_columns().expect("a field on screen");
     assert!(
         unsafe { pin_playlist::press(HWND::default(), text_left + 1, field, true) },
@@ -4742,7 +4585,7 @@ fn a_double_press_in_the_field_takes_its_word_and_the_second_one_the_whole_query
         "the word the press landed in, rather than the character under the pointer"
     );
 
-    // The same word again widens it to the whole of the query, which is the line a query is.
+    // Second double press on the same selection: `select_word` sees it equals the word -> whole line.
     assert!(unsafe { pin_playlist::press(HWND::default(), text_left + 1, field, true) });
     assert_eq!(
         pin_playlist::the_selection_in_hand(),
@@ -4755,8 +4598,7 @@ fn a_double_press_in_the_field_takes_its_word_and_the_second_one_the_whole_query
         "and a selection is not an edit of the query it is a range of"
     );
 
-    // A press elsewhere in the run is the word under it again rather than the line: the widening
-    // belongs to the word a hand has already taken, and the words beside it are words of their own.
+    // Double press further right ("cat"): selects that word only; widening applies only to the taken word.
     assert!(unsafe { pin_playlist::press(HWND::default(), text_left + 20, field, true) });
     let narrowed = pin_playlist::the_selection_in_hand().expect("a word the hand is on");
     assert!(
@@ -4769,9 +4611,9 @@ fn a_double_press_in_the_field_takes_its_word_and_the_second_one_the_whole_query
     stand_pin(previous_pin);
 }
 
-/// **The × at the field's right empties the query rather than the field.** The list comes back whole,
-/// the caret stays where the hand is holding it and the pill stays in sight: a field that parked
-/// itself under the press that cleared it is a field the hand has to reach for twice.
+/// Clear-x hit zone (`the_clear_button_columns` widened to `search_right` by `search_close_holds`) clears
+/// the query only: `clear_the_query()` + `retarget_the_search()` keep `search_focused = true` and snap the
+/// pill to slide 1.0; `shown` returns to `[0, 1, 2]`. The press arms no capture (`release` returns false).
 #[test]
 fn a_press_on_the_fields_clear_button_empties_it_and_leaves_the_field_in_sight() {
     let _room = the_room_to_itself();
@@ -4851,9 +4693,9 @@ fn a_press_on_the_fields_clear_button_empties_it_and_leaves_the_field_in_sight()
     stand_pin(previous_pin);
 }
 
-/// A band of twelve sounds with the pin stood on the first of them, which is the only list a test of
-/// the band's own scroll can count rows on: a folder of the disk's own is a folder a test cannot see
-/// the whole of.
+/// Stands `pin` with a `PinStep` of 40 synthetic sound paths (`0..40`; helper name says twelve, fixture is
+/// 40) and builds the band rows; returns the paths. WHY synthetic walk: deterministic complete row list, no
+/// disk probing or `read_dir` ordering.
 fn a_walk_of_twelve_sounds(mut pin: PinnedPreview) -> Vec<PathBuf> {
     let folder = PathBuf::from("a folder of twelve sounds for the bands own slide");
     let sounds: Vec<PathBuf> = (0..40)
@@ -4881,9 +4723,9 @@ fn a_walk_of_twelve_sounds(mut pin: PinnedPreview) -> Vec<PathBuf> {
     sounds
 }
 
-/// `Home` and `End` over a band that is up are the band's own ends: the first row of the list becomes
-/// the pick and then the last one does, which is the rule the arrows keep — the band takes the key and
-/// the file on screen is not moved by it (see `pin_playlist::jump_the_pick`).
+/// `pin_playlist::jump_the_pick(to_the_end)` over an open band: `End` -> picked `Some(last)`, `Home` ->
+/// `Some(0)`; both return true (key consumed by the band) and leave `pin.path` unchanged (only `picked`
+/// moves; `play_the_pick` is the show road).
 #[test]
 fn the_ends_of_a_band_that_is_up_are_its_first_row_and_its_last() {
     let _room = the_room_to_itself();
@@ -4914,16 +4756,14 @@ fn the_ends_of_a_band_that_is_up_are_its_first_row_and_its_last() {
         "which puts the pick on the first row of the walk"
     );
 
-    // A key that moved the pick named no file: nothing was sent for it, and the pin is still showing
-    // the sound the band was opened over.
+    // `pin.path` is still `sounds[0]`: moving the pick sends no `PinUpdate`.
     assert_eq!(
         pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.path.clone())),
         Some(sounds[0].clone()),
         "the file on screen is the one the band was opened on"
     );
 
-    // The band is put away again, for the tests that follow this one — the pin the walk stands on is
-    // still the pin the band was opened over.
+    // Cleanup: take the pin, close the band (`toggle`), restore the previous pin.
     if let Some(pin) = take_pin_for_a_test() {
         pin_playlist::toggle(&pin);
     }
@@ -4932,9 +4772,11 @@ fn the_ends_of_a_band_that_is_up_are_its_first_row_and_its_last() {
     }
 }
 
-/// **The field is the pointer's**: it comes into sight when a hand reaches into the band and it parks
-/// when the hand leaves — and it parks by travelling rather than by jumping, which is the one thing a
-/// slide is for.
+/// Pointer-driven search pill (`PinPlaylist::search_slide` / `search_in_sight`): band opens parked (0.0);
+/// hovering a row above the pill's reach sets `hovered` only; hovering the pill sets target true without
+/// jumping (`slide` still 0.0), next tick animates part way; pointer leaving the band (hover at row 0) clears
+/// the target but keeps `slide > 0.0`; 14 x 20 ms ticks (> `SEARCH_SLIDE_MS` 200 ms) snap `slide` to 0.0
+/// exactly (`slide_the_search_by` snaps and returns false at rest).
 #[test]
 fn the_bands_field_slides_in_with_the_pointer_and_parks_when_it_goes() {
     let _room = the_room_to_itself();
@@ -4966,17 +4808,16 @@ fn the_bands_field_slides_in_with_the_pointer_and_parks_when_it_goes() {
     }));
     assert!(pin_playlist::refresh_the_rows(), "the band builds its rows");
 
-    // **A band opens parked.** The field is a hand's rather than a band's, and a hand that has not
-    // reached into it yet has not asked for it.
+    // Opens parked: `search_slide == 0.0`, `search_in_sight == false`; no pointer has asked for the pill.
     assert_eq!(
         pin_playlist::the_search_slide().map(|(slide, _)| slide),
         Some(0.0),
         "the field is out of sight until the pointer comes into the band"
     );
 
-    // **A row of the list is not the field's.** A hand reading the rows of a band is a hand on the list,
-    // and a field that came up under every row it read is a field that covered the row it was reading:
-    // what the pointer is asked for is the strip the field lives in, and nothing above it.
+    // Row hover at `band_top + row / 2`: row 0 hovered, but `near` requires y >= `search_field_top -
+    // playlist_reach` (16 logical px) -> wanted false; the reach region is the pill's rows + reach,
+    // not all rows.
     let row = pin_chrome::playlist_row_height(1.0) / 2;
     let _ = unsafe { pin_playlist::hover(40, band_top + row) };
     assert_eq!(
@@ -4990,8 +4831,7 @@ fn the_bands_field_slides_in_with_the_pointer_and_parks_when_it_goes() {
         "and it asks for no field: the rows are what the hand is reading"
     );
 
-    // **The field's own strip is what a hand reaches for.** A pointer at it is a hand asking for the
-    // field: the target moves, and the paint that follows travels toward it rather than landing on it.
+    // Pill centre: `near` true -> `search_in_sight` true while `slide` stays 0.0 until the tick advances it.
     let (field_top, field_bottom) =
         pin_playlist::the_field_rows().expect("a band with its field on screen");
     assert!(
@@ -5013,7 +4853,7 @@ fn the_bands_field_slides_in_with_the_pointer_and_parks_when_it_goes() {
         "a field on its way in is drawn part way rather than blinking, not at {part_way}"
     );
 
-    // A pointer that has left the band lets it go, and it travels back the same way.
+    // `hover(40, 0)` (above the band): row cleared, `pointer_in_reach` false, target false, `slide` held > 0.
     assert!(
         unsafe { pin_playlist::hover(40, 0) },
         "a pointer over the card is the band's answer that it is in it no longer"
@@ -5025,8 +4865,8 @@ fn the_bands_field_slides_in_with_the_pointer_and_parks_when_it_goes() {
         "and it is not taken away where it stands: it has a way to go back"
     );
 
-    // **And it comes back to exactly nothing**, so that a parked field asks for no paint: twelve ticks
-    // of a loop's own cadence is longer than the whole slide, so the last of them lands it.
+    // 14 ticks x 20 ms = 280 ms > `SEARCH_SLIDE_MS` (200 ms): `slide_the_search_by` snaps to 0.0
+    // exactly, so a parked pill owes no repaint.
     for _ in 0..14 {
         pin_playlist::slide_the_search_on(20);
     }
@@ -5041,11 +4881,12 @@ fn the_bands_field_slides_in_with_the_pointer_and_parks_when_it_goes() {
     stand_pin(previous_pin);
 }
 
-/// **A caret holds the field open, and a press is what lets it go.** A field a hand has pressed shows a
-/// bar that blinks, which is how a hand reads that the field is the one it is typing into — and the
-/// pointer may wander off the field and off the pin entirely, because a caret is not the pointer's. What
-/// ends it is a press naming something else, and a field with nothing in it parks then. **A query never
-/// goes**: a list with rows missing and no field to explain it is a list the hand cannot get back.
+/// Caret holds the pill open independent of the pointer: after press, `search_focused` true keeps
+/// `search_in_sight` true through `the_pointer_has_left_the_band` (`set_the_hover` never changes focus).
+/// Blink: `turn_the_caret_over` flips `CaretBlink::lit` (lit -> dark -> lit). `blur_the_search` returns true
+/// and, with an empty query, target goes false and the slide animates home. A non-empty query keeps
+/// `search_in_sight` true with no focus and no pointer (`retarget_the_search`: held = focused || trimmed
+/// query non-empty; held snaps slide to 1.0); `blur` then returns false.
 #[test]
 fn a_caret_holds_the_field_open_and_a_press_is_what_lets_it_go() {
     let _room = the_room_to_itself();
@@ -5075,7 +4916,7 @@ fn a_caret_holds_the_field_open_and_a_press_is_what_lets_it_go() {
     }));
     assert!(pin_playlist::refresh_the_rows(), "the band builds its rows");
 
-    // The hand reaches for the field, the field comes in to meet it, and a press takes it.
+    // Reach pill, let slide reach 1.0 (14 x 20 ms ticks), press: `search_focused = true`.
     let (field_top, field_bottom) =
         pin_playlist::the_field_rows().expect("a band with its field on screen");
     let field = (field_top + field_bottom) / 2;
@@ -5093,8 +4934,7 @@ fn a_caret_holds_the_field_open_and_a_press_is_what_lets_it_go() {
     );
     assert!(unsafe { pin_playlist::press(HWND::default(), 100, field, false) });
 
-    // **The pointer leaves the field, and the field stays whole.** The caret is the hand's rather than
-    // the pointer's: a hand that has pressed a field is typing into it wherever the mouse has gone.
+    // Pointer leaves band: `pointer_in_reach` false, but focus keeps the pill held at slide 1.0.
     let _ = pin_playlist::the_pointer_has_left_the_band();
     assert_eq!(
         pin_playlist::the_search_slide(),
@@ -5107,8 +4947,7 @@ fn a_caret_holds_the_field_open_and_a_press_is_what_lets_it_go() {
         "and the caret is still the hand's"
     );
 
-    // **And it is drawn, blinking**: the bar is there for the half a blink it is lit in, and gone for
-    // the other half, which is what says a field is the one being typed into.
+    // Caret blink: lit -> `turn_the_caret_over` -> dark -> `turn_the_caret_over` -> lit.
     assert!(
         pin_playlist::the_caret_is_lit(),
         "a field holding the caret draws its bar"
@@ -5127,8 +4966,8 @@ fn a_caret_holds_the_field_open_and_a_press_is_what_lets_it_go() {
         "which is the bar lit again"
     );
 
-    // **A press is what takes the caret.** With nothing typed in the field it is then wanted by nothing
-    // and starts back; a hand that pressed the card has named the card.
+    // Blur (pin press / press elsewhere): empty query holds nothing -> target false, slide stays 1.0
+    // until ticks bring it to 0.0.
     assert!(
         pin_playlist::blur_the_search(),
         "the field was holding the caret, and a press let it go"
@@ -5147,7 +4986,7 @@ fn a_caret_holds_the_field_open_and_a_press_is_what_lets_it_go() {
         "a field nothing is holding rests at nothing"
     );
 
-    // **A query holds it open by itself**, with no pointer and no caret: it is what is hiding rows.
+    // Type 'm' without focus: non-empty query holds the pill -> `search_in_sight` true, slide snapped to 1.0.
     pin_playlist::type_into_the_search('m');
     assert_eq!(
         pin_playlist::the_search_slide().map(|(_, wanted)| wanted),
@@ -5160,8 +4999,7 @@ fn a_caret_holds_the_field_open_and_a_press_is_what_lets_it_go() {
         "and the caret it was typed with is gone, which is the state the field is held in"
     );
 
-    // And no press and no pointer put it away: a list filtered by a query nobody can see the field of is
-    // a list the hand cannot get back.
+    // `blur_the_search` returns false (no focus to take); 14 ticks leave the query-held pill at (1.0, true).
     assert!(
         !pin_playlist::blur_the_search(),
         "there is no caret to take"
@@ -5180,13 +5018,11 @@ fn a_caret_holds_the_field_open_and_a_press_is_what_lets_it_go() {
     stand_pin(previous_pin);
 }
 
-/// **A hand that is only near the band is reaching for its field.** The field stands on the band's last
-/// row, which is the window's own bottom edge, so the gesture a hand makes for it arrives from under
-/// that edge or from beside it: those pixels are the field's too, and a field that waited for the
-/// pointer to be inside the band is one that comes up a row too late.
-///
-/// What they are not is a row of the band. The row a name travels for, and the row a press picks, are
-/// the pointer's inside the band's own rect and nowhere else — the reach is the field's alone.
+/// Pill reach (`pin_playlist::hover_at_the_band`): `near` = x in `-reach..width + reach` and local y in
+/// `search_field_top - reach..height + reach` (`playlist_reach`, 16 logical px); row hits require the band's
+/// own rect (`x` in `0..width`, local in `0..height`) and nothing else.
+/// Test: a row at band top asks nothing; 4 px below the window bottom (band bottom) is near -> returns true
+/// (changed), `hovered` None, wanted true; `reach + 1` below is not near -> wanted false.
 #[test]
 fn a_pointer_near_the_band_reaches_for_its_field_and_is_on_no_row_of_it() {
     let _room = the_room_to_itself();
@@ -5209,9 +5045,8 @@ fn a_pointer_near_the_band_reaches_for_its_field_and_is_on_no_row_of_it() {
         "the field is parked before the pointer comes near it"
     );
 
-    // **A row of the list is not the field's.** The strip at the band's bottom is what a hand reaches
-    // for, so a hand reading the band's own rows asks for nothing: a field that came up under every row
-    // the hand read is a field that covered the row it was reading.
+    // Row at band top (`band_top + 4`): above `search_field_top - reach` -> not near, wanted false.
+    // (Rows inside the reach band near the pill bottom do ask for the pill.)
     let _ = unsafe { pin_playlist::hover(40, band_top + 4) };
     assert_eq!(
         pin_playlist::the_search_slide().map(|(_, wanted)| wanted),
@@ -5219,8 +5054,8 @@ fn a_pointer_near_the_band_reaches_for_its_field_and_is_on_no_row_of_it() {
         "and a row of the list asks for no field"
     );
 
-    // Four pixels under the window's own last row, which is the band's: a hand at the field rather
-    // than in a row of the list.
+    // 4 px below the window's last row (= band bottom, band sits at window bottom): near -> hover
+    // returns true (changed), wanted true, `hovered` None.
     assert!(
         unsafe { pin_playlist::hover(40, band_top + band_height + 4) },
         "a pointer beside the band is a change the band owes a paint for"
@@ -5236,7 +5071,7 @@ fn a_pointer_near_the_band_reaches_for_its_field_and_is_on_no_row_of_it() {
         "and the hand is on no row of the band, which is its own rect and nothing beside it"
     );
 
-    // Past the reach the band is nobody's: a pointer that is not coming at the field leaves it.
+    // `reach + 1` below the band bottom: outside near -> wanted false (returns true: state changed).
     assert!(
         unsafe { pin_playlist::hover(40, band_top + band_height + reach + 1) },
         "a pointer past the reach is a change of its own"
@@ -5252,9 +5087,9 @@ fn a_pointer_near_the_band_reaches_for_its_field_and_is_on_no_row_of_it() {
     stand_pin(previous_pin);
 }
 
-/// **Where the pill is not, the rows are.** The field floats over the last rows of the list rather than
-/// a strip being kept from them, so a press on the row under a parked pill is a press on that row: what
-/// it must not be is a caret in a field that is not on the screen.
+/// The pill floats over the last rows (`paint_search`, no reserved strip); with `search_slide == 0.0` a press
+/// inside its rows is a row press: no caret (`query == ("", false)`), `picked` is a row of the walk and
+/// `(under_the_field - band_top) / row >= picked` (assertion is >=, not ==; `rows_top` pad shifts it).
 #[test]
 fn a_press_under_a_parked_field_is_a_press_on_the_row_it_falls_on() {
     let _room = the_room_to_itself();
@@ -5290,7 +5125,7 @@ fn a_press_under_a_parked_field_is_a_press_on_the_row_it_falls_on() {
         "and it puts no caret in a field that is not on the screen"
     );
 
-    // And the row it fell on is the row it picks, which is the row the field is drawn over.
+    // Picked row at/before the press offset (`>=` assertion below); walk row exists.
     let picked = pin_playlist::the_band_in_hand()
         .and_then(|(_, picked, _)| picked)
         .expect("the row the press fell on");
@@ -5312,10 +5147,10 @@ fn a_press_under_a_parked_field_is_a_press_on_the_row_it_falls_on() {
     stand_pin(previous_pin);
 }
 
-/// **A press on another window is a press this pin is never sent, and it is still the press that ends a
-/// caret.** The pin takes no activation, so the low level mouse hook is the one place this app hears a
-/// click on something else: it counts one, the tick reads the count, and a field the hand has left for
-/// another window parks rather than blinking away at a window nobody is typing in.
+/// Press elsewhere blurs the pill through the tick: the pin normally takes no activation, so outside presses
+/// never arrive as window messages; the low-level mouse hook counts them (`app::seam::note_a_press_elsewhere`
+/// -> `PRESSES_ELSEWHERE`), and `the_tick_is_owed_a_repaint` calls `blur_the_search` when the count advanced
+/// and `search_has_focus()`. Empty query -> target false, `slide` starts animating home from > 0.
 #[test]
 fn a_press_on_another_window_lets_the_caret_go() {
     let _room = the_room_to_itself();
@@ -5325,7 +5160,7 @@ fn a_press_on_another_window_lets_the_caret_go() {
     pin_playlist::toggle(&pin);
     let _sounds = a_walk_of_twelve_sounds(pin);
 
-    // The hand reaches for the field and presses it: the caret is the hand's, and the pointer may go.
+    // Reach pill, land it, press: `search_focused = true`, then pointer leaves the band (focus stays).
     let (field_top, field_bottom) =
         pin_playlist::the_field_rows().expect("a band with its field on screen");
     let field = (field_top + field_bottom) / 2;
@@ -5341,7 +5176,7 @@ fn a_press_on_another_window_lets_the_caret_go() {
         "the caret holds until something is pressed"
     );
 
-    // A press on a window that is not this app's: counted by the hook, read by the tick.
+    // Outside press: hook increments the count; `the_tick_is_owed_a_repaint` sees it changed and blurs.
     crate::app::seam::note_a_press_elsewhere();
     let _ = pin_playlist::the_tick_is_owed_a_repaint();
     assert_eq!(
@@ -5359,7 +5194,7 @@ fn a_press_on_another_window_lets_the_caret_go() {
         "so it is on its way back rather than taken away where it stands"
     );
 
-    // And it comes home, which is the state a pin nobody is typing into rests in.
+    // 14 x 20 ms ticks (> `SEARCH_SLIDE_MS`) bring the unheld pill to rest at (0.0, false).
     for _ in 0..14 {
         pin_playlist::slide_the_search_on(20);
     }
@@ -5374,11 +5209,9 @@ fn a_press_on_another_window_lets_the_caret_go() {
     stand_pin(previous_pin);
 }
 
-/// **A pick is not a scroll home.** A press on a row, or a `Return` on one the hand picked, walks the
-/// pin onto that row's file — which reconciles the band's rows — and the band used to reset its scroll
-/// to the top on every reconciliation, so a hand that pressed row eleven was left reading row one.
-///
-/// What a reconciliation of rows costs the scroll is nothing: the hand is reading the row it picked.
+/// `refresh_the_rows` after a band pick keeps the scroll: a walk update changes `showing` (not the order), so
+/// `moved == false` and `keep_the_selection_in_sight` runs (minimal scroll; scroll stays when showing/picked
+/// are in sight). Asserts `scroll_after != 0`, `scroll_after == scroll_before`, `picked_after == Some(picked)`.
 #[test]
 fn a_pick_leaves_the_band_scrolled_where_the_hand_left_it() {
     let _room = the_room_to_itself();
@@ -5388,8 +5221,8 @@ fn a_pick_leaves_the_band_scrolled_where_the_hand_left_it() {
     pin_playlist::toggle(&pin);
     let sounds = a_walk_of_twelve_sounds(pin);
 
-    // The band is scrolled down the way a wheel scrolls it — a notch forward is a notch down the list,
-    // which is the wheel's own reading of it.
+    // `step_the_notches_for_a_test(-1200)`: raw wheel delta, negative scrolls down (`rows = notches *
+    // pin_chrome::PLAYLIST_WHEEL_ROWS / WHEEL_DELTA`, `scroll - rows`); -1200 = 10 notches down.
     assert!(
         pin_playlist::step_the_notches_for_a_test(-1200),
         "the wheel is the band's"
@@ -5400,8 +5233,7 @@ fn a_pick_leaves_the_band_scrolled_where_the_hand_left_it() {
         "the band is scrolled down before the pick, and it is at {scrolled}"
     );
 
-    // The arrows step down the band a row at a time, and the last press of them is the row a hand reads
-    // before it presses Return on it.
+    // One Down arrow: `step_the_pick(1)` moves `picked` from row 0 to row 1 in `shown`.
     assert!(
         pin_playlist::step_the_pick(1),
         "the band takes the arrow over it"
@@ -5410,7 +5242,7 @@ fn a_pick_leaves_the_band_scrolled_where_the_hand_left_it() {
         .and_then(|(_, picked, _)| picked)
         .expect("a row the arrow picked");
 
-    // **The read of the band the pick leaves behind**, before a row is reconciled against it.
+    // Snapshot `(hovered, picked, scroll)` before the reconcile: `picked` equals the arrow's pick.
     let (_, picked_before, scroll_before) = pin_playlist::the_band_in_hand().expect("the band");
     assert_eq!(
         picked_before,
@@ -5418,9 +5250,9 @@ fn a_pick_leaves_the_band_scrolled_where_the_hand_left_it() {
         "the band's pick is the arrow's"
     );
 
-    // **The pick walks the pin onto that row's file**, which is what reconciles the rows of the band:
-    // the pin is stood on the file the press named and the walk with it, exactly as a double press on
-    // a row does (see `show_pinned_file` and `refresh_the_rows`).
+    // Simulate the pick's walk update: pin.path = sounds[picked], `PinStep` re-anchored on it
+    // (`at`/`from`/`progress`), then `refresh_the_rows()` reconciles rows (production road:
+    // `src/ui/preview_window/requests.rs::show_pinned_file` -> loop -> `refresh_the_rows`).
     if let Some(mut state) = pin_state() {
         if let Some(pin) = state.pin_mut() {
             pin.path = sounds[picked].clone();
@@ -5442,8 +5274,7 @@ fn a_pick_leaves_the_band_scrolled_where_the_hand_left_it() {
         "the pin walked, so the band reconciles the rows"
     );
 
-    // **What the reconciliation costs the band is nothing.** A hand that picked row eleven was reading
-    // row eleven, and the band it is left with is scrolled where it was rather than at its top.
+    // Reconcile result: scroll not reset to 0, equal to `scroll_before`, and `picked` preserved.
     let (_, picked_after, scroll_after) = pin_playlist::the_band_in_hand().expect("the band");
     assert_ne!(
         scroll_after, 0,
@@ -5464,14 +5295,12 @@ fn a_pick_leaves_the_band_scrolled_where_the_hand_left_it() {
     stand_pin(previous_pin);
 }
 
-/// **A walk that steps is a band whose camera goes with it.** A **Next**, a **Previous** or the file an
-/// end of file goes on to names no row of the band — the hand never touched the list, it is hearing the
-/// file — so the row the walk landed on is put at the middle of the band, and at the nearer end of the
-/// list where the middle of it is not there to be had (see `park_the_showing_row`).
-///
-/// **What moves is the camera and nothing else.** The rows are the same files in the same order, the
-/// pick is the hand's, and the walk it is stepping along is untouched: a band that rerolled its list
-/// under a step would be a list nothing is stepping along any more.
+/// Camera-followed walk step (Preview Settings -> Audio -> Pin Mode -> Playlist -> Camera Follows on Seek,
+/// default true): `pin_walk::take_pin_pick` sets `STEPPED` (`the_camera_follows_the_walk`); on reconcile
+/// `refresh_the_rows` sees `showing_moved && stepped` and calls `park_the_showing_row` only when
+/// `the_showing_row_is_in_sight` is false -> `the_row_a_band_opens_on(rows, showing, visible)` (centres,
+/// clamped at both ends).
+/// Only `scroll` moves: `shown` order, `picked` and the walk stay as they were (a step is not a band pick).
 #[test]
 fn a_walk_step_puts_the_band_on_the_file_it_landed_on() {
     let _room = the_room_to_itself();
@@ -5480,7 +5309,7 @@ fn a_walk_step_puts_the_band_on_the_file_it_landed_on() {
     pin_playlist::toggle(&pin);
     let sounds = a_walk_of_twelve_sounds(pin);
 
-    // How many rows the band draws, which is the display's answer rather than a test's.
+    // `visible` rows from `pin_chrome::playlist_layout(width, playlist_band_height(pin), scale, 0).visible`.
     let visible = pin_state()
         .and_then(|pinned| {
             let pin = pinned.pin()?;
@@ -5499,9 +5328,9 @@ fn a_walk_step_puts_the_band_on_the_file_it_landed_on() {
         .expect("a pin up");
     let (rows_before, scroll_before) = pin_playlist::the_rows_and_scroll();
 
-    // A step of the walk, taken exactly as the loop takes one up: the pin's own file moved, its walk
-    // standing on that file, and the band told the file came off the walk rather than out of a hand
-    // (see `pin_walk::take_pin_pick`).
+    // Simulated walk step as the loop does it: pin.path/walk set to `sounds[landed]`, `STEPPED` set
+    // (`the_camera_follows_the_walk`), then `refresh_the_rows` reconciles. Production sets `STEPPED` in
+    // `src/ui/preview_window/pin_walk.rs::take_pin_pick`.
     let step_to = |landed: usize| {
         if let Some(mut state) = pin_state() {
             if let Some(pin) = state.pin_mut() {
@@ -5526,7 +5355,7 @@ fn a_walk_step_puts_the_band_on_the_file_it_landed_on() {
         );
     };
 
-    // The pin steps down its walk to a file no part of the band shows.
+    // Row 30 (`40 * 3 / 4`) is far outside the band, which opened on row 0: the camera must move.
     let landed = sounds.len() * 3 / 4;
     step_to(landed);
 
@@ -5544,9 +5373,8 @@ fn a_walk_step_puts_the_band_on_the_file_it_landed_on() {
         "and the camera is not left where it was over the file the pin walked off"
     );
 
-    // **A row the band is already drawing is not one the camera goes looking for**: the next step
-    // lands on the row just above the one at the middle, which the band is showing, so the scroll is
-    // left exactly where the last step put it (see `the_showing_row_is_in_sight`).
+    // Step to row 29: it is in sight at the last scroll, so `the_showing_row_is_in_sight` returns true and
+    // `park_the_showing_row` is skipped (scroll unchanged).
     step_to(landed - 1);
     assert_eq!(
         pin_playlist::the_rows_and_scroll().1,
@@ -5554,9 +5382,8 @@ fn a_walk_step_puts_the_band_on_the_file_it_landed_on() {
         "a step onto a row in sight costs the band no scroll"
     );
 
-    // **And the row is the whole of what `Camera Follows on Seek` decides**: off, a step onto a file
-    // far up the list is the band a push is — the row brought to the top edge of the list so that it
-    // is on the screen, and not carried down to the middle of it.
+    // With `config.pin_mode_audio_camera_follows = false`, `stepped` is false: `keep_the_selection_in_sight`
+    // scrolls minimally (row 2 -> scroll 2, top edge), not centred (`the_row_a_band_opens_on`).
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_mode_audio_camera_follows = false;
     }
@@ -5580,12 +5407,11 @@ fn a_walk_step_puts_the_band_on_the_file_it_landed_on() {
     stand_pin(previous_pin);
 }
 
-/// **A right-click over a row of the band names that row, and the card's three file rows are about
-/// the file it is the row of** rather than about the file the pin is playing: the row is washed a
-/// shade so that the file a hand has just asked about is the file it can see marked, the answer the
-/// menu's `Open in Default App`, `Open With...` and `Open Path` rows are given is that file, and a
-/// right-click that lands off the rows names nothing and leaves the pin's own file to
-/// answer (see `pin_playlist::name_the_row_a_menu_is_over` and `pin_menu::open_pinned_row`).
+/// Right-click row naming (`pin_playlist::name_the_row_a_menu_is_over`): a press on band row 1 sets `named`
+/// (`ROW_NAMED_WASH`), so `pin_menu::open_pinned_row()` (the file the card's three hand-off rows act on:
+/// `Open in Default App`, `Open With...`, `Open Path`) returns `sounds[1]`, not the pinned `sounds[0]`.
+/// A press on the band pad (`band_top + 1`) clears `named` (`the_file_a_menu_named() == None`), and
+/// `open_pinned_row()` falls back to `pinned_path()`.
 #[test]
 fn a_right_click_over_a_row_names_the_file_the_card_s_menu_is_about() {
     let _room = the_room_to_itself();
@@ -5594,8 +5420,8 @@ fn a_right_click_over_a_row_names_the_file_the_card_s_menu_is_about() {
     let folder = PathBuf::from("a folder of two sounds a menu is asked about");
     let sounds = [folder.join("a.mp3"), folder.join("b.mp3")];
 
-    // The pin's walk is two files of which it is showing the first, so the second is a row that names
-    // a file the pin is not already on: a menu about the file on screen would say nothing.
+    // Walk of two files, pin showing row 0: row 1 is a non-pinned file, so the assertions distinguish the
+    // named row from `pinned_path()`.
     let mut standing = sound_pin();
     standing.path = sounds[0].clone();
     pin_playlist::toggle(&standing);
@@ -5616,9 +5442,8 @@ fn a_right_click_over_a_row_names_the_file_the_card_s_menu_is_about() {
         "the band builds the rows of the walk"
     );
 
-    // A window standing where the pin's box says it does, so that a point on the screen is a point of
-    // the window: what a right-click names is measured against the band's own rows, and those are the
-    // window's (see `pin_input::the_point_in_the_window`).
+    // Window created at the pin's `window_box()` so screen points map to window points:
+    // `the_point_in_the_window(hwnd, at)` (GetClientRect + ScreenToClient) converts the right-click point.
     let (window, band, row) = pin_state()
         .and_then(|pinned| {
             pinned.pin().map(|pin| {
@@ -5635,7 +5460,7 @@ fn a_right_click_over_a_row_names_the_file_the_card_s_menu_is_about() {
         a_window_of_the_suite(WINDOW_EX_STYLE::default(), w!("STATIC"), WS_POPUP, window)
     };
 
-    // The second row of the band, which is the file the pin is not showing.
+    // Row 1's centre in screen coords: (window.0 + 40, window.1 + band_top + row + row / 2).
     let at = (window.0 + 40, window.1 + band_top + row + row / 2);
     assert!(
         pin_playlist::name_the_row_a_menu_is_over(hwnd, Some(at)),
@@ -5658,9 +5483,8 @@ fn a_right_click_over_a_row_names_the_file_the_card_s_menu_is_about() {
         "the file the menu hands anywhere is the row it is standing over, not the one playing"
     );
 
-    // **A press that lands off the rows names nothing.** The band's own pad above the first row is a
-    // place of the band and no row of it, and a menu about nothing in particular is about the file the
-    // pin is showing (see `pin_playlist::named_row_at_the_band`).
+    // Band pad above the first row (`local = 1 < rows_top = pad`): `named_row_at_the_band` -> None ->
+    // `forget_the_row_a_menu_named` (returns true, wash cleared); `open_pinned_row` -> `pinned_path()`.
     assert!(
         pin_playlist::name_the_row_a_menu_is_over(
             hwnd,
@@ -5686,10 +5510,10 @@ fn a_right_click_over_a_row_names_the_file_the_card_s_menu_is_about() {
     stand_pin(previous_pin);
 }
 
-/// **The row a right-click named is given up with the menu that named it**: the semi-highlight is the
-/// panel's mark on the band, so every road the panel has out of clears it — the ask that puts it away,
-/// a press that answered a row, and `Esc` (see `pin_menu::close_pin_menu` and
-/// `pin_playlist::forget_the_row_a_menu_named`).
+/// The named band row is the menu panel's mark: `pin_menu::open_pin_menu` sets it via
+/// `name_the_row_a_menu_is_over(hwnd, Some((x, y)))`; every menu exit clears it via
+/// `pin_playlist::forget_the_row_a_menu_named` (`close_pin_menu`, `take_pin_menu_dismiss`, card row
+/// press/hand-off release). Test: open -> `named == Some(1)`; `close_pin_menu` -> `None`.
 #[test]
 fn the_row_a_menu_named_goes_away_with_the_menu() {
     let _room = the_room_to_itself();
@@ -5728,8 +5552,8 @@ fn the_row_a_menu_named_goes_away_with_the_menu() {
         .expect("the pin the test stood up");
     let (band_top, _) = band.expect("the band");
 
-    // **The mark is made by opening the menu, and by nothing else**: what a hand right-clicks is the
-    // row the panel then stands over, and the panel is what says so (see `pin_menu::open_pin_menu`).
+    // `open_pin_menu` names the row under the press point (screen px -> client point -> row 1);
+    // `close_pin_menu` clears it (`forget_the_row_a_menu_named`).
     let hwnd = unsafe {
         a_window_of_the_suite(WINDOW_EX_STYLE::default(), w!("STATIC"), WS_POPUP, window)
     };

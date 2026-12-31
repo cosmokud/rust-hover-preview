@@ -1,19 +1,17 @@
 use super::*;
 
-// The one reader of the relayout slot, shared with the tests about what a drag's end asks for
-// (see `pin_input` and `ws_k_chrome_nav`).
+// Drains `PIN_BOX_REQUEST`; helper in `src/ui/preview_window/tests/pin_input.rs`, shared with
+// `src/ui/preview_window/tests/ws_k_chrome_nav.rs`.
 use super::pin_input::take_relayout_request;
 
-// WS-L: what a swap takes up with — the state beside the pin rather than in it.
-//
-// The report this file began from was a pin left with a placeholder in the video area after a
-// step had been interrupted by a press. The placeholder is gone with the park that painted it
-// (see `ARCHITECTURE.md` §"The film road"), and what survives of the report is the half that
-// was never about a cover at all: a box request belongs to the file that made it, and a click in
-// the picture is not a click on the caption's buttons.
+// WS-L: state beside the pin a swap must take up with. The original report (a placeholder left
+// in the video area after a press interrupted a step) lost its placeholder with the park road
+// (`ARCHITECTURE.md` §"The film road"); two claims survive:
+// - `PIN_BOX_REQUEST` belongs to the file that wrote it, not the file swapping in;
+// - a click in the picture is not a click on a caption button (`Previous`/`Next`).
 
-/// A playing pin, wide enough for its caption to carry the whole of its row — every question
-/// about a caption button would otherwise be about the three a window has of its own.
+/// Banded (caption + transport strips) video pin, 720 px wide, playing from `from` s: caption
+/// carries its whole row (9 kinds x 46 px; `button_boxes` drops Previous/Next first as it shrinks).
 fn wide_banded_video_pin(content: ScreenRegion, from: f64) -> PinnedPreview {
     PinnedPreview {
         path: PathBuf::from("ws-l-take-up.mkv"),
@@ -60,8 +58,8 @@ fn wide_banded_video_pin(content: ScreenRegion, from: f64) -> PinnedPreview {
     }
 }
 
-/// A video behind the pin, as a step finds it: the kind this app plays with FFmpeg, taken away
-/// and handed back by the test that stands one.
+/// Stands a `MediaType::Video` loading `MediaData` in `CURRENT_MEDIA` with ffplay available
+/// and mpv absent (FFmpeg route); returns the previous media for `restore`.
 fn stand_video_media() -> Option<MediaData> {
     stand_ffplay_in(Some(true));
     stand_mpv_in(Some(false));
@@ -96,14 +94,15 @@ fn restore(
     restore_media(previous_media);
 }
 
-/// The relayout a finished resize asked for, read and left where it is — a take would answer the
-/// later half of the question by having already spent the thing under test.
+/// Current `PIN_BOX_REQUEST` without taking it: `take_relayout_request` would spend the value
+/// the later assertion reads.
 fn the_relayout_request() -> Option<ScreenRegion> {
     PIN_BOX_REQUEST.lock().ok().and_then(|request| *request)
 }
 
-/// A press in the middle of the media band: the handle every part of it is for carrying the
-/// window, which is what the title bar's own pull is (see `pinned_press`).
+/// Midpoint of `pin.content` (used directly as a client point; inside the media band for this
+/// fixture), asserted off every resize edge, so the press is the media Move handle
+/// (`src/ui/preview_window/pin_input.rs::pinned_press_on`).
 fn a_media_point() -> (i32, i32) {
     let content = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.content))
@@ -120,14 +119,14 @@ fn a_media_point() -> (i32, i32) {
     (x, y)
 }
 
-/// What a press left armed on the caption.
+/// `PinnedPreview::pressed`: caption button armed by the last press, if any.
 fn the_pressed_button() -> Option<pin_chrome::CaptionButton> {
     pin_state().and_then(|pinned| pinned.pin().and_then(|pin| pin.pressed))
 }
 
-/// A click in the picture is a click in the picture, and `Previous` and `Next` live in the strip
-/// above the band: the pin's own caption height is the whole of what keeps the two apart, and the
-/// band's least-coverage pixel is what makes the click the window's to carry.
+/// A press in the media band arms no caption button: `pinned_press_on` reaches the caption arm
+/// only when `y < caption.height`, and `Previous`/`Next` sit in that strip. `a_media_point` is
+/// off every resize edge, so the press is the Move handle and queues no `PinCommand`.
 #[test]
 fn a_band_click_is_never_a_caption_button() {
     let _room = the_room_to_itself();
@@ -160,9 +159,9 @@ fn a_band_click_is_never_a_caption_button() {
     restore(previous_pin, previous_pid, previous_media);
 }
 
-/// A box request belongs to the file that made it. A resize's end writes the box the hand
-/// settled on, and a swap that takes up another file before the loop drains it replays that rect
-/// as a `PinBox` against a film it was never measured for (see `reconcile_swap_take_up`).
+/// A box request belongs to the file that made it: `finish_pin_drag` on a Resize writes
+/// `PIN_BOX_REQUEST`; `src/ui/preview_window/pin_playback.rs::reconcile_swap_take_up` ->
+/// `drain_pin_box_request` clears it before the loop turns it into `PreviewMessage::PinBox`.
 #[test]
 fn a_box_request_made_before_a_swap_is_not_replayed_after_it() {
     let _room = the_room_to_itself();
@@ -177,8 +176,9 @@ fn a_box_request_made_before_a_swap_is_not_replayed_after_it() {
     clear_pending_pinned_relaunch();
     clear_restart_count();
 
-    // A resize's end, armed rather than begun: a begun resize asks for the frame it hands back
-    // and spawns a player to render it, which a test must not do (see `ws_k`).
+    // Arm the resize drag directly instead of `pinned_press`/`begin_pin_drag`: that road uses
+    // `Win32PinWindow` (live cursor/window box, capture on a stand-in HWND). `finish_pin_drag`
+    // only needs `pin.dragging` with `PinDragAction::Resize`; `carried` = `(i32::MIN, i32::MIN)`.
     with_pin(|pin| {
         pin.dragging = Some(PinDrag {
             from: (0, 0),
@@ -204,8 +204,8 @@ fn a_box_request_made_before_a_swap_is_not_replayed_after_it() {
         "so the resize asked for its media at the box it settled on"
     );
 
-    // The file under the pin is stepped over before the loop's next turn, which is what
-    // `install_pinned_media` runs for every file.
+    // Swap take-up: `install_pinned_media` runs `reconcile_swap_take_up` first; called
+    // directly here.
     reconcile_swap_take_up();
 
     assert_eq!(

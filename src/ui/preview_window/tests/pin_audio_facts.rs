@@ -1,11 +1,9 @@
 use super::*;
 
-/// The report `ffprobe` writes for a sound that carries its cover art inside
-/// itself: an Ogg or Opus file, whose art is a `METADATA_BLOCK_PICTURE`
-/// comment entry, which FFmpeg names as a video stream of its own beside the
-/// sound — an attached picture, which is not the sound. The fields of each
-/// stream arrive with the stream's codec name ahead of the line that says
-/// what the stream is, which is the order the report is read in.
+/// `ffprobe` report (`-of default=noprint_wrappers=1`) for an Opus sound with Ogg attached cover
+/// art (`METADATA_BLOCK_PICTURE`): the art is a `codec_type=video` stream after the audio one.
+/// GOTCHA: `codec_name` precedes `codec_type` per stream; `audio_track_from_report`
+/// (`src/ui/preview_window/audio_engine.rs`) holds it until the type line (art `mjpeg` dropped).
 const OPUS_WITH_JPEG_ART: &str = "\
 codec_name=opus
 codec_type=audio
@@ -18,9 +16,8 @@ bit_rate=N/A
 duration=222.227500
 ";
 
-/// The same shape with the art a PNG carries: the picture stream's codec
-/// name is the one a reader that takes the first name it is handed would
-/// name the sound by.
+/// Same shape with PNG cover art: the second (video) stream names `codec_name=png`; a reader
+/// that assigns `codec_name` as lines arrive (last name wins) would name the sound `png`.
 const OPUS_WITH_PNG_ART: &str = "\
 codec_name=opus
 codec_type=audio
@@ -33,9 +30,8 @@ bit_rate=N/A
 duration=358.960000
 ";
 
-/// A file whose sound stream states no rate of its own and whose container
-/// does: the container's entries are written after every stream's and behind
-/// the length, which is the order that tells its rate from a stream's.
+/// Stream `bit_rate=N/A`, container `bit_rate=96000` after `duration=222.227500`: `duration`
+/// sets `in_file`, so the later `bit_rate` is `overall` (`sample_rate=48000` is the stream's own).
 const OPUS_WITHOUT_A_STREAM_RATE: &str = "\
 codec_name=opus
 codec_type=audio
@@ -46,9 +42,8 @@ duration=222.227500
 bit_rate=96000
 ";
 
-/// A film's report: the picture stream first and the soundtrack behind it,
-/// which is the same order read from the other end — the sound's own name
-/// arrives ahead of the line that says the stream is the sound.
+/// Film report: `h264` video stream then `ac3` audio; `audio_track_from_report` drops the
+/// video's `codec_name` and adopts `ac3` for the audio stream.
 const FILM_WITH_SOUNDTRACK: &str = "\
 codec_name=h264
 codec_type=video
@@ -61,9 +56,8 @@ bit_rate=448000
 duration=7331.000000
 ";
 
-/// The track a report of a sound with its art inside it describes: the
-/// sound's own codec, rate and channels — not the art's, which the report
-/// names as a video stream beside the sound.
+/// Opus + attached JPEG art: track carries the audio stream's codec (`Opus`), rate (48 kHz),
+/// channels (2) and duration (222.2275 s), not the video stream's.
 #[test]
 fn a_sound_with_art_inside_it_is_named_by_its_own_codec() {
     let track = audio_track_from_report(OPUS_WITH_JPEG_ART).expect("a track");
@@ -75,8 +69,8 @@ fn a_sound_with_art_inside_it_is_named_by_its_own_codec() {
     assert_eq!(track.duration, Some(222.2275));
 }
 
-/// The same answer for the art a PNG carries: the picture's codec name is
-/// not the sound's, whichever of the two the report names first.
+/// Opus + PNG art: same answer (`Opus`, 48 kHz, 2 channels, duration 358.96 s); the video
+/// stream's `png` is not the sound's codec.
 #[test]
 fn a_sound_with_a_png_inside_it_is_named_by_its_own_codec() {
     let track = audio_track_from_report(OPUS_WITH_PNG_ART).expect("a track");
@@ -87,8 +81,8 @@ fn a_sound_with_a_png_inside_it_is_named_by_its_own_codec() {
     assert_eq!(track.duration, Some(358.96));
 }
 
-/// A film's track is its soundtrack's: the picture stream that arrives first
-/// is not the stream the card names, and the soundtrack behind it is.
+/// Film: track is the soundtrack (`ac3` -> `Dolby Digital`), not the first `h264` video
+/// stream; 48 kHz, 6 channels, 448 kbps stream bitrate, duration 7331.0 s.
 #[test]
 fn a_film_is_named_by_its_soundtrack_not_its_picture() {
     let track = audio_track_from_report(FILM_WITH_SOUNDTRACK).expect("a track");
@@ -100,8 +94,7 @@ fn a_film_is_named_by_its_soundtrack_not_its_picture() {
     assert_eq!(track.duration, Some(7331.0));
 }
 
-/// A track of the shape a probe answers for a sound, at a length: what the test below starts
-/// from, since what it is about is the length a probe's own answer is replaced by.
+/// Probe-shaped `Track`: `Player::Native`, `codec`, 44.1 kHz, 2 channels, 128 kbps, `duration`.
 fn a_track(codec: &str, duration: f64) -> audio_track::Track {
     audio_track::Track {
         player: audio_track::Player::Native,
@@ -113,8 +106,9 @@ fn a_track(codec: &str, duration: f64) -> audio_track::Track {
     }
 }
 
-/// A rate a container states where its sound stream states none of its own: the file's own
-/// average is the one rate there is, and a card with no rate draws no `kbps` fact at all.
+/// Stream `bit_rate=N/A` -> container average (`bit_rate=96000` after `duration`):
+/// `Track::bitrate == Some(96_000)`. `facts_of` (`src/text/audio_preview/card.rs`) emits no
+/// bitrate fact when `Track::bitrate` is `None`.
 #[test]
 fn a_rate_the_container_states_is_read_where_the_stream_states_none() {
     let track = audio_track_from_report(OPUS_WITHOUT_A_STREAM_RATE).expect("a track");
@@ -126,8 +120,8 @@ fn a_rate_the_container_states_is_read_where_the_stream_states_none() {
     );
 }
 
-/// And a stream's own rate is drawn where the file states one as well: what the sound is encoded
-/// at is the number the card is about, and the file's average is that plus the container's own.
+/// Stream `bit_rate=448000` wins over the container `bit_rate=12000000` after `duration`
+/// (`audio_track_from_report`: stream value first, container average fallback).
 #[test]
 fn a_streams_own_rate_is_drawn_rather_than_the_files_average() {
     let report = "codec_name=ac3\ncodec_type=audio\nsample_rate=48000\nchannels=6\n\
@@ -138,8 +132,11 @@ fn a_streams_own_rate_is_drawn_rather_than_the_files_average() {
     assert_eq!(track.bitrate, Some(448_000));
 }
 
-/// A file whose rate the probe left out and whose length it read: the average a card draws is the
-/// file's own size over that length, which is the rate its container would have stated.
+/// `bitrate: None` + `duration = 20.0`: `with_a_bit_rate`
+/// (`src/ui/preview_window/audio_engine.rs`) computes `average_bit_rate` = 320_000 * 8 / 20 =
+/// 128_000 bps and `facts_of` draws `128 kbps`. Trailing stated-bitrate case uses
+/// `a_track("FLAC", 20.0)` (stated 128 kbps == computed average): the value alone does not
+/// prove the early return; only `Some(128_000)` is asserted.
 #[test]
 fn a_length_the_probe_read_is_enough_for_the_file_average() {
     let folder = std::env::temp_dir().join("rust-hover-preview-audio-bitrate");
@@ -147,8 +144,7 @@ fn a_length_the_probe_read_is_enough_for_the_file_average() {
     let path = folder.join("no-rate.flac");
     std::fs::write(&path, vec![0u8; 320_000]).expect("a written file");
 
-    // Twenty seconds of three hundred and twenty thousand bytes, which is a hundred and
-    // twenty-eight kilobits a second.
+    // 320_000 B / 20 s = 128_000 bps average, drawn as `128 kbps`.
     let track = audio_track::Track {
         bitrate: None,
         ..a_track("FLAC", 20.0)
@@ -170,15 +166,16 @@ fn a_length_the_probe_read_is_enough_for_the_file_average() {
         "a card whose probe states no rate still draws one: {facts:?}"
     );
 
-    // And a rate the probe did state is kept as it is, whatever the file's size says.
+    // Stated bitrate kept (`with_a_bit_rate` early return); fixture value equals computed average.
     let stated = with_a_bit_rate(a_track("FLAC", 20.0), &path);
     assert_eq!(stated.bitrate, Some(128_000), "the probe's own answer");
 
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A file nothing states a rate for and nothing states a length for draws no rate at all: a size
-/// on its own is no rate, and a zero would be a rate the file does not have.
+/// `bitrate: None`, `duration: None`: `average_bit_rate` skipped (size alone is no rate);
+/// `with_a_bit_rate` falls through to `ffprobe_audio_track` -> `None` for the junk bytes.
+/// `facts_of` emits no `bps` fact (`None` is not `0`).
 #[test]
 fn a_file_with_no_rate_and_no_length_draws_no_rate() {
     let folder = std::env::temp_dir().join("rust-hover-preview-audio-bitrate-none");
@@ -210,17 +207,18 @@ fn a_file_with_no_rate_and_no_length_draws_no_rate() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A raw AAC stream's length is the one thing neither engine can read off the file — both read an
-/// estimate from the bit rate, which is out by seconds on ordinary streams and by minutes on long
-/// ones — so it is counted where the probe calls the file AAC. What a card's bar is a share of is
-/// then the file's own length rather than that estimate (see `aac_stream`).
+/// Raw ADTS AAC: both engines estimate duration from bit rate (measured drift both ways; a
+/// short estimate fills the bar and shows EOF while sound still plays:
+/// `src/readers/aac_stream.rs`). `counted_length`
+/// (`src/ui/preview_window/audio_engine.rs`) replaces `duration` with `frames * 1024 / rate`
+/// (`aac_stream::duration`) only for `codec == Some("AAC")` and a walk-accepted file.
 #[test]
 fn a_raw_aac_streams_length_is_counted_rather_than_estimated() {
     let folder = std::env::temp_dir().join("rust-hover-preview-aac-counted");
     std::fs::create_dir_all(&folder).expect("a test folder");
 
-    // Three frames of forty-four one, which is a stream of three times 1024 samples of it, and
-    // each frame written at a size of its own so that the count is not read off the file's.
+    // 3 ADTS frames, rate index 4 (44_100 Hz), payloads 20/300/90: duration = 3 * 1024 /
+    // 44_100 s; unequal payloads keep a byte/bitrate estimate from coinciding.
     let mut bytes = Vec::new();
     for payload in [20, 300, 90] {
         bytes.extend(aac_stream::a_frame(4, payload));
@@ -234,15 +232,14 @@ fn a_raw_aac_streams_length_is_counted_rather_than_estimated() {
         "the length a card is drawn at is the frames the file holds, not the estimate"
     );
 
-    // A sound that is not AAC is left exactly as the probe read it, whatever file is beside it.
+    // `codec != "AAC"` returns the track unchanged even though the file beside it is ADTS.
     assert_eq!(
         counted_length(a_track("MP3", 180.0), &stream).duration,
         Some(180.0),
         "the walk is about a raw AAC stream and about nothing else"
     );
 
-    // And a file the walk cannot answer for — here, one that is not ADTS frames at all — keeps
-    // the length the probe read, which is the answer every other file gets.
+    // Non-ADTS bytes (M4A-style box header): `aac_stream::duration` is `None`; probe's 999.0 kept.
     let other = folder.join("not-a-stream.aac");
     std::fs::write(&other, b"\0\0\0\x18ftypM4A \0\0\0\0M4A mp42isom").expect("a written file");
 
@@ -255,12 +252,12 @@ fn a_raw_aac_streams_length_is_counted_rather_than_estimated() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// The whole chain a hover runs, on the files it went wrong on: the track
-/// the probes answer and the facts line the card draws from it. Ignored, and
-/// driven by `RHP_AUDIO_FACTS_PROBE` —
-/// `$env:RHP_AUDIO_FACTS_PROBE = "C:\art\sounds"; cargo test -- --ignored --nocapture audio_facts_probe`
-/// — a folder of real sounds that carry their cover art inside themselves, or
-/// one or more of their paths, separated by ';'.
+/// Ignored end-to-end probe on real files: `probe_audio_track` -> `audio_preview::facts_of`
+/// (the track/facts chain a hover runs). Driven by `RHP_AUDIO_FACTS_PROBE`: a readable folder
+/// (every directory entry, sorted) or ';'-separated paths; expects Opus files — the sweep flags
+/// any file whose first fact is not `"Opus"`. Unset: prints usage and returns (test passes).
+/// Run: `$env:RHP_AUDIO_FACTS_PROBE = "<project-root>\sounds";`
+/// `cargo test -- --ignored --nocapture audio_facts_probe`.
 #[test]
 #[ignore = "reads the files named in RHP_AUDIO_FACTS_PROBE"]
 fn audio_facts_probe() {
@@ -269,8 +266,7 @@ fn audio_facts_probe() {
         return;
     };
 
-    // A folder is every file in it, sorted, which is the form a sweep of real
-    // sounds takes; anything else is the paths themselves.
+    // Readable folder -> every entry path (dirs included), sorted; else ';'-separated paths.
     let entry = std::fs::read_dir(&list).ok();
     let paths: Vec<PathBuf> = match entry {
         Some(files) => {
@@ -288,8 +284,8 @@ fn audio_facts_probe() {
             .collect(),
     };
 
-    // The readouts are gathered rather than asserted one file at a time, so
-    // one run says what every file in the folder holds.
+    // Collect misnamed files, assert once at the end (the `println!` above prints each file's
+    // facts).
     let mut misnamed: Vec<String> = Vec::new();
 
     for path in paths {
@@ -315,9 +311,8 @@ fn audio_facts_probe() {
             facts.join(" · ")
         );
 
-        // The format fact is the sound's own codec, which is what a card
-        // names a sound by — not the picture the file carries beside the
-        // sound, which the report names as a video stream.
+        // `facts_of` puts the format fact first (`Track::codec` or extension); `"Opus"` is
+        // hard-coded, so the sweep expects Opus files.
         if facts.first().map(String::as_str) != Some("Opus") {
             misnamed.push(format!("{name}: {:?}", facts.first()));
         }

@@ -1,11 +1,7 @@
 use super::*;
 
-/// One share for every kind, so a test can say what a single kind's arm does by changing one
-/// setting and leaving the other twelve where they are.
-///
-/// Every scale is distinct on purpose: a test that set them all alike could not tell an
-/// arm that read the wrong field from one that read the right one, and the whole of what
-/// this table decides is *which* setting each kind follows.
+/// One distinct `HoverScales` value per field (all 9 differ), so a test changes one setting and
+/// leaves the other eight fixed; an arm that reads a neighbour's field fails its assert.
 fn one_scale_per_kind() -> HoverScales {
     HoverScales {
         picture: PreviewScale::Percent(11),
@@ -20,19 +16,16 @@ fn one_scale_per_kind() -> HoverScales {
     }
 }
 
-/// Every kind follows the one setting it names, and the share that comes back says which.
+/// Every display-room kind follows the one setting it names, returned through `fit_reduced`.
+/// Every value in `one_scale_per_kind` is below 100, so each answer is `FitToScreenReduced(n)` and
+/// the distinct `n` says which setting was read.
 ///
-/// The table is the reason this function exists at all. It was one share written into each
-/// arm of a chain, and the chain's output disagreed with the loader's: a picture laid out
-/// at the vector share is a preview placed against a box nothing will ever draw it into.
-/// Writing the setting into the arm and reading it back through the placement the caller
-/// uses is what makes "every kind follows its own" a claim rather than a hope — and the
-/// shares are all distinct precisely so that an arm reading a neighbour's field fails.
-///
-/// Every share here is below `100%`, so each kind is answered with a *reduced fit* — a
-/// share of the display's room rather than of its own size — and the two are told apart by
-/// the number rather than by the variant, which is the distinction a kind's arm exists to
-/// draw.
+/// WHY the table exists: a per-arm share read the wrong field and disagreed with the loader (a
+/// picture laid out at the vector share). Reading the answer back through `scale_of_kind` — what
+/// `effective_preview_scale_of` calls for every road — makes "every kind follows its own" a claim,
+/// and the distinct values make an arm that reads a neighbour's field fail.
+/// XREF: `src/ui/preview_window/preview_scale.rs::scale_of_kind`,
+/// `src/ui/preview_window/preview_scale.rs::fit_reduced`.
 #[test]
 fn every_kind_follows_the_one_setting_it_names() {
     let scales = one_scale_per_kind();
@@ -43,14 +36,14 @@ fn every_kind_follows_the_one_setting_it_names() {
         (PreviewType::Calibre, "ebook_scale", scales.ebook),
         (PreviewType::Design, "design_scale", scales.design),
         (PreviewType::Vector, "vector_scale", scales.vector),
-        // A model is a scene an engine drew at the box it was asked for, so it follows the share
-        // of the room its own setting names.
+        // Models: f3d draws a scene at whatever box it is asked for, so the answer is
+        // `fit_reduced(model_scale)` — a share of the room, not an own-pixel size.
         (PreviewType::Models, "model_scale", scales.model),
         (PreviewType::Fonts, "font_scale", scales.font),
     ] {
         let path = std::env::temp_dir().join(format!("scale-of-kind-{setting}"));
-        // The path does not have to exist: these arms ask the file nothing, and the share is
-        // the display's room either way.
+        // The path need not exist: these `scale_of_kind` arms read no file, and each answer is
+        // display room either way.
         let hover = HoverFacts::read(&path);
         assert_eq!(
             scale_of_kind(kind, &hover, scales),
@@ -60,21 +53,18 @@ fn every_kind_follows_the_one_setting_it_names() {
     }
 }
 
-/// A page takes the display's room and a bitmap takes a share of its own size, and a fit is
-/// the only place the two rules come apart.
+/// The two scale-basis rules, told apart: `fit_reduced` turns any configured scale into display
+/// room (`Percent(n)` with `n < 100` -> `FitToScreenReduced(n)`; `Percent(>= 100)` and
+/// `FitToScreen` -> `FitToScreen`), while `bitmap_at_display_scale` turns it into own-pixel percent
+/// (`FitToScreen` -> `Percent(100)`; `Percent(n)` and `FitToScreenReduced(n)` -> `Percent(n)`).
 ///
-/// They are not a preference. A page has no pixels of its own — it is laid out at whatever
-/// box it is given, so the display's room is free quality — while a bitmap is only ever as
-/// good as the pixels it holds, and stretching a worksheet's corner over a display produces
-/// a preview that is larger and no more readable. So `Fit to Screen` means the whole of the
-/// room for a page and the picture at the size it is for a bitmap, and the difference is the
-/// whole of what `bitmap_at_display_scale` is for. A reduced fit is the one share the two
-/// rules read differently: half the room for a page, half the picture for a bitmap.
-///
-/// Asserted against the two rules rather than against the table of kinds above, because they
-/// live in different functions and the bug this rules out is one being reached where the
-/// other belongs: a document handed a bitmap's share is placed against a box nothing is
-/// going to draw it into.
+/// WHY they differ: a page has no pixels of its own and is laid out at any box, so display room is
+/// free quality; a bitmap is only as good as its pixels, and stretching it enlarges without adding
+/// detail. `FitToScreen` is the plain split (whole room vs 100% own size) and a reduced fit the same
+/// split at n% (room vs own pixels). The bug this rules out is a kind reaching the wrong rule: a
+/// document handed a bitmap's share is placed against a box nothing will draw it into.
+/// XREF: `src/ui/preview_window/preview_scale.rs::fit_reduced`,
+/// `src/ui/preview_window/preview_scale.rs::bitmap_at_display_scale`.
 #[test]
 fn a_page_takes_the_display_and_a_bitmap_takes_its_own_size() {
     for configured in [
@@ -89,8 +79,7 @@ fn a_page_takes_the_display_and_a_bitmap_takes_its_own_size() {
                 PreviewScale::Percent(percent) if percent < 100 => {
                     PreviewScale::FitToScreenReduced(percent)
                 }
-                // A reduced fit the configuration itself holds is the
-                // answer already, kept as it is.
+                // A reduced fit the configuration already holds is kept as it is.
                 PreviewScale::FitToScreenReduced(_) => configured,
                 _ => PreviewScale::FitToScreen,
             },
@@ -100,9 +89,8 @@ fn a_page_takes_the_display_and_a_bitmap_takes_its_own_size() {
             bitmap_at_display_scale(configured),
             match configured {
                 PreviewScale::Percent(percent) => PreviewScale::Percent(percent),
-                // Which is the half of the rule a fit is: the whole of the display as the
-                // picture's own size, and never more of the picture than it has — a
-                // reduced fit included, whose share is of that own size.
+                // Bitmap side: `FitToScreen` is 100% of the picture's own size, never more;
+                // `Percent(n)` and `FitToScreenReduced(n)` are n% of that own size.
                 PreviewScale::FitToScreenReduced(percent) => PreviewScale::Percent(percent),
                 PreviewScale::FitToScreen => PreviewScale::Percent(100),
             },
@@ -111,8 +99,7 @@ fn a_page_takes_the_display_and_a_bitmap_takes_its_own_size() {
         );
     }
 
-    // And the one place the two rules are genuinely different, named on both sides so a
-    // reader can see that these are not the same rule written twice.
+    // The plain fit named on both sides: whole room for a page, own size for a bitmap.
     assert_ne!(
         fit_reduced(PreviewScale::FitToScreen),
         bitmap_at_display_scale(PreviewScale::FitToScreen),
@@ -120,15 +107,16 @@ fn a_page_takes_the_display_and_a_bitmap_takes_its_own_size() {
     );
 }
 
-/// A picture keeps the picture's share, and an animation is the one thing that asks the file
-/// — and it asks it last, because the answer cannot matter for any other kind.
+/// `Images`: `animated_scale_for` returns `Some(scales.animated)` only when `animated != picture`
+/// and the file head declares a sequence (`image_is_animated`); equal scales return `None` and the
+/// answer is `picture`.
 ///
-/// The ordering is a cost decision with a bug in it if it is wrong: `image_is_animated` is
-/// the only arm of the table that reads the file, so a kind answered by one of its own arms
-/// and then asked again would pay two file reads for one hover, on the thread that pumps
-/// this window's messages. The cheap exit is that a user who has given animations the same
-/// size as pictures never pays the probe at all — which is the state a fresh install is in,
-/// because both settings start at `100%`.
+/// WHY equal scales short-circuit: the `Images` arm is the only one whose answer depends on a head
+/// probe (`image_is_animated` -> `head::picture_nature`, cached `HEADS`), and `scale_of_kind` runs
+/// on the thread that pumps this window's messages. A fresh install has both settings at
+/// `Percent(100)` (`DEFAULT_PREVIEW_SCALE_PERCENT`, `DEFAULT_ANIMATED_SCALE_PERCENT`), so the
+/// common hover skips the probe.
+/// XREF: `src/ui/preview_window/preview_scale.rs::animated_scale_for`.
 #[test]
 fn a_picture_asks_the_file_about_moving_only_when_the_two_sizes_differ() {
     let animated = std::env::temp_dir().join("scale-of-kind-animated.gif");
@@ -152,8 +140,7 @@ fn a_picture_asks_the_file_about_moving_only_when_the_two_sizes_differ() {
         "and one holding a single frame is a picture like any other"
     );
 
-    // The same two files where the probe cannot change the answer, which is what makes the
-    // question affordable to ask on every hover.
+    // Same files with `animated == picture`: the probe is skipped and both answer `picture`.
     let alike = HoverScales {
         picture: PreviewScale::Percent(100),
         animated: PreviewScale::Percent(100),
@@ -169,16 +156,13 @@ fn a_picture_asks_the_file_about_moving_only_when_the_two_sizes_differ() {
     }
 }
 
-// The lock the tests below take over the preview's own process-wide state is
-// `the_room_to_itself`, declared in the harness beside `a_window_of_the_suite` and
-// documented at its definition: there is one lock for that state, not one per module,
-// because a second lock over the same slot is no lock at all.
+// These tests take no room (`src/ui/preview_window/tests.rs::the_room_to_itself`): they touch only
+// temp fixtures and the path-keyed `video_geometry_cache`, never the preview's shared window or
+// media state.
 
-/// A little GIF of one pixel, written with `frames` frame blocks in it: an
-/// animation when there is more than one frame and a still picture when there is
-/// one, which is the whole of what tells the two apart. The bytes are a real file
-/// rather than a shape, because that is what the probe and the decoder both read —
-/// two colours, one pixel, and the frames of it.
+/// Write a one-pixel, two-colour GIF with `frames` image blocks (`0x2C`): more than one block is an
+/// animation, one block is a still — the whole of what `src/formats/head.rs::gif_is_animated` and
+/// the loader key on. Real bytes rather than a mock, because both read the file's structure.
 fn write_test_gif(path: &Path, frames: usize) {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"GIF89a");
@@ -199,14 +183,18 @@ fn write_test_gif(path: &Path, frames: usize) {
     std::fs::write(path, bytes).expect("a written GIF");
 }
 
-/// **A decode asked to begin at a place begins there, and the stream goes on from it and then round to the
-/// file's head.** A box change of a pin that plays decodes the file from the place its playhead is at rather
-/// than from the file's first frame (see `keep_animation_place`), so what the loader answers with is the
-/// frames from that place onward — each carrying where it is in the file — and every frame the stream decodes
-/// after them goes on down the file rather than starting it again. A pass that began part-way through the file
-/// is then followed by the pass that begins at its first frame, and the head those frames carry puts them in
-/// front of the tail: the run in hand is the file in its own order, and the playhead is the place it was at
-/// whatever its index among those frames.
+/// A decode asked to begin at `resume_at` answers from that place onward, each frame carrying its
+/// `file_index`; the stream continues down the file from there, then replays from frame 0 so the
+/// head lands in front of the tail.
+///
+/// A playing pin's box change resumes at its playhead
+/// (`src/ui/preview_window/pin_install.rs::keep_animation_place`). The startup answer is the tail
+/// from `resume_at` (`ANIMATION_STARTUP_FRAMES` frames), pass 1 continues after
+/// `resume_at + ANIMATION_STARTUP_FRAMES`, and the `began_part_way` replay supplies the head; the
+/// head pass stops at `resume_at` so the tail is not held twice, and `sync_shared_frames` inserts
+/// the head before the tail by `file_index`, keeping `current_frame_of_file()` on the resumed place.
+/// XREF: `src/ui/preview_window/animated.rs::load_animated_gif`,
+/// `src/ui/preview_window/media_data.rs::sync_shared_frames`.
 #[test]
 fn a_decode_begun_at_a_place_answers_from_it_and_the_stream_goes_on_from_there() {
     let folder = std::env::temp_dir().join("rhp-animated-resume-fixtures");
@@ -240,7 +228,8 @@ fn a_decode_begun_at_a_place_answers_from_it_and_the_stream_goes_on_from_there()
         "the ids are the frames' own, from the file's first frame"
     );
 
-    // The decoder runs on down the file from where the startup answer ended.
+    // Pass 1 continues the same decoder after the startup answer (`resume_at +
+    // ANIMATION_STARTUP_FRAMES`), not from frame 0.
     let deadline = Instant::now() + Duration::from_secs(10);
     while ids(&loaded).len() < 4 && Instant::now() < deadline {
         loaded.sync_shared_frames();
@@ -257,8 +246,9 @@ fn a_decode_begun_at_a_place_answers_from_it_and_the_stream_goes_on_from_there()
         "and the run is the file in its own order however much of its head has arrived ({run:?})"
     );
 
-    // Past the tail the stream owes the file's head: the pass it began at the fifth frame left the four
-    // before it undecoded, and the file is not decoded until the pass that begins at its first frame is.
+    // Past the tail the stream owes the file's head: `began_part_way` replays from frame 0, the
+    // head pass stops at `resume_at`, and `all_frames_loaded` is set only once the whole file is in
+    // hand (head + tail).
     while !loaded.is_fully_loaded() && Instant::now() < deadline {
         loaded.sync_shared_frames();
         std::thread::sleep(Duration::from_millis(5));
@@ -282,10 +272,13 @@ fn a_decode_begun_at_a_place_answers_from_it_and_the_stream_goes_on_from_there()
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A decode asked to begin at the file's first frame is the file once, not twice.** The stream begins
-/// after the frames the startup answer already holds, which is two of them for every file — that is not a
-/// pass begun part-way through the file, and reading it as one leaves every animation in every hover
-/// decoded twice, its tail held under its head and the memory window filled twice as fast for nothing.
+/// A decode asked to start at frame 0 decodes the file once, not twice: pass 1 continues after the
+/// `ANIMATION_STARTUP_FRAMES` frames the startup answer already holds (`skip_frames`), and
+/// `began_part_way` is false for `resume_at == 0`, so no replay pass runs.
+///
+/// Reading the startup skip as a part-way decode re-decodes every animation a second time — its
+/// tail held under its head and the memory window filled twice as fast.
+/// XREF: `src/ui/preview_window/animated.rs::load_animated_gif`.
 #[test]
 fn a_decode_begun_at_the_files_first_frame_is_the_whole_file_once() {
     let folder = std::env::temp_dir().join("rhp-animated-startup-fixtures");
@@ -324,16 +317,18 @@ fn a_decode_begun_at_the_files_first_frame_is_the_whole_file_once() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// The ids the frames in hand carry, which is where each of them is in the file.
+/// `file_index` of the frames in hand, in `frames` order.
 fn ids(media: &MediaData) -> Vec<usize> {
     media.frames.iter().map(|frame| frame.file_index).collect()
 }
 
-/// **A frame the media has in hand is a playhead put down on it.** A hand dragging a picture's
-/// track names a frame per column of it, and a decode per column is a drag that lags the hand it is
-/// following — so a picture whose frames were all decoded is taken to one by moving the playhead,
-/// and a frame it does not hold is answered "not in hand" rather than moved to the nearest one
-/// (see `MediaData::show_the_frame`).
+/// `MediaData::show_the_frame` seeks an animation to an already-decoded frame by `file_index` by
+/// moving `current_frame` (no decode), resets the frame clock, and answers `false` for a frame not
+/// in hand.
+///
+/// WHY: a track drag names one frame per column, and a decode per column lags the hand. A miss
+/// answers "not in hand" so the caller asks for a decode instead of snapping to a neighbour.
+/// XREF: `src/ui/preview_window/media_data.rs::show_the_frame`.
 #[test]
 fn a_frame_in_hand_is_a_playhead_put_down_on_it() {
     let mut media = a_playing_media(&[5, 6, 7, 0, 1, 2, 3, 4]);
@@ -353,16 +348,14 @@ fn a_frame_in_hand_is_a_playhead_put_down_on_it() {
         "at the place in the list it has, which is not the id it carries"
     );
 
-    // The frame the hand put the picture on begins now: a delay counted from the frame before it
-    // would hold it for a stretch of somebody else's.
+    // The hand's frame starts its own delay now, not the previous frame's clock.
     assert!(
         media.last_frame_time.elapsed() < Duration::from_millis(50),
         "the frame the hand took the picture to is a frame that begins here"
     );
 
-    // And a frame the file has and this media does not is answered as not in hand, which is the
-    // caller's cue to ask for a decode: a playhead moved to the nearest frame instead is a picture
-    // left on a frame nobody named.
+    // A frame the media does not hold answers `false` and leaves the playhead where it was: the
+    // caller's cue to ask for a decode, not to snap to a neighbour.
     assert!(!media.show_the_frame(9), "a frame this media does not hold");
     assert_eq!(
         media.current_frame_of_file(),
@@ -371,8 +364,8 @@ fn a_frame_in_hand_is_a_playhead_put_down_on_it() {
     );
 }
 
-/// A media that plays, holding the frames of the given ids and decoded whole: nothing is streaming and nothing
-/// has been given back, so the playhead is the only thing that moves.
+/// An `AnimatedGif` `MediaData` holding the given `file_index` values, decoded whole
+/// (`all_frames_loaded` true, no `shared_frames`), so only the playhead moves.
 fn a_playing_media(file_indices: &[usize]) -> MediaData {
     let frame = |file_index: usize| {
         let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 1000);
@@ -385,11 +378,12 @@ fn a_playing_media(file_indices: &[usize]) -> MediaData {
     media
 }
 
-/// A video's size is a setting of its own: a video the probe has answered for keeps
-/// the share `video_scale` names whatever the pictures beside it are drawn at. A
-/// video the probe has not answered for is not laid out at any share yet — what is
-/// on screen is the wait for the probe — so both settings leave that hover in the
-/// spinner's own box (see `video_probe_due`).
+/// `PreviewType::Videos`: with the probe answered (`video_geometry_cache` hit),
+/// `effective_preview_scale_of` returns `scales.video` raw, whatever `picture` is; while
+/// `video_probe_due` holds it returns `Percent(100)` (the spinner's fixed wait box), so neither
+/// setting moves an unprobed hover.
+/// XREF: `src/ui/preview_window/dimensions.rs::video_probe_due`,
+/// `src/ui/preview_window/preview_scale.rs::scale_of_kind`.
 #[test]
 fn a_video_follows_its_own_scale() {
     let video = PathBuf::from(r"C:\clips\holiday.mp4");
@@ -408,8 +402,8 @@ fn a_video_follows_its_own_scale() {
         "a video the probe has not answered for waits in the spinner's own box"
     );
 
-    // The probe's answer is held per file and version, which is the state a hover
-    // the probe has already answered for is in by the time its replay is laid out.
+    // The probe's answer is cached per file + `FileVersion` (`VideoGeometryKey`), the state a hover
+    // is in when its `VideoProbed` replay is laid out.
     video_geometry_cache().insert(
         VideoGeometryKey {
             path: video.clone(),
@@ -457,20 +451,19 @@ fn a_video_follows_its_own_scale() {
     );
 }
 
-/// A hovered video at a fit fills the room it is given, and at a share of its own size takes that
-/// share — the two bases the `Scaling → Video` menu offers, told apart.
+/// `Scaling → Video` bases, told apart: `FitToScreen`/`FitToScreenReduced(n)` are display-room
+/// shares (fit up or down, then n% of that room); `Percent(n)` is n% of the film's own pixels.
 ///
-/// A video is not a bitmap for this question, whatever engine plays it: what its preview is, once
-/// its player has a window up, is a box the film is drawn into — the media engine's frames landing
-/// in this app's own window, FFmpeg's or mpv's player putting up a window of its own at the same
-/// box — so a fit is the size the film is watched at, up as well as down, and a `By Screen` share
-/// is that room reduced rather than half of the film's own pixels.
-///
-/// That last half is the fault this test was rewritten for: a hover answered every video share but
-/// the plain fit as a share of the film, so `By Screen 50%` of a 640x360 file on a 4K display was
-/// 320x180 on the hover and half of the room (1920x1080) once pinned — two sizes for one file under
-/// one setting. Every road asks this one function now, so the two answers cannot disagree, and what
-/// separates the menu's two bases is the basis rather than the kind.
+/// A video is not a bitmap for this question whatever engine plays it: once its player has a window
+/// up the preview is a box the film is drawn into (media-engine frames in this app's window;
+/// mpv/ffplay's own window at the same box), so a fit is the size the film is watched at, up as
+/// well as down. One function (`effective_preview_scale_of`) answers every road — hover layout,
+/// cold pin take-up, reset size, pin swap measure — so a hover and a pin cannot disagree; the
+/// pinned side is asserted through its test-only wrapper `effective_preview_scale`.
+/// Regression guarded: hover once read `By Screen 50%` as 50% of the film's pixels (320x180) while
+/// the pin read half the room (1920x1080).
+/// XREF: `src/ui/preview_window/preview_scale.rs::effective_preview_scale_of`,
+/// `src/ui/preview_window/pixels.rs::scale_dimensions`.
 #[test]
 fn a_hovered_video_fills_the_room_at_a_fit_and_takes_the_screen_share_below_one() {
     let small = PathBuf::from(r"C:\clips\holiday.mp4");
@@ -507,10 +500,8 @@ fn a_hovered_video_fills_the_room_at_a_fit_and_takes_the_screen_share_below_one(
     let hover = HoverFacts::read(&small);
     let hover_large = HoverFacts::read(Path::new(r"C:\clips\concert-4k.mp4"));
 
-    // Smaller than the room: the room, which is what a fit is for something drawn into the box it
-    // is given rather than scaled out of a picture of its own. The box is asked of
-    // `scale_in_room` rather than of the scale alone, because the scale is only half the claim —
-    // `FitToScreen` of a film is the whole work area only because nothing caps it there.
+    // Smaller than the room: a fit stretches a 1080p film to the whole 4K room. The box comes from
+    // `scale_dimensions` (via `scale_in_room`), so the fit is measured as a size, not just a variant.
     assert_eq!(
         scale_dimensions(
             1920,
@@ -524,8 +515,8 @@ fn a_hovered_video_fills_the_room_at_a_fit_and_takes_the_screen_share_below_one(
              size it is watched at"
     );
 
-    // And the pinned window's own fit is the same answer, which is what makes the hover and the
-    // maximize one rule rather than two: a film fitted in a pinned window fills the room.
+    // The pinned road's wrapper (`effective_preview_scale`) returns the same fit as the hover's
+    // `effective_preview_scale_of`.
     assert_eq!(
         effective_preview_scale_of(&hover, at_fit),
         effective_preview_scale(&small, at_fit),
@@ -533,7 +524,7 @@ fn a_hovered_video_fills_the_room_at_a_fit_and_takes_the_screen_share_below_one(
              pinned"
     );
 
-    // Larger than the room: still fitted down, because shrinking to fit is what a fit is for.
+    // Larger than the room: a fit still fits it down.
     assert_eq!(
         scale_dimensions(
             7680,
@@ -566,9 +557,8 @@ fn a_hovered_video_fills_the_room_at_a_fit_and_takes_the_screen_share_below_one(
              and still does"
     );
 
-    // A reduced fit of the display is the room's fitted size reduced to the share it names, and a
-    // film is read that way on every road — the box its player is handed, which is what a
-    // `By Screen` row means.
+    // `By Screen 50%` (`FitToScreenReduced(50)`) is 50% of the fitted room, kept as a reduced fit
+    // rather than read as own pixels: a 1080p film on a 4K display is 1920x1080.
     let at_half_fit = HoverScales {
         video: PreviewScale::FitToScreenReduced(50),
         ..hover_scales()
@@ -604,9 +594,8 @@ fn a_hovered_video_fills_the_room_at_a_fit_and_takes_the_screen_share_below_one(
          written twice"
     );
 
-    // And a pinned window reads the fit the same way the hover does — asserted beside it above —
-    // while the two still part company at a reduced fit, which is the answer `pinned_media_box`
-    // is written for and the one thing this change did not move.
+    // Pinned fit equals hover fit: `effective_preview_scale` (the test wrapper) and
+    // `effective_preview_scale_of` both return `scales.video`, and `scale_dimensions` gives 3840x2160.
     assert_eq!(
         scale_dimensions(
             1920,
@@ -620,8 +609,8 @@ fn a_hovered_video_fills_the_room_at_a_fit_and_takes_the_screen_share_below_one(
              a maximize"
     );
 
-    // And the pin is the same size, which is what the fault was: a pinned film and a hovered one
-    // under one setting are one box, so what a hand pins does not change size under it.
+    // Pinned reduced fit equals hover reduced fit: `FitToScreenReduced(50)` of the room, 1920x1080 —
+    // what a hand pins does not change size under one setting.
     assert_eq!(
         scale_dimensions(
             1920,
@@ -634,9 +623,10 @@ fn a_hovered_video_fills_the_room_at_a_fit_and_takes_the_screen_share_below_one(
         "a pinned window is fitted to the room a reduced fit names, reduced"
     );
 
-    // And a size worked out again — the one a double-click puts a pinned window back to — is the
-    // same share, because a window put back to the size the settings ask for is a window taken up
-    // again (see `effective_preview_scale` and `reset_pinned_size`).
+    // Same answer again for the double-click reset road
+    // (`src/ui/preview_window/pin_geometry.rs::reset_pinned_size`), which calls the same
+    // `effective_preview_scale_of`: a window put back to the settings' size is taken up again under
+    // the same scale.
     assert_eq!(
         scale_dimensions(
             1920,
@@ -651,11 +641,9 @@ fn a_hovered_video_fills_the_room_at_a_fit_and_takes_the_screen_share_below_one(
     );
 }
 
-/// A GIF that moves, a WebP that moves and a PNG that moves are one kind of preview —
-/// the kind whose size `animated_scale` names — while a GIF or a PNG that holds a
-/// single frame is a picture like any other and keeps the picture scale. What tells
-/// them apart is the file's own content, not its name: an animated PNG is very often
-/// called `.png`, and a `.gif` written by a still encoder is a picture.
+/// `animated_scale` applies to moving GIF/PNG/WebP pictures, decided by file bytes
+/// (`src/formats/head.rs::picture_nature`), not by name: an animated PNG is named `.png`, and a
+/// single-frame GIF is a still picture that keeps `preview_scale`.
 #[test]
 fn an_animation_follows_its_own_scale_and_a_still_keeps_the_pictures() {
     let folder = std::env::temp_dir().join("rhp-animated-scale-fixtures");
@@ -700,11 +688,10 @@ fn an_animation_follows_its_own_scale_and_a_still_keeps_the_pictures() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A WebP's animation is a chunk of its container, and the probe reads it there: an
-/// `ANIM` chunk ahead of the picture data is an animation, while a plain `VP8 ` or
-/// `VP8L` WebP is a picture whatever else follows it. Nothing checksummed is written
-/// here — the probe walks chunk lengths, and the frames those chunks hold are the
-/// loader's business rather than this question's.
+/// `src/formats/head.rs::webp_is_animated` walks RIFF chunks by length: `ANIM` before any picture
+/// chunk is an animation; `VP8 ` or `VP8L` ends the walk as a picture.
+/// The fixture writes lengths and even padding only, no checksums: the probe never reads chunk
+/// bodies or pixels — frame decoding is the loader's question.
 #[test]
 fn a_webp_is_an_animation_when_its_container_says_so() {
     let folder = std::env::temp_dir().join("rhp-webp-probe-fixtures");
@@ -746,14 +733,16 @@ fn a_webp_is_an_animation_when_its_container_says_so() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// Every animated kind this app has is a kind whose queue is drained while it plays.
+/// Every animated `MediaType` streams until its decode finishes, maps to `PreviewType::Images`, and
+/// has a bubble picture.
 ///
-/// This is here because getting it wrong does not look like getting it wrong. A new
-/// animated `MediaType` left out of `is_streaming` still decodes and still advances:
-/// what it does not do is drain its queue, so the decoder waits forever in
-/// `await_frame_queue_room` and the animation plays its first two frames and stops —
-/// a hang, in a thread, that no test above would catch and no compiler enforces,
-/// because `MediaType` is not `#[non_exhaustive]`.
+/// WHY the list is hand-maintained: `MediaData::is_streaming` derives from
+/// `MediaType::is_animation` (`is_animation() && !is_fully_loaded() && !stream_has_finished()`). A
+/// new animated kind left out of `MediaType::is_animation` still decodes and advances, but falls
+/// out of `is_streaming`, `should_draw_streaming_overlay`, `MediaData::show_the_frame` seeking and
+/// the pin zoom/pause rules with no compile error: `MediaType` is not `#[non_exhaustive]`, and this
+/// literal list is not tied to its variants.
+/// XREF: `src/ui/preview_window/media_types.rs::MediaType::is_animation`.
 #[test]
 fn every_animated_kind_drains_its_queue() {
     for media_type in [
@@ -763,8 +752,8 @@ fn every_animated_kind_drains_its_queue() {
         MediaType::AnimatedHeif,
         MediaType::AnimatedJxl,
     ] {
-        // A player whose decode is finished is not streaming whatever its kind is, so
-        // the kind is asked of one that has not finished.
+        // `is_streaming` requires `!is_fully_loaded()` and `!stream_has_finished()`, so a finished
+        // decode is not streaming whatever the kind is; ask the kind of one that has not finished.
         let media = MediaData {
             frames: vec![],
             shared_frames: None,
@@ -812,8 +801,8 @@ fn only_a_gif_with_a_second_frame_counts_as_one() {
     assert!(image_is_animated(&gif), "two frame blocks in the file");
     assert!(!image_is_animated(&still), "one frame block in the file");
 
-    // The same file the loader sees, so the size a hover is placed at is the size its
-    // frames are decoded at: two frames are what makes it an animation there as well.
+    // The same file the loader sees: two frame blocks is what `load_animated_gif` accepts as an
+    // animation, and the same count `image_is_animated` reads.
     let loaded = load_animated_gif(
         &gif,
         64,
