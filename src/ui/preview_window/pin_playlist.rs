@@ -2076,6 +2076,8 @@ pub(super) unsafe fn paint_the_band(
     drop(playlist);
 
     // Band is opaque, so a straight row copy is the whole composite (no blending under it).
+    // ORDER: commit the batch `paint_playlist` drew into `surface` before the non-GDI copy.
+    let _ = unsafe { windows::Win32::Graphics::Gdi::GdiFlush() };
     let source = std::slice::from_raw_parts(
         surface.bits(),
         surface.width as usize * surface.height as usize * 4,

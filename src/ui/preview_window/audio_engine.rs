@@ -1178,9 +1178,15 @@ pub(super) fn pinned_native_audio_end(path: &Path) -> Option<PinPassEnd> {
 /// card, return (no clock, no restart).
 ///
 /// End-of-pass decision:
-/// - Pinned (`pinned() && pinned_path() == Some(path)`): `current_pin_pass_end()`. `Walk` ->
-///   `*started = None`, dirty, `ask_pin_walk(path, 1, anchor)`, `*wait = Some(PinWait::new())`,
-///   return. `Held` -> `*started = None`, `*paused = Some(0.0)`, dirty, return. `Wrap` falls through.
+/// - Pinned (`pinned() && pinned_path() == Some(path)`): `current_pin_pass_end()`. `Walk` -> dirty,
+///   `ask_pin_walk(path, 1, anchor)`, `*wait = Some(PinWait::new())`, return — the app clock
+///   (`*started`/`*offset`) is KEPT so the card stays at the end of the pass
+///   (`elapsed.min(duration)`) until the next file installs; clearing it repainted the facts/clock
+///   row with `elapsed = None` on every auto-jump (the played number vanished, the facts box
+///   widened and the facts line re-laid out mid-gap — a flash a manual Next never shows). The
+///   player is gone (`media.video_process` is None) and `pinned_audio_chrome` reads the live
+///   player, so the card shows the play glyph meanwhile. `Held` -> `*started = None`,
+///   `*paused = Some(0.0)`, dirty, return. `Wrap` falls through.
 /// - Hover: `!current_audio_loop()` -> `*started = None`, dirty, return (plays once).
 ///
 /// Restart: `start_audio_playback(path, media, 0.0)` starts the whole file from 0:00 (it loops
@@ -1236,7 +1242,8 @@ pub(super) fn wrap_audio_player(
         match current_pin_pass_end() {
             PinPassEnd::Wrap => {}
             PinPassEnd::Walk => {
-                *started = None;
+                // KEEP `started`/`offset`: the clock stands at the end of the pass while the walk
+                // and the next file's load are in flight (see the doc above).
                 AUDIO_CARD_DIRTY.store(true, Ordering::Release);
 
                 ask_pin_walk(path.to_path_buf(), 1, anchor);
@@ -1399,9 +1406,10 @@ pub(super) fn owed_pass_end() -> Option<OwedEnd> {
 /// `owed.path != path`) -> drop if `current_pin_pass_end() == Wrap` (running player already loops)
 /// -> return if `paused.is_some()` (no player; debt left for next start to drop) -> require a
 /// playable track and `audio_clock` position + duration -> wait for seam -> drop debt -> stop the
-/// player `playing_player` names (`video_player::stop` / `kill_player_process`) -> `*started = None`,
-/// `*offset = 0.0` -> `Walk`: `ask_pin_walk` + `PinWait`; `Held`: `*paused = Some(0.0)` -> dirty
-/// card.
+/// player `playing_player` names (`video_player::stop` / `kill_player_process`) -> drop the app
+/// clock (`*started = None`, `*offset = 0.0`) EXCEPT an FFmpeg `Walk`: that one keeps them so the
+/// card stays at the end of the pass while the walk is out (same as `wrap_audio_player`'s Walk) ->
+/// `Walk`: `ask_pin_walk` + `PinWait`; `Held`: `*paused = Some(0.0)` -> dirty card.
 ///
 /// Never starts a player mid-phrase. Stop lands up to `A_PASS_END_SEAM` before exact EOF for the
 /// app-clock shape, or after the wrap is seen for the native clock (the debt's baseline is raised
@@ -1453,12 +1461,19 @@ pub(super) fn end_a_sound_a_pin_took_up(
 
     drop_the_owed_pass_end();
 
-    match playing_player(path, &track) {
+    let player = playing_player(path, &track);
+    match player {
         Player::Native => video_player::stop(),
         Player::Ffmpeg => kill_player_process(media),
     }
-    *started = None;
-    *offset = 0.0;
+    // ORDER: FFmpeg `Walk` keeps `started`/`offset` so the clock stays at the end of the pass while
+    // the walk/load is in flight (`wrap_audio_player`'s Walk does the same); every other end drops
+    // the app clock: `Held` holds at 0:00, `Wrap` returns (its caller restarts), Native reads the
+    // stopped engine's clock.
+    if player == Player::Native || end != PinPassEnd::Walk {
+        *started = None;
+        *offset = 0.0;
+    }
 
     match end {
         PinPassEnd::Walk => {

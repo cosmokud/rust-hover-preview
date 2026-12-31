@@ -37,7 +37,7 @@ use std::sync::Once;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, NULL_BRUSH};
+use windows::Win32::Graphics::Gdi::{GdiFlush, GetStockObject, HBRUSH, NULL_BRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsIconic, IsWindow,
@@ -929,6 +929,9 @@ unsafe fn paint_a_strip(strip: HWND, surface: &DibSurface) -> bool {
     let Some(bits) = ensure_layered_surface(strip.0 as isize, width, height) else {
         return false;
     };
+    // ORDER: commit the batch `paint_caption`/`paint_transport` drew into `surface` before the
+    // non-GDI copy of its bits.
+    let _ = unsafe { GdiFlush() };
     unsafe {
         std::ptr::copy_nonoverlapping(surface.bits(), bits, width as usize * height as usize * 4);
     }

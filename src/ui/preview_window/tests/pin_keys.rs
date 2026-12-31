@@ -2737,3 +2737,241 @@ fn a_pick_in_the_listing_stays_an_update_under_out_of_focus_close() {
         "a pick in the listing is still the update `Update Preview` asks for under Close"
     );
 }
+
+/// An exited ffplay sound's handle must survive the volume path's liveness question: `ramp_pin_volume`
+/// asks `pin_level_is_immediate` -> `ffplay_holds_the_level` every tick, and while that predicate
+/// used the reaping `is_video_process_running`, it cleared `media.video_process` the moment the
+/// child exited. `wrap_audio_player` then found no player and never applied `End of File`: a pinned
+/// sound stayed at its end forever (`4:29 / 4:29`, full bar, silence) and only a manual Next (fresh
+/// player) moved it on. The predicate reads liveness without reaping; the reaping query still clears.
+#[test]
+fn an_exited_sound_player_is_not_reaped_by_the_volume_predicate() {
+    let _room = the_room_to_itself();
+    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let previous_pid = VIDEO_PID.load(Ordering::SeqCst);
+    let previous_image = ffplay_window::video_process_image();
+
+    let mut child = std::process::Command::new("cmd")
+        .args(["/C", "exit", "0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("a child that ends at once");
+    let pid = child.id();
+    let _ = child.wait();
+    note_player_process(pid, FFPLAY_IMAGE_NAME);
+
+    let mut media = create_loading_media(16, 16);
+    media.media_type = MediaType::Audio;
+    media.video_process = Some(PlayerProcess::Started(child));
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = Some(media);
+    }
+
+    let holds = ffplay_window::ffplay_holds_the_level();
+    let still_held = CURRENT_MEDIA
+        .lock()
+        .ok()
+        .and_then(|media| media.as_ref().map(|media| media.video_process.is_some()));
+    let running = ffplay_window::is_video_process_running();
+    let cleared = CURRENT_MEDIA
+        .lock()
+        .ok()
+        .and_then(|media| media.as_ref().map(|media| media.video_process.is_some()));
+
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = previous_media;
+    }
+    note_player_process(previous_pid, previous_image);
+
+    assert!(!holds, "an ended player holds no level");
+    assert_eq!(
+        still_held,
+        Some(true),
+        "but the liveness question left the exited player in the media slot: the pass-end read \
+         (`wrap_audio_player`) is the one that consumes the exit"
+    );
+    assert!(!running, "the reaping query still reports the player gone");
+    assert_eq!(
+        cleared,
+        Some(false),
+        "and that query is the one that clears the exited player for later ticks"
+    );
+}
+
+/// A pinned FFmpeg sound's `End of File = Jump` at its pass end keeps the app clock at the end of
+/// the pass while the walk asks for the next file — the card holds `4:29 / 4:29` instead of
+/// blanking to `elapsed = None` (the facts/clock row reflow flash a manual Next never shows) — and
+/// the card chrome drops to the play glyph because the player is gone (`pinned_audio_chrome` reads
+/// the live player), which also stops the 30 fps playing repaint while the next file loads.
+#[test]
+fn a_pinned_sounds_end_of_file_walk_keeps_the_clock_at_the_end() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let _end_of_file = EndOfFileSwitch::put(PinEndOfFile::Continue);
+    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let previous_pid = VIDEO_PID.load(Ordering::SeqCst);
+    let previous_image = ffplay_window::video_process_image();
+    if let Ok(mut pending) = PIN_JOBS.0.lock() {
+        *pending = None;
+    }
+
+    let folder = std::env::temp_dir().join("rust-hover-preview-pin-sound-eof");
+    std::fs::create_dir_all(&folder).expect("a test folder");
+    let path = folder.join("song.opus");
+    std::fs::write(&path, b"OggS").expect("a file");
+    audio_track::remember(
+        &path,
+        audio_track::Track {
+            player: audio_track::Player::Ffmpeg,
+            codec: Some("Opus".to_string()),
+            rate: Some(48_000),
+            channels: Some(2),
+            bitrate: Some(139_000),
+            duration: Some(269.02),
+        },
+    );
+
+    let mut pin = sound_pin();
+    pin.path = path.clone();
+    stand_pin(Some(pin));
+
+    let mut child = std::process::Command::new("cmd")
+        .args(["/C", "exit", "0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("a child that ends at once");
+    let pid = child.id();
+    let _ = child.wait();
+    note_player_process(pid, FFPLAY_IMAGE_NAME);
+
+    let mut media = create_loading_media(16, 16);
+    media.media_type = MediaType::Audio;
+    media.video_process = Some(PlayerProcess::Started(child));
+    // Seeked to 4:27 three seconds ago: the app clock is past the 4:29 end.
+    let mut started = Some(Instant::now() - Duration::from_secs(3));
+    let mut offset = 267.0;
+    let mut paused = None;
+    let mut wait = None;
+    wrap_audio_player(
+        &mut media,
+        &path,
+        &mut started,
+        &mut offset,
+        &mut paused,
+        &mut wait,
+        None,
+    );
+    let (elapsed, duration) = audio_clock(&path, started, offset, paused);
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = Some(media);
+    }
+    let playing = pinned_audio_chrome(paused).map(|chrome| chrome.playing);
+    let job = PIN_JOBS
+        .0
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take());
+
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = previous_media;
+    }
+    note_player_process(previous_pid, previous_image);
+    stand_pin(previous_pin);
+    let _ = std::fs::remove_file(&path);
+
+    assert!(
+        wait.is_some(),
+        "the walk's wait arc is armed for the folder read"
+    );
+    assert_eq!(
+        elapsed,
+        Some(269.02),
+        "the card clock stays at the end of the pass while the walk is out, not `elapsed = None`"
+    );
+    assert_eq!(duration, Some(269.02), "against the file's own length");
+    assert!(
+        matches!(job, Some(PinJob::Walk { ref at, step: 1, .. }) if at == &path),
+        "the pass end asked the walk for the next file"
+    );
+    assert_eq!(
+        playing,
+        Some(false),
+        "the card shows the play glyph while no player is behind it, so it stops repainting at \
+         the playing 30 fps cadence"
+    );
+}
+
+/// `pinned_audio_chrome`'s play glyph for a sound card reads the live player: an FFmpeg sound
+/// plays only while a player process is behind it (`CURRENT_MEDIA.video_process`), and is held only
+/// when `paused` is written down. Between passes (the exited player peeled off at End of File, the
+/// next file not landed yet) or after a kill, the card shows the play glyph instead of a pause glyph
+/// over silence.
+#[test]
+fn a_sound_cards_play_glyph_reads_the_live_player() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let previous_pid = VIDEO_PID.load(Ordering::SeqCst);
+    let previous_image = ffplay_window::video_process_image();
+
+    let path = std::env::temp_dir()
+        .join("rust-hover-preview-sound-chrome")
+        .join("song.opus");
+    audio_track::remember(
+        &path,
+        audio_track::Track {
+            player: audio_track::Player::Ffmpeg,
+            codec: Some("Opus".to_string()),
+            rate: Some(48_000),
+            channels: Some(2),
+            bitrate: Some(139_000),
+            duration: Some(180.0),
+        },
+    );
+    let mut pin = sound_pin();
+    pin.path = path.clone();
+    stand_pin(Some(pin));
+    note_player_process(101, FFPLAY_IMAGE_NAME);
+
+    let mut media = create_loading_media(16, 16);
+    media.media_type = MediaType::Audio;
+    media.video_process = Some(PlayerProcess::Noted(101));
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = Some(media);
+    }
+    let live = pinned_audio_chrome(None).map(|chrome| chrome.playing);
+    let held = pinned_audio_chrome(Some(12.0)).map(|chrome| chrome.playing);
+
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        if let Some(media) = slot.as_mut() {
+            media.video_process = None;
+        }
+    }
+    let gone = pinned_audio_chrome(None).map(|chrome| chrome.playing);
+
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = previous_media;
+    }
+    note_player_process(previous_pid, previous_image);
+    stand_pin(previous_pin);
+
+    assert_eq!(
+        live,
+        Some(true),
+        "a sound with a player behind it is playing"
+    );
+    assert_eq!(
+        held,
+        Some(false),
+        "a held sound (no player, `paused`) is not"
+    );
+    assert_eq!(
+        gone,
+        Some(false),
+        "a sound with no player behind it and no hold is not playing: between passes or killed"
+    );
+}

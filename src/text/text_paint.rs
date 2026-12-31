@@ -17,10 +17,11 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, ExtTextOutW,
-    GetTextExtentExPointW, GetTextExtentPoint32W, GetTextMetricsW, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, ETO_CLIPPED, ETO_OPAQUE, FF_MODERN,
-    FIXED_PITCH, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_TT_PRECIS, TEXTMETRICW, TRANSPARENT,
+    GdiFlush, GetTextExtentExPointW, GetTextExtentPoint32W, GetTextMetricsW, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, ETO_CLIPPED,
+    ETO_OPAQUE, FF_MODERN, FIXED_PITCH, HBITMAP, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_TT_PRECIS,
+    TEXTMETRICW, TRANSPARENT,
 };
 
 /// Size level count: `0` = body, `1..=4` = heading sizes (`src/text/text_preview/markdown.rs::heading_size_level` maps h1..h6 to `1..=4`).
@@ -706,7 +707,13 @@ impl DibSurface {
 
     /// Copy the surface out as opaque BGRA (`width * height * 4` bytes): GDI writes color but not alpha,
     /// so every pixel's alpha byte is forced to 255 — layers above composite the page as opaque.
+    ///
+    /// ORDER: `GdiFlush` first: GDI drawing (the runs `paint_run`/`ExtTextOutW` draw) is the calling
+    /// thread's batch, and the DIB bits below are read without a GDI call (`surfaces.rs::screen_pixels`
+    /// flushes for the same reason).
     pub(crate) fn pixels(&self) -> Vec<u8> {
+        // SAFETY: no precondition; flushes this thread's pending GDI batch.
+        let _ = unsafe { GdiFlush() };
         let length = self.width as usize * self.height as usize * 4;
         let mut pixels = unsafe { std::slice::from_raw_parts(self.bits, length) }.to_vec();
         // OR two alpha bytes per u64 word: `from_ne_bytes` puts 255 in byte 3 of each pixel in memory on

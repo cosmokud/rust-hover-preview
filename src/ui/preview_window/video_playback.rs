@@ -207,6 +207,20 @@ impl PlayerProcess {
         Some(unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0)
     }
 
+    /// Whether the player has not ended yet, read **without reaping** it: `Served`/`Noted` have no
+    /// handle and never end (`true`), `Started`/`NeverShown` answer `exit_confirmed() != Some(true)`
+    /// (the same zero-time wait `exit_confirmed` makes, no state touched).
+    ///
+    /// WHY: `ffplay_window::is_video_process_running` is a reaper — on an exited child it clears
+    /// `media.video_process`/`VIDEO_PID` and forgets the process record. A pure "is a player there"
+    /// question asked from the tick's volume path (`ffplay_window::ffplay_holds_the_level` through
+    /// `pin_level_is_immediate`) must NOT consume the exit `audio_engine::wrap_audio_player` needs to
+    /// apply `End of File`: the reaped exit left a pinned ffplay sound wedged forever at its end
+    /// (card `4:29 / 4:29`, silence, no jump).
+    pub(super) fn is_running(&self) -> bool {
+        self.exit_confirmed() != Some(true)
+    }
+
     /// Hand over the player's stderr pipe once, where the launch made one: FFmpeg's player only (`Started`), piped iff `drain_the_pipe = playback_trace::asked() || audio_guard::guarded(Engine::Ffplay, for_a_hover, volume)` (drained by `player_logs::drain_a_players_errors`). mpv logs to stdout (`take_log_stream`) and its stderr is `Stdio::null()`.
     pub(super) fn take_error_stream(&mut self) -> Option<std::process::ChildStderr> {
         match self {

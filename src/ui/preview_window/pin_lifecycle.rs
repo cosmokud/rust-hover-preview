@@ -4258,7 +4258,9 @@ pub(super) fn pinned_content() -> Option<ScreenRegion> {
 /// `audio_engine::audio_card`), so the pin must be read here and passed in, never under that lock.
 ///
 /// `paused` is the loop's own record of a held player of this app's (FFmpeg); the engine's own
-/// hold is asked here (`video_player::is_paused()`; see `a_sound_that_is_held`).
+/// hold is asked here (`video_player::is_paused()`; see `a_sound_that_is_held`). For an FFmpeg
+/// sound the play glyph also reads the live player (`pin_playback::a_sound_is_playing`), so a card
+/// with no player behind it (between passes, or a player that was killed) shows the play glyph.
 pub(super) fn pinned_audio_chrome(paused: Option<f64>) -> Option<CardChrome> {
     // Published flag (`pin_is_up_here`) first: asked on every tick's full media look, and a run
     // with nothing pinned pays one atomic load.
@@ -4276,12 +4278,22 @@ pub(super) fn pinned_audio_chrome(paused: Option<f64>) -> Option<CardChrome> {
 
     // Play glyph: playing unless a sound card shows and `a_sound_that_is_held` says it is held —
     // the engine's own `video_player::is_paused()` for a Native player, or `paused` for an FFmpeg
-    // player this app ended to hold. Asked only when a card shows (else true).
+    // player this app ended to hold. Asked only when a card shows (else true). For an FFmpeg sound
+    // the card additionally reads the live player (`pin_playback::a_sound_is_playing` —
+    // `CURRENT_MEDIA.video_process`), so a sound between passes (`End of File = Jump/Pause` peeled
+    // the exited player off; next file not landed yet) shows the play glyph and drops to the
+    // resting repaint cadence instead of claiming a player that is gone (30 fps repaint forever).
     let playing = if pin_shows_an_audio_card(pin) {
         let player = audio_track::playable(&pin.path)
             .map_or(Player::Ffmpeg, |track| playing_player(&pin.path, &track));
 
-        !a_sound_that_is_held(paused, player, video_player::is_paused())
+        match player {
+            Player::Native => {
+                video_player::is_playing()
+                    && !a_sound_that_is_held(paused, player, video_player::is_paused())
+            }
+            Player::Ffmpeg => paused.is_none() && pin_playback::a_sound_is_playing(),
+        }
     } else {
         true
     };

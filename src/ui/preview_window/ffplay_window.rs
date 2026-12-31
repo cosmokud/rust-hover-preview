@@ -179,9 +179,9 @@ pub(super) fn video_process_image() -> &'static str {
 /// the player there (`audio_session::ask_the_mixer`, non-blocking, `pid == 0` ignored).
 ///
 /// CONTRACT: gated by `ffplay_holds_the_level` — the image for `VIDEO_PID` is `FFPLAY_IMAGE_NAME`
-/// (mpv and the media engine take a level another way) and `is_video_process_running()` is true (a
-/// pid left behind by an ended player is not written to; that call may clear exit state).
-/// Nothing is begun, ended or restarted here.
+/// (mpv and the media engine take a level another way) and the media holds a running player
+/// (`media_player_is_running`, a pid left behind by an ended player is not written to).
+/// Nothing is begun, ended, reaped or restarted here.
 pub(super) fn ask_the_ffplay_its_level(level: u32) {
     if !ffplay_holds_the_level() {
         return;
@@ -191,11 +191,31 @@ pub(super) fn ask_the_ffplay_its_level(level: u32) {
 }
 
 /// Whether a level can be written to the on-screen player's mixer session: the image for `VIDEO_PID`
-/// is `FFPLAY_IMAGE_NAME` and `is_video_process_running()` is true (which may clear exit state; see
-/// `ask_the_ffplay_its_level`).
+/// is `FFPLAY_IMAGE_NAME` and the media holds a player that has not ended
+/// (`media_player_is_running`, no exit state cleared; see `ask_the_ffplay_its_level`).
 pub(super) fn ffplay_holds_the_level() -> bool {
     let pid = VIDEO_PID.load(Ordering::SeqCst);
-    video_process_image_for(pid) == Some(FFPLAY_IMAGE_NAME) && is_video_process_running()
+    video_process_image_for(pid) == Some(FFPLAY_IMAGE_NAME) && media_player_is_running()
+}
+
+/// Whether `CURRENT_MEDIA` holds a player process that has not ended, asked **without reaping** it.
+///
+/// WHY: `is_video_process_running` clears `media.video_process` (and `VIDEO_PID`, the image record,
+/// the engine-process entry) the moment the child has exited. `ffplay_holds_the_level` is a
+/// predicate the tick's volume path asks (`pin_level_is_immediate`); when it reaped an exited
+/// ffplay sound, `audio_engine::wrap_audio_player` then saw `media.video_process == None` and never
+/// applied `End of File` — the pinned sound stayed at its end forever (card `4:29 / 4:29` frozen at
+/// the last played second, full bar, silence, no jump). The reaper has no business in a question;
+/// only the pass-end/owner paths may clear an exited player.
+fn media_player_is_running() -> bool {
+    CURRENT_MEDIA.lock().ok().is_some_and(|media| {
+        media.as_ref().is_some_and(|media| {
+            media
+                .video_process
+                .as_ref()
+                .is_some_and(|process| process.is_running())
+        })
+    })
 }
 
 /// Image name the player of `route` is begun, recorded and verified under.

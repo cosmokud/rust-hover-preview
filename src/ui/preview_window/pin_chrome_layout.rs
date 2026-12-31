@@ -1420,6 +1420,17 @@ pub(super) fn set_pin_volume_target(units: i64) {
 /// takes a live level, remembers the rounded `level`, and marks `AUDIO_CARD_DIRTY`.
 pub(super) fn ramp_pin_volume() {
     let per = WHEEL_LEVEL_UNITS_PER_PERCENT;
+    // ORDER: no glide target -> nothing to move, so return BEFORE asking the player anything:
+    // `pin_level_is_immediate` probes the live player for an Audio pin (`pin_audio_level_road` ->
+    // `ffplay_holds_the_level`), and running that on every tick of a standing sound reaped an exited
+    // ffplay's handle before `audio_engine::wrap_audio_player` could apply `End of File` (the
+    // predicate is side-effect free now too, `ffplay_window::media_player_is_running`).
+    let gliding = pin_state()
+        .and_then(|pinned| pinned.pin().map(|pin| pin.volume.target.is_some()))
+        .unwrap_or(false);
+    if !gliding {
+        return;
+    }
     let immediate = pin_level_is_immediate();
     let level = {
         let Some(mut pinned) = pin_state() else {
