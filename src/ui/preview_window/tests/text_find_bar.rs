@@ -1,18 +1,19 @@
-//! The find bar over a pinned page: what it holds, what a key asks of it, and where its query is
-//! found (see `text_find`).
+//! Find-bar state-machine tests over a pinned text page: what the bar holds, what a key or press
+//! asks of it, and where its query is found; no pixels are drawn here.
 //!
-//! Nothing here draws the bar — the card over the page is the chrome's, and its pixels are asked
-//! about with the chrome's own tests. What is asked here is the state machine a key and a tick share:
-//! the query, the count, the match the reader is on, and the page that does or does not move.
+//! The card's geometry and pixels are tested by the chrome (`src/text/pin_chrome/tests/find_bar.rs`).
+//! XREF: `src/ui/preview_window/text_find.rs::settle`, `src/ui/preview_window/text_find_field.rs::Field`,
+//! `src/text/pin_chrome/find_bar.rs::find_bar_layout`.
 
 use super::text_selection::{a_page_of, PinPutBack};
 use super::*;
-// The two keys a bar's field could not hold while the keyboard hook swallowed them: the letter `t`,
-// which a film answers as a subtitle step, and the `Tab` a field swallows rather than tabs with.
+// `VK_T` is a film's subtitle-step key in `PIN_KEY_COMMANDS` (`src/app/seam.rs`) that the keyboard
+// hook swallowed before it stood down for a text field; `VK_TAB` is swallowed with no edit.
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_T, VK_TAB};
 
-/// A page of a test's own, put where the bar answers against it. The media slot is put back by the
-/// guards the tests take beside it (see `TextPagePutBack` and `PinPutBack`).
+/// Write a test text page into the process-global `CURRENT_MEDIA` slot. No `TextPagePutBack` guard
+/// here: tests serialize through `the_room_to_itself` and overwrite the slot (`PinPutBack` restores
+/// only the pin slot).
 fn put_page(text: &str, name: &str, width: u32, height: u32) {
     let Some(page) = a_page_of(text, name, width, height) else {
         panic!("a page of text was not loaded")
@@ -23,14 +24,14 @@ fn put_page(text: &str, name: &str, width: u32, height: u32) {
     }
 }
 
-/// A handle no road here draws into: the bar's own searches and the page's state are what a test
-/// asks about, and a window of the suite's would be a window made for nothing.
+/// Placeholder `HWND` (0x1000) for roads that take one: not a real window, so paint roads bail on
+/// `GetWindowRect`; tests read bar/page state, not pixels.
 fn a_pin_window() -> HWND {
     HWND(0x1000 as *mut _)
 }
 
-/// Whether the bar is up, its query, how many places it found, which of them is current, and the two
-/// switches — the whole of what a count and a step are read off.
+/// `(open, query, matches.len(), current, case_sensitive, whole_word)` from `FindState`; panics when
+/// there is no text page (`expect`).
 fn bar_now() -> (bool, String, usize, Option<usize>, bool, bool) {
     CURRENT_MEDIA
         .lock()
@@ -53,7 +54,7 @@ fn bar_now() -> (bool, String, usize, Option<usize>, bool, bool) {
         .expect("a pinned page keeps a find bar")
 }
 
-/// The document line the page is scrolled to.
+/// Document line at the top of the page (`TextPreviewState::first_line`).
 fn first_line_now() -> usize {
     CURRENT_MEDIA
         .lock()
@@ -67,8 +68,8 @@ fn first_line_now() -> usize {
         .expect("a pinned page keeps its place")
 }
 
-/// Where the caret and the other end of its selection stand in the query, which is what a move and an
-/// extension are read off (see `text_find_field::Field::caret` and `anchor`).
+/// Query `(caret, anchor)` UTF-8 byte offsets (`src/ui/preview_window/text_find_field.rs::Field`);
+/// equal means no selection.
 fn caret_now() -> (usize, usize) {
     CURRENT_MEDIA
         .lock()
@@ -82,7 +83,7 @@ fn caret_now() -> (usize, usize) {
         .expect("a pinned page keeps a find bar")
 }
 
-/// Clear whatever the bar was last asked, so that what a helper reads next is this key's alone.
+/// Clear `FindState::pending` so the next helper asserts only on the key it queued.
 fn clear_the_queue() {
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(find) = media
@@ -95,8 +96,8 @@ fn clear_the_queue() {
     }
 }
 
-/// Type a run of characters into the bar, searching after each one the way the tick does, and settle
-/// whatever the last one asked for.
+/// Queue one `FindEdit::Typed` per char and call `text_find::settle` after each, as one tick per
+/// keystroke would.
 fn type_into_the_bar(text: &str) {
     for character in text.chars() {
         text_find::note(FindEdit::Typed(character));
@@ -104,8 +105,8 @@ fn type_into_the_bar(text: &str) {
     }
 }
 
-/// A page of forty lines with a needle on two of them, fourteen lines apart, so a match can be
-/// outside the box the reader is looking at.
+/// Forty-line page with `needle` on lines 5 and 19 (14 apart) in a 240x60 box: a match can sit
+/// outside the visible box.
 fn a_page_with_two_needles(name: &str) {
     let text: String = (0..40)
         .map(|n| {
@@ -123,9 +124,9 @@ fn a_page_with_two_needles(name: &str) {
     put_page(&text, name, 240, 60);
 }
 
-/// An empty query finds nothing and finds it for every character typed: the query, the matches and
-/// the current one are settled on every keystroke, and a backspace is a keystroke like any other
-/// (see `text_find::settle`).
+/// Opening leaves an empty query with zero matches and `current == None`; each typed character
+/// re-searches on its own `settle`; a query found nowhere drops `current` to `None`; a backspace
+/// re-searches like any other edit (`src/ui/preview_window/text_find.rs::settle`).
 #[test]
 fn a_query_is_typed_into_the_bar_and_every_keystroke_finds_it() {
     let _room = the_room_to_itself();
@@ -180,9 +181,9 @@ fn a_query_is_typed_into_the_bar_and_every_keystroke_finds_it() {
     );
 }
 
-/// A new query starts at the first match at or after the line the reader was on, and a step walks
-/// on from there and wraps at either end — the count is the match the reader is on, not the first
-/// one found (see `text_find::settle` and `stepped`).
+/// A search sets `current` to the first match at or after `TextPreviewState::first_line` (falling back
+/// to index 0 when no match is at or after it); `Step(±1)` moves it and `stepped` wraps modulo total at both
+/// ends. `SearchAgain` re-runs the kept query from the reader's `first_line`.
 #[test]
 fn a_query_starts_at_the_line_the_reader_is_on_and_a_step_wraps() {
     let _room = the_room_to_itself();
@@ -200,7 +201,7 @@ fn a_query_starts_at_the_line_the_reader_is_on_and_a_step_wraps() {
         "the top of the page is the first needle"
     );
 
-    // Step on once: the second match, and from there round to the first.
+    // Step(1): 0 -> 1; Step(1) again: 1 -> 0 (wraps at the end); Step(-1): 0 -> 1 (wraps back).
     text_find::note(FindEdit::Step(1));
     unsafe { text_find::settle(a_pin_window()) };
     assert_eq!(bar_now().3, Some(1), "a step on takes the next match");
@@ -217,8 +218,8 @@ fn a_query_starts_at_the_line_the_reader_is_on_and_a_step_wraps() {
     unsafe { text_find::settle(a_pin_window()) };
     assert_eq!(bar_now().3, Some(1), "a step back wraps the other way");
 
-    // A reader who has scrolled the page starts at the match below the line they are on rather than
-    // at the top of the document: line 19's needle, not line 5's.
+    // With `first_line` = 10, `SearchAgain` puts `current` on the line-19 needle (index 1), not the
+    // line-5 one (index 0): the first match at or after the top line.
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(state) = media.as_mut().and_then(|media| media.text_state.as_mut()) {
             state.first_line = 10;
@@ -236,9 +237,10 @@ fn a_query_starts_at_the_line_the_reader_is_on_and_a_step_wraps() {
     );
 }
 
-/// Closing the bar puts its highlights away and keeps its query: the page stays exactly where the
-/// find left it, and the key that opens the bar again searches that query again rather than starting
-/// from nothing (see `FindState` and `text_find::open_text_find`).
+/// `Close` clears `matches`/`current` (highlights gone) and keeps the query and page position;
+/// reopening (`open_text_find`) queues `SearchAgain` for the kept query from `first_line`.
+/// XREF: `src/ui/preview_window/media_types.rs::FindState`,
+/// `src/ui/preview_window/text_find.rs::open_text_find`.
 #[test]
 fn a_close_puts_the_highlights_away_and_leaves_the_page_where_it_is() {
     let _room = the_room_to_itself();
@@ -286,8 +288,8 @@ fn a_close_puts_the_highlights_away_and_leaves_the_page_where_it_is() {
     );
 }
 
-/// The two switches are searched again under their own answer: case-blind by default, and a
-/// whole-word search takes only what stands as a word (see `text_find::settle`).
+/// `ToggleCase`/`ToggleWholeWord` flip `case_sensitive`/`whole_word` (both default false) and set
+/// `settled.search`; whole-word hits follow `src/text/text_preview/document.rs::find_all`'s rule.
 #[test]
 fn the_two_switches_search_again_under_their_own_answer() {
     let _room = the_room_to_itself();
@@ -333,11 +335,11 @@ fn the_two_switches_search_again_under_their_own_answer() {
     );
 }
 
-/// **The bar is the one owner of the pin's keys, and the pin's own walk never sees them.** With a bar
-/// up the keyboard hook stands down and every key reaches the pin's window as a message, which is
-/// what hands it to the field: `←`/`→` move the caret rather than walking the folder, `PgUp`/`PgDn`
-/// step the matches rather than turning the page, and a `Space`, a `T` and a `Tab` ask nothing at all
-/// (see `text_find::key_edit_with`). A bar that is away leaves every one of them to the pin.
+/// The bar owns every key while open: the hook stands down (`PIN_FIND_BAR_UP`, so keys reach the pin
+/// window's `WM_KEYDOWN` arm in `src/ui/preview_window/window_proc.rs` -> `text_find::key_edit_with`)
+/// and that arm queues at most one edit and returns 0. Under a query `←`/`→` move the query caret
+/// (not the folder walk), `Enter` steps matches with the caret unmoved, and `PgUp`/`PgDn`, `Space`,
+/// `T` and `Tab` queue no edit and no `PinCommand`; bar closed, `→` is `PinCommand::Next` again.
 #[test]
 fn the_bars_keys_are_not_the_pins_while_it_is_up() {
     let _room = the_room_to_itself();
@@ -348,8 +350,8 @@ fn the_bars_keys_are_not_the_pins_while_it_is_up() {
     text_find::open_text_find();
     type_into_the_bar("needle");
 
-    // One key through the window's own procedure, answering what the pin was asked for. Nothing is
-    // queued for the pin while the bar is up, so `None` is the arm the bar returned on.
+    // One `WM_KEYDOWN` through `window_proc` (bar-open arm -> `key_edit` -> `note`, returns 0), then
+    // `settle`; returns the `PinCommand` queued (`None` while the bar swallows the key).
     let press = |vk: u16| {
         take_pin_command();
         unsafe { window_proc(a_pin_window(), WM_KEYDOWN, WPARAM(vk as usize), LPARAM(0)) };
@@ -368,9 +370,8 @@ fn the_bars_keys_are_not_the_pins_while_it_is_up() {
     assert_eq!(press(VK_RIGHT.0), None);
     assert_eq!(caret_now(), (6, 6), "and the right arrow moves it back");
 
-    // `Enter` steps the matches on and wraps, and the caret stays where it was; the page keys are not
-    // steps at all under a query, which is the widget an editor draws rather than a browser's bar (see
-    // `text_find::key_edit_with`).
+    // `Enter` maps to `Step(1)` (0 -> 1) and leaves `(caret, anchor)` unchanged; `PgUp`/`PgDn` map to no
+    // edit (`text_find::key_edit_with`), so `current` stays 1.
     let (caret, anchor) = caret_now();
     assert_eq!(press(VK_RETURN.0), None);
     assert_eq!(bar_now().3, Some(1), "`Enter` steps to the next match");
@@ -380,13 +381,13 @@ fn the_bars_keys_are_not_the_pins_while_it_is_up() {
     assert_eq!(press(VK_NEXT.0), None);
     assert_eq!(bar_now().3, Some(1), "and neither is `PgDn`");
 
-    // What the page answers is what it answered before the keys below: the walk it took to the match
-    // `Enter` stepped to is the search's, and not something `Space`, `T` or `Tab` moved.
+    // Snapshot (query, count, current, first_line) after `Enter`'s step; `Space`, `T` and `Tab` below
+    // must leave all four unchanged.
     let (_, query, count, current, ..) = bar_now();
     let standing = (query, count, current, first_line_now());
 
-    // A Space, a subtitle step and a `Tab` are inert: they are characters a query does not type here,
-    // and none of them is the pin's while the bar is up.
+    // `Space` (also the pin's toggle key), `T` (subtitle step) and `Tab` land as no edit and no
+    // `PinCommand`; their characters would arrive only from a separate `WM_CHAR` (next test).
     for vk in [VK_SPACE.0, VK_T.0, VK_TAB.0] {
         assert_eq!(press(vk), None, "{vk:#06x} is nobody's key under a query");
     }
@@ -397,7 +398,7 @@ fn the_bars_keys_are_not_the_pins_while_it_is_up() {
         "and nothing the page answers moved under the query: not its place, not its matches"
     );
 
-    // A bar that is away leaves the pin's keys to the pin, which is the gate on the other side.
+    // Bar closed (`text_find::is_open` false): the same `→` arm queues `PinCommand::Next`.
     text_find::note(FindEdit::Close);
     unsafe { text_find::settle(a_pin_window()) };
     assert_eq!(
@@ -407,10 +408,10 @@ fn the_bars_keys_are_not_the_pins_while_it_is_up() {
     );
 }
 
-/// The caret's keys on the one road a focused pin gives the bar: a `WM_KEYDOWN` read by the window's
-/// own `key_edit_with`, with no second copy of them anywhere. `Shift` extends from the caret, `Ctrl`
-/// moves by a word, and a page key steps the matches without touching the caret (see
-/// `text_find::key_edit_with` and `window_proc`).
+/// Caret/selection keys through the bar's only key table: `key_edit_with(vk, held)` -> `FindEdit::Move`
+/// -> `note` -> `settle` (`src/ui/preview_window/text_find.rs`). `Shift` extends from the anchor,
+/// `Ctrl` moves by a word (`Motion::WordLeft`/`WordRight`), `Enter`/`Shift`+`Enter` step matches and
+/// leave the caret alone; a page key maps to no edit (`the_bars_keys_are_not_the_pins_while_it_is_up`).
 #[test]
 fn the_caret_keys_move_the_caret_under_a_query() {
     let _room = the_room_to_itself();
@@ -440,7 +441,7 @@ fn the_caret_keys_move_the_caret_under_a_query() {
         unsafe { text_find::settle(a_pin_window()) };
     };
 
-    // One character either way.
+    // `←`/`→` move the caret one character either way.
     press(VK_LEFT.0, plain);
     assert_eq!(
         caret_now(),
@@ -450,13 +451,13 @@ fn the_caret_keys_move_the_caret_under_a_query() {
     press(VK_RIGHT.0, plain);
     assert_eq!(caret_now(), (6, 6), "`→` moves it forward again");
 
-    // The two ends.
+    // `Home`/`End` go to byte 0 / byte len (6).
     press(VK_HOME.0, plain);
     assert_eq!(caret_now(), (0, 0), "`Home` puts the caret at the start");
     press(VK_END.0, plain);
     assert_eq!(caret_now(), (6, 6), "`End` puts it at the end");
 
-    // `Shift` extends rather than collapses, and moves no text.
+    // `Shift`+`←` extends (`caret` 6 -> 5, `anchor` stays 6) and leaves the query text alone.
     press(VK_LEFT.0, shift);
     assert_eq!(
         caret_now(),
@@ -465,7 +466,7 @@ fn the_caret_keys_move_the_caret_under_a_query() {
     );
     assert_eq!(bar_now().1, query, "and the query's text is left alone");
 
-    // `Ctrl` moves by a word.
+    // `Ctrl`+`←`/`→` move by word (`WordLeft`: 5 -> 0, `WordRight`: 0 -> 6 on `needle`).
     press(VK_LEFT.0, control);
     assert_eq!(
         caret_now(),
@@ -475,7 +476,8 @@ fn the_caret_keys_move_the_caret_under_a_query() {
     press(VK_RIGHT.0, control);
     assert_eq!(caret_now(), (6, 6), "`Ctrl`+`→` goes to the end of it");
 
-    // `Enter` and `Shift`+`Enter` step the matches and leave the caret where they found them.
+    // `Enter` -> `Step(1)` (0 -> 1), `Shift`+`Enter` -> `Step(-1)` (1 -> 0);
+    // `(caret, anchor)` and count unchanged.
     let (caret, anchor) = caret_now();
     press(VK_RETURN.0, plain);
     assert_eq!(bar_now().3, Some(1), "the next match is the reader's");
@@ -490,11 +492,10 @@ fn the_caret_keys_move_the_caret_under_a_query() {
     );
 }
 
-/// A batch that searched paints, even where the places it found are the ones the bar already drew:
-/// a bar opened over a query its page does not hold finds nothing, and the state it draws of that —
-/// `0/0` and no place to be — is the state it was opened on, so a batch compared only on what it
-/// draws would leave the card out of the window's pixels until something else repainted them (see
-/// `text_find::settle` and `text_find::BAR_PAINTS`).
+/// A searched batch always paints: `settle`'s gate is `!settled.search && as_drawn() == before`. An
+/// opened bar whose kept query matches nothing has the same `Drawn` before and after the search
+/// (`0/0`, `current = None`), so the gate would skip the paint and leave the card invisible until an
+/// unrelated repaint. Test: `SearchAgain` on a zero-match query adds exactly 1 to `BAR_PAINTS`.
 #[test]
 fn a_search_that_finds_nothing_still_asks_for_the_paint() {
     let _room = the_room_to_itself();
@@ -517,9 +518,9 @@ fn a_search_that_finds_nothing_still_asks_for_the_paint() {
     );
 }
 
-/// A key that moved nothing draws nothing: `←` at the start of a query is an edit the road queues
-/// like any other, and a repaint of this band copies the whole page frame under the card (see
-/// `text_find::settle` and `text_find::BAR_PAINTS`).
+/// A queued edit that leaves `Drawn` unchanged draws nothing: `Home`/`←`/`Shift`+`Home` at offset 0
+/// are still queued `Move`s, but `settle` returns before `BAR_PAINTS` when
+/// `!settled.search && as_drawn() == before` (a band repaint copies the whole page frame under the card).
 #[test]
 fn a_key_that_moved_nothing_asks_for_no_repaint() {
     let _room = the_room_to_itself();
@@ -539,7 +540,7 @@ fn a_key_that_moved_nothing_asks_for_no_repaint() {
         unsafe { text_find::settle(a_pin_window()) };
     };
 
-    // `Home` from the end of the query is a move, and a move asks for the band once.
+    // `Home` from caret 6 moves it to 0: `Drawn` changes, so `settle` adds 1 to `BAR_PAINTS`.
     let before = paints();
     press(VK_HOME.0, plain);
     assert_eq!(
@@ -553,8 +554,8 @@ fn a_key_that_moved_nothing_asks_for_no_repaint() {
         "a move that moved asked for the band again"
     );
 
-    // `Home` again, `←` where there is nothing to the left, and a `Shift`+`Home` whose selection is
-    // already at the start: three edits the road queues and none of them a change the card can draw.
+    // `Home` again, `←` at offset 0, and `Shift`+`Home` with anchor already 0: three queued `Move`s that
+    // leave `(caret, anchor)` unchanged, so no paint.
     let shift = text_find::Modifiers {
         shift: true,
         control: false,
@@ -573,16 +574,17 @@ fn a_key_that_moved_nothing_asks_for_no_repaint() {
         );
     }
 
-    // And a move after them is drawn, so the gate is the change and not the road.
+    // `→` moves caret 0 -> 1: `BAR_PAINTS` increments, so the gate is the state change, not the queue.
     press(VK_RIGHT.0, plain);
     assert_eq!(caret_now(), (1, 1));
     assert_eq!(paints(), before + 2, "a move that moved is drawn");
 }
 
-/// The repaint gate follows the field's own state and not the scroll a paint derives from it: on a
-/// query too wide for its field a caret move that scrolls the run is drawn, and a key that moved
-/// nothing is not — even though two different carets can rest at the same scroll (see
-/// `text_find::Drawn` and `pin_chrome::query_run`).
+/// The repaint gate compares `Drawn` (open, query, caret, anchor, switches, count, current), never the
+/// rendered scroll: `query_run` derives the origin from the caret on every paint and stores nothing,
+/// and two different carets can share one origin. On a too-wide query `Home` off the end (caret ->
+/// 0) paints once, a second `Home` does not, and `End` (caret -> len) paints again.
+/// XREF: `src/ui/preview_window/text_find.rs::Drawn`, `src/text/pin_chrome/find_bar.rs::query_run`.
 #[test]
 fn a_caret_move_that_scrolls_a_long_query_is_drawn_and_one_that_moved_nothing_is_not() {
     let _room = the_room_to_itself();
@@ -604,8 +606,8 @@ fn a_caret_move_that_scrolls_a_long_query_is_drawn_and_one_that_moved_nothing_is
         unsafe { text_find::settle(a_pin_window()) };
     };
 
-    // `Home` off the end of the query is a move that scrolls the run to show its beginning, and what
-    // the card draws changed: the run is not where it was.
+    // `Home` moves caret len -> 0: `query_run` shifts the origin so the run's start shows, `Drawn`
+    // changed -> one paint.
     let before = paints();
     press(VK_HOME.0);
     assert_eq!(
@@ -619,7 +621,7 @@ fn a_caret_move_that_scrolls_a_long_query_is_drawn_and_one_that_moved_nothing_is
         "a move that scrolled the run to its beginning is drawn"
     );
 
-    // `Home` again moved nothing the card draws, so it draws nothing.
+    // Second `Home`: `Drawn` equals `before`, so `settle` returns before `BAR_PAINTS`.
     press(VK_HOME.0);
     assert_eq!(
         paints(),
@@ -627,7 +629,7 @@ fn a_caret_move_that_scrolls_a_long_query_is_drawn_and_one_that_moved_nothing_is
         "Home at the start of a long query repainted nothing"
     );
 
-    // And `End` scrolls the run back to the caret's own end, which is drawn again.
+    // `End` moves caret 0 -> len: the run scrolls back to its end and `Drawn` changes again.
     press(VK_END.0);
     assert_eq!(
         caret_now().0,
@@ -641,11 +643,12 @@ fn a_caret_move_that_scrolls_a_long_query_is_drawn_and_one_that_moved_nothing_is
     );
 }
 
-/// What one key lands as on the one road a focused pin gives the bar: the window procedure's
-/// `WM_KEYDOWN` arm reads the key with `key_edit_with`, and where the key types a character the
-/// `WM_CHAR` that follows it — which exists only because nothing swallowed the key-down — types that
-/// character (see `window_proc` and `text_find::key_edit_with`). Answers the one edit the bar was
-/// queued, or nothing for a key it only swallows.
+/// One key on the pin's single road while the bar is open: `key_edit_with(vk, held)` is queued as a
+/// key edit, a typing key arrives only as `FindEdit::Typed(char)` from the following `WM_CHAR` (the
+/// hook passes the key-down on so `TranslateMessage` makes it), and both roads must never fire for
+/// one key (double type). Returns the one queued edit, or `None` for a key the bar only swallows.
+/// XREF: `src/ui/preview_window/window_proc.rs::window_proc`,
+/// `src/ui/preview_window/text_find.rs::key_edit_with`.
 fn the_window_is_handed(
     vk: u16,
     held: text_find::Modifiers,
@@ -658,8 +661,8 @@ fn the_window_is_handed(
         text_find::note(edit);
     }
 
-    // A key that types a character answers nothing as a key. The character is the `WM_CHAR` road,
-    // and a key-down that also queued an edit would type it twice.
+    // A typing key answers nothing in `key_edit_with`; its character is the `WM_CHAR` road, and a
+    // key-down that also queued an edit would type it twice.
     assert!(
         typed.is_none() || key.is_none(),
         "{vk:#06x} types a character and must not also be a key the field answers"
@@ -685,12 +688,11 @@ fn the_window_is_handed(
     queued.first().copied()
 }
 
-/// **Every key the field needs reaches it by the one road a focused pin gives it**, and the table is
-/// the point: each row is a key, the modifiers it is pressed under, the character `TranslateMessage`
-/// makes of it where it types one, and the edit it must land as. A key that disappears between the
-/// keyboard and the field — as `Space` and `T` did while the hook still swallowed them — fails its
-/// row, and a key added to the hook's pin-key table without the bar standing down fails at the hook
-/// (see `key_input::a_find_bar_that_is_up_passes_on_every_key_the_pin_answers`).
+/// Table test of the road a focused pin gives the bar: each row is `(vk, Modifiers, char typed by
+/// TranslateMessage or None, expected queued FindEdit or None)`. A key lost between keyboard and
+/// field — as `Space`/`T` were while the hook swallowed them — fails its row; a key added to
+/// `PIN_KEY_COMMANDS` without the hook's field gate fails
+/// `src/shell/key_input.rs::a_find_bar_that_is_up_passes_on_every_key_the_pin_answers`.
 #[test]
 fn every_key_the_field_needs_reaches_it_by_the_road_a_pin_gives_it() {
     let _room = the_room_to_itself();
@@ -721,9 +723,9 @@ fn every_key_the_field_needs_reaches_it_by_the_road_a_pin_gives_it() {
     let home = text_find_field::Motion::Home;
     let end = text_find_field::Motion::End;
 
-    // The key, the modifiers, the character it types where it types one, and the edit it lands as.
+    // (vk, modifiers, char typed via WM_CHAR or None, expected queued FindEdit or None).
     let rows: &[(u16, text_find::Modifiers, Option<char>, Option<FindEdit>)] = &[
-        // The caret's keys.
+        // Caret keys: arrows and Home/End, plain / Shift (extend) / Ctrl (word move).
         (VK_LEFT.0, plain, None, Some(FindEdit::Move(left, false))),
         (VK_LEFT.0, shift, None, Some(FindEdit::Move(left, true))),
         (
@@ -746,20 +748,21 @@ fn every_key_the_field_needs_reaches_it_by_the_road_a_pin_gives_it() {
         (VK_HOME.0, control, None, Some(FindEdit::Move(home, false))),
         (VK_END.0, plain, None, Some(FindEdit::Move(end, false))),
         (VK_END.0, shift, None, Some(FindEdit::Move(end, true))),
-        // The matches: `Enter` and `F3` step them, and `Shift` makes either the step back.
+        // Matches: Enter and F3 -> Step(1); Shift makes either Step(-1).
         (VK_F3.0, plain, None, Some(FindEdit::Step(1))),
         (VK_F3.0, shift, None, Some(FindEdit::Step(-1))),
         (VK_RETURN.0, plain, None, Some(FindEdit::Step(1))),
         (VK_RETURN.0, shift, None, Some(FindEdit::Step(-1))),
-        // The arrows are the run's search history, as an editor's find field answers them, and the page
-        // keys are not the bar's at all.
+        // Up/Down are the run's query history (`History(-1)`/`History(1)`), matched before the Ctrl arm, so
+        // Ctrl+Down is still `History(1)`; PgUp/PgDn map to no edit at all.
         (VK_UP.0, plain, None, Some(FindEdit::History(-1))),
         (VK_DOWN.0, plain, None, Some(FindEdit::History(1))),
         (VK_DOWN.0, control, None, Some(FindEdit::History(1))),
         (VK_PRIOR.0, plain, None, None),
         (VK_NEXT.0, plain, None, None),
         (VK_ESCAPE.0, plain, None, Some(FindEdit::ClearOrClose)),
-        // The edits, which are the field's own keys.
+        // Field keys: Backspace/Delete (Ctrl: word delete), Ctrl+A/C/X/V, Ctrl+Z undo,
+        // Ctrl+Y and Ctrl+Shift+Z redo.
         (VK_BACK.0, plain, None, Some(FindEdit::Backspace)),
         (VK_BACK.0, control, None, Some(FindEdit::DeleteWordLeft)),
         (VK_DELETE.0, plain, None, Some(FindEdit::DeleteForward)),
@@ -771,13 +774,13 @@ fn every_key_the_field_needs_reaches_it_by_the_road_a_pin_gives_it() {
         (VK_Z.0, control, None, Some(FindEdit::Undo)),
         (VK_Z.0, both, None, Some(FindEdit::Redo)),
         (VK_Y.0, control, None, Some(FindEdit::Redo)),
-        // And the characters: a letter, a space, and both cases of the `t` a query was unable to
-        // hold while the hook ate its key-down. Each arrives as `WM_CHAR`, never as its key.
+        // Characters arrive only as `WM_CHAR` (`Typed`), never as a key edit: `a`, `Space` and both cases of
+        // `T` (`Space`/`T` are the pair a query lost while the hook swallowed their key-downs).
         (b'a' as u16, plain, Some('a'), Some(FindEdit::Typed('a'))),
         (VK_SPACE.0, plain, Some(' '), Some(FindEdit::Typed(' '))),
         (VK_T.0, plain, Some('t'), Some(FindEdit::Typed('t'))),
         (VK_T.0, shift, Some('T'), Some(FindEdit::Typed('T'))),
-        // And the one key the field only swallows.
+        // `Tab`: swallowed with no edit (the query field has no tab stop).
         (VK_TAB.0, plain, None, None),
     ];
 
@@ -789,9 +792,8 @@ fn every_key_the_field_needs_reaches_it_by_the_road_a_pin_gives_it() {
         );
     }
 
-    // And the query really holds them: a space and both cases of `t` are handed to the window's own
-    // procedure as the key-down and the `WM_CHAR` that follows it, which is the pair
-    // `TranslateMessage` makes of a key nothing swallowed.
+    // The query really holds them: `window_proc` gets the key-down (returns 0, queues no key edit for
+    // `Space`/`T`) followed by the `WM_CHAR` `TranslateMessage` makes of a key the hook passed on.
     clear_the_queue();
     unsafe { text_find::settle(a_pin_window()) };
     let query_was = bar_now().1;
@@ -820,9 +822,9 @@ fn every_key_the_field_needs_reaches_it_by_the_road_a_pin_gives_it() {
     );
 }
 
-/// A character is the bar's when it is a printable one and nothing else: the two half-characters of a
-/// surrogate pair are not a character this bar holds, and the control characters a key has already
-/// answered as a key are not typed a second time (see `text_find::typed_character`).
+/// `text_find::typed_character` maps one UTF-16 code unit to `Some(char)` iff it is a BMP scalar that
+/// is not a control char; lone surrogates (0xD83D/0xDE00) fail `char::from_u32`, and control units
+/// (backspace 8, return 13) are dropped so keys answered in `key_edit_with` are not applied twice.
 #[test]
 fn a_character_is_typed_only_when_it_is_a_printable_one_of_the_basic_plane() {
     assert_eq!(text_find::typed_character('a' as usize), Some('a'));
@@ -845,9 +847,9 @@ fn a_character_is_typed_only_when_it_is_a_printable_one_of_the_basic_plane() {
     );
 }
 
-/// `Find Next` with the bar up steps the bar's query rather than the page's selection: the selection
-/// is the reader's own and is left exactly where it was, and what moved is the match the bar is on
-/// (see `find_next_in_text_preview`).
+/// `Find Next` with the bar up queues `FindEdit::Step(1)` and returns before touching the page's
+/// selection: the selection stays `(0,0)..(0,4)` while the bar's `current` moves 0 -> 1.
+/// XREF: `src/ui/preview_window/text_selection.rs::find_next_in_text_preview`.
 #[test]
 fn a_find_next_with_the_bar_up_steps_its_query_rather_than_the_selection() {
     let _room = the_room_to_itself();
@@ -885,9 +887,11 @@ fn a_find_next_with_the_bar_up_steps_its_query_rather_than_the_selection() {
     );
 }
 
-/// The bar belongs to the file it was opened on: a walk onto another document brings a page with a
-/// bar that is closed and empty, because a match is a place in a document the reader is no longer
-/// reading (see `keep_text_place` and `FindState`).
+/// The bar belongs to the document it was opened on: `keep_text_place` carries only `first_line`,
+/// `selection` and `font_scale_percent` to the next page, so its `find` is the default `FindState`
+/// (closed, empty query, no matches).
+/// XREF: `src/ui/preview_window/pin_install.rs::keep_text_place`,
+/// `src/ui/preview_window/media_types.rs::FindState`.
 #[test]
 fn another_file_does_not_inherit_the_bar_a_page_was_searched_with() {
     let _room = the_room_to_itself();
@@ -926,11 +930,11 @@ fn another_file_does_not_inherit_the_bar_a_page_was_searched_with() {
     );
 }
 
-/// The card a bar is drawn in is the card its controls answer in, and every one of them asks the thing
-/// it is drawn as: a switch turns and searches again under it, the two arrows step the matches, the
-/// cross closes the bar, and the card's own face swallows a press without asking anything — nothing
-/// under the floating card was what the hand meant (see `text_find::press` and
-/// `pin_chrome::FindBar::part_at`).
+/// `press` hit-tests the same `FindBar` (`text_find::find_bar` ->
+/// `src/text/pin_chrome/find_bar.rs::FindBar::part_at`) that paint draws: `case`/`whole_word` toggle
+/// and re-search (5 -> 3 -> 5 -> 4 matches), `next`/`previous` step `current` 0 -> 1 -> 0, the cross
+/// closes the bar and `find_bar()` becomes `None`. A press in `card.query` is the card's (routes to
+/// `press_the_field`, `bar_now()` unchanged); a press left of `card.panel` returns `false` (the page's).
 #[test]
 fn a_press_on_the_card_answers_its_own_controls() {
     let _room = the_room_to_itself();
@@ -981,6 +985,9 @@ fn a_press_on_the_card_answers_its_own_controls() {
     unsafe { text_find::settle(a_pin_window()) };
     assert_eq!(bar_now().3, Some(0), "and the one on the left steps back");
 
+    // (card.query.left + 1, card.query.top + 1) lies inside `card.query`: `press` routes it to
+    // `press_the_field` (caret moves, `focused = Field`, `dragging = true`), and `bar_now()` reads
+    // neither caret nor focus, so the tuple is unchanged.
     let (x, y) = (card.query.left + 1, card.query.top + 1);
     let before = bar_now();
     assert!(
@@ -1008,8 +1015,10 @@ fn a_press_on_the_card_answers_its_own_controls() {
     );
 }
 
-/// Whether the bar is holding a repeat: the press's own step is written down before the hold is armed,
-/// so this is only ever the one after it (see `Hold`).
+/// Whether a chevron hold is armed (`FindState::hold.is_some()`). `press` -> `take_the_press` arms
+/// `Hold` BEFORE queueing the press's own `Step`, so it is true from the press until `release` or the
+/// close arms clear it; `step_the_hold` queues further repeats from `due`.
+/// XREF: `src/ui/preview_window/media_types.rs::Hold`, `src/ui/preview_window/text_find.rs::take_the_press`.
 fn repeating() -> bool {
     CURRENT_MEDIA
         .lock()
@@ -1023,8 +1032,10 @@ fn repeating() -> bool {
         .unwrap_or(false)
 }
 
-/// Forty lines with a needle on two of them, in a box tall enough to hold the card over it: the card
-/// is laid out only on a page whose corner has room for its two rows (see `find_bar_layout`).
+/// Forty lines with `needle` on lines 5 and 19 in a 420x140 box: tall enough for the card's single
+/// row plus margins and wide enough not to squeeze the query field (`find_bar_layout` returns a
+/// zeroed `FindBar` when `height - margin < padding * 2 + row`).
+/// XREF: `src/text/pin_chrome/find_bar.rs::find_bar_layout`.
 fn a_tall_page_with_two_needles(name: &str) {
     let text: String = (0..40)
         .map(|n| {
@@ -1040,19 +1051,20 @@ fn a_tall_page_with_two_needles(name: &str) {
         })
         .collect();
 
-    // Wide enough for the card's one row: a page narrower than the card leaves the field the room the
-    // switches and the count do not take, which is a field of a few pixels (see `find_bar_layout`).
+    // Wide enough for the card (FIND_BAR_WIDTH = 380 logical px): on a narrower page `find_bar_layout`
+    // shrinks the panel to the right margin and the query field keeps only the pixels the fixed-size
+    // switches/count/arrows leave.
     put_page(&text, name, 420, 140);
 }
 
-/// The middle of one of the card's boxes, in the window's own coordinates.
+/// Centre of a card box in window coordinates.
 fn middle_of(rect: RECT) -> (i32, i32) {
     ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
 }
 
-/// The two chevrons are buttons a hand holds down rather than presses once: the press is a step of its
-/// own, and the hold steps again on the tick's clock — first after a delay and then once an interval —
-/// until the button is let go of (see `text_find::press` and `text_find::step_the_hold`).
+/// A chevron is hold-to-repeat: `press` queues its own `Step` and arms `Hold` (`due = now +
+/// HOLD_DELAY_MS`); `step_the_hold(now)` then queues a `Step` every `HOLD_REPEAT_MS` once due, until
+/// `release` (`HOLD_DELAY_MS` 350 ms, `HOLD_REPEAT_MS` 90 ms; `src/ui/preview_window/text_find.rs`).
 #[test]
 fn a_held_chevron_steps_once_at_the_press_and_then_on_the_ticks_clock() {
     let _room = the_room_to_itself();
@@ -1076,11 +1088,12 @@ fn a_held_chevron_steps_once_at_the_press_and_then_on_the_ticks_clock() {
     assert!(text_find::press(x, y), "a press on the arrow is the card's");
     assert!(repeating(), "and a chevron pressed arms the hold behind it");
 
-    // The press is a step of its own: the tick that settles it is the only thing that has to run.
+    // The press's own `Step(1)` is already queued; the first `settle` applies it while
+    // `step_the_hold` sees `due > now`.
     unsafe { text_find::settle(a_pin_window()) };
     assert_eq!(bar_now().3, Some(1), "the press itself steps once");
 
-    // Nothing more before the delay is up: a hand that lets go inside it has stepped once.
+    // Before `due` (+350 ms) `step_the_hold` queues nothing: letting go inside the delay leaves the one step.
     text_find::step_the_hold(pressed + Duration::from_millis(text_find::HOLD_DELAY_MS - 1));
     unsafe { text_find::settle(a_pin_window()) };
     assert_eq!(
@@ -1089,7 +1102,7 @@ fn a_held_chevron_steps_once_at_the_press_and_then_on_the_ticks_clock() {
         "and the hold steps nothing before its delay"
     );
 
-    // Then one step per interval.
+    // At +370 ms `due` has passed (step to 0); +390 ms is before the next `due` (+440 ms), so no step.
     text_find::step_the_hold(pressed + Duration::from_millis(text_find::HOLD_DELAY_MS + 20));
     unsafe { text_find::settle(a_pin_window()) };
     assert_eq!(
@@ -1117,8 +1130,9 @@ fn a_held_chevron_steps_once_at_the_press_and_then_on_the_ticks_clock() {
     );
 }
 
-/// A release stops the hold where it got to, and so does the key that puts the bar away: a chevron is
-/// stepping only while it is held (see `text_find::release` and `text_find::step_the_hold`).
+/// `release` clears `pressed`/`dragging`/`hold`, so a later `step_the_hold` queues nothing. `Esc` on a
+/// non-empty query clears the query only (hold stays armed); the second `Esc` (empty query) closes the
+/// bar and clears `hold` (`text_find::release`, `text_find::step_the_hold`).
 #[test]
 fn a_release_or_an_escape_stops_a_held_chevron() {
     let _room = the_room_to_itself();
@@ -1148,15 +1162,15 @@ fn a_release_or_an_escape_stops_a_held_chevron() {
         "a chevron that is no longer held steps no further"
     );
 
-    // The two arrows are a held button's; the key that puts the bar away is not.
+    // Only the chevrons arm a hold; Escape is a key on the bar, not a held button.
     assert!(text_find::press(x, y));
     assert!(repeating(), "a press arms the hold again");
     assert_eq!(
         text_find::key_edit(VK_ESCAPE.0 as i32),
         Some(FindEdit::ClearOrClose)
     );
-    // The first `Esc` empties the query the bar is holding, and the second puts the bar away (see
-    // `FindEdit::ClearOrClose`).
+    // First `Esc` empties the query (bar stays open, hold stays armed); the second closes the bar and
+    // drops `hold` (`FindEdit::ClearOrClose`).
     text_find::note(FindEdit::ClearOrClose);
     unsafe { text_find::settle(a_pin_window()) };
     assert!(bar_now().0, "Escape on a query with text leaves the bar up");
@@ -1172,8 +1186,9 @@ fn a_release_or_an_escape_stops_a_held_chevron() {
     assert!(!repeating(), "the hold goes with the bar");
 }
 
-/// The switches and the cross are one-shot: a press on `Aa` turns it and a press on the cross puts the
-/// bar away, and neither keeps stepping the matches while it is held (see `text_find::press`).
+/// One-shot controls: `press` on `case`/`whole_word` queues the toggle + re-search, on `close` queues
+/// `Close`; `take_the_press` arms `Hold` only for `Previous`/`Next`, so a held switch or cross never
+/// steps `current`.
 #[test]
 fn the_switches_and_the_cross_are_one_shot_and_arm_no_hold() {
     let _room = the_room_to_itself();
@@ -1213,9 +1228,12 @@ fn the_switches_and_the_cross_are_one_shot_and_arm_no_hold() {
     assert!(!bar_now().0, "the cross puts the bar away");
 }
 
-/// A box change keeps the bar: the page is the same document laid out again, so its query is still
-/// searched for, its places are still the document's places, and the card is still over it — only the
-/// page under the card is wrapped at another width (see `relayout_text_for_the_box` and `FindState`).
+/// Box change keeps the bar: `relayout_text_for_the_box` re-renders with `state.find.highlights()`
+/// (document places), replaces `media.frames[0]` and updates only `screen_height`/`width`/`height`/
+/// `first_line`/`visible_lines`/`scrollable_lines`/`scrollbar`/`lines`; `FindState` (open, query,
+/// switches, matches, current) is untouched.
+/// XREF: `src/ui/preview_window/pointer.rs::relayout_text_for_the_box`,
+/// `src/ui/preview_window/media_types.rs::FindState`.
 #[test]
 fn a_box_change_keeps_the_bar_and_the_places_it_found() {
     let _room = the_room_to_itself();
@@ -1258,9 +1276,9 @@ fn a_box_change_keeps_the_bar_and_the_places_it_found() {
     );
 }
 
-/// `Esc` is the field's clearing key first and the bar's closing key second: a query with text is
-/// emptied and the bar left standing over a page with no highlights on it, and the same key on an
-/// empty query is the bar going away (see `FindEdit::ClearOrClose` and `text_find::settle`).
+/// `Esc` (`FindEdit::ClearOrClose`) clears first, closes second: a non-empty query is committed to
+/// history and cleared (bar stays open, matches 0, current `None`); an empty query closes the bar
+/// (`take_settled` clears `matches`/`current`/`open`).
 #[test]
 fn escape_empties_the_query_before_it_closes_the_bar() {
     let _room = the_room_to_itself();
@@ -1298,9 +1316,11 @@ fn escape_empties_the_query_before_it_closes_the_bar() {
     );
 }
 
-/// `Ctrl`+`F` over a bar that is already up selects the whole query instead of appending to it: the
-/// next character typed replaces what is there, which is the find field a reader has used before
-/// (see `text_find::open_text_find` and `Field::select_all`).
+/// `Ctrl`+`F` on an already-open bar with no page selection: `open_text_find` takes the `else`
+/// `Field::select_all` arm (focus is `Field`, so `the_pages_selection()` is `None`) and queues no
+/// `SearchAgain`; the next `Typed` replaces the selected query (`needle` -> `x`).
+/// XREF: `src/ui/preview_window/text_find.rs::open_text_find`,
+/// `src/ui/preview_window/text_find_field.rs::Field::select_all`.
 #[test]
 fn a_ctrl_f_over_an_open_bar_selects_the_query_rather_than_appending_to_it() {
     let _room = the_room_to_itself();
@@ -1340,10 +1360,11 @@ fn a_ctrl_f_over_an_open_bar_selects_the_query_rather_than_appending_to_it() {
     assert_eq!(bar_now().1, "x", "so the next character replaces it");
 }
 
-/// `Ctrl`+`F` over a page with something selected seeds the query with it, the way an editor's own
-/// find box does: a word double pressed in the page, or a run dragged over, is what the reader is
-/// asking to find, and it comes in place of the query the bar was left holding (see
-/// `text_find::open_text_find` and `text_find_field::Field::seed`).
+/// `Ctrl`+`F` over a closed bar with a page selection seeds the query with the selection's first
+/// line, replacing the query the bar was left holding (`nothing` -> `needle`), and queues
+/// `SearchAgain`; `Field::seed` selects the seeded text (`caret = len`, `anchor = 0`).
+/// XREF: `src/ui/preview_window/text_find.rs::open_text_find`,
+/// `src/ui/preview_window/text_find_field.rs::Field::seed`.
 #[test]
 fn a_ctrl_f_over_a_page_with_a_selection_seeds_the_query_with_it() {
     let _room = the_room_to_itself();
@@ -1351,15 +1372,15 @@ fn a_ctrl_f_over_a_page_with_a_selection_seeds_the_query_with_it() {
     stand_pin(Some(PinnedPreview::for_test()));
     a_page_with_two_needles("a-bar-seeded.txt");
 
-    // A bar left holding another query and closed with it still in it, so that what is seeded is told
-    // apart from what the bar already had (see `FindState`).
+    // Bar opened, queried with `nothing`, then closed: `Close` keeps the query, so a seed landing as
+    // `needle` is distinguishable from the kept query.
     text_find::open_text_find();
     type_into_the_bar("nothing");
     text_find::note(FindEdit::Close);
     unsafe { text_find::settle(a_pin_window()) };
     assert!(!bar_now().0, "the bar is away");
 
-    // The needle the page holds on its sixth line, selected the way a double press selects a word.
+    // Select `needle` on line 5 (bytes 7..13, the word a double press would take) by hand.
     let (at, line) = (5, "line 5 needle here");
     let start = line.find("needle").expect("the line holds a needle");
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
@@ -1389,10 +1410,11 @@ fn a_ctrl_f_over_a_page_with_a_selection_seeds_the_query_with_it() {
     );
 }
 
-/// A second `Ctrl`+`F` over a bar that is already up takes the word the reader has picked out of the
-/// page since, and searches that instead: the shortcut is the box an editor answers this way, and a
-/// reader who selects another word and reaches for the key is asking for that word rather than for the
-/// query the bar is showing (see `text_find::open_text_find` and `the_pages_selection`).
+/// A `Ctrl`+`F` on an open bar whose focus is `FindFocus::Page` seeds the new page selection and
+/// re-searches: `the_pages_selection()` returns text only when the page has focus (or the bar is
+/// closed), so `beta` replaces `alpha`, focus returns to `Field`, and `SearchAgain` finds 2 matches.
+/// XREF: `src/ui/preview_window/text_find.rs::open_text_find`,
+/// `src/ui/preview_window/text_find.rs::the_pages_selection`.
 #[test]
 fn a_second_ctrl_f_takes_the_word_picked_out_of_the_page_since() {
     let _room = the_room_to_itself();
@@ -1405,14 +1427,15 @@ fn a_second_ctrl_f_takes_the_word_picked_out_of_the_page_since() {
         80,
     );
 
-    // A bar already up, holding a query of its own and found in the page.
+    // Bar up with `alpha` typed and found once (1 match).
     text_find::open_text_find();
     type_into_the_bar("alpha");
     assert_eq!(bar_now().1, "alpha", "the bar holds the typed query");
     assert_eq!(bar_now().2, 1, "which is found once");
 
-    // And the reader picking `beta` out of the page: a press in the page is the page focused, and the
-    // word under the hand is selected, which is what a double press takes (see `begin_text_selection`).
+    // Page focused (`FindFocus::Page`) and `beta` selected on line 1 by hand: a page press sets `Page`
+    // and a double press takes the word under it
+    // (`src/ui/preview_window/text_selection.rs::begin_text_selection`).
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(state) = media.as_mut().and_then(|media| media.text_state.as_mut()) {
             state.selection = Some(text_preview::Selection {
@@ -1446,9 +1469,10 @@ fn a_second_ctrl_f_takes_the_word_picked_out_of_the_page_since() {
     );
 }
 
-/// The keys that step the matches keep stepping them with the field under the caret: `↓`, `Enter`
-/// and `F3` go on and `↑` comes back, and none of them moves the caret or the query (see
-/// `text_find::key_edit`).
+/// `Enter` and `F3` step the matches forward and wrap (2 matches: `current` 0 -> 1 -> 0 -> 1), with
+/// the query field focused and the query untouched; `Step` does not move the caret. (`↑`/`↓` are
+/// query history, not steps: `key_edit_with` maps them to `FindEdit::History`.)
+/// XREF: `src/ui/preview_window/text_find.rs::key_edit`.
 #[test]
 fn the_result_keys_still_step_with_the_field_in_hand() {
     let _room = the_room_to_itself();
@@ -1484,9 +1508,11 @@ fn the_result_keys_still_step_with_the_field_in_hand() {
     assert_eq!(query, "needle", "and the query is untouched");
 }
 
-/// `↑` and `↓` step the field back and forward through the queries this run has searched — the widget
-/// an editor's find box is — and `↓` at the newest entry comes back to the query the reader was
-/// typing, which the first step back kept (see `text_find::step_the_history` and `remember_the_query`).
+/// `↑`/`↓` walk the run-global `SEARCHED` history newest-first (`step_the_history`: `↑` older, `↓`
+/// newer); the first `↑` saves the typed query in `history_draft`, `↓` past the newest entry restores
+/// it (`seed` + `select_all`), `↑` at the oldest stays, and a typed edit clears the step (`take_settled`).
+/// XREF: `src/ui/preview_window/text_find.rs::step_the_history`,
+/// `src/ui/preview_window/text_find.rs::remember_the_query`.
 #[test]
 fn the_arrows_step_through_the_queries_the_run_has_searched() {
     let _room = the_room_to_itself();
@@ -1500,8 +1526,9 @@ fn the_arrows_step_through_the_queries_the_run_has_searched() {
         unsafe { text_find::settle(a_pin_window()) };
     };
 
-    // Two queries the reader has asked and finished with: `Enter` commits the first, and the cross puts
-    // the bar away with the second — the two moments a query is written down (see `remember_the_query`).
+    // Two queries committed to `SEARCHED` newest-first: `Step(1)` commits `needle`, `ClearOrClose`
+    // commits it again (dedup) and clears the field, then typing `line` and `Close` (cross) commits
+    // `line` -> ["line", "needle"]. `remember_the_query` runs on `Step`, non-empty `ClearOrClose`, `Close`.
     text_find::open_text_find();
     type_into_the_bar("needle");
     key(FindEdit::Step(1));
@@ -1510,8 +1537,8 @@ fn the_arrows_step_through_the_queries_the_run_has_searched() {
     type_into_the_bar("line");
     key(FindEdit::Close);
 
-    // The bar comes back at the query it was left with, and a query typed over it is the draft the
-    // first step back keeps.
+    // Reopen returns at the kept query (`line`, selected); typing `owls` over it makes `owls` the draft
+    // the first `↑` saves.
     text_find::open_text_find();
     type_into_the_bar("owls");
     assert_eq!(bar_now().1, "owls", "the query is the reader's own");
@@ -1534,12 +1561,12 @@ fn the_arrows_step_through_the_queries_the_run_has_searched() {
     stepped("line", "the newest query of the run");
     stepped("needle", "and the one before it");
 
-    // The oldest entry is the end of the list: a step past it stays there rather than wrapping round to
-    // the query the reader was typing.
+    // `↑` past the oldest entry (`history.get(next)` is `None`) is a no-op: stays on `needle`, does not
+    // wrap to the typed draft.
     key(FindEdit::History(-1));
     assert_eq!(bar_now().1, "needle", "`↑` at the oldest entry stays on it");
 
-    // And forward again, through the same queries and back to the draft.
+    // `↓` back through the same entries; past index 0 it restores the saved draft `owls`.
     key(FindEdit::History(1));
     assert_eq!(bar_now().1, "line", "`↓` steps forward again");
     key(FindEdit::History(1));
@@ -1552,8 +1579,8 @@ fn the_arrows_step_through_the_queries_the_run_has_searched() {
     key(FindEdit::History(1));
     assert_eq!(bar_now().1, "owls", "with nothing after the query typed");
 
-    // A query the reader types over a stepped one is their own search, so the list is behind them: a
-    // step back starts again from the newest entry.
+    // A typed char over a stepped entry clears `history_at`/`history_draft` (`take_settled`); the next
+    // `↑` saves `n` as draft and starts again at the newest entry (`line`).
     key(FindEdit::History(-1));
     assert_eq!(bar_now().1, "line");
     type_into_the_bar("n");
@@ -1566,16 +1593,19 @@ fn the_arrows_step_through_the_queries_the_run_has_searched() {
     );
 }
 
-/// A press in the query places the caret, a drag from it selects, and a second press of the same
-/// place takes the word under the pointer — the page's own press menu, over the field (see
-/// `text_find::press_the_field` and `text_find::drag`).
+/// `press_the_field`/`drag` on `card.query`: a press places the caret (`dragging = true`), a drag
+/// extends to the boundary under x, a drag clamped to the current boundary changes nothing, release
+/// clears `dragging`, and a press with `click_run >= 2` inside `within_double_click` takes the word
+/// run at the press point.
+/// XREF: `src/ui/preview_window/text_find.rs::press_the_field`,
+/// `src/ui/preview_window/pin_input.rs::within_double_click`.
 #[test]
 fn a_press_in_the_field_places_the_caret_and_a_double_press_takes_its_word() {
     let _room = the_room_to_itself();
     let _pin = PinPutBack::take();
     stand_pin(Some(PinnedPreview::for_test()));
-    // A page with room for the card: a bar laid out over a corner too short for it draws nothing,
-    // and a card with nothing drawn has no field to press.
+    // 420x140 page: room for the card row (`find_bar_layout` zeroes `FindBar` when
+    // `height - margin < padding * 2 + row`, and a zeroed card answers no hits).
     a_tall_page_with_two_needles("a-bar-field-pressed.txt");
 
     text_find::open_text_find();
@@ -1616,7 +1646,8 @@ fn a_press_in_the_field_places_the_caret_and_a_double_press_takes_its_word() {
     assert_eq!(field_now(), (0, None));
     assert!(text_find::release(), "the release ends the drag");
 
-    // A drag from the beginning past the end selects the whole query, and the pointer is free again.
+    // Drag to `card.query.right + 20` selects the whole query `(0, 7)`; release clears the drag
+    // (`a_control_is_held()` false).
     assert!(text_find::press(left, y));
     assert!(
         text_find::drag(card.query.right + 20),
@@ -1626,8 +1657,8 @@ fn a_press_in_the_field_places_the_caret_and_a_double_press_takes_its_word() {
     assert!(text_find::release());
     assert!(!text_find::a_control_is_held());
 
-    // Two presses of the same place are one double press by the time and box Windows counts them
-    // in, and the second takes the word the caret landed in.
+    // Presses at the same point land inside `within_double_click`'s time/box rule, so `click_run` is >= 2
+    // and `press_the_field` selects `word_at` — the run `one` (0..3) — not a caret.
     assert!(text_find::press(left, y));
     assert!(text_find::press(left, y));
     assert_eq!(
@@ -1638,7 +1669,7 @@ fn a_press_in_the_field_places_the_caret_and_a_double_press_takes_its_word() {
     assert!(text_find::release());
 }
 
-/// Which surface the reader was last in, as the page holds it.
+/// Last-focused surface (`FindState::focused`: `FindFocus::{Field, Page}`).
 fn focus_now() -> Option<FindFocus> {
     CURRENT_MEDIA.lock().ok().and_then(|media| {
         media
@@ -1648,7 +1679,7 @@ fn focus_now() -> Option<FindFocus> {
     })
 }
 
-/// Whether the page under the bar has something selected in it.
+/// Whether `TextPreviewState::selection` is present and non-empty (`Selection::is_empty` false).
 fn the_page_has_a_selection() -> bool {
     CURRENT_MEDIA
         .lock()
@@ -1663,17 +1694,18 @@ fn the_page_has_a_selection() -> bool {
         .unwrap_or(false)
 }
 
-/// What a `Ctrl`+`C` would copy now: the text it would put on the clipboard, or that it is the page's
-/// own copy. The machine's clipboard is not written — the decision is what is being read (see
-/// `text_find::the_copy_a_batch_decided_for_a_test`).
+/// `Ctrl`+`C` decision without touching the clipboard: notes `FindEdit::Copy` and reads `take_settled`'s
+/// `(settled.copy, settled.copy_page)` through
+/// `src/ui/preview_window/text_find.rs::the_copy_a_batch_decided_for_a_test`.
+/// `(Some(text), false)` = query selection; `(None, true)` = page copy (`copy_text_preview`).
 fn a_copy_now() -> (Option<String>, bool) {
     text_find::note(FindEdit::Copy);
     text_find::the_copy_a_batch_decided_for_a_test().expect("a copy is a batch of one")
 }
 
-/// A page with a selection of its own and a bar with a query selected in it, so that a `Ctrl`+`C`
-/// has two selections to choose between. The page is selected first, which is the order a reader
-/// selecting a word to search for takes.
+/// Page with a whole-page selection (sentinel `(0,0)..(MAX,MAX)`) and a bar holding `needle` fully
+/// selected: `Ctrl`+`C` has two selections to choose between. The page is selected first so
+/// `open_text_find` seeds from it; `ClearOrClose` then empties the field before `needle` is typed.
 fn a_page_and_a_query_both_selected(name: &str) {
     a_page_with_two_needles(name);
 
@@ -1685,9 +1717,8 @@ fn a_page_and_a_query_both_selected(name: &str) {
     );
 
     text_find::open_text_find();
-    // The bar comes up holding the page's own selection, which is what a `Ctrl`+`F` over a page with
-    // something selected seeds it with: it is emptied here so that the query this test is about is the
-    // one typed into it (see `text_find::open_text_find`).
+    // Open seeded the query with the page selection's first line; `ClearOrClose` empties it (bar stays
+    // open, focus `Field`) so the typed `needle` is the query under test.
     text_find::note(FindEdit::ClearOrClose);
     unsafe { text_find::settle(a_pin_window()) };
     type_into_the_bar("needle");
@@ -1700,12 +1731,11 @@ fn a_page_and_a_query_both_selected(name: &str) {
     );
 }
 
-/// A `Ctrl`+`C` under a find bar copies from the surface the reader was last in.
-///
-/// A bar being up is not a claim on the clipboard: it is a claim only while the reader is in it. The
-/// query's selection wins while the query is where they were, and the page's wins once they have
-/// clicked into the page — and with the focused surface holding nothing, the other one's selection is
-/// copied, which is the fallback the chord has always had.
+/// `Ctrl`+`C` under an open bar copies the surface the reader was last in (`FindFocus`), not a fixed
+/// one: `Field` focused with a query selection copies the query (`(Some("needle"), false)`); a page
+/// press/drag sets `Page` and the page's selection wins (`(None, true)`); with the focused surface
+/// holding no selection, `copy_target` falls back to the other surface's selection.
+/// `open_text_find`/`press_the_field` set `Field`; `begin_text_selection`/`extend_text_selection` set `Page`.
 #[test]
 fn a_copy_under_the_bar_is_the_surface_the_reader_was_last_in() {
     let _room = the_room_to_itself();
@@ -1713,16 +1743,16 @@ fn a_copy_under_the_bar_is_the_surface_the_reader_was_last_in() {
     stand_pin(Some(PinnedPreview::for_test()));
     a_page_and_a_query_both_selected("a-bar-copy-field.txt");
 
-    // The reader typed a query, selected part of it, and has not left the bar: the query is what
-    // they are copying, though the page under it still holds a selection of its own.
+    // Focus is `Field` with `needle` fully selected: the query wins even though the page still holds a
+    // selection (`(Some("needle"), false)`).
     assert_eq!(
         a_copy_now(),
         (Some("needle".to_string()), false),
         "the query's selection is copied while the query is what the reader was last in"
     );
 
-    // And a reader who typed a query, selected part of it, and then clicked into the page to pick a
-    // match by hand — the page is where they were last, and its selection is the one they mean.
+    // A press + drag in the page sets `FindFocus::Page` and makes a page selection: the page wins now
+    // (`(None, true)`) though the query still holds a selection.
     assert!(begin_text_selection(20, 10));
     assert!(
         extend_text_selection(120, 20).is_some(),
@@ -1744,12 +1774,10 @@ fn a_copy_under_the_bar_is_the_surface_the_reader_was_last_in() {
          query still holds a selection"
     );
 
-    // And a query the reader is in with nothing selected copies the page: the fallback this has
-    // always had, so a selection made in the page is never a copy they asked for and did not get.
-    // `Ctrl`+`F` over the page takes the selection the drag just made into the query, and a second
-    // one — pressed with the query focused, where the page's selection is not what is being asked for
-    // — focuses the query and selects the whole of it; an arrow then collapses that selection to a
-    // caret, which is a query the reader is in with nothing selected in it (see `open_text_find`).
+    // `Field` focused with no query selection falls back to the page (`copy_target` -> `CopyTarget::Page`):
+    // the first `open_text_find` seeds from the drag selection (focus was `Page`); the second (focus now
+    // `Field`) only `select_all`s the query; `Move(CharacterRight, false)` collapses the selection to a
+    // caret, leaving `Field` focused with nothing selected while the query text stays `seeded`.
     text_find::open_text_find();
     assert_eq!(focus_now(), Some(FindFocus::Field));
     let seeded = bar_now().1;
@@ -1767,8 +1795,10 @@ fn a_copy_under_the_bar_is_the_surface_the_reader_was_last_in() {
     );
 }
 
-/// A `Ctrl`+`C` with a query typed but no selection in it is the page's, which is the fallback the
-/// chord has always had: a bar being up is not a claim on the clipboard (see `copy_target`).
+/// `Field` focused with an empty `selected_text()` copies the page: `copy_target` returns
+/// `CopyTarget::Page` (`settled.copy_page = true`) for both an empty query (after `ClearOrClose`) and
+/// a typed caret query (a caret is not a selection).
+/// XREF: `src/ui/preview_window/text_find.rs::copy_target`.
 #[test]
 fn a_copy_with_nothing_selected_in_the_query_is_the_page_s() {
     let _room = the_room_to_itself();
@@ -1776,8 +1806,8 @@ fn a_copy_with_nothing_selected_in_the_query_is_the_page_s() {
     stand_pin(Some(PinnedPreview::for_test()));
     a_page_with_two_needles("a-bar-copy-page-only.txt");
 
-    // A selection in the page, and the bar opened over it: the page's selection is what the query is
-    // seeded with, and `Esc` empties it again — a query with nothing in it, which is what this is about.
+    // Page selected (`select_all_text_preview`), bar opened over it (seeds from the page selection, focus
+    // `Field`), `Esc` clears the query; the page selection stays.
     begin_text_selection(20, 10);
     unsafe { select_all_text_preview(a_pin_window()) };
     text_find::open_text_find();
@@ -1792,7 +1822,7 @@ fn a_copy_with_nothing_selected_in_the_query_is_the_page_s() {
         "an empty query has nothing to copy, so the page's selection is the chord's"
     );
 
-    // And a query typed but not selected is the same answer: a caret is not a selection.
+    // Typed `needle` leaves a caret and no selection: `selected_text()` is empty -> still `(None, true)`.
     type_into_the_bar("needle");
     assert_eq!(
         a_copy_now(),
@@ -1801,10 +1831,11 @@ fn a_copy_with_nothing_selected_in_the_query_is_the_page_s() {
     );
 }
 
-/// The card is placed on the page the reader has. A page longer than its frame draws its scrollbar in
-/// its own right margin, so a card laid out against the frame's edge would be painted over the one sign
-/// of how much document is left; the bar is laid out clear of it instead (see `find_bar_over` and
-/// `pin_chrome::find_bar_layout`).
+/// The card is laid out clear of the page scrollbar: `find_bar_over` passes `state.scrollbar.is_some()`,
+/// so `find_bar_layout`'s `scrollbar_room` takes the scrollbar column (`padding + bar + gap`) out of
+/// the right edge, putting `panel.right` left of `scrollbar.track.0` and inside `state.width`.
+/// XREF: `src/ui/preview_window/text_find.rs::find_bar_over`,
+/// `src/text/pin_chrome/find_bar.rs::find_bar_layout`.
 #[test]
 fn the_card_is_laid_out_clear_of_the_pages_scrollbar() {
     let _room = the_room_to_itself();

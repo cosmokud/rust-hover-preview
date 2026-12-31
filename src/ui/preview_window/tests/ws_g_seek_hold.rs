@@ -1,15 +1,23 @@
 use super::*;
 
-// WS-G: what a hand on the seekbar does to the film it is aimed at.
+// WS-G: seekbar press/drag/release semantics over a pinned film.
 //
-// The press tells the player nothing on either route, and the film plays on under the hand. mpv is
-// taken to the second over its pipe at the release and keeps the player it has; FFmpeg's player —
-// which cannot be told anything — is begun again there, and **nothing is taken off the screen for
-// it**: the registration the outgoing player's window is drawn through is the picture until the
-// replacement's source has taken it over, and only then is the outgoing player ended (see
-// `pin_playback::relaunch_pinned_player` and `pin_film_thumbnail::hand_the_picture_over`).
+// CONTRACT: press and drag on the track tell the player nothing and the film plays on; only the
+// release seeks. mpv: a successful in-place `mpv_ipc::seek_absolute` (same pid, no relaunch).
+// FFmpeg (ffplay): no command channel, so one relaunch at the aimed second (`RestartReason::Seek`).
+//
+// INVARIANT: the band never goes empty on a seek: `FreezeRoad::Dc` may cover it with a captured
+// still and end the outgoing player at once; otherwise the outgoing picture stays and the player is
+// parked (`video_retire::retire_replaced_player`) until the replacement stands. With no film host
+// (these tests) the DC capture is rejected, so the parked road is observed: trace
+// `player restarted for seek from <old> to <new>`, never `player ended while standing`.
+//
+// XREF: `src/ui/preview_window/pin_playback.rs::{seek_pinned_playback, relaunch_pinned_player}`,
+// `src/ui/preview_window/pin_film_thumbnail.rs::{stand_the_outgoing_picture_from_its_dc, hand_the_picture_over}`.
 
-/// A video behind the pin, as the press road reads the kind off the slot.
+/// Stands a `MediaType::Video` `MediaData` (320x240) in `CURRENT_MEDIA` — what
+/// `current_media_type()` reads to route `seek_pinned_playback` — and returns the previous slot
+/// for the caller to restore.
 fn stand_video_media() -> Option<MediaData> {
     let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let mut video = create_loading_media(320, 240);
@@ -20,9 +28,9 @@ fn stand_video_media() -> Option<MediaData> {
     previous
 }
 
-/// A pin on a film with a live bar: the shape the transport bar's own press is asked
-/// about, with the strip standing in bands rather than over the picture so that the bar
-/// has rows of its own to be pressed in.
+/// Banded video pin at `content` for `film` (`overlay = false`, `hides_chrome = false`: caption and
+/// transport strip have rows of their own, not over the picture): live transport bar, duration
+/// 200 s, playing from 0.0 not held, volume level 40.
 fn a_banded_video_pin(film: &Path, content: ScreenRegion) -> PinnedPreview {
     let mut pin = overlay_pin(content, PinChrome::always());
     pin.path = film.to_path_buf();
@@ -38,19 +46,20 @@ fn a_banded_video_pin(film: &Path, content: ScreenRegion) -> PinnedPreview {
     pin
 }
 
-/// The second a scrub is aiming at, read out of the pin.
+/// Current scrub aim in seconds (`PinTransport::seeking`), or `None` when no aim is armed.
 fn the_seek_aim() -> Option<f64> {
     pin_state().and_then(|pinned| pinned.pin().and_then(|pin| pin.transport.seeking))
 }
 
-/// The line mpv is taken to a second with, as this app writes it (see `mpv_ipc::seek_absolute`).
+/// Exact JSON IPC line `mpv_ipc::seek_absolute(seconds)` writes: 3-decimal absolute seek + newline.
 fn the_seek_line(seconds: f64) -> String {
     format!(r#"{{"command":["seek",{seconds:.3},"absolute"],"async":true}}"#) + "\n"
 }
 
-/// **The press on the bar tells the player nothing on either route**, and the film plays on under
-/// the hand: no key, no restart, and the aim moves with the pointer. The second is only known at
-/// the release, and nothing about the film may change before then.
+/// A press and drag on the transport track tell the player nothing on either engine route: no
+/// ffplay pause post (`pause_posts() == 0`), no relaunch (`restart_count() == 0`), no host hide ask,
+/// and the aim (`the_seek_aim`) moves with the drag. The second is only known at the release, so
+/// nothing about the film may change before then.
 #[test]
 fn a_seek_press_and_scrub_tell_the_player_nothing_on_either_route() {
     let _room = the_room_to_itself();
@@ -109,7 +118,7 @@ fn a_seek_press_and_scrub_tell_the_player_nothing_on_either_route() {
             "and the picture is never taken off the screen for a press ({what})"
         );
 
-        // The release is the release's own; this test is about the press and the scrub.
+        // Release belongs to its own test; call it only to clear the aim before the next engine pass.
         let _ = unsafe { pinned_transport_release(HWND(0x1000 as *mut _), x, y, &window) };
         mpv_ipc::forget_pipe(101);
         mpv_ipc::clear_noted();
@@ -126,10 +135,12 @@ fn a_seek_press_and_scrub_tell_the_player_nothing_on_either_route() {
     }
 }
 
-/// **A release on FFmpeg's route is one player begun again at the aimed second, and it says why**:
-/// `player restarted for seek`. mpv is asked down its pipe and begins nothing. On both routes the
-/// film is on screen throughout: no host is hidden, nothing is painted flat over the band, and the
-/// player that was drawing it is still the one the bar reads from until its replacement stands.
+/// A seek release on FFmpeg's route is one relaunch at the aimed second (`restart_count() == 1`,
+/// reason `Seek`, trace `player restarted for seek`) and spends the aim (`the_seek_aim() == None`).
+/// mpv's route writes exactly one `seek_absolute` line down its pipe and relaunches nothing
+/// (`restart_count() == 0`). On both routes `host_hides_asked()` is unchanged; the FFmpeg pass
+/// also checks that the pin window records no `PinWindowCall::Repaint` and that no
+/// `film host hidden while a pin lives` trace appears.
 #[test]
 fn a_seek_release_restarts_once_and_the_film_stays_on_screen() {
     let _room = the_room_to_itself();
@@ -140,7 +151,7 @@ fn a_seek_release_restarts_once_and_the_film_stays_on_screen() {
     let content = (100, 80, 420, 320);
     let film = PathBuf::from("seek-release-restarts-once.mkv");
 
-    // FFmpeg's player: the player cannot be told a second, so a seek is a relaunch.
+    // FFmpeg player: no command channel, so a seek is a relaunch.
     stand_mpv_in(Some(false));
     stand_ffplay_in(Some(true));
     stand_video_engine_in(Some((VideoEngine::Ffmpeg, true)));
@@ -187,7 +198,7 @@ fn a_seek_release_restarts_once_and_the_film_stays_on_screen() {
         "and a run says nothing was taken off the screen: {lines:?}"
     );
 
-    // mpv: the same hand, and the player is taken to the second over its pipe. Nothing is begun.
+    // mpv: same hand, player seeks in place over its pipe; nothing relaunched.
     mpv_ipc::forget_pipe(101);
     mpv_ipc::clear_noted();
     clear_restart_count();
@@ -230,14 +241,14 @@ fn a_seek_release_restarts_once_and_the_film_stays_on_screen() {
     }
 }
 
-/// **A seek's release ends nothing on the spot.** FFmpeg's player is the one picture the pin has
-/// until the player that replaces it has drawn its own, so the player under the hand is retired by
-/// the loop once that picture stands rather than killed at the release — the kill is the band the
-/// host's black shows through for the length of a decode (see `retire_replaced_player`).
+/// A seek release does not kill the outgoing FFmpeg player on the spot: with no film host the DC
+/// cover is rejected, so `relaunch_pinned_player` parks pid 101 via
+/// `video_retire::retire_replaced_player` and the loop ends it once the replacement stands.
 ///
-/// The line read here is the relaunch's own `from`, which is the pid of the player that was on
-/// screen: a release that ended it first leaves `VIDEO_PID` cleared before the relaunch reads it,
-/// and the line says `from 0` with no player for the retirement to hold.
+/// The relaunch trace `player restarted for seek from 101 to <new>` proves `VIDEO_PID` still named
+/// the on-screen player when the relaunch read it: a release that ended it first would have
+/// cleared `VIDEO_PID` and traced `from 0`, leaving nothing for the retirement to hold. No
+/// `player ended while standing` trace appears.
 #[test]
 fn a_seek_release_ends_no_player_before_its_replacement_can_draw() {
     let _room = the_room_to_itself();

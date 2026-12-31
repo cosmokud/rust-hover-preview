@@ -3,13 +3,18 @@ use super::*;
 // WS-H: kill a superseded relaunch before it can publish, and show only the current generation.
 //
 // A release-then-instant-regrab strands the first gesture's relaunch: it lands and is shown at a
-// stale box although a newer gesture superseded it. Every relaunch is tagged with a generation, a
-// newer one bumps it, the in-flight player is killed before it can publish, and the show places a
-// replacement only while its generation is current. **What is superseded is only ever the player
-// no picture is drawn from** — the player standing on screen is left to the retirement that ends it
-// once its replacement has taken the picture over (see `relaunch_pinned_player`).
+// stale box although a newer gesture superseded it. Each relaunch bumps `PIN_PLAYER_GENERATION`,
+// reaps the superseded in-flight player BEFORE spawning (`reap_superseded_relaunch`), tags the new
+// `PIN_PENDING_RELAUNCH` (`note_pinned_relaunch`), and places/shows only while its generation is
+// current (`pending_relaunch_is_current`, `show_current_replacement`, `revalidate_shown_replacement`).
+// GOTCHA: only the player no picture is drawn from is superseded: `reap_superseded_relaunch` leaves
+// a standing source (`pin_film_thumbnail::the_source_is_standing`) alive and only forgets its record;
+// that player is retired by `src/ui/preview_window/video_retire.rs::retire_replaced_player` once the
+// replacement takes over.
+// XREF: `src/ui/preview_window/pin_playback.rs::relaunch_pinned_player`.
 
-/// A pin on a film, standing at `content`: the window every one of these roads acts on.
+/// Film pin standing at `content` (`overlay_pin`, path `ws-h-supersede.mkv`, `PinChrome::always()`),
+/// pending relaunch cleared; returns an unused `RecordedPinWindow` recorder bound as `_window`.
 fn a_film_pin(content: ScreenRegion) -> RecordedPinWindow {
     let mut pin = overlay_pin(content, PinChrome::always());
     pin.path = PathBuf::from("ws-h-supersede.mkv");
@@ -18,22 +23,26 @@ fn a_film_pin(content: ScreenRegion) -> RecordedPinWindow {
     RecordedPinWindow::new(0x1000)
 }
 
-/// The state effects of a relaunch, without starting a real player: the pid the record names, the
-/// generation tag, and the transport write.
+/// State effects of a relaunch without starting a player: `VIDEO_PID = pid`, `note_pinned_relaunch(pid)`
+/// (tags `PIN_PENDING_RELAUNCH` with the current generation), and `PinTransport::begun(from, true, holding)`.
+/// UNIT: `from` in seconds (`PinTransport::started`/`paused_at`); `holding` sets `paused_at`/`pending_hold`.
 fn fake_relaunch(pid: u32, from: f64, holding: bool) {
     VIDEO_PID.store(pid, Ordering::SeqCst);
     note_pinned_relaunch(pid);
     update_pin_transport(|transport| transport.begun(from, true, holding));
 }
 
+/// Put back the pin and `VIDEO_PID` captured at test start and clear the pending record;
+/// `PIN_PLAYER_GENERATION` is monotonic and is not rewound.
 fn restore(previous_pin: Option<PinnedPreview>, previous_pid: u32) {
     clear_pending_pinned_relaunch();
     stand_pin(previous_pin);
     VIDEO_PID.store(previous_pid, Ordering::SeqCst);
 }
 
-/// The kill path reaps: a fake pid is confirmed gone, forgotten, and the record cleared; pid zero
-/// is already nothing.
+/// `kill_superseded_player` on a pid never `note_player_process`ed: `is_player_pid_alive` is false
+/// (`video_process_image_for` None), so it forgets the engine-process record and clears `VIDEO_PID`
+/// (CAS `pid -> 0`); `kill_superseded_player(0)` returns true with nothing to do.
 #[test]
 fn kill_path_reaps_and_clears() {
     let _room = the_room_to_itself();
@@ -56,10 +65,10 @@ fn kill_path_reaps_and_clears() {
     VIDEO_PID.store(previous_pid, Ordering::SeqCst);
 }
 
-/// **A relaunch superseded before it stood is dropped, and the drop is a line.** Nothing of that
-/// player ever reached the screen, so nothing of the picture goes with it: the player the host is
-/// drawing is not the one the record names, so no kill is drawn onto it (see
-/// `reap_superseded_relaunch`).
+/// A superseded in-flight relaunch is reaped and traced: `reap_superseded_relaunch` sees
+/// `the_source_is_standing(101)` false, kills pid 101, clears `VIDEO_PID`, forgets `PIN_PENDING_RELAUNCH`,
+/// and logs `relaunch superseded before it stood pid 101` via `note_pin_trace!`; a standing source
+/// would be left alive (record cleared only).
 #[test]
 fn a_superseded_relaunch_is_dropped_and_named_in_one_line() {
     let _room = the_room_to_itself();
@@ -70,8 +79,8 @@ fn a_superseded_relaunch_is_dropped_and_named_in_one_line() {
     let _window = a_film_pin(content);
     pin_trace::clear_noted();
 
-    // A replacement begun and never handed the picture: its source is not the one standing in any
-    // host, so it is the one a newer relaunch kills.
+    // A replacement begun and never handed the picture: no source/registration stands for 101, so
+    // `the_source_is_standing` is false and a newer relaunch kills it.
     fake_relaunch(101, 10.0, false);
     assert_eq!(
         pending_pinned_relaunch().map(|pending| pending.pid),
@@ -105,7 +114,9 @@ fn a_superseded_relaunch_is_dropped_and_named_in_one_line() {
     restore(previous_pin, previous_pid);
 }
 
-/// The generation only moves on a relaunch, and a relaunch tags the current one.
+/// `PIN_PLAYER_GENERATION` bumps once per relaunch; `note_pinned_relaunch(pid)` tags the pending record
+/// with `current_pinned_generation()`, so `pending_relaunch_is_current()` holds until a later bump.
+/// `note_pinned_relaunch(0)` (failed launch) clears the record.
 #[test]
 fn generations_tag_relaunches_and_move_only_on_a_relaunch() {
     let before = current_pinned_generation();
@@ -118,7 +129,8 @@ fn generations_tag_relaunches_and_move_only_on_a_relaunch() {
     );
     assert!(pending_relaunch_is_current(), "so it is showable");
 
-    // The next relaunch's own bump: a new generation, and the older record is not current.
+    // A later relaunch's own bump (the generation is monotonic and never rewound): the older record is
+    // now superseded -> `pending_relaunch_is_current()` false.
     PIN_PLAYER_GENERATION.fetch_add(1, Ordering::AcqRel);
     assert_ne!(
         current_pinned_generation(),
@@ -139,8 +151,9 @@ fn generations_tag_relaunches_and_move_only_on_a_relaunch() {
     clear_pending_pinned_relaunch();
 }
 
-/// A teardown with an in-flight relaunch reaps it — killed, pid cleared, record forgotten —
-/// rather than clearing the record from under a kill.
+/// `end_pin_beside_the_state` reaps a pending relaunch rather than clearing the record under a live
+/// kill: confirmed gone -> killed, `VIDEO_PID` cleared, `PIN_PENDING_RELAUNCH` forgotten; if still
+/// pending (unconfirmed) its pid goes to `retire_orphaned_player` and the record is cleared.
 #[test]
 fn teardown_reaps_a_confirmed_in_flight_relaunch() {
     let _room = the_room_to_itself();
@@ -172,15 +185,18 @@ fn teardown_reaps_a_confirmed_in_flight_relaunch() {
     restore(previous_pin, previous_pid);
 }
 
-/// A kill not yet taken is handed to the orphan reaper that outlives the pin, and the loop's
-/// settle retries it to confirmation. A fake pid is never alive, so the stranded half is stood by
-/// hand: what the test proves is the reaper half — nothing handed to it is ever dropped.
+/// `retire_orphaned_player(pid)`: pid 0 ignored; confirmed gone (`end_retired_player == Gone`) clears
+/// `VIDEO_PID` via `clear_video_process_state` and never parks; an unconfirmed kill is pushed (deduped)
+/// into `ORPHANED_VIDEO_KILLS`, which `settle_video_retirement` -> `settle_orphaned_video_kills` drains
+/// every tick (pinned or not). A fake pid is never alive (`video_process_image_for` None), so the parked
+/// half is stood by hand: the test proves a confirmed kill clears `VIDEO_PID` and parks nothing, and
+/// the tick settle reaps a parked pid and empties the list.
 #[test]
 fn orphan_reaper_retries_to_confirmation() {
     let _room = the_room_to_itself();
     let previous_pid = VIDEO_PID.swap(101, Ordering::SeqCst);
 
-    // A confirmed kill never reaches the list: reaped on the spot.
+    // Confirmed kill on the spot: `retire_orphaned_player` clears `VIDEO_PID` and never touches the list.
     retire_orphaned_player(101);
     assert_eq!(
         VIDEO_PID.load(Ordering::SeqCst),
@@ -192,8 +208,8 @@ fn orphan_reaper_retries_to_confirmation() {
         "so nothing stranded is handed on"
     );
 
-    // A kill still dying is owned by the list, and the loop's settle — which runs with no pin up —
-    // drains it once the death confirms.
+    // Parked by hand (the fake pid never answers alive, so `retire_orphaned_player` never parks it):
+    // `settle_video_retirement` (every tick, pinned or not) reaps 101 and `retain` drops it once Gone.
     orphaned_video_kills_push_for_test(101);
     settle_video_retirement();
     assert!(
@@ -204,9 +220,11 @@ fn orphan_reaper_retries_to_confirmation() {
     VIDEO_PID.store(previous_pid, Ordering::SeqCst);
 }
 
-/// Blocker 5: the supersede-kill is one helper so a relaunch calls it *before* spawning — a stale
-/// player must be dying before its replacement exists, never published in the start-to-kill window.
-/// The helper clears the record the spawn would otherwise stack behind.
+/// `reap_superseded_relaunch` is one helper called by `relaunch_pinned_player` BEFORE spawning the
+/// replacement (`PIN_PLAYER_GENERATION` bump -> reap -> spawn -> `note_pinned_relaunch` ->
+/// `show_current_replacement`): a stale player must be dying before its replacement exists, never
+/// published in a start-to-kill window. A confirmed kill clears `PIN_PENDING_RELAUNCH` (and
+/// `VIDEO_PID`); an unconfirmed one leaves the record pending for the next retry.
 #[test]
 fn superseded_kill_clears_the_record_for_the_next_spawn() {
     let _room = the_room_to_itself();
@@ -236,8 +254,9 @@ fn superseded_kill_clears_the_record_for_the_next_spawn() {
     restore(previous_pin, previous_pid);
 }
 
-/// Blockers 2 and 6: the show is gated on the generation — a stale one refuses the show and retries
-/// the kill rather than placing anything.
+/// `show_current_replacement(pid, content)` gates on `pending_relaunch_is_current()`: a superseded
+/// generation returns before `ensure_video_window_topmost` and retries `reap_superseded_relaunch`
+/// (kill, clear pending record and `VIDEO_PID`) instead of placing anything.
 #[test]
 fn gated_show_refuses_a_superseded_generation() {
     let _room = the_room_to_itself();
@@ -247,8 +266,9 @@ fn gated_show_refuses_a_superseded_generation() {
     let content = (100, 80, 420, 320);
     let _window = a_film_pin(content);
     fake_relaunch(101, 10.0, false);
-    // The next relaunch's bump, with its terminate still in flight: the generation moved on
-    // without reaping, which is what a slow death looks like.
+    // Bump the generation without reaping: the pending record is superseded but still pending — the
+    // state an unconfirmed (still-alive) supersede-kill leaves behind (`reap_superseded_relaunch`
+    // keeps the record until death is confirmed).
     PIN_PLAYER_GENERATION.fetch_add(1, Ordering::AcqRel);
     assert!(
         !pending_relaunch_is_current(),
@@ -271,10 +291,12 @@ fn gated_show_refuses_a_superseded_generation() {
     restore(previous_pin, previous_pid);
 }
 
-/// Blocker 2, second half: a bump landing between the gate and the show cannot abort the single
-/// placement that is both — so the show is revalidated after it, and a condemned window is hidden
-/// again rather than left published. Stood by hand: the stale generation with the pid still naming
-/// the shown player is exactly what that interleave leaves behind.
+/// `revalidate_shown_replacement(pid)` closes `show_current_replacement`'s non-atomic gate-to-show
+/// race: a generation bump landing between gate and show hides the just-shown window (only while
+/// `VIDEO_PID == pid`, via `hide_pinned_player_window`) and retries `reap_superseded_relaunch`.
+/// Stood by hand here: `fake_relaunch` leaves `VIDEO_PID == 101` and a pending record, then the
+/// generation is bumped; no window exists for 101 (`video_window_for` returns `None`, so the hide is
+/// a no-op) and the test proves the pending record is forgotten and `VIDEO_PID` cleared.
 #[test]
 fn revalidation_hides_a_player_condemned_mid_show() {
     let _room = the_room_to_itself();

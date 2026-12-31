@@ -1,19 +1,22 @@
-//! What a key press on a pinned page of text costs, and what it must not: a document read off the
-//! disk, a screenful laid out and painted again for a caret that only moved, or a queue of presses
-//! answered one turn at a time so that the page keeps moving after the hand has let go.
+//! Key presses on a pinned text page: cost and semantics. A caret move reads the held document (no
+//! disk stat), a backlog of presses drains into one caret move and at most one repaint, the focus
+//! rule (body press focuses the page; caption press unfocuses) decides whether walk keys belong to
+//! the page or the folder, and read keys keep working while unfocused.
 
 use super::*;
 
-/// A pinned page of a real file, drawn once so the document is in hand, with the media slot put back
-/// when the guard is dropped.
+/// Test page of a real text file, drawn once (`text_preview::render_scrolled`) so the document
+/// cache is warm; restores the `CURRENT_MEDIA` slot it replaced on drop.
 pub(super) struct PageOfAFile {
-    /// What the media slot held before this page, put back when the guard is dropped.
+    /// Media slot value before this page, put back on drop.
     was: Option<MediaData>,
 }
 
 impl PageOfAFile {
-    /// A page of `lines` lines in the scratchpad, drawn at 200 by 100 so a screenful is a handful of
-    /// lines and a caret reaches the edge of it quickly.
+    /// Stands a page of `lines` numbered lines at `std::env::temp_dir()/rhp-text-page-presses/<label>.txt`,
+    /// drawn at 200x100 in `MarkdownMode::Source`/`TextTheme::Light`/`full_mode` (a screenful is a
+    /// handful of lines so a caret reaches the bottom quickly); takes the previous `CURRENT_MEDIA`
+    /// slot into the guard.
     pub(super) fn put(label: &str, lines: usize) -> Self {
         let root = std::env::temp_dir().join("rhp-text-page-presses");
         std::fs::create_dir_all(&root).expect("a fixture directory");
@@ -76,17 +79,16 @@ impl PageOfAFile {
             *slot = Some(media);
         }
 
-        // The page is in the slot; its path is what the state holds, so nothing else is kept.
         let _ = &path;
         Self { was }
     }
 
-    /// The line the page's caret stands on.
+    /// Document line of `text_caret::caret_now()`, if any.
     fn caret_line(&self) -> Option<usize> {
         text_caret::caret_now().map(|place| place.0)
     }
 
-    /// The moves the page has been told since the last tick.
+    /// Queued caret moves not yet settled (`TextPreviewState::pending_caret.len()`).
     fn queued(&self) -> usize {
         CURRENT_MEDIA
             .lock()
@@ -100,7 +102,7 @@ impl PageOfAFile {
             .unwrap_or(0)
     }
 
-    /// The selection the page holds now, if any.
+    /// The page's current selection (`TextPreviewState::selection`), if any.
     fn selection(&self) -> Option<text_preview::Selection> {
         CURRENT_MEDIA.lock().ok().and_then(|media| {
             media
@@ -110,9 +112,8 @@ impl PageOfAFile {
         })
     }
 
-    /// A press inside the page's body, which is the only way the caret's keys become the page's: the
-    /// caret lands where the press did and the page takes the reader's focus (see
-    /// `begin_text_selection` and `text_caret::page_has_focus`).
+    /// Body press — the only way caret keys become the page's: `text_selection::begin_text_selection`
+    /// sets `focused = true` and puts the caret at the press point.
     fn press_page(&self, x: i32, y: i32) {
         assert!(
             begin_text_selection(x, y),
@@ -120,8 +121,8 @@ impl PageOfAFile {
         );
     }
 
-    /// The point at the left edge of a place's own character, in the frame's coordinates: a press
-    /// there lands on that place and no other (see `text_preview::caret_rect` and `position_in`).
+    /// Frame point one pixel inside `place`'s character cell at its vertical middle:
+    /// `text_preview::position_in` resolves it back to `place` (`text_preview::caret_rect`).
     fn point_at(&self, place: (usize, usize)) -> (i32, i32) {
         let rect = CURRENT_MEDIA
             .lock()
@@ -139,7 +140,7 @@ impl PageOfAFile {
         (rect.left + 1, (rect.top + rect.bottom) / 2)
     }
 
-    /// The step the loop was asked for, taken off the planner's slot so the next ask is its own.
+    /// `PinJob::Walk::step` taken from `PIN_JOBS.0`, so the next ask sees an empty slot.
     fn walked_step(&self) -> Option<i32> {
         self.take_the_job().and_then(|job| match job {
             PinJob::Walk { step, .. } => Some(step),
@@ -147,8 +148,8 @@ impl PageOfAFile {
         })
     }
 
-    /// The end the loop asked the walk for, where the press was a jump: `false` for the beginning of
-    /// the playlist and `true` for its end, taken off the planner's slot so the next ask is its own.
+    /// `PinJob::Walk::to_the_end` taken from `PIN_JOBS.0`: `Some(false)` = playlist start,
+    /// `Some(true)` = playlist end, `None` for a step ask.
     fn walked_jump(&self) -> Option<bool> {
         self.take_the_job().and_then(|job| match job {
             PinJob::Walk { to_the_end, .. } => to_the_end,
@@ -156,7 +157,7 @@ impl PageOfAFile {
         })
     }
 
-    /// The job the loop left for the planner, taken off its slot.
+    /// Takes the pending planner job from `PIN_JOBS.0` (`PinJob`).
     fn take_the_job(&self) -> Option<PinJob> {
         PIN_JOBS
             .0
@@ -165,7 +166,7 @@ impl PageOfAFile {
             .and_then(|mut pending| pending.take())
     }
 
-    /// The line the frame starts at.
+    /// First document line the frame shows (`TextPreviewState::first_line`).
     fn first_line(&self) -> Option<usize> {
         CURRENT_MEDIA.lock().ok().and_then(|media| {
             media
@@ -175,13 +176,14 @@ impl PageOfAFile {
         })
     }
 
-    /// A press of `down` left for the loop, the way the pin's own window leaves one.
+    /// Queues `PinCommand::CaretDown` the way the pin window does (`ask_pin`).
     fn queue_down(&self) {
         ask_pin(PinCommand::CaretDown);
     }
 
-    /// Answer every press left since the last answer, the way the tick does, and answer what the
-    /// loop was asked for: the wait a walk leaves behind, or nothing where the pin answered alone.
+    /// Runs one `pin_command_request` drain (navigating = true, no anchor) like the tick and
+    /// returns its `wait`: `Some(PinWait)` when a walk/jump ask was queued for the planner, `None`
+    /// when the focused caret consumed every press (or nothing armed a wait).
     fn answer_left_presses(&self) -> Option<PinWait> {
         let mut request = None;
         let mut wait = None;
@@ -203,13 +205,13 @@ impl PageOfAFile {
         wait
     }
 
-    /// A press of `down` left for the loop, answered at once the way a tick answers it.
+    /// `queue_down` then `answer_left_presses`: one Down press answered at once.
     fn press_down(&self) {
         self.queue_down();
         self.answer_left_presses();
     }
 
-    /// Run the caret's moves the way the tick does.
+    /// Runs `text_caret::settle` for the fake hwnd 0x1000, as the tick settles queued moves.
     fn settle(&self) {
         unsafe {
             text_caret::settle(HWND(0x1000 as *mut _));
@@ -225,8 +227,8 @@ impl Drop for PageOfAFile {
     }
 }
 
-/// A page's own object, standing in for a pin: the caret's keys are the pin's only while the pin is
-/// up, and a press is the pin's chrome's to leave for the loop.
+/// Test pin guard: stands `PinnedPreview::for_test()` (so `pin_command_request`/`pinned()` see a
+/// pin up) and restores the previous pin on drop.
 struct APinForThePage(Option<PinnedPreview>);
 
 impl APinForThePage {
@@ -243,12 +245,11 @@ impl Drop for APinForThePage {
     }
 }
 
-/// A caret move on a page already on screen reads the page's own document rather than the disk.
-///
-/// The stat is what a document read starts with, and a caret moved a key at a time asked it on every
-/// press: a file's metadata is a trip out of the process, and a held arrow is that per repeat. The
-/// page on screen was drawn from a document already read, and the move is a question about that
-/// document as it is drawn (see `drawn_lines_held`).
+/// A caret move on a displayed page reads its held document, not the disk: after the render that
+/// put the page up paid the stat, three `CaretDown` presses + settles leave
+/// `text_preview::document_stat_count()` unchanged (moves resolve through
+/// `src/text/text_preview/document.rs::drawn_lines_held` -> `document_held`, no `fs::metadata`), and
+/// the caret moved down (asserted `Some(3)`) so the measured road is the one exercised.
 #[test]
 fn a_warm_caret_move_reads_nothing_from_the_disk() {
     let _room = the_room_to_itself();
@@ -256,12 +257,10 @@ fn a_warm_caret_move_reads_nothing_from_the_disk() {
     let _pin = APinForThePage::stand();
     TEXT_PREVIEW_HOLDING.store(true, Ordering::Release);
 
-    // The press a user makes in the page before the caret's keys are the page's, and nothing of the
-    // disk is read for it (see `text_caret::page_has_focus`).
+    // Body press: the only way `page_has_focus()` becomes true; it reads no document stat.
     page.press_page(5, 5);
 
-    // The render that put the page up is the one that pays the stat; everything after it is the
-    // reader's.
+    // Baseline after `render_scrolled`: everything below must add no document stat.
     let stats = text_preview::document_stat_count();
 
     for _ in 0..3 {
@@ -284,12 +283,11 @@ fn a_warm_caret_move_reads_nothing_from_the_disk() {
     TEXT_PREVIEW_HOLDING.store(false, Ordering::Release);
 }
 
-/// Every press a hand left behind is run in one move of the caret and drawn once.
-///
-/// A key held down repeats faster than a page is drawn, and the presses are counted on the hook's
-/// thread and answered on the loop's: one answered per tick is a caret that keeps moving after the
-/// hand has let go. They are drained together, run in the order they were pressed, and drawn as the
-/// one frame they end on (see `pin_command_request` and `text_caret::settle`).
+/// A backlog of queued presses drains into one caret move and at most one frame repaint: five
+/// `CaretDown` commands queued before one `pin_command_request` move the caret five lines in press
+/// order, and `settle` adds at most one to `text_preview::frame_render_count()`.
+/// WHY: key repeat outpaces drawing; one press answered per tick leaves the caret moving after the
+/// hand stops (`pin_command_request` drains caret moves; `text_caret::settle` applies the batch).
 #[test]
 fn a_backlog_of_presses_is_one_move_of_the_caret_and_one_frame() {
     let _room = the_room_to_itself();
@@ -319,14 +317,10 @@ fn a_backlog_of_presses_is_one_move_of_the_caret_and_one_frame() {
     TEXT_PREVIEW_HOLDING.store(false, Ordering::Release);
 }
 
-/// A press that scrolls the page costs less than a frame of a 60 Hz display, and a press that does
-/// not costs a fraction of that.
-///
-/// The budget is coarse on purpose — the machine a test runs on is not the machine a reader uses —
-/// but a press that reads a document, restyles it or paints a screenful twice is far past it, and
-/// that is the regression this is here to catch. Measured on the machine this was written on (a
-/// debug build, which is what the suite is): 1.0–1.7 ms for a press inside the page, 4.1–4.3 ms for
-/// one that scrolls it.
+/// Eight `CaretDown` presses plus settles (at least one scrolls: `first_line > 0`) average under
+/// 10 ms — under a 60 Hz frame (16.7 ms). The budget is coarse on purpose (test machine != reader
+/// machine), but a press that stats/re-reads the document, restyles it or paints a screenful twice
+/// blows past it.
 #[test]
 fn a_caret_press_costs_less_than_a_frame() {
     let _room = the_room_to_itself();
@@ -359,9 +353,11 @@ fn a_caret_press_costs_less_than_a_frame() {
     TEXT_PREVIEW_HOLDING.store(false, Ordering::Release);
 }
 
-/// A chevron on the caption above a page of text and the menu's `Next File` row over it are the
-/// folder's walk whatever the pin holds: the page answers the arrows, and nothing a hand pressed
-/// (see `PinCommand::NextFile` and `pin_command_request`).
+/// A caption chevron (`CaptionButton::Next`) and the card menu's `Next File` row both ask
+/// `PinCommand::NextFile` over a text page: the folder walk, never the page caret. Each press arms
+/// the loop's walk wait (`answer_left_presses().is_some()`), queues no caret move (`pending_caret`
+/// stays 0), and leaves the caret where it was (`PinCommand::NextFile` -> `step_pinned_file` in
+/// `src/ui/preview_window/pin_geometry.rs::pin_command_request`).
 #[test]
 fn a_caption_chevron_and_a_menu_row_step_the_folder_over_a_page_of_text() {
     let _room = the_room_to_itself();
@@ -369,7 +365,8 @@ fn a_caption_chevron_and_a_menu_row_step_the_folder_over_a_page_of_text() {
     let _pin = APinForThePage::stand();
     TEXT_PREVIEW_HOLDING.store(true, Ordering::Release);
 
-    // Wide enough for a caption carrying the whole of its walk, which a narrow one drops whole.
+    // 800 px fits the whole caption row; `pin_chrome::button_boxes` keeps the rightmost buttons
+    // and drops `Previous`/`Next` first on a narrow pin.
     let mut pin = PinnedPreview::for_test();
     pin.content = (100, 100, 800, 300);
     stand_pin(Some(pin));
@@ -386,8 +383,7 @@ fn a_caption_chevron_and_a_menu_row_step_the_folder_over_a_page_of_text() {
             })
             .unwrap_or(0)
     };
-    // One press through the loop's own drain, as the tick makes it: the wait a walk owes, and nothing
-    // a caret move would have left behind.
+    // One `pin_command_request` drain per press, as the tick does; returns the walk wait it armed.
     let answer_left_presses = || {
         let mut request = None;
         let mut wait = None;
@@ -427,7 +423,7 @@ fn a_caption_chevron_and_a_menu_row_step_the_folder_over_a_page_of_text() {
         Some(PinCommand::NextFile),
         "a chevron is the folder's, whatever page the pin holds"
     );
-    // Left for the loop again, the way the window leaves a command it asked for.
+    // Re-queue the command the press asked for, as the window does, then drain it.
     ask_pin(asked.expect("the press asked for a step"));
     assert!(
         answer_left_presses().is_some(),
@@ -439,7 +435,7 @@ fn a_caption_chevron_and_a_menu_row_step_the_folder_over_a_page_of_text() {
         *pending = None;
     }
 
-    // The menu's `Next File` row, found by what it says rather than by arithmetic on the rows.
+    // Menu `Next File` row found by label, not row arithmetic.
     unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::Body) };
     let paint = pinned_menu_geometry().expect("the menu is up");
     let row = paint
@@ -481,8 +477,9 @@ fn a_caption_chevron_and_a_menu_row_step_the_folder_over_a_page_of_text() {
     TEXT_PREVIEW_HOLDING.store(false, Ordering::Release);
 }
 
-/// A point on the caption that is no button and no resize edge: the empty drag area of the title
-/// bar, which is a press that carries the window.
+/// First point in the caption that is neither a caption button (`pin_chrome::button_at`) nor a
+/// resize edge (`PinnedPreview::resize_edge`): the empty drag area of the title bar, a press that
+/// carries the window.
 fn a_caption_drag_area_point() -> (i32, i32) {
     let caption = pinned_caption_geometry().expect("a pin with a caption above it");
     let framed = caption.frame != PinFrame::None;
@@ -509,7 +506,7 @@ fn a_caption_drag_area_point() -> (i32, i32) {
         .expect("this caption draws an empty drag area")
 }
 
-/// A point on the page's own scrollbar, in the frame's coordinates.
+/// Midpoint of the page's own scrollbar track, in frame coordinates (`TextPreviewState::scrollbar`).
 fn a_scrollbar_point() -> (i32, i32) {
     let scrollbar = CURRENT_MEDIA
         .lock()
@@ -526,14 +523,15 @@ fn a_scrollbar_point() -> (i32, i32) {
     ((left + right) / 2, (top + bottom) / 2)
 }
 
-/// A page nobody has pressed into walks the folder with every key the caret would take: the four
-/// arrows, the two page keys and the two ends are the folder's until the page has the reader's
-/// focus, and none of them queues a move of a caret the page is not drawing (see
-/// `text_caret::page_has_focus` and `pin_command_request`).
+/// An unfocused text page (`text_caret::page_has_focus()` false) walks the folder with every
+/// caret-capable key: four arrows (`Next`/`Previous`/`CaretDown`/`CaretUp`), two page keys
+/// (`PageOn`/`PageBack`) and two ends (`PageTop`/`PageBottom`). Each arms the loop walk wait, queues
+/// a `PinJob::Walk` in `PIN_JOBS` with the expected `step` or `to_the_end`, and leaves
+/// `pending_caret` at 0; the caret does not move.
 ///
-/// **The two ends are the walk's too, and they ask it for its own ends rather than for a step**: a step
-/// back from the head of a list that wraps is the file *before* it, so a `Home` answered that way
-/// would arrive at the end of the playlist it means the beginning of (see `jump_pinned_file`).
+/// CONTRACT: `Home`/`End` (`PageTop`/`PageBottom`) are jumps, not steps: `jump_pinned_file` queues
+/// `PinJob::Walk { step: 0, to_the_end: Some(false|true) }` because a `-1` step from a wrapping
+/// playlist's head lands on the last file (`pin_command_request`).
 #[test]
 fn an_unfocused_page_walks_the_folder_with_every_walk_key() {
     let _room = the_room_to_itself();
@@ -571,8 +569,7 @@ fn an_unfocused_page_walks_the_folder_with_every_walk_key() {
         );
     }
 
-    // And the two ends: a jump of the walk rather than a step along it, the beginning of the list
-    // for `Home` and its end for `End`.
+    // Ends are walk jumps (playlist first/last), not steps along the order.
     for (command, to_the_end) in [(PinCommand::PageTop, false), (PinCommand::PageBottom, true)] {
         ask_pin(command);
         assert!(
@@ -600,9 +597,10 @@ fn an_unfocused_page_walks_the_folder_with_every_walk_key() {
     TEXT_PREVIEW_HOLDING.store(false, Ordering::Release);
 }
 
-/// The focus is the page's to take and the caption's to take away: a press inside the body makes the
-/// arrow the caret's, and a press on the caption — its empty drag area and its walk alike — hands the
-/// arrow back to the folder (see `text_caret::page_has_focus` and `unfocus_page`).
+/// Focus hand-off: a body press (`begin_text_selection`) makes `page_has_focus()` true so
+/// `PinCommand::Next` is consumed by the caret (queued 1, `answer_left_presses()` None); a press on
+/// the caption — empty drag area or caption button — calls `text_caret::unfocus_page`, returning
+/// `Next` to the folder walk (queued 0, wait Some).
 #[test]
 fn a_page_press_takes_the_focus_and_a_caption_press_gives_it_back() {
     let _room = the_room_to_itself();
@@ -610,14 +608,14 @@ fn a_page_press_takes_the_focus_and_a_caption_press_gives_it_back() {
     let _pin = APinForThePage::stand();
     TEXT_PREVIEW_HOLDING.store(true, Ordering::Release);
 
-    // Wide enough for a caption carrying the whole of its walk.
+    // 800 px fits the whole caption row (narrow pins drop `Previous`/`Next` first).
     let mut pin = PinnedPreview::for_test();
     pin.content = (100, 100, 800, 300);
     stand_pin(Some(pin));
 
     let hwnd = HWND(0x1000 as *mut _);
 
-    // The page is drawn unfocused, so the arrow is the folder's.
+    // Unfocused at start: `Next` walks the folder, nothing queued for the caret.
     ask_pin(PinCommand::Next);
     assert!(
         page.answer_left_presses().is_some(),
@@ -625,7 +623,7 @@ fn a_page_press_takes_the_focus_and_a_caption_press_gives_it_back() {
     );
     assert_eq!(page.queued(), 0, "and queues nothing of its own");
 
-    // A press in the body: the caret is the page's, and the arrow with it.
+    // Body press: the page takes the focus and the arrow with it.
     page.press_page(5, 5);
     assert!(
         text_caret::page_has_focus(),
@@ -643,7 +641,7 @@ fn a_page_press_takes_the_focus_and_a_caption_press_gives_it_back() {
     );
     page.settle();
 
-    // The empty drag area of the caption: the focus goes and the arrow walks again.
+    // Caption drag area: focus released, arrow walks again.
     let (x, y) = a_caption_drag_area_point();
     assert!(
         unsafe { pinned_press(hwnd, x, y) },
@@ -661,7 +659,7 @@ fn a_page_press_takes_the_focus_and_a_caption_press_gives_it_back() {
     assert_eq!(page.queued(), 0, "and the page queued nothing");
     page.walked_step();
 
-    // And a button on the caption is the same press as far as the page is concerned.
+    // Caption button: same unfocus on the caption-band press.
     page.press_page(5, 5);
     assert!(text_caret::page_has_focus());
     let (x, y) = super::ws_k_chrome_nav::a_caption_button_point(pin_chrome::CaptionButton::Next);
@@ -682,9 +680,10 @@ fn a_page_press_takes_the_focus_and_a_caption_press_gives_it_back() {
     TEXT_PREVIEW_HOLDING.store(false, Ordering::Release);
 }
 
-/// A press that is not on the caption leaves the page focused: the scrollbar and the find bar are
-/// the page's own tools rather than the window's chrome, so the caret's keys stay the page's across
-/// them (see `text_caret::unfocus_page`).
+/// Only a caption-band press unfocuses the page (`text_caret::unfocus_page`): a press on the page's
+/// scrollbar (declined by `pinned_press`; the window procedure starts a scrollbar drag from
+/// `pointer::text_scroll_drag_target`) and a press in the find bar's query (`text_find::press`)
+/// leave `page_has_focus()` true, so `Next` stays the caret's (queued 1, wait None).
 #[test]
 fn a_press_on_the_scrollbar_or_the_find_bar_leaves_the_page_focused() {
     let _room = the_room_to_itself();
@@ -700,7 +699,7 @@ fn a_press_on_the_scrollbar_or_the_find_bar_leaves_the_page_focused() {
     page.press_page(5, 5);
     assert!(text_caret::page_has_focus());
 
-    // The scrollbar's column, in the window's coordinates rather than the page's.
+    // Frame point on the scrollbar; add the caption band for the client point `pinned_press` takes.
     let (x, y) = a_scrollbar_point();
     let caption = pinned_caption_geometry()
         .expect("a pin with a caption above it")
@@ -721,7 +720,7 @@ fn a_press_on_the_scrollbar_or_the_find_bar_leaves_the_page_focused() {
     assert_eq!(page.queued(), 1);
     page.settle();
 
-    // The find bar's query, floating over the page's top-right corner.
+    // Find bar query; `pin_chrome::find_bar_layout` floats the card at the page's top-right.
     text_find::open_text_find();
     unsafe { text_find::settle(hwnd) };
     let card = text_find::find_bar()
@@ -737,7 +736,7 @@ fn a_press_on_the_scrollbar_or_the_find_bar_leaves_the_page_focused() {
         "and a press on the bar leaves the page focused"
     );
 
-    // With the bar away again the arrow is the page's still.
+    // Bar closed again: the arrow is still the focused page's.
     text_find::note(FindEdit::Close);
     unsafe { text_find::settle(hwnd) };
     ask_pin(PinCommand::Next);
@@ -750,9 +749,9 @@ fn a_press_on_the_scrollbar_or_the_find_bar_leaves_the_page_focused() {
     TEXT_PREVIEW_HOLDING.store(false, Ordering::Release);
 }
 
-/// The caret is drawn only while the page has the focus, and taking the focus away moves it nowhere:
-/// a page pressed into again draws the bar exactly where it was left, at the place a press at its own
-/// coordinates lands on (see `text_caret::caret_mark` and `page_has_focus`).
+/// `text_caret::caret_mark()` is `None` while unfocused (fresh page or after a caption press) and
+/// draws where the caret stands when focused; unfocus keeps `text_caret::caret_now()`, and a press
+/// at the caret's own point (`PageOfAFile::point_at`) re-draws the bar at the same place.
 #[test]
 fn the_caret_is_drawn_only_while_the_page_has_the_focus() {
     let _room = the_room_to_itself();
@@ -773,7 +772,7 @@ fn the_caret_is_drawn_only_while_the_page_has_the_focus() {
     let drawn = text_caret::caret_mark().expect("a focused page draws the caret it holds");
     assert!(drawn.lit, "and it is solid from the press that put it down");
 
-    // A few characters along, so the bar taken away is one the press below has to find again.
+    // Move 8 characters along so the re-press has a moved caret to land on.
     for _ in 0..8 {
         ask_pin(PinCommand::Next);
         page.answer_left_presses();
@@ -808,9 +807,13 @@ fn the_caret_is_drawn_only_while_the_page_has_the_focus() {
     TEXT_PREVIEW_HOLDING.store(false, Ordering::Release);
 }
 
-/// A page that has not been pressed into still reads: `Ctrl`+`A`, `Ctrl`+`C`, `F3` and `Ctrl`+`F` are
-/// the page's whether or not it has the focus, because they read the document rather than move a
-/// caret in it (see `text_caret::page_has_focus`).
+/// Read keys ignore `page_has_focus()`: an unfocused page (word selected, then caption press) still
+/// answers `F3` (`PinCommand::FindNext` -> `find_next_in_text_preview` selects the next occurrence),
+/// `Ctrl`+`A` (`select_all_text_preview` -> anchor `(0, 0)`) and `Ctrl`+`F` (`open_text_find` opens
+/// the bar). `Ctrl`+`C` (`text_preview_copy_requested`) is gated on a selection and pin focus, not
+/// page focus; not exercised here (real clipboard).
+/// XREF: `src/ui/preview_window/text_selection.rs::{find_next_in_text_preview, select_all_text_preview, text_preview_copy_requested}`,
+/// `src/ui/preview_window/text_find.rs::{open_text_find, is_open}`.
 #[test]
 fn a_read_key_is_still_answered_while_the_page_is_unfocused() {
     let _room = the_room_to_itself();
@@ -818,16 +821,15 @@ fn a_read_key_is_still_answered_while_the_page_is_unfocused() {
     let _pin = APinForThePage::stand();
     TEXT_PREVIEW_HOLDING.store(true, Ordering::Release);
 
-    // Wide enough for a caption carrying the whole of its walk, which a narrow one drops whole.
+    // 800 px fits the whole caption row (narrow pins drop `Previous`/`Next` first).
     let mut pin = PinnedPreview::for_test();
     pin.content = (100, 100, 800, 300);
     stand_pin(Some(pin));
 
     let hwnd = HWND(0x1000 as *mut _);
 
-    // A page that was worked in and then clicked away from: a press on a word, the second press that
-    // takes it, and the caption pressed to give the focus up. What the reader selected is the page's
-    // and stays, which is the selection the find below looks for.
+    // Select a word (double body press via `begin_text_selection`), then caption-press to unfocus;
+    // the selection survives unfocus and is the needle `F3` searches from.
     let (x, y) = page.point_at((0, 3));
     page.press_page(x, y);
     page.press_page(x, y);
@@ -850,7 +852,7 @@ fn a_read_key_is_still_answered_while_the_page_is_unfocused() {
         "and the selection it was left with is untouched"
     );
 
-    // `F3`, the page's own find next, through the loop the window leaves it with.
+    // `F3` -> `PinCommand::FindNext` through the loop; find bar closed -> next match ahead.
     ask_pin(PinCommand::FindNext);
     page.answer_left_presses();
     let found = page.selection().expect("the page still holds a selection");
@@ -863,7 +865,7 @@ fn a_read_key_is_still_answered_while_the_page_is_unfocused() {
         "which is ahead of it in the document, and found with no focus on the page"
     );
 
-    // `Ctrl`+`A`, which the tick answers with the whole page selected.
+    // `Ctrl`+`A` handler the tick calls: whole page selected from `(0, 0)`.
     unsafe { select_all_text_preview(hwnd) };
     assert_eq!(
         page.selection().map(|all| all.anchor),
@@ -871,7 +873,7 @@ fn a_read_key_is_still_answered_while_the_page_is_unfocused() {
         "the whole page is selected from its beginning"
     );
 
-    // And `Ctrl`+`F`, which opens the bar over it.
+    // `Ctrl`+`F` handler: the bar opens over the unfocused page.
     text_find::open_text_find();
     assert!(
         text_find::is_open(),

@@ -1,8 +1,8 @@
 use super::*;
 
-/// The geometry a probe leaves behind for a measured film: the shape, no crop, and the sidecar the
-/// probe found beside it. Written here so that what the reader answers is the probe's answer and
-/// not something the reader went looking for (see `video_sidecar`).
+/// Measured `VideoGeometry` fixture: 640x360 displayed shape (raw frame equal), no crop, no
+/// duration/subtitles/derived; `sidecar` is the cached answer read back by
+/// `src/ui/preview_window/dimensions.rs::video_sidecar`.
 fn measured_carrying(sidecar: Option<PathBuf>) -> VideoGeometry {
     VideoGeometry {
         width: 640,
@@ -20,13 +20,13 @@ fn measured_carrying(sidecar: Option<PathBuf>) -> VideoGeometry {
     }
 }
 
-/// The same answer as the cache holds it, for the tests that only care about one field of it.
+/// `measured_carrying` wrapped in `ProbedGeometry::Measured`.
 fn measured_with(sidecar: Option<PathBuf>) -> ProbedGeometry {
     ProbedGeometry::Measured(measured_carrying(sidecar))
 }
 
-/// Hold `geometry` as the probe's answer about `path`, which is what a probe that has run leaves
-/// in the cache: the entry is per file and version, so the same key a reader will ask for.
+/// Cache `geometry` as `path`'s probe answer under the same `VideoGeometryKey` (`path` +
+/// `file_version`) that `cached_video_geometry` asks with.
 fn probed_as(path: &Path, geometry: ProbedGeometry) {
     video_geometry_cache().insert(
         VideoGeometryKey {
@@ -37,10 +37,9 @@ fn probed_as(path: &Path, geometry: ProbedGeometry) {
     );
 }
 
-/// The wait for a video's player ends one of two ways and never by itself: a player
-/// whose window is up has arrived, a player that is gone is not coming, and a start
-/// that has run past the cap is given up on — while a player that is alive with no
-/// window yet is a start that is still going.
+/// `player_wait` contract: `Arrived` iff `window_up && player_alive` (cap included); `Abandoned`
+/// if `!player_alive` (even with a window up) or `waited >= VIDEO_START_WAIT_SECS`; else `None`
+/// (alive with no window yet: still starting).
 #[test]
 fn waits_for_a_player_only_until_it_is_there_or_gone() {
     let cap = Duration::from_secs(VIDEO_START_WAIT_SECS);
@@ -77,12 +76,11 @@ fn waits_for_a_player_only_until_it_is_there_or_gone() {
     );
 }
 
-/// A swap's wait for its player is a hover's wait at a swap's own bound, and the two differ in
-/// what the wait is for: a hover has nothing on screen but a spinner, and a swap has the file the
-/// pin is leaving, at the box the pin is still at — so what ends it is the picture changing hands
-/// rather than a window appearing, and the bound is the one the handover is given anywhere else.
-/// A player that is gone ends it whatever else is true, because a dead process leaves a window
-/// nothing will draw into (see `player_swap_wait`).
+/// `player_swap_wait` contract: `player_wait`'s rule over the swap's signal (`picture` = the
+/// incoming source's registration is the one the host draws) instead of window-up, at the same
+/// `VIDEO_START_WAIT_SECS` bound (`pin_film_thumbnail::hand_the_picture_over` changes at that cap
+/// too). A dead player abandons whatever else is true: a dead process leaves a window nothing
+/// draws into.
 #[test]
 fn a_swap_is_held_for_its_picture_at_the_swaps_own_bound() {
     assert_eq!(
@@ -122,16 +120,14 @@ fn a_swap_is_held_for_its_picture_at_the_swaps_own_bound() {
     );
 }
 
-/// A held-back video's first frame comes up on one tick, and on that tick exactly one
-/// painter is pointed at it: the reveal's, at the box the hover was laid out at. The tick
-/// that would paint the same frame into the same surface at the window's own rectangle
-/// stands down, which at the size of a 4K display is thirty megabytes of copying and a
-/// hand-off to the compositor once a hover.
+/// `first_frame_lands` contract: `Some(wait.pos)` iff `wait.generation == generation &&
+/// wait.epoch == epoch && !pinned && frame_in_hand`; `None` otherwise (the tick's own repaint
+/// stands). On the landing tick only the reveal painter (`paint::render_layered_preview_at` at the
+/// hover's layout box) paints, so the tick paint stands down: one ~33 MB 4K BGRA compose instead
+/// of two.
 ///
-/// Every way of not being that tick is named on both sides, because the cost of getting it
-/// wrong is a window put up with nothing in it rather than a wasted copy: a newer hover, a
-/// hide since, a pin that has taken the window over, and a frame that has not landed are
-/// four different reasons to leave the tick's own repaint standing.
+/// Each refusal is distinct: newer hover (generation moved, that hover installed its own media),
+/// hide since (epoch moved), pin took the window over, or frame not yet landed.
 #[test]
 fn a_held_back_first_frame_is_painted_once_and_by_the_reveal() {
     let wait = FirstFrameWait {
@@ -171,18 +167,13 @@ fn a_held_back_first_frame_is_painted_once_and_by_the_reveal() {
     );
 }
 
-/// A swap of the pin's file ends one of two ways and never by itself: a frame the engine
-/// has drawn is the video, and an engine that is gone or that has said the file is one it
-/// cannot play are the end of it — while an engine that is playing and has drawn nothing
-/// yet is a wait that goes on, for as long as it takes.
+/// `pin_swap_wait` contract: `Arrived` iff `frame_in_hand` (wins regardless of engine state); else
+/// `Abandoned` if `!playing || failing`; else `None` (engine playing, nothing drawn yet).
 ///
-/// Both ends install the same file, so what the test is really pinning down is which of
-/// them the pin is left frozen on the previous film for: an engine that is merely slow
-/// costs as much time on the old picture as the engine takes, and each of the other two
-/// costs a backdrop flash the hold was written to remove. Elapsed time is not an answer
-/// and there is no longer any way to ask the question: the give-up it used to be measured
-/// against fired on a cold read of a large file before the engine had opened it, and the
-/// install it caused put the placeholder back on screen.
+/// WHY no elapsed-time bound: a timeout fires on a cold read of a large film and the install it
+/// causes puts the placeholder back on screen — the backdrop flash the hold exists to remove.
+/// Both ends install the held file the same way (`settle_pin_swap`); `failing` covers the engine's
+/// explicit error and a failed picture-only retry.
 #[test]
 fn a_swap_is_held_for_a_first_frame_until_it_arrives_or_the_engine_gives_it_up() {
     assert_eq!(
@@ -217,19 +208,16 @@ fn a_swap_is_held_for_a_first_frame_until_it_arrives_or_the_engine_gives_it_up()
     );
 }
 
-/// The other half of the hold — a film FFmpeg's player or mpv draws, which reaches the screen as a
-/// window of its own that the pin's host draws through a registration.
+/// External-player half of `PinSwapHold::settle`: a film `ffplay`/`mpv` draws reaches the screen
+/// through the pin host's DWM thumbnail registration (`pin_film_thumbnail`).
 ///
-/// What the wait is for is the picture changing hands and not the window: a player that has made
-/// its window has drawn nothing, and the box is what the picture in it is cropped to, so a file
-/// installed on a window is the next film's box over the previous film's last frame (see
-/// `PinSwapHold::settle`). A player that is gone, or a start that has outrun the handover's own
-/// bound, is the end of the wait and the file is installed the way a swap with no hold at all
-/// installs one.
+/// The wait asks whether the picture changed hands (`the_source_is_standing_try`), not window-up:
+/// a player window appears before it draws, and installing then puts the next film's box over the
+/// previous film's last frame. A dead player or `VIDEO_START_WAIT_SECS` from hold start abandons
+/// the wait and installs the file like `Arrived` (`settle_pin_swap`).
 ///
-/// A test has no player in it — the launch seam notes one instead of beginning one — so what is
-/// asserted here is the wait that goes on and the bound that ends it; the picture half is the same
-/// question `pin_film_thumbnail::the_source_is_standing` asks of the same player.
+/// A test begins no player (the launch seam notes a `PlayerProcess::Noted` id that never ends), so
+/// this asserts the wait going on and the bound ending it; no source registration exists.
 #[test]
 fn a_swap_of_a_players_film_is_held_for_its_picture_until_the_bound() {
     let _room = the_room_to_itself();
@@ -240,8 +228,8 @@ fn a_swap_of_a_players_film_is_held_for_its_picture_until_the_bound() {
 
     let mut held = create_loading_media(640, 360);
     held.media_type = MediaType::Video;
-    // A player a test noted in place of beginning one: alive, because a note is not a process and
-    // never ends (see `PlayerProcess`).
+    // `PlayerProcess::Noted` id: alive (`try_wait` -> `Ok(None)` forever), no process behind it
+    // (`src/ui/preview_window/video_playback.rs::PlayerProcess`).
     held.video_process = Some(PlayerProcess::Noted(3));
     let file = PinInstallable {
         path: PathBuf::from("the-film-ffplay-draws-in-a-window-of-its-own.mkv"),
@@ -256,9 +244,8 @@ fn a_swap_of_a_players_film_is_held_for_its_picture_until_the_bound() {
         walk: None,
     };
 
-    // No source of this player's is the picture the host is drawing, and the start has not been
-    // running long enough to have been given up on: the wait goes on, and the pin keeps what it
-    // has.
+    // No registered source for this player (`the_source_is_standing_try` false) and the hold is
+    // young: `player_swap_wait` answers `None` and the pin keeps the old frame.
     let mut starting = PinSwapHold {
         file,
         arc: PinArc::new(),
@@ -271,8 +258,7 @@ fn a_swap_of_a_players_film_is_held_for_its_picture_until_the_bound() {
          at the old file's size, until the replacement's picture is what the host is drawing"
     );
 
-    // The same wait past the swap's own bound: the file is installed the way a swap with no hold
-    // at all installs one, which is what the standing machinery answers for from there.
+    // Past `VIDEO_START_WAIT_SECS`: `Abandoned`, which `settle_pin_swap` installs like `Arrived`.
     starting.started =
         Instant::now() - Duration::from_secs(VIDEO_START_WAIT_SECS) - Duration::from_millis(1);
     assert_eq!(
@@ -288,13 +274,13 @@ fn a_swap_of_a_players_film_is_held_for_its_picture_until_the_bound() {
 
 #[test]
 fn a_hold_that_has_come_to_its_end_is_the_answer_the_tick_gives() {
-    // Serialized with the pin tests: a wait that ends with no window in it is the answer the
-    // tick gives for it, and the media it was holding is the loop's own slot (see
-    // `settle_pin_swap`).
+    // Serialized with the pin tests (`the_room_to_itself`): a hold that ends on this tick resolves
+    // to `PinSwap::Ready` even when abandoned, and an answered `PinLoad` waits for the next tick
+    // (`settle_pin_swap`).
     let _room = the_room_to_itself();
     let mut media = create_loading_media(200, 360);
-    // A film a player of this app's own draws, which is the route whose wait is the player's
-    // window — and a test has no player behind it at all, so nothing is alive to be waited for.
+    // `MediaType::Video` = external-player route (`Ffplay`/`Mpv`); `video_process` is `None` here,
+    // so `player_swap_wait(picture, alive=false, ..)` abandons at once.
     media.media_type = MediaType::Video;
     let mut hold = Some(PinSwapHold {
         file: PinInstallable {
@@ -322,8 +308,8 @@ fn a_hold_that_has_come_to_its_end_is_the_answer_the_tick_gives() {
         },
     ));
 
-    // Nothing is playing behind this hold — a test has no player — so the wait is given up on
-    // at once, which is one of the two ends and installs the same file the other one does.
+    // No player alive -> `Abandoned` at once; `settle_pin_swap` installs the held file on either
+    // end.
     let swap = settle_pin_swap(&mut hold, &mut load);
 
     assert!(
@@ -336,12 +322,10 @@ fn a_hold_that_has_come_to_its_end_is_the_answer_the_tick_gives() {
     );
 }
 
-/// A player that has stopped is read as one that reached the end of the file it was handed or
-/// as one that never played it, and the difference is time: a stop well into the pass the
-/// player was given is the end of the file, and a stop within a moment of starting is a
-/// player that failed rather than a file that ended. What the file says about its length
-/// bounds the pass and never overrules the moment, so the last of a short file — a pass
-/// shorter than a moment — is asked only to have been played.
+/// `reached_the_end` contract: threshold is `min(max(length - offset, 0), AUDIO_WRAP_MINIMUM)`
+/// (1.0 s), or `AUDIO_WRAP_MINIMUM` when `length` is `None`; returns `played >= threshold`. A pass
+/// shorter than the 1 s floor is judged by its own remaining length; a stop inside the floor is a
+/// player that never played the file.
 #[test]
 fn a_player_that_has_stopped_is_read_as_the_end_of_its_file_or_not() {
     let length = Some(200.0);
@@ -376,12 +360,10 @@ fn a_player_that_has_stopped_is_read_as_the_end_of_its_file_or_not() {
     );
 }
 
-/// The end of a pinned sound's pass is the one rule both of the pin's players' ends are
-/// read by, and it is the pin's own `End of File` that decides it: a `Pause` leaves the sound
-/// where its file ended and the card held — the card standing at the beginning of the
-/// file with its play button up, since a card held at the end would be a press that played
-/// the last moment and stopped again — a `Loop` goes round, and a `Continue` asks the walk
-/// for the next file, in the order the pin's own shuffle says.
+/// `pinned_pass_end` mapping, the single rule both end paths read (`wrap_audio_player` for the
+/// FFmpeg exit, `pinned_native_audio_end` for the media engine): `Pause` -> `Held` (card held at
+/// 0:00 so play restarts from the beginning), `Loop` -> `Wrap`, `Continue` -> `Walk` (pin walk
+/// asks the next file, honoring the pin's shuffle).
 #[test]
 fn a_pinned_pass_ends_by_the_pins_own_end_of_file() {
     assert_eq!(
@@ -401,16 +383,13 @@ fn a_pinned_pass_ends_by_the_pins_own_end_of_file() {
     );
 }
 
-/// A probe's child is waited for with a deadline, and what a child that has outrun it
-/// leaves behind is an answer of its own rather than a wait that goes on: the process is
-/// ended where it stands and the caller is told there is nothing from this one, which is
-/// the arm both probes already have for a child that answered nothing.
+/// `wait_bounded` contract: `Output` on normal exit (pipes drained and reaped by
+/// `wait_with_output`), `None` at the deadline after `kill` + `wait`. A timed-out child is ended
+/// so a cropdetect pass cannot keep reading a file nobody waits for.
 ///
-/// What stands in for the two children is an ordinary console program, since what the
-/// helper does with a child is the same whatever the child is and a test is not going to
-/// start ffmpeg. Neither stand-in reaches the network: a command that prints a line
-/// finishes however loaded the machine is, and a ping of thirty replies is still there a
-/// moment later whatever it is told.
+/// Stand-ins are console programs (a test never starts ffmpeg), neither touching the network:
+/// `echo` finishes however loaded the machine is; `ping -n 30 127.0.0.1` outlives a 50 ms
+/// deadline.
 #[test]
 fn waits_for_a_probes_child_only_until_the_deadline() {
     let quick = engine_processes::hidden_command("cmd")
@@ -446,15 +425,17 @@ fn waits_for_a_probes_child_only_until_the_deadline() {
     );
 }
 
-/// Two relaunches inside one wait — two presses of the track key, or a resize settling twice
-/// — which is the only way a parked player can be displaced, and the only way one can be left
-/// alive with nothing left to look at it.
+/// `retirement_after_relaunch` contract, one parked slot: nothing parked -> park
+/// `(retiring, replacement, now)`, end none. Same `retiring` pid -> keep its `started`, advance
+/// `replacement`, end none. Else `retiring_up` -> park the retiring player (keeping
+/// `previous.started`), end `previous.retiring`; otherwise keep `previous.retiring`, end
+/// `retiring`. `started` always stays the oldest start so a relaunch chain cannot outlive it.
 #[test]
 fn a_relaunch_inside_a_wait_never_leaves_a_player_nothing_is_waiting_on() {
     let first = Instant::now();
     let second = first + Duration::from_millis(40);
 
-    // The ordinary relaunch: one wait, and no player ended by the relaunch itself.
+    // Ordinary relaunch: park `(100, 200, first)`, end nobody.
     let (parked, ended) = retirement_after_relaunch(None, 100, 200, true, first);
     assert_eq!(
         (parked.map(|wait| (wait.retiring, wait.replacement)), ended),
@@ -463,8 +444,8 @@ fn a_relaunch_inside_a_wait_never_leaves_a_player_nothing_is_waiting_on() {
              which is the whole of what parking it is for"
     );
 
-    // A second relaunch while the first replacement is still on its way: the middle player
-    // has no window of its own, so it is the one that goes and the oldest stays on screen.
+    // Second relaunch before the replacement arrived (`retiring_up == false`): the middle player
+    // has no picture to lose, so it is ended and the oldest stays parked.
     let waiting = VideoRetirement {
         retiring: 100,
         replacement: 200,
@@ -490,8 +471,8 @@ fn a_relaunch_inside_a_wait_never_leaves_a_player_nothing_is_waiting_on() {
              one, so a chain of relaunches cannot leave a player on screen for ever"
     );
 
-    // And the other half of the same question: a second relaunch whose player *has* arrived
-    // covers the one parked under it, so that one is what goes.
+    // Second relaunch whose retiring player has arrived (`retiring_up == true`): it covers the one
+    // parked under it, so the previously parked player is ended.
     let (parked, ended) = retirement_after_relaunch(Some(waiting), 200, 300, true, second);
     assert_eq!(
         ended,
@@ -505,8 +486,8 @@ fn a_relaunch_inside_a_wait_never_leaves_a_player_nothing_is_waiting_on() {
         "and the wait is now for the player that is on screen, against the one replacing it"
     );
 
-    // The same player parked again — which is the wait this record was built for — leaves both
-    // ends where they are and ends nobody.
+    // Same `retiring` pid parked again: keeps `retiring` and its original `started`, advances
+    // `replacement`, ends nobody.
     let (parked, ended) = retirement_after_relaunch(Some(waiting), 100, 300, true, second);
     assert_eq!(
         (parked.map(|wait| (wait.retiring, wait.replacement)), ended),
@@ -549,14 +530,11 @@ fn a_next_track_press_walks_the_files_own_tracks_and_stops_where_there_are_none(
 
 #[test]
 fn a_files_first_subtitle_track_is_the_one_the_player_would_pick_for_itself() {
-    // The three answers below are ffprobe 9.0.2's verbatim, captured from real files rather
-    // than written out by hand: a MatVuka with two subtitle tracks whose *second* is the
-    // container's default, an MP4 of the same pair whose first is, and a Matroska with the
-    // default cleared off both. The shape matters as much as the values — one `index=`, one
-    // `codec_type=` and one `DISPOSITION:default=` line per stream, in that order, with the
-    // disposition belonging to the stream above it — because the parser reads the disposition
-    // as the stream it follows and would silently number the tracks against the wrong one if
-    // the player ever answered in another order.
+    // ffprobe 9.0.2's verbatim output from real files: a Matroska with two subtitle tracks whose
+    // second is the container default, an MP4 of the same pair whose first is, and a Matroska with
+    // the default cleared off both. Line order matters: `index=`, `codec_type=`,
+    // `DISPOSITION:default=` per stream, the disposition belonging to the stream above it
+    // (`parse_subtitle_streams` reads it against `last_is_subtitle`).
     let second_default = "index=0\n\
                              codec_type=video\n\
                              DISPOSITION:default=0\n\
@@ -594,9 +572,9 @@ fn a_files_first_subtitle_track_is_the_one_the_player_would_pick_for_itself() {
                            codec_type=subtitle\n\
                            DISPOSITION:default=0\n";
 
-    // The two subtitle streams sit at absolute indices 2 and 3, so what is being read here is
-    // FFmpeg's rule reproduced: the container's default if it marks one, the first of them if
-    // it does not — and never the file's own stream numbering, which `-sst s:` does not use.
+    // Subtitle streams sit at container indices 2 and 3; the reader reproduces FFmpeg's rule —
+    // container default if marked, else the first subtitle stream — counting subtitle-relative
+    // indices only, the numbering `-sst s:<i>` uses (not the container's own).
     let streams = parse_subtitle_streams(second_default);
     assert_eq!(
         streams.count, 2,
@@ -631,7 +609,7 @@ fn a_files_first_subtitle_track_is_the_one_the_player_would_pick_for_itself() {
              an unmarked file resolves to a track rather than to nothing"
     );
 
-    // What the capture above cannot produce, and what a probe can still answer: nothing.
+    // Empty probe -> `SubtitleStreams::default()` (0 streams), not a panic.
     assert_eq!(
         parse_subtitle_streams(""),
         SubtitleStreams::default(),
@@ -640,16 +618,13 @@ fn a_files_first_subtitle_track_is_the_one_the_player_would_pick_for_itself() {
     );
 }
 
-/// The shape and the length and the subtitle streams come out of one pass over one header, and
-/// the picture survives the streams that are not pictures printing their own `N/A`.
+/// `parse_video_picture` reads the picture off the first video stream, not off the last
+/// `width`/`height` pair: the whole-header `-show_entries` pass prints `width`/`height` for every
+/// stream, so non-video streams print `N/A` — a last-pair reader would let a trailing subtitle
+/// erase the picture and answer `Unmeasurable` (`probe_video_geometry`).
 ///
-/// **This is the fault the single pass was able to introduce, and it is why the picture is read
-/// off the first video stream rather than off whichever line came last.** Asking for the whole
-/// header means every stream prints a `width` and a `height`, and every stream that is not a
-/// picture prints `N/A` for both — so the shape a subtitled file reports is erased by the subtitle
-/// streams printed after its picture, and the file is answered `Unmeasurable` (see
-/// `probe_video_geometry`). The capture below is one FFprobe wrote: it is what the merged
-/// `-show_entries` puts out for a file with an embedded track, with the `N/A` pairs included.
+/// The capture is real FFprobe output for a file with embedded subtitle streams (`N/A` pairs
+/// included); shape, duration and subtitle streams come out of the same one pass.
 #[test]
 fn a_picture_survives_the_streams_after_it_that_print_no_width_of_their_own() {
     let probe = "index=0\n\
@@ -679,8 +654,7 @@ fn a_picture_survives_the_streams_after_it_that_print_no_width_of_their_own() {
          printed after it neither become the shape nor erase it"
     );
 
-    // A file with a picture and no subtitles at all: the same pass, one fewer stream, the same
-    // shape — which is the answer a hover of a plain film has always been given.
+    // Picture only, no subtitles: same pass, one fewer stream, same shape; `duration=N/A` -> `None`.
     assert_eq!(
         parse_video_picture(
             "index=0\n\
@@ -698,8 +672,8 @@ fn a_picture_survives_the_streams_after_it_that_print_no_width_of_their_own() {
          as nothing at all — and not a reason to lose the shape it did say"
     );
 
-    // And a container of a video's name with a sound and no picture in it, which is the arm the
-    // media engine's fallback is reached from.
+    // Video-named container with a sound and no picture: `parse_video_picture` -> `None`, so
+    // `probe_the_geometry` falls into its audio-only arm (`audio_formats::remember_audio_only`).
     assert_eq!(
         parse_video_picture(
             "index=0\n\
@@ -712,12 +686,9 @@ fn a_picture_survives_the_streams_after_it_that_print_no_width_of_their_own() {
     );
 }
 
-/// Two video streams are one file's first picture and not its second, because `-select_streams
-/// v:0` used to say which one it was and one pass over a whole header does not.
-///
-/// The stream that comes first is the one FFmpeg's `v:0` names, so reading it is the same answer
-/// the single-selection probe gave — and it is the answer a file with a cover art track and a
-/// main feature behind it has to be read out of the same way.
+/// `parse_video_picture` takes the first video stream only (`seen_video`), matching what
+/// `-select_streams v:0` named before the whole-header pass replaced it — so a file with two video
+/// streams (e.g. cover art first, feature second) reports the first stream's pair.
 #[test]
 fn only_the_first_of_two_video_streams_is_the_files_picture() {
     let probe = "index=0\n\
@@ -763,27 +734,19 @@ fn a_key_posted_to_ffplays_player_carries_the_scan_code_its_symbol_is_read_from(
     );
 }
 
-/// A loop is given by beginning the file again from the beginning, and by carrying enough about
-/// the film to do it — which is what a key could never have done.
+/// `video_loop_action` rewind contract: `Rewind { path, content, seconds }` with `seconds` ==
+/// `video_launch::rewind_launch_seconds()` (0.0) for a film of any length, and the record carries
+/// the file and the box a relaunch needs (`VideoLoop::path`/`content`).
 ///
-/// This is the regression test for a loop that was right on a short clip and wrong on every other.
-/// The rewind used to be a posted `Down`, on the belief that the player's own binding for *seek
-/// to beginning* was `Down`. Read out of `ffplay.c` for the exact build on this machine (tag
-/// `n9.0.2`, `event_loop`), `Down` is `incr = -60.0` — sixty seconds back — and every other key
-/// bound to a seek is a fixed increment too: `Left`/`Right` ten, `Up` sixty, `PageUp`/`PageDown`
-/// six hundred or a chapter. There is no key that names a second, so there is no key that goes
-/// to the beginning. On a clip shorter than a step the seek clamps to the start and looks exactly
-/// like the go-to-start it was believed to be; on a film of ten minutes it is a seek to nine
-/// minutes, then to eight, while this app's own clock — zeroed by the tick — says it is at the
-/// beginning throughout.
-///
-/// So the second is asserted for a film of every length, and so is the fact that the record
-/// carries the file and the box, because a relaunch cannot be made out of a pid and a clock: the
-/// first version of this took a `path` and threw it away.
+/// WHY a relaunch and not a key: `fftools/ffplay.c` (tag `n9.0.2`, `event_loop`) binds every seek
+/// key to a fixed increment — `Left`/`Right` 10 s, `Up`/`Down` 60 s, `PageUp`/`PageDown` 600 s or a
+/// chapter — and no key goes to the beginning. `Down` (`incr = -60.0`) clamps to 0 on a short clip
+/// and looks like go-to-start, but on a 10-minute film it steps 10 -> 9 -> 8 min while the app's
+/// zeroed loop clock still reads 0. A record with only a pid and a clock cannot relaunch either.
 #[test]
 fn a_loop_is_begun_again_from_the_beginning_and_carries_what_the_relaunch_needs() {
-    // Begun inside the margin the tick acts in, at every length: the record's clock is what says
-    // how near the end the film is, and it is the same arithmetic whatever the file's length is.
+    // Position = `from` + 95 ms elapsed = `duration - 0.055`, inside `REWIND_MARGIN_SECS` (0.1 s),
+    // for every length — `rewind_due`'s arithmetic does not depend on the file's length.
     let passed = Duration::from_millis(95);
 
     for duration in [8.0, 61.0, 600.0, 7_200.0] {
@@ -830,14 +793,11 @@ fn a_loop_is_begun_again_from_the_beginning_and_carries_what_the_relaunch_needs(
     }
 }
 
-/// A held film is neither begun again nor left with a clock that has run on underneath the hand.
-///
-/// The pin holds the player with a pause key, so a film a second
-/// from its end would otherwise be begun again *underneath the hand holding it* — and the second
-/// it was held at would keep counting up in the clock underneath the record, so that a film held
-/// for a minute near its end was past its end the moment it was let go of and was rewound on the
-/// next tick. That is the same arithmetic a release does to the transport's own clock, and for
-/// the same reason.
+/// `video_loop_action` ORDER: `!playing` -> `Held` first refusal, even when looping is on — a held
+/// film a tick from its end must not be rewound underneath the hand. `video_loop_tick` rebases the
+/// clock on `Held` (`from = position()`, `at = now`), else a minute-long hold near the end reads
+/// as past its end on release and wraps on the next tick (same fix as
+/// `src/ui/preview_window/pin_model.rs::PinTransport::released`).
 #[test]
 fn a_held_film_is_neither_begun_again_nor_left_with_a_clock_that_ran_on() {
     let looped = VideoLoop {
@@ -869,14 +829,13 @@ fn a_held_film_is_neither_begun_again_nor_left_with_a_clock_that_ran_on() {
     );
 }
 
-/// A film the jump on screen says is not to go round is not begun again, whatever the clock under
-/// it says — which is the half of a pinned loop mpv has no other road for.
+/// `video_loop_action` with `loops == false` -> `CarryOn`, whatever the clock says: the pin's
+/// `End of File` mode (or the hover loop switch) is asked live at the tick, never stored in the
+/// record.
 ///
-/// The jump is asked at the tick rather than remembered with the record, and it has to be, because
-/// the record is made where a player is begun: mpv is begun once by the *hover* and kept when the
-/// film is pinned, so a film the hover played once under its own jump is one the pin's jump has to
-/// be able to loop — and one the hover was looping is one a pin's step, or a switch that is off,
-/// has to be able to leave alone at the end (see `pin_video_loops`).
+/// WHY live (`pin_video_loops`): the record is made where a player begins — mpv is begun once by
+/// the hover and kept when pinned — so a film the hover looped must be left alone once a pin's
+/// mode says so, and a film the pin loops must wrap even if the hover did not.
 #[test]
 fn a_film_the_jump_does_not_loop_is_left_to_its_own_end() {
     let looped = VideoLoop {
@@ -898,14 +857,10 @@ fn a_film_the_jump_does_not_loop_is_left_to_its_own_end() {
     );
 }
 
-/// A film whose folder holds a sidecar beside it is answered with that sidecar's path, which is
-/// the whole of what the reader is for.
-///
-/// The folder really does hold the file here — the geometry is written with the path a probe would
-/// have found beside it, and the walk that finds it is `video_launch::sidecar_for`, whose own
-/// matching is tested where it lives. What is asserted here is the reader's half: the answer the
-/// probe left is the answer the launch is given, so a hover draws a film beside a subtitle file
-/// without ever reading the folder again (see `video_sidecar`).
+/// `dimensions::video_sidecar` returns the cached `VideoGeometry::sidecar` verbatim. The folder
+/// holds the file here, but the walk that finds it is `video_launch::sidecar_for` (tested in its
+/// own module); this only asserts the reader half — the probe's held answer is the launch's, with
+/// no second folder read.
 #[test]
 fn a_probed_film_whose_folder_holds_a_sidecar_is_answered_with_that_path() {
     let dir = std::env::temp_dir().join(format!("sidecar-held-{}", std::process::id()));
@@ -927,8 +882,8 @@ fn a_probed_film_whose_folder_holds_a_sidecar_is_answered_with_that_path() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A film whose folder holds no sidecar is answered with nothing, and that is not the same answer
-/// as a film nothing has probed: the probe ran and found none, which is a fact about the file.
+/// A probed film whose folder holds no sidecar caches `sidecar: None`; `video_sidecar` answers
+/// `None` without re-reading the folder.
 #[test]
 fn a_probed_film_whose_folder_holds_no_sidecar_is_answered_with_nothing() {
     let dir = std::env::temp_dir().join(format!("sidecar-none-{}", std::process::id()));
@@ -948,15 +903,12 @@ fn a_probed_film_whose_folder_holds_no_sidecar_is_answered_with_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The sidecar is answered out of the probe's held answer and not by looking again, which is the
-/// whole of what moving the walk bought.
+/// `video_sidecar` must answer from the cached geometry, not from the folder: the cache is seeded
+/// with a sidecar path that does not exist on disk (answer and folder made to disagree), so a
+/// reader that walked the folder would find nothing. Two reads both return the cached path.
 ///
-/// **This is the half that cannot be asserted any other way, and it is asserted by making the
-/// probe's answer and the folder disagree.** A cached geometry is inserted carrying a sidecar for
-/// a film whose folder holds no subtitle file at all, so a reader that went looking would find
-/// nothing and answer with nothing. The cached path has to come back, twice, because the walk was
-/// the piece of work whose cost grew with the folder and was paid again by every seek, resize,
-/// volume change and track change (see `sidecar_for`).
+/// WHY: the folder `read_dir` (`video_launch::sidecar_for`) was paid again by every seek, resize,
+/// volume change and track change before it moved into the probe.
 #[test]
 fn the_sidecar_is_the_probes_held_answer_rather_than_a_walk_of_the_folder() {
     let dir = std::env::temp_dir().join(format!("sidecar-held-once-{}", std::process::id()));
@@ -964,9 +916,8 @@ fn the_sidecar_is_the_probes_held_answer_rather_than_a_walk_of_the_folder() {
     let video = dir.join("episode.mkv");
     std::fs::write(&video, b"stand-in").expect("a stand-in file is writable");
 
-    // A sidecar named as the probe found one, and deliberately not a file in the folder: the
-    // answer and the folder are made to disagree here, which is the only way a reader that reads
-    // the folder can be caught.
+    // Cached sidecar path deliberately absent from the folder: the only way to catch a reader that
+    // re-walks it.
     let cached = dir.join("episode.en.srt");
     probed_as(&video, measured_with(Some(cached.clone())));
 
@@ -989,13 +940,10 @@ fn the_sidecar_is_the_probes_held_answer_rather_than_a_walk_of_the_folder() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A film with both a sidecar beside it and tracks of its own is drawn with the sidecar, which is
-/// the precedence that has always held and that the change of who finds it must not disturb.
+/// `video_launch::subtitle_filter` precedence: present sidecar > present copied track > `None`.
 ///
-/// The sidecar wins because it is the plainer answer — it needs nothing read out of the file, and
-/// it is the arrangement every player and every tool reads. So this is the same rule seen from the
-/// other end of the new arrangement: the probe's held answer goes in, and the embedded track that
-/// would otherwise have been named is not named at all.
+/// The filter names the sidecar file with no `si=`: a sidecar is one whole subtitle stream, so the
+/// embedded track that would otherwise have been selected is not named at all.
 #[test]
 fn a_sidecar_beside_a_subtitled_film_is_drawn_in_preference_to_its_own_tracks() {
     let dir = std::env::temp_dir().join(format!("sidecar-wins-{}", std::process::id()));
@@ -1005,8 +953,8 @@ fn a_sidecar_beside_a_subtitled_film_is_drawn_in_preference_to_its_own_tracks() 
     let sidecar = dir.join("episode.srt");
     std::fs::write(&sidecar, b"1\n").expect("a stand-in sidecar is writable");
 
-    // A film with two embedded subtitle streams *and* a sidecar: the arrangement where the two
-    // sources could be confused for each other, which is what this pins down.
+    // Two embedded subtitle streams plus a sidecar: both sources present, the case where they
+    // could be confused.
     probed_as(
         &video,
         ProbedGeometry::Measured(VideoGeometry {
@@ -1032,13 +980,10 @@ fn a_sidecar_beside_a_subtitled_film_is_drawn_in_preference_to_its_own_tracks() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The shape a file is *displayed* at is its frame corrected by the shape of its own pixel, and
-/// that is the shape a preview is placed at — a file storing 1080 x 1080 through a 9:16 pixel is
-/// a portrait film, not a square one.
-///
-/// The rule is `displayed_shape`'s, shared with the media engine's own measurement, and it only
-/// ever grows the axis the ratio points at: a square pixel changes nothing, and a ratio the file
-/// never stated (or stated as zero) is a file shown as it holds its frame.
+/// `src/readers/video_player/playback.rs::displayed_shape` contract: `n > d` stretches width,
+/// `n < d` stretches height (round half up, `max(1)`); `n == d`, zero size or zero aspect returns
+/// the input unchanged. UNIT: pixels; the displayed shape is the preview box and both players'
+/// surface size.
 #[test]
 fn the_displayed_shape_of_a_frame_is_its_own_shape_corrected_by_its_pixel() {
     assert_eq!(
@@ -1070,13 +1015,12 @@ fn the_displayed_shape_of_a_frame_is_its_own_shape_corrected_by_its_pixel() {
     );
 }
 
-/// The pixel aspect comes out of the same one pass as the frame, and the streams that are not
-/// pictures printing `N/A` neither become the ratio nor erase the frame's own pair.
+/// `parse_pixel_aspect` reads `sample_aspect_ratio` off the first video stream only — non-video
+/// streams print `N/A`, which must neither become the ratio nor erase the picture's own — while
+/// `parse_video_picture` returns the raw frame pair; `video_player::displayed_shape` joins them.
 ///
-/// The capture is one FFprobe wrote for a film storing 1080 x 1080 that displays as 9:16, with a
-/// subtitle stream and an audio stream printed after its picture: the shape of the file is the
-/// *pair* of answers below, and `displayed_shape` is what joins them into the box a hover is
-/// placed at.
+/// Real FFprobe capture: a 1080 x 1080 film with `sample_aspect_ratio=9:16`, audio and subtitle
+/// streams after the picture.
 #[test]
 fn an_anamorphic_file_answers_the_pixel_shape_of_its_first_picture() {
     let probe = "index=0\n\
@@ -1118,8 +1062,7 @@ fn an_anamorphic_file_answers_the_pixel_shape_of_its_first_picture() {
         "which together are the portrait shape the film is displayed at"
     );
 
-    // A file whose pixels are square: the pair is the shape and the ratio changes nothing, so
-    // every ordinary film keeps the box it always had.
+    // Square pixels (`1:1`): frame pair is the shape, ratio changes nothing.
     let square = "index=0\n\
                   codec_type=video\n\
                   codec_name=h264\n\
@@ -1145,8 +1088,8 @@ fn an_anamorphic_file_answers_the_pixel_shape_of_its_first_picture() {
         "so nothing about a normal file's preview changes"
     );
 
-    // The ratio a probe never printed is no ratio at all, and `probe_video_header` reads that as
-    // the square pixel rather than as a shape of its own.
+    // Unstated ratio or `0:n` -> `None`; `probe_video_header` defaults `None` to `(1, 1)` (square
+    // pixel), never to its own shape.
     assert_eq!(
         parse_pixel_aspect("codec_type=video\nwidth=640\nheight=480\n"),
         None,

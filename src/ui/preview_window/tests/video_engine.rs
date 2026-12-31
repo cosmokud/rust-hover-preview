@@ -1,13 +1,12 @@
 use super::*;
 
-/// The router's question about a video, against the machine it runs on: whether FFmpeg's
-/// player is installed here, whether the media engine can decode this file, which of the
-/// three answers the router reaches, and what the geometry probe has to say about it.
+/// Manual probe of video routing on the real machine: for each `;`-separated path in
+/// `RHP_VIDEO_PROBE`, prints the `ffplay_available`/`plays_video_natively` pair,
+/// `HoverFacts::is_video`, `video_player::{can_play, plays}`, `probe_video_geometry`, `[video]`
+/// membership, the `VideoRoute` reached (four arms), and for `VideoRoute::MediaEngine` a real
+/// session's frame count plus a seek and a paused seek.
 ///
-/// It is the probe beside this one's counterpart for pictures, and it is ignored for the same
-/// reason — it reads real files and starts a real media stack.
-///
-/// Run it by hand:
+/// Ignored: reads real files and starts the media stack.
 ///
 /// ```text
 /// cargo test video_engine_probe -- --ignored --nocapture
@@ -20,12 +19,10 @@ fn video_engine_probe() {
         return;
     };
 
-    // Both halves, because the name reads as a question about whether this machine can play
-    // video and is not one: what it answers is whether the media engine is the *only* player
-    // here, which is the absence of FFmpeg's rather than the presence of a decoder. Printed
-    // together so the two cannot be read as contradicting each other, and it is the first of
-    // the two that settles the routing wherever FFmpeg is installed — so where it reads true,
-    // everything below it is read for the record rather than because the answer is in doubt.
+    // GOTCHA: `plays_video_natively()` is `!ffplay_available()`, not a decode answer — true means
+    // FFmpeg's player is absent and the media engine is the only player. Printed beside
+    // `ffplay_available` so the pair cannot read as contradictory; with FFmpeg installed the first
+    // settles routing and the rest is for the record.
     println!(
         "ffmpeg installed = {}, so plays_video_natively = {}",
         crate::formats::codecs::ffplay_available(),
@@ -80,11 +77,9 @@ fn video_engine_probe() {
             }
         );
 
-        // And the half of the question no probe answers: a file the engine can decode is a
-        // file a preview of which is nothing at all if the engine cannot draw it either. So
-        // the engine is started over the file the way the preview starts one, frames are
-        // asked for the way the preview loop asks for them, and what comes back is counted.
-        // The volume is nothing, so nothing is heard of this.
+        // The route can pick the media engine while the engine still cannot draw the file:
+        // `can_play` probes decoder/converter acceptance, not frames. Start a session the way the
+        // preview does (volume 0 = muted, loop on), pull `copy_frame_into` frames, count them.
         if media_engine_plays(&path) {
             video_player::play(&path, 320, 240, 0, probed_picture(&path, 320, 240), true);
             println!("a session over it started: {}", video_player::is_playing());
@@ -93,10 +88,10 @@ fn video_engine_probe() {
             let mut frames = 0;
             let waited = Instant::now();
 
-            // A file the engine cannot draw has no frame to take however long it is watched,
-            // and the app only finds out when its give-up has run — so a file with no frame
-            // after the shorter wait is watched for the longer one, which is where the answer
-            // `failing_path` gives is due (see `video_player::FIRST_FRAME_GIVE_UP`).
+            // A file the engine cannot draw yields no frame however long it is watched, and the app
+            // only learns it at `FIRST_FRAME_GIVE_UP` (3 s in
+            // `src/readers/video_player/playback.rs`). So wait 600 ms, then on to 3.6 s — past where
+            // `failing_path()` becomes due.
             for limit in [600u64, 3600] {
                 while waited.elapsed() < Duration::from_millis(limit) {
                     if video_player::copy_frame_into(&mut pixels).is_some() {
@@ -115,9 +110,10 @@ fn video_engine_probe() {
                 waited.elapsed().as_millis()
             );
 
-            // And a seek, which is what dragging a pinned video's bar does — asked for late in
-            // the session on purpose, because that is when a bar is dragged, and a seek that
-            // is dropped for arriving after a give-up is a bar that does nothing at all.
+            // Seek 3.3 s into the session (past `SEEK_GIVE_UP`, 3 s of session age —
+            // `src/readers/video_player/playback.rs::SEEK_GIVE_UP`) as a dragged pin bar would: a
+            // seek still waiting on metadata past that bound is dropped, leaving a bar that does
+            // nothing.
             if frames > 0 {
                 while waited.elapsed() < Duration::from_millis(3300) {
                     video_player::copy_frame_into(&mut pixels);
@@ -138,10 +134,9 @@ fn video_engine_probe() {
                     video_player::position()
                 );
 
-                // And the same seek with the file held where it is, which is the other half of
-                // what a bar dragged on a paused pin has to do: the second it is drawn at moves
-                // with the hand (the app writes that one down itself), and the picture has to
-                // follow it too — which is a frame the engine hands over while it is paused.
+                // Seek while paused (a bar dragged on a paused pin): the transport clock is the
+                // app's own, but the picture must follow too — a frame handed over while the
+                // engine is paused (`set_paused` clears `drawn`, forcing a redraw).
                 let held_target = target * 0.3;
                 video_player::set_paused(true);
                 video_player::seek(held_target);
@@ -189,14 +184,13 @@ fn video_engine_probe() {
     }
 }
 
-/// A video that has not been probed yet is a hover that is waiting, so its box is the
-/// wait's — and the probe's answer, whatever it is, is what the box becomes: a shape
-/// is the shape, and a file with nothing to measure is the box FFmpeg's player is
-/// given rather than one the probe is asked for again.
+/// `video_box` contract: unprobed -> `(office_preview::WAITING_BOX, office_preview::WAITING_BOX)`
+/// (the hover waits for the probe); `Measured` -> the displayed shape; `Unmeasurable` ->
+/// `(1920, 1080)` for `Ffplay | Mpv` and `None` (hover dropped) for `MediaEngine | NoPreview` —
+/// cached, never re-probed.
 #[test]
 fn a_video_that_has_not_been_probed_waits_in_the_waiting_box() {
-    // A folder of this module's own, and a name no other test uses: the cache is
-    // shared, and what this test puts in it must be its own key.
+    // Unique temp path: `video_geometry_cache()` is process-global, so this test needs its own key.
     let folder = std::env::temp_dir()
         .join("rust-hover-preview-video-tests")
         .join("probe-box");
@@ -218,8 +212,8 @@ fn a_video_that_has_not_been_probed_waits_in_the_waiting_box() {
         "an unprobed video is placed as the wait for its probe"
     );
 
-    // The answer the probe gives is what the hover is placed at, and it is read from
-    // the cache rather than measured again.
+    // A measured answer places the hover at `geometry.width/height`, read from the cache (no
+    // probe runs here).
     video_geometry_cache().insert(
         key.clone(),
         ProbedGeometry::Measured(VideoGeometry {
@@ -239,9 +233,8 @@ fn a_video_that_has_not_been_probed_waits_in_the_waiting_box() {
     );
     assert_eq!(video_box(&path), Some((640, 360)));
 
-    // A file the probe could not measure is not a file to probe again: where a player is
-    // going to be handed it anyway it is the box that player is given, and where no player
-    // will take it at all the hover is dropped rather than laid out.
+    // `Unmeasurable` is cached as answered: the 16:9 box where a player (`Ffplay`/`Mpv`) will be
+    // handed the file anyway, `None` (drop) where no player takes it.
     video_geometry_cache().insert(key, ProbedGeometry::Unmeasurable);
     assert_eq!(
         video_box(&path),
@@ -255,30 +248,28 @@ fn a_video_that_has_not_been_probed_waits_in_the_waiting_box() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// Which engine plays a video is decided by the choice, the fallback switch, the machine and the
-/// file's size, and the whole of the rule is `resolve_video_engine` — so this is the rule asked with
-/// stub answers rather than with the machine the test happens to run on.
+/// `resolve_video_engine` contract, asked with stub `installed`/`can_play` closures rather than the
+/// machine's own: engine choice + fallback switch + install state + probed pixels decide the route.
 ///
-/// `Best` prefers mpv wherever the machine has it, whatever the file weighs and whether it could be
-/// measured at all; a machine without it answers the file's own rule — the media engine for a film
-/// at or below the pixel threshold, and FFmpeg's player for a bigger one or for a film nobody
-/// measured. `Hybrid` is that size rule stated plainly, so mpv is not part of it. An explicit choice
-/// is itself alone with the fallback off and a walk of the order with it on, and a choice naming an
-/// engine the machine has not got is ignored as `Best`, since a row that is greyed names a player
-/// that is not here.
+/// `Best` with mpv installed walks `VIDEO_ENGINES` (mpv first, wins whenever it can play, whatever
+/// the weight); `Best` without mpv and `Hybrid` use the size rule — `Ffmpeg` for a film above
+/// `VIDEO_FFMPEG_ABOVE_PIXELS` or unmeasured (`None`), `Native` otherwise, mpv excluded. `Hybrid`
+/// ignores the fallback switch. An explicit choice is alone with fallback off; with it on,
+/// `Native`/`Ffmpeg` reach only the other of the pair (never mpv) while chosen `Mpv` reaches both.
+/// A choice the machine cannot supply (`!installed(choice)`) is replaced by `Best` first — reachable
+/// because the `Mpv`/`Ffmpeg` tray rows are picker submenus and never greyed (stale pick after an
+/// uninstall); `Hybrid` also needs ffplay installed.
 #[test]
 fn a_video_is_played_by_whichever_engine_the_choice_and_the_machine_leave_to_it() {
     let all_installed = |_| true;
     let all_play = |_| true;
     let nothing_plays = |_| false;
-    // A machine without mpv, which is the machine this rule was written for: every other engine is
-    // here, and the answers below are the ones it gave before mpv existed.
+    // Stub machine without mpv: every other engine installed; the pre-mpv answers.
     let without_mpv = |engine: VideoEngine| engine != VideoEngine::Mpv;
     let big = Some(VIDEO_FFMPEG_ABOVE_PIXELS + 1);
     let small = Some(VIDEO_FFMPEG_ABOVE_PIXELS - 1);
 
-    // `Best` is mpv wherever it is installed, whatever the file weighs and whether it could be
-    // measured at all.
+    // Best with mpv installed: mpv is first in `VIDEO_ENGINES` and wins for every file.
     for (pixels, what) in [
         (big, "a film above the threshold"),
         (small, "a film at or below it"),
@@ -291,8 +282,7 @@ fn a_video_is_played_by_whichever_engine_the_choice_and_the_machine_leave_to_it(
         );
     }
 
-    // And the hybrid, which is the size rule stated plainly: the size of the file decides which
-    // engine is preferred, and mpv is not part of it.
+    // Hybrid: the size rule alone (mpv excluded, fallback switch ignored).
     assert_eq!(
         resolve_video_engine(VideoEngine::Hybrid, false, big, all_installed, all_play),
         Some(VideoEngine::Ffmpeg),
@@ -321,7 +311,7 @@ fn a_video_is_played_by_whichever_engine_the_choice_and_the_machine_leave_to_it(
         "unless there is no FFmpeg to hand it to, and the engine is all there is"
     );
 
-    // Where there is no mpv, `Best` is the answer it has always been.
+    // Best without mpv: the size rule (threshold from `VIDEO_FFMPEG_ABOVE_PIXELS`).
     assert_eq!(
         resolve_video_engine(VideoEngine::Best, true, big, without_mpv, all_play),
         Some(VideoEngine::Ffmpeg),
@@ -333,7 +323,7 @@ fn a_video_is_played_by_whichever_engine_the_choice_and_the_machine_leave_to_it(
         "a film at or below it is drawn by the media engine"
     );
 
-    // An explicit engine is itself, and the size has nothing to do with it.
+    // Explicit choice: itself, regardless of size.
     assert_eq!(
         resolve_video_engine(VideoEngine::Native, true, big, all_installed, all_play),
         Some(VideoEngine::Native),
@@ -345,7 +335,7 @@ fn a_video_is_played_by_whichever_engine_the_choice_and_the_machine_leave_to_it(
         "and a chosen mpv plays it whether or not the fallback is on"
     );
 
-    // A machine with no FFmpeg on it loses the FFmpeg half of every order.
+    // No FFmpeg installed: the `Ffmpeg` candidate is retained away, leaving `Native`.
     assert_eq!(
         resolve_video_engine(
             VideoEngine::Best,
@@ -365,7 +355,7 @@ fn a_video_is_played_by_whichever_engine_the_choice_and_the_machine_leave_to_it(
          rather than a broken one"
     );
 
-    // The fallback decides what an explicit choice does with a file it cannot play.
+    // Fallback switch: what an explicit `Native` does with a film it cannot play.
     assert_eq!(
         resolve_video_engine(VideoEngine::Native, false, small, all_installed, |engine| {
             engine == VideoEngine::Ffmpeg
@@ -381,8 +371,8 @@ fn a_video_is_played_by_whichever_engine_the_choice_and_the_machine_leave_to_it(
         Some(VideoEngine::Ffmpeg),
         "with the fallback on the same file is played by the next engine of the order instead"
     );
-    // An explicit choice keeps the meaning it had before mpv existed: its fall-through is the pair
-    // it always walked, so mpv is playable here and is still never the answer.
+    // Pre-mpv fall-through pair: explicit `Native`/`Ffmpeg` with fallback on never reaches mpv,
+    // even when `can_play(Mpv)` is true.
     assert_eq!(
         resolve_video_engine(VideoEngine::Native, true, small, all_installed, |engine| {
             engine == VideoEngine::Ffmpeg || engine == VideoEngine::Mpv
@@ -390,7 +380,7 @@ fn a_video_is_played_by_whichever_engine_the_choice_and_the_machine_leave_to_it(
         Some(VideoEngine::Ffmpeg),
         "an explicit native choice that cannot play the film reaches FFmpeg's player and never mpv"
     );
-    // A chosen mpv is the exception: it still falls through to both the others.
+    // Chosen `Mpv` with fallback on is the exception: it falls through to both others.
     assert_eq!(
         resolve_video_engine(VideoEngine::Mpv, true, small, all_installed, |engine| {
             engine == VideoEngine::Ffmpeg || engine == VideoEngine::Native
@@ -425,12 +415,10 @@ fn a_video_is_played_by_whichever_engine_the_choice_and_the_machine_leave_to_it(
     );
 }
 
-/// The media engine is not asked about a file the route settles on FFmpeg's player for, and what
-/// that saves is not only a lock: the two extensions the video list shares with the text lists are
-/// settled by whether the file holds MPEG-TS packets, which is an open and a read of it. So a film
-/// above the threshold on a machine with FFmpeg on it answers its routing from the install alone,
-/// and the decoder chain the engine would be asked to build is never built for a file FFmpeg's
-/// player will take.
+/// `resolve_video_engine` returns the first installed candidate whose `can_play` is true, so a film
+/// above the threshold on a machine with FFmpeg's player settles on `Ffmpeg` without asking
+/// `can_play(Native)` — the media engine's decoder-chain probe (`video_player::plays`) is skipped
+/// for a file FFmpeg's player takes anyway.
 #[test]
 fn the_media_engine_is_not_asked_where_the_route_settles_on_ffplay() {
     let engine = resolve_video_engine(
@@ -454,9 +442,9 @@ fn the_media_engine_is_not_asked_where_the_route_settles_on_ffplay() {
     );
 }
 
-/// The geometry probe runs FFmpeg's passes for every choice that may hand the film to FFmpeg's
-/// player, so that a film it reaches is given a geometry; an explicit native choice with nothing to
-/// hand the film on is the engine alone, and a machine with no `ffplay` runs none of them.
+/// `probe_runs_ffmpeg` contract: `!engine_alone && ffplay_installed`, where `engine_alone` is
+/// `Native` with either the fallback off (the closure is never called) or `engine_takes_the_film()`
+/// true. Non-`Native` choices return `ffplay_installed`; no `ffplay` runs none of the passes.
 #[test]
 fn the_probe_runs_ffmpeg_for_every_choice_that_may_hand_the_film_over() {
     assert!(
@@ -472,8 +460,8 @@ fn the_probe_runs_ffmpeg_for_every_choice_that_may_hand_the_film_over() {
         "an explicit FFmpeg choice is FFmpeg's player and needs its passes"
     );
 
-    // An explicit native choice is the engine alone: with the fallback off the film is never handed
-    // on, so the engine is not even asked, and with it on it is asked only to learn the answer.
+    // Explicit `Native`: fallback off -> engine alone without asking the closure; fallback on -> the
+    // closure is asked once, and FFmpeg's passes run only when the engine declines the film.
     assert!(
         !probe_runs_ffmpeg(VideoEngine::Native, false, true, || {
             panic!("the engine was asked with the fallback off")
@@ -495,9 +483,9 @@ fn the_probe_runs_ffmpeg_for_every_choice_that_may_hand_the_film_over() {
     );
 }
 
-/// The path a launch runs comes through the same seam the router picks an engine at: the setting's
-/// own text where it names a file that is still there, and the first install where it is empty or
-/// has gone. Nothing is spawned here — this is the answer a launch is handed, not the launch.
+/// `video_hw::mpv_program` (via `codecs::resolve_mpv`): chosen `config.mpv_path` while it is a
+/// file, else `installs.first()`; empty/whitespace-only is unpicked and falls back the same way.
+/// Pure resolution — nothing is spawned here.
 #[test]
 fn a_launch_resolves_the_picked_mpv_through_the_same_seam() {
     let installs = vec![
@@ -529,11 +517,10 @@ fn a_launch_resolves_the_picked_mpv_through_the_same_seam() {
     );
 }
 
-/// **A player fallback is available only where one would actually take the film.** FFmpeg's
-/// player installed answers for `Best` and `Hybrid` (which always walk the media-engine/FFmpeg
-/// pair), and for a chosen `Native` only with the fallback switch on. An explicit `Mpv` or
-/// `Ffmpeg` is never a media-engine fallback; where none is here the hover retries the engine
-/// as the picture alone rather than handing the file to nobody.
+/// `a_player_fallback_is_available` contract: `Mpv`/`Ffmpeg` -> `false`; `Native` -> fallback switch
+/// && `ffplay_is_here()`; `Best`/`Hybrid` -> `ffplay_is_here()` (size rule ignores the fallback
+/// switch). Where no fallback is available the hover retries the media engine picture-only instead
+/// of handing the file to a player (`video_player::retry_video_only`; else `mark_unplayable`).
 #[test]
 fn a_player_fallback_is_available_only_where_one_would_take_the_film() {
     stand_mpv_in(Some(false));

@@ -1,11 +1,14 @@
-//! Working in a page of text: where a press anchors a selection, what a scroll does with it, and
-//! what the page's own commands in the pin's menu do (see `text_selection` and `pointer`).
+//! Tests for a pinned text page: selection press ladder and drags, drag/find scrolling, pinned
+//! `PinMenuPage::Text` commands, resize reflow, reader font scale, redraws, pinned archive pages.
+//! XREF: `src/ui/preview_window/text_selection.rs`, `src/ui/preview_window/pointer.rs`,
+//! `src/ui/preview_window/pin_menu.rs`, `src/ui/preview_window/load.rs`.
 
 use super::*;
 
-/// A page of text put where a press and a menu answer against it, with the media slot put back
-/// when the guard is dropped: what a selection is made in is the lines the frame holds, and a
-/// test has no document to read them out of (see `TextPreviewState`).
+/// Guard installing a synthetic full-mode text page (`MediaType::Text`, 200x100, one empty 20-px
+/// `FrameLine` with `source: (0, 0)`, `visible_lines: 2`) in `CURRENT_MEDIA`; `Drop` restores the
+/// previous media. Press/menu unit tests act on `TextPreviewState::lines` only; the fake path has
+/// no document behind it. XREF: `src/ui/preview_window/media_types.rs::TextPreviewState`.
 pub(super) struct TextPagePutBack(Option<MediaData>);
 
 impl TextPagePutBack {
@@ -25,8 +28,8 @@ impl TextPagePutBack {
             scrollable_lines: 2,
             scrollbar: None,
             dragging: false,
-            // A line is all a press on `Select All` asks the frame to hold: what the command
-            // does is measured against the lines themselves and not against what they draw.
+            // WHY one empty line: `select_all_text_preview` only checks `lines.is_empty()` and
+            // writes the document-coordinate sentinel; painted runs are never inspected.
             lines: vec![text_preview::FrameLine {
                 top: 0,
                 height: 20,
@@ -62,8 +65,9 @@ impl Drop for TextPagePutBack {
     }
 }
 
-/// A pin stood up for a test and whatever was there before put back when the guard is dropped,
-/// even when the test is done by panicking (see `stand_pin`).
+/// Guard taking any standing pin out via `take_pin_for_a_test` and putting it back with
+/// `stand_pin` on `Drop` (runs on panic unwind too).
+/// XREF: `src/ui/preview_window/pin_window.rs::stand_pin`.
 pub(super) struct PinPutBack(Option<PinnedPreview>);
 
 impl PinPutBack {
@@ -78,7 +82,7 @@ impl Drop for PinPutBack {
     }
 }
 
-/// What the page's text state holds selected now, if anything.
+/// `CURRENT_MEDIA.text_state.selection` (document coordinates), `None` when absent or poisoned.
 fn selection_now() -> Option<text_preview::Selection> {
     CURRENT_MEDIA.lock().ok().and_then(|media| {
         media
@@ -88,7 +92,8 @@ fn selection_now() -> Option<text_preview::Selection> {
     })
 }
 
-/// The word a double click took, if the page is still holding one for the drag that followed it.
+/// `CURRENT_MEDIA.text_state.word_drag`: word taken by the last press 2 and kept for its drag
+/// (`None` after `end_text_selection` or a press 1/3+; `begin_text_selection`).
 fn word_drag_now() -> Option<text_preview::Selection> {
     CURRENT_MEDIA.lock().ok().and_then(|media| {
         media
@@ -98,7 +103,8 @@ fn word_drag_now() -> Option<text_preview::Selection> {
     })
 }
 
-/// Whether the page's text state is holding a drag open now.
+/// `CURRENT_MEDIA.text_state.selecting`: a selection drag is armed (`true` after presses 1-2,
+/// `false` after press 3+ and `end_text_selection`).
 fn selecting_now() -> bool {
     CURRENT_MEDIA
         .lock()
@@ -112,17 +118,20 @@ fn selecting_now() -> bool {
         .unwrap_or(false)
 }
 
-/// A pin a menu can be placed against: a picture with room on the screen beside it for the whole
-/// panel (see `pin_chrome::menu_popup_from_point`).
+/// `PinnedPreview::for_test()` (`picture.png` stand-in) with `content` `(100, 100, 500, 420)`.
+/// Menu placement uses `pin.menu.point` in the display work area, not this box
+/// (`src/ui/preview_window/pin_menu.rs::pinned_menu_paint` ->
+/// `src/text/pin_chrome/menu.rs::menu_popup_from_point`).
 fn a_pin_whose_menu_fits_the_screen() -> PinnedPreview {
     let mut pin = PinnedPreview::for_test();
     pin.content = (100, 100, 500, 420);
     pin
 }
 
-/// A page of a test's own with one painted line on it and nothing done to it yet: every character
-/// is ten pixels wide, so a point can be put on a character's cell by counting them, and no press,
-/// no word and no selection is left over from an earlier one (see `TextPagePutBack`).
+/// Replaces the current `TextPreviewState::lines` with one 20-px `FrameLine` for `text`: one run at
+/// x = 0 with width = chars * 10 and `advances: None`, so every cell is 10 px (`x / 10` is the
+/// character index under a point). Clears `selection`, `word_drag`, `selecting`, `drag_pointer` and
+/// `click_run` so the next press starts a fresh click run (`begin_text_selection`).
 fn put_painted_line(text: &str) {
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(state) = media.as_mut().and_then(|media| media.text_state.as_mut()) {
@@ -147,10 +156,11 @@ fn put_painted_line(text: &str) {
     }
 }
 
-/// A second press on the page, inside the time and box the machine reads a double click in, takes
-/// the word under the hand rather than leaving the empty selection a single press makes — and the
-/// word stays whole, because the drag a second press arms is grown by whole runs of characters
-/// (see `begin_text_selection` and `extend_word_selection`).
+/// Second press inside `within_double_click` time/box takes the word under the pointer instead of
+/// the empty caret selection of press 1, and arms a drag (`selecting = true`, `word_drag =
+/// Some(word)`) that grows by whole runs (`extend_word_selection`).
+/// XREF: `src/ui/preview_window/text_selection.rs::begin_text_selection`,
+/// `src/text/text_preview/frame.rs::extend_word_selection`.
 #[test]
 fn a_second_press_on_a_word_takes_the_whole_of_it() {
     let _room = the_room_to_itself();
@@ -158,7 +168,7 @@ fn a_second_press_on_a_word_takes_the_whole_of_it() {
 
     put_painted_line("hello world");
 
-    // The middle of the `l` at index 2, which is the third ten-pixel cell of the run.
+    // Middle of cell index 2 (the first `l` of "hello", third 10-px cell): x = 25, y = 10.
     assert!(
         begin_text_selection(25, 10),
         "a press on the page is the page's"
@@ -172,7 +182,7 @@ fn a_second_press_on_a_word_takes_the_whole_of_it() {
         "a first press is an empty selection where it landed"
     );
 
-    // The same point again, well inside the double click time any machine is set to.
+    // Same point immediately after: `within_double_click` passes (GetDoubleClickTime and box).
     assert!(
         begin_text_selection(25, 10),
         "a second press is the page's too"
@@ -192,12 +202,12 @@ fn a_second_press_on_a_word_takes_the_whole_of_it() {
     );
 }
 
-/// Pressing the same place again climbs the ladder a reader knows: the second press takes the word
-/// under the hand, and the third takes the whole line that word is on — the jump made when a word
-/// is not enough and the page is more than is wanted. A press after the third stays on the line
-/// rather than walking off the end of the ladder, and no drag is armed behind it: a line is whole
-/// already, and a hand that moved a little would cut the highlight back to a word (see
-/// `begin_text_selection` and `line_in`).
+/// Click ladder at one point: press 2 takes the word, press 3 takes the whole document line
+/// (`line_in`: anchor `(line, 0)`, caret `(line + 1, 0)`), press 4+ stays on the line
+/// (`click_run` saturates into `(3..)`). Press 3+ sets `selecting = false`: no drag is armed, so
+/// `extend_text_selection` returns `Some(false)` and the line is not cut back to a word.
+/// XREF: `src/ui/preview_window/text_selection.rs::begin_text_selection`,
+/// `src/text/text_preview/frame.rs::line_in`.
 #[test]
 fn a_third_press_on_a_word_takes_the_whole_of_the_line() {
     let _room = the_room_to_itself();
@@ -258,26 +268,25 @@ fn a_third_press_on_a_word_takes_the_whole_of_the_line() {
     );
 }
 
-/// What the word a double click took is kept for is the drag that follows it, and that drag is
-/// grown by whole runs of characters: the hand that has reached another word takes all of it, one
-/// that has come back over the word the press took leaves it whole, and the release is what gives
-/// the word up — a press of its own begins a drag grown by the character. That is the gesture every
-/// editor has, and what makes a word taken on its last letter survive the first small move of the
-/// hand (see `extend_word_selection`).
+/// `word_drag` keeps the double-press word for the following drag: a hand reaching another word
+/// takes that whole run (gap included), one still inside the original word leaves it whole, and
+/// `end_text_selection` clears `word_drag` so the next press starts a character-wise drag.
+/// XREF: `src/text/text_preview/frame.rs::extend_word_selection`,
+/// `src/ui/preview_window/text_selection.rs::end_text_selection`.
 #[test]
 fn a_drag_after_a_double_click_grows_the_highlight_by_whole_words() {
     let _room = the_room_to_itself();
     let _media = TextPagePutBack::put();
     put_painted_line("hello world");
 
-    // A double click on the `l` at index 2 takes `hello` and arms the drag that follows it.
+    // Press pair on cell index 2 (`l` of "hello"): takes "hello" and arms the word drag.
     assert!(
         begin_text_selection(25, 10) && begin_text_selection(25, 10),
         "the pair of presses is the page's"
     );
 
-    // The middle of the `r` of `world`, which a drag grown by the character would have stopped
-    // inside.
+    // Middle of `r` in "world" (x = 85): a character drag would stop inside the word; the word
+    // drag takes it whole.
     assert_eq!(
         extend_text_selection(85, 10),
         Some(true),
@@ -313,8 +322,8 @@ fn a_drag_after_a_double_click_grows_the_highlight_by_whole_words() {
         "and the word a double click took goes with the drag it was a drag of"
     );
 
-    // The next press is a press of its own: nothing of the pair is left in the page, so the drag
-    // after it is grown the way every other drag is, by the character under the hand.
+    // put_painted_line clears click_run, so this press is run 1 with no word_drag: the drag is
+    // grown by characters.
     put_painted_line("hello world");
     assert!(
         begin_text_selection(85, 10),
@@ -335,9 +344,10 @@ fn a_drag_after_a_double_click_grows_the_highlight_by_whole_words() {
     );
 }
 
-/// A press with Shift held keeps the anchor the selection already has and moves its far end,
-/// while a plain press anchors where it landed: that is the editor's own way of growing a range
-/// a click at a time (see `anchor_for_press`).
+/// `anchor_for_press` picks the anchor for `begin_text_selection`: Shift keeps an existing
+/// selection's anchor (only the caret end moves to the press), a plain press anchors at the press,
+/// and Shift with nothing selected anchors at the press too.
+/// XREF: `src/ui/preview_window/text_selection.rs::anchor_for_press`.
 #[test]
 fn a_press_with_shift_extends_the_selection_it_already_has() {
     let held = text_preview::Selection {
@@ -362,9 +372,12 @@ fn a_press_with_shift_extends_the_selection_it_already_has() {
     );
 }
 
-/// A page of a real file, loaded the way a pin loads one: a copy is taken of the document rather
-/// than of the frame, so a test asking for one has to have a document to read it out of (see
-/// `text_of`). The pin a full-mode page is read from is stood up by the caller.
+/// Writes `text` to `<temp>/rust-hover-preview-text-selection/<name>` and loads it via
+/// `load_text_preview(..., current_text_options())` (`full_mode = pinned()`, so the caller must
+/// have a pin standing for `text_state` to exist). A real file backs `text_of` copies
+/// (`text_preview_clipboard_text`, `find_next`, `find_all`), unlike `TextPagePutBack`.
+/// XREF: `src/ui/preview_window/load.rs::load_text_preview`,
+/// `src/text/text_preview/document.rs::text_of`.
 pub(super) fn a_page_of(text: &str, name: &str, width: u32, height: u32) -> Option<MediaData> {
     let folder = std::env::temp_dir().join("rust-hover-preview-text-selection");
     std::fs::create_dir_all(&folder).expect("a test folder");
@@ -381,9 +394,11 @@ pub(super) fn a_page_of(text: &str, name: &str, width: u32, height: u32) -> Opti
     )
 }
 
-/// A copy with nothing selected is the whole page rather than the frame the box shows: the pin's
-/// own `Copy` row asks for the page, and a page longer than its box has more in it than the frame
-/// holds (see `text_preview_clipboard_text`).
+/// `text_preview_clipboard_text` with nothing selected expands to the whole-document sentinel
+/// `(0, 0)..(usize::MAX, usize::MAX)` and copies the document (`text_of`, lines joined `\r\n`),
+/// not the frame's visible lines; the pin's `Copy` row (`TextMenuRow::Copy`) uses this road.
+/// XREF: `src/ui/preview_window/text_selection.rs::text_preview_clipboard_text`,
+/// `src/text/text_preview/document.rs::text_of`.
 #[test]
 fn a_copy_with_nothing_selected_is_the_whole_page() {
     let _room = the_room_to_itself();
@@ -419,9 +434,11 @@ fn a_copy_with_nothing_selected_is_the_whole_page() {
     );
 }
 
-/// A page of text is worked in from edge to edge: the text is what a drag selects and the margins
-/// around it are where a caret at a line's own end goes, so a press anywhere on it is the page's
-/// rather than a handle that carries the window (see `pinned_content_is_the_pins`).
+/// `pinned_content_is_the_pins` is `false` while the on-screen media has `text_state`, so a text
+/// page is worked edge to edge (drag selects, margins place a line-end caret, scrollbar drags)
+/// and the pin's press dispatcher declines it instead of carrying the window.
+/// XREF: `src/ui/preview_window/message_utils.rs::pinned_content_is_the_pins`,
+/// `src/ui/preview_window/pin_input.rs::pinned_press_on`.
 #[test]
 fn a_press_anywhere_on_a_page_of_text_is_the_pages_own() {
     let _room = the_room_to_itself();
@@ -433,8 +450,8 @@ fn a_press_anywhere_on_a_page_of_text_is_the_pages_own() {
         "a page of text is the page's from edge to edge, margins and all"
     );
 
-    // And the press the window procedure makes on it is not the window's to carry: a hand that
-    // lands anywhere on the page begins a selection instead (see `pinned_press`).
+    // pinned_press (pinned_press_on) returns false for text_state media; window_proc then routes
+    // the press to the find card, scrollbar drag or begin_text_selection.
     let pin = overlay_pin((100, 100, 500, 420), PinChrome::always());
     let caption = pin.caption;
     stand_pin(Some(pin));
@@ -443,8 +460,8 @@ fn a_press_anywhere_on_a_page_of_text_is_the_pages_own() {
         "a press inside a page of text begins a selection rather than carrying the window"
     );
 
-    // And the same slot with no text in it is a picture's: a kind with nothing under the pointer
-    // is a handle for moving the window (see `pinned_press`).
+    // Same media with text_state cleared (hover text page or non-text): pinned_content_is_the_pins
+    // is true again, so the press is the window handle (pan or carry; pinned_press).
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
         if let Some(media) = slot.as_mut() {
             media.text_state = None;
@@ -456,9 +473,11 @@ fn a_press_anywhere_on_a_page_of_text_is_the_pages_own() {
     );
 }
 
-/// A press on the page's own `Select All` selects the whole of what the frame shows, and the menu
-/// goes away with the command the way a menu a command was chosen in does (see
-/// `text_menu_row_press` and `select_all_text_preview`).
+/// Pinned `Text` menu row 0 (`TEXT_MENU_ROWS[0] = SelectAll`) runs `select_all_text_preview`:
+/// selection becomes the whole-document sentinel `(0, 0)..(usize::MAX, usize::MAX)` and the
+/// panel closes because `text_menu_row_press` returns `false` for commands.
+/// XREF: `src/ui/preview_window/pin_menu.rs::text_menu_row_press`,
+/// `src/ui/preview_window/text_selection.rs::select_all_text_preview`.
 #[test]
 fn a_press_on_select_all_selects_the_page_and_puts_the_menu_away() {
     let _room = the_room_to_itself();
@@ -472,8 +491,8 @@ fn a_press_on_select_all_selects_the_page_and_puts_the_menu_away() {
         panic!("the page's own menu is up")
     };
 
-    // The middle of the first row, which is the page's own `Select All`: it stands above the rows
-    // the pin shares with a bubble (see `pinned_menu_paint`).
+    // Middle of painted row 0 = the page's own Select All; page-own rows stand above the shared
+    // bubble rows (pinned_menu_paint -> text_menu_rows).
     let (x, y) = (
         (paint.popup.panel.left + paint.popup.panel.right) / 2,
         paint.popup.rows_top + paint.popup.row_height / 2,
@@ -502,10 +521,12 @@ fn a_press_on_select_all_selects_the_page_and_puts_the_menu_away() {
     );
 }
 
-/// A selection drag carried past the edge of the box is followed by the page: the page is taken a
-/// step the way the drag left by, and the selection is grown to the line at the edge the page came
-/// back with, so a range longer than the box shows can be made with the pointer alone (see
-/// `text_drag_step`).
+/// `text_drag_step` while `selecting` with `drag_pointer` vertically outside the box: `y >= height`
+/// -> `(scrolled_by(+3), (x, height + 1))`, `y < 0` -> `(scrolled_by(-3), (x, -1))`
+/// (`TEXT_DRAG_LINES_PER_TICK = 3`, frame px; target clamped to `0..=max_first_line()`); inside the
+/// box, not selecting or no pointer -> `None` (x untested, so a sideways drag does not scroll).
+/// `step_text_drag_selection` scrolls to the returned line then extends to the edge point.
+/// XREF: `src/ui/preview_window/pointer.rs::text_drag_step`.
 #[test]
 fn a_drag_carried_past_the_edge_of_a_page_keeps_selecting() {
     let _room = the_room_to_itself();
@@ -530,8 +551,8 @@ fn a_drag_carried_past_the_edge_of_a_page_keeps_selecting() {
         "the page is longer than the box, so there is somewhere for a drag to follow it to"
     );
 
-    // The drag is put where a hand's own moves would have left it, through the state those moves
-    // write (see `extend_text_selection`).
+    // Writes the state a live drag leaves (selecting, drag_pointer, first_line) directly, as
+    // extend_text_selection / scroll_text_preview would see it.
     let drag = |selecting: bool, pointer: Option<(i32, i32)>, first_line: usize| {
         if let Ok(mut slot) = CURRENT_MEDIA.lock() {
             if let Some(state) = slot.as_mut().and_then(|media| media.text_state.as_mut()) {
@@ -580,10 +601,13 @@ fn a_drag_carried_past_the_edge_of_a_page_keeps_selecting() {
     );
 }
 
-/// A find takes the page to the next place the selection appears and selects it, wherever in the
-/// document that is and whether or not the box was already showing it; and a find with nowhere to
-/// go leaves the page exactly as it was, because the reader asked for the one after this rather
-/// than for the top of the document (see `find_next_in_text_preview`).
+/// `find_next_in_text_preview`: finds the next occurrence of the selection's first-line text
+/// (`text_preview::find_next`: single-line selection = selected text, multi-line = from start to
+/// line end; exact case-sensitive match, wraps around the document), writes
+/// `state.selection = Some(found)` and repaints or scrolls to it (`show_found_in_text_preview`).
+/// No other occurrence -> returns without touching the page (no jump to the top).
+/// XREF: `src/ui/preview_window/text_selection.rs::find_next_in_text_preview`,
+/// `src/text/text_preview/document.rs::find_next`.
 #[test]
 fn a_find_takes_the_page_to_the_next_place_its_selection_appears() {
     let _room = the_room_to_itself();
@@ -591,8 +615,8 @@ fn a_find_takes_the_page_to_the_next_place_its_selection_appears() {
     let _media = TextPagePutBack::put();
     stand_pin(Some(PinnedPreview::for_test()));
 
-    // Forty lines with the word on two of them, so the occurrence that is found is one the box is
-    // not already showing and the page has to move to it.
+    // 40 lines, " needle here" only on lines 5 and 12; the box fits the top (reachable > 0), so
+    // line 12 is off-screen and the find must scroll to it.
     let text: String = (0..40)
         .map(|n| {
             format!(
@@ -642,7 +666,7 @@ fn a_find_takes_the_page_to_the_next_place_its_selection_appears() {
         })
     };
 
-    // The first needle, selected where a reader's own double press would have left it.
+    // Selection over the first "needle" (line 5, chars 7..13), as a double press leaves it.
     select(needle(5, 7));
 
     unsafe { find_next_in_text_preview(hwnd) };
@@ -665,8 +689,7 @@ fn a_find_takes_the_page_to_the_next_place_its_selection_appears() {
         "and from the last of them the search wraps round to the first"
     );
 
-    // A selection the document holds once has no next one, and asking for it leaves the page where
-    // it is rather than taking it back to the top.
+    // Selection on "line 0" (occurs once): find_next returns None, so the page state is unchanged.
     select(text_preview::Selection {
         anchor: (0, 0),
         caret: (0, 6),
@@ -680,9 +703,10 @@ fn a_find_takes_the_page_to_the_next_place_its_selection_appears() {
     );
 }
 
-/// The page's own menu holds the same find the key does: `Find Next` is a command the page answers
-/// on the spot, and the panel goes away with it the way a menu a command was chosen in does (see
-/// `text_menu_row_press`).
+/// Pinned `Text` menu row 3 (`TEXT_MENU_ROWS[3] = FindNext`) answers on the spot through
+/// `find_next_in_text_preview` (find bar closed): the page selection moves to the next occurrence
+/// (`needle` on line 2, chars 2..8); `text_menu_row_press` returns `false`, closing the panel.
+/// XREF: `src/ui/preview_window/pin_menu.rs::text_menu_row_press`.
 #[test]
 fn a_press_on_the_pages_find_next_row_takes_the_page_to_the_next_place() {
     let _room = the_room_to_itself();
@@ -713,8 +737,7 @@ fn a_press_on_the_pages_find_next_row_takes_the_page_to_the_next_place() {
         panic!("the page's own menu is up")
     };
 
-    // The fourth of the page's own rows: `Select All`, `Copy` and `Find` are above it (see
-    // `TEXT_MENU_ROWS`).
+    // Painted row 3 = TEXT_MENU_ROWS[3] (FindNext); Select All, Copy and Find are rows 0..=2.
     let (x, y) = (
         (paint.popup.panel.left + paint.popup.panel.right) / 2,
         paint.popup.rows_top + paint.popup.row_height * 3 + paint.popup.row_height / 2,
@@ -736,9 +759,11 @@ fn a_press_on_the_pages_find_next_row_takes_the_page_to_the_next_place() {
     );
 }
 
-/// The row above `Find Next` opens the bar the key does, and it opens it over the query it was last
-/// left with rather than over nothing: a command chosen from the menu is the same bar `Ctrl`+`F`
-/// asks for (see `text_menu_row_press` and `text_find::open_text_find`).
+/// Pinned `Text` menu row 2 (`TEXT_MENU_ROWS[2] = Find`) calls `text_find::open_text_find` then
+/// `text_find::settle` (same entry as polled `Ctrl`+`F`): opens the bar with the query kept from
+/// the last session ("ne") selected, and queues `SearchAgain`.
+/// XREF: `src/ui/preview_window/pin_menu.rs::text_menu_row_press`,
+/// `src/ui/preview_window/text_find.rs::open_text_find`.
 #[test]
 fn a_press_on_the_pages_find_row_opens_the_bar_it_names() {
     let _room = the_room_to_itself();
@@ -757,8 +782,8 @@ a needle again
         *slot = Some(page);
     }
 
-    // A query the page has been searched with before, and a bar put away again: the row is what has
-    // to bring that query back.
+    // Query "ne" typed into the bar, settled, then FindEdit::Close settled: bar closed, query kept
+    // (FindEdit::Close keeps the query).
     let hwnd = HWND(0x1000 as *mut _);
     text_find::open_text_find();
     text_find::note(FindEdit::Typed('n'));
@@ -776,8 +801,7 @@ a needle again
         panic!("the page's own menu is up")
     };
 
-    // The third of the page's own rows: `Select All` and `Copy` are above it, and `Find Next` below
-    // it (see `TEXT_MENU_ROWS`).
+    // Painted row 2 = TEXT_MENU_ROWS[2] (Find); Select All and Copy above, Find Next below.
     let (x, y) = (
         (paint.popup.panel.left + paint.popup.panel.right) / 2,
         paint.popup.rows_top + paint.popup.row_height * 2 + paint.popup.row_height / 2,
@@ -807,10 +831,12 @@ a needle again
     );
 }
 
-/// A wheel turned with `Ctrl` over a pinned page steps through the sizes the tray's own `Text Size`
-/// offers, one per notch, and a size the configuration left between two of them steps to the next one
-/// in the direction the wheel was turned: the same sizes at both doors, and nothing past either end
-/// of the list (see `text_size_after_notches`).
+/// `text_size_after_notches` walks `FONT_SIZE_CHOICES` (tray `Text -> Font Size`, sorted
+/// 400..=70): one step per notch to the nearest strictly larger/smaller choice, so a config
+/// percent between choices (133) steps to the adjacent choice in the wheel's direction (150/125);
+/// notches past either end (400 up, 70 down) leave the size unchanged.
+/// XREF: `src/ui/preview_window/pointer.rs::text_size_after_notches`,
+/// `src/shell/tray/ids.rs::FONT_SIZE_CHOICES`.
 #[test]
 fn a_ctrl_wheel_steps_through_the_sizes_the_tray_offers() {
     assert_eq!(
@@ -850,10 +876,12 @@ fn a_ctrl_wheel_steps_through_the_sizes_the_tray_offers() {
     );
 }
 
-/// A `Ctrl` and a wheel draws a pinned page again at the next size, in the box it already has, and
-/// the size is the pin's own rather than the file's or the configuration's: the page keeps its place
-/// in the document and what is selected in it, and nothing is drawn at all where the wheel has
-/// nowhere left to go (see `step_pinned_text_size`).
+/// `step_pinned_text_size(hwnd, 1)` reads `reader_text_size()` (page's
+/// `options.font_scale_percent` = 125), steps to 150 and `redraw_pinned_page(hwnd, Some(150))`
+/// re-renders in the same 240x80 box keeping `first_line` 8 and the selection; at the list end
+/// (400 + 1) `percent == size`, so no redraw happens.
+/// XREF: `src/ui/preview_window/pointer.rs::step_pinned_text_size`,
+/// `src/ui/preview_window/pointer.rs::redraw_pinned_page`.
 #[test]
 fn a_control_wheel_draws_a_pinned_page_again_at_another_size() {
     let _room = the_room_to_itself();
@@ -881,7 +909,7 @@ fn a_control_wheel_draws_a_pinned_page_again_at_another_size() {
         *slot = Some(page);
     }
 
-    // Where the reader was: a place in the document with a word of it selected.
+    // Reader state: a two-line selection (3, 0)..(5, 4) and first_line 8, both to be kept.
     let selected = text_preview::Selection {
         anchor: (3, 0),
         caret: (5, 4),
@@ -940,7 +968,8 @@ fn a_control_wheel_draws_a_pinned_page_again_at_another_size() {
         "and where the reader was and what they had selected are kept, reflowed into it"
     );
 
-    // The other way is the size it came from, and the size is held for as long as the pin lives.
+    // A notch back returns to 125 (the size it came from); the size lives on
+    // `TextPreviewState.options`.
     let size_now = || {
         CURRENT_MEDIA.lock().ok().and_then(|slot| {
             slot.as_ref()
@@ -956,7 +985,8 @@ fn a_control_wheel_draws_a_pinned_page_again_at_another_size() {
         "a notch the other way is the size it was drawn at before"
     );
 
-    // And nothing is drawn where the wheel has nowhere to go.
+    // At 400 (max choice) a further notch leaves the size unchanged: step_pinned_text_size skips
+    // the redraw.
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
         if let Some(state) = slot.as_mut().and_then(|media| media.text_state.as_mut()) {
             state.options.font_scale_percent = 400;
@@ -970,21 +1000,21 @@ fn a_control_wheel_draws_a_pinned_page_again_at_another_size() {
     );
 }
 
-/// The size a reader put a page to is the reader's own, so it survives the page being laid out
-/// again: the page a relayout installs is read at the configuration's size rather than the pin's, and
-/// what the carry puts back is exactly the value that read replaced (see `keep_text_place`).
-///
-/// A box change no longer comes through that carry — its own seat draws the page at the options the
-/// page already has (see `relayout_text_for_the_box`) — so what still does is a take-up and the step
-/// onto another file (see `PinRelayoutRoad`). Without the carry the size a reader chose would go with
-/// the file they left.
+/// `keep_text_place` copies `first_line`, `selection` and `options.font_scale_percent` from the
+/// page in `CURRENT_MEDIA` onto a replacement `MediaData`; here the replacement is loaded at
+/// `current_text_options()` (configuration scale) and the carry restores the reader's 200 and
+/// `first_line` 4. Box changes do not use this carry (`relayout_text_for_the_box` redraws the
+/// same media at its own options; `relayout_pinned_media` returns `None` for `Text` on
+/// `PinRelayoutRoad::BoxChange`); carriers are `take_pin_relayout` on `PinRelayoutRoad::TakeUp`
+/// (hover-to-pin, walk step onto another file). Without it a walked-to document opens at line 0.
+/// XREF: `src/ui/preview_window/pin_install.rs::keep_text_place`.
 #[test]
 fn a_page_laid_out_again_keeps_the_size_the_reader_put_it_to() {
     let _room = the_room_to_itself();
     let _pin = PinPutBack::take();
     let _media = TextPagePutBack::put();
-    // A page keeps its state because a pin is what draws it in full mode, and the state is the
-    // whole of what a size and a place are carried on (see `load_text_preview`).
+    // load_text_preview -> painted_text_media builds text_state only when options.full_mode;
+    // current_text_options sets full_mode = pinned(), so the pin must stand for a state to exist.
     stand_pin(Some(PinnedPreview::for_test()));
 
     let folder = std::env::temp_dir().join("rust-hover-preview-text-selection");
@@ -996,7 +1026,7 @@ fn a_page_laid_out_again_keeps_the_size_the_reader_put_it_to() {
     )
     .expect("a written page");
 
-    // The page as the reader left it: drawn at a size of their own, at a place in the document.
+    // Page as the reader left it: font_scale_percent 200, then first_line set to 4 below.
     let sized = TextPreviewOptions {
         font_scale_percent: 200,
         ..current_text_options()
@@ -1013,9 +1043,8 @@ fn a_page_laid_out_again_keeps_the_size_the_reader_put_it_to() {
         }
     }
 
-    // A relayout answers with a page read at the configuration's size rather than the pin's, which is
-    // the road a take-up of another file still takes (see `relayout_pinned_media` and
-    // `pin_media_load`).
+    // Stand-in replacement loaded at the configuration's scale (current_text_options()) rather
+    // than the reader's: keep_text_place must restore 200 and first_line 4 onto it.
     let Some(relaid) = load_text_preview(
         &path,
         320,
@@ -1047,9 +1076,11 @@ fn a_page_laid_out_again_keeps_the_size_the_reader_put_it_to() {
     );
 }
 
-/// The box a pin comes out at when the hand at the pointer drags one of its edges from where it
-/// stands: the press that drag came out of is placed under the pointer, and the drag is applied the
-/// way a pointer move applies it (see `apply_pin_drag`).
+/// One resize drag step: stands a `PinDrag` with `action: Resize(edge_)`, `from = cursor -
+/// (dx, dy)` (so the live cursor reads as `(dx, dy)` from the press point), `window =
+/// pin.window_box()`, `delivered: true`, `carried: (i32::MIN, i32::MIN)`; calls `apply_pin_drag`,
+/// returns the resulting `pin.content` and clears `dragging`.
+/// XREF: `src/ui/preview_window/pin_geometry.rs::apply_pin_drag`.
 fn a_hand_pulls(edge_: PinResize, dx: i32, dy: i32) -> ScreenRegion {
     let at = cursor_screen_point().expect("the pointer is somewhere on the desktop");
     let window = pin_state()
@@ -1074,10 +1105,11 @@ fn a_hand_pulls(edge_: PinResize, dx: i32, dy: i32) -> ScreenRegion {
     after
 }
 
-/// What the pin's own media holds now: the box the page on screen was drawn for, the frame that came
-/// out of drawing it, and the four facts about it a resize is asked to leave alone — the size of a
-/// line, the size the reader put the page to, the place in the document they were at, and how many
-/// lines of it the box holds (see `TextPreviewState`).
+/// Snapshot of the pinned page in `CURRENT_MEDIA`: `((state.width, state.height)`,
+/// `(frames[0].width, frames[0].height)`, `lines[0].height`, `options.font_scale_percent`,
+/// `first_line`, `visible_lines)`. Resize checks expect the size and place fields kept;
+/// `visible_lines` changes with box height.
+/// XREF: `src/ui/preview_window/media_types.rs::TextPreviewState`.
 fn the_page_now() -> ((u32, u32), (u32, u32), i32, u32, usize, usize) {
     let slot = CURRENT_MEDIA.lock().expect("the media slot");
     let media = slot.as_ref().expect("the page the test put there");
@@ -1096,8 +1128,10 @@ fn the_page_now() -> ((u32, u32), (u32, u32), i32, u32, usize, usize) {
     )
 }
 
-/// The last line of the file the page on screen reaches: a box that is wider fits more of a page
-/// whose lines wrap, because where each of them ends is the box's answer rather than the file's.
+/// `source.0` of the last painted `TextPreviewState::lines` row (document line reached): a wider
+/// box wraps each document line into fewer frame rows, so more document lines fit the same height.
+/// GOTCHA: a truncated document's overflow note row has `source.0` = next unplaced line
+/// (`FrameLine::source`); a pinned full-mode page normally has no note row.
 fn the_page_reaches_now() -> usize {
     let slot = CURRENT_MEDIA.lock().expect("the media slot");
 
@@ -1107,18 +1141,15 @@ fn the_page_reaches_now() -> usize {
         .expect("a line of the page")
 }
 
-/// A page of text under a hand is *laid out* for the box the hand is dragging it to: the same letters
-/// at the same size, reflowed into a wider or a taller box — more lines of them where the box is
-/// taller, and more of the document where it is wider and the lines wrap — where every other kind of
-/// preview is the frame it was decoded with, sampled into that box (see `relayout_text_for_the_box`).
-///
-/// A resize is the one road a box changes on with a frame of its own to draw per pointer move, and a
-/// page is the one kind a box *holds* rather than shapes: the font is a size the reader has put the
-/// page to, and what the box decides is how many lines of it are on screen and how long each of them
-/// may be before it wraps. A page left as the frame it was drawn as is that page pulled out of shape,
-/// which is what a picture in a box of another shape *is* — and that is the second half below: the road
-/// a page is given must not be one a picture is drawn on, or a resize would be drawing pixels of its
-/// own over the ones the file answered with.
+/// A pinned text page is laid out again for the box a resize drag takes it to: same letters at
+/// the same `font_scale_percent`, reflowed into the new box (taller box -> more lines; wider box
+/// -> fewer wrapped rows and more document lines reached). `apply_pin_drag` calls
+/// `relayout_text_for_the_box(content)` on every resize step; every other kind keeps its decoded
+/// frame scaled into the band by `compose_media_into_band` until a settled decode.
+/// `pin.frame = PinFrame::Free`, `overlay = false`, `zoom = None` mirror what `pin_frame` and
+/// `pin_overlay_chrome` give Text/Archive/Peazip (chrome bands, not overlay).
+/// XREF: `src/ui/preview_window/pointer.rs::relayout_text_for_the_box`,
+/// `src/ui/preview_window/pin_geometry.rs::{pin_frame, apply_pin_drag}`.
 #[test]
 fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() {
     let _room = the_room_to_itself();
@@ -1130,17 +1161,17 @@ fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() 
     let path = folder.join("a-page-a-hand-resizes.txt");
     std::fs::write(
         &path,
-        // Lines long enough to wrap in the boxes below, so that how much of the document is in the
-        // window is a question about the width of the box as well as its height.
+        // 60 long lines (six repetitions of "of a page a hand resizes ") wrap in the 240-720 px
+        // boxes below, so width as well as height decides how many document lines fit.
         (0..60)
             .map(|n| format!("line {n} {}\n", "of a page a hand resizes ".repeat(6)))
             .collect::<String>(),
     )
     .expect("a written page");
 
-    // A pin standing in a box of the page's own size, in the room the app reads a box against, with
-    // the chrome a page is given: bands above and below its media rather than drawn over it, and no
-    // shape for a box to keep, which is how a page is framed rather than fitted (see `pin_frame`).
+    // Pin in a 240x120 box inside `work_area_at(100, 100)` with Text page chrome: `PinFrame::Free`
+    // (each edge resizes alone), `overlay: false` (chrome bands, not over media), `zoom: None`
+    // (`pin_frame`, `pin_overlay_chrome`).
     let room = work_area_at(100, 100);
     let box_ = (
         room.left + 200,
@@ -1155,8 +1186,7 @@ fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() 
     pin.zoom = None;
     stand_pin(Some(pin));
 
-    // The page as the reader has it: at a size of their own and at a place in the document, both of
-    // which a resize is asked to leave alone.
+    // Page at `font_scale_percent` 125 and `first_line` 6 (set below); the resize must keep both.
     let options = TextPreviewOptions {
         font_scale_percent: 125,
         ..current_text_options()
@@ -1175,9 +1205,9 @@ fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() 
 
     let (_, _, line_height, _, _, lines_on_screen) = the_page_now();
 
-    // The hand pulls the right edge of the box out: the edge under the hand is the one that moves, and
-    // the page is drawn again for the box it comes out at — the frame is that box's own size, so what
-    // the pin composes into it is the page row for row rather than a page sampled to fit.
+    // Right edge pulled +80: box becomes 320x120 and the page is re-rendered at 320x120 (state and
+    // `frames[0]`), same line height/scale/first_line/visible_lines; `compose_media_into_band`
+    // takes the row-for-row road once source == band.
     assert_eq!(
         a_hand_pulls(edge(false, false, true, false), 80, 0),
         (box_.0, box_.1, box_.2 + 80, box_.3),
@@ -1190,8 +1220,8 @@ fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() 
          again for the box the hand has taken it to"
     );
 
-    // And pulling the bottom edge down holds more of those lines rather than larger ones: what a
-    // taller box buys is more of the page, which is the whole of what a page in a window is.
+    // Bottom edge pulled +180: taller box holds more lines (`visible_lines` grows), same line
+    // height, scale 125 and `first_line` 6.
     assert_eq!(
         a_hand_pulls(edge(false, false, false, true), 0, 180),
         (box_.0, box_.1, box_.2 + 80, box_.3 + 180)
@@ -1207,9 +1237,9 @@ fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() 
         "and they are the size the reader put the page to, at the place in the document they were at"
     );
 
-    // And a wider box wraps each of those long lines into fewer lines of its own, so more of the
-    // document is in the window at the same size of letters: what the width of the box changes is
-    // where a line ends, which is the half of a page's layout the height cannot show.
+    // Right edge pulled +400: wider box wraps long lines into fewer frame rows, so the last
+    // reached document line is higher (`the_page_reaches_now`) at the same line height, scale and
+    // `first_line`; `frames[0]` matches the new box.
     let reached = the_page_reaches_now();
     let wide = a_hand_pulls(edge(false, false, true, false), 400, 0);
     let (w, h) = (
@@ -1240,9 +1270,9 @@ fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() 
         "with the letters and the place in the document untouched by the width"
     );
 
-    // The guard: the same drag on a picture leaves the frame the decoder answered with alone — the
-    // paint samples it into the band the box has become, which is what every other kind of preview is
-    // and what this road was made a page's own to keep (see `compose_media_into_band`).
+    // Guard: same drag on a `StaticImage` 240x120. `relayout_text_for_the_box` no-ops (no
+    // `text_state`), so `pin.content` changes while `frames[0]` stays 240x120;
+    // `compose_media_into_band` resamples it into the band.
     let mut pin = PinnedPreview::for_test();
     pin.content = box_;
     stand_pin(Some(pin));
@@ -1267,10 +1297,12 @@ fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() 
     );
 }
 
-/// A pinned page carried to a display of another height is laid out again at that display's
-/// share even when its box did not change: the font is a share of the screen height the pin now
-/// stands on, so the same window shows larger glyphs on a taller screen (see
-/// `relayout_text_for_the_box` and `TextMetrics::for_screen_height`).
+/// `relayout_text_for_the_box` re-lays out a pinned page when `pinned_screen_height()` differs
+/// from `state.screen_height`, even with an unchanged box: glyph scale is
+/// `screen_height / TEXT_FONT_REFERENCE_HEIGHT * percent / 100` (`TextMetrics::for_screen_height`),
+/// so the same 240x120 box draws a taller line on a 2160-px display than at 1440.
+/// XREF: `src/ui/preview_window/pointer.rs::relayout_text_for_the_box`,
+/// `src/text/text_paint.rs::TextMetrics::for_screen_height`.
 #[test]
 fn a_pinned_page_is_laid_out_again_at_the_screen_height_it_was_carried_to() {
     let _room = the_room_to_itself();
@@ -1301,8 +1333,7 @@ fn a_pinned_page_is_laid_out_again_at_the_screen_height_it_was_carried_to() {
         *slot = Some(page);
     }
 
-    // The pin is carried to a 4K display: its screen height is the taller display's, and the box
-    // it stands in is unchanged.
+    // Pin moved to a 2160-px display: `pin.screen_height = 2_160`, same `(0, 0, 240, 120)` box.
     if let Some(mut pinned) = pin_state() {
         if let Some(pin) = pinned.pin_mut() {
             pin.screen_height = 2_160;
@@ -1340,15 +1371,18 @@ fn a_pinned_page_is_laid_out_again_at_the_screen_height_it_was_carried_to() {
     );
 }
 
-/// A page the reader has put to a size of their own is *loaded* at that size, so the page a box
-/// change ends on is drawn at it rather than at the configuration's: the size carried onto the
-/// page laid out again is the size it was asked for as well, and a page that came back at the
-/// configuration's would be a reader's own size that the next resize undoes on screen while the
-/// state still claims it (see `pin_media_load`, `reader_text_size` and `keep_text_place`).
+/// `pin_media_load` samples `reader_text_size()`
+/// (`CURRENT_MEDIA.text_state.options.font_scale_percent`) on the calling thread before spawning
+/// and passes it to `load_media`, whose Text arm overrides the configured `font_scale_percent`: a
+/// pin-asked load while a text page is on screen (TakeUp / walk step) lands at the reader's 200
+/// and line height, not the configuration's.
 ///
-/// A pin's own load is the one that carries a reader's size, and it is the only one: the size is
-/// what the page *on screen* is drawn at, so a hover's load has none and a pin showing anything
-/// but a page has none either.
+/// Only `pin_media_load` passes that size (`load_media`'s `text_font_scale_percent`): hover loads
+/// pass `None` (`src/ui/preview_window/load_dispatch.rs::load_media_of_kind`), and
+/// `reader_text_size()` is `None` when the on-screen media has no `text_state` (picture, no media),
+/// so those loads use `current_text_options()`.
+/// XREF: `src/ui/preview_window/pin_install.rs::{pin_media_load, reader_text_size}`,
+/// `src/ui/preview_window/load_dispatch.rs::load_media_of_kind`.
 #[test]
 fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
     let _room = the_room_to_itself();
@@ -1365,8 +1399,8 @@ fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
     )
     .expect("a written page");
 
-    // The page as the reader has it, at twice the size the configuration draws a page at: what a
-    // load for the pin is asked at, and what a load for a hover is not.
+    // Page at `reader_size` 200 (`assert_ne` against `current_text_options().font_scale_percent`):
+    // a pin load must land at 200; a hover load would not.
     let reader_size = 200;
     let options = TextPreviewOptions {
         font_scale_percent: reader_size,
@@ -1390,7 +1424,8 @@ fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
         *slot = Some(page);
     }
 
-    // The box change a maximize asks for, on the road the pin's own load runs on.
+    // A pin-asked `pin_media_load` (`FitToScreen`, 400x300, resume 0, remember true — the
+    // `PinLoad::start` road for a walk step / hover adoption).
     let answer = pin_media_load(
         &path,
         400,
@@ -1428,8 +1463,8 @@ fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
          size would have come back at half this line height"
     );
 
-    // And a load with no page in the pin to read a size off is the configuration's, which is what
-    // every hover is and what a pin showing a picture walking on to a file is too.
+    // `CURRENT_MEDIA` cleared: `reader_text_size()` is `None`, so `pin_media_load` falls back to
+    // `current_text_options()` (configuration scale) — same for a hover or a pin on non-text media.
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
         *slot = None;
     }
@@ -1462,8 +1497,9 @@ fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
     );
 }
 
-/// The theme the configuration names, stood where a test wants it and put back when the guard is
-/// dropped — the house pattern for a setting a test has to move (see `CardFontSettings`).
+/// Test guard over `crate::CONFIG.theme`: `stood_at` sets it and `Drop` restores the previous
+/// value (panic-safe), same pattern as `CardFontSettings`.
+/// XREF: `src/ui/preview_window/tests/pin_cards.rs::CardFontSettings`.
 struct ThemeSetting(TextTheme);
 
 impl ThemeSetting {
@@ -1483,13 +1519,15 @@ impl Drop for ThemeSetting {
     }
 }
 
-/// The settings a page's frame is painted from are in the frame — its theme and the Markdown it is
-/// laid out as — so a pinned page drawn again is laid out from what the configuration now names,
-/// keeping the line it is read at and the size the reader put it to, which is the page's own
-/// rather than one of the settings (see `redraw_pinned_page`).
+/// Theme and Markdown mode are baked into the page frame, so `redraw_pinned_page(hwnd, None)`
+/// rebuilds `TextPreviewOptions` from `current_text_options()` (new theme/markdown_mode), keeping
+/// the page's own `font_scale_percent` (reader's 200), `first_line` and selection, and re-renders
+/// via `render_scrolled`.
 ///
-/// The one thing that puts a page already up to another size is the tray's own `Font Size` row, and
-/// the reader's size goes with the pick the way it goes when the pin is closed.
+/// `font_scale` `Some(percent)` overrides the page's size (tray `Text -> Font Size` via
+/// `TrayTextSize`, or Ctrl+wheel via `step_pinned_text_size`); the reader's size becomes that
+/// pick. A hover is not redrawn: `redraw_pinned_page` returns early when `!pinned()`.
+/// XREF: `src/ui/preview_window/pointer.rs::redraw_pinned_page`.
 #[test]
 fn a_setting_draws_the_pinned_page_again_at_the_size_the_reader_put_it_to() {
     let _room = the_room_to_itself();
@@ -1506,7 +1544,7 @@ fn a_setting_draws_the_pinned_page_again_at_the_size_the_reader_put_it_to() {
     )
     .expect("a written page");
 
-    // The page as the reader has it, at twice the size the configuration draws a page at.
+    // Page at reader size 200 (`assert_ne` against `current_text_options().font_scale_percent`).
     let reader_size = 200;
     let options = TextPreviewOptions {
         font_scale_percent: reader_size,
@@ -1544,7 +1582,8 @@ fn a_setting_draws_the_pinned_page_again_at_the_size_the_reader_put_it_to() {
         "the page on screen is drawn in the theme it was loaded with"
     );
 
-    // A theme picked in the tray, and the page laid out again for it.
+    // Theme switched in `CONFIG` (opposite of the loaded theme), then
+    // `redraw_pinned_page(hwnd, None)`.
     let wanted = match drawn_with {
         TextTheme::Light => TextTheme::Dark,
         _ => TextTheme::Light,
@@ -1568,8 +1607,8 @@ fn a_setting_draws_the_pinned_page_again_at_the_size_the_reader_put_it_to() {
         "which is the reader's own letters, not the configuration's"
     );
 
-    // The tray's own `Font Size` row, which is the one thing that puts a page already up to
-    // another size: the reader's goes with the pick the way it goes when the pin is closed.
+    // Tray `Text -> Font Size` pick: `redraw_pinned_page(hwnd, Some(150))` overrides the page's
+    // font scale and re-renders (line height shrinks).
     unsafe { redraw_pinned_page(hwnd, Some(150)) };
     assert_eq!(
         page_of().map(|(options, _)| options.font_scale_percent),
@@ -1581,8 +1620,8 @@ fn a_setting_draws_the_pinned_page_again_at_the_size_the_reader_put_it_to() {
         "and the page is drawn at it rather than only saying so"
     );
 
-    // A page a hover is drawing is not this: a hover is rebuilt from its own load at the
-    // configuration's size, so nothing is laid out under it (see `redraw_pinned_page`).
+    // Pin taken down (hover only): `redraw_pinned_page` returns early on the `!pinned()` guard, so
+    // the page stays at 150.
     stand_pin(None);
     unsafe { redraw_pinned_page(hwnd, Some(300)) };
     assert_eq!(
@@ -1592,10 +1631,13 @@ fn a_setting_draws_the_pinned_page_again_at_the_size_the_reader_put_it_to() {
     );
 }
 
-/// A pinned archive is worked in as a page of text: the same load a hover makes as the
-/// painted tree card comes out of a pin as the listing's lines in full mode — selectable,
-/// copyable and searchable through the one text page machinery a text file's pin uses,
-/// while the kind on screen stays the archive's (see `load_archive_preview`).
+/// `load_archive_preview` branches on `pinned()`: hover -> capped painted tree card
+/// (`archive_preview::render`, no `text_state`); pinned -> uncapped `archive_preview::listing_text`
+/// rendered as a full-mode text page (`text_state`, `current_text_options()`), so the listing is
+/// selectable, copyable (`text_preview_clipboard_text` -> `text_of`) and searchable
+/// (`text_preview::find_all`). `media_type` stays the caller's (`Archive`).
+/// XREF: `src/ui/preview_window/load.rs::load_archive_preview`,
+/// `src/text/archive_preview.rs::listing_text`.
 #[test]
 fn a_pinned_archive_is_a_page_of_text() {
     use std::io::Write as _;
@@ -1619,7 +1661,7 @@ fn a_pinned_archive_is_a_page_of_text() {
         writer.finish().expect("a finished zip");
     }
 
-    // A hover's load is the tree card it always was: no page state to work in.
+    // No pin standing: hover load -> `archive_preview::render` tree card, no `text_state`.
     stand_pin(None);
     let cancel = AtomicBool::new(false);
     let hover = load_archive_preview(
@@ -1643,7 +1685,8 @@ fn a_pinned_archive_is_a_page_of_text() {
         "and a hover has no page to select in"
     );
 
-    // Pinned, the same load is the listing as a page of text.
+    // Pin standing: same load returns the listing rendered as a full-mode text page
+    // (`text_state` Some).
     stand_pin(Some(PinnedPreview::for_test()));
     let pinned_page = load_archive_preview(
         &path,
@@ -1680,7 +1723,8 @@ fn a_pinned_archive_is_a_page_of_text() {
         )
     };
 
-    // Stood in the media slot, its copy and its search are the page's own roads.
+    // Install into `CURRENT_MEDIA`: clipboard copy and `find_all` read the registered listing text
+    // through the page's own `state.options`/`path`.
     let was = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
         *slot = Some(pinned_page);
