@@ -26,6 +26,7 @@
 //! defaults and older shipped lists live in `src/formats/lists/built_ins.rs`.
 
 use crate::config::config::{OfficeEngine, PreviewType};
+use crate::formats::content_type::{Content, Probe};
 use crate::formats::lists;
 use crate::CONFIG;
 use std::path::Path;
@@ -49,14 +50,31 @@ use std::path::Path;
 /// `Libre` (`src/ui/preview_window/engine_render.rs::libre_render_is_due`).
 /// NOT a gate: callers still check `PreviewType::enabled` and engine availability; the same
 /// question is asked of a preview already on screen when a switch is thrown.
+/// Probe-reusing form (no `Probe::read`): `engine_page_kind_with_probe`.
+/// Callers: `src/ui/preview_window/engine_render.rs::{libre_render_is_due,external_engine_for}`,
+/// `src/engines/libreoffice_render.rs` request gate, `src/engines/pdf_viewer.rs`, engine tests.
 pub fn engine_page_kind(path: &Path) -> Option<PreviewType> {
-    use crate::formats::content_type::Content;
+    engine_page_kind_classified(path, crate::formats::content_type::of_reaching_config(path))
+}
 
-    // Bytes first: `of_reaching_config` snapshots `CONFIG` under a short lock, drops the guard,
-    // then probes the file (see `src/formats/content_type/probe.rs::of_reaching_config`); this
-    // later list check takes its own short `CONFIG` guard and compares in memory only.
-    let content = crate::formats::content_type::of_reaching_config(path);
+/// Probe-reusing form of `engine_page_kind`: classifies the `Probe` the caller already read
+/// (`content_type::answer(&probe, &config)` against one short `CONFIG` snapshot clone) instead of
+/// `of_reaching_config`'s `Probe::read(path)` — zero entry reads.
+///
+/// CONTRACT: same answer as `engine_page_kind` for the same file and config; a poisoned `CONFIG`
+/// snapshot answers `Content::Unknown` (the `[libre]` list / `page_engine` still decide), matching
+/// `of_reaching_config`.
+/// Caller: `src/ui/preview_window/engine_render.rs::libre_render_is_due_with_probe` from
+/// `src/ui/preview_window/dimensions.rs::page_is_on_the_way_with`.
+pub fn engine_page_kind_with_probe(probe: &Probe) -> Option<PreviewType> {
+    engine_page_kind_classified(probe.path(), content_of_probe(probe))
+}
 
+/// Shared body of `engine_page_kind` and `engine_page_kind_with_probe` with the content answer
+/// already in hand.
+/// GOTCHA: the `[libre]` list check and `page_engine` each take their own short `CONFIG` lock;
+/// neither is held across the other.
+fn engine_page_kind_classified(path: &Path, content: Content) -> Option<PreviewType> {
     match content {
         Content::Kind(PreviewType::Libre) => return Some(PreviewType::Libre),
         Content::Kind(_) | Content::Foreign => return None,
@@ -84,6 +102,17 @@ pub fn engine_page_kind(path: &Path) -> Option<PreviewType> {
         )
     )
     .then_some(PreviewType::Document)
+}
+
+/// Classify an already-read `probe` under one `CONFIG` snapshot clone: the guard is dropped
+/// before `content_type::answer` runs (`src/formats/content_type/probe.rs::of_reaching_config`
+/// has the same ORDER), and a poisoned lock answers `Content::Unknown` (no lists consulted).
+fn content_of_probe(probe: &Probe) -> Content {
+    let Ok(config) = CONFIG.lock().map(|config| config.clone()) else {
+        return Content::Unknown;
+    };
+
+    crate::formats::content_type::answer(probe, &config)
 }
 
 #[cfg(test)]

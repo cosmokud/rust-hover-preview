@@ -21,9 +21,117 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOPMOST,
     ICON_BIG, SC_RESTORE, SWP_NOACTIVATE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WA_ACTIVE,
     WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_GETICON, WM_SETFOCUS, WM_SIZE,
-    WM_SYSCOMMAND, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WM_SYSCOMMAND, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
+
+/// Guard for the standing pin: holds the pin `take_pin_for_a_test` removed and puts it back on
+/// drop (`stand_pin`, panic-safe), so a failing assertion cannot leave a pin up for the next test
+/// (`src/ui/preview_window/pin_window.rs::stand_pin`).
+struct PutBack(Option<PinnedPreview>);
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        stand_pin(self.0.take());
+    }
+}
+
+/// Guard for `PREVIEW_HWND`: drop restores the handle the test found (panic-safe), so a stale
+/// preview handle can never reach the next test's `player_insert_after`/paint roads.
+struct PreviewHwndPutBack(isize);
+
+impl PreviewHwndPutBack {
+    fn take() -> Self {
+        Self(PREVIEW_HWND.load(Ordering::SeqCst))
+    }
+}
+
+impl Drop for PreviewHwndPutBack {
+    fn drop(&mut self) {
+        PREVIEW_HWND.store(self.0, Ordering::SeqCst);
+    }
+}
+
+/// Guard for `CONFIG.pin_always_on_top`: drop restores the setting the test found (panic-safe).
+struct PinAlwaysOnTopPutBack(bool);
+
+impl PinAlwaysOnTopPutBack {
+    fn take() -> Self {
+        Self(pin_always_on_top())
+    }
+}
+
+impl Drop for PinAlwaysOnTopPutBack {
+    fn drop(&mut self) {
+        if let Ok(mut config) = CONFIG.lock() {
+            config.pin_always_on_top = self.0;
+        }
+    }
+}
+
+/// Guard for the app's taskbar stand-in: drop closes it (`forget_the_stand_in`), panic-safe, so a
+/// stand-in this test made is not left for the next one.
+struct ForgetTheStandInGuard;
+
+impl Drop for ForgetTheStandInGuard {
+    fn drop(&mut self) {
+        forget_the_stand_in();
+    }
+}
+
+/// Guard for the pin bubble: drop hides it (`hide_pin_bubble`), panic-safe.
+struct HidePinBubbleGuard;
+
+impl Drop for HidePinBubbleGuard {
+    fn drop(&mut self) {
+        hide_pin_bubble();
+    }
+}
+
+/// Guard for `REAL_PIN_HWND` (`pin_real_window::stand_real_pin_window_for_a_test`): drop restores
+/// the handle the test found (panic-safe), so a destroyed pin window can never be left as a stale
+/// `Some(hwnd)` for `pin_chrome_occluded` (`bf3-d` #10-#13).
+struct RealPinWindowPutBack(Option<HWND>);
+
+impl RealPinWindowPutBack {
+    fn take() -> Self {
+        Self(pin_real_window::real_pin_window())
+    }
+}
+
+impl Drop for RealPinWindowPutBack {
+    fn drop(&mut self) {
+        pin_real_window::stand_real_pin_window_for_a_test(self.0);
+    }
+}
+
+/// Guard for `PIN_IS_ITS_OWN_WINDOW`: drop restores the flag the test found (panic-safe).
+struct PinIsItsOwnWindowPutBack(bool);
+
+impl PinIsItsOwnWindowPutBack {
+    fn take() -> Self {
+        Self(pin_is_its_own_window())
+    }
+}
+
+impl Drop for PinIsItsOwnWindowPutBack {
+    fn drop(&mut self) {
+        pin_stands_in_its_own_window(self.0);
+    }
+}
+
+/// Guard for a window this test made: drop destroys it, panic-safe, so no suite window outlives
+/// the test (`src/ui/preview_window/tests.rs::a_window_of_the_suite_outlived_its_test`).
+struct DestroyWindowOnDrop(HWND);
+
+impl Drop for DestroyWindowOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: the handle is a window this test created and owns.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
 
 /// Register `PIN_TASKBAR_CLASS` with `pin_taskbar_proc` once per run.
 ///
@@ -713,23 +821,35 @@ fn a_host_activation_hands_the_keyboard_to_the_pin() {
 /// (`HWND_TOP` for a preview-window pin; an own-window pin takes the topmost band and gives it
 /// back). User report: "should show up over/on top of all the other windows, this used the last
 /// state instead".
+///
+/// GOTCHA: the stand-in pin window must be layered (`WS_EX_LAYERED`, as the app's preview window
+/// is — `src/ui/preview_window/event_loop.rs::run_preview_window`): `show_pinned_window` paints
+/// through `UpdateLayeredWindow`, which fails on a non-layered window, so the paint-failure guard
+/// returns before the raise (`src/ui/preview_window/pin_lifecycle.rs::show_pinned_window`).
+///
+/// Every global written here (`PREVIEW_HWND`, `CONFIG.pin_always_on_top`, the pin, the windows,
+/// the stand-in) is restored by a `Drop` guard, so a failing assertion cannot leak into the next
+/// tests (`bf3-d` #9).
 #[test]
 fn a_pin_the_button_brings_back_comes_back_in_front_of_the_windows_it_left_behind() {
     let _room = the_room_to_itself();
 
-    let previous_pin = take_pin_for_a_test();
-    let previous_preview = PREVIEW_HWND.load(Ordering::SeqCst);
-    let before = pin_always_on_top();
+    let _pin_put_back = PutBack(take_pin_for_a_test());
+    let _stand_in_put_back = ForgetTheStandInGuard;
+    let _always_on_top_put_back = PinAlwaysOnTopPutBack::take();
+    let _preview_put_back = PreviewHwndPutBack::take();
 
     register_the_stand_in_class();
     forget_the_stand_in();
     let _ = take_pin_command();
 
     // Pin window and the window in front of it, both off every display (`TASKBAR_OFFSCREEN`); made
-    // in that order so `in_front` starts above the pin.
+    // in that order so `in_front` starts above the pin. The pin window carries `WS_EX_LAYERED`
+    // like the app's preview window, so `UpdateLayeredWindow` in `render_pinned_preview_at`
+    // succeeds and `show_pinned_window` reaches its raise.
     let pin_hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            WS_EX_LAYERED,
             w!("STATIC"),
             w!(""),
             WS_POPUP,
@@ -744,6 +864,7 @@ fn a_pin_the_button_brings_back_comes_back_in_front_of_the_windows_it_left_behin
         )
         .expect("a window for the pin")
     };
+    let _pin_window_put_back = DestroyWindowOnDrop(pin_hwnd);
     PREVIEW_HWND.store(pin_hwnd.0 as isize, Ordering::SeqCst);
     let in_front = unsafe {
         CreateWindowExW(
@@ -762,6 +883,7 @@ fn a_pin_the_button_brings_back_comes_back_in_front_of_the_windows_it_left_behin
         )
         .expect("a window in front of the pin")
     };
+    let _in_front_put_back = DestroyWindowOnDrop(in_front);
     // SAFETY: both windows are this test's own; shown unactivated — an offscreen window is still
     // one the Shell lists, which is what the z-order below reads.
     unsafe {
@@ -823,17 +945,8 @@ fn a_pin_the_button_brings_back_comes_back_in_front_of_the_windows_it_left_behin
          would be shown back into the place it went down in rather than over the other windows"
     );
 
-    // SAFETY: both windows are this test's own; app handle slots restored below.
-    unsafe {
-        let _ = DestroyWindow(in_front);
-        let _ = DestroyWindow(pin_hwnd);
-    }
-    PREVIEW_HWND.store(previous_preview, Ordering::SeqCst);
-    if let Ok(mut config) = CONFIG.lock() {
-        config.pin_always_on_top = before;
-    }
-    forget_the_stand_in();
-    stand_pin(previous_pin);
+    // The `Drop` guards above destroy both windows and restore `PREVIEW_HWND`, the setting, the
+    // stand-in and the pin, in that order, even if an assertion above fails.
 }
 
 /// Regression test: the tick raises a stand-in the Shell left iconic under an on-screen pin.
@@ -2563,13 +2676,19 @@ fn a_pin_that_is_a_window_goes_to_the_taskbar_from_its_bubble_as_a_window() {
 /// once hidden. The still is captured at the collapse (last moment the window is on screen, see
 /// `pin_bubble::collapse_pin_to`); `pin_bubble::put_the_pins_window_in_the_taskbar` forces the app still on
 /// the button and `pin_taskbar_mirror::answer_a_thumbnail_ask` hands the held picture to the Shell.
+///
+/// Every global written here (`REAL_PIN_HWND`, `PIN_IS_ITS_OWN_WINDOW`, the pin, the bubble, the
+/// stand-in, the window) is restored by a `Drop` guard, so a failing assertion cannot leak a stale
+/// pin window handle into the next tests (`bf3-d` #10-#13).
 #[test]
 fn an_own_window_pin_moved_from_the_bubble_into_the_taskbar_holds_the_picture_its_collapse_took() {
     let _room = the_room_to_itself();
 
-    let previous_pin = take_pin_for_a_test();
-    let previous_window = pin_real_window::real_pin_window();
-    let previous_own = pin_is_its_own_window();
+    let _forget_stand_in_put_back = ForgetTheStandInGuard;
+    let _hide_bubble_put_back = HidePinBubbleGuard;
+    let _pin_put_back = PutBack(take_pin_for_a_test());
+    let _own_put_back = PinIsItsOwnWindowPutBack::take();
+    let _real_pin_put_back = RealPinWindowPutBack::take();
 
     const NO_MANS_LAND: i32 = -20000;
     let box_ = (
@@ -2588,6 +2707,7 @@ fn an_own_window_pin_moved_from_the_bubble_into_the_taskbar_holds_the_picture_it
     pin_real_window::stand_real_pin_window_for_a_test(None);
     let pin_hwnd =
         unsafe { pin_real_window::real_pin_window_at(box_) }.expect("the pin's own window");
+    let _pin_window_put_back = DestroyWindowOnDrop(pin_hwnd);
     // SAFETY: the window is this test's own; visible so it is a picture rather than an uncomposed window.
     unsafe {
         let _ = ShowWindow(pin_hwnd, SW_SHOWNOACTIVATE);
@@ -2660,15 +2780,9 @@ fn an_own_window_pin_moved_from_the_bubble_into_the_taskbar_holds_the_picture_it
         "and the picture it held is forgotten with it"
     );
 
-    // SAFETY: the window is this test's own; globals restored afterwards.
-    pin_real_window::stand_real_pin_window_for_a_test(previous_window);
-    unsafe {
-        let _ = DestroyWindow(pin_hwnd);
-    }
-    pin_stands_in_its_own_window(previous_own);
-    stand_pin(previous_pin);
-    hide_pin_bubble();
-    forget_the_stand_in();
+    // The `Drop` guards above destroy the pin window and restore `REAL_PIN_HWND`,
+    // `PIN_IS_ITS_OWN_WINDOW`, the pin, the bubble and the stand-in, even if an assertion above
+    // fails.
 }
 
 /// Regression test: with `Pin Mode -> Update Preview -> Move to Top` on, an update brings a pin put

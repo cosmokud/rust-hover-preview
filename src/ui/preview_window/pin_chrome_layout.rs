@@ -918,10 +918,10 @@ pub(super) fn a_pin_asks_the_pointer(pin: &PinnedPreview) -> bool {
 /// caption.
 ///
 /// CONTRACT: `false` when `cursor` is `None`, outside `pin.window_box()`, or there is no
-/// `real_pin_window`; the desktop margin `pin_chrome_near` reaches (`PIN_CHROME_NEAR_PIXELS` past
-/// the edge) is never occluded, so a hand one pixel above the caption still gets it. Otherwise
-/// `under = window_at_point(x, y)` is occluded iff `under != hwnd` and
-/// `!a_window_of_the_pins_own(under)` (traced when occluded).
+/// `real_pin_window` / the stored handle no longer names a window; the desktop margin
+/// `pin_chrome_near` reaches (`PIN_CHROME_NEAR_PIXELS` past the edge) is never occluded, so a hand
+/// one pixel above the caption still gets it. Otherwise `under = window_at_point(x, y)` is
+/// occluded iff `under != hwnd` and `!a_window_of_the_pins_own(under)` (traced when occluded).
 ///
 /// WHY the window under the point rather than z-order: the strips are disabled children
 /// (`pin_chrome_strips`), skipped by `WindowFromPoint`, so over the pin's own chrome the pin window
@@ -944,6 +944,14 @@ fn pin_chrome_occluded(pin: &PinnedPreview, cursor: Option<(i32, i32)>) -> bool 
     let Some(hwnd) = pin_real_window::real_pin_window() else {
         return false;
     };
+    // INVARIANT: a stale `REAL_PIN_HWND` (a destroyed pin window left in the slot by a panic,
+    // or a window the Shell took away) cannot be under `WindowFromPoint`, so asking would report
+    // the foreign window at the point as standing over the pin and hide its chrome (`bf3-d`
+    // #10-#13). A handle that no longer names a window is no pin to occlude: false, like None.
+    // SAFETY: `IsWindow` only reads whether the handle is a live window.
+    if !unsafe { IsWindow(hwnd).as_bool() } {
+        return false;
+    }
     let under = window_at_point(x, y);
     let occluded = under != hwnd.0 as isize && !a_window_of_the_pins_own(under);
     if occluded {

@@ -3812,10 +3812,10 @@ pub fn run_preview_window() {
                                 }
 
                                 // Ask the engine only where layout says a page is owed and a
-                                // request can really be made (`page_is_on_the_way` &&
-                                // `request_pin_engine_render` -> Some). Otherwise the pin keeps
+                                // request can really be made (`page_is_on_the_way_with(&hover.probe)`
+                                // && `request_pin_engine_render` -> Some). Otherwise the pin keeps
                                 // its current file.
-                                let asked = page_is_on_the_way(&path)
+                                let asked = page_is_on_the_way_with(&hover.probe)
                                     && request_pin_engine_render(&path, current_generation)
                                         .is_some();
 
@@ -3860,7 +3860,7 @@ pub fn run_preview_window() {
                                     // (`take_pin_pick`).
                                     pin_walk = walk.clone();
                                     None
-                                } else if page_is_on_the_way(&path) {
+                                } else if page_is_on_the_way_with(&hover.probe) {
                                     // Layout says a page is owed but `request_pin_engine_render`
                                     // returned None (no room / no engine can be asked): nothing
                                     // is coming. `refused = true` -> walk steps over; else pin
@@ -4303,12 +4303,14 @@ pub fn run_preview_window() {
                         let bypass_placement = hover.bypass_placement;
                         preview_scale = effective_preview_scale_of(&hover, hover.scales);
 
-                        // Engine-produced result still pending (`page_is_on_the_way`: Office doc
-                        // with no page yet, or a due libre/magick/peazip/calibre render): measured
-                        // box is `WAITING_BOX`, so the hover is laid out as the spinner at the
-                        // pointer's corner (`at_the_pointer_corner`); the engine-ready replay lays
-                        // it out again at the real box.
-                        let waiting_spinner = page_is_on_the_way(&path);
+                        // Engine-produced result still pending (`page_is_on_the_way_with`:
+                        // Office doc with no page yet, or a due libre/magick/peazip/calibre
+                        // render): measured box is `WAITING_BOX`, so the hover is laid out as the
+                        // spinner at the pointer's corner (`at_the_pointer_corner`); the
+                        // engine-ready replay lays it out again at the real box. Reuses the
+                        // hover's single probe (`hover.probe`), so no extra `Probe::read` is
+                        // spent.
+                        let waiting_spinner = page_is_on_the_way_with(&hover.probe);
 
                         // Video probe not answered yet: no shape to lay out as a video, so the
                         // hover is the spinner at the pointer's corner and is replayed when

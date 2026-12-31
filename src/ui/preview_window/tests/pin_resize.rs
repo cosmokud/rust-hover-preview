@@ -2329,11 +2329,51 @@ fn translate_restore_rect_preserves_relative_position_and_scales_with_dpi() {
     assert_eq!(translated_dpi.3 - translated_dpi.1, 600);
 }
 
+/// Guard for the standing pin: holds the pin `take_pin_for_a_test` removed and puts it back on
+/// drop (`stand_pin`, panic-safe), so a failing assertion here can never leave this test's pin in
+/// another test's `PIN_STATE` (`src/ui/preview_window/pin_window.rs::stand_pin`).
+struct PutBack(Option<PinnedPreview>);
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        stand_pin(self.0.take());
+    }
+}
+
+/// Guard for `CURRENT_MEDIA`: takes the media the test found (`None` when the previous test left
+/// the slot empty) and puts it back on drop (panic-safe), so the loading media this test installs
+/// (`create_loading_media`, stamped `loading_start: Some`) can never leak into another test's
+/// frame or its `pin_awaits_its_first_frame` hold (`src/ui/preview_window/pin_lifecycle.rs`).
+struct CurrentMediaPutBack(Option<MediaData>);
+
+impl CurrentMediaPutBack {
+    fn take() -> Self {
+        Self(CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take()))
+    }
+}
+
+impl Drop for CurrentMediaPutBack {
+    fn drop(&mut self) {
+        if let Ok(mut media) = CURRENT_MEDIA.lock() {
+            *media = self.0.take();
+        }
+    }
+}
+
 /// Maximized carry (`carry_pinned_window_to_the_display_beside_with` maximized branch): refits the
 /// file to the target room via `pin_maximize_decided(restore: None)`, translates `restore` with
 /// `translate_restore_rect`, KEEPS `restore` Some (still maximized), and requests `PinBox(new_content)`.
+///
+/// Takes the room (`the_room_to_itself`) and saves/restores `PIN_STATE` and `CURRENT_MEDIA` on
+/// drop: this test writes both process-wide slots, and an unguarded run clobbered concurrent
+/// room-holding tests or leaked its 800x600 loading media into the next ones
+/// (`bf3-d` #4/#5/#7/#8).
 #[test]
 fn a_maximized_pin_carried_to_the_display_beside_re_maximizes_and_translates_restore() {
+    let _room = the_room_to_itself();
+    let _pin_put_back = PutBack(take_pin_for_a_test());
+    let _media_put_back = CurrentMediaPutBack::take();
+
     let desk = RecordedDisplays::desk_of(&[bounds(), right_of_bounds()], 96);
     let mut media = create_loading_media(800, 600);
     media.media_type = MediaType::StaticImage;
@@ -2381,8 +2421,6 @@ fn a_maximized_pin_carried_to_the_display_beside_re_maximizes_and_translates_res
     assert!(restored.0 >= r.left && restored.2 <= r.right);
     assert_eq!(restored.2 - restored.0, 400);
     assert_eq!(restored.3 - restored.1, 300);
-
-    stand_pin(None);
 }
 
 /// Second test display: same 1000x800 room as `bounds()`, immediately to its right (1000..2000).

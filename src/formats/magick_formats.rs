@@ -56,6 +56,7 @@
 //! older snapshots in `src/formats/lists/built_ins.rs::DEFAULT_MAGICK_EXTENSIONS`.
 
 use crate::config::config::PreviewType;
+use crate::formats::content_type::{Content, Probe};
 use crate::formats::lists;
 use crate::CONFIG;
 use std::path::Path;
@@ -79,15 +80,31 @@ use std::path::Path;
 /// `refused()`, and returns early when `developed(path)` or `has_page(path)` already holds a
 /// picture (dedupe, not a gate). Whether the engine is owed a picture is separate:
 /// `is_the_only_reader` and `src/ui/preview_window/engine_render.rs::magick_render_is_due`.
+/// Probe-reusing form (no `Probe::read`): `is_engine_picture_with_probe`.
 pub fn is_engine_picture(path: &Path) -> bool {
-    use crate::formats::content_type::Content;
+    is_engine_picture_classified(path, crate::formats::content_type::of_reaching_config(path))
+}
 
-    match crate::formats::content_type::of_reaching_config(path) {
+/// Probe-reusing form of `is_engine_picture`: classifies the already-read `probe` through
+/// `content_type::answer(&probe, &config)` against one short `CONFIG` snapshot clone (poisoned
+/// -> `Content::Unknown`, matching `of_reaching_config`) — zero entry reads.
+///
+/// CONTRACT: same answer as `is_engine_picture` for the same file and config.
+/// Caller: `src/ui/preview_window/engine_render.rs::magick_fallback_is_due_with_probe` from
+/// `magick_render_is_due_with_probe` (`src/ui/preview_window/dimensions.rs::page_is_on_the_way_with`).
+pub fn is_engine_picture_with_probe(probe: &Probe) -> bool {
+    is_engine_picture_classified(probe.path(), content_of_probe(probe))
+}
+
+/// Shared body of `is_engine_picture` and `is_engine_picture_with_probe` with the content answer
+/// in hand.
+fn is_engine_picture_classified(path: &Path, content: Content) -> bool {
+    match content {
         Content::Kind(PreviewType::Magick) => true,
         // `Images`/`Unknown` can still be the engine's: a headerless raw (e.g. `.mdc`, in
         // `[magick]` but with no content signature) classifies `Unknown`, so `MAGICK.claims` is
-        // checked alongside `wic_image::is_codec_file`. `of_reaching_config` snapshots `CONFIG`
-        // before reading the head; this guard covers only the in-memory list lookup.
+        // checked alongside `wic_image::is_codec_file`. The content answer came from a `CONFIG`
+        // snapshot with no guard held; this guard covers only the in-memory list lookup.
         Content::Kind(PreviewType::Images) | Content::Unknown => {
             crate::readers::wic_image::is_codec_file(path)
                 || crate::CONFIG
@@ -140,18 +157,29 @@ fn frame_is_a_thumbnail(width: u32, height: u32, length: u64) -> bool {
 /// CONTRACT: `of_reaching_config(path)` -> `Kind(Magick)` => `true`; any other `Kind` or
 /// `Foreign` => `false`; `Unknown` => `MAGICK.claims` under a short `CONFIG` lock (poisoned lock
 /// => `false`). Master-list pictures (`Kind(Images)`) are never engine-only; the engine is their
-/// fallback after in-app/WIC reads.
+/// fallback after in-app/WIC reads. Probe-reusing form (no `Probe::read`):
+/// `is_the_only_reader_with_probe`.
 ///
 /// Caller: `src/ui/preview_window/engine_render.rs::magick_render_is_due` (engine owed a picture
 /// immediately).
 pub fn is_the_only_reader(path: &Path) -> bool {
-    use crate::formats::content_type::Content;
+    is_the_only_reader_classified(path, crate::formats::content_type::of_reaching_config(path))
+}
 
-    // `of_reaching_config` snapshots `CONFIG` under a short lock and reads the file head after
-    // releasing it; this second guard covers only the in-memory `MAGICK.claims` lookup (poisoned
-    // lock -> false via `ok()`).
-    let content = crate::formats::content_type::of_reaching_config(path);
+/// Probe-reusing form of `is_the_only_reader`: classifies the already-read `probe` through
+/// `content_type::answer(&probe, &config)` against one short `CONFIG` snapshot clone (poisoned
+/// -> `Content::Unknown`; a poisoned `CONFIG` on the later `MAGICK.claims` guard answers `false`).
+///
+/// CONTRACT: same answer as `is_the_only_reader` for the same file and config; zero entry reads.
+/// Caller: `src/ui/preview_window/engine_render.rs::magick_render_is_due_with_probe` from
+/// `src/ui/preview_window/dimensions.rs::page_is_on_the_way_with`.
+pub fn is_the_only_reader_with_probe(probe: &Probe) -> bool {
+    is_the_only_reader_classified(probe.path(), content_of_probe(probe))
+}
 
+/// Shared body of `is_the_only_reader` and `is_the_only_reader_with_probe` with the content
+/// answer in hand.
+fn is_the_only_reader_classified(path: &Path, content: Content) -> bool {
     match content {
         Content::Kind(PreviewType::Magick) => true,
         Content::Kind(_) | Content::Foreign => false,
@@ -160,6 +188,17 @@ pub fn is_the_only_reader(path: &Path) -> bool {
             .ok()
             .is_some_and(|config| lists::MAGICK.claims(path, &config)),
     }
+}
+
+/// Classify an already-read `probe` under one `CONFIG` snapshot clone: the guard is dropped
+/// before `content_type::answer` runs (`src/formats/content_type/probe.rs::of_reaching_config`
+/// has the same ORDER), and a poisoned lock answers `Content::Unknown` (no lists consulted).
+fn content_of_probe(probe: &Probe) -> Content {
+    let Ok(config) = CONFIG.lock().map(|config| config.clone()) else {
+        return Content::Unknown;
+    };
+
+    crate::formats::content_type::answer(probe, &config)
 }
 
 #[cfg(test)]

@@ -10,6 +10,96 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WM_MOUSEWHEEL, WM_SYSCOMMAND, WS_POPUP,
 };
 
+/// Guard for the standing pin: holds the pin `take_pin_for_a_test` removed and puts it back on
+/// drop (`stand_pin`, panic-safe), so a failing assertion cannot leave a pin up for the next test
+/// (`src/ui/preview_window/pin_window.rs::stand_pin`).
+struct PutBack(Option<PinnedPreview>);
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        stand_pin(self.0.take());
+    }
+}
+
+/// Guard for `PREVIEW_HWND`: drop restores the handle the test found (panic-safe).
+struct PreviewHwndPutBack(isize);
+
+impl PreviewHwndPutBack {
+    fn take() -> Self {
+        Self(PREVIEW_HWND.load(Ordering::SeqCst))
+    }
+}
+
+impl Drop for PreviewHwndPutBack {
+    fn drop(&mut self) {
+        PREVIEW_HWND.store(self.0, Ordering::SeqCst);
+    }
+}
+
+/// Guard for `PIN_IS_ITS_OWN_WINDOW`: drop restores the flag the test found (panic-safe).
+struct PinIsItsOwnWindowPutBack(bool);
+
+impl PinIsItsOwnWindowPutBack {
+    fn take() -> Self {
+        Self(pin_is_its_own_window())
+    }
+}
+
+impl Drop for PinIsItsOwnWindowPutBack {
+    fn drop(&mut self) {
+        pin_stands_in_its_own_window(self.0);
+    }
+}
+
+/// Guard for `REAL_PIN_HWND` (`pin_real_window::stand_real_pin_window_for_a_test`): drop restores
+/// the handle the test found (panic-safe), so a destroyed pin window can never be left as a stale
+/// `Some(hwnd)` for `pin_chrome_occluded` (`bf3-d` #10-#13).
+struct RealPinWindowPutBack(Option<HWND>);
+
+impl RealPinWindowPutBack {
+    fn take() -> Self {
+        Self(pin_real_window::real_pin_window())
+    }
+}
+
+impl Drop for RealPinWindowPutBack {
+    fn drop(&mut self) {
+        pin_real_window::stand_real_pin_window_for_a_test(self.0);
+    }
+}
+
+/// Guard for `CURRENT_MEDIA`: takes the media the test found and puts it back on drop
+/// (panic-safe), so the loading media this test installs (`create_loading_media`, stamped
+/// `loading_start: Some`) can never leak into the next test (`bf3-d` #8).
+struct CurrentMediaPutBack(Option<MediaData>);
+
+impl CurrentMediaPutBack {
+    fn take() -> Self {
+        Self(CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take()))
+    }
+}
+
+impl Drop for CurrentMediaPutBack {
+    fn drop(&mut self) {
+        if let Ok(mut media) = CURRENT_MEDIA.lock() {
+            *media = self.0.take();
+        }
+    }
+}
+
+/// Guard for a window this test made: drop destroys it, panic-safe, so no test window outlives
+/// the test.
+struct DestroyWindowOnDrop(HWND);
+
+impl Drop for DestroyWindowOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: the handle is a window this test created and owns.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
 /// DPI every zoom here is measured at: `TEST_DPI` (96). Room is `bounds()` in
 /// `src/ui/preview_window/tests.rs` (1000x800 at origin); pictures are `PinFrame::Shaped`, so window
 /// box == media box and keeps the picture's shape.
@@ -2167,18 +2257,25 @@ fn a_wheel_frame_sizes_the_window_the_pin_stands_in() {
 /// the taskbar button could restore but never minimize. Test covers visible (false), `SC_MINIMIZE`
 /// iconic (false), `SW_HIDE` hidden (true), loading-frame hold (`pin_awaits_its_first_frame`, false
 /// until `loading_start` clears), then `show_pinned_window` restores to `box_`.
+///
+/// Every global written here (`CURRENT_MEDIA`, `REAL_PIN_HWND`, `PIN_IS_ITS_OWN_WINDOW`,
+/// `PREVIEW_HWND`, the pin, both windows) is restored by a `Drop` guard, so a failing assertion
+/// cannot leak stale handles or a loading media into the next tests (`bf3-d` #10-#13).
 #[test]
 fn the_tick_puts_up_a_pin_only_where_something_hid_its_window() {
     let _room = the_room_to_itself();
 
-    let previous_own = pin_is_its_own_window();
-    let previous_pin = take_pin_for_a_test();
-    let previous_window = pin_real_window::real_pin_window();
-    let previous_preview = PREVIEW_HWND.load(Ordering::SeqCst);
+    let _pin_put_back = PutBack(take_pin_for_a_test());
+    let _media_put_back = CurrentMediaPutBack::take();
+    let _preview_put_back = PreviewHwndPutBack::take();
+    let _own_put_back = PinIsItsOwnWindowPutBack::take();
+    let _real_pin_put_back = RealPinWindowPutBack::take();
 
     let box_ = (NOWHERE, NOWHERE, NOWHERE + 320, NOWHERE + 240);
     let (pin_hwnd, preview) =
         unsafe { a_picture_pin_in_a_window_of_its_own(box_, PinZoom::filling(box_)) };
+    let _pin_window_put_back = DestroyWindowOnDrop(pin_hwnd);
+    let _preview_window_put_back = DestroyWindowOnDrop(preview);
     // Show off-screen (`NOWHERE`) without activating: visible state the gate is asked about, no window
     // of the user's.
     unsafe {
@@ -2227,8 +2324,8 @@ fn the_tick_puts_up_a_pin_only_where_something_hid_its_window() {
     // Loading-frame hold: `CURRENT_MEDIA` with `loading_start: Some` (`create_loading_media`) makes
     // `pin_awaits_its_first_frame` true -> `the_pin_owes_a_show` false even when hidden; clearing
     // `loading_start` makes the window owed again (see
-    // `src/ui/preview_window/pin_lifecycle.rs::pin_awaits_its_first_frame`).
-    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    // `src/ui/preview_window/pin_lifecycle.rs::pin_awaits_its_first_frame`). The slot is held by
+    // `_media_put_back` above, which restores the previous media even if an assertion fails.
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(create_loading_media(320, 240));
     }
@@ -2254,19 +2351,9 @@ fn the_tick_puts_up_a_pin_only_where_something_hid_its_window() {
         box_,
         "and it comes back where it stood rather than wherever the Shell left it minimized"
     );
-    if let Ok(mut current) = CURRENT_MEDIA.lock() {
-        *current = previous_media;
-    }
 
-    // SAFETY: both windows are this test's own; every global written above is restored here.
-    pin_real_window::stand_real_pin_window_for_a_test(previous_window);
-    unsafe {
-        let _ = DestroyWindow(pin_hwnd);
-        let _ = DestroyWindow(preview);
-    }
-    PREVIEW_HWND.store(previous_preview, Ordering::SeqCst);
-    pin_stands_in_its_own_window(previous_own);
-    stand_pin(previous_pin);
+    // The `Drop` guards above restore `CURRENT_MEDIA`, `REAL_PIN_HWND`, `PIN_IS_ITS_OWN_WINDOW`,
+    // `PREVIEW_HWND` and the pin, and destroy both windows, even if an assertion above fails.
 }
 
 /// A road holding the hover's handle paints the window the pin stands in: `render_layered_preview`

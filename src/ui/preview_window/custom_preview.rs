@@ -10741,6 +10741,20 @@ fn process_tree(pid: u32) -> Vec<u32> {
 /// INVARIANT: `LaunchedOnly` is the gate: `process_tree_to(_, LaunchedOnly)` returns `[pid]`, so `discovery_processes`, `owned_pids_for` and teardown sweeps that pass `child_scope.depth()` never see a pid past `pid`; `owned_pids_for` also skips the adopted-source tree when depth is `LaunchedOnly`. `OneLevel` = `[pid]` + direct children; `WholeTree` widens via the 8-lookup BFS.
 /// XREF: `src/app/engine_processes.rs::children_of` (parent links from a snapshot; no creation-time filtering).
 fn process_tree_to(pid: u32, depth: CustomChildDepth) -> Vec<u32> {
+    process_tree_from(pid, depth, engine_processes::children_of)
+}
+
+/// Pure walk behind `process_tree_to`; `children_of` is its only link source, so tests drive a
+/// synthetic tree (live process snapshots change between calls when sibling tests spawn or exit
+/// children). ORDER: BFS from `pid` (root first, no duplicates); `OneLevel` stops after one lookup
+/// (`pid`'s direct children); `WholeTree` expands at most `THE_LOOKUPS` (8) pids, leaving children
+/// discovered by the 8th lookup unexpanded. `pid == 0` -> empty; `LaunchedOnly` -> `[pid]` without
+/// calling `children_of`.
+fn process_tree_from(
+    pid: u32,
+    depth: CustomChildDepth,
+    children_of: impl Fn(u32) -> Vec<u32>,
+) -> Vec<u32> {
     if pid == 0 {
         return Vec::new();
     }
@@ -10757,7 +10771,7 @@ fn process_tree_to(pid: u32, depth: CustomChildDepth) -> Vec<u32> {
         let parent = found[at];
         at += 1;
         lookups += 1;
-        for child in engine_processes::children_of(parent) {
+        for child in children_of(parent) {
             if !found.contains(&child) {
                 found.push(child);
             }
@@ -12616,6 +12630,28 @@ mod tests {
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Restores `LAST_HOST_RECT` on drop (panic unwind included): `place_direct_window` overwrites
+    /// the slot for forced `DirectWindow` and the forced-direct test consumes it with `take()`.
+    /// Without this guard a failure there would leak the rect into the next room-holding test's
+    /// `cursor_is_over_preview` Check 1.
+    struct LastHostRectPutBack(Option<(i32, i32, i32, i32)>);
+
+    impl LastHostRectPutBack {
+        /// Takes the slot's current value now (clearing it for `place_direct_window`) and keeps it
+        /// for `Drop`.
+        fn take() -> Self {
+            Self(LAST_HOST_RECT.lock().ok().and_then(|mut slot| slot.take()))
+        }
+    }
+
+    impl Drop for LastHostRectPutBack {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = LAST_HOST_RECT.lock() {
+                *slot = self.0;
+            }
+        }
+    }
+
     fn dummy_program(path: PathBuf) -> Program {
         let handle = unsafe {
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id())
@@ -12946,6 +12982,10 @@ mod tests {
 
     #[test]
     fn forced_direct_window_syncs_last_host_rect_and_offscreen_avoids_stage_oscillation() {
+        // ORDER: `the_room_to_itself()` (`src/ui/preview_window/tests.rs`;
+        // `pin_window::PIN_TESTS_ONE_AT_A_TIME`) before `TEST_STATE_LOCK`; tests mutate global preview state/windows.
+        let _room = super::super::tests::the_room_to_itself();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let host_rect = (300, 200, 360, 240);
         // CONTRACT: shifted_direct_host_rect compares only actual left/top vs intended: equal -> host_rect unchanged; moved -> actual rect (w/h >= 1).
         assert_eq!(
@@ -13001,9 +13041,8 @@ mod tests {
             )
             .expect("create DirectWindow test hwnd")
         };
-        if let Ok(mut slot) = LAST_HOST_RECT.lock() {
-            *slot = None;
-        }
+        // Put the slot back on drop (panic included); taking it now clears it for place_direct_window.
+        let _last_host_rect_put_back = LastHostRectPutBack::take();
         place_direct_window(
             hwnd,
             test_host,
@@ -13599,31 +13638,86 @@ mod tests {
     /// launched pid, one level, or the bounded tree. XREF: src/config/config/custom_presets.rs::CustomChildScope.
     #[test]
     fn child_scope_depth_bounds_the_process_walk() {
-        // pid 0 -> empty for every CustomChildDepth.
+        // pid 0 -> empty for every CustomChildDepth, with no child lookup.
+        let no_lookup =
+            |pid: u32| -> Vec<u32> { panic!("pid 0 must not look up children (asked for {pid})") };
         for depth in [
             CustomChildDepth::LaunchedOnly,
             CustomChildDepth::OneLevel,
             CustomChildDepth::WholeTree,
         ] {
+            assert!(process_tree_from(0, depth, no_lookup).is_empty());
             assert!(process_tree_to(0, depth).is_empty());
         }
+        assert!(process_tree(0).is_empty());
 
-        let me = std::process::id();
+        // SYNTHETIC TREE shared by every depth (live snapshots flaked when a sibling test's child
+        // exited between calls): 10 -> 11, 12; 11 -> 13; 12 -> 14; 13 -> 15; 14 -> 10 (cycle).
+        let tree: HashMap<u32, Vec<u32>> = [
+            (10, vec![11, 12]),
+            (11, vec![13]),
+            (12, vec![14]),
+            (13, vec![15]),
+            (14, vec![10]),
+        ]
+        .into_iter()
+        .collect();
+        let asked = std::cell::Cell::new(0usize);
+        let lookup = |parent: u32| {
+            asked.set(asked.get() + 1);
+            tree.get(&parent).cloned().unwrap_or_default()
+        };
+
         // LaunchedOnly returns only the queried pid; no child enumeration.
+        assert_eq!(
+            process_tree_from(10, CustomChildDepth::LaunchedOnly, lookup),
+            vec![10]
+        );
+        assert_eq!(asked.get(), 0);
+
+        // ORDER: OneLevel = root + direct children in one lookup; grandchildren are not expanded.
+        let one = process_tree_from(10, CustomChildDepth::OneLevel, lookup);
+        assert_eq!(one, vec![10, 11, 12]);
+        assert_eq!(asked.get(), 1);
+
+        // WholeTree = BFS over every descendant, root first, deduplicating the cycle back to 10;
+        // every pid in the tree (leaf included) is asked once.
+        asked.set(0);
+        let whole = process_tree_from(10, CustomChildDepth::WholeTree, lookup);
+        assert_eq!(whole, vec![10, 11, 12, 13, 14, 15]);
+        assert_eq!(asked.get(), 6);
+        // ORDER: OneLevel is an exact prefix of WholeTree on the same fixed tree.
+        assert!(
+            whole.starts_with(&one),
+            "{one:?} must be a prefix of {whole:?}"
+        );
+
+        // BOUND: WholeTree expands at most THE_LOOKUPS = 8 pids. A 1 -> 2 -> ... -> 12 chain
+        // returns 1..=9 (root + child found by the 8th lookup, unexpanded) and asks 1..=8 once each.
+        let chain: HashMap<u32, Vec<u32>> = (1..12).map(|pid| (pid, vec![pid + 1])).collect();
+        let deepest = std::cell::Cell::new(0u32);
+        let found = process_tree_from(1, CustomChildDepth::WholeTree, |parent| {
+            deepest.set(deepest.get().max(parent));
+            chain.get(&parent).cloned().unwrap_or_default()
+        });
+        assert_eq!(found, (1..=9).collect::<Vec<u32>>());
+        assert_eq!(deepest.get(), 8);
+
+        // Live wrappers: `process_tree` / `process_tree_to(_, LaunchedOnly)` always start at the
+        // queried pid and never repeat one. The live child table can change between calls, so only
+        // these invariants are asserted live; the depth semantics above are deterministic.
+        let me = std::process::id();
         assert_eq!(
             process_tree_to(me, CustomChildDepth::LaunchedOnly),
             vec![me]
         );
-        // ORDER: OneLevel and WholeTree both start with the launched pid; OneLevel is a prefix of WholeTree.
-        let one = process_tree_to(me, CustomChildDepth::OneLevel);
-        let whole = process_tree_to(me, CustomChildDepth::WholeTree);
-        assert_eq!(one.first(), Some(&me));
-        assert_eq!(whole.first(), Some(&me));
-        assert!(
-            one.len() <= whole.len(),
-            "{one:?} must not exceed {whole:?}"
+        let live = process_tree(me);
+        assert_eq!(live.first(), Some(&me));
+        assert_eq!(
+            live.len(),
+            live.iter().collect::<HashSet<_>>().len(),
+            "{live:?} must not repeat a pid"
         );
-        assert_eq!(process_tree(me), whole);
 
         // CONTRACT: process_tree_to is monotone in depth (LaunchedOnly <= OneLevel <= WholeTree); CustomChildScope::depth maps Disabled/Children/ChildrenAndGrandchildren to them.
         let scope_depths = [

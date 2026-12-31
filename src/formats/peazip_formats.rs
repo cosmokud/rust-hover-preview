@@ -61,6 +61,7 @@
 //! a machine without PeaZip shows nothing for any of them.
 
 use crate::config::config::PreviewType;
+use crate::formats::content_type::{Content, Probe};
 use crate::formats::{lists, text_formats};
 use crate::CONFIG;
 use std::path::Path;
@@ -189,19 +190,42 @@ pub fn is_peazip_file(path: &Path) -> bool {
 /// `src/ui/preview_window/hover_facts.rs::engine_archive`). Asked by
 /// `src/engines/peazip_render.rs::request` before any listing launch. A `.cab` renamed to `.dat`
 /// is true via bytes; a PNG under `.cab` is false (other kind).
+/// Probe-reusing form (no `Probe::read`): `is_engine_archive_with_probe`.
 pub fn is_engine_archive(path: &Path) -> bool {
-    use crate::formats::content_type::Content;
+    is_engine_archive_classified(path, crate::formats::content_type::of_reaching_config(path))
+}
 
-    // ORDER: `of_reaching_config` locks `CONFIG`, clones the config, drops the guard, then reads
-    // and classifies (`src/formats/content_type/probe.rs::of_reaching_config`); no guard held
-    // across the disk read. Poisoned lock -> `Content::Unknown` -> name fallback.
-    let content = crate::formats::content_type::of_reaching_config(path);
+/// Probe-reusing form of `is_engine_archive`: classifies the already-read `probe` through
+/// `content_type::answer(&probe, &config)` against one short `CONFIG` snapshot clone (poisoned
+/// -> `Content::Unknown` -> `is_peazip_file` name fallback, matching `of_reaching_config`) —
+/// zero entry reads.
+///
+/// CONTRACT: same answer as `is_engine_archive` for the same file and config.
+/// Caller: `src/ui/preview_window/engine_render.rs::peazip_render_is_due_with_probe` from
+/// `src/ui/preview_window/dimensions.rs::page_is_on_the_way_with`.
+pub fn is_engine_archive_with_probe(probe: &Probe) -> bool {
+    is_engine_archive_classified(probe.path(), content_of_probe(probe))
+}
 
+/// Shared body of `is_engine_archive` and `is_engine_archive_with_probe` with the content answer
+/// in hand.
+fn is_engine_archive_classified(path: &Path, content: Content) -> bool {
     match content {
         Content::Kind(PreviewType::Peazip) => true,
         Content::Kind(_) | Content::Foreign => false,
         Content::Unknown => is_peazip_file(path),
     }
+}
+
+/// Classify an already-read `probe` under one `CONFIG` snapshot clone: the guard is dropped
+/// before `content_type::answer` runs (`src/formats/content_type/probe.rs::of_reaching_config`
+/// has the same ORDER), and a poisoned lock answers `Content::Unknown` (no lists consulted).
+fn content_of_probe(probe: &Probe) -> Content {
+    let Ok(config) = CONFIG.lock().map(|config| config.clone()) else {
+        return Content::Unknown;
+    };
+
+    crate::formats::content_type::answer(probe, &config)
 }
 
 #[cfg(test)]

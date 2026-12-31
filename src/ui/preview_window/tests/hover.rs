@@ -166,13 +166,14 @@ fn holds_a_reveal_to_the_item_the_hover_was_resolved_from() {
 }
 
 /// One hover of one file: the `Show` arm's hover questions in its order (`HoverFacts::read`,
-/// `effective_preview_scale_of`, `page_is_on_the_way`, `video_probe_due`, `media_dimensions_of`,
-/// `measure_waiting`, `is_video`). XREF: `src/ui/preview_window/event_loop.rs` `Show` arm.
+/// `effective_preview_scale_of`, `page_is_on_the_way_with`, `video_probe_due`, `media_dimensions_of`,
+/// `measure_waiting`, `is_video`). XREF: `src/ui/preview_window/event_loop.rs` `Show` arm, where
+/// `waiting_spinner = page_is_on_the_way_with(&hover.probe)`.
 fn ask_as_the_show_arm_does(path: &Path, bounds: ScreenBounds, dpi: u32) {
     let hover = HoverFacts::read(path);
 
     let _ = effective_preview_scale_of(&hover, hover.scales);
-    let _ = page_is_on_the_way(path);
+    let _ = page_is_on_the_way_with(&hover.probe);
     let _ = video_probe_due(&hover);
     let _ = media_dimensions_of(&hover, path, bounds, dpi, TEST_SCREEN_HEIGHT);
     let _ = measure_waiting(path);
@@ -187,9 +188,11 @@ fn ask_as_the_show_arm_does(path: &Path, bounds: ScreenBounds, dpi: u32) {
 ///
 /// UNIT: per-thread `ENTRY_READS` in `src/formats/content_type/probe.rs` counts `Probe::read`;
 /// `count_entry_reads_from_now` resets it, `entry_reads` reads it, this fixture pins it to 1.
-/// GOTCHA: `page_is_on_the_way` short-circuits for a non-Document name; a Document name calls
-/// `content_names_another_kind` -> `HoverFacts::read` again, a second `Probe::read` beyond the
-/// arm's one.
+/// `page_is_on_the_way_with(&hover.probe)` hands the hover's probe to every engine tier
+/// (`src/ui/preview_window/engine_render.rs::*_render_is_due_with_probe`), whose format predicates
+/// classify through `content_type::answer(&probe, &config)` with no second `Probe::read`; the
+/// Document bytes-outrank-name guard answers from the same probe too
+/// (`content_names_another_kind_of`, not `content_names_another_kind`/`HoverFacts::read`).
 #[test]
 fn a_hover_reads_the_files_entry_once() {
     let _room = the_room_to_itself();

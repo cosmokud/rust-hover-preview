@@ -50,6 +50,7 @@
 //! after the mark ages out rather than remembered forever.
 
 use crate::config::config::PreviewType;
+use crate::formats::content_type::{Content, Probe};
 use crate::CONFIG;
 use std::path::Path;
 
@@ -69,12 +70,27 @@ pub use crate::formats::lists::DEFAULT_CALIBRE_EXTENSIONS;
 /// e.g. `src/ui/preview_window/engine_render.rs::calibre_render_is_due`;
 /// `src/engines/calibre_render.rs::request` checks this plus `available()` and trusts its
 /// caller for the gate. Same bytes-then-name shape as `libre_formats::engine_page_kind` and
-/// `peazip_formats::is_engine_archive`.
+/// `peazip_formats::is_engine_archive`. Probe-reusing form (no `Probe::read`):
+/// `is_engine_ebook_with_probe`.
 pub fn is_engine_ebook(path: &Path) -> bool {
-    use crate::formats::content_type::Content;
+    is_engine_ebook_classified(path, content_of(path))
+}
 
-    let content = content_of(path);
+/// Probe-reusing form of `is_engine_ebook`: classifies the already-read `probe` through
+/// `content_type::answer(&probe, &config)` against one short `CONFIG` snapshot clone (poisoned
+/// -> `Content::Unknown`; a poisoned lock on the later `CALIBRE.claims` guard answers `false`)
+/// — zero entry reads.
+///
+/// CONTRACT: same answer as `is_engine_ebook` for the same file and config.
+/// Caller: `src/ui/preview_window/engine_render.rs::calibre_render_is_due_with_probe` from
+/// `src/ui/preview_window/dimensions.rs::page_is_on_the_way_with`.
+pub fn is_engine_ebook_with_probe(probe: &Probe) -> bool {
+    is_engine_ebook_classified(probe.path(), content_of_probe(probe))
+}
 
+/// Shared body of `is_engine_ebook` and `is_engine_ebook_with_probe` with the content answer in
+/// hand.
+fn is_engine_ebook_classified(path: &Path, content: Content) -> bool {
     match content {
         Content::Kind(PreviewType::Calibre) => true,
         Content::Kind(_) | Content::Foreign => false,
@@ -88,9 +104,23 @@ pub fn is_engine_ebook(path: &Path) -> bool {
 /// Bridge to `content_type::of_reaching_config`: `CONFIG` is snapshot-cloned under a short
 /// lock, the guard dropped, then the file's entry/head is read and classified against the
 /// clone; the lock is never held across disk I/O. Shared by the four engine tiers (calibre,
-/// libre, magick, peazip). XREF: `src/formats/content_type/probe.rs::of_reaching_config`.
-fn content_of(path: &Path) -> crate::formats::content_type::Content {
+/// libre, magick, peazip) via their single-arg forms (`of_reaching_config`); each also has a
+/// probe-reusing `*_with_probe` form that classifies through
+/// `src/formats/content_type/probe.rs::answer` instead. XREF:
+/// `src/formats/content_type/probe.rs::of_reaching_config`.
+fn content_of(path: &Path) -> Content {
     crate::formats::content_type::of_reaching_config(path)
+}
+
+/// Classify an already-read `probe` under one `CONFIG` snapshot clone: the guard is dropped
+/// before `content_type::answer` runs (`src/formats/content_type/probe.rs::of_reaching_config`
+/// has the same ORDER), and a poisoned lock answers `Content::Unknown` (no lists consulted).
+fn content_of_probe(probe: &Probe) -> Content {
+    let Ok(config) = CONFIG.lock().map(|config| config.clone()) else {
+        return Content::Unknown;
+    };
+
+    crate::formats::content_type::answer(probe, &config)
 }
 
 #[cfg(test)]

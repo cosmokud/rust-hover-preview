@@ -716,30 +716,53 @@ pub(super) fn picture_box(path: &Path) -> Option<(u32, u32)> {
 
 /// Whether this hover is a wait for an engine-produced result rather than a drawable preview: an
 /// Office document with no page yet (`SourceKind::None`), or any file whose engine render is due —
-/// a render-engine page (`libre_render_is_due`: `[libre]` list or an Office document the engine
-/// draws), a Magick picture, a PeaZip listing or a Calibre book
-/// (`src/ui/preview_window/engine_render.rs::{libre,magick,peazip,calibre}_render_is_due`).
+/// a render-engine page (`libre_render_is_due_with_probe`: `[libre]` list or an Office document
+/// the engine draws), a Magick picture, a PeaZip listing or a Calibre book
+/// (`src/ui/preview_window/engine_render.rs::{libre,magick,peazip,calibre}_render_is_due_with_probe`).
 ///
 /// Layout places such a hover as the spinner's own box at the pointer's own corner
 /// (`at_the_pointer_corner` in `src/ui/preview_window/event_loop.rs`); the engine-ready replay
 /// lays it out again at the real box. Also asked by the cold-pin take-up
-/// (`src/ui/preview_window/pin_install.rs::a_cold_pins_file_is_owed`).
+/// (`src/ui/preview_window/pin_install.rs::a_cold_pins_file_is_owed_of`).
+///
+/// Path-only form: reads `HoverFacts::read(path)` and delegates to
+/// `page_is_on_the_way_with(&hover.probe)` (one `Probe::read` in total; for callers with no hover
+/// yet: owed-promotion fallback in `event_loop.rs`, tests). Callers holding a `HoverFacts`
+/// (`event_loop.rs` Show/pin-await arms, `pin_install.rs`, `pin_swap.rs`) pass `&hover.probe`
+/// directly and spend no `Probe::read` beyond `HoverFacts::read`'s one.
 pub(super) fn page_is_on_the_way(path: &Path) -> bool {
+    page_is_on_the_way_with(&HoverFacts::read(path).probe)
+}
+
+/// Probe-reusing form of `page_is_on_the_way`: `probe` is the caller's already-read
+/// `HoverFacts::probe`, and every engine tier classifies from it through `content_type::answer`
+/// (`*_render_is_due_with_probe`) — **zero** extra `Probe::read` calls
+/// (`src/ui/preview_window/tests/hover.rs::a_hover_reads_the_files_entry_once`).
+///
+/// ORDER: Office wait (Document name + bytes not another kind + `source_kind == None`) OR
+/// `libre_render_is_due_with_probe` OR `magick_render_is_due_with_probe` OR
+/// `peazip_render_is_due_with_probe` OR `calibre_render_is_due_with_probe` (short-circuit, first
+/// `true` answers). The bytes-outrank-name guard is `content_names_another_kind_of(probe,
+/// Document)` (same rule as `engine_render::office_render_is_due`), answered from the probe
+/// instead of a second `HoverFacts::read` (`content_names_another_kind`).
+pub(super) fn page_is_on_the_way_with(probe: &crate::formats::content_type::Probe) -> bool {
+    let path = probe.path();
+
     // A file whose bytes name another kind is not an Office page: the render tier asks the same
-    // `content_names_another_kind` before requesting one (`engine_render::office_render_is_due`).
+    // bytes-outrank-name rule before requesting one (`engine_render::office_render_is_due`).
     // Placing it at the pointer as a page wait would wait for nothing.
     let office = previewed_as(path, PreviewType::Document)
-        && !content_names_another_kind(path, PreviewType::Document)
+        && !content_names_another_kind_of(probe, PreviewType::Document)
         && matches!(
             office_preview::source_kind(path),
             office_preview::SourceKind::None
         );
 
     office
-        || libre_render_is_due(path)
-        || magick_render_is_due(path)
-        || peazip_render_is_due(path)
-        || calibre_render_is_due(path)
+        || libre_render_is_due_with_probe(probe)
+        || magick_render_is_due_with_probe(probe)
+        || peazip_render_is_due_with_probe(probe)
+        || calibre_render_is_due_with_probe(probe)
 }
 
 /// Size the layout should place and scale a preview from, for a caller with no `HoverFacts` yet:

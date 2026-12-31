@@ -1258,7 +1258,7 @@ pub(super) fn player_order(
 
 /// Place a player's window at `box_` and re-raise the pin over it when applicable; the one placement both raisers use.
 ///
-/// CONTRACT: the insert-after is `player_insert_after()` — `HWND_TOPMOST` when no pin is up or the pin is Always On Top, the pin's own window when a pin keeps the ordinary band, `HWND_NOTOPMOST` when the pin handle is invalid. Callers' `flags` must not carry `SWP_NOZORDER`: `SetWindowPos` ignores its insert-after argument under that flag, so the window keeps whatever z-order it had, and any ordinary window the user activates (Explorer first) is raised over the film while the band painted for it goes on taking the press (`paint::film_band_is_hit_testable`). Both raisers call this, so they cannot disagree about the band or about what has to stand over it (see `ensure_video_window_topmost`, `ffplay_window::apply_noactivate_to_hwnd`).
+/// CONTRACT: the insert-after is `player_insert_after()` — `HWND_TOPMOST` when no pin is up or the pin is Always On Top, the pin's own window when a pin keeps the ordinary band, `HWND_NOTOPMOST` when the pin handle is invalid or no longer a live window. Callers' `flags` must not carry `SWP_NOZORDER`: `SetWindowPos` ignores its insert-after argument under that flag, so the window keeps whatever z-order it had, and any ordinary window the user activates (Explorer first) is raised over the film while the band painted for it goes on taking the press (`paint::film_band_is_hit_testable`). Both raisers call this, so they cannot disagree about the band or about what has to stand over it (see `ensure_video_window_topmost`, `ffplay_window::apply_noactivate_to_hwnd`).
 ///
 /// CONTRACT: the pin is re-raised (`pin_input::raise_pinned_window`) only when `order == Raise && pin_holds_the_front()`. A pin that holds the front is topmost with the film, where last raise wins, and this app raises the player on every tick and monitor pass — so the order is put in rather than left to whoever raised last. A pin that does not hold the front has just had the film placed directly below its window (`player_insert_after`), so there is nothing to re-raise. What the pin owes above the film is the caption and transport bar drawn into the band (`pin_chrome_layout::pin_overlay_chrome`) and the press on the picture. This is this app's half of the belt-and-braces with a top-level mpv's own `--ontop`.
 ///
@@ -1294,7 +1294,7 @@ pub(super) unsafe fn place_player_window(
     }
 }
 
-/// The insert-after handle for a player's window: the topmost band when no pin is up or the pin is Always On Top, the pin's own window when a pin keeps the ordinary band, `HWND_NOTOPMOST` when that pin has no handle yet.
+/// The insert-after handle for a player's window: the topmost band when no pin is up or the pin is Always On Top, the pin's own window when a pin keeps the ordinary band, `HWND_NOTOPMOST` when that pin has no handle yet or its handle is no longer a window.
 ///
 /// CONTRACT: the question is `pinned()` and `pin_always_on_top()`, never `pin_holds_the_front()`. A hover's film holds the topmost band because nothing of this app's stands over it, and so does an Always-On-Top pin's film (the setting's band). A pin in the ordinary band owes its film the place directly below itself; a film put in the topmost band instead floats over whatever the user is working in with `Always On Top` off. What the chrome is owed is the *film's* place: placed directly below the pin, the film is seen through the band and drawn over by the caption and bar, and the pair keeps the z-order place the user's clicks gave it. An insert-after handle that is not topmost also takes the window out of the topmost band, which is how a film adopted from a hover is demoted to an ordinary window.
 ///
@@ -1308,8 +1308,14 @@ pub(super) fn player_insert_after() -> HWND {
     }
 
     let pin = HWND(PREVIEW_HWND.load(Ordering::SeqCst) as *mut _);
-    if pin.is_invalid() {
-        // INVARIANT: a pin with no window of its own yet has nothing for the film to go under; `HWND_NOTOPMOST` puts it in the ordinary band (where it was going anyway).
+    // SAFETY: `IsWindow` only reads whether the handle names a live window; a destroyed window
+    // answers false. GOTCHA: a stale non-null handle (the pin window destroyed behind the slot's
+    // back) handed to `SetWindowPos` as insert-after makes that call fail on an invalid window,
+    // leaving the film where it was (`bf3-d` #9) — fall back to `HWND_NOTOPMOST` instead.
+    if pin.is_invalid() || !unsafe { IsWindow(pin).as_bool() } {
+        // INVARIANT: a pin with no window of its own yet (or whose window has gone) has nothing
+        // for the film to go under; `HWND_NOTOPMOST` puts it in the ordinary band (where it was
+        // going anyway).
         HWND_NOTOPMOST
     } else {
         pin

@@ -3,6 +3,7 @@
 //! answer for engines that write a page into the document cache.
 
 use super::*;
+use crate::formats::content_type::{Content, Probe};
 
 /// Backdrop for `backdrop`, read from `CONFIG` under one lock.
 ///
@@ -233,6 +234,33 @@ pub(super) fn request_office_render(
     Some((path.to_path_buf(), generation))
 }
 
+/// Probe-reusing form of `content_names_another_kind`
+/// (`src/ui/preview_window/hover_facts.rs`): whether the bytes `probe` read name a previewable kind
+/// *other* than `kind` (`Content::Kind(named) if named != kind`); agreement, `Foreign` and
+/// `Unknown` are `false`. Classifies through `content_type::answer` on the already-read probe, so
+/// no second `Probe::read`/`HoverFacts::read` is spent.
+/// GOTCHA: `HoverFacts::read` already asked `answer` for this file version in `routing::resolve`, so
+/// this is an `ANSWERS` cache hit. Under a poisoned `CONFIG` this answers `false`
+/// (`Content::Unknown`) where `HoverFacts::read` would resolve against `AppConfig::default()`.
+/// Caller: layout `src/ui/preview_window/dimensions.rs::page_is_on_the_way_with` (Document
+/// bytes-outrank-name guard).
+pub(super) fn content_names_another_kind_of(probe: &Probe, kind: PreviewType) -> bool {
+    matches!(content_of_probe(probe), Content::Kind(named) if named != kind)
+}
+
+/// Classify an already-read `probe` under one `CONFIG` snapshot clone: the guard is dropped
+/// before `content_type::answer` runs (`src/formats/content_type/probe.rs::of_reaching_config`
+/// has the same ORDER), and a poisoned lock answers `Content::Unknown` (no lists consulted).
+/// No `Probe::read` here; shared by `content_names_another_kind_of` and the
+/// `*_render_is_due_with_probe` helpers generally via each format's own probe form.
+fn content_of_probe(probe: &Probe) -> Content {
+    let Ok(config) = CONFIG.lock().map(|config| config.clone()) else {
+        return Content::Unknown;
+    };
+
+    crate::formats::content_type::answer(probe, &config)
+}
+
 /// Whether the external render engine (LibreOffice or a CLI engine) owes `path`'s page now.
 ///
 /// ORDER: `libre_formats::engine_page_kind` (`Some(Libre)` for `[libre]` names/content;
@@ -244,11 +272,28 @@ pub(super) fn request_office_render(
 /// `office_preview::engine_page_for` and forgets an unreadable page).
 /// The kind (`Libre` or `Document`) is part of the answer: it drives the preview scale
 /// (`src/ui/preview_window/preview_scale.rs`; `src/formats/libre_formats.rs::engine_page_kind`).
-/// Callers: layout `src/ui/preview_window/dimensions.rs::page_is_on_the_way`, loader
+/// Callers: layout `src/ui/preview_window/dimensions.rs::page_is_on_the_way`,
 /// `src/ui/preview_window/load_dispatch.rs` (`awaiting_render`), loop via
-/// `request_libre_render`.
+/// `request_libre_render`. Probe-reusing form (zero extra `Probe::read`):
+/// `libre_render_is_due_with_probe`.
 pub(super) fn libre_render_is_due(path: &Path) -> bool {
-    let kind = libre_formats::engine_page_kind(path);
+    libre_render_is_due_for(path, libre_formats::engine_page_kind(path))
+}
+
+/// Probe-reusing form of `libre_render_is_due`: the page kind comes from
+/// `libre_formats::engine_page_kind_with_probe(probe)` (no `Probe::read`), the rest of the
+/// chain is `libre_render_is_due_for`'s.
+/// Caller: `src/ui/preview_window/dimensions.rs::page_is_on_the_way_with` (the hover's single
+/// probe, `HoverFacts::probe`).
+pub(super) fn libre_render_is_due_with_probe(probe: &Probe) -> bool {
+    libre_render_is_due_for(
+        probe.path(),
+        libre_formats::engine_page_kind_with_probe(probe),
+    )
+}
+
+/// Shared body of the two `libre_render_is_due*` forms with the engine page kind in hand.
+fn libre_render_is_due_for(path: &Path, kind: Option<PreviewType>) -> bool {
     if !kind.is_some_and(PreviewType::enabled) {
         return false;
     }
@@ -371,9 +416,34 @@ pub(super) fn request_libre_render(path: &Path, generation: u64) -> Option<(Path
 /// readers answered nothing); a picture with a measured box is not due (`held_box`, `picture_box`).
 /// Callers: layout `src/ui/preview_window/dimensions.rs::page_is_on_the_way`, loader
 /// `src/ui/preview_window/load_dispatch.rs::load_media_of_kind` (Images fallback holds the raw
-/// preview while the engine is owed), `request_magick_render`, tests.
+/// preview while the engine is owed), `request_magick_render`, tests. Probe-reusing form (zero
+/// extra `Probe::read`, fallback arm included): `magick_render_is_due_with_probe`.
 pub(super) fn magick_render_is_due(path: &Path) -> bool {
-    magick_formats::is_the_only_reader(path)
+    magick_render_is_due_for(path, magick_formats::is_the_only_reader(path))
+}
+
+/// Probe-reusing form of `magick_render_is_due`: the only-reader and engine-picture
+/// classifications come from `magick_formats::{is_the_only_reader,is_engine_picture}_with_probe`
+/// on the caller's probe, so neither arm spends a `Probe::read`.
+/// Caller: `src/ui/preview_window/dimensions.rs::page_is_on_the_way_with`.
+pub(super) fn magick_render_is_due_with_probe(probe: &Probe) -> bool {
+    let path = probe.path();
+
+    if magick_formats::is_the_only_reader_with_probe(probe) {
+        return true;
+    }
+
+    (measured_as_nothing(path)
+        // A WIC thumbnail frame is not a full answer for a raw; converter is owed it
+        // (`magick_formats::codec_frame_is_a_thumbnail`).
+        || magick_formats::codec_frame_is_a_thumbnail(path))
+        && magick_fallback_is_due_with_probe(probe)
+}
+
+/// Shared body of `magick_render_is_due` and its probe-reusing form, with the only-reader answer
+/// in hand (the fallback arm still asks `magick_fallback_is_due`).
+fn magick_render_is_due_for(path: &Path, only_reader: bool) -> bool {
+    only_reader
         || ((measured_as_nothing(path)
             // A WIC thumbnail frame is not a full answer for a raw; converter is owed it
             // (`magick_formats::codec_frame_is_a_thumbnail`).
@@ -388,11 +458,26 @@ pub(super) fn magick_render_is_due(path: &Path) -> bool {
 /// `imagemagick_render::available()`, not `refused`, not `developed` (in-hand picture), not
 /// `has_page` (persisted PNG page), and for a raw sample dump `raw_geometry(path).is_some()`.
 /// Callers: loader `awaiting_render` (`src/ui/preview_window/load_dispatch.rs`),
-/// `magick_render_is_due`'s master-list branch.
+/// `magick_render_is_due`'s master-list branch. Probe-reusing form (no `Probe::read`):
+/// `magick_fallback_is_due_with_probe`.
 pub(super) fn magick_fallback_is_due(path: &Path) -> bool {
+    magick_fallback_is_due_for(path, magick_formats::is_engine_picture(path))
+}
+
+/// Probe-reusing form of `magick_fallback_is_due`: `magick_formats::is_engine_picture_with_probe`
+/// classifies the caller's probe (no `Probe::read`).
+/// Caller: `magick_render_is_due_with_probe`.
+pub(super) fn magick_fallback_is_due_with_probe(probe: &Probe) -> bool {
+    let path = probe.path();
+    magick_fallback_is_due_for(path, magick_formats::is_engine_picture_with_probe(probe))
+}
+
+/// Shared body of `magick_fallback_is_due` and its probe-reusing form with the engine-picture
+/// classification in hand.
+fn magick_fallback_is_due_for(path: &Path, engine_picture: bool) -> bool {
     // Bytes first, then name (`src/formats/magick_formats.rs::is_engine_picture`): a renamed
     // engine picture is still due; bytes naming another kind are not.
-    magick_formats::is_engine_picture(path)
+    engine_picture
         && PreviewType::Magick.enabled()
         && imagemagick_render::available()
         && !imagemagick_render::refused(path)
@@ -432,10 +517,27 @@ pub(super) fn request_magick_render(
 /// not `listed` (`archive_listing::is_listed`, in-app or engine listing cached).
 /// Callers: layout `src/ui/preview_window/dimensions.rs::page_is_on_the_way`, loader
 /// `src/ui/preview_window/load_dispatch.rs` (`awaiting_render`), `request_peazip_render`, tests.
+/// Probe-reusing form (no `Probe::read`): `peazip_render_is_due_with_probe`.
 pub(super) fn peazip_render_is_due(path: &Path) -> bool {
+    peazip_render_is_due_for(path, peazip_formats::is_engine_archive(path))
+}
+
+/// Probe-reusing form of `peazip_render_is_due`: the engine-archive classification comes from
+/// `peazip_formats::is_engine_archive_with_probe(probe)` (no `Probe::read`).
+/// Caller: `src/ui/preview_window/dimensions.rs::page_is_on_the_way_with`.
+pub(super) fn peazip_render_is_due_with_probe(probe: &Probe) -> bool {
+    peazip_render_is_due_for(
+        probe.path(),
+        peazip_formats::is_engine_archive_with_probe(probe),
+    )
+}
+
+/// Shared body of `peazip_render_is_due` and its probe-reusing form with the engine-archive
+/// classification in hand.
+fn peazip_render_is_due_for(path: &Path, engine_archive: bool) -> bool {
     // Bytes first, then `[peazip]` name (`src/formats/peazip_formats.rs::is_engine_archive`):
     // a renamed archive is still the engine's; bytes naming another kind are not.
-    peazip_formats::is_engine_archive(path)
+    engine_archive
         && PreviewType::Peazip.enabled()
         && peazip_render::available_for(path)
         && !peazip_render::refused(path)
@@ -462,9 +564,26 @@ pub(super) fn request_peazip_render(path: &Path, generation: u64) -> Option<(Pat
 /// AND not `refused` AND `calibre_render::rendered_page(path).is_none()`.
 /// Callers: layout `src/ui/preview_window/dimensions.rs::page_is_on_the_way`, loader
 /// `src/ui/preview_window/load_dispatch.rs` (`awaiting_render`), `request_calibre_render`, tests.
+/// Probe-reusing form (no `Probe::read`): `calibre_render_is_due_with_probe`.
 pub(super) fn calibre_render_is_due(path: &Path) -> bool {
+    calibre_render_is_due_for(path, calibre_formats::is_engine_ebook(path))
+}
+
+/// Probe-reusing form of `calibre_render_is_due`: the engine-ebook classification comes from
+/// `calibre_formats::is_engine_ebook_with_probe(probe)` (no `Probe::read`).
+/// Caller: `src/ui/preview_window/dimensions.rs::page_is_on_the_way_with`.
+pub(super) fn calibre_render_is_due_with_probe(probe: &Probe) -> bool {
+    calibre_render_is_due_for(
+        probe.path(),
+        calibre_formats::is_engine_ebook_with_probe(probe),
+    )
+}
+
+/// Shared body of `calibre_render_is_due` and its probe-reusing form with the engine-ebook
+/// classification in hand.
+fn calibre_render_is_due_for(path: &Path, engine_ebook: bool) -> bool {
     // Bytes first, then `[calibre]` name (`src/formats/calibre_formats.rs::is_engine_ebook`).
-    calibre_formats::is_engine_ebook(path)
+    engine_ebook
         && PreviewType::Calibre.enabled()
         && calibre_render::available()
         && !calibre_render::refused(path)

@@ -2457,9 +2457,10 @@ pub(super) fn a_cold_pins_file_is_owed(
 /// Decide what a cold pin's file is owed before a window exists: a file to load (`TheFile`), a box
 /// (`TheBox`), or nothing here can draw (`Nothing`), and record/clear the wait in `waiting`.
 ///
-/// A file decision, not a pin decision: works before a window; `page_is_on_the_way` asks engine
-/// rendering (`request_engine_render`, same call a hover load makes), `video_probe_due` starts
-/// `spawn_video_probe`, `measure_waiting` reports a running measurement.
+/// A file decision, not a pin decision: works before a window; `page_is_on_the_way_with(&hover.probe)`
+/// asks engine rendering (`request_engine_render`, same call a hover load makes) from the hover's
+/// single probe, `video_probe_due` starts `spawn_video_probe`, `measure_waiting` reports a running
+/// measurement.
 /// ORDER: when `waiting == Some(path)` (this file's wait is already out) no probe/render request is
 /// repeated; a fresh ask has `waiting != Some(path)`. A page counts as owed when
 /// `paging && (asked || waiting == Some(path))`.
@@ -2482,7 +2483,7 @@ pub(super) fn a_cold_pins_file_is_owed_of(
     }
 
     let unprobed = video_probe_due(hover);
-    let paging = page_is_on_the_way(path);
+    let paging = page_is_on_the_way_with(&hover.probe);
     let reading = measure_waiting(path);
 
     // Ask once per cold wait: skip probe/render requests while waiting already names this file, so

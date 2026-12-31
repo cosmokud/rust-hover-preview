@@ -353,9 +353,11 @@ fn pin_update_content_measured(
     // A page, picture or listing an engine owes the file is a wait, not a refusal: nothing can be
     // laid out yet and the pin keeps its current file while the loop asks for the render
     // (`request_pin_engine_render`). An engine-refused file is not on the way
-    // (`page_is_on_the_way` checks each engine's refused mark), so it falls through to measurement
-    // and may be `None` (pin keeps its file).
-    if page_is_on_the_way(path) {
+    // (`page_is_on_the_way_with(&hover.probe)` checks each engine's refused mark), so it falls
+    // through to measurement and may be `None` (pin keeps its file). The hover is read once here
+    // and reused by this wait check and the measurement below (`HoverFacts::probe`).
+    let hover = HoverFacts::read(path);
+    if page_is_on_the_way_with(&hover.probe) {
         note_a_swap_box(
             "waiting",
             path,
@@ -369,7 +371,6 @@ fn pin_update_content_measured(
         return Some(PinBox::Waiting);
     }
 
-    let hover = HoverFacts::read(path);
     let scale = effective_preview_scale_of(&hover, hover.scales);
     let Some(shape) = media_dimensions_of(&hover, path, bounds, dpi, screen_height) else {
         note_a_swap_box(
