@@ -1,146 +1,122 @@
-//! A film's subtitle tracks copied out of it once, into small files a hover reads instead of
-//! the film.
+//! Film subtitle extraction cache: each film's embedded subtitle tracks and attached fonts are
+//! copied out once into a per-film folder that probe/launch read instead of streaming the film.
 //!
-//! **The fault this exists to remove, measured on the user's own files before any of it was
-//! written.** A hover of a film whose subtitles are *embedded* is slow because the `subtitles`
-//! filter the player draws them with opens the film a second time and streams the whole
-//! container before the first frame is drawn. On a 1.4 GB MKV on a SATA HDD: cold,
-//! with the app's own filter arguments, the first frame took 14 904 ms and 1 423 MB was read;
-//! the same film with no filter came up in 369 ms off 39 MB. Drawn from a 30 KB `.ass` this app
-//! had extracted once, the same cold hover took 492 ms and read 41 MB — the extracted file plus
-//! the film's own header. That is the whole of the difference: the filter opens a small file
-//! rather than the film, which is also why a sidecar and an MP4 with SRT were already fast and
-//! why the small test fixtures never showed the fault at all — they are warm and on an SSD.
+//! WHY: the `subtitles` filter handed an embedded track opens the film a second time and streams
+//! the whole container before the first frame. Measured cold on a 1.4 GB MKV on a SATA HDD:
+//! 14 904 ms and 1 423 MB read with the app's own filter args; 369 ms and 39 MB with no filter;
+//! 492 ms and 41 MB from a 30 KB `.ass` extracted once (copy plus the film's header). A sidecar
+//! and an MP4+SRT were already fast, and the small test fixtures are warm on an SSD, which is why
+//! they never showed the fault.
 //!
-//! **One hover pays for the extraction; every hover after it reads the files.** The user chose
-//! that the hover which starts the extraction draws *no* subtitles rather than the slow ones —
-//! "fast, no subs once", no mid-hover upgrade — so `video_launch::subtitle_filter` answers
-//! `None` while an extraction is coming, and `None` again where the one pass has failed: a
-//! subtitle that is not there is a film played without subtitles, never a film played from
-//! itself. The extraction itself runs on a thread of its own and is never waited on by a
-//! preview: what starts it is the launch of the film, and what a later hover reads is the
-//! geometry cache entry the thread updates when it is done (see `finish`).
+//! CONTRACT: the hover that starts an extraction draws no subtitles (user choice: "fast, no subs
+//! once", no mid-hover upgrade); every later hover reads the copied files.
+//! `src/ui/preview_window/video_launch.rs::subtitle_filter` answers `None` while an extraction
+//! is pending and after a pass has failed — never the film's own track. The pass runs on its own
+//! thread, never waited on by a preview: it starts at the launch (`request_extraction`), and a
+//! later launch reads the geometry cache entry `finish` updates when the thread ends.
 //!
-//! **One film is read at a time, and only while its window is showing.** Every extraction is a
-//! whole read of a film, so two of them at once is two films read end to end for a preview that
-//! can only be showing one of them — and a pass that outlives the window that asked for it is a
-//! read nobody is waiting for. So the extraction is a single slot (see `claim`): a request for
-//! another film drops the pass that is running, and the roads out of a preview — a hover that
-//! ended, a pin that came down or was shown another file — drop it too (see
-//! `keep_extraction_for`). A dropped pass kills its child, leaves no half-written folder behind
-//! (see `discard`), and is not remembered as a failure, so the next time the film is shown the
-//! copy is started again.
+//! INVARIANT: one film is extracted at a time, and only while its window is showing. Every
+//! extraction is a whole read of a film, so two at once read two films for a preview that shows
+//! one, and a pass outliving its window is a read nobody waits for. `Slot` (`claim`) holds one
+//! slot: a claim for another film drops the running pass, and every way out of a preview — hover
+//! ended, pin taken down, pin shown another file — calls `keep_extraction_for` to drop it too. A
+//! dropped pass kills its child, discards its half-written folder (`discard`) and is not
+//! remembered as a failure, so the next showing starts over; a drop that raced a pass which had
+//! already finished keeps what it wrote.
 //!
-//! **A folder is an answer only where the pass that wrote it said it finished.** What a probe
-//! reads back is `sub<i>.<ext>` files under a folder carrying the pass's own `finished` mark,
-//! and only where those files hold bytes. A pass cut short with its outputs already open, a
-//! folder an older build left behind after a failure — those hold zero-byte or half-written
-//! files, and naming one to the `subtitles` filter is a filtergraph that fails to build and
-//! takes the film's picture down with it, on every showing and for good. Anything without the
-//! mark is ignored rather than read, and the next showing deletes the folder and copies the
-//! tracks again (see `resolve` and `discard`).
+//! CONTRACT: a folder is an answer only when the pass wrote `finished` after its last output
+//! AND the `sub<i>.<ext>` files it names hold bytes (`resolve`). A pass cut short with its
+//! outputs open, or a folder an older build left after a failure, holds zero-byte or
+//! half-written files; naming one to the `subtitles` filter fails filtergraph construction and
+//! takes the film down with it on every showing, for good. Anything without the mark is ignored,
+//! and the next launch discards the folder and copies again (`discard`).
 //!
-//! **The files are a folder per film, under a key of the film and its version**, which is the
-//! shape `document_cache` uses for the pages its engines draw and `image_cache` uses for
-//! decoded pictures: `<key>/sub<i>.<ext>` for each subtitle track and `<key>/fonts/` for the
-//! container's attached fonts. The key is the same recipe as `document_cache::key` without its
-//! engine part — a film is extracted by one program and there is no second answer to tell
-//! apart. Everything a film's extract wrote sits under its own key, so a film replaced in
-//! place is extracted again rather than drawn with the subtitles of the file it used to be,
-//! and a trim can give a whole film's files up at once.
+//! Layout: `<key>/sub<i>.<ext>` per copied track and `<key>/fonts/` for attached fonts, under
+//! `general_folder()`; same shape as `src/engines/document_cache.rs` pages and
+//! `src/ui/preview_window/image_cache.rs` pictures. `key` is `src/engines/document_cache.rs::key`
+//! minus the engine part (one extractor, no second answer to tell apart): a film replaced in
+//! place gets a new key instead of the old file's subtitles, and a trim drops a film's whole
+//! folder at once.
 //!
-//! **The fonts are dumped in the same pass, by explicit name, and that is measured rather than
-//! assumed.** The command the extraction runs is one `ffmpeg` pass over the film — one read of
-//! a file that is the slow thing to read — and it writes both the subtitle tracks and the
-//! attachments: FFmpeg's own spelling for "dump every attachment under the name it carries"
-//! is `-dump_attachment:t ""`, and on FFmpeg 9.0.2 that is refused outright when the
-//! attachment's `filename` tag is absolute — `Filename ... is unsafe`, exit code -22, and no
-//! subtitle output written either, because the refusal happens while the input is opened. Every
-//! fixture to hand has fonts tagged with absolute paths, so the spelling that works is one
-//! dump per attached font, named relative to the folder the pass runs in:
-//! `-dump_attachment:t:<n> font<n>.ttf`, with the fonts folder as the working directory. That
-//! was measured to write both subtitle files and both fonts of a container with two
-//! attachments in one pass, byte-identical to the same files dumped on their own.
+//! GOTCHA: fonts are dumped in the same single `ffmpeg` pass as the tracks (one read of the
+//! film). `-dump_attachment:t ""` (dump every attachment under its own name) is refused by
+//! FFmpeg 9.0.2 when an attachment's `filename` tag is absolute: `Filename ... is unsafe`, exit
+//! -22, and no subtitle output either because the refusal happens while the input is opened.
+//! Fixtures carry absolute tags, so the working spelling is one `-dump_attachment:t:<n>
+//! font<n>.ttf` per font (attachment-stream index `n`), relative names made true by running the
+//! pass with the fonts folder as cwd: measured to write both subtitle files and both fonts of a
+//! two-attachment container in one pass, byte-identical to dumping them separately.
 //!
-//! The `fontsdir` the filter is later given is measured the same way. On FFmpeg 9.0.2
-//! (`libass` 0.17.5, "font provider directwrite (with GDI)"), a filter spelled
-//! `subtitles='<file>':fontsdir='<dir>'` builds its graph and logs `Loading font file
-//! '<dir>\font0.ttf'` — the file a container's font was dumped into, opened out of that
-//! folder — while the same filter without `fontsdir` logs nothing of it and falls back to the
-//! installed faces. Both values are spelled through `video_launch::escape_filter_path`, so the
-//! same escaping the sidecar is drawn with protects the drive colon here (see `subtitle_filter`).
+//! GOTCHA: `fontsdir` is measured the same way. FFmpeg 9.0.2 / libass 0.17.5 ("font provider
+//! directwrite (with GDI)") with `subtitles='<file>':fontsdir='<dir>'` logs `Loading font file
+//! '<dir>\font0.ttf'`; without `fontsdir` it logs nothing and falls back to installed faces.
+//! Both values go through `src/ui/preview_window/video_launch.rs::spelled` ->
+//! `escape_filter_path` (the escaping the sidecar also gets), which protects the drive colon.
 //!
-//! **What the folder may hold is the `general_disk_cache_mb` budget, and the unit it gives up
-//! is a film.** The entries are folders rather than files, so the walk sums each film's files
-//! and drops the oldest folder first — by the modified time the folder itself carries, which is
-//! what the `document_cache` table reads too. `0` means nothing is kept between hovers, and
-//! since the extraction's whole cost is a read of the film, nothing is extracted at all at that
-//! size: what such a size asks for is the fast hover without subtitles, which is also what a
-//! hover gets before the first extraction has answered.
+//! Budget: `general_disk_cache_mb` (`limit_bytes`), shared with `src/readers/audio_track/disk.rs`.
+//! Trim unit = one film folder (whole; folder dir mtime) or one sound entry (file mtime), oldest
+//! first (`trim_folder`). `0` keeps nothing between hovers and skips extraction entirely: it asks
+//! for the fast hover without subtitles, the same as a hover before the first extraction has
+//! answered.
 
 use super::*;
 use std::hash::{Hash, Hasher};
 
-/// The folder inside a film's own key that the container's attached fonts are dumped into, and
-/// the folder the filter's `fontsdir` points at when it holds any (see `subtitle_filter`).
+/// Fonts folder under each film's key: `<key>/fonts/`.
+/// CONTRACT: `resolve` returns it in `DerivedSubtitles::fonts` only when it holds a file;
+/// `video_launch::subtitle_filter` adds it as `fontsdir` only then.
 pub(super) const FONTS_FOLDER: &str = "fonts";
 
-/// The prefix of every subtitle file under a film's key: `sub<i>.<ext>`, where `i` is the
-/// subtitle-relative index — the index `-map 0:s:<i>` and the filter's own `si=` count in.
+/// Prefix of every copied subtitle file under a film's key: `sub<i>.<ext>`.
+/// UNIT: `i` is the subtitle-relative stream index (0-based among subtitle streams), the number
+/// `-map 0:s:<i>` in `extraction_args` and `SubtitleStreams` both count in.
 const SUBTITLE_PREFIX: &str = "sub";
 
-/// The file the one pass writes after its last output, and the whole of what makes a folder an
-/// answer: what a folder holds is read back only where the pass that wrote it left this beside
-/// the files (see `resolve`).
+/// Marker file the pass writes after its last output: `<key>/finished`.
+/// CONTRACT: the only thing that makes a folder an answer — `resolve` ignores any folder lacking
+/// it, and every new pass discards the folder first (`discard`).
 const FINISHED_MARKER: &str = "finished";
 
-/// How long one extraction is given before it is killed and the pass counted as failed.
-///
-/// The pass reads the whole film, so unlike a probe's ten seconds this is a read of a file of
-/// any size on a disk of any speed: the measured 1.4 GB episode extracted in 9 659 ms cold, and
-/// a film several times that on a slower volume is the case the bound has to leave room for. It
-/// is a bound at all for the file FFmpeg never comes back from — a disk that has gone away, a
-/// container it loops on — because what it guards is a thread left running for the rest of the
-/// run. Five minutes is far past any extraction that is going to finish and short enough that a
-/// stuck one is not a process left for the session.
+/// UNIT: seconds; 300. Hard bound on one extraction pass before `copy_out` kills and reaps it.
+/// WHY so long: the pass reads the whole film (a 1.4 GB episode measured at 9 659 ms cold), so
+/// unlike the probe's `VIDEO_PROBE_TIMEOUT_SECS` it must cover any file size and disk speed; it
+/// exists only for an FFmpeg that never returns (gone disk, looping container), guarding against
+/// a thread left running for the rest of the session.
 pub(super) const SUBTITLE_EXTRACTION_TIMEOUT_SECS: u64 = 300;
 
-/// The one extraction that may be running right now, and the two switches its thread reads.
+/// One extraction pass in the slot: the film it copies and the two switches its thread and its
+/// waiters read.
 ///
-/// It is a slot rather than a list of films because a machine must not read two films at once:
-/// every extraction is a whole read of a film (see the note at the top of this module), and what
-/// a window is showing is the one film worth reading (see `keep_extraction_for`). The `dropped`
-/// switch is the whole of a drop: the thread that owns the pass looks at it while it waits,
-/// kills the child, and gives up rather than finishing a read nobody is waiting for. The `ended`
-/// switch is what a task that displaced this one waits on before starting its own pass, so that
-/// at most one film is being read at any moment (see `spawn_subtitle_extraction`).
+/// WHY one slot rather than a list of films: a machine must not read two films at once (each pass
+/// is a whole read), and only the film a window is showing is worth reading (see
+/// `keep_extraction_for`).
 struct Extraction {
-    /// The film whose tracks this extraction is copying.
+    /// Film whose tracks this pass is copying.
     path: PathBuf,
-    /// Set when this extraction is no longer the one wanted.
+    /// Dropped switch: set (Release) by `Slot::claim`/`Slot::keep` when this pass is no longer
+    /// wanted; the owning thread checks it (Acquire), kills the child and gives up.
     dropped: AtomicBool,
-    /// Set by this extraction's thread once it has ended: child reaped, folder settled.
+    /// Ended switch: set (Release) by `ReleaseOnDrop` when this pass's thread has left — child
+    /// reaped, folder settled, trim done. The displacing pass waits on it (Acquire) before
+    /// starting its own read.
     ended: AtomicBool,
 }
 
-/// The slot an extraction lives in, with the rules that hold one task at a time in one place.
-///
-/// The state machine is asked of a slot rather than of the one global one so that the tests can
-/// hold a slot of their own (see `one_extraction_at_a_time_is_the_slot_the_newest_window_takes`):
-/// the busy rules are the same either way, and a test that shared the running slot with the rest
-/// of the binary would be a test racing every other test that shows or hides a preview.
+/// Single-slot extraction state machine; the busy rules live here so tests can hold a private
+/// `Slot` (`one_extraction_at_a_time_is_the_slot_the_newest_window_takes`) instead of racing the
+/// global `RUNNING` that every other test showing or hiding a preview touches.
 #[derive(Default)]
 struct Slot {
     running: Option<Arc<Extraction>>,
 }
 
 impl Slot {
-    /// Claim the slot for `path`, answering the task to run and the task it displaced — or
-    /// nothing where `path` is exactly what the slot already holds.
+    /// Claim the slot for `path`, answering `(new task, displaced task)` — or `None` when `path`
+    /// is already running and has not been dropped.
     ///
-    /// The claim is the whole of "one at a time": a film already being copied is not copied
-    /// again, and anything else in the slot is a task from a window that is no longer showing,
-    /// which is dropped by the same claim that displaces it.
+    /// INVARIANT: at most one live pass. A still-wanted pass for the same film is reused
+    /// (`None`); anything else in the slot — another film, or a dropped pass for this film — is
+    /// marked dropped and displaced.
     fn claim(&mut self, path: &Path) -> Option<(Arc<Extraction>, Option<Arc<Extraction>>)> {
         if let Some(current) = self.running.as_ref() {
             if current.path == path && !current.dropped.load(Ordering::Acquire) {
@@ -161,11 +137,10 @@ impl Slot {
         Some((extraction, displaced))
     }
 
-    /// Give up the slot, where it is still this task's.
+    /// Give up the slot only where it still holds `extraction` (`Arc::ptr_eq`).
     ///
-    /// A task that was displaced left the slot to the task that displaced it, so what it gives
-    /// up here is nothing: the check is what keeps an ending task from clearing a running task's
-    /// claim.
+    /// WHY the identity check: a displaced task exits after the slot already belongs to the task
+    /// that displaced it; without the check it would clear the new owner's claim.
     fn release(&mut self, extraction: &Arc<Extraction>) {
         if self
             .running
@@ -176,12 +151,10 @@ impl Slot {
         }
     }
 
-    /// Keep only the extraction of `keep` running: every other one is dropped.
-    ///
-    /// `None` is the answer for a preview that has gone — a hover ended, a pin came down — which
-    /// asks for no extraction at all. What is dropped is not waited for here: the switch is set,
-    /// and the thread that owns the pass kills its child on its next look (see
-    /// `EXTRACTION_POLL_MS`).
+    /// Keep only the pass for `keep`; any other pass — or `None`, a preview that has gone (hover
+    /// ended, pin taken down) — is marked dropped.
+    /// CONTRACT: non-blocking; only the `dropped` switch is set. The owning thread kills its
+    /// child on its next look (`EXTRACTION_POLL_MS`), nowhere waited for here.
     fn keep(&mut self, keep: Option<&Path>) {
         let Some(current) = self.running.as_ref() else {
             return;
@@ -193,40 +166,33 @@ impl Slot {
     }
 }
 
-/// The slot the extraction above lives in, and the only one: nothing running is the state no
-/// task, one running is the state one film and no others.
+/// The process-global slot: either nothing running or one film's extraction.
 static RUNNING: Lazy<Mutex<Slot>> = Lazy::new(|| Mutex::new(Slot::default()));
 
-/// How often a running pass is looked in on while it is waited for: how long a dropped
-/// extraction may go on reading its film before it is killed.
-///
-/// It is the only latency a drop has — the delivery of the switch the road that dropped it set —
-/// and it is small because what a drop is *for* is the disk: the sooner the pass is killed, the
-/// sooner the film that replaces it is read at full speed.
+/// UNIT: milliseconds; 25. Poll interval of a running pass (`copy_out` wait slices,
+/// `wait_for_end`).
+/// WHY small: it is the only latency a drop has before the child is killed, and the sooner the
+/// dropped pass dies the sooner the replacing film gets the disk.
 const EXTRACTION_POLL_MS: u64 = 25;
 
-/// How long a task that displaced another waits for it to end before starting its own pass.
-///
-/// A displaced task notices within one poll and is never waited on for anything else, so this is
-/// a bound on the impossible rather than the expected case: a machine where a killed child
-/// cannot be reaped at all. Past it the new pass starts anyway, because a wait with no end is
-/// worse than a brief overlap — and what the overlap would cost is nothing like what the pass
-/// the switch was set for was going to cost.
+/// UNIT: seconds; 5. Bound `spawn_subtitle_extraction` waits for a displaced pass to set `ended`
+/// before starting its own read.
+/// WHY: a displaced pass normally notices within one poll (`EXTRACTION_POLL_MS`); this covers
+/// only an unkillable child that is never reaped. Past it the new pass starts anyway — a brief
+/// overlap beats a wait with no end, and the overlap costs less than the pass being replaced.
 const EXTRACTION_HANDOVER_WAIT_SECS: u64 = 5;
 
-/// The folder every film's extracted files are kept in, and the one folder every cache the
-/// `general_disk_cache_mb` budget pays for is kept in — the sounds' tracks beside the films'
-/// subtitles (see `audio_track::disk`), both trimmed against that one budget.
-///
-/// The app's own folder under the temp folder, one folder for everything this kind keeps,
-/// exactly as the pages and the developed pictures each have (see `document_cache::temp_folder`).
-/// What it holds is derived data — a film whose files have gone is extracted again the next time
-/// it is hovered, a sound's track read again — so the temp folder is the place for it.
+/// Root folder of the `general_disk_cache_mb` budget: `<temp>/rust-hover-preview/general`
+/// (`src/engines/document_cache.rs::temp_folder`) in production, the same split as the
+/// `document`/`image` cache folders.
+/// Holds film subtitle folders (`<key>/sub<i>.<ext>`, `<key>/fonts/`) beside audio-track memo
+/// entries (`src/readers/audio_track/disk.rs`), both trimmed against this one budget.
+/// WHY temp: everything here is derived data — a lost film folder is re-extracted and a lost
+/// sound entry re-probed on next use.
 pub(crate) fn general_folder() -> PathBuf {
-    // What a test writes is kept apart from what the app writes, and the folder is one folder
-    // for the whole test process: a probe whose extraction runs on a thread of its own has to
-    // see the files the thread that asked for them wrote. What a test gives up it gives up in a
-    // folder of its own, named by the test rather than by the process (see `trim_folder`).
+    // Tests get their own root, one folder for the whole test process: an extraction thread
+    // writes while the probing test reads. Tests that trim use a per-test folder of their own
+    // instead of this root (see `trim_folder`).
     #[cfg(test)]
     let root = std::env::temp_dir().join("rust-hover-preview-subtitle-tests");
     #[cfg(not(test))]
@@ -235,12 +201,11 @@ pub(crate) fn general_folder() -> PathBuf {
     root
 }
 
-/// The name this version of this film's extracted files are kept under.
-///
-/// The same recipe as `document_cache::key` — the lowercased path, its length and its
-/// modification time in nanoseconds, hashed — without the engine part that one carries: a
-/// film's subtitles are extracted by one program whatever plays the film afterwards, so there
-/// is no second answer for a name to tell apart.
+/// Cache key for one film version: 16 hex chars from `crate::cache::StableHasher` over the
+/// lowercased lossy path, `len`, then mtime nanos since `UNIX_EPOCH`.
+/// Same ingredients as `src/engines/document_cache.rs::key` minus the engine part (one extractor,
+/// no second answer to tell apart). GOTCHA: field order is path, len, mtime — changing ingredients
+/// or order invalidates every existing folder (cf. `audio_track/disk.rs::entry_path`, other order).
 fn key(source: &Path) -> String {
     let mut hasher = crate::cache::StableHasher::new();
     source.to_string_lossy().to_lowercase().hash(&mut hasher);
@@ -259,14 +224,15 @@ fn key(source: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// The folder one film's extracted files are kept in: `<key>/sub<i>.<ext>` and `<key>/fonts/`.
+/// Cache folder for one film: `<general_folder>/<key>/`.
 pub(super) fn film_folder(path: &Path) -> PathBuf {
     general_folder().join(key(path))
 }
 
-/// The budget the folder is kept within, read from the configuration each time rather than
-/// captured: the tray can change it at any moment, and the next extraction and the next trim
-/// both ask for it again.
+/// UNIT: bytes; `general_disk_cache_mb` budget (`sanitize_general_disk_cache_mb`, default
+/// `DEFAULT_GENERAL_DISK_CACHE_MB` if the `CONFIG` lock is poisoned) converted MiB -> bytes.
+/// Re-read every call rather than cached: the tray can change it at any moment, and the next
+/// extraction and trim must see the new value.
 fn limit_bytes() -> u64 {
     CONFIG
         .lock()
@@ -276,38 +242,29 @@ fn limit_bytes() -> u64 {
         * 1024
 }
 
-/// What the folder already holds for this film, read off the names its files carry.
+/// Read back what `path`'s cache folder holds: finished, non-empty, drawable `sub<i>.<ext>` files
+/// indexed by subtitle-relative slot; `None` when nothing usable exists yet (a hover may spawn
+/// an extraction). A folder left by an earlier pass — even one that finished after its hover
+/// moved on — is the answer later hovers draw instead of paying the whole-film read.
 ///
-/// A run before this one left the same files in the same place, so what a probe finds here is
-/// an extraction that has already happened — including one that finished after the hover that
-/// asked for it moved on, which is the whole point of keeping them: the next hover of the film
-/// draws them rather than being the hover that starts a read of the whole film. `None` is the
-/// answer that nothing exists yet, which is what a hover may spawn an extraction for.
+/// `codecs` is the film's subtitle-relative codec names as the probe read them; `tracks.len()` is
+/// `codecs.len()`, so a track whose codec has no small form was never written and its slot stays
+/// `None` at its own index.
 ///
-/// `codecs` is the film's subtitle-relative codec names as the probe read them, and it is what
-/// the slots are counted against: a track whose codec has no small form was never written, so
-/// its slot stays `None` while its index is still the one `si=` counts to.
+/// CONTRACT: a folder answers only with the `finished` marker AND files that hold bytes. Both
+/// halves repair a measured fault: a pass killed or failed with outputs open leaves zero-byte
+/// files (23 of 30 folders on one machine; one 29-stream film had 29 empty `sub<i>.ass`), and
+/// naming one to the `subtitles` filter fails filtergraph construction, taking the player and
+/// preview down for good. The marker is written after the pass's last file
+/// (`spawn_subtitle_extraction`); anything without it is ignored, and the next launch discards
+/// the folder and extracts again.
 ///
-/// **A folder is an answer only where the pass that wrote it said it finished, and only where
-/// the files it names hold bytes.** Both halves are the repair for the same fault, measured on a
-/// machine whose cache the builds before this one had written: a pass that was killed, or that
-/// failed after FFmpeg had opened its outputs, leaves files behind — twenty-three of the thirty
-/// folders on that machine held zero-byte copies, a film with twenty-nine subtitle streams
-/// holding twenty-nine empty `sub<i>.ass` — and naming one of those to the `subtitles` filter is
-/// a filtergraph that fails to build, which takes the player, and with it the preview, down for
-/// good. The marker is written after the pass's last file (see `spawn_subtitle_extraction`), so
-/// a folder carrying it is a folder of whole files; anything else is ignored here rather than
-/// read, and the next launch deletes it and copies the tracks again.
-///
-/// **And only the files the filter can draw are read**, whatever a folder happens to hold (see
-/// `drawable_copy`): a folder an older build left a PGS copy in is not an answer, and naming one
-/// of those to the filter is the same failed graph by another road.
+/// Only drawable copies count (`drawable_copy`): a PGS copy an older build left behind is the
+/// same failed graph by another road.
 pub(super) fn resolve(path: &Path, codecs: &[String]) -> Option<DerivedSubtitles> {
-    // The gate, answered here for a geometry probed while the switch was on and for a
-    // pass that outlived it (`finish` asks this after the switch may have moved): the
-    // probe zeroes its own answers where the switch is off (see `probe_video_geometry`),
-    // and this is the defence in depth beneath it — a folder nobody will draw a
-    // subtitle from is not an answer, whatever the disk holds.
+    // Defence in depth: geometry probed while the switch was on, or a pass outliving the switch
+    // (`finish` resolves after the switch may have moved). `probe_video_geometry` already zeroes
+    // subtitle facts when off; a folder nobody will draw a subtitle from is never an answer.
     if !subtitles_wanted() {
         return None;
     }
@@ -327,9 +284,9 @@ pub(super) fn resolve(path: &Path, codecs: &[String]) -> Option<DerivedSubtitles
                 continue;
             }
 
-            // A file with no bytes is not a copy, however it got there: FFmpeg's subtitle
-            // demuxers cannot open one, so a filter handed it fails to build its graph and the
-            // player goes with it (see the note above).
+            // Zero bytes is not a copy however it got there: FFmpeg's subtitle demuxers cannot
+            // open an empty file, so a filter handed it fails to build and takes the player down
+            // with it (see the note above).
             if !entry.metadata().is_ok_and(|metadata| metadata.len() > 0) {
                 continue;
             }
@@ -360,9 +317,8 @@ pub(super) fn resolve(path: &Path, codecs: &[String]) -> Option<DerivedSubtitles
         return None;
     }
 
-    // The fonts folder is named only where it holds something: a container with no attached
-    // fonts leaves it empty, and a `fontsdir` pointing at an empty folder is a filter argument
-    // that says nothing.
+    // Name the fonts folder only when it holds a file: a container with no attached fonts leaves
+    // it empty, and a `fontsdir` pointing at an empty folder says nothing.
     let fonts = folder.join(FONTS_FOLDER);
     Some(DerivedSubtitles {
         tracks,
@@ -370,7 +326,7 @@ pub(super) fn resolve(path: &Path, codecs: &[String]) -> Option<DerivedSubtitles
     })
 }
 
-/// Whether a folder is there and holds at least one file.
+/// Whether `folder` exists and holds at least one regular file directly.
 fn holds_files(folder: &Path) -> bool {
     std::fs::read_dir(folder).is_ok_and(|read| {
         read.flatten()
@@ -378,12 +334,10 @@ fn holds_files(folder: &Path) -> bool {
     })
 }
 
-/// Whether a name is one of the small files the `subtitles` filter draws: the three text forms
-/// the copy writes out, and nothing else a film's folder may hold.
-///
-/// It is the filter's own condition read back (see `extension`): libass draws text subtitles and
-/// refuses everything else, so a name that is not one of these is not an answer a probe may
-/// trust whatever wrote it — a PGS copy an older build left behind above all.
+/// Whether `name` has an extension the `subtitles` filter draws: `ass`, `ssa` or `srt` (text
+/// subtitles only).
+/// CONTRACT: libass refuses every other kind, so no other name in a film folder is an answer
+/// whatever wrote it — notably a PGS (`sup`) copy an older build left behind.
 fn drawable_copy(name: &str) -> bool {
     matches!(
         Path::new(name)
@@ -393,17 +347,14 @@ fn drawable_copy(name: &str) -> bool {
     )
 }
 
-/// Whether the one extraction pass is worth starting for what the probe just read.
+/// Whether the extraction pass should start from the probe's facts.
 ///
-/// The refusals are the whole of the rule. A sidecar beside the film is already a small file to
-/// draw from, so there is nothing to gain. Files already extracted are the answer itself. A
-/// film with no subtitle streams has nothing to copy. And a film none of whose tracks has a
-/// small form — a container whose only subtitle is a codec this cannot write out — would be a
-/// whole read producing nothing, which is the one thing this must never do.
+/// CONTRACT: true only when all hold — no sidecar beside the film (already a small file to draw),
+/// no derived answer yet, `subtitle_streams > 0`, and at least one codec has a small form
+/// (`extension`). A film with no copyable track would be a whole read producing nothing.
 ///
-/// Whether an extraction is *already running* is not asked here: what says that is the slot the
-/// spawn itself claims (see `spawn_subtitle_extraction`), which is what makes two launches of
-/// one film race safely.
+/// Whether a pass is already running is not asked here: `spawn_subtitle_extraction` claims the
+/// slot, so two launches of one film race safely.
 pub(super) fn extraction_due(
     sidecar: Option<&Path>,
     derived: Option<&DerivedSubtitles>,
@@ -416,23 +367,19 @@ pub(super) fn extraction_due(
         && codecs.iter().any(|codec| extension(codec).is_some())
 }
 
-/// The extension a subtitle track of this codec is copied out as, or nothing for a codec with
-/// no form this app draws from a small file.
+/// Extension a subtitle track of `codec` is copied out as, or `None` when this app has no small
+/// drawable form for it.
 ///
-/// The two are the text muxers FFmpeg's own build here has — `ass` and `srt` were each measured
-/// to exist and to take a copied stream — and the codecs are the ones that reach them: `ass` and
-/// `ssa` are the same muxer, and SubRip text with its siblings is the SubRip one. Anything else
-/// is a track whose slot stays empty, which is the film drawn without it rather than the film
-/// streamed for it.
+/// CONTRACT: only the two text muxers FFmpeg's build here has (`ass`, `srt`, measured to exist
+/// and accept a copied stream): `ass`/`ssa` -> `ass`; `subrip`/`text`/`mov_text` -> `srt`.
+/// Anything else leaves its slot empty — the film draws without that track rather than streaming
+/// the film for it.
 ///
-/// **A codec the `subtitles` filter cannot draw is not copied, and PGS is the case that made
-/// that a rule rather than a taste.** The filter draws text subtitles through libass and refuses
-/// every other kind outright — its own check is `AV_CODEC_PROP_TEXT_SUB`, logged as "Only text
-/// based subtitles are currently supported" — and a filter that refuses the file it was named
-/// is a filtergraph that fails to build: the player exits without a window, which is a preview
-/// that never appears however long anyone waits. A `sup` copy of a PGS track is exactly such a
-/// file, and one cached under a film's key is a film that can never be previewed again: the
-/// answer is read by every probe after it, in memory and on disk (see `resolve`).
+/// GOTCHA: never map a codec the `subtitles` filter cannot draw; PGS is why this is a rule. The
+/// filter draws text via libass only (`AV_CODEC_PROP_TEXT_SUB`; logs "Only text based subtitles
+/// are currently supported") and a refused file fails filtergraph construction, so the player
+/// exits without a window and the preview never appears. A `sup` copy cached under a film's key
+/// would be read by every later probe, in memory and on disk (`resolve`).
 fn extension(codec: &str) -> Option<&'static str> {
     match codec {
         "ass" | "ssa" => Some("ass"),
@@ -441,27 +388,23 @@ fn extension(codec: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether an attachment of this codec is a font the filter could draw with.
-///
-/// FFprobe names the two font containers it knows — `ttf` and `otf` — and everything else a
-/// container may attach (a cover image, a chapter file, a licence) is not something `fontsdir`
-/// would ever read.
+/// Whether an attachment codec is a font `fontsdir` can use: ffprobe's `ttf` or `otf`.
+/// Anything else a container may attach (cover image, chapter file, licence) is never read by
+/// `fontsdir`.
 fn font_codec(codec: &str) -> bool {
     matches!(codec, "ttf" | "otf")
 }
 
-/// The argv of the one FFmpeg pass that writes a film's subtitle tracks and fonts out, or
-/// nothing when no track of the film has a small form.
+/// argv of the single FFmpeg pass that writes a film's copyable tracks and attached fonts, or
+/// `None` when no track has a small form.
 ///
-/// `folder` is the film's own folder under the cache (see `film_folder`), and the tracks are
-/// written into it as `sub<i>.<ext>` — the names `resolve` reads back. The fonts are dumped
-/// under *relative* names, which is what the command is run with the fonts folder as its
-/// working directory to make true (see `spawn_subtitle_extraction`); the names only have to be
-/// ones libass can find in the folder, not ones that resemble the fonts, because it reads what
-/// is inside them (measured — see the note at the top of this module).
+/// `folder` is the film's cache folder (`film_folder`); tracks are written there as
+/// `sub<i>.<ext>` (what `resolve` reads back). Fonts are dumped under relative `font<index>.ttf`
+/// names, made true by running the pass with the fonts folder as cwd (`spawn_subtitle_extraction`):
+/// names only need to be findable by libass, which reads file content (measured — module doc).
+/// GOTCHA: the suffix is always `.ttf`, even for `otf` attachments.
 ///
-/// Pure and kept so: the shape of this command is what the tests assert, since running it in a
-/// test would mean a film to run it on.
+/// Pure and kept so: tests assert this argv; running it would need a real film.
 pub(super) fn extraction_args(
     folder: &Path,
     path: &Path,
@@ -483,10 +426,9 @@ pub(super) fn extraction_args(
         .map(|argument| argument.to_string())
         .collect();
 
-    // The attachments are written first, which is the arrangement FFmpeg's own command has
-    // them in and the one the specifier counts in: `t:<n>` is the nth attachment stream of the
-    // container, so a container whose first attachment is a cover image dumps its fonts at
-    // their own numbers rather than at a number this app made up.
+    // Input options, so they go before `-i` (FFmpeg's own arrangement). `t:<index>` is the
+    // attachment-stream index, not a renumbered font slot: a cover image as attachment 0 leaves
+    // the fonts at their own numbers.
     for (index, codec) in attachments.iter().enumerate() {
         if font_codec(codec) {
             args.push(format!("-dump_attachment:t:{index}"));
@@ -513,23 +455,18 @@ pub(super) fn extraction_args(
     Some(args)
 }
 
-/// Copy a film's subtitle tracks out of it, on a thread of its own, once — the one extraction
-/// this machine may be running (see `RUNNING`).
+/// Copy `path`'s subtitle tracks out on a thread of its own — the one extraction the machine may
+/// run (`RUNNING`).
 ///
-/// Nothing waits for it and nothing is held up by it: the window that asked is answered
-/// immediately, without subtitles, and what this pass produces answers every launch after it
-/// (see the note at the top of this module). What is asked here is the film a launch is about to
-/// show (see `request_extraction`), so a film already being copied is not copied again, and any
-/// *other* film's copy is dropped: the window that is on screen is the one whose subtitles are
-/// worth reading a film for.
+/// CONTRACT: returns immediately; nothing waits on it. The window that asked plays without
+/// subtitles; every later launch reads what this pass wrote (module doc). Claims the slot for
+/// `path` (`claim`): the same film already running is a no-op, another film's pass is dropped.
+/// ORDER: the displaced pass sets `ended` (its thread notices within one poll, kills its child)
+/// before this pass starts, so two films are never read at once.
 ///
-/// The displaced pass ends before this one's begins — its thread notices the switch within one
-/// poll, kills its child, and sets its `ended` — so a machine never reads two films at once.
-///
-/// At a budget of nothing there is nothing to gain: the extraction's own product is the only
-/// thing the budget holds, so at `0` the files would be written and given up inside the same
-/// moment (see `sanitize_general_disk_cache_mb`). Nothing is extracted then, which is the fast
-/// hover without subtitles drawn from a film that never pays the read.
+/// At budget `0` (`limit_bytes`) nothing is extracted: the files would be written and trimmed in
+/// the same moment (`sanitize_general_disk_cache_mb`), so a zero budget gets the fast hover
+/// without subtitles and never pays the read.
 pub(super) fn spawn_subtitle_extraction(path: &Path, codecs: &[String], attachments: &[String]) {
     if limit_bytes() == 0 {
         return;
@@ -554,8 +491,8 @@ pub(super) fn spawn_subtitle_extraction(path: &Path, codecs: &[String], attachme
             extraction: &extraction,
             slot: &RUNNING,
         };
-        // The task this one displaced ends first, so that the film it was reading is not being
-        // read while this pass runs: one film at a time is the whole of what the slot is for.
+        // ORDER: wait for the displaced pass to set `ended` (bounded), so the two films are not
+        // read at once; `ReleaseOnDrop` sets `ended` after that pass's folder work and trim.
         if let Some(displaced) = displaced {
             wait_for_end(
                 &displaced,
@@ -563,51 +500,49 @@ pub(super) fn spawn_subtitle_extraction(path: &Path, codecs: &[String], attachme
             );
         }
 
-        // A task dropped while it was waiting for the one before it never reached the folder,
-        // so there is nothing to kill, nothing to remove and nothing to write down.
+        // Dropped while waiting: this pass never touched the folder — nothing to kill, remove or
+        // record; `ReleaseOnDrop` releases the slot if it still owns it.
         if !extraction.dropped.load(Ordering::Acquire) {
-            // **A folder a pass before this one left is given up rather than written over.**
-            // Nothing reads it (see `resolve`), and what it holds — the zero-byte outputs a pass
-            // that failed with them open leaves, a copy of a shape this build no longer writes —
-            // is what a name this pass does not happen to write again would keep forever. The
-            // pass starts from nothing.
+            // INVARIANT: a new pass starts from an empty folder. `discard` removes whatever a
+            // previous pass left (zero-byte outputs, stale marker, shapes this build no longer
+            // writes); `resolve` would ignore it anyway, but names this pass does not rewrite
+            // would otherwise live forever.
             discard(&path);
 
-            // The fonts folder is created even where the container attached none, because it is
-            // the working directory the pass runs in and a pass that writes nothing there leaves
-            // it empty rather than absent — `resolve` names it only when it holds files.
+            // `fonts` must exist as the pass's cwd even when the container attached none; empty
+            // is fine — `resolve` names it only when it holds files.
             let ran =
                 std::fs::create_dir_all(&fonts).is_ok() && copy_out(&args, &fonts, &extraction);
             let dropped = extraction.dropped.load(Ordering::Acquire);
 
-            // **A pass that finished says so before it is read back.** The marker goes down after
-            // the last file FFmpeg closed, so a folder that carries it is a folder of whole
-            // files; a pass that was killed, or that failed with its outputs already open,
-            // leaves files and no marker, and both are given up below.
+            // Marker goes down after FFmpeg closed the last file: a folder carrying it holds whole
+            // files only. A killed or failed pass leaves files without a marker; both go below.
             let finished = ran && std::fs::write(&marker, b"").is_ok();
             let ok = finished && resolve(&path, &codecs).is_some();
 
-            // A pass that failed or came to nothing leaves no folder at all, marked or not: a
-            // half-written answer is one a later probe would read were it not for the marker,
-            // and the disk is better off without either (see `discard`).
+            // Failure or empty result leaves no folder at all, marked or not: a half-written
+            // answer must never be read, and the disk is better off without it (`discard`).
             if !ok {
                 discard(&path);
             }
 
-            // A drop that produced nothing is not a failure and is not written down: the film is
-            // asked for again the next time it is shown. A drop that raced a pass which did
-            // finish keeps what it wrote — the marker and the answer with it (see `finish`).
+            // A drop that produced nothing is not recorded as a failure, so the next showing asks
+            // again. A drop that raced a completed pass keeps its answer and reports success
+            // (`finish`).
             if !dropped || ok {
                 finish(&path, &codecs, ok);
             }
 
+            // Enforce the budget after the outcome is recorded (`trim_folder`).
             trim_now();
         }
     });
 }
 
-/// Gives an extraction's slot back and marks it ended when its thread leaves — whether it finished,
-/// returned early, or panicked, so a panicking extraction can never leave `RUNNING` stuck forever.
+/// Marks an extraction `ended` and gives its slot back when the thread leaves — normal return,
+/// early return or panic — so a panicking pass cannot leave `RUNNING` claimed forever.
+/// ORDER: `ended` is set (Release) before the slot lock is taken, after the closure body's
+/// folder work and trim; `wait_for_end` relies on that.
 struct ReleaseOnDrop<'a> {
     extraction: &'a Arc<Extraction>,
     slot: &'a Mutex<Slot>,
@@ -622,19 +557,18 @@ impl Drop for ReleaseOnDrop<'_> {
     }
 }
 
-/// Ask for a film's subtitles to be copied out, where the probe's answer says there is anything
-/// to copy and no copy has answered for it yet.
+/// Ask for `path`'s subtitles to be copied out, when `geometry` says there is something to copy
+/// and no copy has answered yet.
 ///
-/// It is asked at the launch rather than at the probe, and that placement is the whole of the
-/// "only while its window is showing" rule: a probe runs for a file the pointer may only have
-/// passed over, while a launch is a film actually put on screen. Every road that shows a film
-/// comes through it — a hover installed, a pin shown another file, a seek — so a film whose copy
-/// was dropped when the user moved on is asked for again by the next launch that shows it.
+/// WHY at the launch, not at the probe: a probe runs for files the pointer may only pass over; a
+/// launch is a film actually on screen. Every launch road funnels through
+/// `src/ui/preview_window/video_playback.rs::start_video_playback_where` (hover install, pin
+/// shown another file, seek), so a pass dropped when the user moved on is asked again on the next
+/// launch that shows the film.
 pub(super) fn request_extraction(path: &Path, geometry: Option<&VideoGeometry>) {
-    // The gate: this ask is the one that spawns the extraction pass — a whole read
-    // of the film (see the note at the top of this module) — and it is placed at the
-    // launch, so a film whose subtitles are not wanted is played without them rather
-    // than paid for on every showing (see `video_subtitles`).
+    // Gate on the Subtitles switch (`src/ui/preview_window/video_probe.rs::subtitles_wanted`):
+    // this ask spawns a whole-film read, so with the switch off a launch plays without subtitles
+    // rather than paying that read on every showing.
     if !subtitles_wanted() {
         return;
     }
@@ -643,9 +577,9 @@ pub(super) fn request_extraction(path: &Path, geometry: Option<&VideoGeometry>) 
         return;
     };
 
-    // A pass that has already failed is not asked for again until the next run: the flag is the
-    // memory of that failure (see `finish`), and a film whose copy cannot be made is a film
-    // played without subtitles rather than one paid for on every launch.
+    // Remembered failure (`finish` set `subtitle_extraction_failed`): not retried until the
+    // geometry entry is dropped (`forget_video_geometry`, `clear_video_geometry_cache`, cache
+    // eviction); the film plays without subtitles instead of paying a read every launch.
     if geometry.subtitle_extraction_failed {
         return;
     }
@@ -662,26 +596,28 @@ pub(super) fn request_extraction(path: &Path, geometry: Option<&VideoGeometry>) 
     spawn_subtitle_extraction(path, &geometry.subtitle_codecs, &geometry.attachment_codecs);
 }
 
-/// Keep only the extraction of `keep` running, asking the one slot to drop every other one (see
-/// `Slot::keep` and `RUNNING`).
+/// Keep only the pass for `keep` running; delegates to `Slot::keep` under `RUNNING`.
 ///
-/// `pub(crate)` for the same reason `trim_now` is: the tray's `Preview Settings → Video →
-/// Subtitles` switch reaches it through `preview_window`'s re-export, to drop an
-/// extraction running for a film the switch now says no subtitle will be drawn
-/// from (see `toggle_video_subtitles`).
+/// Callers: `src/ui/preview_window/requests.rs::{show_preview,show_preview_keyboard,hide_preview}`,
+/// `src/ui/preview_window/pin_install.rs`, `src/ui/preview_window/pin_window.rs`. The tray's
+/// `Preview Settings → Video → Subtitles` switch drops any running pass via
+/// `src/shell/tray/commands/toggles.rs::toggle_video_subtitles` ->
+/// `PreviewMessage::KeepExtraction { path: None }` -> `event_loop.rs` (name visible through the
+/// `pub(crate) use` re-export in `src/ui/preview_window.rs` and its `use super::*`).
 pub(crate) fn keep_extraction_for(keep: Option<&Path>) {
     if let Ok(mut slot) = RUNNING.lock() {
         slot.keep(keep);
     }
 }
 
-/// Claim the one extraction slot for `path` (see `Slot::claim`).
+/// Claim the global slot for `path` (`Slot::claim`); `None` if the `RUNNING` lock is poisoned or
+/// the pass is already running.
 fn claim(path: &Path) -> Option<(Arc<Extraction>, Option<Arc<Extraction>>)> {
     RUNNING.lock().ok()?.claim(path)
 }
 
-/// Wait for a task that was displaced to end, bounded by `timeout` (see
-/// `EXTRACTION_HANDOVER_WAIT_SECS`).
+/// Sleep-poll (every `EXTRACTION_POLL_MS`) until `extraction.ended` or `timeout`; callers pass
+/// `EXTRACTION_HANDOVER_WAIT_SECS`.
 fn wait_for_end(extraction: &Arc<Extraction>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
 
@@ -694,14 +630,15 @@ fn wait_for_end(extraction: &Arc<Extraction>, timeout: Duration) {
     }
 }
 
-/// Run the one pass, answering whether it finished successfully.
+/// Run the FFmpeg pass in `workdir` (the fonts folder), answering whether it exited successfully.
 ///
-/// The process is hidden and adopted like every other one this app starts, and it is waited for
-/// in slices rather than plainly so that the slot's switch reaches it: a pass that has been
-/// dropped is killed and reaped where it stands, and the answer is that it did not finish. The
-/// bound is the other thing the slices make — a pass that runs past
-/// `SUBTITLE_EXTRACTION_TIMEOUT_SECS` is killed and reaped, and the answer is that it did not
-/// finish, which is what a later launch is told as well (see `finish`).
+/// CONTRACT: `false` when FFmpeg is disabled (`crate::formats::codecs::ffmpeg_disabled`), spawn
+/// fails, the pass is dropped, or `SUBTITLE_EXTRACTION_TIMEOUT_SECS` elapses; a dropped or timed
+/// out child is killed and reaped before returning, and `finish` records the failure. Spawned
+/// hidden (`engine_processes::hidden_command`) and adopted into the kill-on-crash job
+/// (`engine_processes::adopt`).
+/// WHY sliced wait: `WaitForSingleObject` in `EXTRACTION_POLL_MS` slices lets the drop switch
+/// and the deadline reach a pass that would otherwise block in `child.wait()`.
 fn copy_out(args: &[String], workdir: &Path, extraction: &Extraction) -> bool {
     if crate::formats::codecs::ffmpeg_disabled() {
         return false;
@@ -738,31 +675,29 @@ fn copy_out(args: &[String], workdir: &Path, extraction: &Extraction) -> bool {
         let slice = poll.min(deadline.saturating_duration_since(Instant::now()));
         let waited = unsafe { WaitForSingleObject(handle, slice.as_millis().max(1) as u32) };
 
-        // Anything but the slice having run out is a process that has ended — or a handle the
-        // wait could not read, which is the same answer a moment later — and what is left is
-        // what it wrote and the status it finished with.
+        // Anything but WAIT_TIMEOUT: the process ended (WAIT_OBJECT_0), or the wait failed
+        // (WAIT_FAILED/WAIT_ABANDONED) — `child.wait()` returns the status or an error; only a
+        // successful status is `true`.
         if waited != WAIT_TIMEOUT {
             return child.wait().is_ok_and(|status| status.success());
         }
     }
 }
 
-/// The extraction of this film is done: hold what it wrote, or hold that it failed.
+/// Record an extraction outcome in the geometry cache entry for this file version: `derived` on
+/// success, `subtitle_extraction_failed` on failure. That entry is how a later launch hears the
+/// outcome without waiting on this thread.
 ///
-/// Both outcomes are remembered in the geometry cache entry for this file and version, which is
-/// the whole of how a later launch hears about either without this thread being waited on — and
-/// a success is also the one thing a pinned window is told, because a pin has its film on
-/// screen already and preloads what just landed for its next relaunch (see
-/// `reload_pinned_subtitles`). What a success leaves is the derived files themselves, so the
-/// next launch draws them. What a failure leaves is the flag that says this film is not asked
-/// again: the launch that reads it draws the film *without* subtitles and stays fast (see
-/// `video_launch::subtitle_filter`), which is the whole of why a failure is not allowed to
-/// matter past itself. A missing entry is not written here — a probe that has not answered yet
-/// is answered by its own resolution a moment later, and an entry this thread wrote alone could
-/// race the probe's own answer.
+/// CONTRACT: a missing entry (or an `Unmeasurable` one) is not created — a probe that has not
+/// answered yet resolves itself a moment later, and an entry written here alone would race it.
+/// Success also tells a pinned window showing this film (`notify_video_subtitles_ready` ->
+/// `reload_pinned_subtitles`, which preloads the copy for the pin's next relaunch); hovers are
+/// told nothing — the hover was answered without subtitles by design and the next hover reads
+/// the copy (`video_launch::subtitle_filter`). Failure tells nobody: the film's own track is
+/// never a fallback (`subtitle_filter`).
 fn finish(path: &Path, codecs: &[String], ok: bool) {
-    // Read off the disk before the cache lock is taken: the folder is somebody else's state at
-    // this moment — the pass has just closed its last file — and the cache is this module's.
+    // ORDER: read the folder (`resolve`, which takes `CONFIG` inside `subtitles_wanted`) before
+    // taking the geometry cache lock; never hold the cache lock across disk reads.
     let derived = ok.then(|| resolve(path, codecs)).flatten();
 
     let key = VideoGeometryKey {
@@ -786,53 +721,47 @@ fn finish(path: &Path, codecs: &[String], ok: bool) {
     };
     drop(cache);
 
-    // **A pinned window is told, because it is the one thing that can use the answer now.** A
-    // pin showing this film has a player that was begun before the copy existed, and the frame
-    // it draws next is drawn without the subtitles the user is watching for; the message is
-    // what preloads the copy for that pin's next relaunch (see `reload_pinned_subtitles`). A
-    // hover is told nothing — it was answered without subtitles
-    // by the user's own choice, and the hover after it reads what this wrote (see
-    // `video_launch::subtitle_filter`) — and a pass that *failed* tells nothing either: the
-    // film's own track is not a route this app takes at all (see `subtitle_filter`).
+    // Pinned window only: a pin already shows this film with a player begun before the copy
+    // existed, and the message preloads the copy for its next relaunch
+    // (`reload_pinned_subtitles`). Hovers get nothing (see doc above), and a failed pass gets
+    // nothing either — `subtitle_filter` never falls back to the film's own track.
     if ready {
         super::requests::notify_video_subtitles_ready(path);
     }
 }
 
-/// Give up a film's folder: what a pass that failed or was dropped leaves behind, and what the
-/// next pass gives up before it writes.
+/// Remove `path`'s cache folder (`<key>/`): called before every pass and after any pass that
+/// failed or was dropped.
 ///
-/// A half-written folder is worse than no folder at all, because a later probe would read it as
-/// an answer were it not for the pass's own mark (see `resolve`) — and the folder a build before
-/// this one poisoned a film's preview with is exactly that, so it goes here rather than staying
-/// on the disk. The removal is best-effort: a folder that cannot be given up is one the trim
-/// will reach in the end, and nothing here is worth failing an extraction thread over.
+/// WHY: a half-written folder is worse than none — older builds left folders that poisoned
+/// previews, and an unmarked folder still occupies disk. Best-effort: an unremovable folder is
+/// left for `trim_folder`; never fails an extraction thread.
 fn discard(path: &Path) {
     let _ = std::fs::remove_dir_all(film_folder(path));
 }
 
-/// Trim the folder to the configured budget now, which is what the tray asks for when a smaller
-/// size is chosen: what is over the new budget goes at the moment it is set rather than at the
-/// next extraction that happens to pass through here.
+/// Trim the shared general folder to the current budget now (`trim_folder` + `limit_bytes`).
+///
+/// Callers: end of every extraction pass; the tray `Performance → Disk Cache → General` setter
+/// (`src/shell/tray/commands/setters.rs::set_general_disk_cache_mb`, via the `trim_subtitle_cache`
+/// re-export) so a new budget is enforced on the spot; `src/readers/audio_track/disk.rs` write
+/// cadence.
 pub(crate) fn trim_now() {
     trim_folder(&general_folder(), limit_bytes());
 }
 
-/// Drop films' folders and sounds' entries, oldest first, until the folder fits inside `limit`.
+/// Trim `folder` to `limit` bytes, oldest unit first.
 ///
-/// Two units are given up here, and both of them are the smallest thing that is one whole answer.
-/// A film's folder is one: what it holds is a handful of subtitle files and the fonts beside them,
-/// all written by the same pass, so a file-grain trim of it would split an answer across two states
-/// — which is what `document_cache` does instead, because each of its files is a whole page of a
-/// whole document and one of these is not. A sound's track entry is one file and one answer, and is
-/// given up one at a time (see `audio_track::disk`).
+/// UNIT of eviction: a top-level directory (one film folder — one whole answer, all files
+/// written by one pass; file-grain trimming would split an answer across states, unlike
+/// `src/engines/document_cache.rs` where each file is a whole page) or a top-level file (one
+/// sound entry in `src/readers/audio_track/disk.rs` — one file, one answer).
 ///
-/// Both kinds are trimmed against the one budget and in the one order, by the modified time each
-/// carries — when its files were last written, the same reading of a folder `document_cache` trims
-/// on, and one that costs a stat rather than a clock kept anywhere. That is what keeps a folder of
-/// sounds from displacing every film at once, or the other way round: what goes is the oldest unit,
-/// whichever kind it is. A unit that cannot be given up stays counted, so the next trim tries it
-/// again.
+/// ORDER: ascending by each unit's own mtime (film folder = dir mtime, last touched when the
+/// pass wrote `finished`; sound entry = file mtime), removing until `total <= limit`. One order
+/// across both kinds keeps sounds from displacing every film first, or the reverse.
+/// CONTRACT: a unit whose removal fails stays counted so the next trim retries it; unreadable
+/// folder or `total <= limit` leaves the folder untouched.
 pub(super) fn trim_folder(folder: &Path, limit: u64) {
     let Ok(read) = std::fs::read_dir(folder) else {
         return;
@@ -885,7 +814,8 @@ pub(super) fn trim_folder(folder: &Path, limit: u64) {
     }
 }
 
-/// The bytes every file under a film's folder takes.
+/// Total bytes of every regular file under `folder`, recursively (includes `fonts/`); unreadable
+/// entries and folders count 0.
 fn folder_bytes(folder: &Path) -> u64 {
     let Ok(read) = std::fs::read_dir(folder) else {
         return 0;
@@ -902,42 +832,32 @@ fn folder_bytes(folder: &Path) -> u64 {
         .sum()
 }
 
-/// The one lock every test that stands the `Subtitles` switch holds
-/// for its whole run, and the guard that stands it — shared by every test
-/// module whose answer the switch turns (this one's own, the `video_launch`
-/// sidecar walks and the pin's adopted reload), because the switch is a
-/// process-global every test runs beside the others on.
-///
-/// The tests need the switch at opposite ends — the tests of a folder a pass
-/// already extracted need it on, and the gate tests need it off — so a guard
-/// that only stood and restored would leave a neighbour mid-assertion
-/// answering for the setting another test had just moved (the same reason the
-/// slot test holds a `Slot` of its own rather than the `RUNNING` one, see
-/// `one_extraction_at_a_time_is_the_slot_the_newest_window_takes`).
+/// Test-only lock serializing every test that moves the process-global `video_subtitles` switch
+/// (`VideoSubtitlesSetting`), because tests run in parallel and need the switch at opposite
+/// values (extracted-folder tests on, gate tests off).
+/// Users: `src/ui/preview_window/subtitle_files/tests.rs`, the `video_launch` sidecar tests
+/// (`src/ui/preview_window/video_launch.rs` tests), `src/ui/preview_window/tests/pin_subtitle_reload.rs`.
+/// The slot test holds its own `Slot` rather than `RUNNING` for the same isolation reason
+/// (`one_extraction_at_a_time_is_the_slot_the_newest_window_takes`).
 #[cfg(test)]
 pub(super) static SUBTITLE_SWITCH_TESTS: Mutex<()> = Mutex::new(());
 
-/// The `Preview Settings → Video → Subtitles` switch, stood where a test wants it and put
-/// back when the guard is dropped — the house pattern (`CardFontSettings` in
-/// `tests::pin_cards`), because the configuration is process-global and these
-/// tests run beside others that answer against the machine's own setting.
-///
-/// The guard holds `SUBTITLE_SWITCH_TESTS` for as long as it stands the switch,
-/// which is the whole of the test: two tests that need the switch at different
-/// answers never run at once (see the note above the lock).
+/// Test guard that sets `config.video_subtitles` in `stood_at` and restores it on drop, holding
+/// `SUBTITLE_SWITCH_TESTS` for its whole lifetime so tests needing opposite answers never overlap.
+/// Stand-and-restore follows `src/ui/preview_window/tests/pin_cards.rs::CardFontSettings` (which
+/// takes no lock); the lock is added because several test modules touch this switch.
 #[cfg(test)]
 pub(super) struct VideoSubtitlesSetting {
     was: bool,
-    /// The lock held for the test's whole run, released after the switch is put
-    /// back (fields drop after the `Drop` below has run).
+    /// Lock held for the test's run; released after `Drop::drop` restores the switch (struct
+    /// fields drop after `Drop::drop`).
     _tests: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(test)]
 impl VideoSubtitlesSetting {
-    /// Stands the switch where a test wants it, holding what the machine's own
-    /// setting was to put back and the lock that keeps the switch stood for the
-    /// whole of the test.
+    /// Set `video_subtitles` to `wanted`, holding the prior value to restore on drop; locks
+    /// `SUBTITLE_SWITCH_TESTS` first (poison recovered).
     pub(super) fn stood_at(wanted: bool) -> Self {
         let _tests = SUBTITLE_SWITCH_TESTS
             .lock()

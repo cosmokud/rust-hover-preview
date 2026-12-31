@@ -1,37 +1,29 @@
-//! The find bar's query, as a field rather than a box a character is appended to: the text, the
-//! caret in it, the selection between the two, and every edit that can change any of them.
+//! Find bar query field: text, caret, anchor/selection, and every edit that can change them.
 //!
-//! **Every place in here is a byte index on a character boundary.** The query is a `String` and the
-//! text arrives from a paste as well as from the keyboard, so a caret counted in characters would
-//! need a walk of the text to place it and a caret counted in bytes that was allowed off a boundary
-//! would split a character the moment a backspace took the wrong half of it. Every index the field
-//! hands out is one `char_indices` produced, and every range it cuts is one of those.
+//! INVARIANT: every index in `Field` (`caret`, `anchor`, snapshot ends, selection/word ranges) is a
+//! UTF-8 byte offset on a char boundary; edits slice only at boundaries (`boundary_at_or_before`,
+//! `previous_boundary`, `next_boundary`, `src/text/text_preview/frame.rs::run_at`).
 //!
-//! **The field knows nothing about the screen.** Where the caret is drawn, how wide a character is,
-//! and which place a press names are the card's questions, and the card answers them with
-//! `pin_chrome::find_bar` — a press is turned into a byte index there, from the columns the card
-//! measured its run at, and handed here as a place. That split is what lets every edit, every
-//! selection and every undo in this file be asked of a field with no window behind it.
+//! CONTRACT: no screen knowledge here — caret drawing, glyph widths and press-to-place mapping live
+//! in the card (`src/text/pin_chrome/find_bar.rs::query_index_at`,
+//! `src/ui/preview_window/text_find.rs`); every edit/selection/undo is testable without a window.
 //!
-//! **Undo is a stack of the whole field.** A snapshot is the query, the caret and the selection
-//! together, because undo that put the text back without the caret would leave the reader typing
-//! somewhere other than where they were. A run of typed characters is one snapshot rather than one
-//! per character: a reader who undoes a word expects the word to go, which is what every editor's
-//! own coalescing gives them.
+//! WHY undo snapshots the whole field: undo restores text, caret and anchor together so the caret
+//! lands where it was. A typed run is one snapshot (`Field::typing`), so undo removes the word.
 
 use super::*;
 
-/// The most characters a query may hold. A query is one line of a field one row tall, and a paste
-/// of a whole document into it would be a query the search walks with nothing on the card to say
-/// which part of it is being read (see `paste`).
+/// Maximum query length in characters (`room`, `sanitize_pasted`, `seed`).
+/// UNIT: Unicode scalar values, not bytes. A query is one line in a one-row field; a whole-document
+/// paste is capped so the search never walks an unreadable query (`paste`).
 pub(super) const QUERY_LIMIT: usize = 512;
 
-/// How many edits a field remembers before it forgets the oldest. A query is at most
-/// `QUERY_LIMIT` characters, so a deeper stack costs more memory than the query it is undoing.
+/// Maximum snapshots kept per undo/redo stack; `cap` drops the oldest.
+/// UNIT: edits. A query holds at most `QUERY_LIMIT` characters, so a deeper stack costs more than the query.
 const UNDO_DEPTH: usize = 100;
 
-/// A caret move, named rather than written as a place: what a key asks for is a direction and a
-/// unit, and where that lands is the field's answer for the text it holds (see `Field::move_caret`).
+/// Caret move request: direction and unit resolved against the current text by `Field::move_caret`
+/// (never a stored place).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Motion {
     CharacterLeft,
@@ -42,13 +34,11 @@ pub(super) enum Motion {
     End,
 }
 
-/// The query, the caret in it, the selection between the caret and its anchor, and the two stacks
-/// undo and redo are kept on.
+/// Query text, caret, anchor (selection is the range between them), and undo/redo stacks.
 ///
-/// A caret with no selection has `anchor == caret`; when they differ the selection is the range
-/// between them, and neither end is the same end in every gesture — a `Shift`+`←` puts the caret
-/// before the anchor, and a cut takes the range in document order rather than in the order the
-/// two were placed (see `selection`).
+/// INVARIANT: `anchor == caret` means no selection; otherwise the selection is the ordered range
+/// between them. Either end may be earlier: `Shift`+`←` puts the caret before the anchor, and
+/// `selection`/`cut`/`selected_text` always use document order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Field {
     text: String,
@@ -56,12 +46,13 @@ pub(super) struct Field {
     anchor: usize,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
-    /// Whether the last edit was one character typed, which the next typed character joins as one
-    /// undo entry. A caret move, a delete, a paste or a selection begins a new one (see `snapshot`).
+    /// Whether the previous edit was a single typed character, so the next typed character joins
+    /// one undo snapshot. Caret moves, deletes, pastes, seeds, clears and selections reset it
+    /// (`snapshot`, `insert`).
     typing: bool,
 }
 
-/// The whole of what undo puts back: the query and the two ends the reader was between.
+/// Whole-field undo snapshot: query text, caret and anchor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Snapshot {
     text: String,
@@ -70,21 +61,22 @@ struct Snapshot {
 }
 
 impl Field {
-    /// The query as the search reads it.
+    /// Query as the search reads it.
     pub(super) fn text(&self) -> &str {
         &self.text
     }
 
-    /// Where the caret is, and the other end of the selection.
+    /// Caret byte offset (active end of the selection; always on a char boundary).
     pub(super) fn caret(&self) -> usize {
         self.caret
     }
 
+    /// Selection anchor byte offset (fixed end while extending; equals `caret` with no selection).
     pub(super) fn anchor(&self) -> usize {
         self.anchor
     }
 
-    /// The selected range in the text's own order, or nothing when the two ends are one place.
+    /// Selected byte range `(start, end)` in document order, or `None` when `anchor == caret`.
     pub(super) fn selection(&self) -> Option<(usize, usize)> {
         (self.anchor != self.caret).then_some(if self.anchor < self.caret {
             (self.anchor, self.caret)
@@ -93,7 +85,7 @@ impl Field {
         })
     }
 
-    /// What a copy of the field would take.
+    /// Selected text clone for copy/cut; empty when no selection.
     pub(super) fn selected_text(&self) -> String {
         match self.selection() {
             Some((start, end)) => self.text[start..end].to_string(),
@@ -101,17 +93,19 @@ impl Field {
         }
     }
 
-    /// Select the whole of the query, which is what `Ctrl`+`A` asks and what `Ctrl`+`F` over a bar
-    /// that is already up asks as well (see `text_find::open_text_find`), and what a second press on
-    /// the word a double press picked asks for the line it stands in (see `select_word`).
+    /// Select the whole query (`anchor = 0`, `caret = len`, `typing = false`); no undo snapshot.
+    /// Callers: `Ctrl`+`A`, `Ctrl`+`F` over an open bar
+    /// (`src/ui/preview_window/text_find.rs::open_text_find`), a second double-press on the selected
+    /// word (`select_word`).
     pub(super) fn select_all(&mut self) {
         self.anchor = 0;
         self.caret = self.text.len();
         self.typing = false;
     }
 
-    /// Put an empty query back, with the caret at its beginning: `Esc` on a bar that holds text is
-    /// this, and the search that follows finds nothing and puts the highlights away.
+    /// Clear the query and place caret/anchor at 0 (`typing = false`), recording one undo snapshot
+    /// unless already empty. `Esc` on a bar holding text clears it; the resulting search removes
+    /// highlights.
     pub(super) fn clear(&mut self) {
         if self.text.is_empty() {
             return;
@@ -124,23 +118,16 @@ impl Field {
         self.typing = false;
     }
 
-    /// Put a run of text in the query whole, in place of what it held: what `Ctrl`+`F` over a page
-    /// with something selected seeds the bar with, and what a step through the run's search history
-    /// puts there (see `text_find::open_text_find` and `text_find::step_the_history`).
+    /// Replace the query with `seeded`'s first line, capped at `QUERY_LIMIT` chars and with control
+    /// chars filtered; selects all of it (`anchor = 0`, `caret = len`) and records one undo
+    /// snapshot.
     ///
-    /// **A seed is not a paste.** `paste` tidies what it is given, and tidying is right for text
-    /// from another program and wrong for this one: a reader who selected two spaces and pressed the
-    /// key asked for a query of two spaces, so the run is taken as written, capped at `QUERY_LIMIT`
-    /// and cut at its first line break — the query is one line, and what follows a break in a
-    /// selection is a second line of it rather than more of the same query. The caret is left at the
-    /// end of it, where the next character typed lands.
-    ///
-    /// **The whole of it is selected**, which is the one thing an editor's find box does with a seed
-    /// that is not a caret: the reader asked for the text that is now in the box, and the next
-    /// character typed is the new query rather than an append to the old one (see `select_all`).
-    ///
-    /// Answers whether there was anything to seed, so that a page with an empty selection leaves the
-    /// query the bar was last left holding alone.
+    /// CONTRACT: returns `false` without touching the field when nothing remains after the first
+    /// line/control filter. Unlike `paste`/`sanitize_pasted`, spaces are preserved as written (a
+    /// selected two-space run seeds two spaces); everything after the first `\r`/`\n` is dropped
+    /// because the query is one line. Callers: `Ctrl`+`F` page-selection seed
+    /// (`src/ui/preview_window/text_find.rs::open_text_find`) and history steps
+    /// (`src/ui/preview_window/text_find.rs::step_the_history`).
     pub(super) fn seed(&mut self, seeded: &str) -> bool {
         let line = seeded.split(['\r', '\n']).next().unwrap_or_default();
         let taken: String = line
@@ -160,14 +147,12 @@ impl Field {
         true
     }
 
-    /// Take the word `at` stands on, as a double press asks for it — or the whole of the query where
-    /// that word is already the selection, which is a second double press on a word a hand has just
-    /// picked: the query is one line, so the line an editor widens a word's selection to is the whole
-    /// of it (see `word_at`, and `pin_playlist::press`).
+    /// Select the word/run at byte `at` via `word_at`; if that range is already the selection,
+    /// select the whole query instead (second double-press on the same word in a one-line query).
     ///
-    /// The two ends are placed through `place_caret`, so the range is a pair of character boundaries
-    /// whatever bytes the word is made of, and nothing is written down for undo: picking a word is a
-    /// selection rather than an edit, which is the same rule `select_all` keeps.
+    /// CONTRACT: both ends go through `place_caret`, so the range is char-boundary-safe; records no
+    /// undo snapshot (selection is not an edit, like `select_all`). Caller:
+    /// `src/ui/preview_window/pin_playlist.rs::press` (playlist search double-click).
     pub(super) fn select_word(&mut self, at: usize) {
         let (start, end) = self.word_at(at);
         if self.selection() == Some((start, end)) {
@@ -179,33 +164,30 @@ impl Field {
         self.place_caret(end, true);
     }
 
-    /// Put the caret at `at`, or with `extend` keep the anchor where it is and grow the selection
-    /// from it. `at` is clamped to a character boundary, so a place the card measured off a glyph
-    /// can never split one.
+    /// Move the caret to byte `at` (clamped to a char boundary by `boundary_at_or_before`); with
+    /// `extend`, keep the anchor and grow the selection, else collapse anchor to `at`. Resets
+    /// `typing = false` so the next insert starts a new undo snapshot.
     pub(super) fn place_caret(&mut self, at: usize, extend: bool) {
         let at = boundary_at_or_before(&self.text, at);
         if !extend {
             self.anchor = at;
         }
         self.caret = at;
-        // A caret jump is the end of a typed run: the next character typed is an edit of its own,
-        // which is what a reader undoing it expects to get back to the place they jumped from (see
-        // `snapshot`).
+        // A caret jump ends a typed run: the next character typed records its own snapshot, so
+        // undo returns to the place the caret jumped from.
         self.typing = false;
     }
 
-    /// `place_caret` with the answer a drag needs: whether anything drawn changed. A move inside
-    /// the character the caret already stands on moves nothing, which is most of the messages a
-    /// drag sends.
+    /// `place_caret`, returning whether `(caret, anchor)` changed; `false` for a move that clamps
+    /// to the current boundary (most drag messages).
     pub(super) fn place_caret_changed(&mut self, at: usize, extend: bool) -> bool {
         let before = (self.caret, self.anchor);
         self.place_caret(at, extend);
         (self.caret, self.anchor) != before
     }
 
-    /// Move the caret by `motion`, extending the selection rather than collapsing it where
-    /// `extend` says so. Answers whether anything changed, which is what tells a caller a repaint
-    /// is owed.
+    /// Move the caret by `motion`; with `extend` keep the anchor, else collapse it to the target.
+    /// Returns whether `(caret, anchor)` changed (repaint needed); resets `typing = false`.
     pub(super) fn move_caret(&mut self, motion: Motion, extend: bool) -> bool {
         let to = match motion {
             Motion::CharacterLeft => previous_boundary(&self.text, self.caret),
@@ -215,9 +197,8 @@ impl Field {
             Motion::Home => 0,
             Motion::End => self.text.len(),
         };
-        // The two ends after the move against the two ends before it, rather than the place against the
-        // flag: a `Shift`+`←` with the selection already at the start of the query names `extend` and
-        // lands where it stood, which is a move that moved nothing.
+        // Compare both ends, not the place against `extend`: `Shift`+`←` at query start names
+        // `extend` but lands where the caret already is.
         let before = (self.caret, self.anchor);
 
         if !extend {
@@ -228,11 +209,11 @@ impl Field {
         (self.caret, self.anchor) != before
     }
 
-    /// Type a character at the caret, replacing what is selected.
+    /// Insert `character` at the caret, replacing any selection; control chars are ignored.
     ///
-    /// A character that would take the query past `QUERY_LIMIT` is dropped whole rather than cut:
-    /// half a character is not a query, and neither is a query with its last character's first byte
-    /// (see `QUERY_LIMIT`).
+    /// CONTRACT: when the query is at `QUERY_LIMIT` chars (`room == 0`) the whole character is
+    /// dropped rather than split. A non-control insert with `typing == true` joins the current undo
+    /// snapshot instead of recording a new one.
     pub(super) fn insert(&mut self, character: char) {
         if character.is_control() {
             return;
@@ -253,8 +234,7 @@ impl Field {
         self.typing = true;
     }
 
-    /// Take the selection out, or the character before the caret where nothing is selected: nothing
-    /// at the beginning of the query, and no wrap to its end.
+    /// Delete the selection, else the character before the caret; no-op at offset 0 (no wrap).
     pub(super) fn backspace(&mut self) {
         if let Some((start, end)) = self.selection() {
             self.delete_range(start, end);
@@ -268,8 +248,7 @@ impl Field {
         self.delete_range(start, self.caret);
     }
 
-    /// Take the selection out, or the character after the caret where nothing is selected: nothing
-    /// at the end of the query, and no wrap to its beginning.
+    /// Delete the selection, else the character after the caret; no-op at end (no wrap).
     pub(super) fn delete(&mut self) {
         if let Some((start, end)) = self.selection() {
             self.delete_range(start, end);
@@ -283,7 +262,7 @@ impl Field {
         self.delete_range(self.caret, end);
     }
 
-    /// `Ctrl`+`Backspace`: the selection, or the word before the caret.
+    /// `Ctrl`+`Backspace`: delete the selection, else the word before the caret (`word_left`).
     pub(super) fn delete_word_left(&mut self) {
         let (start, end) = self
             .selection()
@@ -291,7 +270,7 @@ impl Field {
         self.delete_range(start, end);
     }
 
-    /// `Ctrl`+`Delete`: the selection, or the word after the caret.
+    /// `Ctrl`+`Delete`: delete the selection, else the word after the caret (`word_right`).
     pub(super) fn delete_word_right(&mut self) {
         let (start, end) = self
             .selection()
@@ -299,8 +278,8 @@ impl Field {
         self.delete_range(start, end);
     }
 
-    /// Take the selection out and hand it back for the clipboard. Answers nothing where there is
-    /// nothing selected, which is a cut that writes no clipboard at all.
+    /// Cut the selection: remove it as one undo edit and return the text; returns an empty string
+    /// without editing when nothing is selected.
     pub(super) fn cut(&mut self) -> String {
         let cut = self.selected_text();
         if cut.is_empty() {
@@ -313,12 +292,12 @@ impl Field {
         cut
     }
 
-    /// Paste a run of text at the caret, replacing what is selected.
+    /// Replace the selection with `sanitize_pasted(pasted)`, capped by the field's room (`room`,
+    /// chars).
     ///
-    /// The run is one line before it ever reaches the query (see `sanitize_pasted`), and it is
-    /// capped twice: by the sanitizer's own limit, and by the room the field has left for it. A
-    /// paste longer than the room inserts the room's worth of characters rather than refusing the
-    /// paste whole, which is what a reader pasting a sentence into a full field means.
+    /// CONTRACT: an over-limit paste takes the room's worth of chars (not refused whole); empty
+    /// sanitized result or zero room is a no-op; otherwise records one undo snapshot and resets
+    /// `typing`.
     pub(super) fn paste(&mut self, pasted: &str) {
         let clean = sanitize_pasted(pasted);
         let (start, end) = self.selection().unwrap_or((self.caret, self.caret));
@@ -335,7 +314,8 @@ impl Field {
         self.typing = false;
     }
 
-    /// Put back the field as it was before the last edit, answering whether there was one.
+    /// Pop the undo stack into the field, pushing current state to redo; returns `false` if empty.
+    /// `restore` resets `typing = false`.
     pub(super) fn undo(&mut self) -> bool {
         let Some(previous) = self.undo.pop() else {
             return false;
@@ -347,7 +327,8 @@ impl Field {
         true
     }
 
-    /// Put back the field an undo took away, answering whether there was one.
+    /// Pop the redo stack into the field, pushing current state to undo; returns `false` if empty.
+    /// `restore` resets `typing = false`.
     pub(super) fn redo(&mut self) -> bool {
         let Some(next) = self.redo.pop() else {
             return false;
@@ -359,21 +340,22 @@ impl Field {
         true
     }
 
-    /// The word a double click at `at` takes: the page's own run rule, over the query — letters,
-    /// digits and the underscore are one run, a gap is a run of its own, and every mark is its own
-    /// kind (see `text_preview::run_at`).
+    /// Byte range `(start, end)` of the run at byte `at` (clamped to a char boundary) using the
+    /// page run rule (`src/text/text_preview/frame.rs::run_at`): contiguous word chars
+    /// (`is_alphanumeric` or `_`), contiguous whitespace, or contiguous other marks each form one
+    /// run (`->` is taken whole).
     pub(super) fn word_at(&self, at: usize) -> (usize, usize) {
         text_preview::run_at(&self.text, boundary_at_or_before(&self.text, at))
     }
 
-    /// How many characters the query would have left if `start..end` were replaced: the room an
-    /// insertion has before the limit, counted in characters rather than bytes so that a paste of
-    /// text the query cannot hold is refused in the unit the limit is written in.
+    /// Characters free under `QUERY_LIMIT` if byte range `start..end` were replaced; counts chars,
+    /// not bytes. `start..end` must be char boundaries.
     fn room(&self, start: usize, end: usize) -> usize {
         let held = self.text.chars().count() - self.text[start..end].chars().count();
         QUERY_LIMIT.saturating_sub(held)
     }
 
+    /// Snapshot of current text/caret/anchor for the opposite undo stack.
     fn snapshot_now(&self) -> Snapshot {
         Snapshot {
             text: self.text.clone(),
@@ -382,14 +364,15 @@ impl Field {
         }
     }
 
-    /// Write down the field before an edit, and give up the redo it can no longer reach. A run of
-    /// typed characters takes this once, at the character that began the run.
+    /// Push current state on undo, cap that stack, and clear redo (any edit drops redo history).
+    /// A typed run calls this once at its first character (`insert` checks `typing`).
     fn snapshot(&mut self) {
         self.undo.push(self.snapshot_now());
         cap(&mut self.undo);
         self.redo.clear();
     }
 
+    /// Restore a snapshot verbatim and end any typed run (`typing = false`).
     fn restore(&mut self, snapshot: Snapshot) {
         self.text = snapshot.text;
         self.caret = snapshot.caret;
@@ -397,8 +380,9 @@ impl Field {
         self.typing = false;
     }
 
-    /// Take `start..end` out as one edit, leaving the caret where the cut began. An empty range is
-    /// no edit at all: nothing is written down and nothing is redone away.
+    /// Delete byte range `start..end` as one edit, placing caret/anchor at `start`; an empty or
+    /// reversed range is a no-op (no snapshot, returns `false`). `start..end` must be char
+    /// boundaries.
     fn delete_range(&mut self, start: usize, end: usize) -> bool {
         if start >= end {
             return false;
@@ -415,8 +399,7 @@ impl Field {
 
 #[cfg(test)]
 impl Field {
-    /// A field holding `text` with the caret after its last character and nothing behind it to undo:
-    /// the state a query arrives in when the test is about the edits rather than about the typing.
+    /// Test constructor: query `text`, caret/anchor at end, empty undo/redo, `typing = false`.
     pub(super) fn holding(text: &str) -> Self {
         Self {
             text: text.to_string(),
@@ -427,12 +410,12 @@ impl Field {
     }
 }
 
-/// Whether the caret is drawn at this moment, and when it is next to be drawn the other way.
+/// Caret blink phase (`lit`) and next flip time (`due`).
 ///
-/// **Solid from the moment of any edit**, so the reader typing sees the caret rather than a blink
-/// that happened to be off when they looked. Every edit and every press restarts it (see
-/// `restart`), and the tick that owns the cursor asks `advance` rather than reading a clock itself
-/// (see `text_find::settle`).
+/// CONTRACT: defaults to lit with `due = now`. Any edit or press calls `restart`, drawing the caret
+/// solid from that instant (`WHY`: the reader typing sees the caret, not a blink that happened to
+/// be off). The preview tick asks `advance` once
+/// (`src/ui/preview_window/text_find.rs::the_caret_turned`), never reading a clock itself.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CaretBlink {
     lit: bool,
@@ -449,20 +432,19 @@ impl Default for CaretBlink {
 }
 
 impl CaretBlink {
+    /// Whether the caret is currently drawn solid.
     pub(super) fn lit(&self) -> bool {
         self.lit
     }
 
-    /// Draw the caret solid from `now`, and blink it again one interval later.
+    /// Draw the caret solid from `now` and schedule the next flip at `now + interval`.
     pub(super) fn restart(&mut self, now: Instant, interval: Duration) {
         self.lit = true;
         self.due = now + interval;
     }
 
-    /// Turn the phase over where it has come due, answering whether what is drawn changed. A tick
-    /// that arrives after several phases have passed turns it once rather than chasing every one it
-    /// missed: a blink is a cadence, and a caret flapping through four phases in one repaint is not
-    /// four frames of anything.
+    /// Flip `lit` when `now >= due` and reschedule at `now + interval`; returns whether the drawn
+    /// phase changed. Late ticks flip once per tick (no catch-up through missed phases).
     pub(super) fn advance(&mut self, now: Instant, interval: Duration) -> bool {
         if now < self.due {
             return false;
@@ -474,24 +456,19 @@ impl CaretBlink {
     }
 }
 
-/// The last `UNDO_DEPTH` snapshots, and no more: the oldest is given up rather than the newest.
+/// Keep at most `UNDO_DEPTH` snapshots per stack, dropping the oldest (`remove(0)`).
 fn cap(stack: &mut Vec<Snapshot>) {
     if stack.len() > UNDO_DEPTH {
         stack.remove(0);
     }
 }
 
-/// A pasted run of text as a query can hold it: one line, with its breaks as spaces and its runs of
-/// space as one space each.
+/// Collapse pasted text into a one-line query: BOM dropped, any whitespace run (`\r`/`\n`/`\t`
+/// included) becomes at most one space, leading/trailing whitespace dropped, non-whitespace control
+/// chars dropped, result capped at `QUERY_LIMIT` chars without splitting a char.
 ///
-/// A paste is the one road a query gets text the keyboard could not have typed — a whole paragraph,
-/// a line copied out of a terminal, a file with a byte-order mark at its front — and the search
-/// reads a query as one line of one row (see `paint_find_bar`). So `\r`, `\n` and `\t` become a
-/// space; every other control character and the byte-order mark are dropped rather than turned
-/// into marks the field cannot draw; and a run of whitespace is one space, because the indentation
-/// of a pasted block would otherwise be a query beginning with a dozen spaces. A run at either end
-/// is dropped with it rather than kept as a space nothing is searched beside. The result is capped
-/// at `QUERY_LIMIT` in characters, never splitting the last one it takes.
+/// WHY: clipboard paste is the only multi-character input; the search reads the query as one line
+/// (`src/text/pin_chrome/find_bar.rs::paint_find_bar`). `seed` deliberately does not use this.
 pub(super) fn sanitize_pasted(pasted: &str) -> String {
     let mut clean = String::new();
     let mut space_pending = false;
@@ -521,8 +498,8 @@ pub(super) fn sanitize_pasted(pasted: &str) -> String {
     clean
 }
 
-/// The last character boundary at or before `at`, so that a place the card measured from a column
-/// is always a place the field can cut at.
+/// Greatest char boundary `<= at` (clamped to `text.len()`), so a press/column-mapped byte index is
+/// always safe to slice at.
 pub(super) fn boundary_at_or_before(text: &str, at: usize) -> usize {
     let mut at = at.min(text.len());
     while at > 0 && !text.is_char_boundary(at) {
@@ -531,7 +508,7 @@ pub(super) fn boundary_at_or_before(text: &str, at: usize) -> usize {
     at
 }
 
-/// The boundary before `at`, or the beginning of the text.
+/// `char` boundary before `at`, or `0` at start; `at` must be a char boundary (`at <= text.len()`).
 fn previous_boundary(text: &str, at: usize) -> usize {
     text[..at]
         .chars()
@@ -539,7 +516,7 @@ fn previous_boundary(text: &str, at: usize) -> usize {
         .map_or(0, |character| at - character.len_utf8())
 }
 
-/// The boundary after `at`, or the end of the text.
+/// `char` boundary after `at`, or `text.len()` at end; `at` must be a char boundary.
 fn next_boundary(text: &str, at: usize) -> usize {
     text[at..]
         .chars()
@@ -547,8 +524,9 @@ fn next_boundary(text: &str, at: usize) -> usize {
         .map_or(text.len(), |character| at + character.len_utf8())
 }
 
-/// The beginning of the word before `at`: back over the marks between one word and the next, and
-/// then back over the word itself. The word rule is the page's own (see `text_preview::run_at`).
+/// Start of the word before `at`: skip non-word chars backward, then word chars backward. Word
+/// rule: `src/text/text_preview/frame.rs::is_word_character` (`is_alphanumeric` or `_`). `at` must
+/// be a char boundary.
 fn word_left(text: &str, at: usize) -> usize {
     let mut at = at;
 
@@ -576,7 +554,8 @@ fn word_left(text: &str, at: usize) -> usize {
     at
 }
 
-/// The end of the word after `at`: on over the word, and then over the marks after it.
+/// End of the word after `at` (start of next word or end): skip word chars forward, then non-word
+/// chars forward. Same word rule as `word_left`.
 fn word_right(text: &str, at: usize) -> usize {
     let mut at = at;
 

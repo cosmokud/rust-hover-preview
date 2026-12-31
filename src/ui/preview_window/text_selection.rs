@@ -1,11 +1,20 @@
-//! A selection made in a text preview: the presses, the drag and the word or line they take, and
-//! the two ways it is taken out again - put on the clipboard, or all of it at once.
+//! Selection, clipboard, `Ctrl`+`C`/`Ctrl`+`A` polling and Find Next for a text preview page.
+//!
+//! CONTRACT: page selection state is `TextPreviewState` under `CURRENT_MEDIA`, built only when
+//! `options.full_mode` (`src/ui/preview_window/load.rs::painted_text_media`); production sets
+//! `full_mode = pinned()` (`src/ui/preview_window/media_data.rs::current_text_options`), so a hover
+//! text page has no `text_state` and never starts a selection. Presses and drags arrive from
+//! `src/ui/preview_window/window_proc.rs`; the selection is painted into the frame by
+//! `src/ui/preview_window/pointer.rs::repaint_text_preview`.
 
 use super::*;
 
-/// Start selecting from a point in the preview. Answers whether there was anything
-/// to select, which is what tells a press on a text preview from a press on one of
-/// the other formats.
+/// Starts a selection at frame point `(x, y)` and advances the click ladder.
+///
+/// CONTRACT: `false` when `CURRENT_MEDIA` is poisoned, media has no `text_state`, or
+/// `state.lines` is empty; `window_proc` takes `true` as "the press belonged to a text page"
+/// (takes capture and repaints). `true` sets `selecting` per the ladder and rewrites `selection`.
+/// UNIT: `(x, y)` in frame coordinates (`window_proc` passes `media_point`).
 pub(super) fn begin_text_selection(x: i32, y: i32) -> bool {
     let Ok(mut media) = CURRENT_MEDIA.lock() else {
         return false;
@@ -18,14 +27,13 @@ pub(super) fn begin_text_selection(x: i32, y: i32) -> bool {
         return false;
     }
 
-    // Presses of the same place climb the ladder a reader takes with the hand: the second press,
-    // inside the time and box the machine reads a double click in, takes the word under it, and the
-    // third takes the whole line that word is on. The count is kept for the press after it, so a
-    // hand that goes on pressing stays on the line rather than walking off the end of the ladder.
-    //
-    // A press with no drag behind it is an empty selection, which is what clears whatever was
-    // selected before; and a press with Shift held moves the far end of what is already selected
-    // instead, so a range can be grown a click at a time.
+    // ORDER: click ladder per `within_double_click` (`src/ui/preview_window/pin_input.rs`):
+    // press 1 = caret, press 2 = word under the pointer, press 3+ = whole line (`line_in`).
+    // `click_run` saturates (`saturating_add`) so continued pressing stays on the line; a press
+    // outside the double-click time/box restarts the run at 1.
+    // CONTRACT: a plain press sets an empty selection at the point (which clears the old one);
+    // Shift+press keeps the existing `selection.anchor` and moves the caret end
+    // (`anchor_for_press`).
     let now = Instant::now();
     let run = state
         .click_run
@@ -34,25 +42,25 @@ pub(super) fn begin_text_selection(x: i32, y: i32) -> bool {
     state.click_run = Some((now, (x, y), run));
     state.drag_pointer = Some((x, y));
 
-    // A press in the page is the page focused, whether or not a find bar is up over it: a `Ctrl`+`C`
-    // after it copies what the reader selected here rather than a query they left selected in the bar
-    // (see `FindFocus`).
+    // CONTRACT: `FindFocus::Page` even with a find bar up, so `Ctrl`+`C` copies the page selection
+    // (`src/ui/preview_window/text_find.rs::copy_target`); a press in the query
+    // (`text_find::press_the_field`) sets `FindFocus::Field` back.
     state.find.focused = FindFocus::Page;
-    // And the page itself is focused, which is the only way it is ever taken: this is the press that
-    // puts the caret down, and the caret and its keys are the page's from here on until a press on the
-    // pin's caption gives the focus up again (see `text_caret::page_has_focus` and `unfocus_page`).
+    // INVARIANT: this press is the only place `focused` becomes true; only
+    // `src/ui/preview_window/text_caret.rs::unfocus_page` (caption-band press) clears it. Focus
+    // gates caret drawing and caret keys (`text_caret::page_has_focus`).
     state.focused = true;
 
-    // What a double click takes is kept for as long as the drag that follows it runs: the word
-    // under the hand is what that drag is grown from, and it is grown by whole runs of characters
-    // rather than by the one the hand has reached, so the first small move of a hand still on the
-    // word leaves it whole (see `extend_word_selection`).
+    // CONTRACT: press 2 stores the word it took in `word_drag` for the following drag; press 1
+    // and press 3+ leave it `None`. With `word_drag` set, a drag grows by whole character runs
+    // (`src/text/text_preview/frame.rs::extend_word_selection`) and leaves the word whole while
+    // the hand stays inside it; without it, a drag moves the caret end by characters.
     let word = (run == 2).then(|| text_preview::word_in(&state.lines, x, y));
 
     let at = text_preview::position_in(&state.lines, x, y);
     state.selection = Some(match (run, word) {
-        // The third press of a run takes the whole line the word is on: the jump a reader makes
-        // with the hand when the word is not enough and the page is more than they want.
+        // Press 3+ takes the whole line under the pointer (`line_in`: anchor `(line, 0)`, caret
+        // `(line + 1, 0)`).
         (3.., _) => text_preview::line_in(&state.lines, y),
         (_, Some(word)) => word,
         (_, None) => text_preview::Selection {
@@ -60,26 +68,24 @@ pub(super) fn begin_text_selection(x: i32, y: i32) -> bool {
             caret: at,
         },
     });
-    // And the press puts the page's caret down where the selection left it, which is the mark that
-    // blinks between presses and the column the next vertical move aims from. It is written here
-    // rather than by a road of its own because the media lock is already in this hand and is not one
-    // this thread may wait for twice (see `text_caret`).
+    // ORDER: the press also sets `caret = selection.caret`, clears the vertical-move goal
+    // (`caret_goal = None`) and restarts the blink solid at `now`, while the `CURRENT_MEDIA` guard
+    // is held. GOTCHA: do not call a `text_caret` helper here — it would re-lock `CURRENT_MEDIA`,
+    // which this thread already holds (`src/ui/preview_window/text_caret.rs`).
     if let Some(selection) = state.selection {
         state.caret = Some(selection.caret);
         state.caret_goal = None;
         state.caret_blink.restart(now, text_find::caret_blink());
     }
     state.word_drag = word;
-    // Every press but the third arms a drag, a double click's included, and the word above is what
-    // that one is the drag of. The third takes a line, which is whole already: arming a drag there
-    // would let the first small move of a hand on it cut the highlight back to a word.
+    // CONTRACT: only presses 1 and 2 arm a drag (`run < 3`); press 3+ takes a whole line and must
+    // not arm one, or the first move would grow from the caret/`word_drag` and cut the line back.
     state.selecting = run < 3;
     true
 }
 
-/// Where a press on a text preview anchors its selection: a plain press anchors where it landed,
-/// and a press with Shift held keeps the anchor the selection already has, which is the editor's
-/// own way of growing a range without dragging.
+/// Anchor for a press: the pressed point, or with `shift` the existing selection's `anchor` so a
+/// Shift+click grows the range from its far end. Falls back to `at` when nothing is selected.
 pub(super) fn anchor_for_press(
     selection: Option<text_preview::Selection>,
     shift: bool,
@@ -91,24 +97,33 @@ pub(super) fn anchor_for_press(
     }
 }
 
-/// Whether either Shift is held, asked the way Ctrl+C and Ctrl+A are rather than from a message:
-/// a pinned preview is never sent its own keystrokes, so a modifier is a question about the
-/// keyboard at the moment of the press (see `text_preview_copy_requested`). A find bar's
-/// `Shift`+`Enter` asks the same question of the same keyboard (see `text_find::key_edit`).
+/// Whether either Shift is down now (`GetAsyncKeyState` high bit).
+///
+/// WHY polled: `WM_KEYDOWN` carries no modifier state, and a preview that does not take focus is
+/// sent no keystroke at all; callers ask at press/message time instead. Callers:
+/// `begin_text_selection`, `text_find::Modifiers::polled` (`src/ui/preview_window/text_find.rs`).
 pub(super) fn shift_is_down() -> bool {
     unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0 }
 }
 
-/// Whether either Ctrl is held, asked the same way Shift is. The find bar's field reads it for the
-/// chords it owns — `Ctrl`+`A`, `C`, `X`, `V`, `Z`, `Y` and the two word-wise caret moves and
-/// deletes — because a modifier is polled rather than carried by the message that brings the key
-/// (see `text_find::key_edit`).
+/// Whether either Ctrl is down now (`GetAsyncKeyState` high bit); polled for the same reason as
+/// `shift_is_down`.
+///
+/// Callers: `text_find::Modifiers::polled` (`src/ui/preview_window/text_find.rs::key_edit` reads
+/// `Ctrl` with `A/C/X/V/Z/Y`, `Ctrl`+arrows, `Ctrl`+Home/End and `Ctrl`+Backspace/Delete), the
+/// playlist-search `Ctrl`+`F` press and the `Ctrl` right-click gate in
+/// `src/ui/preview_window/window_proc.rs`, and the hover copy chords in this file.
 pub(super) fn control_is_down() -> bool {
     unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0 }
 }
 
-/// Move the end of a selection to a point. Answers whether a drag is running, so
-/// the caller knows whether it is the one holding the capture.
+/// Moves the selection's caret end to frame point `(x, y)` during a drag.
+///
+/// CONTRACT: `None` = lock poisoned or no `text_state`; `Some(false)` = no drag armed
+/// (`!state.selecting`) or selection unchanged; `Some(true)` = selection changed (the only case
+/// `window_proc` and `src/ui/preview_window/pointer.rs::step_text_drag_selection` repaint on).
+/// While selecting, `drag_pointer` is recorded even when the selection did not change, so
+/// `src/ui/preview_window/pointer.rs::text_drag_step` can follow a drag past the frame edge.
 pub(super) fn extend_text_selection(x: i32, y: i32) -> Option<bool> {
     let Ok(mut media) = CURRENT_MEDIA.lock() else {
         return None;
@@ -119,20 +134,19 @@ pub(super) fn extend_text_selection(x: i32, y: i32) -> Option<bool> {
         return Some(false);
     }
 
-    // A drag in the page is the page focused, for the reason the press that began it was (see
-    // `begin_text_selection`).
+    // CONTRACT: a drag in the page keeps `FindFocus::Page` (same reason as the press that began
+    // it, `begin_text_selection`).
     state.find.focused = FindFocus::Page;
 
-    // Where the pointer is is remembered on every move of a drag, whether or not the caret moves
-    // with it: a drag carried past the edge of the box is one the page has to follow, and a page
-    // that asks the pointer again a tick later would be asking about a hand that has moved on (see
-    // `text_drag_step`).
+    // INVARIANT: `drag_pointer` is updated on every drag move even when the selection did not
+    // change; `src/ui/preview_window/pointer.rs::text_drag_step` reads it from the tick to scroll a
+    // drag held past the frame edge.
     state.drag_pointer = Some((x, y));
 
     let at = text_preview::position_in(&state.lines, x, y);
-    // A drag that followed a double click grows from the word that press took, by whole runs of
-    // characters; a drag that began on a press of its own takes the place it has reached (see
-    // `extend_word_selection`).
+    // CONTRACT: with `word_drag` set the drag grows by whole runs from that word
+    // (`src/text/text_preview/frame.rs::extend_word_selection`); otherwise it keeps the current
+    // anchor (or `at` when none) and moves the caret end to `at`.
     let grown = match state.word_drag {
         Some(word) => text_preview::extend_word_selection(&state.lines, word, x, y),
         None => text_preview::Selection {
@@ -149,7 +163,9 @@ pub(super) fn extend_text_selection(x: i32, y: i32) -> Option<bool> {
     Some(changed)
 }
 
-/// End a selection drag. Answers whether one was running.
+/// Ends a selection drag: clears `drag_pointer` and `word_drag` and returns whether a drag was
+/// armed (`selecting` was true; `window_proc` releases capture on `true`). `false` on poisoned
+/// lock or no `text_state`.
 pub(super) fn end_text_selection() -> bool {
     let Ok(mut media) = CURRENT_MEDIA.lock() else {
         return false;
@@ -160,17 +176,17 @@ pub(super) fn end_text_selection() -> bool {
         .and_then(|media| media.text_state.as_mut())
         .map(|state| {
             state.drag_pointer = None;
-            // The word a double click took goes with the drag it was a drag of: the next press is
-            // a press of its own, and a drag from one is grown by the character (see
-            // `begin_text_selection`).
+            // INVARIANT: `word_drag` dies with the drag it belongs to; the next drag grows by
+            // characters unless its own press takes a new word (`begin_text_selection`).
             state.word_drag = None;
             std::mem::replace(&mut state.selecting, false)
         })
         .unwrap_or(false)
 }
 
-/// Whether the text preview on screen has something selected, which is what makes
-/// a Ctrl+C the preview's to answer.
+/// Whether the on-screen text page has a non-empty selection (`Selection::is_empty` is
+/// `anchor == caret`). Gate for `text_preview_copy_requested`; `false` on poisoned lock or no
+/// `text_state`.
 pub(super) fn has_text_selection() -> bool {
     CURRENT_MEDIA
         .lock()
@@ -185,11 +201,13 @@ pub(super) fn has_text_selection() -> bool {
         .unwrap_or(false)
 }
 
-/// Select everything: the whole of the document, which is what a Copy of it takes.
+/// Selects the whole document (`anchor = (0, 0)`, `caret = (usize::MAX, usize::MAX)`) and
+/// repaints.
 ///
-/// The frame draws only the part of it that fits, so what the highlight covers is what the box
-/// shows of the selection — the selection itself reaches past it, and a copy of it does too (see
-/// `text_preview::text_of`).
+/// CONTRACT: no-op with no `text_state` or empty `lines`. The frame paints only the visible part;
+/// the selection and a Copy reach the whole document (`src/text/text_preview/document.rs::text_of`
+/// clamps the sentinel end to the last line).
+/// SAFETY: `hwnd` must be a live preview window handle for `repaint_text_preview`.
 pub(super) unsafe fn select_all_text_preview(hwnd: HWND) {
     let Ok(mut media) = CURRENT_MEDIA.lock() else {
         return;
@@ -207,15 +225,15 @@ pub(super) unsafe fn select_all_text_preview(hwnd: HWND) {
         caret: (usize::MAX, usize::MAX),
     });
 
-    // The repaint reads the same state through its own lock, so the guard goes
-    // back before it is asked to draw.
+    // ORDER: drop the `CURRENT_MEDIA` guard before `repaint_text_preview`, which locks it.
     drop(media);
 
     repaint_text_preview(hwnd);
 }
 
-/// What a Copy takes from the preview on screen: what is selected, or — with
-/// nothing selected — the whole of the page's document.
+/// Text a Copy takes from the on-screen text page: the non-empty selection, or the whole document
+/// when nothing (or an empty selection) is selected. `None` on poisoned lock, no `text_state`, or
+/// no drawn lines (`text_of` returns `None`).
 pub(super) fn text_preview_clipboard_text() -> Option<String> {
     let (path, options, selection) = CURRENT_MEDIA.lock().ok().and_then(|media| {
         let media = media.as_ref()?;
@@ -224,10 +242,8 @@ pub(super) fn text_preview_clipboard_text() -> Option<String> {
         Some((state.path.clone(), state.options, state.selection))
     })?;
 
-    // Nothing selected is the whole document: a copy with nothing selected is a copy of the page
-    // the user is looking at — the same thing `Select All` reaches — and it is the one thing a
-    // page whose window is a window nobody may type in can be asked for by a click alone (see
-    // `copy_text_preview`).
+    // CONTRACT: an empty/absent selection expands to the whole-document sentinel, matching
+    // `select_all_text_preview`; `copy_text_preview` refuses `None`/empty results.
     let selection = selection
         .filter(|selection| !selection.is_empty())
         .unwrap_or(text_preview::Selection {
@@ -238,12 +254,10 @@ pub(super) fn text_preview_clipboard_text() -> Option<String> {
     text_preview::text_of(&path, options, selection)
 }
 
-/// Copy the text preview to the clipboard, answering whether there was anything to
-/// copy.
-///
-/// The clipboard is owned by one window at a time, so this opens it, hands over a
-/// movable block of UTF-16, and closes it again; a failure at any step leaves the
-/// previous clipboard contents alone.
+/// Copies the page's selection (or whole document, `text_preview_clipboard_text`) to the
+/// clipboard through `write_clipboard_text`; `false` when there is no non-empty text or the write
+/// failed (`OpenClipboard`/`GlobalAlloc`/`SetClipboardData`).
+/// SAFETY: `hwnd` must be the preview or pinned window handle passed to `OpenClipboard`.
 pub(super) unsafe fn copy_text_preview(hwnd: HWND) -> bool {
     let Some(text) = text_preview_clipboard_text().filter(|text| !text.is_empty()) else {
         return false;
@@ -252,15 +266,20 @@ pub(super) unsafe fn copy_text_preview(hwnd: HWND) -> bool {
     write_clipboard_text(hwnd, &text)
 }
 
-/// Put a run of text on the clipboard, answering whether it was taken.
+/// Writes `text` as `CF_UNICODETEXT` (UTF-16, NUL-terminated) to the clipboard; `true` iff
+/// `SetClipboardData` took the block.
 ///
-/// **The one clipboard writer this window has.** A copy of the page's selection and a copy or a cut
-/// in a find bar's query are the same act on the same clipboard, and a second writer would be a
-/// second place for the global block's ownership to be got wrong: the clipboard owns the block once
-/// `SetClipboardData` takes it, and only the failure paths may free it.
-///
-/// The clipboard is owned by one window at a time, so this opens it, hands over a movable block of
-/// UTF-16, and closes it again; a failure at any step leaves the previous clipboard contents alone.
+/// CONTRACT: the only clipboard write path in the app (`SetClipboardData` appears nowhere else
+/// under `src/`). Callers: `copy_text_preview`, `text_find::settle` (query copy/cut),
+/// `src/ui/preview_window/pin_menu.rs` (copy rows),
+/// `src/ui/preview_window/pin_info_panel.rs::copy_selection`.
+/// INVARIANT: the clipboard owns the `GMEM_MOVEABLE` block once `SetClipboardData` succeeds; only
+/// the `GlobalLock`-failed and `SetClipboardData`-failed paths call `GlobalFree`; `CloseClipboard`
+/// runs on every exit.
+/// GOTCHA: `EmptyClipboard` runs before the allocation, so a failure after it leaves the clipboard
+/// empty rather than holding the previous contents; only an `OpenClipboard` failure leaves them
+/// untouched.
+/// SAFETY: `hwnd` must be a window handle (or null) accepted by `OpenClipboard`.
 pub(super) unsafe fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
     if OpenClipboard(hwnd).is_err() {
         return false;
@@ -292,14 +311,17 @@ pub(super) unsafe fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
     copied
 }
 
-/// What the clipboard holds, as text, or nothing where it holds none.
+/// Reads `CF_UNICODETEXT` from the clipboard as-is (multi-line text, BOM included); `None` when
+/// the format is absent, `OpenClipboard`/`GetClipboardData` fails, or the UTF-16 is invalid.
 ///
-/// This is the thin half of the find bar's paste: it opens the clipboard, takes the Unicode text in
-/// it and closes it again, and what it hands back is the clipboard's text as it stands — a block of
-/// several lines, a byte-order mark and all. Turning that into one line a query can hold is
-/// `text_find_field::sanitize_pasted`, which is pure and asked by its own tests; a clipboard cannot
-/// be mocked without the test becoming a test of the mock, so this door is left untested and as
-/// small as it can be.
+/// CONTRACT: callers sanitize before a query sees it — `text_find_field::sanitize_pasted`
+/// (`src/ui/preview_window/text_find_field.rs`: one line, collapsed spaces, BOM/controls dropped,
+/// `QUERY_LIMIT`). Callers: `text_find::settle` paste, `src/ui/preview_window/pin_playlist.rs`
+/// playlist-search paste.
+/// GOTCHA: the `GetClipboardData` handle belongs to the clipboard (lock/unlock, never free);
+/// `GlobalUnlock` runs only when the lock succeeded; `CloseClipboard` always runs.
+/// WHY untested: a test would only exercise a mocked clipboard; kept minimal instead.
+/// SAFETY: `hwnd` must be a window handle (or null) accepted by `OpenClipboard`.
 pub(super) unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
     if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() || OpenClipboard(hwnd).is_err()
     {
@@ -324,19 +346,19 @@ pub(super) unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
     text
 }
 
-/// Ask for Ctrl+C to copy the preview's selection.
+/// Whether `Ctrl`+`C` was just pressed over a text preview with a non-empty selection.
 ///
-/// The preview never takes focus, so a keystroke never arrives as a message: it is
-/// read the way the rest of the app reads the keys that belong to it, by asking
-/// whether Ctrl is down and C has been pressed since the last time this was asked.
-/// Nothing is read at all unless there is a selection, so a Ctrl+C meant for
-/// something else is left alone — and a pinned preview that is not the window the
-/// user is in is skipped for the same reason, since a chord read from the keyboard is
-/// otherwise a chord pressed in whatever window is in front (see `pin_is_focused`).
+/// ORDER: refuse if `text_find::is_open()`, if `has_text_selection()` is false, or if `pinned()`
+/// and `!pin_is_focused()`; only then poll `GetAsyncKeyState`: high bit of `VK_CONTROL` (down) and
+/// low bit of `VK_C` (pressed since the last poll; this read consumes it).
+/// WHY polled: the preview never takes focus, so no key message arrives; a chord read from the
+/// keyboard could belong to whatever window is in front, hence the `pin_is_focused` gate
+/// (`src/ui/preview_window/pin_model.rs::pin_is_focused`). Caller:
+/// `src/ui/preview_window/event_loop.rs` -> `copy_text_preview` (after the Info Panel check).
+/// XREF: `src/ui/preview_window/pin_info_panel.rs::copy_requested` polls the same bits.
 pub(super) fn text_preview_copy_requested() -> bool {
-    // A find bar that is up owns the keyboard: a `Ctrl`+`C` typed into a query is not a copy of the
-    // page's selection, and the selection it would copy is the one the bar has covered (see
-    // `text_find`).
+    // CONTRACT: with the find bar up, `Ctrl`+`C` is the bar's (`text_find::key_edit_with` ->
+    // `FindEdit::Copy` -> `copy_target`), never the page's.
     if text_find::is_open() {
         return false;
     }
@@ -356,20 +378,19 @@ pub(super) fn text_preview_copy_requested() -> bool {
     }
 }
 
-/// Whether Select All has just been asked for with the keyboard, over a text preview that is
-/// pinned.
+/// Whether `Ctrl`+`A` was just pressed over a focused pinned text page.
 ///
-/// The key is polled rather than waited for, for the reason Ctrl+C's is: a preview the user
-/// has not pressed is a window nobody is in, and a window nobody is in is never sent a
-/// keystroke. It is answered for a pin alone — a pinned text preview is a window the user put
-/// there to work in, and full mode gave it the selection this makes use of, while a hover is a
-/// preview being read and not typed at — and only while that pin is the window the user is in:
-/// the chord is read from the keyboard's own state rather than received as a message, so a
-/// Ctrl+A pressed in another window is otherwise read as one meant for a pin standing behind it
-/// (see `pin_is_focused`).
+/// ORDER: refuse if `text_find::is_open()`, `!pin_is_focused()` (implies `pinned()`), or
+/// `!has_text_document()`; only then poll `VK_CONTROL` high bit and `VK_A` low bit (just-pressed,
+/// consumed by the read). Same polling rationale as `text_preview_copy_requested`; the
+/// `pin_is_focused` gate keeps a chord pressed in another window from selecting all in a pin
+/// behind it (`src/ui/preview_window/pin_model.rs::pin_is_focused`). Caller:
+/// `src/ui/preview_window/event_loop.rs` -> `select_all_text_preview`.
+/// WHY pinned only: `full_mode` (and therefore `text_state`) exists only on a pin
+/// (`src/ui/preview_window/media_data.rs::current_text_options`); a hover is read-only.
 pub(super) fn pinned_select_all_requested() -> bool {
-    // And the same for a find bar that is up: `Ctrl`+`A` under a query is a key the bar swallowed
-    // whole, not a request for the page behind it (see `text_find`).
+    // CONTRACT: with the find bar up, `Ctrl`+`A` is the query's (`FindEdit::SelectAll` in
+    // `src/ui/preview_window/text_find.rs::key_edit_with`).
     if text_find::is_open() {
         return false;
     }
@@ -385,8 +406,10 @@ pub(super) fn pinned_select_all_requested() -> bool {
     }
 }
 
-/// Whether the media on screen is a text preview with a document in it: what a selection needs
-/// something to be made against, whatever it is currently holding (see `text_state`).
+/// Whether the on-screen media carries a `TextPreviewState` (a full-mode text page; pinned only
+/// in production, `src/ui/preview_window/load.rs::painted_text_media`). Does not require
+/// non-empty `lines`; `false` on poisoned lock or no media.
+/// Callers: `pinned_select_all_requested`, `text_find::pinned_find_requested`.
 pub(super) fn has_text_document() -> bool {
     CURRENT_MEDIA
         .lock()
@@ -399,26 +422,30 @@ pub(super) fn has_text_document() -> bool {
         .unwrap_or(false)
 }
 
-/// What the preview's own menu offers: the whole frame selected, and what is
-/// selected put on the clipboard.
+/// Command IDs returned by `TrackPopupMenu` in `show_text_preview_menu` (`TPM_RETURNCMD`);
+/// private to that menu, not `WM_COMMAND` IDs.
 pub(super) const ID_TEXT_PREVIEW_SELECT_ALL: usize = 1;
 pub(super) const ID_TEXT_PREVIEW_COPY: usize = 2;
 
-/// Lines a found occurrence is put below the top of a page that was not already showing it: enough
-/// of the page above it that a reader arrives at what they looked for rather than at a frame that
-/// begins with it (see `find_next_in_text_preview`).
+/// Document lines kept above a found occurrence when the page scrolls to it, so the match lands
+/// below the top edge rather than on it. `show_found_in_text_preview` clamps it to
+/// `visible_lines - 1` for a short box; the resulting first line is capped at `max_first_line()`.
 const FIND_LEAD_LINES: usize = 2;
 
-/// Take the pinned page to the next place its own selection appears, and select it: `F3`, and the
-/// page's own `Find Next` row, are the same command (see `find_next`).
+/// Finds the next occurrence of the page's own selection and selects it: `F3` and the pin menu's
+/// `Find Next` row are the same command (`src/ui/preview_window/pin_geometry.rs` `PinCommand::FindNext`,
+/// `src/ui/preview_window/pin_menu.rs` `TextMenuRow::FindNext`).
 ///
-/// A find with nothing to look for, or with nowhere left to look, leaves the page exactly as it is.
-/// The reader asked for the occurrence after this one, and a page that jumped back to the top of the
-/// document for nothing would be a find that lost their place.
+/// CONTRACT: with the find bar open, queues `FindEdit::Step(1)` and returns without touching the
+/// page's selection (`text_find::settle` steps the query's matches). Otherwise: no selection or an
+/// empty one -> no-op; `text_preview::find_next` (`src/text/text_preview/document.rs`) wraps around
+/// the document, case-sensitive, needle from the selection's first line, and returns `None` when
+/// there is no other occurrence -> no-op. On a hit, `state.selection = Some(found)` is written
+/// before `show_found_in_text_preview` repaints or scrolls.
+/// SAFETY: `hwnd` must be a live preview window handle for `show_found_in_text_preview`.
 pub(super) unsafe fn find_next_in_text_preview(hwnd: HWND) {
-    // A find bar that is up is the find this asks: the reader is stepping through the query they
-    // typed, and the selection the page holds is their own rather than the search's — so the step
-    // is the bar's, and the page's selection is left exactly as it is (see `text_find`).
+    // CONTRACT: find bar open -> the bar's step, page selection untouched
+    // (`src/ui/preview_window/text_find.rs::settle` handles `FindEdit::Step`).
     if text_find::is_open() {
         text_find::note(FindEdit::Step(1));
         return;
@@ -442,8 +469,8 @@ pub(super) unsafe fn find_next_in_text_preview(hwnd: HWND) {
         return;
     };
 
-    // Written before the page is asked to draw itself, because what a draw draws is the state as it
-    // stands: the frame that comes back carries the occurrence already (see `scroll_text_preview`).
+    // ORDER: write the selection before `show_found_in_text_preview`; its repaint/scroll renders
+    // the state as it stands (`src/ui/preview_window/pointer.rs::scroll_text_preview`).
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(state) = media.as_mut().and_then(|media| media.text_state.as_mut()) {
             state.selection = Some(found);
@@ -453,13 +480,16 @@ pub(super) unsafe fn find_next_in_text_preview(hwnd: HWND) {
     show_found_in_text_preview(hwnd, found);
 }
 
-/// Take the page to a place that has been found and draw it there: the one road both finds take once
-/// they have a place — `F3` and `Find Next` from the page's own selection, and a step through a find
-/// bar's query (see `text_find::settle`).
+/// Shows a found `Selection` on screen: repaints when its anchor line is already within
+/// `first_line..first_line + visible_lines`, else scrolls so the line sits `FIND_LEAD_LINES` below
+/// the top, clamped to `max_first_line()`.
 ///
-/// A page that is already showing the line stays where it is: the page does not move for a find that
-/// landed on it, and what moved is the match. Answers whether it asked for a paint, so that a caller
-/// with nothing else to draw can leave the card over the page alone.
+/// CONTRACT: returns `true` when it painted or scrolled the page; `false` only when the lock is
+/// poisoned or there is no `text_state` (nothing drawn). Callers: `find_next_in_text_preview` and
+/// `text_find::settle` (`src/ui/preview_window/text_find.rs`), which repaints only the chrome card
+/// when this returns `false`.
+/// SAFETY: `hwnd` must be a live preview window handle for `repaint_text_preview` /
+/// `scroll_text_preview`.
 pub(super) unsafe fn show_found_in_text_preview(
     hwnd: HWND,
     found: text_preview::Selection,
@@ -481,8 +511,8 @@ pub(super) unsafe fn show_found_in_text_preview(
     if (first_line..first_line + visible).contains(&found.anchor.0) {
         repaint_text_preview(hwnd);
     } else {
-        // The lead is what a reader arrives at what they looked for with rather than at a frame that
-        // begins with it, and it is given up for a box too short to hold it as well as the line.
+        // Lead is clamped so a one-line box gets no lead and the target never goes before
+        // `max_first_line()` (document end).
         let lead = FIND_LEAD_LINES.min(visible.saturating_sub(1));
         let line = found.anchor.0.saturating_sub(lead).min(max_first_line);
         scroll_text_preview(hwnd, line);
@@ -491,12 +521,17 @@ pub(super) unsafe fn show_found_in_text_preview(
     true
 }
 
-/// Show the preview's context menu at a point in window coordinates and act on
-/// what it returns.
+/// Shows the text preview's context menu (`Select All`, `Copy`) at client point `(x, y)` and runs
+/// the chosen command.
 ///
-/// The menu is asked for its command rather than posting one, so it needs no
-/// message loop of its own and the preview never has to take focus to be worked
-/// with.
+/// CONTRACT: caller is `src/ui/preview_window/window_proc.rs` `WM_RBUTTONUP` when
+/// `TEXT_PREVIEW_HOLDING && !pinned()` (pinned pages use `pin_menu`'s `Text` page instead).
+/// `TPM_RETURNCMD | TPM_NONOTIFY` returns the command id directly (no message loop needed).
+/// `SetForegroundWindow(hwnd)` runs first: Win32 dismisses a popup menu on the first click outside
+/// unless its owner is foreground, and this preview never activates on its own.
+/// UNIT: `(x, y)` client coordinates (`message_point`), converted to screen for `TrackPopupMenu`.
+/// SAFETY: `hwnd` must be a live preview window handle for `ClientToScreen`/`TrackPopupMenu` and
+/// the commands it runs.
 pub(super) unsafe fn show_text_preview_menu(hwnd: HWND, x: i32, y: i32) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
@@ -513,9 +548,9 @@ pub(super) unsafe fn show_text_preview_menu(hwnd: HWND, x: i32, y: i32) {
     let mut point = POINT { x, y };
     let _ = ClientToScreen(hwnd, &mut point);
 
-    // A menu belongs to the window in front of it, and this one is never in front:
-    // asking for the foreground is what lets the menu see the click that chooses
-    // from it.
+    // GOTCHA: `TrackPopupMenu` needs its owner in the foreground or the first click outside only
+    // dismisses the menu; the layered preview is `WS_EX_NOACTIVATE`, so foreground is asked for
+    // explicitly (no activation).
     let _ = SetForegroundWindow(hwnd);
 
     let command = TrackPopupMenu(
