@@ -1,12 +1,13 @@
 use super::*;
 
-/// A frame of `bytes` pixels, for a cache to hold.
+/// A 1x1 `ImageFrame` whose pixel buffer is `bytes` bytes long (charged by
+/// `image_cache_entry_bytes` via `pixels.len()`).
 fn a_frame_of(bytes: usize) -> Arc<ImageFrame> {
     Arc::new(ImageFrame::new(vec![0u8; bytes], 1, 1, 0))
 }
 
-/// A cache key for a file that is not there, named so a test can say which frame it is
-/// looking at.
+/// A synthetic `ImageCacheKey` named `name`: missing-file version `(None, 0)` (the `file_version`
+/// fallback in `src/ui/preview_window/image_cache.rs`), box 1x1, metadata pixel-key 0.
 fn a_cache_key_for(name: &str) -> ImageCacheKey {
     ImageCacheKey {
         path: PathBuf::from(format!(r"C:\pictures\{name}")),
@@ -20,18 +21,18 @@ fn a_cache_key_for(name: &str) -> ImageCacheKey {
     }
 }
 
-/// What one frame and its key, entry and table slot are accounted as.
+/// Byte charge `image_cache_entry_bytes` assigns one frame and its key: pixels + path bytes +
+/// `ImageCacheKey`/`ImageCacheEntry` struct sizes + `IMAGE_CACHE_BUCKET_OVERHEAD`. UNIT: bytes.
 fn a_cache_cost(name: &str, pixels: usize) -> usize {
     image_cache_entry_bytes(&a_cache_key_for(name), &a_frame_of(pixels))
 }
 
-/// A cache holding one frame per name, each `bytes` long, stored in that order so that
-/// `first` is the least recently used and `last` the most.
+/// A test-owned `ImageCache` with one frame per `(name, bytes)` entry, inserted in slice order so
+/// the first is LRU and the last is MRU (each put uses limit `usize::MAX`, so nothing trims).
 ///
-/// A cache of its own rather than the process-wide one, because the trim takes one as an
-/// argument for exactly this reason: it is a decision about a set of frames and a number,
-/// and the number comes from the configuration at every call so that an edit in the tray
-/// applies without a restart (see `image_cache_limit_bytes`).
+/// Own cache rather than `IMAGE_CACHE`: `image_cache_trim`/`image_cache_put_into` take cache and
+/// limit as arguments; the live budget comes from `image_cache_limit_bytes` per call, so a tray
+/// edit applies without a restart.
 fn a_cache_of(names: &[(&str, usize)]) -> ImageCache {
     let mut cache = ImageCache::default();
     for (name, pixels) in names {
@@ -45,11 +46,10 @@ fn a_cache_of(names: &[(&str, usize)]) -> ImageCache {
     cache
 }
 
-/// The names a cache still holds, least recently used first.
+/// File names the cache still holds, LRU first.
 ///
-/// Read in the order the trim decides in rather than in whatever order a hash map iterates,
-/// because the order *is* the policy: a test that could not see it would pass against a
-/// cache that dropped frames by some other rule entirely.
+/// WHY the reversal: `BoundedCache::iter_mru` yields MRU -> LRU, and eviction order *is* the
+/// policy under test; hash-map iteration order would let a different eviction rule pass.
 fn held_by_a_cache(cache: &ImageCache) -> Vec<String> {
     let mut held: Vec<String> = cache
         .entries
@@ -66,18 +66,14 @@ fn held_by_a_cache(cache: &ImageCache) -> Vec<String> {
     held
 }
 
-/// The frame least recently used is the one dropped, and the rest are kept whatever their
-/// sizes are.
+/// INVARIANT (eviction policy): the least-recently-used frame is dropped first, whatever the
+/// sizes; kept frames survive in LRU -> MRU order. Budget is bytes (`image_cache_limit_bytes`),
+/// not entries.
 ///
-/// This is the whole policy, and it is the opposite of the two rules it is not: a cache of
-/// decoded frames that dropped the largest keeps re-decoding the file the user has just
-/// moved on from — a 4K photograph is evicted by a 32-pixel icon, so the preview the user
-/// is looking at is decoded again on every re-hover — and a cache that dropped by insertion
-/// order evicts a frame that is being looked at right now in favour of one nobody has asked
-/// for since the file was first hovered.
-///
-/// The budget is bytes rather than entries for the same reason: what this app runs out of is
-/// memory, and a frame at the size of a display is 33 MB while the icon is a few kilobytes.
+/// WHY not largest-first: a 4K frame (~33 MB) would be evicted by a 32-pixel icon, so the preview
+/// the user just hovered is re-decoded on every return. WHY not insertion order: a frame being
+/// looked at now would give way to one nobody asked for since first hover. Bytes match the
+/// resource that runs out (memory): a display-sized frame is ~33 MB against a few KB for an icon.
 #[test]
 fn the_frame_least_recently_used_is_the_one_dropped() {
     let mut cache = a_cache_of(&[
@@ -86,8 +82,8 @@ fn the_frame_least_recently_used_is_the_one_dropped() {
         ("newest.png", 4_000),
     ]);
 
-    // A budget that only two of the three fit inside, and the big ones are the ones that do
-    // not fit — so a size-based rule would drop them and this rule does not.
+    // With 5,000 bytes only the 100-byte middle frame plus one 4,000-byte frame fit, so a
+    // largest-first rule could drop the newest; LRU drops `oldest.png`.
     image_cache_trim(&mut cache, 5_000);
 
     assert_eq!(
@@ -103,12 +99,11 @@ fn the_frame_least_recently_used_is_the_one_dropped() {
     );
 }
 
-/// A budget of zero means "hold nothing", and every other budget means what it says.
+/// CONTRACT: limit 0 empties the cache; a limit the cache already fits inside drops nothing.
 ///
-/// Zero is the one value a loop could spin on: `image_cache_trim` drops until the cache fits
-/// inside the limit, and a cache that cannot be emptied would leave it dropping nothing with
-/// the budget still unmet. That is why the loop breaks on an empty cache rather than asking
-/// again, and it is the half of the trim that is a decision rather than arithmetic.
+/// WHY the empty-cache break: `image_cache_trim` loops `while cache.bytes > limit` calling
+/// `pop_lru()`; on an empty cache that returns `None` and the loop breaks rather than spinning
+/// with the budget unmet (`image_cache_mb = 0` means hold nothing).
 #[test]
 fn a_budget_of_zero_empties_the_cache_rather_than_looping() {
     let mut cache = a_cache_of(&[("a.png", 4_000), ("b.png", 4_000), ("c.png", 4_000)]);
@@ -125,43 +120,44 @@ fn a_budget_of_zero_empties_the_cache_rather_than_looping() {
         "and nothing is still counted against the budget"
     );
 
-    // And a budget the cache already fits inside drops nothing, which is the other direction
-    // the loop has to get right.
+    // Other direction: a budget the cache already fits inside drops nothing.
     let mut cache = a_cache_of(&[("a.png", 100)]);
     image_cache_trim(&mut cache, 1_000_000);
     assert_eq!(held_by_a_cache(&cache), vec!["a.png"]);
     assert_eq!(cache.bytes, a_cache_cost("a.png", 100));
 }
 
-/// A budget that lands between two frames drops exactly as many as it takes, and stops.
+/// CONTRACT: `image_cache_trim` evicts whole LRU frames until `cache.bytes <= limit`; a budget
+/// between two frame costs is under-shot by whole frames, never filled by evicting one more.
 ///
-/// The eviction is by a whole frame rather than a whole byte, so a budget that cannot be hit
-/// exactly is overshot downwards rather than approximated: the alternative is dropping the
-/// frame *after* the one that crossed the line, which frees memory in units of tens of
-/// megabytes and frees far more than the budget was short by.
+/// WHY: the extra frame would free tens of megabytes the budget never asked for.
 #[test]
 fn the_budget_is_hit_by_whole_frames_and_no_further() {
     let mut cache = a_cache_of(&[("a.png", 1_000), ("b.png", 1_000), ("c.png", 1_000)]);
 
-    // Room for two of three, and the third is dropped: exactly as many as it takes.
+    // Budget 2,500 fits two of the three frames: exactly one eviction.
     image_cache_trim(&mut cache, 2_500);
     assert_eq!(held_by_a_cache(&cache), vec!["b.png", "c.png"]);
 
-    // Room for one and a half, which no whole frame fits into twice over: one is dropped,
-    // and dropping a second would free 1000 bytes the budget did not ask for.
+    // Budget 1,500 fits one frame but not two: one eviction, and a second would free another
+    // frame (1,000 pixel bytes) the budget did not ask for.
     image_cache_trim(&mut cache, 1_500);
     assert_eq!(held_by_a_cache(&cache), vec!["c.png"]);
     assert_eq!(cache.bytes, a_cache_cost("c.png", 1_000));
 }
 
-/// **The entry ceiling is a bound beside the byte budget**, and it drops the least recently used
-/// frame rather than growing the table without end. A sweep of thousands of tiny pictures must
-/// not hold thousands of keys and buckets even when their pixels are a few kilobytes in total.
+/// INVARIANT: the entry ceiling (`IMAGE_CACHE_MAX_ENTRIES` = 2048) bounds the table beside the
+/// byte budget; at the ceiling a new key evicts the LRU frame and subtracts its bytes. A sweep of
+/// thousands of tiny pictures must not grow keys/buckets without bound even when total pixels are
+/// small.
 #[test]
 fn the_entry_ceiling_holds_the_cache_to_2048_frames() {
     let mut cache = ImageCache::default();
     let over = IMAGE_CACHE_MAX_ENTRIES + 5;
 
+    // GOTCHA: `BoundedCache::insert` evicts at capacity without returning the dropped entry, so
+    // `image_cache_put_into` pre-evicts with `pop_lru` to subtract its bytes; `cache.bytes` must
+    // equal the sum of held `ImageCacheEntry::bytes` (`src/ui/preview_window/image_cache.rs`).
     for index in 0..over {
         let name = format!("frame-{index}.png");
         image_cache_put_into(
@@ -197,9 +193,9 @@ fn the_entry_ceiling_holds_the_cache_to_2048_frames() {
     );
 }
 
-/// **The key, the structures and the table slot are counted beside the pixels.** A cache of
-/// small frames is not free just because its pixels are: accounting only for `pixels.len()`
-/// understated what a sweep of tiny icons left in memory.
+/// CONTRACT: `image_cache_entry_bytes` charges pixels + key path bytes + `ImageCacheKey` and
+/// `ImageCacheEntry` struct sizes + `IMAGE_CACHE_BUCKET_OVERHEAD` (64-byte flat table-slot
+/// allowance); `ImageCache::bytes` accumulates the same charge per entry. UNIT: bytes.
 #[test]
 fn the_cache_counts_the_key_and_the_table_slot_beside_the_pixels() {
     let key = a_cache_key_for("overhead.png");
@@ -227,8 +223,9 @@ fn the_cache_counts_the_key_and_the_table_slot_beside_the_pixels() {
     );
 }
 
-/// **A hit makes a frame the most recent, and the eviction takes the oldest in O(1) order.** The
-/// lookup walks the cache's own least-recently-used links rather than scanning or cloning keys.
+/// CONTRACT: `image_cache_get_from` trims to the limit, then `BoundedCache::get` promotes the hit
+/// to MRU; eviction (`pop_lru`) unlinks the LRU tail in O(1) via index + LRU links, no scan or
+/// key clone.
 #[test]
 fn a_hit_makes_a_frame_the_most_recent_and_the_oldest_is_evicted() {
     let mut cache = a_cache_of(&[("a.png", 1_000), ("b.png", 1_000), ("c.png", 1_000)]);
@@ -238,8 +235,7 @@ fn a_hit_makes_a_frame_the_most_recent_and_the_oldest_is_evicted() {
         "the oldest frame is still held"
     );
 
-    // Room for two entries: the one just asked for is kept and the one nobody has asked for
-    // since is the one dropped.
+    // Budget 2,500 fits two entries; `a.png` was just touched (MRU), so `b.png` is now LRU.
     image_cache_trim(&mut cache, 2_500);
     assert_eq!(
         held_by_a_cache(&cache),
@@ -248,8 +244,10 @@ fn a_hit_makes_a_frame_the_most_recent_and_the_oldest_is_evicted() {
     );
 }
 
-/// **A clear empties the pool and gives back the bytes it was accounting**, and the cache can be
-/// filled fresh afterwards.
+/// CONTRACT: `image_cache_clear` empties the table, resets `bytes` to 0, keeps the configured
+/// ceiling (`BoundedCache::capacity() == IMAGE_CACHE_MAX_ENTRIES`) and leaves the cache reusable.
+/// GOTCHA: `BoundedCache::clear` shrinks the index/entry/free Vecs; `capacity()` returns the
+/// configured ceiling, not Vec capacity (`src/cache.rs::BoundedCache`).
 #[test]
 fn clearing_the_cache_gives_its_frames_and_bytes_back() {
     let mut cache = a_cache_of(&[("a.png", 4_000), ("b.png", 4_000)]);
@@ -277,8 +275,10 @@ fn clearing_the_cache_gives_its_frames_and_bytes_back() {
     assert_eq!(held_by_a_cache(&cache), vec!["fresh.png"]);
 }
 
-/// The away flush gives the video's probed geometry and its stream facts back together: the
-/// caption's facts and the layout's geometry are two halves of one probe.
+/// `clear_video_geometry_cache` (away flush: `src/app/away_flush.rs::flush_the_caches`) clears
+/// `VIDEO_GEOMETRY_CACHE` and `VIDEO_STREAM_FACTS` together: layout geometry and caption facts are
+/// two halves of one probe and go back together so the next hover re-probes both.
+/// XREF: `src/ui/preview_window/media_data.rs::clear_video_geometry_cache`.
 #[test]
 fn the_away_flush_clears_the_video_geometry_and_stream_facts_together() {
     let path = PathBuf::from("films/clip.mkv");
@@ -311,8 +311,10 @@ fn the_away_flush_clears_the_video_geometry_and_stream_facts_together() {
     );
 }
 
-/// The away flush gives the default app names back: the next caption asks the Shell again rather
-/// than answering from a table filled by a sweep.
+/// `clear_app_names` (away flush via `src/ui/preview_window.rs::flush_the_memory_caches`) empties
+/// `APP_NAMES`, so the next `default_app_name` asks the Shell again instead of answering from the
+/// flushed table.
+/// XREF: `src/ui/preview_window/pin_model.rs::{APP_NAMES, clear_app_names, default_app_name}`.
 #[test]
 fn the_away_flush_gives_the_default_app_names_back() {
     APP_NAMES
@@ -328,19 +330,13 @@ fn the_away_flush_gives_the_default_app_names_back() {
     );
 }
 
-/// A loop with nothing on screen does not wake for a caption that is not there, and one with a
-/// caption that is does not wait as long.
+/// ORDER of `wait_before_the_next_tick` bands: `FRAME_WAIT_MS` (16) < `STATIC_PIN_WAIT_MS` (50) <
+/// `STATIC_WAIT_MS` (150) < `IDLE_WAIT_MS` (1500).
 ///
-/// The four bands and what each is for, in one list, because the numbers were tuned twice by
-/// two commits that disagreed with each other and there was nowhere to ask whether a change
-/// had broken the band next to it. The ordering is the claim: each band is strictly longer
-/// than the one before it except where the caption says it should not be, and a band that
-/// moved past its neighbour without anybody noticing is exactly what two tunings disagree
-/// about looks like from the outside.
-///
-/// Nothing on screen is the slowest band and it ignores the other two entirely: there is no
-/// picture to advance and no button to press, so the only thing the interval bounds is how
-/// long a window message waits to be noticed.
+/// The ordering is the contract: `nothing_on_screen` wins over `dynamic` and `pinned` (idle ignores
+/// both), `dynamic` wins over `pinned` (a pinned video still runs at frame cadence), and only the
+/// static band splits on the pin (a pin's caption carries buttons; a static hover's carries
+/// nothing). XREF: `src/ui/preview_window/tick.rs::wait_before_the_next_tick`.
 #[test]
 fn the_loop_s_own_cadence_is_the_slowest_thing_it_does() {
     assert_eq!(
@@ -379,12 +375,15 @@ fn the_loop_s_own_cadence_is_the_slowest_thing_it_does() {
     );
 }
 
-/// A pinned window nothing is asking anything of sleeps until a message or a wake, rather than
-/// keeping the short pinned cadence that makes a hand's chrome and hover instant.
+/// CONTRACT: `the_wait_a_tick_takes` returns `wait_ms.max(STATIC_PIN_IDLE_WAIT_MS)` (1500) when
+/// `!moving && pinned && !pending && !asks_the_pointer`, else `wait_ms` unchanged.
 ///
-/// The short cadence is what a pin with the pointer near it, a strip or a button hovered, a panel or
-/// a tooltip or a menu up, a caret blinking or a question pending keeps; an idle picture pin has none
-/// of those, and ten detached windows left standing were twenty wakeups a second each for nothing.
+/// WHY: an idle picture pin otherwise wakes every `STATIC_PIN_WAIT_MS` (50 ms = 20/s) for nothing.
+/// Asking conditions (`the_pin_asks_the_pointer`): keyboard claim without focus, open find bar,
+/// blinking caret, playlist search focus, pointer near the pin, pin chrome/drag/tooltip/menu state.
+/// `pending` = answer awaited from another thread or engine folder.
+/// XREF: `src/ui/preview_window/tick.rs::the_wait_a_tick_takes`,
+/// `src/ui/preview_window/pin_chrome_layout.rs::the_pin_asks_the_pointer`.
 #[test]
 fn an_idle_pin_sleeps_until_something_asks_it() {
     let pinned_cadence = wait_before_the_next_tick(false, false, true);
@@ -415,6 +414,7 @@ fn an_idle_pin_sleeps_until_something_asks_it() {
         STATIC_WAIT_MS,
         "a hover's own wait is not a pin's to change"
     );
+    // 3000 = `src/shell/explorer_hook/view_sort.rs::PREVIEW_STALL_MS`.
     const {
         assert!(
             STATIC_PIN_IDLE_WAIT_MS < 3000,
@@ -423,16 +423,15 @@ fn an_idle_pin_sleeps_until_something_asks_it() {
     };
 }
 
-/// A static tick skips the media lock, and the four things that stop it are each a way the
-/// hint can be wrong.
+/// CONTRACT: `needs_a_full_media_look` forces a full media look (locks `CURRENT_MEDIA`) on any of
+/// `dynamic_hint`, `a_wait` (outstanding load/walk/player), `generation_moved` (a swap installed a
+/// new hover), or `since_the_last_one >= STATIC_MEDIA_REFRESH_MS` (500 ms backstop); otherwise a
+/// static tick skips the lock.
 ///
-/// The backstop is the one that matters and the one that costs. It exists because a file's
-/// kind can change without a swap — streaming frames land after the fact, and this app
-/// discovers a stream is a video by looking at it — and without it those frames are noticed
-/// on the next swap rather than within half a second: a preview that stays a spinner over a
-/// stream that is already playing. It is also the arm most likely to be argued away as a
-/// cost on a machine where nothing streams, which is why it is a named argument rather than
-/// a bare `elapsed()` four hundred lines from where it is decided.
+/// WHY the backstop: a file's kind can change without a swap (streaming frames land late; a stream
+/// is recognised as video by looking), and without it those frames show only on the next swap — a
+/// spinner over an already-playing stream. Keep it as a named argument, not a bare `elapsed()`.
+/// XREF: `src/ui/preview_window/tick.rs::needs_a_full_media_look`.
 #[test]
 fn a_static_tick_looks_at_the_media_only_when_the_hint_cannot_be_trusted() {
     let just_looked = Duration::ZERO;
@@ -460,7 +459,7 @@ fn a_static_tick_looks_at_the_media_only_when_the_hint_cannot_be_trusted() {
         );
     }
 
-    // And the backstop, which is the only arm that fires with nothing new at all.
+    // Backstop: the only arm that fires with nothing new.
     assert!(
         needs_a_full_media_look(false, false, false, long_untouched),
         "and after half a second of nothing the media is looked at anyway, so a kind that \
@@ -469,9 +468,12 @@ fn a_static_tick_looks_at_the_media_only_when_the_hint_cannot_be_trusted() {
     );
 }
 
-/// A pin's video keeps the place at the top and a hover's does not, because a hover's
-/// competes with nothing and re-asserting topmost for a tooltip is five DWM reorders a
-/// second spent on a window that was in front when nobody clicked anything.
+/// CONTRACT: player topmost re-assert cadence is `PIN_TOPMOST_REASSERT_MS` (200 ms) when pinned and
+/// `HOVER_TOPMOST_REASSERT_MS` (1000 ms) on a hover.
+///
+/// WHY: a pinned player competes with the pin's own window for the top band; a hover player
+/// competes with nothing, and the pin's 5/s cadence would be needless DWM reorders for a tooltip.
+/// XREF: `src/ui/preview_window/tick.rs::topmost_cadence_ms`.
 #[test]
 fn only_a_pinned_players_window_is_put_back_in_front_often() {
     assert_eq!(topmost_cadence_ms(true), PIN_TOPMOST_REASSERT_MS);
@@ -482,12 +484,13 @@ fn only_a_pinned_players_window_is_put_back_in_front_often() {
     );
 }
 
-/// the floor an animation frame's own delay is lifted to, and which /// frames it is lifted for.
+/// CONTRACT: `apng_frame_delay_ms` truncates the file's `numer_denom_ms` ratio to whole ms and
+/// floors it at `MIN_ANIMATION_FRAME_DELAY_MS` (16 ms); a slower authored delay is kept, a zero
+/// delay or zero denominator is lifted to the floor. UNIT: ms.
 #[test]
 fn an_animation_floor_holds_back_nothing_a_file_itself_timed() {
-    // A frame's delay as the APNG decoder hands it over: milliseconds, kept as the
-    // exact ratio the file wrote so that a hundredth of a second is not lost to
-    // integer division before the floor ever sees it.
+    // `Delay::from_numer_denom_ms`: numerator/denominator in ms, the exact ratio `numer_denom_ms`
+    // hands over; integer division and the floor happen in `apng_frame_delay_ms`.
     let frame_of = |numerator: u32, denominator: u32| {
         image::Frame::from_parts(
             image::RgbaImage::new(1, 1),
@@ -522,14 +525,14 @@ fn an_animation_floor_holds_back_nothing_a_file_itself_timed() {
     );
 }
 
-/// A travel's frames are paced by the compositor, and the two ways that does not happen are both
-/// refusals to pace them rather than fallbacks *into* the compositor: a flush that could not be made
-/// at all, and one that came back before anything was drawn.
+/// CONTRACT: `compositor_paced_the_tick(flushed, took)` is true only when `DwmFlush` succeeded AND
+/// `took >= COMPOSITOR_FRAME_FLOOR` (1 ms); otherwise the caller falls back to the loop's own
+/// `wait_preview_channel(rx, wait_ms)`.
 ///
-/// The second is the one worth writing down. A flush that returns at once is a compositor with
-/// nothing to draw, and a loop that read it as a frame rate would turn at the speed of an empty call
-/// — a spin rather than a cadence — where the loop's own wait is what it had before any of this (see
-/// `wait_for_the_compositor`).
+/// WHY the floor: a flush returning at once is a compositor with nothing drawn; reading it as a
+/// frame period would turn the loop at the speed of an empty call (a spin) instead of a cadence.
+/// XREF: `src/ui/preview_window/tick.rs::{compositor_paced_the_tick, wait_for_the_compositor,
+/// COMPOSITOR_FRAME_FLOOR}` (pacing for wheel-zoom travel and picture pan).
 #[test]
 fn a_compositor_frame_is_only_the_pace_of_a_tick_that_was_drawn() {
     assert!(
@@ -554,10 +557,16 @@ fn a_compositor_frame_is_only_the_pace_of_a_tick_that_was_drawn() {
     );
 }
 
-/// **A frame loaded for a settled zoom is answered but not stored.** While the larger frame is on
-/// screen every smaller zoom box is already covered by it (`box_is_covered`), so a zoom-in walk's
-/// intermediate frames are dead weight in the shared 128 MB cache; `remember = false` is what the
-/// zoom relayout passes. The same load with `remember = true` is cached exactly as a hover's is.
+/// CONTRACT: `load_static_image(..., remember = false)` answers the frame but stores nothing in
+/// `IMAGE_CACHE`; `remember = true` stores it as a hover does (cache lookup runs on both roads).
+///
+/// WHY: a settled `PinRelayoutRoad::Zoom` frame is decoded at the zoom box while the held larger
+/// frame already covers smaller boxes (`box_is_covered`), so zoom-in intermediate frames are dead
+/// weight in the shared cache (default `DEFAULT_IMAGE_CACHE_MB` = 128 MB). The zoom relayout passes
+/// `remember = false` (`!matches!(road, PinRelayoutRoad::Zoom)`).
+/// XREF: `src/ui/preview_window/load.rs::load_static_image`,
+/// `src/ui/preview_window/pin_install.rs::{relayout_pinned_media, box_is_covered}`,
+/// `src/ui/preview_window/event_loop.rs::run_preview_window` (hover passes `remember = true`).
 #[test]
 fn a_load_that_does_not_remember_is_answered_without_filling_the_frame_cache() {
     clear_image_cache();

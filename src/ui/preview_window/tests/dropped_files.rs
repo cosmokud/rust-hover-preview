@@ -2,20 +2,18 @@ use super::*;
 use windows::Win32::System::Memory::GMEM_ZEROINIT;
 use windows::Win32::UI::Shell::DROPFILES;
 
-/// **A file list the Shell would have handed this window, made here.** A `WM_DROPFILES`
-/// carries an `HDROP`, which is a moveable block beginning with the structure that says where in it
-/// the names begin — and a list is what the presence of `CF_HDROP` promises the window procedure
-/// gets the list and gives it back with `DragFinish`.
+/// A synthetic drop list (`HDROP`) shaped like the one the Shell hands a `WM_DROPFILES` window: a
+/// `GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT)` block starting with `DROPFILES`, followed by every
+/// name as NUL-terminated UTF-16 (`fWide = true`) and a final NUL. `pFiles` is the byte offset of
+/// the names from the block start (`size_of::<DROPFILES>()`), not a pointer. The window reads
+/// entry 0 with `DragQueryFileW` and returns the list with `DragFinish`.
 ///
-/// The block is made with `fWide` set, which is the whole of what makes it a list of UTF-16 names
-/// rather than a list of ANSI ones, and it carries every name the caller hands it because the message
-/// is the shell's own road and not this app's: what a drop names is read out of exactly this.
-///
-/// Safety: the block is `LocalAlloc`ed and released by dropping the `HDROP` the caller passes to
-/// `DragFinish`, which is the only road a list is given back by.
+/// SAFETY: the caller owns the returned `HDROP` and must pass it to `DragFinish` exactly once (the
+/// `src/ui/preview_window/pin_drop.rs::take_drop` road does); the block is unlocked before return.
+/// GOTCHA: the returned `HDROP` is `base` (the `GlobalLock` pointer cast to a handle), not the
+/// `GlobalAlloc` handle `block`.
 unsafe fn a_file_list(names: &[&Path]) -> HDROP {
-    // The names as the wide text a list holds, each ended by the null between them, then the further
-    // null one that says there are no more.
+    // UTF-16 names, each NUL-terminated, then one more NUL ending the list.
     let mut units: Vec<u16> = Vec::new();
     for name in names {
         units.extend(name.as_os_str().encode_wide());
@@ -23,11 +21,9 @@ unsafe fn a_file_list(names: &[&Path]) -> HDROP {
     }
     units.push(0);
 
-    // The structure first, then the names: `pFiles` is where in the same block the names begin,
-    // and what is stored there is the offset from the beginning of the block rather than a pointer.
-    // The block is the Shell's own kind — moveable global memory, which is what a drop's list is — and
-    // it is cleared before anything is written into it, so that a name shorter than the block is a
-    // name and not whatever the block was holding.
+    // ORDER: `DROPFILES` header at offset 0, UTF-16 name units at `head`. `GMEM_ZEROINIT` zeroes
+    // the block so a short name cannot read stale bytes; the allocation is moveable global memory,
+    // the kind the Shell's drop list uses. UNIT: `pFiles` is a byte offset from the block start.
     let head = std::mem::size_of::<DROPFILES>();
     let bytes = head + units.len() * std::mem::size_of::<u16>();
     let block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes)
@@ -43,13 +39,14 @@ unsafe fn a_file_list(names: &[&Path]) -> HDROP {
     std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, base.add(head), units.len() * 2);
     let _ = GlobalUnlock(block);
 
-    // The list is the block the names are in, which is what `DragQueryFileW` walks: the offset at the
-    // head of it and the names after, in the block the Shell's own answer for the drop gives back.
+    // GOTCHA: returned as `base` (the `GlobalLock` pointer cast to `HDROP`), not the `GlobalAlloc`
+    // handle `block`; the block is already unlocked.
     HDROP(base as *mut core::ffi::c_void)
 }
 
-/// A folder of a test's own with the entries a drop is judged by: two files a pin can show, one it
-/// cannot, and a folder, which is the entry a drop is refused for rather than stepped over.
+/// A test-owned folder (recreated under the temp dir) with the entries a drop is judged by:
+/// `a.png` and `b.png` (showable), `run.exe` (no list claims it) and subfolder `a folder` (refused
+/// as not a file, not stepped over).
 fn a_folder_of_drops(name: &str) -> PathBuf {
     let folder = std::env::temp_dir()
         .join("rust-hover-preview-pin-drop-tests")
@@ -68,8 +65,8 @@ fn a_folder_of_drops(name: &str) -> PathBuf {
     folder
 }
 
-/// A pin standing on a picture of that folder, so that a drop is answered against a window that is
-/// showing something rather than against nothing at all.
+/// A standing `PinnedPreview` at a 100x100 box on `path` with all chrome, so a drop is answered
+/// against a pin that is showing something.
 fn a_pin_on(path: &Path) -> PinnedPreview {
     PinnedPreview {
         path: path.to_path_buf(),
@@ -77,12 +74,10 @@ fn a_pin_on(path: &Path) -> PinnedPreview {
     }
 }
 
-/// **A drop is judged by its name and by what it is, and nothing a drop names that a pin has no
-/// preview for is anything at all.** The two answers a support gate has to give are the two a read of
-/// the file would have to give, without a read: a `.png` is a kind the image list claims, a `.exe` is
-/// a file no list claims, and a folder is an entry that is not a file — and a folder of anything, even
-/// of a thousand pictures, is still refused, because the listing is the answer to a drop of one and it
-/// is not the pin's window.
+/// INVARIANT: `pin_drop::the_pin_can_show` decides by name and `is_file()` stat only, never by
+/// content (it runs on the UI thread): a `.png` is claimed by a list, a `.exe` by none, a folder is
+/// not a file and is refused (its listing is not the pin's window), and a missing path is refused.
+/// XREF: `src/ui/preview_window/pin_drop.rs::{the_pin_can_show, take_drop}`.
 #[test]
 fn a_drop_is_supported_by_its_name_and_refused_for_a_folder_or_a_kind_nothing_shows() {
     let folder = a_folder_of_drops("support");
@@ -107,11 +102,11 @@ fn a_drop_is_supported_by_its_name_and_refused_for_a_folder_or_a_kind_nothing_sh
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A drop of several files is one file: the first the hand dragged, and only the first.** The list
-/// reaches the loop as a single path and nothing carries the rest of it, so what the pick slot holds
-/// after the message is one file — and the tick that takes it has one pick, not a queue. It is proved
-/// here by putting the first of a multi-file drop where the window procedure leaves it and reading the
-/// loop's own take, which is the whole of the road between the two.
+/// CONTRACT: a multi-file drop yields one pick, entry 0, carried as a single `PathBuf` through
+/// `pin_drop::PIN_DROP` (`DroppedOn` has no list field), so the loop takes one pick, not a queue.
+/// Proved here by seeding `PIN_DROP` and running the loop's take (`pin_walk::take_pin_pick`); the
+/// list-to-slot half (entry 0 only) is proved in
+/// `a_drop_is_read_off_the_list_the_message_carried_and_the_list_is_given_back`.
 #[test]
 fn a_drop_of_several_files_leaves_one_pick_and_the_first_of_them() {
     let _room = the_room_to_itself();
@@ -178,20 +173,18 @@ fn a_drop_of_several_files_leaves_one_pick_and_the_first_of_them() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A drop is read off the list the message carried, and the list is given back.** The road a real
-/// drag takes is a `WM_DROPFILES` with an `HDROP` in it, so the name is read out of a list made the
-/// way the Shell's is — the structure at the head of the block, the names after it, the null between
-/// them — rather than out of a path handed straight to the reader. And the list is given back with
-/// `DragFinish` on every road the reader takes, refusal and acceptance alike: a list the window holds
-/// after answering is one the Shell never gets back.
+/// CONTRACT: `pin_drop::take_drop` reads the file name from the `HDROP` list (`DragQueryFileW`,
+/// entry 0 via `read_dropped_file`) and calls `DragFinish` on every road (accepted, refused,
+/// empty); a list the window still holds after answering is one the Shell never gets back.
+/// XREF: `src/ui/preview_window/pin_drop.rs::{take_drop, read_dropped_file, the_pin_can_show}`.
 #[test]
 fn a_drop_is_read_off_the_list_the_message_carried_and_the_list_is_given_back() {
     let folder = a_folder_of_drops("reading");
     let picture = folder.join("a.png");
     let program = folder.join("run.exe");
 
-    // Safety: both lists are the caller's, and each is given back by the `DragFinish` inside
-    // `take_drop` — which is the whole of what this test is asking about.
+    // SAFETY: each `HDROP` is made by `a_file_list` on this thread and consumed exactly once by
+    // `take_drop` (which calls `DragFinish`).
     let accepted = unsafe { pin_drop::take_drop(a_file_list(&[picture.as_path()])) };
     assert_eq!(
         accepted.as_deref(),
@@ -205,9 +198,7 @@ fn a_drop_is_read_off_the_list_the_message_carried_and_the_list_is_given_back() 
         "and a file no kind previews is read and refused, rather than left to be refused unread"
     );
 
-    // And a list of several files is the first of them and nothing else: what the hand dragged first
-    // is what the pin is asked for, and the entries after it are read by nobody (see
-    // `read_dropped_file`).
+    // Several entries: only entry 0 is queried (`read_dropped_file`); later entries are never read.
     let several = unsafe {
         pin_drop::take_drop(a_file_list(&[
             picture.as_path(),
@@ -223,10 +214,13 @@ fn a_drop_is_read_off_the_list_the_message_carried_and_the_list_is_given_back() 
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A file dropped on a bubble brings the pin back up on it.** The bubble is a window with no media
-/// band to put a file in, so a drop it takes is a pin the user is asking for — and it is answered by the
-/// ordinary restore an update names, which is the same road the key takes, rather than by leaving the
-/// window down and the file nowhere (see `pin_drop::DroppedOn::put_away` and `restore_pin`).
+/// CONTRACT: a bubble drop carries `DroppedOn { put_away: true }`; the loop calls
+/// `restore_pin(&Win32PinWindow, PinRestore::Update)` (the update road, no focus steal; not the
+/// key's `PinRestore::Key` or the stand-in press's `PinRestore::Pressed`) before installing the
+/// file by the ordinary pick road.
+/// XREF: `src/ui/preview_window/pin_drop.rs::DroppedOn::put_away`,
+/// `src/ui/preview_window/pin_bubble.rs::{restore_pin, PinRestore}`,
+/// `src/ui/preview_window/event_loop.rs::run_preview_window`.
 #[test]
 fn a_drop_on_a_bubble_brings_the_pin_back_on_the_file_it_names() {
     let _room = the_room_to_itself();
@@ -258,8 +252,8 @@ fn a_drop_on_a_bubble_brings_the_pin_back_on_the_file_it_names() {
         drop.put_away,
         "the file was dropped on the bubble, so the pin has to come back for it"
     );
-    // The restore is the loop's answer to that fact, and it is the one thing that leaves the pin up:
-    // nothing else in this test touches the collapse, so the state after it is what the restore did.
+    // The restore is the loop's answer to `put_away`; nothing else here touches the collapse, so
+    // `!pin_is_collapsed()` afterwards is what the restore did.
     restore_pin(&Win32PinWindow, PinRestore::Update);
     assert!(
         !pin_is_collapsed(),
@@ -271,12 +265,12 @@ fn a_drop_on_a_bubble_brings_the_pin_back_on_the_file_it_names() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A drop is answered with `Pin Mode → Update Preview` off, which is where a pick behind the window
-/// is not.** The row is about a file another hand chose behind the pin — the listing the user is
-/// working in — and a dropped file was handed to the window itself, so the loop's gate reads the drop
-/// as one the window is asked for whatever the row says. It is proved against the gate itself rather
-/// than against a run of the loop: the setting is turned off, a drop is taken the way the loop takes it,
-/// and the answer the gate gives a pick is the one it gives this one.
+/// CONTRACT: with `Pin Mode → Update Preview → Follow Selection` (`config.pin_update_enabled`) off,
+/// a drop is still taken: the pick-arm gate in
+/// `src/ui/preview_window/event_loop.rs::run_preview_window` is `pin_pick_dropped ||
+/// pin_update_enabled() || !user_named` (pin up), and a drop sets `pin_pick_dropped` because the
+/// file was handed to the window itself rather than picked behind it in the listing. Proved against
+/// a local copy of that gate, not a loop run.
 #[test]
 fn a_drop_is_taken_with_the_update_setting_off() {
     let _room = the_room_to_itself();
@@ -289,9 +283,9 @@ fn a_drop_is_taken_with_the_update_setting_off() {
     pin.path = showing.clone();
     stand_pin(Some(pin));
 
-    // The two rows a pick's gate reads, off for as long as this test runs and put back when the guard
-    // is dropped, so a test running beside this one is not answered with this one's setting (see
-    // `walk::WalkEveryFile`).
+    // `pin_update_enabled` forced off for this test and restored on drop through a poison-tolerant
+    // lock read, so a test running beside this one is not answered with this test's setting (same
+    // guard pattern as `src/ui/preview_window/tests/walk.rs::WalkEveryFile`).
     struct TheRowOff(bool);
     impl TheRowOff {
         fn now() -> Self {
@@ -303,8 +297,8 @@ fn a_drop_is_taken_with_the_update_setting_off() {
     }
     impl Drop for TheRowOff {
         fn drop(&mut self) {
-            // Read through a poison: a test that failed while holding the lock left it poisoned,
-            // and the row this guard put down has to come back up whether or not it did.
+            // Poison-tolerant read: a test that failed while holding the CONFIG lock leaves it
+            // poisoned, and the row this guard put down must come back up anyway.
             let mut config = CONFIG
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -321,8 +315,8 @@ fn a_drop_is_taken_with_the_update_setting_off() {
         });
     }
 
-    // What the loop does with a drop, in the order it does it: the walk is given up, the drop becomes
-    // the pick, and the drop's own fact is carried down to the gate (see `run_preview_window`).
+    // ORDER (mirrors `src/ui/preview_window/event_loop.rs::run_preview_window`): take the drop,
+    // clear `pin_walk`, set `pin_pick_dropped`, put the path in `pin_pick`.
     let mut pin_pick = None;
     let mut pin_held_pick = None;
     let mut pin_swap_requested = None;
@@ -371,12 +365,11 @@ fn a_drop_is_taken_with_the_update_setting_off() {
         user_named,
         "a drop arrives as a file the user named, which is what the row below would refuse"
     );
-    // **The gate the loop reads around this take, which is the one line this test is about.** A drop
-    // is indistinguishable here from a pick made behind the window — the file is in the same hand and
-    // named by the same hand — so the fact that it was dragged onto the window is carried down beside
-    // it, and it is that fact the gate reads rather than the row (see the tick's own `pin_pick_dropped`
-    // and `pin_drop`). With the row off and the drop flag standing, the file is taken; without the
-    // flag the same pick would be refused.
+    // GOTCHA: this closure mirrors the pick-arm gate in
+    // `src/ui/preview_window/event_loop.rs::run_preview_window` (`pin_pick_dropped ||
+    // pin_update_enabled() || !user_named`); a change to that gate must be mirrored here. With the
+    // row off, the drop flag still admits the file; without the flag the same pick (`user_named`
+    // true) is refused.
     let gate = |dropped: bool| dropped || pin_update_enabled() || !user_named;
     assert!(
         gate(true),
@@ -392,10 +385,12 @@ fn a_drop_is_taken_with_the_update_setting_off() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A drop the pin cannot show changes nothing: no pick, no walk, and the file on the window exactly
-/// the file it was showing.** A refusal is nobody's step, so unlike a walk's step over a file there is
-/// no file to step on to and nothing to put in its place — the window answers a folder or a program by
-/// not answering, which is what makes a drop safe to make over a picture the user is working in.
+/// CONTRACT: an unshowable drop (`the_pin_can_show` false) writes nothing: no `DroppedOn` in
+/// `PIN_DROP`, no pick, no walk change, and the pin keeps its file. Refusal happens at arrival in
+/// `take_drop`, not at pick time, because a pick refusal steps the walk over the file
+/// (`pin_step_off`) and a drop is not a walk step.
+/// XREF: `src/ui/preview_window/pin_drop.rs::take_drop`,
+/// `src/ui/preview_window/pin_walk.rs::take_pin_pick`.
 #[test]
 fn a_refused_drop_leaves_the_pick_the_walk_and_the_pins_file_alone() {
     let _room = the_room_to_itself();
@@ -419,9 +414,9 @@ fn a_refused_drop_leaves_the_pick_the_walk_and_the_pins_file_alone() {
     };
     stand_pin_walk(Some(held.clone()));
 
-    // Every refusal the gate gives is what the window procedure does with it: nothing is written
-    // down, so the loop finds nothing where the window left nothing. Asked of the gate rather than of
-    // the message, since the list is an `HDROP` the Shell owns and no test can make one cheaply.
+    // Refusal is decided in `take_drop` before anything reaches `PIN_DROP`, so asking the filter
+    // predicate directly proves the arrival refusal; `take_drop`'s refused road is covered in
+    // `a_drop_is_read_off_the_list_the_message_carried_and_the_list_is_given_back`.
     for refused in [folder.join("run.exe"), folder.join("a folder")] {
         assert!(
             !pin_drop::the_pin_can_show(&refused),
@@ -437,9 +432,8 @@ fn a_refused_drop_leaves_the_pick_the_walk_and_the_pins_file_alone() {
     let mut pin_held_pick = None;
     let mut pin_swap_requested = None;
     let mut walk = take_pin_walk();
-    // Asked with a wait in hand so that the pin's own walk is not a source of a pick: what is being
-    // proved is that nothing of the drop was written down, and the walk it was standing on is the
-    // pin's own rather than the drop's.
+    // `awaiting = true` suppresses the parked walk as a pick source (`take_pin_pick`): with the pick
+    // slots empty and the walk not consulted, only a drop-written pick could answer.
     assert!(
         take_pin_pick(
             &mut pin_pick,

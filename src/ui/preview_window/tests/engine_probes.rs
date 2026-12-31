@@ -1,15 +1,18 @@
 use super::*;
 
-/// The whole path a hover takes for a document that is already on disk: measure
-/// it, place it, load it. Ignored, and driven by `RHP_OFFICE_PROBE` —
-/// `$env:RHP_OFFICE_PROBE = "C:\docs\one.xlsx"; cargo test -- --ignored --nocapture office_hover_probe`
-/// — for a document whose preview does not appear.
+/// Manual probe for the hover path of a document already on disk: measure (`media_dimensions`),
+/// place (`compute_mouse_layout`) and load (`load_media`), printing engine choice, scale, measure,
+/// layout and load result. Ignored; reads `;`-separated paths from `RHP_OFFICE_PROBE`, e.g.
+/// `$env:RHP_OFFICE_PROBE = "<project-root>\docs\one.xlsx"; cargo test -- --ignored --nocapture office_hover_probe`.
 #[test]
 #[ignore = "reads the files named in RHP_OFFICE_PROBE"]
 fn office_hover_probe() {
     let _room = the_room_to_itself();
 
-    // The drawing half of the app runs in a multithreaded apartment.
+    // ORDER: preview loader threads enter an MTA before their first WinRT call
+    // (`src/ui/preview_window/load_dispatch.rs::spawn_load_worker`,
+    // `src/ui/preview_window/event_loop.rs::run_preview_window`); this test thread must do the same
+    // before `Windows.Data.Pdf` reads a page (`src/readers/pdf_preview.rs::initialize_apartment`).
     pdf_preview::initialize_apartment();
 
     let Ok(list) = std::env::var("RHP_OFFICE_PROBE") else {
@@ -17,7 +20,7 @@ fn office_hover_probe() {
         return;
     };
 
-    // A display with a cursor on it, which is what a hover arrives with.
+    // 1920x1080 at 96 DPI with a cursor inside: the display and pointer a hover arrives with.
     let bounds = ScreenBounds {
         left: 0,
         top: 0,
@@ -35,10 +38,11 @@ fn office_hover_probe() {
         let path = PathBuf::from(path);
         println!("\n--- {} ---", path.display());
 
-        // Which engine draws a page for this document, which is the question a preview
-        // that arrives smaller than it should turn on: a page the render engine beside
-        // Office drew is a page of the document's own size, and a hover laid out as the
-        // wait for one places it at the spinner's box (see `libre_formats`).
+        // Routing: `office_render_is_due` (800 = render-room width a held page is checked against),
+        // `office_formats::page_engine` (chosen engine), `libre_formats::engine_page_kind`
+        // (render-engine page kind) and `office_formats::app_installed` (owning Office app
+        // registered). A render-engine page is measured at the document's own size once drawn; a
+        // hover laid out as a wait for one uses `office_preview::WAITING_BOX` (36 px spinner box).
         println!(
             "engines: office tier = {}, chosen engine = {:?}, render engine = {:?}, \
                  application installed = {}",
@@ -101,8 +105,8 @@ fn office_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // A probe's own load, with no reader's size to carry (see `load_media`), and
-            // one that begins the file at its first frame.
+            // Probe load: `None` text scale (configuration's Text Size, no reader override),
+            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,
@@ -123,14 +127,14 @@ fn office_hover_probe() {
     }
 }
 
-/// The whole path a hover takes for a document an installed render engine draws, which
-/// is the one path with a wait in the middle of it: measured as the wait for a page, the
-/// page asked for, the wait watched, and then — when the engine has drawn it — measured
-/// and loaded from the page. It also answers the order of the lists, which is what
-/// decides whether the engine is asked about a file at all. Ignored, and driven by
-/// `RHP_LIBRE_PROBE` —
-/// `$env:RHP_LIBRE_PROBE = "C:\art\logo.cdr"; cargo test -- --ignored --nocapture libre_hover_probe`
-/// — for a document whose preview does not appear.
+/// Manual probe for the hover path of a document an installed external render engine draws: the
+/// render-engine path with a wait in the middle - measure as the wait for a page, request it
+/// (`request_libre_render`), watch for it (250 ms poll, 90 s cap), then measure and load from the
+/// page. Prints each list's name claim (`src/ui/preview_window/engine_render.rs::named_as`),
+/// `libre_render_is_due`, `src/engines/libreoffice_render.rs::available` and the request's answer.
+/// Ignored; reads `;`-separated paths
+/// from `RHP_LIBRE_PROBE`, e.g.
+/// `$env:RHP_LIBRE_PROBE = "<project-root>\art\logo.cdr"; cargo test -- --ignored --nocapture libre_hover_probe`.
 #[test]
 #[ignore = "reads the files named in RHP_LIBRE_PROBE and starts the installed LibreOffice"]
 fn libre_hover_probe() {
@@ -143,10 +147,11 @@ fn libre_hover_probe() {
         return;
     };
 
-    // A name the app would not hand the engine can be forced into this run's list,
-    // which is how the give-up itself is watched: the files that show it are the ones
-    // the engine cannot draw at all, and no name it answers for does that. This is the
-    // list as it is held in memory, so the file on disk is not touched.
+    // `RHP_LIBRE_PROBE_FORCE`: comma-separated extensions forced into `CONFIG.libre_extensions`
+    // in memory only (config file not written), normalized like `[libre] extensions` (lowercase,
+    // leading dot trimmed). Lets a name the app would not hand the engine reach
+    // `libre_render_is_due` so the give-up (`libreoffice_render::refused`) can be watched on files
+    // no engine filter draws.
     if let Ok(forced) = std::env::var("RHP_LIBRE_PROBE_FORCE") {
         if let Ok(mut config) = crate::CONFIG.lock() {
             for name in forced
@@ -204,15 +209,16 @@ fn libre_hover_probe() {
             office_preview::WAITING_BOX
         );
 
-        // The hover the page is asked for, which is what the loop does the moment a
-        // document like this is missed. A file this kind does not hold — one another
-        // list reads, or one the engine has already turned down — has nothing to ask
-        // for and nothing to wait on.
+        // Ask the engine for this hover's page as the loop would; `0` = probe generation tag.
+        // `None` unless `libre_render_is_due`: no external engine owns the file (another list
+        // claims it, the Office automation tier owns it, or none is installed), kind disabled,
+        // page already drawn, or refused.
         let Some(_waiting) = request_libre_render(&path, 0) else {
             println!("request: nothing — the engine is not asked about this file");
             continue;
         };
 
+        // ORDER: poll every 250 ms until a page lands, the engine refuses, or the 90 s cap.
         let started = Instant::now();
         let mut page = None;
         while page.is_none()
@@ -235,8 +241,7 @@ fn libre_hover_probe() {
             continue;
         }
 
-        // The replay, which is what the loop does when the page lands: the hover is
-        // measured again — this time from the page — placed, and loaded.
+        // Replay, as the loop does when the page lands: measure again from the page, place, load.
         let Some(dimensions) = media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT) else {
             println!("measure after the page: nothing — the hover shows no preview");
             continue;
@@ -270,8 +275,8 @@ fn libre_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // A probe's own load, with no reader's size to carry (see `load_media`), and
-            // one that begins the file at its first frame.
+            // Probe load: `None` text scale (configuration's Text Size, no reader override),
+            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,
@@ -292,20 +297,21 @@ fn libre_hover_probe() {
     }
 }
 
-/// The whole path a hover takes for an archive an installed PeaZip lists, which is the
-/// third path with a wait in the middle of it: measured as the wait for a listing, the
-/// listing asked for, the wait watched, and then — when the engine has answered —
-/// measured and loaded from the listing itself. Ignored, and driven by `RHP_PEAZIP_PROBE` —
-/// `$env:RHP_PEAZIP_PROBE = "C:\downloads\backup.cab"; cargo test -- --ignored --nocapture peazip_hover_probe`
-/// — for an archive whose preview does not appear.
+/// Manual probe for the hover path of an archive an installed PeaZip lists: an engine path with a
+/// wait in the middle - measure as the wait for a listing, request it (`request_peazip_render`),
+/// poll `crate::readers::archive_listing::listing_for` for the engine-stored listing (250 ms,
+/// 90 s cap), then measure and load from it. Ignored; reads `;`-separated paths from
+/// `RHP_PEAZIP_PROBE`, e.g.
+/// `$env:RHP_PEAZIP_PROBE = "<project-root>\downloads\backup.cab"; cargo test -- --ignored --nocapture peazip_hover_probe`.
 ///
-/// It also answers the routing, which is what such a preview is usually about: the name the
-/// configured list carries, what the file's bytes and its name together make of it, whether
-/// the engine is installed to list it, and whether this hover is the wait for one at all.
-/// That last question is asked here of the loader's own predicate rather than of the list,
-/// because the list is only half of it: a file the engine will be asked about is still a
-/// file with no preview if the load that missed it is not read as a wait (see
-/// `awaiting_render` in the loader worker).
+/// Prints routing: `crate::formats::lists::PEAZIP.claims` (name list),
+/// `peazip_formats::is_engine_archive` (bytes first, then name), `peazip_render::available`
+/// (SevenZip console archiver only, NOT the per-path `available_for` that `peazip_render_is_due`
+/// gates on), `refused`/`listed` state and `peazip_render_is_due`. That last predicate is the
+/// loader's too: `spawn_load_worker` sets `LoadResult::awaiting_render` from it, and a missed load
+/// with `awaiting_render == false` drops the hover instead of waiting.
+/// XREF: `src/ui/preview_window/engine_render.rs::peazip_render_is_due`,
+/// `src/ui/preview_window/load_dispatch.rs::spawn_load_worker`.
 #[test]
 #[ignore = "reads the files named in RHP_PEAZIP_PROBE and starts the installed PeaZip"]
 fn peazip_hover_probe() {
@@ -358,15 +364,15 @@ fn peazip_hover_probe() {
             office_preview::WAITING_BOX
         );
 
-        // The hover the listing is asked for, which is what the loop does the moment an
-        // archive like this is missed. A file this kind does not hold — one another list
-        // reads, one whose bytes are another kind, or one the engine has already turned
-        // down — has nothing to ask for and nothing to wait on.
+        // Ask the engine for this hover's listing as the loop would; `0` = probe generation tag.
+        // `None` unless `peazip_render_is_due`: `is_engine_archive`, Peazip enabled, per-path
+        // `available_for`, not refused, not already listed.
         let Some(_waiting) = request_peazip_render(&path, 0) else {
             println!("request: nothing — the engine is not asked about this file");
             continue;
         };
 
+        // ORDER: poll every 250 ms until a listing lands, the engine refuses, or the 90 s cap.
         let started = Instant::now();
         let mut listing = None;
         while listing.is_none()
@@ -400,8 +406,8 @@ fn peazip_hover_probe() {
             }
         }
 
-        // The replay, which is what the loop does when the listing lands: the hover is
-        // measured again — this time from the listing — placed, and loaded.
+        // Replay, as the loop does when the listing lands: measure again from the listing, place,
+        // load.
         let Some(dimensions) = media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT) else {
             println!("measure after the listing: nothing — the hover shows no preview");
             continue;
@@ -444,8 +450,8 @@ fn peazip_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // A probe's own load, with no reader's size to carry (see `load_media`), and
-            // one that begins the file at its first frame.
+            // Probe load: `None` text scale (configuration's Text Size, no reader override),
+            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,
@@ -466,16 +472,12 @@ fn peazip_hover_probe() {
     }
 }
 
-/// The whole path a hover takes for a comic, which is the book kind's fastest path: what the
-/// file's name and its bytes together make of it, which plate the reader chooses out of the
-/// container, the size it is placed at, and the frame it is drawn into. Ignored, and driven by
-/// `RHP_COMIC_PROBE` —
-/// `$env:RHP_COMIC_PROBE = "F:\manga\vol1.cbz;F:\manga\vol2.cbr"; cargo test -- --ignored --nocapture comic_hover_probe`
-/// — for a comic whose preview does not appear, and for working through a folder of them one at
-/// a time.
-///
-/// Nothing here waits on anything: a comic is read rather than converted, so the whole of what a
-/// hover does is a listing and one plate — and the timings printed are what says so.
+/// Manual probe for the hover path of a comic container (the `Ebook` kind's non-engine half):
+/// prints the `[ebook]` routing block, the first plate `comic_preview::first_page_name` picks,
+/// its header size (`comic_preview::dimensions`), scale, layout and load timings. No engine wait:
+/// the container is read in-process (listing plus one plate). Ignored; reads `;`-separated paths
+/// from `RHP_COMIC_PROBE`, e.g.
+/// `$env:RHP_COMIC_PROBE = "<project-root>\manga\vol1.cbz;<project-root>\manga\vol2.cbr"; cargo test -- --ignored --nocapture comic_hover_probe`.
 #[test]
 #[ignore = "reads the files named in RHP_COMIC_PROBE"]
 fn comic_hover_probe() {
@@ -503,6 +505,10 @@ fn comic_hover_probe() {
     {
         println!("\n--- {} ---", path.display());
 
+        // GOTCHA: both tuple fields call `EBOOK.claims(&path, &config)`
+        // (`src/formats/lists/list_store.rs::EBOOK`), so `claimed == page_name`, `comic name`
+        // (`claimed && !page_name`) always prints false, and the probe never separates a PDF page
+        // spelling (`src/formats/ebook_formats.rs::page_spelling`) from a comic.
         let (claimed, page_name) = crate::CONFIG
             .lock()
             .map(|config| {
@@ -578,8 +584,8 @@ fn comic_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // A probe's own load, with no reader's size to carry (see `load_media`), and
-            // one that begins the file at its first frame.
+            // Probe load: `None` text scale (configuration's Text Size, no reader override),
+            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,
@@ -600,21 +606,20 @@ fn comic_hover_probe() {
     }
 }
 
-/// The whole path a hover takes for a book an installed Calibre converts, which is the
-/// render engine's path with a slower engine behind it: measured as the wait for a page, the
-/// conversion asked for, the page watched for, and then — when the engine has answered —
-/// measured and loaded from the page itself. Ignored, and driven by `RHP_CALIBRE_PROBE` —
-/// `$env:RHP_CALIBRE_PROBE = "C:\books\book.mobi;C:\books\book.epub"; cargo test -- --ignored --nocapture calibre_hover_probe`
-/// — for a book whose preview does not appear, and for working through a list of the formats
-/// this engine is asked about one at a time.
+/// Manual probe for the hover path of a book an installed Calibre converts: the render-engine path
+/// with a slower engine behind it - measure as the wait for a page, request conversion
+/// (`request_calibre_render`), poll `calibre_render::rendered_page` (250 ms, 300 s cap), then
+/// measure and load from the resulting page (`pdf_preview::{page_dimensions, book_page}`).
+/// Ignored; reads `;`-separated paths from `RHP_CALIBRE_PROBE`, e.g.
+/// `$env:RHP_CALIBRE_PROBE = "<project-root>\books\book.mobi;<project-root>\books\book.epub"; cargo test -- --ignored --nocapture calibre_hover_probe`.
 ///
-/// It also answers the routing, which is what such a preview is usually about: the name the
-/// configured list carries, what the file's bytes and its name together make of it, whether
-/// the engine is installed to convert it, and whether this hover is the wait for one at all.
-/// That last question is asked here of the loader's own predicate rather than of the list,
-/// because the list is only half of it: a file the engine will be asked about is still a file
-/// with no preview if the load that missed it is not read as a wait (see `awaiting_render` in
-/// the loader worker).
+/// Prints routing: `crate::formats::lists::CALIBRE.claims` (name list),
+/// `calibre_formats::is_engine_ebook` (bytes first, then name), `calibre_render::available`,
+/// `refused`/`rendered_page` state and `calibre_render_is_due` (the loader's own predicate:
+/// `spawn_load_worker` sets `LoadResult::awaiting_render` from it, and a missed load not flagged
+/// awaiting drops the hover).
+/// XREF: `src/ui/preview_window/engine_render.rs::calibre_render_is_due`,
+/// `src/ui/preview_window/load_dispatch.rs::spawn_load_worker`.
 #[test]
 #[ignore = "reads the files named in RHP_CALIBRE_PROBE and starts the installed Calibre"]
 fn calibre_hover_probe() {
@@ -634,10 +639,12 @@ fn calibre_hover_probe() {
     let dpi = 96;
     let (cursor_x, cursor_y) = (900, 500);
 
-    // The threads a preview really runs on are in an apartment before they ask for a page
-    // (see `spawn_load_worker` and `run_preview_window`), and a probe asks for one from a test
-    // thread that is not: a page's size is read through `Windows.Data.Pdf`, so the probe has to
-    // put itself in one first, exactly as the two threads do.
+    // ORDER: preview threads enter an MTA before any WinRT/WIC call
+    // (`src/ui/preview_window/load_dispatch.rs::spawn_load_worker`,
+    // `src/ui/preview_window/pin_install.rs::pin_media_load`,
+    // `src/ui/preview_window/event_loop.rs::run_preview_window`); this test thread must do the same
+    // before `Windows.Data.Pdf` or WIC reads a page (`pdf_preview::initialize_apartment`,
+    // `wic_image::initialize_apartment`).
     pdf_preview::initialize_apartment();
     wic_image::initialize_apartment();
 
@@ -674,15 +681,15 @@ fn calibre_hover_probe() {
             office_preview::WAITING_BOX
         );
 
-        // The hover the page is asked for, which is what the loop does the moment a book like
-        // this is missed. A file this kind does not hold — one another list reads, one whose
-        // bytes are another kind, or one the engine has already turned down — has nothing to
-        // ask for and nothing to wait on.
+        // Ask Calibre for this hover's page as the loop would; `0` = probe generation tag. `None`
+        // unless `calibre_render_is_due`: `is_engine_ebook`, Calibre enabled, engine installed, not
+        // refused, no page yet.
         let Some(_waiting) = request_calibre_render(&path, 0) else {
             println!("request: nothing — the engine is not asked about this file");
             continue;
         };
 
+        // ORDER: poll every 250 ms until a page lands, the engine refuses, or the 300 s cap.
         let started = Instant::now();
         let mut page = None;
         while page.is_none()
@@ -709,8 +716,7 @@ fn calibre_hover_probe() {
             );
         }
 
-        // The replay, which is what the loop does when the page lands: the hover is measured
-        // again — this time from the page — placed, and loaded.
+        // Replay, as the loop does when the page lands: measure again from the page, place, load.
         let Some(dimensions) = media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT) else {
             println!("measure after the page: nothing — the hover shows no preview");
             continue;
@@ -753,8 +759,8 @@ fn calibre_hover_probe() {
             scale,
             dpi,
             TEST_SCREEN_HEIGHT,
-            // A probe's own load, with no reader's size to carry (see `load_media`), and
-            // one that begins the file at its first frame.
+            // Probe load: `None` text scale (configuration's Text Size, no reader override),
+            // `resume_at = 0` (first frame), `remember = true` (cache as a hover does; see `load_media`).
             None,
             Arc::clone(&cancel),
             0,
@@ -775,6 +781,12 @@ fn calibre_hover_probe() {
     }
 }
 
+/// Manual sliding-window probe for the streaming animation queue: writes a 40-frame 1024x1024 GIF
+/// (~160 MB decoded, above `ANIMATION_RETAINED_BYTES` = 128 MB) to the temp dir, loads it through
+/// `load_animated_gif` at 1920x1080, advances it for 12 s and logs held/loaded/released frames,
+/// advances and wraps each second. Ignored: writes and decodes a large GIF.
+/// XREF: `src/ui/preview_window/animated.rs::load_animated_gif`,
+/// `src/ui/preview_window/media_types.rs::ANIMATION_RETAINED_BYTES`.
 #[test]
 #[ignore = "builds an animation larger than the retained window of its own"]
 fn sliding_window_probe() {

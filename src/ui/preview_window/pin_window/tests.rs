@@ -8,7 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-/// Every reason there is, which is what a road out of a pin is asked for.
+/// Every `Reason` variant; each teardown road is asserted for all of them, not a sample.
 const EVERY_REASON: [Reason; 5] = [
     Reason::Closed,
     Reason::Asked,
@@ -17,22 +17,22 @@ const EVERY_REASON: [Reason; 5] = [
     Reason::Hung,
 ];
 
-/// The pin's own value, with nothing asked of it and nothing answered about it.
+/// Fresh `PinnedPreview::for_test()`: `picture.png`, 100x100 at 96 dpi, `PinFrame::Shaped`, `PinChrome::always`, not collapsed.
 fn a_pin() -> PinnedPreview {
     PinnedPreview::for_test()
 }
 
-/// A pin, up, with the keyboard taken from `behind` and one command waiting.
+/// Install `a_pin()`, claim the keyboard from `behind` (`take_keyboard(behind, true)`), queue `PinCommand::Next`.
 fn a_pin_holding_the_keyboard(behind: isize) {
     install(a_pin());
     take_keyboard(behind, true);
     ask_pin(PinCommand::Next);
 }
 
-/// A window of this process's own: the smallest one a run may open for itself, and a window of
-/// "ours" by the only fact that makes one so — its process.
+/// A live hidden `STATIC` `WS_POPUP` window owned by this process (10x10 at 0,0).
+/// "Ours" (`a_window_of_ours`) = this process, current player, or any recorded player process (`src/ui/preview_window/pin_lifecycle.rs::a_window_of_ours`).
 fn a_window_of_this_processs_own() -> HWND {
-    // Safety: a window of this test's own, of a class Windows already has, standing nowhere.
+    // SAFETY: creates a hidden popup of Windows' `STATIC` class on this thread; the HWND is destroyed by the test that made it.
     unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -52,11 +52,9 @@ fn a_window_of_this_processs_own() -> HWND {
     }
 }
 
-/// The keyboard the pin is holding, and where it came from, or nothing while it holds none.
+/// The pin's keyboard claim (`PinUp::keyboard`), or `None` when no pin is `Up` or the slot is empty.
 ///
-/// Asked of the claim itself rather than of the pin, because a pin that is over holds none
-/// and a reader that could only see a pin could not tell "ended, and gave it back" from
-/// "ended, and kept it" — which is the whole of what these tests are asking.
+/// Reads the claim slot itself via `PinState::keyboard_mut` (not `pin_claims_the_keyboard`'s bool), so tests get `behind` and can tell "pin up, no claim" from "no pin up".
 fn keyboard() -> Option<PinKeyboard> {
     match pin_state()?.keyboard_mut() {
         Some(keyboard) => *keyboard,
@@ -64,27 +62,17 @@ fn keyboard() -> Option<PinKeyboard> {
     }
 }
 
-/// Why the last pin ended, where one has.
+/// `PinState::Ending(reason)` from the last end, or `None` while `Up`/`Down`.
 fn why() -> Option<Reason> {
     pin_state()?.reason()
 }
 
-/// The pointer goes before the state and only where this thread holds it.
+/// `end_pin` releases capture before moving `PinState`, and only on `PinExit::Loop`.
 ///
-/// The order is load-bearing rather than incidental. `ReleaseCapture` delivers
-/// `WM_CAPTURECHANGED` back into the window procedure this same thread is running, and
-/// that procedure ends a drag by looking the pin up: a release taken after the state has
-/// gone finds nothing to end, and a window whose caption then answers nothing at all.
+/// ORDER: `ReleaseCapture` (loop road, `hwnd != 0`) precedes `PIN_STATE.end`; `WM_CAPTURECHANGED` re-enters this thread's window proc -> `src/ui/preview_window/pin_drag.rs::pin_capture_lost`, which locks `PIN_STATE` and settles the pin's drag/press/fps holds. A release after the state moved finds no `PinState::Up` to settle.
+/// GOTCHA: capture is per-thread; the watchdog thread holds none, so it must not call `ReleaseCapture` (it would no-op or release another window's capture on that thread) — `PinExit::Watchdog` posts `WM_PIN_RELEASE_POINTER` instead (`PinWindow::post`, posted never sent; `src/ui/preview_window/window_proc.rs` calls `release_pin_capture` when the loop reads it).
 ///
-/// And only the loop's own tick may do it at all. A capture belongs to the thread that
-/// took it, so a watchdog asking for one releases nothing — or, if some other window on
-/// that thread is holding one, releases that window's press and hands it to a pin the
-/// hand is not aimed at. That is why the watchdog's road asks by message instead.
-///
-/// The style in each list is the window being made unfocusable again on a pin that was holding
-/// no keyboard at all (see `make_the_window_unfocusable_again`); it is on the list because it
-/// is owed on every one of these roads, and on the loop's it comes after the release for the
-/// same reason the state does — the release is a message back into this thread.
+/// Claim-less call lists: loop = `ReleaseCapture`, `SetFocusable { false }` (`make_the_window_unfocusable_again`), `HidePinBubble`, `DestroyPinBubble`; watchdog = `SetFocusable { false }`, `Post(WM_PIN_RELEASE_POINTER)`. The style restore follows the release on the loop road for the same re-entrancy reason as the state move.
 #[test]
 fn the_pointer_goes_before_the_state_and_only_where_this_thread_holds_it() {
     let _room = the_room_to_itself();
@@ -122,13 +110,11 @@ fn the_pointer_goes_before_the_state_and_only_where_this_thread_holds_it() {
     );
 }
 
-/// The whole of what each road owes the window, for a pin holding all of it.
+/// Full ordered window calls each exit road owes a pin that holds the keyboard and has a window.
 ///
-/// One test for the whole list rather than a sample, because the defect this seam exists
-/// for is a list that had become two: the watchdog's hand-written copy of the window work
-/// had four of the six items below missing or wrong, and every one of them was invisible
-/// until a pin was killed for being hung. A test that asserts the first item and moves on
-/// would have passed against the copy.
+/// Asserts the whole list, not a sample: the two roads used to be separate hand-written copies that drifted (`src/ui/preview_window/pin_window.rs::end_pin` is now the one list).
+/// Loop (`Reason::Closed`): `ReleaseCapture`, `SetFocus`, `SetFocusable { false }`, `SetForeground`, `HidePinBubble`, `DestroyPinBubble` (`hand_keyboard_back`, then loop-thread bubble teardown).
+/// Watchdog (`Reason::Hung`): `SetFocus`, `SetFocusable { false }`, `SetForeground`, `Post(WM_PIN_RELEASE_POINTER)` — keyboard handed back first, pointer requested by post (the drag is already gone), bubble left to the watchdog's spawned thread (`PinHide::OnItsOwnThread`).
 #[test]
 fn the_whole_of_what_each_road_owes_the_window() {
     let _room = the_room_to_itself();
@@ -167,20 +153,13 @@ fn the_whole_of_what_each_road_owes_the_window() {
     );
 }
 
-/// A road out of a pin with no window behind it asks it for nothing of that window.
+/// `hwnd == 0` (`PinWindow::hwnd` sentinel for no window): `end_pin` asks the window for nothing handle-bound.
 ///
-/// Zero is a handle this app has not been given yet, which is what the window procedure
-/// sees before the window exists and what the watchdog sees if the app is on its way down.
-/// A teardown that assumed a window would post a message to handle zero and try to release
-/// a capture of zero, both of which are calls on a handle that may since be somebody else's.
+/// Guarded on `hwnd != 0`: `release_capture` (loop road) and `post` (watchdog road); `hand_keyboard_back` and `make_the_window_unfocusable_again` return early on `hwnd == 0` (no `SetFocus`/`SetFocusable`/`SetForeground`). Without the guards, `post` targets `HWND(0)` (fails) and `release_capture(0)` reaches `ReleaseCapture` whenever `GetCapture()` is null (`src/ui/preview_window/pin_geometry.rs::release_pin_capture` tests `GetCapture() == hwnd`).
 ///
-/// The hide is asked for either way, because the bubble is a window of this app's own read
-/// from its own slot rather than from the handle the road was given: a take-down that
-/// skipped it where the pin's own window had already gone would leave a bubble standing that
-/// nothing would ever take away.
+/// The bubble is not gated on `hwnd`: the loop road calls `hide_pin_bubble`/`destroy_pin_bubble` anyway, and the watchdog reads the bubble handle from `crate::app::seam::PIN_BUBBLE_HWND` (captured slot, spawned hide). A bubble left up with no pin state would never be taken away.
 ///
-/// The state settles regardless, which is the half that does not need a window at all: a pin
-/// is over whether or not there was anything to take down.
+/// State settles regardless (`PinState::end` -> `Ending(reason)`, `publish_pin_up(false)`); test asserts `!pin_is_up()` for every `Reason`.
 #[test]
 fn a_road_with_no_window_asks_it_for_nothing() {
     let _room = the_room_to_itself();
@@ -207,13 +186,9 @@ fn a_road_with_no_window_asks_it_for_nothing() {
     }
 }
 
-/// The pin's own lock is not held across a window call.
+/// INVARIANT: `PIN_STATE` is never held across a window call in `end_pin`.
 ///
-/// The window calls a teardown makes deliver messages back into this same thread's
-/// window procedure, which asks for the pin's lock on every one of them. A guard held
-/// across them is a thread waiting on a lock it owns — so the claim is taken out under
-/// the lock and the keyboard is handed back outside it, and the order is observable: by
-/// the time the focus is given up, the pin is already gone.
+/// `ReleaseCapture` re-enters the window proc with `WM_CAPTURECHANGED` -> `pin_capture_lost`; `SetFocus`/`SetForegroundWindow` re-enter with `WM_ACTIVATE` -> `pin_release_focus` -> `release_keyboard`; both lock the non-reentrant `PIN_STATE` (`src/ui/preview_window/pin_window.rs::PIN_STATE`). `PinState::end` takes `PinUp` out under the lock; `hand_keyboard_back` runs after the guard drops. `LookingWindow` records `pin_state().is_up()` per re-entrant call: `[true, false, false, false]` = capture released while `Up`, then `SetFocus`, `SetFocusable { false }`, `SetForeground` with state `Ending` and the lock free.
 #[test]
 fn the_pin_s_own_lock_is_not_held_across_a_window_call() {
     let _room = the_room_to_itself();
@@ -232,11 +207,10 @@ fn the_pin_s_own_lock_is_not_held_across_a_window_call() {
     );
 }
 
-/// A recorder that looks the pin up on every call it is asked for, standing in for the
-/// window procedure every one of these calls is delivered back into.
+/// `PinWindow` adapter over `RecordedPinWindow` that records `pin_state().is_up()` on the four re-entrant calls (`release_capture`, `set_focusable`, `set_focus`, `set_foreground`), standing in for the window proc they re-enter.
 struct LookingWindow {
     inner: RecordedPinWindow,
-    /// Whether a pin was up at each call, in the order the calls were made.
+    /// `pin_state().is_up()` at each recorded call, in call order.
     looked: Mutex<Vec<bool>>,
 }
 
@@ -248,7 +222,7 @@ impl LookingWindow {
         }
     }
 
-    /// Whether a pin was up, for each call, in the order the calls were made.
+    /// Clone of the per-call `pin_state().is_up()` samples; empty on poisoned lock.
     fn looked(&self) -> Vec<bool> {
         self.looked
             .lock()
@@ -256,7 +230,7 @@ impl LookingWindow {
             .unwrap_or_default()
     }
 
-    /// What a window procedure does on every message it is sent: look the pin up.
+    /// Push whether a pin is `Up` now (what `WM_CAPTURECHANGED`/`WM_ACTIVATE` handlers do on re-entry).
     fn looking(&self) {
         if let Ok(mut looked) = self.looked.lock() {
             looked.push(pin_state().is_some_and(|state| state.is_up()));
@@ -334,14 +308,9 @@ impl PinWindow for LookingWindow {
     }
 }
 
-/// A pin that has just come up answers that it is up, and a pin that is over answers that
-/// it is not — and the two copies of that answer never disagree.
+/// `PIN_UP_HERE` (`pin_is_up`; `src/ui/preview_window/requests.rs::pinned`) matches `pin_state().is_up()` after `install` and after `end_pin` returns.
 ///
-/// The Explorer hook asks on every tick and cannot be answered off the lock, so the phase
-/// is published as well as held, and the two are written in one order at both ends. That
-/// pairing is only checkable from here: a flag that ran ahead of the state would have
-/// previews held back over no window, and one that ran behind would have hovers answered
-/// over a window nothing would ever take down.
+/// ORDER/INVARIANT: state is written before the flag at both ends — `install` sets `PinState::Up` then calls `publish_pin_up(true)` while holding the `PIN_STATE` guard; `end_pin` moves to `PinState::Ending` then calls `publish_pin_up(false)` after the claim-dependent window work. During `end_pin` the flag stays true until that publish, so `pinned()` gates hovers across the whole teardown. Lock-free callers (`show_preview`/`hide_preview` early-return on `pinned()`) cannot take `PIN_STATE`; a flag written ahead of the state would gate previews on a phase the held state does not have. `publish_pin_up` also writes the seam copy `crate::app::seam::PIN_UP` (tray/Explorer hook).
 #[test]
 fn the_published_flag_and_the_state_never_disagree() {
     let _room = the_room_to_itself();
@@ -363,16 +332,9 @@ fn the_published_flag_and_the_state_never_disagree() {
     );
 }
 
-/// A pin taken up over another one is the same window, showing another file.
+/// Swap over a standing pin (`install` while `PinState::Up`): same window, new file; command queue carries over, keyboard claim does not.
 ///
-/// The pin it was is one window, so what belongs to the window rather than to the file — a
-/// maximized box, a level, chrome, a bound — is carried over by the caller before the
-/// take-up, and so is what the chrome had left for the loop: a command is a press on that
-/// window's caption, and the window is the same one.
-///
-/// What does not carry is the claim on the keyboard. It was the old file's, and the new pin
-/// has pressed nothing — so a swap taken over a pin with the caret on it stops that pin
-/// claiming it, rather than leaving a claim on a file the window is no longer showing.
+/// CONTRACT (`src/ui/preview_window/pin_window.rs::install`): old `PinUp::commands` moves by `std::mem::take` (caption presses belong to the same window); `walk` carries only when `pin_navigation::same_folder`; `keyboard: None` — the claim was the old file's and no press has asked for the new one. Window-level state (`restore`, `chrome`, `volume`, `overlay`/`hides_chrome`, `bound`, `collapsed`) is snapshot by the caller before take-up (`src/ui/preview_window/pin_install.rs::take_up_pinned_window_with_facts`).
 #[test]
 fn a_pin_taken_up_over_another_one_keeps_the_window_s_own_queue_and_drops_its_claim() {
     let _room = the_room_to_itself();
@@ -397,11 +359,9 @@ fn a_pin_taken_up_over_another_one_keeps_the_window_s_own_queue_and_drops_its_cl
     stand_pin(None);
 }
 
-/// Every command a caption's button asks for survives the trip out of the window procedure
-/// and back.
+/// `ask_pin` -> `PinUp::commands` -> `take_pin_commands` round-trips the sampled `PinCommand` variants in ask order.
 ///
-/// The codes are the whole of the crossing — the loop and the window procedure share
-/// nothing else — so a button whose code nothing reads back is a button that does nothing.
+/// Covers `Previous`, `Next`, `Minimize`, `Maximize`, `Close`, `Restore`, `TogglePlayback`; all cross `PIN_STATE` in `PinUp::commands` (`VecDeque`: `push_back` on ask, `drain(..)` on take). A variant never drained would be a press the loop never answers.
 #[test]
 fn every_command_a_caption_asks_for_comes_back_to_the_loop() {
     let _room = the_room_to_itself();
@@ -424,9 +384,9 @@ fn every_command_a_caption_asks_for_comes_back_to_the_loop() {
         );
     }
 
-    // Two asks are two commands, in the order they were made. A single slot dropped the
-    // first: a double-click on `Next` is two `WM_LBUTTONUP`s, and moving two files along is
-    // what double-clicking a `Next` is for.
+    // Two asks are two commands in ask order. WHY `VecDeque`, not a slot: a double-click on `Next`
+    // delivers two `WM_LBUTTONUP`s inside the system double-click time and a slot dropped the first
+    // (one file walked where two were asked for).
     ask_pin(PinCommand::Previous);
     ask_pin(PinCommand::Next);
     assert_eq!(
@@ -439,10 +399,9 @@ fn every_command_a_caption_asks_for_comes_back_to_the_loop() {
     stand_pin(None);
 }
 
-/// A command queue drops the oldest rather than growing without end.
+/// `PinUp::commands` is bounded to `PIN_COMMANDS_MAX` (16): `ask_pin` drops the oldest (`pop_front`) before `push_back` when full.
 ///
-/// A loop that cannot keep up with a hand drumming on a button must not be the reason a
-/// session ends. What goes is the oldest, so what survives is what was last asked for.
+/// CONTRACT: overflow drops the front so the latest asks survive; a hand drumming on a caption button cannot grow the queue without end. Test drains after `PIN_COMMANDS_MAX + 4` asks and asserts `PIN_COMMANDS_MAX` entries.
 #[test]
 fn a_command_queue_drops_the_oldest_rather_than_growing_without_end() {
     let _room = the_room_to_itself();
@@ -463,11 +422,9 @@ fn a_command_queue_drops_the_oldest_rather_than_growing_without_end() {
     stand_pin(None);
 }
 
-/// The keyboard goes back to the window it came from.
+/// A claimed keyboard with a recorded `behind` is handed back by `hand_keyboard_back`: `SetFocus(0)`, `SetFocusable { false }`, `SetForeground`.
 ///
-/// A window that is hidden while it still holds the focus leaves Windows to pick what to
-/// activate next, and for a `WS_EX_TOOLWINDOW` popup that is not reliably the Explorer
-/// window that was in front a moment ago.
+/// ORDER: loop road `ReleaseCapture` -> state moves out -> `hand_keyboard_back` outside the lock (`SetFocus`, `SetFocusable { false }`, `SetForeground`) -> `HidePinBubble`, `DestroyPinBubble`. `SetFocus(0)` drops the pin's focus; `SetForeground` targets `the_window_behind(behind, hwnd)` (dead/own handle -> `front_ordinary_window(hwnd)`, `0` when none). Dropping focus without re-asking the recorded window leaves Windows to pick the next activation, not reliably the window that was in front.
 #[test]
 fn the_keyboard_goes_back_to_the_window_it_came_from() {
     let _room = the_room_to_itself();
@@ -491,11 +448,9 @@ fn the_keyboard_goes_back_to_the_window_it_came_from() {
     );
 }
 
-/// A pin that took the keyboard from nothing hands it back to nothing.
+/// `behind == 0` (no foreground window was recorded at take-up) hands back nothing: `hand_keyboard_back` skips `the_window_behind` and calls no `SetForeground`.
 ///
-/// There is sometimes no window behind: a `WS_POPUP` with no parent has no `GW_OWNER` at
-/// all, so the handover is the focus going to nothing rather than to a window that was
-/// never there.
+/// `PinKeyboard::behind` is raw `GetForegroundWindow()` from `pin_take_focus`/`pin_take_the_caret` (`src/ui/preview_window/pin_model.rs`), `0` when none was in front. Test asserts no `PinWindowCall::SetForeground` in the loop road's calls.
 #[test]
 fn a_pin_that_took_the_keyboard_from_nothing_hands_it_back_to_nothing() {
     let _room = the_room_to_itself();
@@ -514,13 +469,9 @@ fn a_pin_that_took_the_keyboard_from_nothing_hands_it_back_to_nothing() {
     );
 }
 
-/// A pin with nothing on the keyboard owes nobody a handover.
+/// Claim-less pin (`keyboard: None`): `end_pin`'s `None` arm calls only `make_the_window_unfocusable_again` (`SetFocusable { false }`) — no `hand_keyboard_back`, no `SetFocus`, no `SetForeground`.
 ///
-/// A pin nobody pressed holds no keyboard to give back, so a teardown of one does not go
-/// near the focus at all — which is the item the old `pin_drop_focus` asked `PIN_FOCUSED`
-/// about before doing anything. The style is the one thing it still owes, because a window
-/// left focusable is a window an alt-tab can take the caret with (see
-/// `make_the_window_unfocusable_again`).
+/// WHY the style write: take-up makes the preview window activatable (`pin_set_focusable(hwnd, true)` after `install`, `src/ui/preview_window/pin_install.rs::take_up_a_cold_pin` / `event_loop.rs`), and a refused press also clears `WS_EX_NOACTIVATE` before asking (`pin_take_focus`). A claim-less pin must not go down focusable while hidden: the `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` popup can then take the caret via alt-tab, `SetForegroundWindow` from elsewhere, or a click on its area.
 #[test]
 fn a_pin_with_nothing_on_the_keyboard_owes_nobody_a_handover() {
     let _room = the_room_to_itself();
@@ -543,31 +494,17 @@ fn a_pin_with_nothing_on_the_keyboard_owes_nobody_a_handover() {
     );
 }
 
-/// Every road out of a pin that was holding no keyboard still puts the style back, in the place
-/// on that road where the handover would have gone.
+/// Both claim-less roads (`keyboard: None`) restore `WS_EX_NOACTIVATE` on every exit reason, at the point `hand_keyboard_back` would have run.
 ///
-/// The bug this pins down is a pin that came down focusable. `hand_keyboard_back` is the only
-/// place the style goes back and it runs only for a claim, so every pin the hand never pressed
-/// — and, since the claim is written on what Windows answered rather than on what was asked,
-/// every pin whose press Windows refused — went down leaving a window of this app's own
-/// activatable while it was showing nothing. On a `WS_EX_TOOLWINDOW` popup with
-/// `WS_EX_TOPMOST` and no owner that is an alt-tab, a `SetForegroundWindow` asked for from
-/// elsewhere, or a click landing on the hidden window's area, each moving the caret out of
-/// whatever the user is typing in.
+/// WHY: the style was restored only inside `hand_keyboard_back` (a claim), so a pin the hand never pressed — or whose press Windows refused (`take_keyboard(behind, false)` writes no claim) — went down focusable while showing nothing; `end_pin`'s `None` arm calls `make_the_window_unfocusable_again`.
 ///
-/// Every reason and not one of them, and the whole recorded list rather than a search of it,
-/// because where on each road the style belongs is the part that differs between them and the
-/// part a hand-written copy of this list gets wrong first. On the loop's road it goes after the
-/// pointer release and before the bubble comes down; on the watchdog's there is no pointer to
-/// release, so it goes first and the request for the loop's comes after — the same place the
-/// handover itself would have gone on each.
+/// Expected call lists: `PinExit::Loop` = `ReleaseCapture`, `SetFocusable { false }`, `HidePinBubble`, `DestroyPinBubble`; `PinExit::Watchdog` = `SetFocusable { false }`, `Post(WM_PIN_RELEASE_POINTER)`. Asserts the full list for every `Reason`, for both a never-pressed pin and a refused press.
 #[test]
 fn a_road_out_of_a_pin_holding_no_keyboard_still_puts_the_style_back() {
     let _room = the_room_to_itself();
 
     for reason in EVERY_REASON {
-        // A pin the hand never pressed, which is the ordinary one: nothing is claimed, so the
-        // handover `hand_keyboard_back` performs never runs at all.
+        // Ordinary claim-less pin: never pressed, `keyboard: None`, so the `Some(keyboard)` hand-back arm is skipped.
         install(a_pin());
         assert!(!pin_holds_a_keyboard(), "{reason:?}: a pin nobody pressed");
 
@@ -592,8 +529,7 @@ fn a_road_out_of_a_pin_holding_no_keyboard_still_puts_the_style_back() {
              else is asked of a pin that took nothing"
         );
 
-        // And the other road into the same state: a press Windows refused writes no claim
-        // (see `take_keyboard`), so this pin came down through the branch above too.
+        // Other claim-less road: `take_keyboard(behind, false)` returns early and writes no claim, so end takes the same `None` arm.
         install(a_pin());
         take_keyboard(0x2000, false);
         assert!(!pin_holds_a_keyboard(), "{reason:?}: a refused press");
@@ -608,13 +544,9 @@ fn a_road_out_of_a_pin_holding_no_keyboard_still_puts_the_style_back() {
     }
 }
 
-/// The note that the keyboard was taken is dropped with the pin, or with the focus.
+/// `release_keyboard` clears `PinUp::keyboard`; ending the pin drops it with `PinUp` (`PinState::Ending` has no keyboard field).
 ///
-/// Windows taking the focus away is the user clicking into something else: the window now
-/// in front holds the keyboard, so there is nothing to hand over and the claim goes. That
-/// is the one road out that does not do the handover, and it is the same shape as ending
-/// the pin — one field that says whether there is a keyboard to give back, rather than a
-/// bit and a handle that could be set one without the other.
+/// `WM_ACTIVATE` `WA_INACTIVE` -> `pin_model::pin_release_focus` -> `release_keyboard`: another window holds the keyboard, so no hand-back and the claim goes. INVARIANT: claim and `behind` are one `Option<PinKeyboard>`, never a separate bit and handle that can disagree.
 #[test]
 fn the_note_that_the_keyboard_was_taken_is_dropped_with_the_focus() {
     let _room = the_room_to_itself();
@@ -629,21 +561,11 @@ fn the_note_that_the_keyboard_was_taken_is_dropped_with_the_focus() {
     assert_eq!(keyboard(), None, "a pin that is over holds no keyboard");
 }
 
-/// A press the window was refused writes no claim, and a pin holding none hands nothing back.
+/// `take_keyboard(behind, false)` (Windows refused focus) writes no claim, and a claim-less pin's end asks nothing of the foreground or focus while still restoring the style.
 ///
-/// The foreground lock refuses the press to a process that did not have the last input, which
-/// is what a press on a pin looks like while something else owns the input rather than a fault
-/// in anything. The claim used to be written on the *asking*, so that pin came away from the
-/// press believing it held a keyboard and holding a note of a window the user is no longer in
-/// — and the take-down then asked that window for the foreground, taking the focus from
-/// whatever the user had moved on to. The arrival is the caller's to report and this module's
-/// to insist on: the claim is written where the keyboard demonstrably is and nowhere else, and
-/// a caller that has not asked Windows cannot write one.
+/// CONTRACT: `take_keyboard` writes `PinKeyboard { behind }` only when `arrived == true`; callers pass `pin_is_focused()` (`GetFocus() == pinned_window()`), never the ask — the foreground lock refuses routine `SetForegroundWindow`/`SetFocus` asks. Writing the claim on the ask left a phantom claim and a stale `behind`; `hand_keyboard_back` then asked that window for the foreground, stealing focus from wherever the user moved on.
 ///
-/// It is also the road that made the style worth restoring here: the press took
-/// `WS_EX_NOACTIVATE` off the window before it asked for the foreground, so a refused press
-/// left a pin that was focusable and holding nothing, and its take-down had nothing to restore
-/// it from (see `make_the_window_unfocusable_again`).
+/// GOTCHA: `pin_take_focus` clears `WS_EX_NOACTIVATE` (`set_focusable(true)`) before asking, so a refused press leaves the window focusable with no claim; `end_pin`'s `None` arm restores it (`make_the_window_unfocusable_again`).
 #[test]
 fn a_press_the_windows_refused_leaves_no_claim_to_hand_over() {
     let _room = the_room_to_itself();
@@ -671,8 +593,7 @@ fn a_press_the_windows_refused_leaves_no_claim_to_hand_over() {
     );
 }
 
-/// A pin taken for a reason is ended by the loop's own tick, and a pin the loop has given
-/// up on is ended by a thread of its own — and no other pairing exists.
+/// `Reason::exit`: every reason maps to `PinExit::Loop` except `Reason::Hung` -> `PinExit::Watchdog` (`src/ui/preview_window/pin_window.rs::Reason::exit`).
 #[test]
 fn every_reason_is_the_loop_s_own_tick_except_the_watchdog_s() {
     for (reason, exit) in [
@@ -686,11 +607,9 @@ fn every_reason_is_the_loop_s_own_tick_except_the_watchdog_s() {
     }
 }
 
-/// Two roads racing on one pin end it once.
+/// A second `end_pin` on an already-ended pin does no state or window work: `PinState::end` returns `was_up: false`, `keyboard: None`, and records `Ending(reason)` again.
 ///
-/// The watchdog and the loop's own tick both watch for a hung loop, and either may be
-/// first. The second one must find nothing to take down rather than refusing, and must not
-/// be the one that leaves the keyboard claimed.
+/// Test ends the same pin twice with `Reason::Hung` (watchdog road): the first tears down and hands the keyboard back; the second has `was_up == false` (no hand-back/style/foreground) and only the watchdog arm's `Post(WM_PIN_RELEASE_POINTER)` (`hwnd != 0`). `keyboard()` is `None` either way. Racing the watchdog's `Hung` against the loop's own end road is the production case (`PinState::end` note).
 #[test]
 fn two_roads_racing_on_one_pin_end_it_once() {
     let _room = the_room_to_itself();
@@ -710,18 +629,9 @@ fn two_roads_racing_on_one_pin_end_it_once() {
     );
 }
 
-/// Every reason reaches the same teardown, and nothing is left standing after it.
+/// Every `Reason` runs the same `end_pin` teardown: pin down (`!pin_is_up`), keyboard claim cleared, command queue drained, `PinState::Ending(reason)` recorded.
 ///
-/// One list, called from every exit: the state, the keyboard claim, the command queue and
-/// the bubble, whatever asked for it. This is the locality the review asked for — one
-/// teardown, several callers — and it is the property that fails first if a road is written
-/// without it, which is not a hypothetical: the watchdog's hand-written copy of this list
-/// cleared the pin and its flags and left the keyboard it had claimed and the walk a caption
-/// button had queued, so a pin killed for being hung ended still holding a caret and a walk
-/// to be answered into whatever pin came next.
-///
-/// Every reason and not one of them, and the whole of what a pin was holding and not a
-/// sample of it, because each of those four items was one the copy had wrong.
+/// Asserts the whole held state, not a sample: one teardown list (`end_pin`) for every exit is what stops a road from partly clearing the pin and leaving a keyboard claim or queued command for the next pin (the watchdog's former hand-written copy did).
 #[test]
 fn every_reason_reaches_the_same_teardown() {
     let _room = the_room_to_itself();
@@ -751,23 +661,16 @@ fn every_reason_reaches_the_same_teardown() {
     }
 }
 
-/// The keyboard goes back to a window that is still there and is not one of this app's own.
+/// `the_window_behind` never hands the keyboard to a dead handle (`!IsWindow`) or a window of this app's own (`a_window_of_ours`: this process, current player, or any recorded player).
 ///
-/// **A keyboard handed to a window that cannot take it is a keyboard nobody has.** The pin records
-/// where its keyboard came from when it takes it, and a step begins the next film's player between
-/// the press and the close: recorded as the window behind, the hand-back asks for a window the pin
-/// is about to kill, Windows refuses, and the foreground stays on a window of this app's — a window
-/// that publishes no pin, answers no pointer and hovers nothing until the user clicks the listing to
-/// make it the foreground again. Which is the whole of what "nothing at all, until I click Explorer"
-/// was, and why a `Space` pressed in the listing toggled the standing pin: the window a low-level
-/// keyboard hook compares against the pin's handles was the player's (see `key_input::pin_owns_caret`
-/// and `the_window_behind`).
+/// WHY: the pin records `behind` at take-up; a step begins a player between take-up and close, so a recorded player can be an outgoing process by hand-back time. `SetForegroundWindow` to a dead/own window is refused and leaves the foreground on a window of this app's own — it publishes no pin, answers no pointer and hovers nothing until the user clicks the listing; meanwhile the low-level keyboard hook compares the foreground with the pin's published handles (`src/shell/key_input.rs::pin_owns_caret`) and sees a player window, so a `Space` in the listing toggled the standing pin.
+///
+/// Test: dead `0x2000` is not a hand-back target; a live `STATIC` window of this process is rejected; every non-zero target is `IsWindow` and `!a_window_of_ours`.
 #[test]
 fn the_keyboard_is_never_handed_to_a_window_that_is_gone_or_one_of_ours() {
     let _room = the_room_to_itself();
 
-    // A handle that is not a window: the player the pin recorded while it was in front, gone by
-    // the time the pin ends.
+    // Dead recorded handle (the player recorded in front, gone by close): must not be the hand-back target; `the_window_behind` falls back to `front_ordinary_window` or 0.
     install(a_pin());
     take_keyboard(0x2000, true);
     let window = RecordedPinWindow::new(0x1000);
@@ -778,8 +681,7 @@ fn the_keyboard_is_never_handed_to_a_window_that_is_gone_or_one_of_ours() {
         window.handed_the_keyboard_to()
     );
 
-    // And a window of this app's own is not either, however live it is. A `STATIC` popup of this
-    // process is the smallest such window there is, and it is one a run may open for itself.
+    // Live window of this process (`STATIC` popup): one of ours by process, rejected by `a_window_of_ours` however alive.
     let ours = a_window_of_this_processs_own();
 
     install(a_pin());
@@ -800,21 +702,18 @@ fn the_keyboard_is_never_handed_to_a_window_that_is_gone_or_one_of_ours() {
          {handed:#x?}"
     );
 
-    // Safety: the window is this test's own, and it is not a window the app holds a handle on.
+    // SAFETY: `ours` is this test's own `STATIC` popup; `DestroyWindow` is called once on it.
     unsafe { DestroyWindow(ours) }.expect("the window goes");
 }
 
-/// A window that is still there and is not ours is handed the keyboard exactly as it was recorded.
+/// A recorded handle that is live, not the pin (`ours`), and not of this app is returned unchanged by `the_window_behind`.
 ///
-/// The half above says what the keyboard never goes to; this says the ordinary road is untouched:
-/// the listing the pin was taken from is the window the close gives it back to, and the look-through
-/// and the fallback behind it are for the two cases where that window cannot take it.
+/// Ordinary road: `GetShellWindow()` stands in for a foreign always-live window; `hand_keyboard_back` calls `SetForeground` with exactly that handle. `the_window_behind`'s fallback (`front_ordinary_window`) applies only when the recorded handle is invalid, equal to the pin hwnd, of ours, or gone.
 #[test]
 fn the_keyboard_goes_back_to_the_listing_it_came_from() {
     let _room = the_room_to_itself();
 
-    // The Shell's own window: a window of somebody else's that is always there, so the one road a
-    // close takes with a live window behind it is asked without a player of this app's being begun.
+    // Shell window (`GetShellWindow`): foreign and always live, so a close with a live window behind is exercised without starting a player of this app.
     let shell = unsafe { GetShellWindow() };
     assert!(
         unsafe { IsWindow(shell) }.as_bool(),
@@ -837,12 +736,9 @@ fn the_keyboard_goes_back_to_the_listing_it_came_from() {
     );
 }
 
-/// The window a keyboard belongs to is never one of this app's own, and never one that is gone.
+/// `the_window_behind(recorded, ours)` keeps `recorded` only when valid, `!= ours`, `!a_window_of_ours`, and `IsWindow`; otherwise it falls back to `front_ordinary_window(ours)` (`0` when none).
 ///
-/// The three cases are the whole of what a look-through is for: nothing recorded, a window of ours
-/// recorded (a step's player, which is the window in front while the player that replaces it starts),
-/// and a handle that is not a window any more (the player, killed by the close that is asking).
-/// The window that is kept is the fourth case and the ordinary one.
+/// Rejections tested: `0` (nothing recorded), a live `STATIC` window of this process (`a_window_of_ours`), and `0x2000` (dead handle). A foreign live window (`GetShellWindow`) is kept unchanged. Non-zero answers are checked `IsWindow` and `!a_window_of_ours`.
 #[test]
 fn a_keyboard_belongs_to_a_window_that_is_there_and_is_not_ours() {
     let _room = the_room_to_itself();
@@ -883,29 +779,20 @@ fn a_keyboard_belongs_to_a_window_that_is_there_and_is_not_ours() {
         "a window of somebody else's that is still there is kept exactly as it was"
     );
 
-    // Safety: the window is this test's own.
+    // SAFETY: `ours` is this test's own `STATIC` popup; `DestroyWindow` is called once on it.
     unsafe { DestroyWindow(ours) }.expect("the window goes");
 }
 
-/// **A close holds the foreground out of our own windows even where it holds no claim.**
+/// A close with `keyboard: None` still gives back a foreground that is a window of this app's own (`give_back_a_foreground_that_is_ours`).
 ///
-/// A step is the case a claim cannot describe: the player's window is created activated, so the pin
-/// is deactivated and its claim dropped, and the give-back that follows puts the foreground on the
-/// pin's own window (see `give_back_a_foreground_that_is_ours`). The close then holds no keyboard to
-/// hand back and has a window of ours in front — which is why a pin closed after a step, and only
-/// after a step, left a desktop that hovers nothing until the user clicks Explorer.
+/// WHY: a step begins a player whose window is created activated, deactivating the pin (`WM_ACTIVATE` -> `pin_release_focus` -> `release_keyboard`) and dropping the claim; the hand-back (`give_the_foreground_back_from` -> `a_hand_back_goes_to`) asks for the standing pin (else the recorded window), a window of this app's own. Closing then holds no claim yet has a window of this app's own in front: without this arm the window goes down with the foreground on it and nothing hovers until the user clicks the listing.
 ///
-/// The window behind is the desktop's to answer, so the road is asserted against the answer the same
-/// resolver gives; and where the machine has no ordinary window to give it to — `front_ordinary_window`
-/// looks through the desktop's own on purpose — what is asserted is that the close asks for none of
-/// ours rather than for one, which is the half that never depends on the desk.
+/// CONTRACT: acts only when `window.foreground()` is a window of ours (`a_window_of_ours`); `SetForeground` goes to `the_window_behind(front, hwnd)` only when non-zero and `!= front`. A foreign foreground (`GetShellWindow`) is left alone. Where the desktop has no ordinary window behind (`front_ordinary_window` skips `Progman`/`WorkerW` and `foreground_is_ours` windows), there is no target; the assertion accepts empty and requires no target of ours.
 #[test]
 fn a_close_with_no_claim_hands_back_a_foreground_that_is_one_of_ours() {
     let _room = the_room_to_itself();
 
-    // A window of this process's own is the window a step's give-back leaves in front, and it is one
-    // of ours by the only fact that makes one so. Nothing is pressed into the pin after the step, so
-    // there is no claim on the keyboard: the close is the one that holds none.
+    // `ours` stands in for the window a step's hand-back leaves in front: a window of this process (`a_window_of_ours`). No press follows, so `keyboard` is `None`; the close takes the claim-less arm.
     let ours = a_window_of_this_processs_own();
     let behind = pin_lifecycle::the_window_behind(ours.0 as isize, 0x1000);
 
@@ -931,8 +818,7 @@ fn a_close_with_no_claim_hands_back_a_foreground_that_is_one_of_ours() {
         "and never to a window of ours, which is the one it is taking down"
     );
 
-    // A window of somebody else's in front is the user's — their own click put it there — so the
-    // close asks for nothing and leaves it alone.
+    // Foreign window (`GetShellWindow`) in front: not ours, so the close leaves it where the user put it (no `SetForeground`).
     let shell = unsafe { GetShellWindow() };
     install(a_pin());
     let window = RecordedPinWindow::new(0x1000).with_the_window_in_front(shell.0 as isize);
@@ -943,16 +829,13 @@ fn a_close_with_no_claim_hands_back_a_foreground_that_is_one_of_ours() {
         "a foreign window in front is left exactly where the user put it"
     );
 
-    // Safety: the window is this test's own, and it is not a window the app holds a handle on.
+    // SAFETY: `ours` is this test's own `STATIC` popup; `DestroyWindow` is called once on it.
     unsafe { DestroyWindow(ours) }.expect("the window goes");
 }
 
-/// A player's window gives the foreground back, and only where it was the one that took it.
+/// `a_players_foreground_goes_to(front, player, before)`: `Some(behind)` only when `front == player` (and `player` valid); `None` when another window is in front or none is.
 ///
-/// This is the half of the fault a test cannot stage end to end — a player of this app's warming its
-/// window into the foreground — so it is asked of the decision: a player that is not the window in
-/// front took nothing and is given nothing back, and a player that is the window in front hands it to
-/// a window that is not this app's own (see `a_players_foreground_goes_to`).
+/// CONTRACT: `behind` is `a_foreground_to_give_back(before.0, player)`: the recorded window while `IsWindow` and not a recorded player (`holds_a_player` false) — this app's own pin/preview window is allowed, a step's outgoing player is rejected — else `front_ordinary_window(player)`; `None` when the result is invalid or `player` itself. Test checks the target `!= player`, is live (`IsWindow`), and its pid is not a recorded player.
 #[test]
 fn a_players_foreground_goes_only_where_the_player_took_it() {
     let _room = the_room_to_itself();
@@ -960,8 +843,7 @@ fn a_players_foreground_goes_only_where_the_player_took_it() {
     let player = HWND(0x1234 as *mut _);
     let shell = unsafe { GetShellWindow() };
 
-    // The record a launch leaves: the window in front then, and when. Stood in rather than read off
-    // the desktop, which a test may not rearrange (see `FOREGROUND_BEFORE_A_PLAYER`).
+    // Launch record: `(window in front, when)`. Stood in rather than read from the desktop, which a test may not rearrange (`src/ui/preview_window/pin_lifecycle.rs::FOREGROUND_BEFORE_A_PLAYER`).
     let before = (shell.0 as isize, std::time::Instant::now());
 
     assert_eq!(
@@ -989,15 +871,11 @@ fn a_players_foreground_goes_only_where_the_player_took_it() {
     );
 }
 
-/// **A hand-back for a front nothing is coming for is abandoned**, and one that is still the
-/// launch's own is not.
+/// A player's foreground hand-back is abandoned when the pin's launch record is older than `A_FRONT_REQUEST_IS_WANTED_FOR`; hovers keep it regardless.
 ///
-/// A player's hand-back is a request rather than a standing permission. A player's window is styled
-/// for as long as its film plays, so the hand-back's road runs long after the launch that armed it,
-/// and a front *that* window took an hour later is not the activation the request was about: handing
-/// it back is the app undoing whatever the user has done since — the reported "Chrome cannot be
-/// activated while the pointer is over the pin", which is a click answered by a window asked for on a
-/// launch of ten minutes before (see `a_front_request_is_young_enough`).
+/// `a_front_request_is_young_enough(asked, now)`: `now.saturating_duration_since(asked) < A_FRONT_REQUEST_IS_WANTED_FOR` (strict; equal is stale). `A_FRONT_REQUEST_IS_WANTED_FOR` = `VIDEO_START_WAIT_SECS` (10 s), the longest a player launch is waited for (`src/ui/preview_window/pin_film_host.rs::settle_pin_handover`).
+///
+/// WHY: a player's window stays styled for the whole film, so the hand-back road runs long after the launch that armed it; giving back a front that window took long after is the app undoing whatever the user did since (reported as a browser window failing to activate while the pointer was over the pin — a click answered by a window asked for on a much older launch).
 #[test]
 fn a_hand_back_that_nothing_is_coming_for_is_abandoned() {
     let asked = std::time::Instant::now();
@@ -1023,9 +901,9 @@ fn a_hand_back_that_nothing_is_coming_for_is_abandoned() {
         "a request older than that wait is a request nothing is coming for"
     );
 
-    // **And the band decides whether the age is asked at all.** A pin's hand-back is the one that has
-    // to be young; a hover keeps the hand-back it has always had, because a hover is not the window
-    // the user is working in (see `the_hand_back_is_still_wanted`).
+    // `the_hand_back_is_still_wanted(pinned, before, now)` = `!pinned || a_front_request_is_young_enough(before.1, now)`:
+    // only a pin's hand-back is age-bound (a pin is the window the user works in); a hover's player keeps its
+    // hand-back however long it took to appear (a hover is under the pointer and taken down by it).
     let before = (window.0 as isize, asked);
     let later = asked + pin_lifecycle::A_FRONT_REQUEST_IS_WANTED_FOR;
     assert!(
@@ -1042,12 +920,9 @@ fn a_hand_back_that_nothing_is_coming_for_is_abandoned() {
     );
 }
 
-/// A collapsed pin is still a pin, and still goes down the same way.
+/// `collapsed` is a flag on `PinState::Up` (`PinnedPreview::collapsed`, `pin_is_collapsed`), not a state change: the pin is still `Up` and `end_pin` settles it identically.
 ///
-/// A pin that has been put away is not up but is not gone: the loop's own tick still has
-/// to be able to end it, and the end has to settle everything an un-collapsed one holds.
-/// The bubble is a window of this app's own and does not hold the keyboard, so a pin
-/// collapsed with the caret on it still has to hand it back.
+/// Test installs a pin, takes the keyboard, queues `Close`, sets `collapsed = true`, then ends it: `!pin_is_up`, `keyboard() == None`, command queue drained, and `SetForeground` is still called because the staged pin holds a claim (`hand_keyboard_back`). (Real collapse hands the keyboard back first: `src/ui/preview_window/pin_bubble.rs::collapse_pin_to_at` -> `give_the_keyboard_back`.)
 #[test]
 fn a_collapsed_pin_is_still_a_pin_and_still_goes_down_the_same_way() {
     let _room = the_room_to_itself();
@@ -1074,13 +949,9 @@ fn a_collapsed_pin_is_still_a_pin_and_still_goes_down_the_same_way() {
     );
 }
 
-/// A pin whose window is a bubble takes the bubble with it, on the road that owns the
-/// thread.
+/// `end_pin`'s `PinExit::Loop` arm calls `hide_pin_bubble` + `destroy_pin_bubble` unconditionally; the ordinary take-down (`PreviewMessage::Hide`) does not touch the bubble.
 ///
-/// A collapsed pin whose state has been cleared but whose bubble is still on screen is a
-/// window nothing will ever take away again, so the loop's own road takes it down itself
-/// rather than leaving it for the ordinary take-down, which does not know about it. The
-/// watchdog's road cannot, and its own thread's hide covers it (see `hide_pin_windows`).
+/// WHY: a bubble whose pin state is gone would never be taken away; the next collapse re-creates it (`pin_bubble::pin_bubble_window`). `PinExit::Watchdog` cannot call on the stopped loop thread: it spawns the hide from the captured `PIN_BUBBLE_HWND`, and the caller's spawned `hide_pin_windows` also hides it.
 #[test]
 fn a_pin_whose_window_is_a_bubble_takes_the_bubble_with_it() {
     let _room = the_room_to_itself();
@@ -1095,7 +966,7 @@ fn a_pin_whose_window_is_a_bubble_takes_the_bubble_with_it() {
     );
 }
 
-/// The pin's own value is readable while it is up and gone once it is over.
+/// `PinState::pin()` is `Some` only in `Up`; after end `PinState::Ending(reason)` keeps the reason and `pin()` is `None`. Test walks `Down` (no pin), `Up`, `Ending`.
 #[test]
 fn the_pin_s_own_state_is_readable_while_it_is_up_and_gone_once_it_is_over() {
     let _room = the_room_to_itself();
@@ -1118,20 +989,14 @@ fn the_pin_s_own_state_is_readable_while_it_is_up_and_gone_once_it_is_over() {
     );
 }
 
-/// What a pin's end publishes for the Explorer hook, and what it does not.
+/// `end_pin` sets `crate::app::seam::PIN_RESUMED` (one-shot): the Explorer hook reads it once per tick so the pinned file is a new hover due at once (`hook_session::reset_for_pin_resume`), not held back for the re-hover delay.
 ///
-/// A pin that is over is a pointer that is on something new: the file the pin was of is
-/// not a hover the hook has already answered, and one is due the moment the pin is gone
-/// rather than after the delay a re-hover of the same file is given. That is a fact about
-/// the pin's end and nothing else, so it is published here rather than left to the caller
-/// that happened to remember to do it.
+/// CONTRACT: `take_pin_resumed` clears on read (`seam::take_a_pin_flag`), so the second read is false; a stale `true` would make the hook treat the same file as newly hovered again.
 #[test]
 fn a_pin_s_end_is_published_to_the_hook_once() {
     let _room = the_room_to_itself();
 
-    // Whatever a test elsewhere on the machine left published is drained first, since the
-    // flag is process-wide and this one is about what an end does rather than about the
-    // flag having been clear to begin with.
+    // `PIN_RESUMED` is process-wide across asked blocks; drain it first (another test may have left it set) so the assertion is about what this end publishes.
     take_pin_resumed();
 
     install(a_pin());
@@ -1147,15 +1012,14 @@ fn a_pin_s_end_is_published_to_the_hook_once() {
     );
 }
 
-/// The one end that is not a pointer on something new is a file handed off to another program:
-/// it is published beside the ordinary resume, and the hook tells the two apart — a hand-off
-/// raises no preview of the file under the pointer, while a close does (see `PIN_HANDED_OFF`).
+/// A hand-off end publishes `PIN_RESUMED` and `PIN_HANDED_OFF`; a close publishes only `PIN_RESUMED`.
+///
+/// `note_pin_handed_off` sets `PIN_HANDED_OFF` (`src/ui/preview_window/pin_window.rs::note_pin_handed_off`); the hook reads both flags (`explorer_hook/main_loop.rs` -> `hook_session.rs::reset_for_pin_resume(handed_off, cursor_pos)`), where a hand-off suspends previews until user input while a close leaves the pointer on something new. Each flag is one-shot (cleared on read).
 #[test]
 fn a_handed_off_pin_s_end_is_published_as_a_hand_off() {
     let _room = the_room_to_itself();
 
-    // The two flags are process-wide and a test beside this one writes them, so both are
-    // drained first: what is asked here is what an end publishes, not what it found.
+    // Both flags are process-wide and written by other tests; drain both first so this test asserts only what its end publishes.
     take_pin_resumed();
     take_pin_handed_off();
 
@@ -1172,7 +1036,7 @@ fn a_handed_off_pin_s_end_is_published_as_a_hand_off() {
     );
     assert!(!take_pin_handed_off(), "it is said once, as the resume is");
 
-    // A pin the user closed is no hand-off: the pointer is on a file the hand may have meant.
+    // Close after a hand-off: `PIN_RESUMED` is set, `PIN_HANDED_OFF` is not — only `note_pin_handed_off` sets it.
     install(a_pin());
     end_pin(Reason::Closed, &RecordedPinWindow::new(0x1000));
     assert!(
@@ -1185,10 +1049,9 @@ fn a_handed_off_pin_s_end_is_published_as_a_hand_off() {
     );
 }
 
-/// **A pin's end withdraws every fact it published.** The Explorer and mouse hooks read these
-/// without a lock, so a box, button set, key owner, topmost flag or follows flag left standing
-/// after the pin came down shadows the window's next pin — and a detached window's stale box is
-/// a click refused for the rest of the run (see `crate::app::seam::preview_window_rect`).
+/// `end_pin` withdraws every pin-published seam fact (`crate::app::seam`), because Explorer and mouse hooks read them lock-free.
+///
+/// Facts: `PIN_WINDOW_BOX`, `PIN_ZOOM_REGION`, `MODELS_BAND`, `PIN_PLAYLIST_BAND`, `pin_buttons`, `pin_key_owner`, topmost, follows, `PIN_BUBBLE_HWND`, `PIN_MENU_HWND`. A stale fact shadows the next pin or refuses input for the rest of the run: a detached viewer's stale `PIN_WINDOW_BOX` is a click refused (`crate::app::seam::preview_window_rect`). Test publishes each, ends the pin (`Reason::Closed`), and asserts each cleared.
 #[test]
 fn ending_a_pin_withdraws_its_published_facts() {
     let _room = the_room_to_itself();
@@ -1232,25 +1095,24 @@ fn ending_a_pin_withdraws_its_published_facts() {
         0
     );
 
-    // `pin_button_covers` asks only the block whose pin is up, and the end has just cleared that
-    // flag: stand it back up for one read to prove the button boxes themselves were withdrawn too.
+    // `pin_button_covers` consults only `the_pin_block()` (`PIN_UP` set), which the end just cleared: stand `PIN_UP` back up for one read to prove the button cells were cleared too, then restore it.
     crate::app::seam::PIN_UP.store(true, Release);
     assert!(!crate::app::seam::pin_button_covers((15, 25)));
     crate::app::seam::PIN_UP.store(false, Release);
 }
 
-/// Headless contract test: bubble HWND creation & destruction maintain 1:1 parity through `PinWindow`.
+/// Bubble lifecycle through `PinWindow` (`src/ui/preview_window/pin_bubble.rs::present_pin_bubble_on` / `teardown_pin_bubble_on`): `RecordedPinWindow::bubble_lifecycle()` `(created, destroyed, alive)` counts dead->alive on show and alive->dead on destroy; same-state repeats are idempotent.
 #[test]
 fn bubble_lifecycle_maintains_create_destroy_parity_through_pin_window() {
     let window = RecordedPinWindow::new(0x1000);
     let anchor = (100, 200, 148, 248);
 
-    // First show creates the bubble; second show reuses it rather than leaking a second HWND.
+    // Two shows: first increments created -> (1, 0, true); second reuses the live bubble -> still (1, 0, true).
     super::super::pin_bubble::present_pin_bubble_on(&window, anchor);
     super::super::pin_bubble::present_pin_bubble_on(&window, (200, 200, 248, 248));
     assert_eq!(window.bubble_lifecycle(), (1, 0, true));
 
-    // Teardown hides and destroys the bubble; double teardown is idempotent.
+    // Two teardowns: each records Hide+Destroy calls; lifecycle increments once, to (1, 1, false).
     super::super::pin_bubble::teardown_pin_bubble_on(&window);
     super::super::pin_bubble::teardown_pin_bubble_on(&window);
     assert_eq!(window.bubble_lifecycle(), (1, 1, false));
@@ -1268,8 +1130,8 @@ fn bubble_lifecycle_maintains_create_destroy_parity_through_pin_window() {
     );
 }
 
-/// Headless contract test: pin install/swap surface placement and film host lifecycle
-/// run cleanly through `RecordedPinWindow` and `RecordedFilmSurface` without desktop windows.
+/// Pin surface install/swap and film host lifecycle stay headless and balanced through `RecordedPinWindow`
+/// (`src/ui/preview_window/pin_install.rs::install_pin_surface_on`), `RecordedFilmSurface`, and `FilmHostSession` (`src/ui/preview_window/film_surface.rs`).
 #[test]
 fn pin_install_swap_and_film_surface_lifecycle_stay_headless_and_balanced() {
     let _room = the_room_to_itself();
@@ -1284,13 +1146,13 @@ fn pin_install_swap_and_film_surface_lifecycle_stay_headless_and_balanced() {
     let host = session.attach(&film, None, true).expect("host attached");
     assert!(session.attach_source(&film, 0x9001, 101, (0, 0, 800, 450), None));
 
-    // Simulate a media swap: update surface box and swap film source.
+    // Media swap: reinstall the pin surface at `swap_box`, then resize the host and swap the film source.
     let swap_box = (50, 50, 1010, 590);
     super::super::pin_install::install_pin_surface_on(&window, swap_box);
     assert!(session.resize(&film, swap_box, (0, 0, 960, 540), None));
     assert!(session.swap_source(&film, 0x9002, 202, (0, 0, 960, 540), None));
 
-    // Collapse to bubble, then end pin + detach film + destroy bubble.
+    // Collapse to bubble (present), detach the film host, end the pin (loop arm hides/destroys the bubble), then teardown the bubble again (idempotent).
     super::super::pin_bubble::present_pin_bubble_on(&window, (960, 50, 1010, 80));
     session.detach(&film);
     end_pin(Reason::Closed, &window);

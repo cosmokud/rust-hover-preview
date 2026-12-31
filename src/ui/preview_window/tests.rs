@@ -2,24 +2,27 @@ use super::*;
 use crate::app::seam::{PIN_BUBBLE_HWND, PIN_MENU_HWND};
 use crate::config::config::{PinNavFileTypes, DEFAULT_FONT_SCALE_PERCENT};
 use std::cell::Cell;
-// The key a pin answers with nothing, which is the one the mapping has to name explicitly
-// and which nothing outside a test ever has to read.
+// `VK_SPACE` maps to `PinCommand::TogglePlayback`; repeats are dropped
+// (`src/ui/preview_window/window_proc.rs::pinned_key_down_command`: a held Space returns None)
+// and Win+Space still yields `TogglePlayback`
+// (`src/ui/preview_window/window_proc.rs::pinned_key_message_command`), unlike the Win+arrow chords.
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
-// What the pointer probe speaks with: a real `SendInput`, because a drag is a sequence of
-// events delivered to whatever window is under the pointer and nothing less is one.
+// Input for the ignored probes: real `SendInput` (`src/ui/preview_window/tests/probes.rs::send_inputs`)
+// because a drag is a sequence of moves delivered to whatever window is under the pointer.
+// `send_pointer_to`, `send_left_button`, `send_pin_key` and `send_a_key` are its callers.
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_TYPE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, MOUSE_EVENT_FLAGS,
 };
-// What a window of the suite's own is made of and made unseen with: see `a_window_of_the_suite`.
+// Window creation, ex-style layering and teardown for `a_window_of_the_suite` and its test.
 use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetLayeredWindowAttributes, SetLayeredWindowAttributes,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
-/// Stand a local pin showing `path` in for a test outside this module that asks what this
-/// process's preview is showing (see `a_local_preview_shows`). `None` takes the pin down.
+/// Stand a local pin showing `path` for other modules' tests that ask what this process shows
+/// (`src/ui/preview_window/requests.rs::a_local_preview_shows`); `None` takes the pin down.
 pub(crate) fn stand_the_local_pin_showing(path: Option<&Path>) {
     match path {
         Some(path) => stand_pin(Some(PinnedPreview {
@@ -30,7 +33,7 @@ pub(crate) fn stand_the_local_pin_showing(path: Option<&Path>) {
     }
 }
 
-/// A display to place on: 1000 by 800 at its top-left corner.
+/// Test display: 1000x800 at the origin.
 fn bounds() -> ScreenBounds {
     ScreenBounds {
         left: 0,
@@ -40,28 +43,21 @@ fn bounds() -> ScreenBounds {
     }
 }
 
-/// A window standing at a box, with the pointer somewhere on the desktop, for the tests
-/// about what a press becomes.
-///
-/// The box is the screen's own and not the pin's, because that is what `begin_pin_drag` asks
-/// for: a window the hand has carried since it was maximized is no longer standing where the
-/// maximize left it, and a drag begun from the pin's remembered box begins from the screen's
-/// own top border rather than from where the hand left the window.
+/// `RecordedPinWindow` standing at `box_` with pointer at its top-left, for press/drag tests;
+/// `box_` is also the live `window_box` `begin_pin_drag` reads, never the pin's remembered box
+/// (`src/ui/preview_window/pin_drag.rs::begin_pin_drag`).
 fn a_window_at(box_: ScreenRegion) -> RecordedPinWindow {
     RecordedPinWindow::with(0x1000, Some((box_.0, box_.1)), Some(box_))
 }
 
-/// The window a restore is handed in a test, which records what is asked of it instead of asking
-/// it: what a press on a stand-in owes the window it brings back — the front and the caret — is not
-/// something a run of the suite may take from the user's desktop.
+/// `RecordedPinWindow` for restore tests: records the window's foreground/caret calls instead of
+/// acting on a real window (`restore_pin` with `PinRestore::Pressed` calls `pin_take_focus`).
 fn a_restored_window() -> RecordedPinWindow {
     RecordedPinWindow::new(PREVIEW_HWND.load(Ordering::SeqCst))
 }
 
-/// A lock the tests that publish the pointer's own state take, so that one of them
-/// runs at a time: the item box and the hold regions are one set for the whole
-/// process, so two of these tests at once is one test's box answering another test's
-/// question.
+/// Serializes tests that publish pointer state: `POINTER_ITEM_BOX` and `POINTER_HOLD_REGIONS` are
+/// process-global, so concurrent tests answer each other's questions.
 static POINTER_STAND_IN: Mutex<()> = Mutex::new(());
 
 fn layout(pos_x: i32, pos_y: i32, width: u32, height: u32) -> PreviewLayout {
@@ -75,20 +71,16 @@ fn layout(pos_x: i32, pos_y: i32, width: u32, height: u32) -> PreviewLayout {
     }
 }
 
-/// The display the placement figures are worked out for: 100%, which is what
-/// distances written in logical pixels are the same as the pixels of.
+/// DPI placement figures assume: 96 (100%), where `logical_px` returns physical pixels unchanged.
 const TEST_DPI: u32 = 96;
 
-/// The screen height a test's text is drawn against: the height the 100% font size
-/// is anchored to, so the old 96-DPI pixel expectations hold (see
-/// `TextMetrics::for_screen_height`).
+/// UNIT: px. Screen height test text is drawn at = `TEXT_FONT_REFERENCE_HEIGHT` (1080), where
+/// `TextMetrics::for_screen_height` scale is 1.0 at 100%
+/// (`src/text/text_paint.rs::TextMetrics::for_screen_height`).
 const TEST_SCREEN_HEIGHT: u32 = crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT;
 
-/// A placement kept off `name`, at the size the media's own scale allows — the
-/// arrangement the figures are easy to read in. It is the step a hover makes, so
-/// the gap is the pointer's standoff at this display's scale, and `cursor` is where
-/// the pointer is for a placement that is a mouse hover's — which the ways out are
-/// held clear of, where it is given (see `avoiding_text`).
+/// `avoiding_text` placement keeping the preview off item text `name` (`AvoidRegion::text`), with
+/// the mouse-hover pointer standoff gap and optional `cursor` the ways out stay clear of.
 fn placed(
     placement: PreviewLayout,
     media: (u32, u32),
@@ -99,9 +91,8 @@ fn placed(
     placed_off(placement, media, AvoidRegion::text(name), cursor, bounds)
 }
 
-/// The same placement kept off a region of a kind of its own — the text one item
-/// draws, or a column the view draws every row's in — which is what decides the
-/// ways out of it; see `placed` for the rest.
+/// `placed` with an explicit `AvoidRegion` (`AvoidRegion::text` or `AvoidRegion::column`, which
+/// `avoiding_text` treats differently).
 fn placed_off(
     placement: PreviewLayout,
     media: (u32, u32),
@@ -123,8 +114,7 @@ fn placed_off(
     )
 }
 
-/// Every scale a hover is laid out by, at the shares the app starts at. A test that
-/// is about one of them names that one and leaves the rest where the app has them.
+/// `HoverScales` at the app's default shares; a test about one scale overrides that field only.
 fn hover_scales() -> HoverScales {
     HoverScales {
         picture: PreviewScale::Percent(DEFAULT_PREVIEW_SCALE_PERCENT),
@@ -139,14 +129,16 @@ fn hover_scales() -> HoverScales {
     }
 }
 
-/// A little PNG, with an `acTL` chunk ahead of its image data when `animated`: the
-/// chunk is the whole of what the probe reads, and the pixel chunks after it are a
-/// real still frame so that the file is a PNG either way.
+/// Write a minimal PNG (signature, IHDR 1x1 8-bit RGBA, IDAT, IEND, valid chunk CRCs); with
+/// `animated`, an `acTL` chunk (and a filler `fcTL`) goes ahead of IDAT.
+/// `src/formats/head.rs::png_is_animated` walks chunk headers only and tests for `acTL` before
+/// `IDAT`/`IEND` (CRCs and pixels are never read), which is what separates the APNG and still
+/// routes.
 fn write_test_png(path: &Path, animated: bool) {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
 
-    // The header: one pixel, eight bits, colour type six.
+    // IHDR: 1x1, 8-bit, colour type 6 (RGBA).
     push_png_chunk(
         &mut bytes,
         *b"IHDR",
@@ -154,16 +146,19 @@ fn write_test_png(path: &Path, animated: bool) {
     );
 
     if animated {
+        // acTL: 2 frames, 0 plays. `png_is_animated` matches the chunk type only.
         push_png_chunk(&mut bytes, *b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+        // Filler `fcTL` body (28 bytes, not APNG's 26; nothing parses it — readers walk chunk
+        // headers by length only).
         push_png_chunk(
             &mut bytes,
             *b"fcTL",
             &[
-                0, 0, 0, 0, // the first frame's sequence number
-                0, 0, 0, 1, 0, 0, 0, 1, // its width and height
-                0, 0, 0, 0, 0, 0, // where it sits
-                0, 0, 0, 1, 0, 0, 0, 1, // the frame's own delay
-                0, 0, // how it replaces what it is drawn over
+                0, 0, 0, 0, // APNG sequence_number 0
+                0, 0, 0, 1, 0, 0, 0, 1, // width 1, height 1
+                0, 0, 0, 0, 0, 0, // x offset 0, first half of y offset 0
+                0, 0, 0, 1, 0, 0, 0, 1, // rest of y offset, delay 1/0, dispose 0, blend 1
+                0, 0, // 2 bytes past APNG's 26-byte fcTL
             ],
         );
     }
@@ -178,8 +173,8 @@ fn write_test_png(path: &Path, animated: bool) {
     std::fs::write(path, bytes).expect("a written PNG");
 }
 
-/// One PNG chunk: its body's length, its type, its body, and the CRC of the type and
-/// the body together, which is the whole of the container.
+/// Append one PNG chunk: big-endian body length, 4-byte type, body, big-endian CRC-32 of
+/// type+body.
 fn push_png_chunk(bytes: &mut Vec<u8>, kind: [u8; 4], body: &[u8]) {
     bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
     bytes.extend_from_slice(&kind);
@@ -187,8 +182,8 @@ fn push_png_chunk(bytes: &mut Vec<u8>, kind: [u8; 4], body: &[u8]) {
     bytes.extend_from_slice(&crc32(&[&kind, body].concat()).to_be_bytes());
 }
 
-/// The CRC every PNG chunk is checked with: a table-less, bit-at-a-time take on the
-/// standard polynomial, which is all a test fixture needs.
+/// Standard CRC-32 (reflected polynomial `0xEDB8_8320`, init/final xor `0xFFFF_FFFF`), table-less
+/// byte loop; fixture use only.
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for byte in bytes {
@@ -204,9 +199,11 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// A pin standing a sound's card: the three facts its controls are gated on, read from the pin's
-/// own fields rather than from the media's kind, which is why a test of them needs no media at
-/// all (see `pin_shows_an_audio_card`).
+/// A pin standing a sound's card: the fields every sound-card question gates on
+/// (`src/ui/preview_window/pin_lifecycle.rs::pin_shows_an_audio_card`: `!collapsed &&
+/// !transport_bar && !overlay && frame == PinFrame::None`), read off the pin instead of the media
+/// kind so no media is needed; also `hides_chrome = false`, `chrome = PinChrome::always()`,
+/// `caption` = 0 for `Audio`.
 fn sound_pin() -> PinnedPreview {
     let mut pin = PinnedPreview {
         overlay: false,
@@ -222,14 +219,14 @@ fn sound_pin() -> PinnedPreview {
     pin
 }
 
-/// The two `Pin Mode → Pause on Minimize` switches and a sound's own `Normalize`, stood where a test
-/// asks and put back when the guard is dropped — the house pattern (see `CardFontSettings`).
+/// Stands `pin_pause_video`/`pin_pause_audio` (`Pause on Minimize` under
+/// `Preview Settings → Video → Pin Mode` and `Preview Settings → Audio → Pin Mode`) and forces
+/// `normalize_volume = false`; restores all three on drop — the guard pattern (see
+/// `CardFontSettings` in `src/ui/preview_window/tests/pin_cards.rs`).
 ///
-/// The two switches stand *on*, which is the state a bubble is about: a test of what a press on a
-/// collapsed pin's bubble does has to be able to say which of the two gates the media behind the
-/// bubble answers to, and a machine's own settings are not that. `Normalize` is stood off beside
-/// them because a measured gain would put the sound in FFmpeg's hands whatever the probe said, and
-/// the player a test begins for one is begun off the machine's own programs when it is not.
+/// Switches are set explicitly (callers pass the pair they exercise), never read off the machine.
+/// `normalize_volume` is forced off because a measured gain reroutes any probed file to FFmpeg
+/// (`src/ui/preview_window/audio_engine.rs::player_for_gain` / `playing_player`).
 struct PausePreviewSettings {
     video: bool,
     audio: bool,
@@ -237,8 +234,8 @@ struct PausePreviewSettings {
 }
 
 impl PausePreviewSettings {
-    /// Stands the two park switches where a test wants them, holding what the machine's own
-    /// settings were to put back.
+    /// Stand the two pause switches at `video`/`audio`, `normalize_volume` off; returns the
+    /// previous settings for `Drop`.
     fn stood_at(video: bool, audio: bool) -> Self {
         let mut config = crate::CONFIG.lock().expect("the configuration");
         let was = PausePreviewSettings {
@@ -248,8 +245,8 @@ impl PausePreviewSettings {
         };
         config.pin_pause_video = video;
         config.pin_pause_audio = audio;
-        // The gain-scan arm is what puts a file of any probe into FFmpeg's hands, so it is stood
-        // off rather than left to the machine (see `playing_player`).
+        // A measured gain puts any probed file on FFmpeg's player (`playing_player`), so
+        // normalization is forced off rather than left to the machine.
         config.normalize_volume = false;
 
         was
@@ -266,9 +263,9 @@ impl Drop for PausePreviewSettings {
     }
 }
 
-/// Where a pin the minimize button puts away goes, stood where a test asks and put back when the
-/// guard is dropped — the house pattern (see `PausePreviewSettings`). The two picks are one group,
-/// so the guard states the whole of what a menu's disc is read from (see `PinMinimizeTo`).
+/// Stands `config.pin_minimize_to` (`PinMinimizeTo::Bubble` | `Taskbar`, the minimize button's
+/// target) and restores it on drop — the guard pattern (see `PausePreviewSettings`). One enum
+/// field carries the whole menu radio state.
 struct PinMinimizeToPutBack(PinMinimizeTo);
 
 impl PinMinimizeToPutBack {
@@ -289,12 +286,11 @@ impl Drop for PinMinimizeToPutBack {
     }
 }
 
-/// The two switches a double-click on a pinned window answers to, stood where a test asks and put
-/// back when the guard is dropped — the house pattern (see `PausePreviewSettings`).
+/// Stands `pin_double_click_center` and `pin_double_click_reset_size` and restores them on drop —
+/// the guard pattern (see `PausePreviewSettings`).
 ///
-/// The two are stood together because the second is only read where the first is on: a test of what
-/// a pair does to a window's *size* is a test that has already said the pair is a centring request
-/// at all.
+/// Both are stood because `pin_double_click_reset_size` is read only while
+/// `pin_double_click_center` is on (`src/ui/preview_window/pin_input.rs::press_carries_the_pin`).
 struct DoubleClickSettings {
     center: bool,
     reset: bool,
@@ -323,19 +319,19 @@ impl Drop for DoubleClickSettings {
     }
 }
 
-/// `Document → Pin Mode → Full Mode`, stood where a test asks and put back when the guard is dropped —
-/// the house pattern (see `PausePreviewSettings`).
+/// Stands `config.pdf_full_mode` (`Preview Settings → Document → Pin Mode → Full Mode`) and the
+/// standing pin's `PIN_DOCUMENT_FULL` (`set_the_pins_document_full`), restoring both on drop —
+/// the guard pattern (see `PausePreviewSettings`).
 ///
-/// The row decides whether a pinned document's band is Chromium's or this app's own page, which is the
-/// one question the paint of a `MediaType::Pdf` turns on, so a test about either road has to say which
-/// it is rather than take the machine's setting (see `the_document_holds_the_band`).
+/// The row decides whether a pinned PDF's band is Chromium's viewer or this app's single page
+/// (`src/ui/preview_window/paint.rs::the_document_holds_the_band`), so a paint test must set both.
 struct PdfFullMode(bool, bool);
 
 impl PdfFullMode {
     fn stood_at(full: bool) -> Self {
-        // Both layers are stood: the setting a take-up starts from, and the standing pin's
-        // own mode, which is the one the paint now asks where a pin stands (see
-        // `the_pinned_document_is_full`).
+        // Both layers: the config setting take-up reads, and the standing pin's own mode
+        // (`PIN_DOCUMENT_FULL`), which paint asks via `the_pinned_document_is_full`
+        // (`the_document_holds_the_band`).
         let pin_was = the_pinned_document_is_full();
         set_the_pins_document_full(full);
         if let Ok(mut config) = crate::CONFIG.lock() {
@@ -357,11 +353,8 @@ impl Drop for PdfFullMode {
     }
 }
 
-/// What a picture is drawn at, stood where a test asks and put back when the guard is dropped —
-/// the way the two double-click switches are (`DoubleClickSettings`).
-///
-/// A share is the one thing the size a test asks for is read against rather than stated as: a test
-/// that left its own share behind would be measuring every test after it.
+/// Stands `config.preview_scale` and restores it on drop (same guard pattern as
+/// `DoubleClickSettings`); tests that ask for a size read it against this share.
 struct PictureScale {
     was: PreviewScale,
 }
@@ -383,8 +376,8 @@ impl Drop for PictureScale {
     }
 }
 
-/// A pin of the kind the chrome's own questions are about: a picture, whose window is its
-/// media and whose chrome is drawn over it.
+/// Overlay-chrome picture pin (`PinnedPreview::for_test` defaults): `bound` = longest content
+/// side, `content` and `chrome` as given; window box == media box.
 fn overlay_pin(content: ScreenRegion, chrome: PinChrome) -> PinnedPreview {
     PinnedPreview {
         bound: Some((content.2 - content.0).max(content.3 - content.1).max(1)),
@@ -394,9 +387,9 @@ fn overlay_pin(content: ScreenRegion, chrome: PinChrome) -> PinnedPreview {
     }
 }
 
-/// The same picture with the wheel's own view of it: one drawn `scale` times its window, centred and
-/// not carried — which is what a pin the wheel has taken inside its window is, and the state the two
-/// halves of a press's own test differ by (see `PinZoom`).
+/// `pin` with a settled `PinZoom` `scale` times its content, no pan, centred on `content`
+/// (`PinZoom::still`); `scale > 1.0` leaves the picture larger than its window, the pan-able
+/// state (`src/ui/preview_window/pin_input.rs::begin_pin_pan`).
 fn with_pin_zoom(pin: PinnedPreview, scale: f32) -> PinnedPreview {
     let (width, height) = region_size(pin.content);
 
@@ -419,8 +412,9 @@ fn edge(left: bool, top: bool, right: bool, bottom: bool) -> PinResize {
     }
 }
 
-/// The room every resize test drags inside: a display of 1200 by 900, with a caption taken off
-/// the top and a transport bar off the bottom, which is what the room of one really is.
+/// Display box every resize test drags inside (1200x900), passed as `PinSpace::room` unchanged;
+/// `PinSpace::caption`/`transport` are separate fields used by `pinned_window_box_of` /
+/// `content_box_of` (`src/ui/preview_window/pin_geometry.rs::resize_pinned_content`).
 fn drag_room() -> ScreenBounds {
     ScreenBounds {
         left: 0,
@@ -430,8 +424,8 @@ fn drag_room() -> ScreenBounds {
     }
 }
 
-/// The media box a drag of one edge or corner comes out with, from a media box of 400 by 300
-/// standing in the middle of that room: what every test below states its expectations in.
+/// Media box from dragging `edge` of the 400x300 box `(400, 300, 800, 600)` (centred in
+/// `drag_room()`), shaped frame, non-overlay (`dragged_from`).
 fn dragged(edge: PinResize, dx: i32, dy: i32) -> ScreenRegion {
     dragged_from((400, 300, 800, 600), PinFrame::Shaped, edge, dx, dy)
 }
@@ -446,9 +440,9 @@ fn dragged_from(
     dragged_overlay(content, frame, edge, dx, dy, false)
 }
 
-/// The same drag for a pin whose chrome is drawn over its media: what the box that comes out of
-/// it is a different question for, since the window and the media are the same box there (see
-/// `PinSpace`).
+/// Full drag helper: `overlay` selects chrome-over-media framing — `content_box_of` returns the
+/// window box unchanged for overlay (window == media) and subtracts caption/transport otherwise
+/// (see `PinSpace`, `src/ui/preview_window/pin_geometry.rs::resize_pinned_content`).
 fn dragged_overlay(
     content: ScreenRegion,
     frame: PinFrame,
@@ -463,9 +457,8 @@ fn dragged_overlay(
             room: drag_room(),
             overlay,
             transport: false,
-            // A caption above the media of every kind but a sound, which is given none: this is
-            // a kind that is framed or laid out, and a sound is neither (see
-            // `pinned_caption_height`).
+            // Caption for a non-sound kind (`None` -> `pinned_caption_height` = 30 logical px);
+            // Audio has none.
             caption: pinned_caption_height(96, None),
         },
         edge,
@@ -485,49 +478,42 @@ fn dragged_overlay(
     )
 }
 
-/// Whether a window test is inside the room (see `the_room_to_itself`): the guard's own record
-/// that the one lock is held, swapped on acquire and cleared on drop.
+/// Whether some thread holds the room (`the_room_to_itself`): set true on acquire, cleared in
+/// `RoomToItself::drop`; pair with `THIS_THREAD_TOOK_THE_ROOM` to detect re-entry.
 static THE_ROOM_IS_TAKEN: AtomicBool = AtomicBool::new(false);
 
-/// **Every window of the suite's own that has been made and not put away**, with the test that made
-/// it: the count `the_room_to_itself` reads on its way in, and the whole of what stops this bug
-/// coming back.
+/// Ledger of every window of the suite's own made and not yet put away, with the test that made
+/// it: the count `the_room_to_itself` reads on acquire.
 ///
-/// Mutual exclusion alone does not answer the question this holds, and the run that produced this
-/// file is the measurement: three failures in forty-two runs with every test already holding the
-/// room, and three in thirty-two with the room added. The cause is not two tests at once, it is a
-/// window that outlives the test that made it — a real `1920` by `1080` window of the desktop's,
-/// left standing where a test dropped its handle instead of destroying it, which the picker that
-/// chooses a film's source prefers over the smaller window the test now running has just made. So
-/// the question is not "is anyone else inside" but "what did the last one leave behind", and that
-/// question is answered here rather than remembered by each test.
+/// WHY not mutual exclusion alone: the flake was measured not to be two tests at once but a
+/// suite window outliving its test — a real `1920` by `1080` window left on the desktop when a
+/// test dropped its handle, which the window picker prefers (largest visible window of the
+/// target pid; `src/ui/preview_window/ffplay_window.rs::enum_windows_callback`, and the suite is
+/// one pid) over the smaller window the next test just made. The question is what the previous
+/// holder left behind, not who else is inside.
 ///
-/// A window goes in at `a_window_of_the_suite_kept_back_in`, the one road every window of the
-/// suite's own is made by, and comes out at `put_away_a_window_of_the_suite`, which is the road
-/// every test that has one ends by. `the_room_to_itself` then asks, on acquisition, whether the
-/// previous holder put everything away — so a test that forgets fails the *next* test, with a
-/// message naming it, rather than flaking three runs later inside a stranger's assertion.
+/// Windows go in at `a_window_of_the_suite_kept_back_in` (every suite road funnels through it)
+/// and out at `put_away_a_window_of_the_suite`. `the_room_to_itself` fails the next test with a
+/// message naming the maker; `RoomToItself::drop` clears leftovers on unwind.
 ///
-/// The handle is kept as a number because a `static` cannot hold one: `HWND` is a raw pointer and
-/// the ledger is shared by every thread of the suite.
+/// `SuiteWindow::hwnd` is `isize` because `HWND` is a raw pointer and the ledger is a shared
+/// `static`.
 static THE_WINDOWS_OF_THE_SUITE: Mutex<Vec<SuiteWindow>> = Mutex::new(Vec::new());
 
-/// The test that held the room before the one that holds it now, so that the tripwire below can name
-/// the test it is accusing even when the ledger's own record is the thing that cannot be believed.
+/// Name of the test that held the room before the current holder, for the tripwire message.
 static THE_TEST_THAT_HELD_THE_ROOM: Mutex<Option<String>> = Mutex::new(None);
 
-/// One window of the suite's own: the handle it was made with, and the name of the test that made it.
+/// One window of the suite's own: its handle as `isize` (`HWND` is a raw pointer) and the test
+/// that made it.
 struct SuiteWindow {
     hwnd: isize,
     made_by: String,
 }
 
-/// The name the suite gave the test running on this thread: libtest names each test's thread after
-/// the test, so while the suite runs in parallel this is the test's own path, which is what a failure
-/// has to name. A run with one thread answers `main` for all of them — which is why the ledger
-/// records the maker when the window is made rather than reading the holder when the room changes
-/// hands, and why the tripwire names the test as the suite named it rather than claiming more than it
-/// knows.
+/// Test name libtest gave this thread: libtest names each parallel test thread after the test,
+/// so this is the test's own path; a single-threaded run answers `main` for all. That is why
+/// the ledger records the maker at window creation and the tripwire names the test as the
+/// suite named it, rather than claiming a holder it cannot know.
 fn the_test_this_thread_is_running() -> String {
     std::thread::current().name().map_or_else(
         || String::from("a thread of the suite's own it did not name"),
@@ -536,57 +522,45 @@ fn the_test_this_thread_is_running() -> String {
 }
 
 thread_local! {
-    /// Whether it is *this* thread that took it. The room is one for the whole process and is not
-    /// re-entrant, so a thread already inside that asks for it a second time is a road that holds
-    /// the lock on itself for ever; `the_room_to_itself` says so instead of standing still
-    /// (see there).
+    /// Whether *this* thread holds the room. `std::sync::Mutex` is not re-entrant, so a second
+    /// take on the same thread would block forever; `the_room_to_itself` asserts on this flag
+    /// (together with `THE_ROOM_IS_TAKEN`) before locking.
     static THIS_THREAD_TOOK_THE_ROOM: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The room a window test takes to be alone in, held for the length of its body:
-/// **one process, real windows, and one record of the thumbnail the Shell is drawing.**
+/// The room a window test takes to be alone in, held for the test body: one process, real
+/// windows, one thumbnail record.
 ///
-/// The suite is one process on many threads, and the tests that stand a window up do not own what
-/// they stand it in. The thumbnail record — the source the Shell is handed, the registration and
-/// whether it is registered, the count of what was unregistered — is one set for the whole
-/// process; so are the player's id, the media in the slot, and the watcher that loops over them
-/// while `RUNNING` is true, which is the whole life of a test process. And the window picker
-/// prefers the largest window it can see, so a window another test left standing is not merely
-/// visible to this one, it *wins*: a 1920 by 1080 stand-in of somebody else's is a more attractive
-/// source than the 320 by 240 one this test just made. Two of these at once is therefore two
-/// tests asserting about each other's windows, and the assertion that fails is whichever one
-/// loses, in whichever test happens to be running, which is what makes it a one-in-ten flake in
-/// a different test every time.
+/// Process-global state shared by tests: the thumbnail record (`THUMBNAIL`, `SOURCE`, the
+/// registration/unregistration counters in `src/ui/preview_window/pin_film_thumbnail.rs`),
+/// `VIDEO_PID`/`VIDEO_HWND`, `CURRENT_MEDIA`, and process-lifetime threads looping while
+/// `crate::RUNNING` is true (`src/ui/preview_window/tick.rs::spawn_pin_watchdog`,
+/// `src/ui/preview_window/load_dispatch.rs::spawn_load_worker`,
+/// `src/ui/preview_window/pin_walk.rs::spawn_pin_planner`). The window picker also prefers the
+/// largest visible window of the target pid (`src/ui/preview_window/ffplay_window.rs::enum_windows_callback`), so a
+/// leftover 1920x1080 stand-in beats the 320x240 window this test just made.
 ///
-/// So a test that stands a window up, paints one of the app's, enumerates the desktop's, or writes
-/// any of those records takes this room on the first line of its body and keeps it to the end.
-/// The rest of the suite — the arithmetic over values handed to it, which is most of it — takes
-/// nothing and stays parallel.
+/// A test that stands a window up, paints one of the app's, enumerates the desktop's, or writes
+/// any of those records takes the room on the first line of its body and holds it to the end.
+/// Pure arithmetic tests take nothing and stay parallel.
 ///
-/// **There is one lock behind this room, not one per module**: `pin_window`'s
-/// `PIN_TESTS_ONE_AT_A_TIME`, declared there beside the slot it guards. A second mutex over the
-/// same state is not a second line of defence but no defence at all — a test holding that one and
-/// a test holding this one each believe they are alone with the pin, and are not. What this adds on
-/// top of it is a name, the poison tolerance, and the tripwire below.
+/// INVARIANT: one lock behind the room (`src/ui/preview_window/pin_window.rs::PIN_TESTS_ONE_AT_A_TIME`);
+/// a second mutex over the same state would let two tests each believe they are alone. This
+/// wrapper adds the holder name, poison read-through (`into_inner`; the lock guards only test
+/// order, not state) and the leftover-window tripwire.
 ///
-/// **The room is not re-entrant, and it must not be taken from a helper.** A helper is called
-/// *inside* a body that already holds it, so a second take anywhere on that path used to be a
-/// suite stood still for ever with no line naming the test that did it. It is a panic now, and one
-/// that says which of the two things went wrong (see `two_window_tests_at_once`). A helper that
-/// needs the room takes nothing and is handed the guard, or the test's own line takes it.
-///
-/// A poison is read through rather than refused, as it is at the mutex itself: this holds no
-/// state, only the order of the tests around it, and refusing the lock would turn one failed
-/// assertion into every later window test of the run, each turned away over a hold it never
-/// needed.
+/// INVARIANT: not re-entrant and never taken from a helper — a second take on a holding thread
+/// would deadlock; it panics via `two_window_tests_at_once` instead. A helper receives the guard
+/// from the test.
 ///
 /// # Panics
 ///
-/// If this thread is already inside the room (see `two_window_tests_at_once`).
+/// If this thread is already inside the room (`two_window_tests_at_once`), or if the previous
+/// holder left suite windows behind (`a_window_of_the_suite_outlived_its_test`; the leftovers
+/// are destroyed before the panic).
 pub(crate) fn the_room_to_itself() -> RoomToItself {
-    // Asked before the lock and not after it: a second take on one thread blocks for ever on
-    // `std::sync::Mutex` rather than telling anyone what it did, so the question has to be put
-    // where the answer still costs nothing.
+    // Asked before locking: a second take on the same thread would block forever on
+    // `std::sync::Mutex`; this check costs nothing and names the case.
     let inside_and_it_is_this_thread =
         THE_ROOM_IS_TAKEN.load(Ordering::SeqCst) && THIS_THREAD_TOOK_THE_ROOM.with(Cell::get);
     assert!(
@@ -599,20 +573,17 @@ pub(crate) fn the_room_to_itself() -> RoomToItself {
         .lock()
         .unwrap_or_else(|held| held.into_inner());
 
-    // **The tripwire: what the test before this one left standing.** Asked with the room in hand and
-    // before this test names itself its holder, so that what is read is the state of the suite when
-    // the last holder let go of it — and before the two records above it are touched, so that a
-    // failure here leaves the room as it found it rather than marked taken by a thread that is on its
-    // way out of the test.
+    // The tripwire: what the previous holder left standing. Read with the room held and before
+    // this test records itself as holder (`THE_TEST_THAT_HELD_THE_ROOM` still holds the previous
+    // test, and nothing below is marked taken if this panics; the unwind drops the room guard).
     let left_behind = the_windows_of_the_suite_left_behind();
     if !left_behind.is_empty() {
         let message = a_window_of_the_suite_outlived_its_test(
             &left_behind,
             &the_test_that_held_the_room_last(),
         );
-        // The accusation is this test's to report, and the windows it accuses are put away
-        // before the panic so the run carries on: left standing, they would trip every window
-        // test after this one with the same message about a test that has already ended.
+        // Report on this test and destroy the leftovers before panicking: left standing, they
+        // would trip every later window test with the same message about an ended test.
         put_away_the_windows_left_behind(&left_behind);
         panic!("{message}");
     }
@@ -627,24 +598,22 @@ pub(crate) fn the_room_to_itself() -> RoomToItself {
     RoomToItself { _room }
 }
 
-/// What `the_room_to_itself` hands out, held for the length of the test's body and put down when
-/// it goes out of scope — including when the body panics, which is what keeps one failure from
-/// becoming every window test after it.
+/// Guard returned by `the_room_to_itself`; held for the test body and released on scope exit,
+/// including panic unwind (whose `Drop` also destroys leftover suite windows).
 pub(crate) struct RoomToItself {
-    /// Held for the length of the body and never read: the field is the exclusion, and its `Drop`
-    /// is what lets the next test in. A `Drop` of the type's own runs before the field's does, so
-    /// the record above it is cleared while the lock is still held, and no test can find the room
-    /// marked taken after it has been let go.
+    /// The exclusion itself, never read: dropping the field releases the mutex. Rust runs
+    /// `RoomToItself::drop` before dropping fields, so `THE_ROOM_IS_TAKEN` /
+    /// `THIS_THREAD_TOOK_THE_ROOM` are cleared while the lock is still held — no test can see
+    /// the room marked taken after release.
     _room: MutexGuard<'static, ()>,
 }
 
 impl Drop for RoomToItself {
     fn drop(&mut self) {
-        // A test that failed part-way never reaches the `put_away_a_window_of_the_suite` calls its
-        // body still owed. Put those windows away while unwinding: the test's failure is its own
-        // and already reported, and the ledger is emptied so the next test takes the room to
-        // itself rather than failing on this one's leftovers. A test that returns normally and
-        // leaves a window behind is still answered by the tripwire in `the_room_to_itself`.
+        // A test that panicked never reaches the put-away calls it still owed: destroy those
+        // windows and clear the ledger while unwinding, so the failure stays its own and the next
+        // test takes a clean room. A normal return that forgets a window is still caught by the
+        // tripwire in `the_room_to_itself`.
         if std::thread::panicking() {
             let left_behind = the_windows_of_the_suite_left_behind();
             put_away_the_windows_left_behind(&left_behind);
@@ -654,13 +623,11 @@ impl Drop for RoomToItself {
     }
 }
 
-/// Put away every window the ledger is still holding, from the one road a test that is already
-/// failing cannot take itself: a test whose body panics never reaches the put-away calls it still
-/// owed, and the tripwire would then blame every test after it for the one window it made (see
-/// `THE_WINDOWS_OF_THE_SUITE`).
-///
-/// Only called while a test is unwinding or by the tripwire that is about to fail on the
-/// leftovers, never on the normal road: a test that returns and forgets a window is caught.
+/// Destroy every window still in the ledger and clear it. Only for a test already unwinding or
+/// the tripwire about to fail: a test whose body panics never reaches its put-away calls, and
+/// leftovers would make the tripwire blame every later test for them (see
+/// `THE_WINDOWS_OF_THE_SUITE`). A graceful return that forgets a window is caught, not cleared
+/// here.
 fn put_away_the_windows_left_behind(left_behind: &[SuiteWindow]) {
     for window in left_behind {
         // SAFETY: the window was made by `a_window_of_the_suite` and is still in the ledger.
@@ -672,7 +639,8 @@ fn put_away_the_windows_left_behind(left_behind: &[SuiteWindow]) {
         .clear();
 }
 
-/// What the tripwire says: the one thing the room cannot be asked a second time for.
+/// Tripwire message for a second take on a thread already inside the room (two tests at once or
+/// a re-entrant take; the room is not re-entrant and helpers must not take it).
 fn two_window_tests_at_once() -> String {
     String::from(
         "two window tests are running at once, or one is taking the room to itself twice: the \
@@ -685,12 +653,10 @@ fn two_window_tests_at_once() -> String {
     )
 }
 
-/// What the tripwire says: **a window of the suite's own outlived the test that made it**, which is the
-/// one thing mutual exclusion cannot answer and the cause the room was built around.
-///
-/// It names the previous holder, the count, every window still standing with the test that made it,
-/// and the one call that would have put it away — the whole of what a person needs to fix it without
-/// having to read this file.
+/// Tripwire message for suite windows the previous holder left standing: names the previous
+/// holder, the count, the makers and handles, and the put-away call that would have avoided it.
+/// The caller destroys the leftovers before panicking, so later tests do not trip on the same
+/// window.
 fn a_window_of_the_suite_outlived_its_test(left_behind: &[SuiteWindow], previous: &str) -> String {
     let made_by: Vec<&str> = left_behind
         .iter()
@@ -720,7 +686,8 @@ fn a_window_of_the_suite_outlived_its_test(left_behind: &[SuiteWindow], previous
     )
 }
 
-/// What the road into the suite's windows says when it is taken without the room.
+/// Assert message for making a suite window without the room held by this thread
+/// (`a_window_of_the_suite_kept_back_in`).
 fn a_window_of_the_suite_outside_the_room() -> String {
     String::from(
         "a window of the suite's own was made outside the room to itself: the test that makes one \
@@ -733,41 +700,38 @@ fn a_window_of_the_suite_outside_the_room() -> String {
     )
 }
 
-/// A window of the suite's own: made, shown, and invisible.
+/// A window of the suite's own: made, shown, invisible (`WS_POPUP`, layered, alpha 0).
 ///
-/// A test that asks the desktop about a window — the order it stands in, the region it is erased
-/// within, whether it is on the screen at all — needs a window that *is* on the desktop: one at
-/// `NOWHERE` has no visible region to be asked about, and one that was never shown covers nothing.
-/// What it must not be is a window the user sees, or one that takes their keyboard and with it the
-/// caret out of whatever they are typing in.
+/// Tests asking the desktop about a window (z-order, visible/erase region, on-screen state) need
+/// a window that IS on the desktop: one at a far-off-screen box (`NOWHERE`) has no visible
+/// region to be asked about, and a never-shown window covers nothing. It must stay unseen and
+/// never take the caret from the user's window.
 ///
-/// So it is layered at no alpha: `WS_EX_LAYERED` with a whole-window alpha of 0 is a window the
-/// compositor draws as nothing, and the rest of it is a window of the desktop's like any other —
-/// `IsWindowVisible` answers yes, it stands where it was put in the z-order, and its visible region
-/// is the real one it is erased and clipped within, which is what the tests about the host's fill ask
-/// of it. `WS_EX_NOACTIVATE` is what keeps the caret where the user left it: nothing shown here is
-/// ever activated. `WS_EX_TOOLWINDOW` is what keeps a run of the suite from leaving a taskbar button
-/// and an Alt+Tab entry behind it.
+/// Mechanics: `WS_EX_LAYERED` plus whole-window `LWA_ALPHA` 0
+/// (`keep_a_window_of_the_suite_unseen`) makes the compositor draw nothing while
+/// `IsWindowVisible` is true and z-order/visible region are real; `WS_EX_NOACTIVATE` +
+/// `SW_SHOWNOACTIVATE` (`show_a_window_of_the_suite`) keep it from activating; `WS_EX_TOOLWINDOW`
+/// keeps taskbar button and Alt+Tab entry out.
 ///
-/// **What it does not do is answer the hit test.** Measured: a layered window at alpha 0 is skipped
-/// by `WindowFromPoint`, which answers with whatever stands behind it — so a window that has to be
-/// the one under the pointer cannot be drawn at nothing, and the one test that asks the desktop that
-/// question gives the app's own menu window a single step of alpha instead (see
-/// `a_standing_menu` in `pin_menu`). Nothing else here is asked which window a press would reach.
+/// GOTCHA: it does not answer the hit test — a layered window at alpha 0 is skipped by
+/// `WindowFromPoint`, which returns whatever is behind it. The one test that asks that gives the
+/// app's menu window alpha 1/255 instead
+/// (`src/ui/preview_window/tests/pin_menu.rs::a_standing_menu`).
 ///
-/// **`WS_VISIBLE` at create time is the one thing that must not happen**, because a window created
-/// visible is activated wherever it stands — that, and not the box it is put at, is what takes the
-/// keyboard out of the user's terminal. The window is made hidden, made unseen, shown unactivated.
+/// GOTCHA: never create with `WS_VISIBLE` — a visible top-level window activates at creation
+/// (activation, not the box, takes the keyboard); create hidden, apply unseen, show unactivated.
+/// `tests/no_window_reaches_the_desktop.rs` scans test-module source for this.
 ///
-/// `extra` is the bits a caller's own window needs on top of those three (a stand-in born topmost, a
-/// card's menu against), and they are added to them rather than replacing any. A class of a test's
-/// own is registered with the module's instance; `a_window_of_the_suite_of` is the same window in an
-/// instance a caller registered its class with.
+/// `extra` is ORed on top of `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` and the style
+/// gets `WS_POPUP` (e.g. `WS_EX_TOPMOST` for a player stand-in).
+/// `a_window_of_the_suite_of` takes an explicit `hinstance`; `a_window_of_the_suite_kept_back`
+/// returns the window hidden for a caller that shows it itself.
 ///
-/// **Layering a window of the desktop's is a plain road on any Windows this app runs on**, and the
-/// manifest is what makes it one: declaring the Windows the app supports is what turns the pre-Win8
-/// semantics off, and one of those is that a window may not be layered at all (see `build.rs`, and
-/// `pin_film_host`, which relies on the same declaration for the layered child it makes).
+/// GOTCHA: layered children (`WS_CHILD` + `WS_EX_LAYERED`) need the manifest's supportedOS
+/// declaration — pre-Win8 semantics refuse them (error 87; see `build.rs` and
+/// `src/ui/preview_window/pin_chrome_strips.rs::take_the_strips_up`). These suite windows are
+/// top-level; a real pin window built in a test gets its layered strips the same way the app
+/// does.
 pub(super) unsafe fn a_window_of_the_suite(
     extra: WINDOW_EX_STYLE,
     class: PCWSTR,
@@ -789,9 +753,10 @@ pub(super) unsafe fn a_window_of_the_suite(
     }
 }
 
-/// The same window of the suite's own, in the instance a caller registered its class with: the erase
-/// probe registers a class with `lpfnWndProc` of its own, and a window of it has to be made in the
-/// instance that class was registered in.
+/// `a_window_of_the_suite` with an explicit `HINSTANCE` (the only caller passes the module
+/// handle). The erase probe in `src/ui/preview_window/tests/pin_film_host_window.rs` registers a
+/// class with its own `lpfnWndProc` in the module instance and calls
+/// `a_window_of_the_suite_kept_back_in` with that handle.
 pub(super) unsafe fn a_window_of_the_suite_of(
     hinstance: HINSTANCE,
     extra: WINDOW_EX_STYLE,
@@ -807,10 +772,11 @@ pub(super) unsafe fn a_window_of_the_suite_of(
     hwnd
 }
 
-/// The same window before it is shown: what a test keeps back for a road that shows it itself — the
-/// placement that puts a player's window back in its band, the tick that finds a player drawing — so
-/// that whenever it does appear it is already a window nothing of it is drawn of and nothing of the
-/// user's is activated.
+/// `a_window_of_the_suite` before `show_a_window_of_the_suite`: hidden on return, for a test
+/// that shows or places it itself (`src/ui/preview_window/tests/pin_menu.rs::a_standing_menu`,
+/// `src/ui/preview_window/tests/probes.rs::stand_a_player_window`,
+/// `src/ui/preview_window/tests/pin_zoom.rs`), so whenever it appears it is
+/// already layered alpha 0 and non-activating.
 pub(super) unsafe fn a_window_of_the_suite_kept_back(
     extra: WINDOW_EX_STYLE,
     class: PCWSTR,
@@ -832,19 +798,19 @@ pub(super) unsafe fn a_window_of_the_suite_kept_back(
     }
 }
 
-/// The same window of the suite's own, kept back and made in an instance of a caller's own — the erase
-/// probe registers a class with `lpfnWndProc` of its own and makes its windows in the instance it
-/// registered it with (see `a_window_of_the_suite_of`).
+/// The single road every window of the suite's own is made by: creates with `hinstance` and
+/// `class`, hidden (`style | WS_POPUP`, never `WS_VISIBLE`), layered alpha 0
+/// (`keep_a_window_of_the_suite_unseen`), recorded in `THE_WINDOWS_OF_THE_SUITE`, and returned
+/// for the caller to show and put away.
 ///
-/// The three together: made hidden, made unseen, and left for the caller to show. `WS_POPUP` is added
-/// to the style because every window of the suite's own is a window of the desktop's rather than a
-/// child of another — a child cannot activate, and a child of a window here is a window a test makes
-/// itself, with `WS_CHILD` named where it does.
+/// `WS_POPUP` is forced: suite windows are top-level (a child cannot activate; children are made
+/// by the test itself with `WS_CHILD`). The erase probe registers a custom class in the module
+/// instance and calls this directly
+/// (`src/ui/preview_window/tests/pin_film_host_window.rs::an_erase_is_clipped_out_of_a_childs_box_where_the_window_asks_it_to_be`).
 ///
-/// **The caller puts it away**, and with `put_away_a_window_of_the_suite` rather than a
-/// `DestroyWindow` of its own: the window goes into the ledger the room's tripwire reads as it is
-/// made, and only that road takes it out again. A window of this road left standing is a window of
-/// the desktop's handed to the next test to enumerate (see `THE_WINDOWS_OF_THE_SUITE`).
+/// CONTRACT: the caller holds the room on this thread and puts the window away with
+/// `put_away_a_window_of_the_suite`; only that removes it from the ledger. A leftover window is
+/// handed to the next desktop-enumerating test (see `THE_WINDOWS_OF_THE_SUITE`).
 pub(super) unsafe fn a_window_of_the_suite_kept_back_in(
     hinstance: HINSTANCE,
     extra: WINDOW_EX_STYLE,
@@ -852,13 +818,10 @@ pub(super) unsafe fn a_window_of_the_suite_kept_back_in(
     style: WINDOW_STYLE,
     box_: ScreenRegion,
 ) -> HWND {
-    // **This is the road every window of the suite's own is made by, and it asks for the room.**
-    // A window of the suite's own is a window of the desktop's that outlives the test that made it
-    // if that test drops the handle instead of destroying it, and the picker that decides which
-    // window is the source prefers the largest one it can see — so one of these made outside the
-    // room is a source handed to whichever test is next to enumerate the desktop. A test that
-    // forgets the line is therefore not a style question; it is the flake itself. Asked of the
-    // thread and not of the process, because the flag says nothing about *which* test is inside it.
+    // Every suite window funnels through here and must already hold the room on this thread
+    // (`THE_ROOM_IS_TAKEN` is process-wide and does not name the thread, so both flags are
+    // checked). A suite window made outside the room can outlive its test and be picked as the
+    // larger source by the next test's window enumeration.
     let this_test_holds_the_room =
         THE_ROOM_IS_TAKEN.load(Ordering::SeqCst) && THIS_THREAD_TOOK_THE_ROOM.with(Cell::get);
     assert!(
@@ -866,8 +829,8 @@ pub(super) unsafe fn a_window_of_the_suite_kept_back_in(
         "{}",
         a_window_of_the_suite_outside_the_room()
     );
-    // SAFETY: the class is one this process registered, in the instance handed in, and the window is
-    // made at a box inside the desktop the caller named.
+    // SAFETY: class is one this process registered, `hinstance` is its instance, and the box is a
+    // caller-named screen rect with each axis clamped to >= 1 px.
     let hwnd = unsafe {
         CreateWindowExW(
             extra | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -887,9 +850,9 @@ pub(super) unsafe fn a_window_of_the_suite_kept_back_in(
     .expect("a window of the suite's own");
     // SAFETY: the window is this call's own, and the alpha is what makes it drawn as nothing.
     unsafe { keep_a_window_of_the_suite_unseen(hwnd) };
-    // Into the ledger the tripwire reads: from here this window is one the test that made it owes
-    // the test after it, and nothing but `put_away_a_window_of_the_suite` takes it back out. Written
-    // under the room, which this call has already asserted, so the ledger is one test's at a time.
+    // Into the ledger the tripwire reads: from here the making test owes this window to the next
+    // test, and only `put_away_a_window_of_the_suite` takes it out. Written under the room this
+    // call already asserted, so the ledger is one test's at a time.
     THE_WINDOWS_OF_THE_SUITE
         .lock()
         .unwrap_or_else(|held| held.into_inner())
@@ -901,24 +864,19 @@ pub(super) unsafe fn a_window_of_the_suite_kept_back_in(
     hwnd
 }
 
-/// **Put a window of the suite's own away**, and take it out of the ledger the tripwire reads.
+/// Put a suite window away and remove it from `THE_WINDOWS_OF_THE_SUITE`; the road every test
+/// with a suite window ends by.
 ///
-/// This is the road every test that stands a window of the suite's own ends by, and the reason it is
-/// one road rather than a `DestroyWindow` at each end is the bug it exists for: dropping the handle
-/// leaves the window on the desktop, the picker that chooses a film's source prefers the largest
-/// window it can see, and the test that fails is whichever one comes next with a smaller window of its
-/// own. A helper that says what is owed is what a test can be held to; `DestroyWindow` says nothing
-/// about a window that was never asked for.
-///
-/// It is deliberately not tolerant of a window the ledger does not know: that would be a window of
-/// another kind being put away down this road, and the ledger would grow by one for a window that was
-/// never counted — so the panic below is the other half of the tripwire, and it is what catches a
-/// put-away that has drifted from its make.
+/// WHY one road instead of `DestroyWindow`: dropping a handle leaves the window on the desktop,
+/// and the window picker prefers the largest visible window of the process
+/// (`src/ui/preview_window/ffplay_window.rs::enum_windows_callback`), so the next test's smaller
+/// window loses to it. The ledger assert catches a put-away/make drift or a second put-away.
 ///
 /// # Panics
 ///
-/// If the window is not one the suite is holding — put away twice, or never made by a road of the
-/// suite's own.
+/// If `hwnd` is not in the ledger — never made by `a_window_of_the_suite`,
+/// `a_window_of_the_suite_of` or `a_window_of_the_suite_kept_back`, or already put away — or if
+/// `DestroyWindow` fails.
 pub(super) unsafe fn put_away_a_window_of_the_suite(hwnd: HWND) {
     let held = THE_WINDOWS_OF_THE_SUITE
         .lock()
@@ -937,16 +895,15 @@ pub(super) unsafe fn put_away_a_window_of_the_suite(hwnd: HWND) {
     // SAFETY: the window is one of the suite's own, still standing, and this is the call that takes it
     // off the desktop.
     unsafe { DestroyWindow(hwnd) }.expect("a window of the suite's own goes");
-    // Taken out after the destroy and not before: a destroy that fails has left the window standing,
-    // and the ledger is the only thing that says so to the next test.
+    // Taken out after a successful destroy, not before: a failed destroy leaves the window
+    // standing, and the ledger is the only thing that tells the next test so.
     THE_WINDOWS_OF_THE_SUITE
         .lock()
         .unwrap_or_else(|held| held.into_inner())
         .retain(|window| window.hwnd != hwnd.0 as isize);
 }
 
-/// Every window of the suite's own the ledger is still holding: what the test before this one did not
-/// put away.
+/// Snapshot of the ledger: suite windows the previous holder did not put away.
 fn the_windows_of_the_suite_left_behind() -> Vec<SuiteWindow> {
     THE_WINDOWS_OF_THE_SUITE
         .lock()
@@ -959,7 +916,7 @@ fn the_windows_of_the_suite_left_behind() -> Vec<SuiteWindow> {
         .collect()
 }
 
-/// The test that held the room when it was last taken, for the tripwire's message.
+/// Name of the test that last took the room (`"no test before this one"` if none).
 fn the_test_that_held_the_room_last() -> String {
     THE_TEST_THAT_HELD_THE_ROOM
         .lock()
@@ -968,13 +925,15 @@ fn the_test_that_held_the_room_last() -> String {
         .unwrap_or_else(|| String::from("no test before this one"))
 }
 
-/// Put the bits and the alpha on a window that is on the desktop and not of the user's: the layered
-/// style, no activation, no taskbar button, and a whole-window alpha of 0 — see
-/// `a_window_of_the_suite` for why it is this rather than a box off every display.
+/// Make a window composited-as-nothing in place: `WS_EX_LAYERED | WS_EX_NOACTIVATE |
+/// WS_EX_TOOLWINDOW` and `SetLayeredWindowAttributes` alpha 0 with `LWA_ALPHA`.
 ///
-/// Additive, because the window may be one of the app's own with bits of its own to keep (a hover's
-/// host wears four): what is asked of it here is that it be composited as nothing, not that it be
-/// made a window of another kind.
+/// Additive for app-created windows with ex bits of their own to keep (the hover film host wears
+/// four: `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT`,
+/// `src/ui/preview_window/hover_film_host.rs::create`); it makes a window invisible, not a window
+/// of another kind.
+/// GOTCHA: the ex-style write happens only when `WS_EX_LAYERED` is absent — an already-layered
+/// window keeps its other ex bits and only gets the alpha below.
 pub(super) unsafe fn keep_a_window_of_the_suite_unseen(hwnd: HWND) {
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let unseen =
@@ -988,20 +947,16 @@ pub(super) unsafe fn keep_a_window_of_the_suite_unseen(hwnd: HWND) {
         .expect("a window of the suite's own, at no alpha");
 }
 
-/// Show a window of the suite's own: unactivated, which is the other half of a window nothing is
-/// taken from (see `a_window_of_the_suite`).
+/// Show a suite window unactivated (`SW_SHOWNOACTIVATE`), so it is on the desktop without taking
+/// focus (see `a_window_of_the_suite`).
 pub(super) unsafe fn show_a_window_of_the_suite(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
 }
 
-/// **The road the suite's windows are made by, read back off one of them**: on the desktop and
-/// visible to the window manager, drawn as nothing, and wearing the two bits that keep it out of
-/// the user's taskbar and out of their keyboard.
-///
-/// What the other tests here hold to is what the app does with a window; this holds the window the
-/// suite hands them to what the user is owed, because the two shapes that break that — a create in
-/// `WS_VISIBLE`, a show that activates — are what `tests/no_window_reaches_the_desktop.rs` reads the
-/// source for, and a scan of the source cannot ask a window what it turned out to be.
+/// The suite window road read back off a live window: `IsWindowVisible` true, layered at alpha 0
+/// with `LWA_ALPHA`, `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` set, not foreground.
+/// Complements `tests/no_window_reaches_the_desktop.rs`, which scans source text for `WS_VISIBLE`
+/// creation and activating shows but cannot inspect a live window.
 #[test]
 fn a_window_of_the_suite_is_on_the_desktop_and_drawn_as_nothing() {
     let _room = the_room_to_itself();

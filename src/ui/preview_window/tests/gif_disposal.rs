@@ -1,21 +1,21 @@
-//! A GIF's canvas: what each frame paints onto it, and what that frame's own disposal method asks
-//! the canvas to do with the paint before the next frame is drawn.
+//! GIF canvas disposal fixtures: what `GifCanvas` composites per frame and how each frame's
+//! `dispose` method clears or restores the canvas for the next frame
+//! (`src/ui/preview_window/pixels.rs::GifCanvas`).
 
 use super::*;
 
-/// The colours every fixture is written with, as GIF colour indices 0 to 3: black, white, red and
-/// blue.
+/// Fixture palette, GIF colour indices 0..=3: black, white, red, blue.
 const PALETTE: [u8; 12] = [0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255];
 
-/// What a pixel of a fixture is, in the RGBA order a GIF's canvas holds: straight alpha, four bytes
-/// to the pixel.
+/// Fixture pixel in `GifCanvas` order: RGBA, straight alpha, 4 bytes per pixel; `NOTHING` is
+/// transparent.
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
 const NOTHING: [u8; 4] = [0, 0, 0, 0];
 
-/// One frame of a fixture: the rectangle it paints, the colour it paints it in, and what it asks
-/// the canvas to do with that rectangle once it has been shown.
+/// One fixture frame: square rect at `left`/`top` of size `side`, palette index `colour`, and the
+/// disposal method applied after the frame is shown.
 struct Painted {
     left: u16,
     top: u16,
@@ -24,8 +24,9 @@ struct Painted {
     dispose: gif::DisposalMethod,
 }
 
-/// A four-by-four GIF written by the `gif` crate's own encoder: a real file of real frame records,
-/// which is what both of this app's readers are handed.
+/// Write a 4x4 GIF through the `gif` crate encoder: real frame records, the same input both
+/// readers get (`src/ui/preview_window/animated.rs::load_animated_gif`,
+/// `src/ui/preview_window/pin_index.rs::walk_animated_gif`).
 fn a_gif(path: &Path, frames: &[Painted]) {
     let mut bytes = Vec::new();
     {
@@ -50,8 +51,8 @@ fn a_gif(path: &Path, frames: &[Painted]) {
     std::fs::write(path, bytes).expect("a written GIF");
 }
 
-/// Every frame of a GIF as the canvas stands when it is shown: composited onto the canvas and then
-/// disposed of exactly as a reader of `GifCanvas` does it.
+/// Canvas RGBA after each frame's `composite`, before its `dispose`: the order a `GifCanvas`
+/// reader runs (`composite` -> snapshot -> `dispose`).
 fn canvases_of(path: &Path) -> Vec<Vec<u8>> {
     let file = File::open(path).expect("a fixture file");
     let mut options = gif::DecodeOptions::new();
@@ -72,22 +73,24 @@ fn canvases_of(path: &Path) -> Vec<Vec<u8>> {
     canvases
 }
 
-/// One pixel of a canvas, which holds a GIF's frames in the file's own RGBA order.
+/// Four bytes at `(x, y)` of a `width`-stride buffer: RGBA for a `GifCanvas` snapshot, BGRA for a
+/// decoded `media.frames` frame (compare through `bgra`).
 fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let at = ((y * width + x) * 4) as usize;
 
     pixels[at..at + 4].try_into().expect("four bytes")
 }
 
-/// The same pixel as a picture of this app holds it, which is BGRA: the frames a decode hands over
-/// are turned round on their way to the window (see `rgba_to_bgra`).
+/// Reorder an RGBA pixel into the BGRA `ImageFrame` order (`src/ui/preview_window/pixels.rs::rgba_to_bgra`); decoding converts
+/// RGBA -> BGRA on the way to the window
+/// (`src/ui/preview_window/animated.rs::decode_gif_frame_to_image`).
 fn bgra(colour: &[u8; 4]) -> [u8; 4] {
     let converted = rgba_to_bgra(colour);
 
     [converted[0], converted[1], converted[2], converted[3]]
 }
 
-/// A folder of its own for a fixture, which every test here removes when it is done.
+/// Per-test fixture folder under the temp dir; each test removes it at the end.
 fn folder(name: &str) -> PathBuf {
     let folder = std::env::temp_dir()
         .join("rhp-gif-disposal-fixtures")
@@ -97,9 +100,8 @@ fn folder(name: &str) -> PathBuf {
     folder
 }
 
-/// **A frame that asks for its background back takes its own rectangle with it**, so the frame
-/// shown after it has no ghost of what it painted — while everything outside that rectangle stands
-/// as the frame before left it.
+/// `gif::DisposalMethod::Background` clears only the frame's own clamped rect to transparent; pixels
+/// outside that rect keep what the previous frame left.
 #[test]
 fn a_frame_disposed_to_the_background_leaves_no_trail() {
     let folder = folder("background");
@@ -147,9 +149,8 @@ fn a_frame_disposed_to_the_background_leaves_no_trail() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A frame that asks for the previous picture back puts back what its own rectangle held before
-/// it was painted on**, so a shape that covers the canvas leaves the canvas underneath it and not
-/// what it painted.
+/// `gif::DisposalMethod::Previous` restores the canvas rect saved before the frame painted, so the
+/// next frame composites over the pre-frame picture, not over the frame's paint.
 #[test]
 fn a_frame_disposed_to_the_previous_puts_back_the_picture_under_it() {
     let folder = folder("previous");
@@ -198,9 +199,9 @@ fn a_frame_disposed_to_the_previous_puts_back_the_picture_under_it() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **The player disposes of every frame it composites**, which is what makes a GIF play without
-/// the smear: the canvas its frames are scaled out of is the one the file's own frame records
-/// describe, frame by frame, and not a canvas that only ever adds to itself.
+/// `load_animated_gif` disposes every frame it composites, so the played canvas follows the
+/// file's `dispose` records instead of only accumulating paint
+/// (`src/ui/preview_window/animated.rs::load_animated_gif`).
 #[test]
 fn the_player_disposes_of_every_frame_it_composites() {
     let folder = folder("player");

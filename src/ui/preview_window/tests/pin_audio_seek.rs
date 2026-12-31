@@ -1,9 +1,9 @@
 use super::*;
 use crate::config::config::{AudioSeek, DEFAULT_AUDIO_SEEK, DEFAULT_PIN_MODE_AUDIO_SEEK};
 
-/// The two `Audio Seek` settings, put where a test asks and put
-/// back when the guard is dropped, so a test beside this one is
-/// answered with the machine's own.
+/// `Audio Seek` test guard: `put(hover, pin)` sets `crate::CONFIG.audio_seek` / `crate::CONFIG.pin_mode_audio_seek`, and `Drop` restores the previous values so tests in this module do not leak settings into each other.
+///
+/// ORDER: `put(hover, pin)` — first arg is the hover setting (`audio_seek`), second the pin setting (`pin_mode_audio_seek`).
 struct SeekSettings {
     hover: AudioSeek,
     pin: AudioSeek,
@@ -32,11 +32,9 @@ impl Drop for SeekSettings {
     }
 }
 
-/// Where a pinned sound starts is the pin's own setting's answer,
-/// and where a hovered one is the hover's: the two are two answers
-/// to one question, so a configuration that names them differently
-/// is answered differently by the two consults — the pin's player
-/// starts where the pin says, and the hover's where the hover says.
+/// Where a sound starts is two settings: `current_audio_seek()` reads `config.audio_seek` (hover) and `current_pin_mode_audio_seek()` reads `config.pin_mode_audio_seek` (pin); each is read at player start.
+///
+/// CONTRACT: `src/ui/preview_window/event_loop.rs` starts a hovered sound from `current_audio_seek()`; `src/ui/preview_window/pin_install.rs` starts a pinned sound from `current_pin_mode_audio_seek()`. Test sets them differently and asserts each consult returns its own field.
 #[test]
 fn a_pinned_sound_starts_where_the_pin_says_a_hover_does_not_have_to() {
     let _room = the_room_to_itself();
@@ -66,12 +64,9 @@ fn a_pinned_sound_starts_where_the_pin_says_a_hover_does_not_have_to() {
     );
 }
 
-/// The two settings start at their own answers: a pin at the
-/// beginning, a hover where the sound was left. Which is which is
-/// what the defaults are, so a configuration that names neither —
-/// one written before either setting existed — is answered with
-/// the beginning by the pin's consult and with the memory by the
-/// hover's.
+/// Defaults: `DEFAULT_PIN_MODE_AUDIO_SEEK == AudioSeek::Start` (a pin starts at 0.0), `DEFAULT_AUDIO_SEEK == AudioSeek::Remember` (a hover resumes where left).
+///
+/// A config naming neither (older file, or default init in `src/config/config/app_config.rs`) gets these; the consults also fall back to them on a poisoned `CONFIG` lock.
 #[test]
 fn the_two_settings_start_at_their_own_answers() {
     assert_eq!(
@@ -86,22 +81,15 @@ fn the_two_settings_start_at_their_own_answers() {
     );
 }
 
-/// Whether the position of the sound on screen is written down
-/// as its card is repainted is the answer of the setting that
-/// governs that sound: the pin's own setting for a pinned file,
-/// the hover's for a hovered one. The two are two answers to one
-/// question, so a configuration that names them differently is
-/// answered differently by the two — a pin whose own setting is
-/// `Remember` keeps its position even where the hover's is not,
-/// and a hover keeps its even where the pin's is not.
+/// `position_is_remembered(pinned)` selects `config.pin_mode_audio_seek` for a pin and `config.audio_seek` for a hover, and returns true iff that setting is `AudioSeek::Remember`.
+///
+/// Caller: `src/ui/preview_window/event_loop.rs` writes the card clock with `audio_seek::remember` only when `position_is_remembered(pinned())`; Start/Middle/Random write nothing. Test sets opposite values and asserts each sound follows only its own setting.
 #[test]
 fn the_position_written_down_is_what_the_sound_s_own_setting_says() {
     let _room = the_room_to_itself();
 
-    // The pin's setting is the one that resumes a pinned sound
-    // and the hover's the one that resumes a hovered one, so each
-    // keeps its position under its own setting and neither under
-    // the other's.
+    // Each sound follows its own setting: hover reads `audio_seek`, pin reads `pin_mode_audio_seek`;
+    // `put(hover, pin)` makes them opposite so neither can pass on the other's answer.
     let _settings = SeekSettings::put(AudioSeek::Start, AudioSeek::Remember);
     assert!(
         position_is_remembered(true),

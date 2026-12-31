@@ -1,12 +1,13 @@
 use super::*;
 
-// The `Text → Render HTML` switch, stood by the page tests below (see `pin_keys`).
+// `Text → Render HTML` switch (`render_html`), stood by the page tests below; guard in
+// `src/ui/preview_window/tests/pin_keys.rs::RenderHtml`.
 use super::pin_keys::RenderHtml;
 
-/// A keyboard placement of one item, at the size and mode the figures are easy to
-/// read in: the media's own size at 100%, and `Best Position`, so the place comes
-/// out of the room beside the item alone. `columns` is whether the item is read as
-/// a row of its view or as a box item — see `KeyboardPlacement`.
+/// Builds a `KeyboardPlacement` for one item: `follow_cursor: false` (`Best Position`), own-size
+/// `Percent(100)` scale, `bypass_placement: false`. `columns` feeds `row_shaped` in
+/// `compute_keyboard_layout` (a row needs `columns && width >= height * 4`). XREF:
+/// `src/ui/preview_window/layout.rs::KeyboardPlacement`.
 fn keyboard_placement(
     item: (i32, i32, i32, i32),
     avoid: Option<ScreenRegion>,
@@ -23,10 +24,10 @@ fn keyboard_placement(
     }
 }
 
-/// A keyboard preview of a row is placed in the room past the region the `Avoid`
-/// setting keeps it off, so a row is cleared only as far as the setting asks: past
-/// every column at `Avoid Details`, and only past the name at `Avoid Filename`,
-/// where the columns drawn after the name are the room the preview takes.
+/// A keyboard row (`columns == true`, width >= 4 * height) is placed just past `avoid.right`:
+/// `Placement -> Avoid -> Details` clears every column (`pos_x = region_right + gap`), `Filename`
+/// only the drawn name, leaving columns after the name coverable; a narrower region leaves more of
+/// the row for the preview.
 #[test]
 fn a_keyboard_rows_tail_begins_at_the_region_it_is_kept_off() {
     let row = (0, 100, 1000, 140);
@@ -53,20 +54,16 @@ fn a_keyboard_rows_tail_begins_at_the_region_it_is_kept_off() {
     );
 }
 
-/// A row is a row whatever the window is doing: a `Details` row of a window
-/// narrower than half the display still takes its placement from the region the
-/// `Avoid` setting keeps it off — past the name, past the `Name` column, past the
-/// row's columns — rather than from its own right edge, which is where the same
-/// row read as a box would put its preview at every one of those settings. The row
-/// below is a sixth of the display across, its text written into the left end of
-/// it, as `Details` draws one.
+/// A row is placed from its `Avoid` region's right edge, not its box's right edge: a `Details` row
+/// 420 px wide in the 1000 px work area, text in the left end, regions for the name (right 180),
+/// `Name` column (220) and all columns (418) each give `pos_x = region_right + gap`. Read as a box
+/// it would anchor at `item_rect.right + gap` (430) for every region.
 #[test]
 fn a_rows_placement_is_measured_from_the_region_whatever_the_window_is() {
     let row = (0, 100, 420, 124);
     let gap = logical_px(TEST_DPI, KEYBOARD_GAP_PIXELS);
 
-    // The region each way of avoiding keeps off, and the edge it leaves the
-    // preview past: the name's own width, the `Name` column, and the columns.
+    // (region, region.right, label): name box, `Name` column, all columns.
     let regions = [
         ((12, 103, 180, 122), 180, "past the name"),
         ((12, 103, 220, 122), 220, "past the `Name` column"),
@@ -84,8 +81,7 @@ fn a_rows_placement_is_measured_from_the_region_whatever_the_window_is() {
         assert_eq!(layout.pos_x, region_right + gap, "{what}");
     }
 
-    // Which leaves the name's placement inside the row it belongs to, where the
-    // row's own right edge would have put it had the row been read as a box.
+    // Name-region placement (190) is inside the row (right edge 420); box placement (430) is not.
     let past_the_name = compute_keyboard_layout(
         keyboard_placement(row, Some((12, 103, 180, 122)), true),
         bounds(),
@@ -101,9 +97,9 @@ fn a_rows_placement_is_measured_from_the_region_whatever_the_window_is() {
     );
 }
 
-/// An item that draws nothing beside its name — the label under an icon — is a box
-/// item: its preview is placed beside the box itself whichever region is kept off,
-/// since the label is a piece drawn inside that box and not a row of the view.
+/// A box item (label under an icon: not row-shaped) anchors at the item rect's edges, not the label
+/// inside it: `pos_x = item_rect.right + gap` whether `avoid` is the label or `None` (no overlap
+/// past the item edge, so `avoiding_text` leaves it).
 #[test]
 fn a_box_items_tail_is_its_own_edge_and_not_its_labels() {
     let tile = (0, 100, 120, 220);
@@ -119,11 +115,12 @@ fn a_box_items_tail_is_its_own_edge_and_not_its_labels() {
     }
 }
 
-/// A row the placement was given no region for is placed by the position mode
-/// alone: it is anchored at its middle, the way a hover over it is read, and the
-/// preview is allowed to cover it. No keyboard preview is asked this way — the hook
-/// reads `Avoid Nothing` as `Avoid Filename` (see `KeyboardPlacement`) — and the
-/// answer is what a caller with no region to be placed from gets.
+/// A row-shaped item with `avoid: None` falls through to middle anchoring:
+/// `compute_keyboard_layout` anchors a tailless row at `(item_left + item_right) / 2` (like a
+/// mouse hover) and `Best Position` places past it (`pos_x = 500 + gap`); the preview may cover
+/// the row.
+/// Production keyboard hovers pass `Some` (`Placement -> Avoid -> Nothing` reads as `Filename`; see
+/// `src/shell/explorer_hook/views.rs::HoveredItem::keyboard_avoid_box`).
 #[test]
 fn a_keyboard_row_with_nothing_kept_off_is_placed_by_position_alone() {
     let layout = compute_keyboard_layout(
@@ -136,13 +133,11 @@ fn a_keyboard_row_with_nothing_kept_off_is_placed_by_position_alone() {
     assert_eq!(layout.pos_x, 510, "half the row's width, and the gap");
 }
 
-/// A page — a PDF's, or one a document was drawn as — is drawn at the room the display
-/// has, because the room is free quality there. Every setting at or above
-/// `100%` asks for at least that room, so they are one setting for a page; only
-/// a setting below it is a size the user picked, and it is answered by
-/// reducing the fitted size rather than by ignoring it. Which page setting is
-/// read is the kind's own: a PDF page follows `ebook_scale` and a page drawn for
-/// a document follows `document_scale`, and neither moves for the picture scale.
+/// A page-like kind follows its own display-room scale via `fit_reduced`: `FitToScreen` and
+/// `Percent(n >= 100)` become `FitToScreen`; `Percent(n < 100)` becomes `FitToScreenReduced(n)`
+/// (room reduced, not ignored). PDF follows `ebook_scale` (`Ebook`), a drawn document follows
+/// `document_scale` (`Document`); `picture` moves neither. Test pins `.pdf`/`ebook_scale` with
+/// `picture` varied to 400%.
 #[test]
 fn a_page_takes_the_room_the_display_has() {
     let pdf = PathBuf::from(r"C:\docs\report.pdf");
@@ -212,11 +207,9 @@ fn a_page_takes_the_room_the_display_has() {
     );
 }
 
-/// A document's scale means the room the display has rather than the size the file
-/// asks for, so `Fit to Screen` is the whole of that room and a percentage is a
-/// share of it — half the display at `50%`, a tenth at `10%` — whatever scale the
-/// pictures beside it are drawn at. A share the configuration can hold but the menu
-/// does not offer is honored rather than rounded to a menu entry.
+/// An SVG drawing's `vector_scale` (`fit_reduced`): `FitToScreen` is the whole room; 75/50/25/10%
+/// -> `FitToScreenReduced(n)`; a config share off the menu (60%) is honored. `Percent(100)`,
+/// `Percent(400)` and `FitToScreen` all mean the whole room; `picture` scale does not move it.
 #[test]
 fn a_document_is_drawn_at_its_share_of_the_room() {
     let svg = PathBuf::from(r"C:\art\clock.svg");
@@ -286,17 +279,16 @@ fn a_document_is_drawn_at_its_share_of_the_room() {
     }
 }
 
-/// A sound is laid out over a share of the display, the share the Audio
-/// Scaling setting names: the room its card is measured at is the work
-/// area of the display the pointer is on times that share, at the
-/// display's own DPI. The width room is the share of the width plus
-/// twice the card's own margin — the padding the card is drawn inside,
-/// read at the font size the card is built at for the share, which is
-/// the default text size scaled by the share's fraction of the 10%
-/// anchor — and the height room is the plain share of the height, which
-/// is only the guard that answers a too-short room with nothing. The
-/// answer carries the font size the card is built at alongside the
-/// room.
+/// `src/ui/preview_window/dimensions.rs::audio_box_room` for `audio_scale` share
+/// `s = min(target_scale, 1.0)`:
+/// - `width = round(s * work_width) + 2 * padding`, padding from `TextMetrics::new(dpi,
+///   audio_font_scale_percent(scale))` (card's own margin at that font size);
+/// - `height = round(s * work_height)` (only the too-short-room guard; card height is
+///   content-driven);
+/// - `font_scale_percent = round(125 * s / 0.10)` (`DEFAULT_TEXT_FONT_SCALE_PERCENT` scaled from
+///   the 10% anchor `DEFAULT_AUDIO_SCALE_PERCENT`).
+///
+/// UNIT: px, percent.
 #[test]
 fn a_sound_is_laid_out_over_its_share_of_the_display() {
     let display = ScreenBounds {
@@ -327,10 +319,10 @@ fn a_sound_is_laid_out_over_its_share_of_the_display() {
     }
 }
 
-/// A font is drawn at a share of the room the way a document is, and it is the fourth
-/// setting of its own: the specimen is a page of this app's making, so the share decides
-/// how large the type is drawn — and what a PDF, a document and a page are configured at
-/// leaves it where it is.
+/// A font specimen follows its own `font_scale` display-room share (`fit_reduced`), independent of
+/// picture/vector/ebook/document: default `Percent(DEFAULT_FONT_SCALE_PERCENT)` (50) ->
+/// `FitToScreenReduced(50)`; 75/50/25/10 -> `FitToScreenReduced(n)`; `FitToScreen`/`>=100%` ->
+/// `FitToScreen`.
 #[test]
 fn a_specimen_is_drawn_at_its_share_of_the_room() {
     let font = PathBuf::from(r"C:\fonts\Inter-Regular.woff2");
@@ -390,7 +382,7 @@ fn a_specimen_is_drawn_at_its_share_of_the_room() {
         );
     }
 
-    // A file that is not a font keeps the picture scale, whatever the specimen's is.
+    // Non-font `.png`: follows `picture` (`Percent(200)`), not `font` (`Percent(10)`).
     let png = PathBuf::from(r"C:\art\photo.png");
     assert_eq!(
         effective_preview_scale(
@@ -407,9 +399,9 @@ fn a_specimen_is_drawn_at_its_share_of_the_room() {
     );
 }
 
-/// The picture scale is about another kind of preview, so a document's size does
-/// not move when it does: the two settings are read one each rather than one for
-/// both.
+/// `vector_scale` and `picture_scale` are separate settings: `.svg` with default `vector_scale`
+/// (`FitToScreen`) stays `FitToScreen` whatever `document`/`ebook`/`font` say; `.png` follows
+/// `picture` (`Percent(200)`) whatever those say.
 #[test]
 fn a_documents_size_is_not_the_pictures_setting() {
     let svg = PathBuf::from(r"C:\art\clock.svg");
@@ -431,8 +423,7 @@ fn a_documents_size_is_not_the_pictures_setting() {
         "a document follows its own share, not a page's"
     );
 
-    // And a picture is still drawn at the picture scale, whatever the document
-    // settings say.
+    // `.png` follows `picture` (`Percent(200)`), not `vector`/`ebook`/`document`/`font`.
     let png = PathBuf::from(r"C:\art\photo.png");
     assert_eq!(
         effective_preview_scale(
@@ -450,14 +441,12 @@ fn a_documents_size_is_not_the_pictures_setting() {
     );
 }
 
-/// A share of the fitted size is not a share of the media's own size, and the
-/// difference is the point: `50%` is half the media — the same size whatever
-/// room it has — while a reduced fit is half of what the room would have
-/// allowed, so it grows with the room.
+/// `FitToScreenReduced(n)` multiplies the fitted scale by `n/100` (`scale_in_room` `fit_share`), so
+/// it grows with the room; `Percent(n)` is n% of the media's own size, capped at the fit.
+/// UNIT: integer px after `scale_dimensions` rounds/clamps.
 #[test]
 fn reduces_the_fitted_size_by_the_configured_share() {
-    // 800 by 600 in a 400 by 300 room: the fit is half the media's size, so
-    // half of the fit is a quarter of it.
+    // 800x600 in a 400x300 room: fit is 400x300; Reduced(50) -> 200x150, Reduced(25) -> 100x75.
     assert_eq!(
         scale_dimensions(800, 600, 400, 300, PreviewScale::FitToScreen),
         (400, 300)
@@ -471,8 +460,8 @@ fn reduces_the_fitted_size_by_the_configured_share() {
         (100, 75)
     );
 
-    // The same media in a room that allows all of it: 50% of the media is 400
-    // by 300, while half of the fitted 800 by 600 is not.
+    // Room 1900x1000 fits the media whole: Percent(50) -> 400x300; Reduced(50) halves the room to
+    // 950x500 -> 667x500.
     assert_eq!(
         scale_dimensions(800, 600, 1900, 1000, PreviewScale::Percent(50)),
         (400, 300)
@@ -483,9 +472,9 @@ fn reduces_the_fitted_size_by_the_configured_share() {
     );
 }
 
-/// A document whose page has not been rendered yet is a spinner, and the
-/// spinner is placed at its own size: fitted to the display it would be a
-/// screen-sized square with a spinner drawn in the middle of it.
+/// A `Document` with no page yet (`office_preview::source_kind` == `SourceKind::None`) takes
+/// `Percent(100)`: `WAITING_BOX` (36 px) is drawn at its own size, not fitted to the display (a fit
+/// would make a display-sized square around the spinner).
 #[test]
 fn a_document_with_no_page_yet_waits_in_the_spinners_own_box() {
     let waiting = PathBuf::from(r"C:\docs\not-rendered-yet.docx");
@@ -514,12 +503,10 @@ fn a_document_with_no_page_yet_waits_in_the_spinners_own_box() {
     );
 }
 
-/// A page's share of the display is read for a bitmap — a workbook's corner where
-/// no page can be exported — as the same share of its own size, and the whole of
-/// the display as the bitmap at the size it is: a quarter of the room is a quarter
-/// of the picture, and a fit never stretches one to fill the screen. A reduced fit
-/// asks for the room reduced to its share, so a bitmap is asked for that share of
-/// its own size — the size the plain fit would have left it at, reduced.
+/// `bitmap_at_display_scale` (workbook raster fallback, no page can be exported): `FitToScreen` ->
+/// `Percent(100)` (own pixels; `scale_in_room` caps `Percent` at the fit, so a bitmap is never
+/// enlarged to fill the screen); `Percent(n)` and `FitToScreenReduced(n)` -> `Percent(n)` (n% of
+/// the bitmap's own size). UNIT: percent of own pixels.
 #[test]
 fn a_bitmap_follows_a_pages_share_without_being_enlarged() {
     for percent in [75, 50, 25, 10] {
@@ -542,20 +529,20 @@ fn a_bitmap_follows_a_pages_share_without_being_enlarged() {
     );
 }
 
-/// The spinner is the arc alone: the box it is drawn in is transparent, so a
-/// hover that is waiting shows a spinner rather than a square of its own.
+/// `render_loading_frame` is a transparent BGRA box with a white 270-degree arc and dark halo
+/// (`src/ui/preview_window/loading_paint.rs::render_loading_frame`): corner alpha 0, arc alpha
+/// > 200, tail/halo alpha 1..=200.
 #[test]
 fn draws_the_spinner_without_a_box_around_it() {
     let frame = render_loading_frame(64, 64, 0.0);
     assert_eq!(frame.len(), 64 * 64 * 4);
 
-    // The corners — and so the box the arc is drawn in — are nothing at all.
+    // Corners transparent: no backdrop outside the ring and halo.
     for corner in [0usize, 63, 64 * 63, 64 * 64 - 1] {
         assert_eq!(&frame[corner * 4..corner * 4 + 4], &[0, 0, 0, 0]);
     }
 
-    // The arc is drawn, and the halo under it and the arc's own tail are
-    // partly there rather than filled in.
+    // Some pixel is near-opaque (arc); some are partial (tail/halo fade).
     let alphas: Vec<u8> = frame
         .as_chunks::<4>()
         .0
@@ -569,19 +556,17 @@ fn draws_the_spinner_without_a_box_around_it() {
     );
 }
 
-/// The waiting frame is the size of the spinner in it: over a turn of the
-/// spinner, the arc and its halo reach each of the box's edges, so a spinner
-/// placed at the pointer's corner is the spinner at the pointer rather than an
-/// empty frame around one.
+/// `WAITING_BOX` (36) is the spinner frame's own size: over a quarter-turn sweep, arc and halo
+/// reach within 2 px of all four edges, so a frame placed at the pointer is the spinner, not an
+/// empty box around one.
 #[test]
 fn the_waiting_frame_is_the_size_of_the_spinner_in_it() {
     let side = office_preview::WAITING_BOX as usize;
     let (mut min_x, mut min_y) = (side, side);
     let (mut max_x, mut max_y) = (0, 0);
 
-    // The arc ends in a tail that fades to nothing, so one frame has fewer of
-    // the box's edges inked than the next: the frame is measured against the
-    // whole turn rather than against the arc's position in it.
+    // One frame inks only its 270-degree span; sample four quarter angles (0/90/180/270) so every
+    // edge is reached.
     for quarter in 0..4 {
         let angle = quarter as f32 * std::f32::consts::FRAC_PI_2;
         let frame = render_loading_frame(side as u32, side as u32, angle);
@@ -597,8 +582,7 @@ fn the_waiting_frame_is_the_size_of_the_spinner_in_it() {
         }
     }
 
-    // Nothing but the fade the halo ends in is left between the spinner and
-    // the frame it is placed in.
+    // 2 px tolerance covers the anti-aliased outer halo fade.
     assert!(
         min_x <= 2 && min_y <= 2,
         "the spinner reaches its frame's near edges, {min_x} and {min_y} of {side}"
@@ -609,9 +593,10 @@ fn the_waiting_frame_is_the_size_of_the_spinner_in_it() {
     );
 }
 
-/// A load that may be about to finish is given the delay `spinner_delay_ms` names
-/// before the spinner goes up — the same one for every kind of wait — while a delay
-/// of nothing is a spinner that goes up with the load.
+/// `PendingLoad::spinner_due` = `!spinner_shown && !upgrade && started.elapsed() >= spinner_delay`.
+/// GOTCHA: an upgrade never shows the spinner (current frame stays until the page replaces it);
+/// delay 0 puts it up at once; `spinner_delay` comes from `spinner_delay_ms` (`load_spinner_delay`,
+/// default `DEFAULT_SPINNER_DELAY_MS` = 250), same for every wait kind.
 #[test]
 fn puts_the_spinner_up_once_the_load_has_run_for_the_delay() {
     let load = |age: Duration, delay: Duration, upgrade: bool| PendingLoad {
@@ -637,33 +622,30 @@ fn puts_the_spinner_up_once_the_load_has_run_for_the_delay() {
     };
     let default_delay = Duration::from_millis(DEFAULT_SPINNER_DELAY_MS);
 
-    // A load that may be about to finish: not yet, and due once it has run for
-    // the delay.
+    // Elapsed < delay: not due; elapsed >= delay: due.
     assert!(!load(Duration::from_millis(20), default_delay, false).spinner_due());
     assert!(load(default_delay, default_delay, false).spinner_due());
 
-    // A delay of nothing puts the spinner up with the load, and a load given a
-    // longer one than it has run for is not due yet.
+    // Zero delay: due at once; delay > elapsed: not due.
     assert!(load(Duration::ZERO, Duration::ZERO, false).spinner_due());
     assert!(!load(Duration::from_secs(1), Duration::from_secs(5), false).spinner_due());
 
-    // An upgrade never: what is on screen stays until the page replaces it.
+    // `upgrade` never due, however old.
     assert!(!load(Duration::from_secs(10), default_delay, true).spinner_due());
 
-    // And a spinner that is already up is not put up a second time.
+    // Already shown: never due twice.
     let mut showing = load(Duration::from_secs(10), default_delay, false);
     showing.spinner_shown = true;
     assert!(!showing.spinner_due());
 }
 
-/// The mark a hover that comes to nothing ends as is the cross a failed file is shown as, in the
-/// box the wait had, and it comes down three seconds after it goes up.
+/// A failed hover ends as an `unplayable_media` cross in the wait box, stamped
+/// `loading_start = now` and taken down by `failure_mark_due` after `FAILURE_MARK_MS` (3000 ms).
 ///
-/// Both halves of that are the point. A wait that ends by vanishing is a preview the hand is still
-/// waiting for, and a mark that never goes is a window standing over a file the user has moved on
-/// from. It is asked of the frame the window holds rather than of a clock beside it, which is what
-/// keeps a *pin's* own cross — the same media, put up by a pin that is closed by its own button
-/// and by nothing else — from being taken down by a hover's clock.
+/// WHY read from `CURRENT_MEDIA`, not a loop timer: only `MediaType::Unplayable` with
+/// `loading_start: Some` is a hover mark; a pin's failure cross is the same frame with
+/// `loading_start: None`, and a replacement frame has another kind, so neither is taken down by a
+/// hover clock.
 #[test]
 fn a_hover_that_comes_to_nothing_ends_as_a_mark_that_goes_after_three_seconds() {
     let _room = the_room_to_itself();
@@ -674,8 +656,8 @@ fn a_hover_that_comes_to_nothing_ends_as_a_mark_that_goes_after_three_seconds() 
         "a window holding nothing is no mark to take down"
     );
 
-    // The mark a failed hover stands as, built the way the wait's box builds it: the cross of a
-    // file that could not be drawn, at the size the wait had, carrying the time it went up.
+    // `show_failure_mark` shape: `unplayable_media((spinner_side, spinner_side))` with
+    // `loading_start = Some(now)`.
     let mut mark = unplayable_media((office_preview::WAITING_BOX, office_preview::WAITING_BOX));
     mark.loading_start = Some(Instant::now());
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
@@ -686,8 +668,7 @@ fn a_hover_that_comes_to_nothing_ends_as_a_mark_that_goes_after_three_seconds() 
         "a mark that has only just gone up is still being read"
     );
 
-    // A pin's cross is the same frame with no clock behind it, and it stands until the pin does:
-    // nothing else in the app takes a pin down.
+    // Pin cross: same frame with `loading_start == None` -> never due.
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         if let Some(media) = current.as_mut() {
             media.loading_start = None;
@@ -698,7 +679,7 @@ fn a_hover_that_comes_to_nothing_ends_as_a_mark_that_goes_after_three_seconds() 
         "a mark nothing put a clock behind is never due, whichever window is holding it"
     );
 
-    // And the wait's own, three seconds on.
+    // `loading_start` older than `FAILURE_MARK_MS`: due.
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         if let Some(media) = current.as_mut() {
             media.loading_start = Some(Instant::now() - Duration::from_millis(FAILURE_MARK_MS));
@@ -714,23 +695,21 @@ fn a_hover_that_comes_to_nothing_ends_as_a_mark_that_goes_after_three_seconds() 
     }
 }
 
-/// A page the browser engine draws is not a page of text this app lays out: the box
-/// `media_dimensions` gives it is the box the engine is handed, and the engine wraps the page
-/// inside that. So `text_preview_layout` leaves the box alone rather than measuring the file as
-/// text a second time — that measure is a different box, and a page re-placed into it is a page the
-/// engine was never given (see `html_page_box`).
+/// A page the WebView2 engine draws (`HoverFacts::html_drawn_by_the_engine`, `render_html` on)
+/// keeps the `html_page_box` box `media_dimensions_of` gave it: `text_preview_layout` returns
+/// `(layout, None)` instead of re-measuring as text (the engine wraps inside its box;
+/// `src/ui/preview_window/video_hw.rs::html_page_box`).
 ///
-/// The switch is what makes the page the engine's: with `Render HTML` off the same file is a page
-/// of text this app paints, and it is re-measured at the width its layout came out with like every
-/// other text file.
+/// With `Render HTML` off the same file is app-painted text: `text_preview_layout` re-measures it
+/// at the layout width and returns `Some(size)` with the re-placed frame.
 #[test]
 fn a_page_the_engine_draws_keeps_the_box_it_was_measured_at() {
-    // The room as well as the switch: `Render HTML` is one setting for the whole process, and the
-    // tests that stand it are the ones that must not see each other's (see `RenderHtml`).
+    // `RenderHtml` is process-wide config; `the_room_to_itself` serialises tests that stand it
+    // (see `src/ui/preview_window/tests/pin_keys.rs::RenderHtml`).
     let _room = the_room_to_itself();
 
-    // A machine with no runtime draws no page at all, and this is a question about the engine's
-    // own page (see `webview_preview::can_draw`).
+    // No WebView2 runtime (`src/engines/webview_preview/api.rs::can_draw` false): no engine page,
+    // skip.
     if !webview_preview::can_draw() {
         return;
     }
@@ -740,7 +719,7 @@ fn a_page_the_engine_draws_keeps_the_box_it_was_measured_at() {
     let path = folder.join("a page.html");
     std::fs::write(&path, b"<!DOCTYPE html><p>a page of its own</p>").expect("a written page");
 
-    // The switch starts off, so the engine's own page has to be asked for.
+    // `render_html` defaults off; stand it true so the page is engine-drawn.
     let _on = RenderHtml::stood_at(true);
 
     let bounds = ScreenBounds {
@@ -812,7 +791,7 @@ fn a_page_the_engine_draws_keeps_the_box_it_was_measured_at() {
         "the switch is what makes the page the engine's, so its absence leaves a page of text"
     );
 
-    // The same placement, laid out again: the arm above took the first layout with it.
+    // Recompute layout: the first `text_preview_layout` took `layout` by value.
     let layout = compute_mouse_layout(900, 500, placement, bounds, dpi).expect("a layout");
 
     let (kept, size) =
@@ -872,7 +851,8 @@ fn bypass_placement_sizing_half_planes_avoid_and_no_double_shrink() {
     assert_eq!((half_center.preview_w, half_center.preview_h), (940, 529));
     assert_strictly_clear_of_cursor(&half_center, 960, 540, gap);
 
-    // Downstream load target must NOT double-apply fit_share.
+    // CONTRACT: `hover_load_target` in bypass returns the fitted box with `FitToScreen`, so
+    // `scale_dimensions` does not apply `fit_share` a second time.
     let (load_w, load_h, load_scale) = hover_load_target(
         &half_center,
         PreviewScale::FitToScreenReduced(50),
@@ -907,7 +887,7 @@ fn bypass_placement_sizing_half_planes_avoid_and_no_double_shrink() {
     assert_eq!((center_75.preview_w, center_75.preview_h), (940, 529));
     assert_strictly_clear_of_cursor(&center_75, 960, 540, gap);
 
-    // By Own Size (50% of 1920x1080) near edge -> exact 960x540; centered -> capped to 940x529.
+    // By Own Size (Percent(50) of 1920x1080) near edge -> exact 960x540.
     let own_edge = compute_mouse_layout(
         100,
         540,

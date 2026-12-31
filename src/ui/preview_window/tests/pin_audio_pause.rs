@@ -1,17 +1,16 @@
 use super::*;
 
-/// A press on a pinned sound's play/pause is a toggle, and the whole of it is answered by
-/// whether the sound is being held — which is the engine's own answer for the engine, because
-/// nothing this side writes down about an engine's hold.
+/// Hold rule for a pinned sound: `a_sound_that_is_held(paused, player, engine_paused)` is read by both the sound-card play/pause press (`src/ui/preview_window/pin_playback.rs::toggle_pinned_audio`) and the play glyph (`src/ui/preview_window/pin_lifecycle.rs::pinned_audio_chrome`).
 ///
-/// The fault this is a regression test for: the question was asked of whether a *session* is
-/// there, and a session that was asked to hold is a session that is still there. So a press on a
-/// sound the engine was already holding asked it to hold again — the sound stayed paused, with
-/// no way to let it go, and the card went on drawing the pause glyph of a sound that was going
-/// (see `toggle_pinned_audio`).
+/// CONTRACT: `paused.is_some() || (player == Player::Native && engine_paused)`.
+/// - `Player::Native`: hold is the engine's own `engine_paused` (`video_player::is_paused()`); a paused engine session still exists and reports `is_playing()` true.
+/// - `Player::Ffmpeg`: this app ended ffplay to hold it, so `paused = Some(sec)` is the hold; `engine_paused` is irrelevant.
+///
+/// Regression: asking whether a session exists (`is_playing`) answered "not held" for a paused native session, so a press called `set_paused(true)` again — the sound stayed paused with no way to release it — and the card drew the pause glyph of a held sound.
 #[test]
 fn a_sound_the_engine_is_holding_is_held_whatever_is_written_down_for_it() {
-    // The engine's own answer, in both directions, is the whole of what a press turns on.
+    // Native: the engine's own answer in both directions (`engine_paused` false -> not held, true -> held);
+    // `paused` (this app's ffplay record) is None.
     assert!(
         !a_sound_that_is_held(None, Player::Native, false),
         "a sound the engine is playing is not held, so a press asks it to hold"
@@ -22,8 +21,8 @@ fn a_sound_the_engine_is_holding_is_held_whatever_is_written_down_for_it() {
          there, and only the engine knows it is one"
     );
 
-    // A player of this app's is the other way round: it was ended to hold it, so the hold is
-    // what was written down and the engine has nothing to do with it.
+    // Ffmpeg: this app ended its player to hold it, so the hold is the recorded `paused` second;
+    // an `engine_paused` engine session is not this sound's hold.
     assert!(
         a_sound_that_is_held(Some(37.5), Player::Ffmpeg, false),
         "a player of this app's is held at the second it was ended at, and nothing else says so"
@@ -33,9 +32,8 @@ fn a_sound_the_engine_is_holding_is_held_whatever_is_written_down_for_it() {
         "and the engine holding a film of its own is not a sound of this app's being held"
     );
 
-    // The hold the end of a file writes down stands over both players: a sound whose pass has
-    // ended has no session behind it, and the card sits at the beginning of the file with the
-    // play button up (see `pinned_native_audio_end`).
+    // End-of-file `Held` hold: `paused = Some(0.0)` stands with no engine session (`engine_paused` false) —
+    // the card sits at 0:00 with the play glyph (`src/ui/preview_window/audio_engine.rs::pinned_native_audio_end` -> event_loop Held arm).
     assert!(
         a_sound_that_is_held(Some(0.0), Player::Native, false),
         "a sound held at the end of its file is held, with no session for the engine to be asked \

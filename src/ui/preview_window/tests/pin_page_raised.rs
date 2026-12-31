@@ -1,20 +1,25 @@
-//! The window a pin of a page is owed is raised where the page is drawn, and never before: a pin put
-//! up on a source that has presented nothing is a band the Shell pictures with the source's window
-//! icon, which is the giant default application pictogram a cold pin of an HTML page or a specimen
-//! showed (see `show_pinned_window` and `the_pins_page_is_on_the_screen`).
+//! Raising a pinned engine page waits for the page: a pin whose engine kind has published no page
+//! is a band the Shell fills with the source window's default application icon. The gate is
+//! `src/ui/preview_window/pin_lifecycle.rs::the_pins_page_is_on_the_screen` (engine kinds only:
+//! `webview_preview::is_showing() && webview_preview::showing_path() == pinned_path()`), enforced
+//! in `pin_lifecycle.rs::show_pinned_window` and, for new registrations,
+//! `src/ui/preview_window/pin_page_thumbnail.rs::the_page_was_placed` via `registration_is_owed`.
 
 use super::*;
 
-/// Where a window of a test's is opened: off every display, so that nothing else in the suite can see
-/// it (see `a_window_of_the_suite_outlived_its_test`).
+/// Off-screen coordinate for a test's pin window, so nothing else in the suite can see it; a test
+/// window on a display is picked by the film source picker
+/// (`src/ui/preview_window/tests.rs::a_window_of_the_suite_outlived_its_test`).
 const NOWHERE: i32 = -32000;
 
-/// **A pin of an engine kind waits for its page, and every other pin waits for nothing.**
-///
-/// The gate is the engine's own answer — the file its window is showing — and not the window's existence:
-/// a browser that has been created and has navigated nowhere has a window, and what the Shell draws of it
-/// is its icon rather than a page. A picture, a card, a film or a drawing this app draws itself has its
-/// band in hand the instant the window does, so it is never held back.
+/// CONTRACT: `pin_lifecycle::the_pins_page_is_on_the_screen` is false for an engine kind
+/// (`MediaType::is_engine`: `EngineSvg` | `EngineFont`) until `webview_preview::is_showing()` and
+/// `webview_preview::showing_path() == pinned_path()`. The gate is the engine's published file, not
+/// the browser window's existence: a created browser that has navigated nowhere is drawn by the
+/// Shell as its window icon. Every non-engine kind (app-held frame: StaticImage, card, video,
+/// design, ...) and the no-pin (hover) case return true immediately.
+/// XREF: `src/ui/preview_window/pin_lifecycle.rs::the_pins_page_is_on_the_screen`,
+/// `src/engines/webview_preview/api.rs::{is_showing, showing_path, stand_the_shown_document_in}`.
 #[test]
 fn a_pin_of_a_page_is_held_back_until_the_page_is_on_the_screen() {
     let _room = the_room_to_itself();
@@ -62,8 +67,8 @@ fn a_pin_of_a_page_is_held_back_until_the_page_is_on_the_screen() {
         );
     }
 
-    // A picture this app draws itself has its band the moment the window has: nothing is waited for, and
-    // a page another pin was showing does not hold it back either.
+    // StaticImage is not an engine kind: `the_pins_page_is_on_the_screen` is true with no page
+    // published at all.
     let picture = Path::new("a pinned picture.png");
     let mut pin = overlay_pin((100, 80, 420, 320), PinChrome::always());
     pin.path = picture.to_path_buf();
@@ -95,13 +100,13 @@ fn a_pin_of_a_page_is_held_back_until_the_page_is_on_the_screen() {
     stand_pin(previous_pin);
 }
 
-/// **And the window it is held back from is not shown until then, while the Shell is not asked to picture
-/// a band nothing has presented.**
-///
-/// The two halves are one decision: `show_pinned_window` refuses the show, and `the_page_was_placed` refuses
-/// a *new* registration against a page that is not on the screen. A registration already standing is kept —
-/// a walk between two pages is one page replacing another, never a band emptied — which is why the rule is
-/// asked of a fresh registration alone (see `registration_is_owed`).
+/// CONTRACT (window half, proved here): `show_pinned_window` returns early and traces
+/// "pin window: waiting for the page of ..." (no "show hwnd" line) while
+/// `the_pins_page_is_on_the_screen()` is false, and shows the window once the page is published.
+/// The registration half lives in `src/ui/preview_window/pin_page_thumbnail.rs`:
+/// `the_page_was_placed` -> `registration_is_owed` refuses a NEW registration for a page not on
+/// screen but keeps a standing one (a walk between two pages never empties the band), covered by
+/// `pin_page_thumbnail.rs::tests::a_registration_waits_for_the_page_and_a_standing_one_is_kept`.
 #[test]
 fn the_window_and_the_registration_are_owed_the_page_rather_than_the_wait() {
     let _room = the_room_to_itself();
@@ -119,10 +124,10 @@ fn the_window_and_the_registration_are_owed_the_page_rather_than_the_wait() {
     stand_pin(Some(pin));
     pin_stands_in_its_own_window(true);
 
-    // The pin's own window, made off the screen and at its box, which is what a show would put up. A
-    // window of a test's that is on a display is one the rest of the suite can see — a film's source
-    // picker prefers the largest window on the desktop, so a test's own would be picked by the next one
-    // (see `a_window_of_the_suite_outlived_its_test`).
+    // Pin window created at NOWHERE off-screen: `stand_real_pin_window_for_a_test(None)` clears the
+    // saved handle so `real_pin_window_at` builds a fresh pin window at the box. A test window on a
+    // display would be seen by the rest of the suite; the film source picker prefers the largest
+    // visible window (`src/ui/preview_window/tests.rs::a_window_of_the_suite_outlived_its_test`).
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         let mut media = create_loading_media(320, 240);
         media.media_type = MediaType::EngineSvg;
@@ -136,7 +141,8 @@ fn the_window_and_the_registration_are_owed_the_page_rather_than_the_wait() {
     };
 
     pin_trace::clear_noted();
-    // Safety: the window is one this test made, and the show only places and shows it.
+    // SAFETY: `pin_hwnd` is this test's own live pin window; `show_pinned_window` only touches that
+    // window and the pin state.
     unsafe { show_pinned_window(pin_hwnd) };
     assert!(
         !unsafe { IsWindowVisible(pin_hwnd) }.as_bool(),
@@ -157,14 +163,15 @@ fn the_window_and_the_registration_are_owed_the_page_rather_than_the_wait() {
 
     // The page in hand, and the same ask puts the window up with the page in its band.
     webview_preview::stand_the_shown_document_in(Some(page));
-    // Safety: as above.
+    // SAFETY: as above (`pin_hwnd` is this test's live pin window).
     unsafe { show_pinned_window(pin_hwnd) };
     assert!(
         unsafe { IsWindowVisible(pin_hwnd) }.as_bool(),
         "a pin whose page is on the screen is the window that frames it"
     );
 
-    // Safety: the windows are this test's own, and the state it wrote is put back below.
+    // SAFETY: `take_the_strips_down` destroys the caption strips/popups of this pin's show and
+    // `DestroyWindow` destroys the test's own pin window; the state written above is restored below.
     unsafe {
         pin_chrome_strips::take_the_strips_down();
         let _ = DestroyWindow(pin_hwnd);

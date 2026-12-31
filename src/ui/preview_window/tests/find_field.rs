@@ -1,20 +1,20 @@
-//! The find bar's query field: typing at a caret, the selection, the words a `Ctrl` chord takes, the
-//! clipboard's one line and the two stacks undo and redo are kept on (see `text_find_field`).
+//! Find bar query-field tests: caret typing, selection, `Ctrl` word chords, one-line paste and
+//! the undo/redo stacks (`src/ui/preview_window/text_find_field.rs`).
 //!
-//! Everything here is asked of a field with no window behind it. What a press means and where the
-//! caret is drawn are the card's questions, and they are asked where the card's columns are measured
-//! (see `text::pin_chrome`).
+//! No window here: press-to-byte mapping and caret drawing live in the card
+//! (`src/text/pin_chrome/find_bar.rs::query_index_at`), the blink clock in the pin tick
+//! (`src/ui/preview_window/text_find.rs::caret_blink`).
 
 use super::*;
 use text_find_field::{sanitize_pasted, CaretBlink, Field, Motion, QUERY_LIMIT};
 
-/// A field holding `text`, with the caret after its last character.
+/// Field holding `text` with caret/anchor at its end (`Field::holding`).
 fn holding(text: &str) -> Field {
     Field::holding(text)
 }
 
-/// A `Ctrl`+arrow's unit: a word is the page's own run — letters, digits and the underscore — and the
-/// marks between two words are crossed with it rather than counted as words of their own.
+/// `Ctrl`+arrow moves by the page word rule (`src/text/text_preview/frame.rs::is_word_character`: alphanumeric or
+/// `_`); non-word marks and spaces are skipped, never landed on.
 #[test]
 fn a_word_move_crosses_the_marks_between_one_word_and_the_next() {
     let mut field = holding("one_two one-two");
@@ -61,10 +61,9 @@ fn a_word_move_crosses_the_marks_between_one_word_and_the_next() {
     );
 }
 
-/// **A double press takes the word it landed on, and a second double press on that same word takes the
-/// whole query** — the line an editor widens a word's selection to, and a query is one line. A press on
-/// another word after that is that word again rather than the line: the widening belongs to the word
-/// the hand has already taken (see `Field::select_word`).
+/// A double press selects the word at the offset; a second press while that exact range is
+/// selected selects the whole query, and a press on another word selects that word again
+/// (`Field::select_word`).
 #[test]
 fn a_double_press_takes_a_word_and_the_same_word_again_takes_the_line() {
     let mut field = holding("cute cat");
@@ -99,9 +98,8 @@ fn a_double_press_takes_a_word_and_the_same_word_again_takes_the_line() {
     );
 }
 
-/// A word is the page's own run — letters, digits and the underscore — so a gap between two words is a
-/// run of its own, and every place a word is picked by is a character boundary rather than a byte
-/// (see `text_preview::run_at` and `Field::word_at`).
+/// Word runs are the page's own (`src/text/text_preview/frame.rs::run_at`): a whitespace gap is a run of its own,
+/// and `Field::word_at` clamps the offset to a char boundary so no range splits a character.
 #[test]
 fn a_word_is_the_pages_run_and_never_half_a_character() {
     let mut field = holding("cute cat");
@@ -127,8 +125,8 @@ fn a_word_is_the_pages_run_and_never_half_a_character() {
     );
 }
 
-/// A typed character lands at the caret, and a selection replaces rather than what it is
-/// appended to — including a selection that reaches over the caret's own end (see `Field::insert`).
+/// A typed character lands at the caret and replaces any selection, including one that runs past
+/// the caret (`Field::insert`); `QUERY_LIMIT` counts chars, not bytes.
 #[test]
 fn a_typed_character_lands_at_the_caret_and_replaces_a_selection() {
     let mut field = holding("cd");
@@ -146,8 +144,8 @@ fn a_typed_character_lands_at_the_caret_and_replaces_a_selection() {
     assert_eq!(field.text(), "x", "the selected query is replaced whole");
     assert_eq!((field.caret(), field.anchor()), (1, 1));
 
-    // The query is capped in characters rather than in bytes, so a character outside the basic plane
-    // counts once and is never cut in half.
+    // `QUERY_LIMIT` counts chars, not bytes (`Field::room`): `é` x (QUERY_LIMIT - 1) leaves room
+    // for one char, so 2-byte `ß` fits whole and `z` is dropped.
     let mut full = Field::holding(&"é".repeat(QUERY_LIMIT - 1));
     full.insert('ß');
     full.insert('z');
@@ -158,8 +156,8 @@ fn a_typed_character_lands_at_the_caret_and_replaces_a_selection() {
     );
 }
 
-/// A backspace and a delete take the selection, or one character, and do nothing at the edge they are
-/// pointed at: no wrap from the beginning of the query to its end, and no panic at either.
+/// Backspace/Delete remove the selection first, else one character; both no-op at their edge
+/// (offset 0 for backspace, `len` for delete — no wrap, no panic).
 #[test]
 fn a_backspace_and_a_delete_take_one_character_or_the_selection() {
     let mut field = holding("ab");
@@ -210,8 +208,9 @@ fn a_backspace_and_a_delete_take_one_character_or_the_selection() {
     assert_eq!(field.caret(), 0);
 }
 
-/// `Ctrl`+`Backspace` and `Ctrl`+`Delete` take a word, by the same run rule a double click takes it
-/// by, and they take the selection first where there is one.
+/// `Ctrl`+Backspace deletes `word_left(caret)..caret`, `Ctrl`+Delete deletes
+/// `caret..word_right(caret)` (`src/text/text_preview/frame.rs::is_word_character` runs); both take the selection
+/// first, and each range includes any non-word gap its scan crosses.
 #[test]
 fn the_word_deletes_take_the_run_beside_the_caret_and_nothing_at_the_edges() {
     let mut field = holding("one two three");
@@ -263,8 +262,8 @@ fn the_word_deletes_take_the_run_beside_the_caret_and_nothing_at_the_edges() {
     );
 }
 
-/// The caret moves by a character and by a word, and `Shift` is what makes any of it a selection
-/// rather than a move: a move without it collapses the range the caret was one end of.
+/// Caret motion moves by character/word/Home/End; `Shift` keeps the anchor (extends the
+/// selection), a plain move collapses anchor to caret.
 #[test]
 fn a_caret_move_extends_with_shift_and_collapses_without_it() {
     let mut field = holding("one two");
@@ -300,8 +299,8 @@ fn a_caret_move_extends_with_shift_and_collapses_without_it() {
     );
 }
 
-/// Select All then a character is a query of that one character: the whole of the old query is what
-/// the typed run replaces, and one undo puts it back with the selection it had (see `Field::undo`).
+/// Select All then a typed character replaces the whole query as one edit; one undo restores
+/// text, caret and anchor — the pre-insert selection (`Field::undo`).
 #[test]
 fn select_all_then_typing_replaces_the_query_and_undo_puts_it_back() {
     let mut field = holding("needle");
@@ -320,8 +319,8 @@ fn select_all_then_typing_replaces_the_query_and_undo_puts_it_back() {
     );
 }
 
-/// A copy takes the selection and changes nothing; a cut takes it and leaves the query it was taken
-/// out of, with the caret where the selection began.
+/// `selected_text` (copy) returns the selection and leaves the field; `Field::cut` removes it as
+/// one undo edit and places caret/anchor at the selection start.
 #[test]
 fn a_copy_takes_the_selection_and_a_cut_takes_it_out() {
     let mut field = holding("one two");
@@ -339,9 +338,9 @@ fn a_copy_takes_the_selection_and_a_cut_takes_it_out() {
     assert_eq!(field.text(), " two", "a copy leaves the query as it was");
 }
 
-/// A paste is one line of text, and what a paste holds that a query cannot is what the sanitizer
-/// takes out: the breaks become spaces, the controls and the byte-order mark go, a run of spaces is
-/// one, and the result is capped in characters (see `sanitize_pasted`).
+/// `sanitize_pasted` collapses clipboard text to one query line: BOM dropped, whitespace runs to
+/// one space, leading/trailing whitespace and other control chars dropped, result capped at
+/// `QUERY_LIMIT` chars. `Field::paste` then takes only the field's remaining char room.
 #[test]
 fn a_paste_is_made_one_line_before_it_reaches_the_query() {
     assert_eq!(
@@ -373,17 +372,16 @@ fn a_paste_is_made_one_line_before_it_reaches_the_query() {
         "a pasted document is capped at a query"
     );
 
-    // And a paste into a field that already holds text takes only the room it has left, whole
-    // characters at a time.
+    // A paste into a field with little room left takes only what fits, whole chars at a time.
     let mut field = Field::holding(&"é".repeat(QUERY_LIMIT - 2));
     field.paste("abcd");
     assert_eq!(field.text().chars().count(), QUERY_LIMIT);
     assert!(field.text().ends_with("ab"));
 }
 
-/// Undo puts back the whole field and redo puts back what the undo took away, and consecutive typed
-/// characters are one entry: a caret jump, a delete, a paste or a selection begins a new one (see
-/// `Field::snapshot`).
+/// Undo restores the whole field and redo replays it; consecutive typed characters share one
+/// undo entry (`Field::typing`), and a caret move, delete, paste or selection ends that run
+/// (`Field::snapshot`).
 #[test]
 fn consecutive_typing_is_one_undo_and_a_caret_jump_begins_another() {
     let mut field = Field::default();
@@ -397,8 +395,7 @@ fn consecutive_typing_is_one_undo_and_a_caret_jump_begins_another() {
     assert!(field.redo());
     assert_eq!(field.text(), "abc", "and redo puts the run back");
 
-    // A caret jumped away from is a place the next character is not joined to: the run before the
-    // jump and the run after it are two entries rather than one.
+    // Caret jump ends the typed run: the insert before it and the one after are two undo entries.
     let mut field = holding("ab");
     field.place_caret(1, false);
     field.insert('x');
@@ -410,7 +407,7 @@ fn consecutive_typing_is_one_undo_and_a_caret_jump_begins_another() {
     assert!(field.undo());
     assert_eq!(field.text(), "ab", "and the character before it next");
 
-    // There is nothing left, and nothing to redo once a new edit has been made.
+    // Undo stack empty; a new edit snapshots and clears redo, so redo() fails afterwards.
     assert!(!field.undo());
     let mut field = holding("ab");
     field.insert('c');
@@ -422,9 +419,8 @@ fn consecutive_typing_is_one_undo_and_a_caret_jump_begins_another() {
     );
 }
 
-/// A double click takes the word under the pointer, by the page's own run rule: letters, digits and
-/// the underscore are one run, a gap is its own, and a mark is its own so `->` comes out whole (see
-/// `text_preview::run_at`).
+/// `Field::word_at` uses `src/text/text_preview/frame.rs::run_at`: alphanumeric or `_` is one run, whitespace is a
+/// run, any other marks (e.g. `->`) form one run; offset >= len gives `(len, len)`.
 #[test]
 fn a_double_click_takes_the_word_under_it_by_the_pages_own_run_rule() {
     let field = holding("one->two 3_x");
@@ -449,8 +445,10 @@ fn a_double_click_takes_the_word_under_it_by_the_pages_own_run_rule() {
     );
 }
 
-/// The caret is solid from the moment of an edit and turns over once an interval, so a reader typing
-/// always sees it and a bar left standing blinks at the system's pace (see `CaretBlink`).
+/// `CaretBlink`: an edit calls `restart`, drawing solid until `now + interval`; `advance` flips
+/// `lit` at most once per call when `now >= due` and reschedules at `now + interval`. The
+/// interval is `src/ui/preview_window/text_find.rs::caret_blink` (system blink rate, fallback
+/// 530 ms).
 #[test]
 fn the_caret_is_solid_from_an_edit_and_blinks_once_an_interval() {
     let now = Instant::now();
