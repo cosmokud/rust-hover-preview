@@ -1,9 +1,16 @@
-//! The preview window's own procedure, and the keys it answers: a message read, a press
-//! taken, and what each of them means before it reaches the tick.
+//! Window procedure shared by the hover preview window
+//! (`src/ui/preview_window/event_loop.rs::PREVIEW_CLASS`) and the real pin window
+//! (`pin_real_window::REAL_PIN_CLASS`), plus the key mapping, media-point and close-ask helpers it
+//! calls before anything reaches the preview loop.
 
 use super::pin_trace::note_pin_trace;
 use super::*;
 
+/// Drops the current hover preview and hides `hwnd` so the next replay/hover starts fresh after a
+/// display change or power transition: clears hover chrome and pointer holds, cancels/stops the
+/// media in `CURRENT_MEDIA`, and hides the engine page window (`webview_preview::hide` keeps the
+/// engine warm). Callers: `WM_DISPLAYCHANGE`/`WM_DPICHANGED` while not pinned, and both
+/// `WM_POWERBROADCAST` branches.
 pub(super) unsafe fn reset_preview_after_display_change(hwnd: HWND) {
     hover_chrome::clear();
     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -17,43 +24,33 @@ pub(super) unsafe fn reset_preview_after_display_change(hwnd: HWND) {
         *current = None;
     }
 
-    // A document the engine is playing is a window of its own, the way a video is, so
-    // it comes down with the rest of the preview rather than being left where the
-    // display it was placed for used to be. The hover is replayed and it is put up
-    // again at the new one.
+    // The engine page is a top-level window of its own, like a player window: take it down so it is
+    // not left at the old display placement; the replay places it again.
     webview_preview::hide();
 }
 
-/// Whether a key-down is Windows repeating a key that is already down rather than a second press
-/// of it: the flag is bit 30 of a `WM_KEYDOWN` message's `lParam`, which is set on every
-/// auto-repeat and clear on the first one (see the pinned window's own procedure).
+/// `lParam` bit 30 of `WM_KEYDOWN`/`WM_SYSKEYDOWN`: set on every auto-repeat, clear on the first
+/// press. Read by `window_proc` (repeat-suppressed keys) and by
+/// `src/ui/preview_window/pin_bubble.rs` (`Space` in the bubble proc).
 pub(super) const KEY_REPEAT: isize = 1 << 30;
 
-/// What one key pressed on a pinned window that has the focus means, as the command it asks for.
+/// Maps one key-down on the focused pin window to the `PinCommand` it asks for.
 ///
-/// A key the pin is given the keyboard for is the pin's alone — it was not sent on to Explorer,
-/// and nothing here is asked of the window in front of the pin. Which is the whole of what makes
-/// an arrow a walk of the pin's own folder: while the pin is the window the user is in, there is
-/// no listing in the keyboard for the arrow to move.
+/// CONTRACT: not a hook table — only keys Windows routed to this focused window reach it (a pin
+/// that was never clicked is not focused and is sent no keys). `window_proc` calls it through
+/// `pinned_key_message_command` for `WM_KEYDOWN` only. The keyboard hook mirrors the same keys for
+/// when the caret is in the pin's player window (`crate::app::seam::PIN_KEY_COMMANDS` decoded by
+/// `hook_pin_key_command`); both tables must stay in step.
 ///
-/// The keys here are the pin's own window answering as a window in the foreground does, and
-/// that window is the gate: a key reaches it because Windows routed it there, which it does only
-/// while the pin is the window the keyboard is in. There is no reading of the keyboard behind
-/// this, and nothing to switch off — a pin the user has not clicked is a window nobody is in,
-/// and a window nobody is in is sent no keystrokes at all.
-///
-/// A Space is mapped to the play/pause the pin's own key table has always given it, and the
-/// press that reaches the window procedure is then turned into the pin key's own press where the
-/// pin key is bound to Space (see `pin_key_presses` and `PinCommand::PinKey`). What a second press
-/// of the shortcut does is the loop's answer rather than this mapping's: a pin already up is
-/// closed and a collapsed one is brought back, unless the file on screen has a Space shortcut of
-/// its own — a video's pause, a sound's hold — and `Prioritize Shortcuts` leaves it in charge (see
-/// `pin_command_request` and `pin_toggle_target`).
+/// `Space` maps to `TogglePlayback`; `window_proc` turns that into `PinKey` when `Space` is the pin
+/// key (`pin_key_presses`). The loop gives `PinKey` its meaning (`PinCommand::PinKey`): collapsed
+/// -> restore; else close, unless the media is video/audio and `Prioritize Shortcuts` is off, in
+/// which case the Space shortcut toggles playback (`pin_toggle_target`,
+/// `src/ui/preview_window/pin_geometry.rs::pin_command_request`).
 pub(super) fn pinned_key_command(vk: i32) -> Option<PinCommand> {
-    // The keys are the virtual-key codes of the message's `wParam`, which are constants
-    // rather than patterns, so the two directions are told apart by guards rather than by
-    // arms: `VK_LEFT` is back and `VK_RIGHT` is on, and the two the page shares with them are
-    // their own commands because a page has somewhere for them to go (see `PinCommand::PageBack`).
+    // `VK_*` are constants, not patterns, so comparisons are guards rather than match arms.
+    // `VK_LEFT`/`VK_RIGHT` -> `Previous`/`Next`: a focused text page's caret consumes them first
+    // (`text_caret::command_move` in `pin_command_request`).
     if vk == VK_LEFT.0 as i32 {
         return Some(PinCommand::Previous);
     }
@@ -62,12 +59,10 @@ pub(super) fn pinned_key_command(vk: i32) -> Option<PinCommand> {
         return Some(PinCommand::Next);
     }
 
-    // An up arrow is a line back where the window holds a page of text and the previous file where
-    // it holds anything else, which is the same question a Space is: what the key means is the file
-    // in the window's answer rather than this mapping's (see `pin_command_request`). A `PageUp` is
-    // the same walk for a window with no page and a screenful for one with a page, and it is its own
-    // command for exactly that reason: the two used to be one, and a caret needs them apart (see
-    // `PinCommand::CaretUp`).
+    // `VK_UP`/`VK_DOWN` -> `CaretUp`/`CaretDown` and `VK_PRIOR`/`VK_NEXT` -> `PageBack`/`PageOn` are
+    // distinct commands so the loop can give a focused text page a line vs a screenful
+    // (`PinCommand::CaretUp`, `PinCommand::PageBack`), else step the playlist pick or the folder
+    // walk (`pin_command_request`).
     if vk == VK_UP.0 as i32 {
         return Some(PinCommand::CaretUp);
     }
@@ -84,10 +79,9 @@ pub(super) fn pinned_key_command(vk: i32) -> Option<PinCommand> {
         return Some(PinCommand::PageOn);
     }
 
-    // The two ends of the pin's own list, and of a page's line where the page has the reader's focus
-    // and of its document under `Ctrl` — which of the two a key is is the file in the window's answer
-    // and the caret's, asked where both are known (see `pin_command_request` and
-    // `text_caret::page_has_focus`).
+    // `VK_HOME`/`VK_END` -> `PageTop`/`PageBottom`: page line end (document end under Ctrl) when a
+    // text caret has focus, else playlist first/last row, else folder-walk jump
+    // (`pin_command_request`, `text_caret::page_has_focus`).
     if vk == VK_HOME.0 as i32 {
         return Some(PinCommand::PageTop);
     }
@@ -96,8 +90,8 @@ pub(super) fn pinned_key_command(vk: i32) -> Option<PinCommand> {
         return Some(PinCommand::PageBottom);
     }
 
-    // `F3` is the key the system has used for "find the next one" since before this app: a user who
-    // has looked for a word in anything else presses the key they already know (see `PinCommand::FindNext`).
+    // `VK_F3` -> `FindNext`: steps an open find bar or finds the next match of the page selection
+    // (`PinCommand::FindNext`).
     if vk == VK_F3.0 as i32 {
         return Some(PinCommand::FindNext);
     }
@@ -110,22 +104,17 @@ pub(super) fn pinned_key_command(vk: i32) -> Option<PinCommand> {
         return Some(PinCommand::TogglePlayback);
     }
 
-    // `Return` is a list's own key wherever a hand already is in the list, and a sound's card with its
-    // band up is a list the hand is inside: the row it has picked is the row it plays. Nothing else on
-    // a pin is a list, so a `Return` elsewhere is answered by the command and not by the mapping — a
-    // band that is down or holds no pick has nothing to play (see `PinCommand::PlayRow`).
+    // `VK_RETURN` -> `PlayRow` in every pin kind: the loop plays the playlist band's picked row if
+    // the band is up with a pick, else falls through to the plain-Return open key when configured
+    // (`PinCommand::PlayRow`).
     if vk == VK_RETURN.0 as i32 {
         return Some(PinCommand::PlayRow);
     }
 
-    // `T` is FFmpeg's own key for the next subtitle track, which is why it is this letter and
-    // not one invented here — a user who has used the player elsewhere presses the key they
-    // already know. It is answered as a relaunch rather than as a key, because the choice has to
-    // outlive the relaunch (see `PinCommand::NextSubtitle`).
-    //
-    // A repeat is let through here rather than swallowed as a Space is, and the reason is that
-    // every step of it is a relaunch and a relaunch takes long enough that a hand resting on
-    // the key would otherwise do nothing visible: one press asks for one track.
+    // `VK_T` -> `NextSubtitle`: mpv cycles subtitle tracks over IPC
+    // (`mpv_ipc::cycle_subtitles`); the FFmpeg route writes `PinTransport::subtitle` then relaunches
+    // (`pin_playback::step_pinned_subtitle`, `PinCommand::NextSubtitle`). Repeats are let through
+    // by `pinned_key_down_command` (unlike Space/Return): one press (or repeat) asks for one track.
     if vk == b'T' as i32 {
         return Some(PinCommand::NextSubtitle);
     }
@@ -133,23 +122,22 @@ pub(super) fn pinned_key_command(vk: i32) -> Option<PinCommand> {
     None
 }
 
-/// What a command the keyboard hook counted for a standing pin means, in the pin's own words.
+/// Decodes a hook-counted pin-key command index (`crate::app::seam::PIN_KEY_COMMANDS`, plus
+/// `crate::app::seam::PIN_COMMAND_PIN_KEY` = 13) into the `PinCommand`.
 ///
-/// The same answers `pinned_key_command` gives and in the same order, but read from the hook's
-/// numbers rather than from this app's own mapping: a `WH_KEYBOARD_LL` callback may not take the
-/// pin's lock to ask, so that mapping is a table of numbers over there (see
-/// `key_input::PIN_KEY_COMMANDS`) and this is the one place that turns them back into commands.
-/// The two must be kept in step — a key answered by one and not the other is a key this app acts
-/// on and also passes on, which is a double action rather than a missing one.
+/// CONTRACT: must stay in step with `src/shell/key_input.rs::key_hook_proc` and
+/// `crate::app::seam::PIN_KEY_COMMANDS` (guarded by
+/// `src/ui/preview_window/tests/pin_input.rs::the_hook_and_the_pin_window_answer_the_same_keys_the_same_way`);
+/// an index nothing here names is a key swallowed for nothing. WHY numbers over there: the
+/// `WH_KEYBOARD_LL` callback may not take the pin lock, so it counts into atomics.
 pub(super) fn hook_pin_key_command(command: u8) -> Option<PinCommand> {
     match command {
         0 => Some(PinCommand::Previous),
         1 => Some(PinCommand::Next),
         2 => Some(PinCommand::Close),
         3 => Some(PinCommand::TogglePlayback),
-        // The pin key itself where it is `Space`: the press is the pin key's own rather than the
-        // play/pause the same key is for a video or a sound (see `PIN_COMMAND_PIN_KEY` and
-        // `PinCommand::PinKey`).
+        // 13 = `PIN_COMMAND_PIN_KEY`: `Space` also matched the pin-key chord, so the loop answers
+        // it as the pin key's own press rather than play/pause (`PinCommand::PinKey`).
         13 => Some(PinCommand::PinKey),
         4 => Some(PinCommand::NextSubtitle),
         5 => Some(PinCommand::CaretUp),
@@ -164,12 +152,12 @@ pub(super) fn hook_pin_key_command(command: u8) -> Option<PinCommand> {
     }
 }
 
-/// What a Win chord the keyboard hook counted for a standing pin means, in the pin's own words.
+/// Decodes a hook-counted Win-chord index (`crate::app::seam::PIN_WIN_CHORDS`: 0 minimize, 1/2
+/// move to the display left/right, same order as `src/shell/key_input.rs::PinWinChord::counted`)
+/// into the `PinCommand`.
 ///
-/// The same one table `key_input::PinWinChord` counts into, read from its numbers in the order
-/// `app::seam::PIN_WIN_CHORDS` lists them — and the same rule the key table beside it keeps: the two must
-/// be kept in step, because a chord counted into a number nothing here names is a key swallowed for
-/// nothing at all.
+/// CONTRACT: must stay in step with `PinWinChord::counted`; a chord counted into an index nothing
+/// here names is swallowed for nothing.
 pub(super) fn hook_pin_win_chord(chord: u8) -> Option<PinCommand> {
     match chord {
         0 => Some(PinCommand::Minimize),
@@ -179,16 +167,14 @@ pub(super) fn hook_pin_win_chord(chord: u8) -> Option<PinCommand> {
     }
 }
 
-/// What one key-down on a pinned window leaves for the loop, if anything.
+/// `pinned_key_command(vk)`, dropping repeats (`lparam & KEY_REPEAT != 0`) of the
+/// repeat-suppressed commands: `PinKey` and `TogglePlayback` (both `Space`) and `PlayRow`
+/// (`Return`).
 ///
-/// It is the mapping above, and one more question: is this message Windows repeating a key that
-/// is already down rather than pressing it again? A Space is the one command that cannot answer
-/// one — a preview flickering between playing and held for as long as the hand is on the key, or a
-/// pin closed and reopened at the repeat rate — while a walk is a thing a hand can sensibly hold
-/// down, so the arrows still repeat. A `Return`
-/// is the second: it plays a picked row, which a repeat asks for again to no end, and where the
-/// band has no pick it is the open key, which a held key would hand the file over again and
-/// again — in a detached window, which stays up for the asking, without limit.
+/// WHY: a held `Space` would flicker play/pause or close/reopen the pin at Windows' repeat rate; a
+/// held `Return` would play the picked row repeatedly and, with no pick, re-open the file on every
+/// repeat (no limit in a detached window). Arrows, page keys and `T` repeat. Mirrors
+/// `src/shell/key_input.rs::pin_key_press_is_a_command`.
 pub(super) fn pinned_key_down_command(vk: i32, lparam: isize) -> Option<PinCommand> {
     let command = pinned_key_command(vk)?;
 
@@ -199,20 +185,17 @@ pub(super) fn pinned_key_down_command(vk: i32, lparam: isize) -> Option<PinComma
         .then_some(command)
 }
 
-/// What one key message on a pinned window leaves for the loop, if anything, with the class of the
-/// message asked as part of the question.
+/// Message-class and Win-chord gate for the `WM_KEYDOWN | WM_SYSKEYDOWN` arm: returns the command a
+/// key-down asks for, else `None`.
 ///
-/// A chord is a key the window eats without answering — it must not be closed by `Alt+F4` or left
-/// by `Alt+Tab`, and none of them is a walk or a hold — and the keyboard hook, which stands in for
-/// this window whenever the caret is in the player's rather than here, has to agree that it is a key
-/// it too must not answer. The rule is therefore asked of the hook's one rather than repeated here,
-/// because a repeat is where the two copies of one arrangement drift apart (see
-/// `key_input::pin_key_message_acts`).
-///
-/// **A Win chord asks the pin nothing at all**, and that is the hook's rule as well: the pin has its own
-/// arrangement for one — its minimize, and a window carried to the display beside this one — and the rest
-/// are the Shell's, not something to walk a folder with (see `key_input::pin_win_chord`). The hook takes
-/// them wherever it stands, and this is where one that reached the window anyway is answered: with nothing.
+/// CONTRACT: `crate::app::seam::pin_key_message_acts(message)` gates the class (plain `WM_KEYDOWN`
+/// only; `WM_SYSKEYDOWN` is swallowed with no command so `Alt+F4`/`Alt+Tab` never reach
+/// `DefWindowProcW`), and `crate::shell::key_input::a_win_chord_takes(vk, win_down)` drops every
+/// `Win`+arrow chord. `Win`+Down (minimize) and `Win`+Shift+Left/Right (move to display) are the
+/// hook's own commands (`src/shell/key_input.rs::pin_win_chord`); the remaining `Win`+arrows are
+/// swallowed uncounted (`PinWinChord::Swallowed`, Shell box arrangements the pin has no answer
+/// to). The hook asks the same rules (`src/shell/key_input.rs::the_pin_answers_key`), so both
+/// sides agree on what is answered and what is only swallowed.
 pub(super) fn pinned_key_message_command(
     message: u32,
     vk: i32,
@@ -230,13 +213,13 @@ pub(super) fn pinned_key_message_command(
     pinned_key_down_command(vk, lparam)
 }
 
-/// The open key's binding (`pin_open_key`), read from the configuration at the press.
+/// The configured open-key binding (`pin_open_key`, default
+/// `crate::config::config::DEFAULT_PIN_OPEN_KEY` = `enter`), parsed at the press.
 ///
-/// Read here rather than packed by `key_input::refresh` the way the pin and toggle keys are,
-/// because this window's own procedure is where a press that reached it is answered and a lock
-/// of the configuration's own is free to take there: a key-down arrives once per press, and
-/// parsing one binding for it is nothing beside the paint that follows. A spelling nothing
-/// reads falls back to the default the setting starts at, as the other key settings do.
+/// CONTRACT: `parse_or_default` — empty/unparseable value or poisoned `CONFIG` lock -> default
+/// (same spelling grammar as `pin_key`, `src/shell/key_binding.rs`). WHY read here instead of
+/// packed in `src/shell/key_input.rs::refresh`: this window procedure may take `CONFIG`, a key-down
+/// is once per press, and the hook only packs the keys it counts itself.
 pub(super) fn pin_open_binding() -> crate::shell::key_binding::Binding {
     let configured = CONFIG
         .lock()
@@ -248,18 +231,20 @@ pub(super) fn pin_open_binding() -> crate::shell::key_binding::Binding {
     )
 }
 
-/// Whether `vk` pressed now is the open key: the main key of an alternative whose companions
-/// are all held, asked of the keyboard state at the message rather than at the tick that
-/// answers it — a chord's hand may have let go by then.
+/// Whether `vk` is the main key of a configured open-key alternative with all its companions held
+/// now (`packed_press_matches` polls `GetAsyncKeyState` at the message, not at the tick that
+/// answers it — a chord's hand may have let go by then).
 pub(super) fn pin_open_key_presses(vk: i32) -> bool {
     crate::shell::key_binding::packed_binding(&pin_open_binding())
         .iter()
         .any(|&packed| crate::shell::key_binding::packed_press_matches(packed, vk))
 }
 
-/// The pin key's binding (`pin_key`), read from the configuration at the press the way the open
-/// key's is, and for the same reason: this window's own procedure may take the lock, a press is
-/// once per key, and the hook's packed copy is the hook's to read.
+/// The configured pin-key binding (`pin_key`, default
+/// `crate::shell::key_binding::DEFAULT_PIN_KEY` = `mouse3,space`), parsed at the press.
+///
+/// CONTRACT: same fallbacks as `pin_open_binding`. WHY read here: the hook's packed copy
+/// (`src/shell/key_input.rs::PIN_CHORDS`) is the hook's to read.
 pub(super) fn pin_key_binding() -> crate::shell::key_binding::Binding {
     let configured = CONFIG
         .lock()
@@ -271,24 +256,26 @@ pub(super) fn pin_key_binding() -> crate::shell::key_binding::Binding {
     )
 }
 
-/// Whether `vk` pressed now is the pin key: the main key of an alternative whose companions are
-/// all held (see `pin_open_key_presses`).
+/// Whether `vk` is the main key of a configured pin-key alternative with all companions held (see
+/// `pin_open_key_presses`).
 ///
-/// It is what tells a `Space` that is the pin key from one that is only the play/pause of a
-/// focused pin (see `PinCommand::PinKey` and `PinCommand::TogglePlayback`).
+/// Used by `window_proc` to tell a `Space` that is the pin key from one that is only play/pause
+/// (turns the mapped `TogglePlayback` into `PinKey`; see `PinCommand::PinKey`,
+/// `PinCommand::TogglePlayback`).
 pub(super) fn pin_key_presses(vk: i32) -> bool {
     crate::shell::key_binding::packed_binding(&pin_key_binding())
         .iter()
         .any(|&packed| crate::shell::key_binding::packed_press_matches(packed, vk))
 }
 
-/// Whether the open key as configured is a plain `Return` — the main key of an alternative
-/// with nothing held beside it.
+/// Whether the configured open key includes a plain `Return` alternative: main key `VK_RETURN`
+/// with companion count 0 (UNIT: packed layout bits 8..12 hold the companion count; see
+/// `src/shell/key_binding.rs::packed_chord`).
 ///
-/// This is the form the other road knows: a `Return` reaches the loop as `PlayRow` whether the
-/// caret was in this window or in a player's, and its arm falls through to the hand-over only
-/// for this spelling (see `pin_command_request`). A chorded `Return` is answered at the press
-/// instead, where its companions are still known to be held.
+/// CONTRACT: only this spelling falls through from `PinCommand::PlayRow` to the hand-over
+/// (`src/ui/preview_window/pin_geometry.rs::pin_command_request`), which is what lets the hook road
+/// (fixed `Return` -> `PlayRow`) open a file. A chorded `Return` is answered only in this window
+/// procedure, where its companions are still known to be held.
 pub(super) fn pin_open_includes_plain_enter() -> bool {
     crate::shell::key_binding::packed_binding(&pin_open_binding())
         .iter()
@@ -298,23 +285,21 @@ pub(super) fn pin_open_includes_plain_enter() -> bool {
         })
 }
 
-/// A mouse message's point in the coordinates the media of a pinned window is drawn in: the same
-/// point, less the caption that has been added above it — and the same point exactly for a kind
-/// whose chrome is drawn over its media, whose media begins at the window's own top (see
-/// `pin_overlay_chrome`).
-///
-/// A hover's own window has no caption, so a point is already in its frame's coordinates and is
-/// handed back unchanged — which is what lets one set of handlers serve both.
+/// Converts window-client `(x, y)` to the media/frame point the handlers expect: subtracts
+/// `pin.caption` for a standing pin whose chrome sits in bands around its media; returns the point
+/// unchanged for a hover (`!pinned()`), a collapsed pin, or an overlay-chrome pin whose media
+/// starts at the window's own top
+/// (`src/ui/preview_window/pin_chrome_layout.rs::pin_overlay_chrome`). `Audio` has caption 0
+/// (`pin_model::pinned_caption_height`), so its card also maps unchanged.
 pub(super) fn media_point(x: i32, y: i32) -> (i32, i32) {
-    // Nothing pinned leaves the point as it is, and that answer does not need the pin's lock:
-    // this is asked on every mouse message the window is sent, and a hover's own window has no
-    // caption (see `PIN_ACTIVE`).
+    // `pinned()` is a lock-free atomic read (`requests::pinned` -> `pin_window::pin_is_up_here`); no
+    // pin lock is taken for a hover on this per-mouse-message path.
     if !pinned() {
         return (x, y);
     }
 
-    // A sound is given no caption (see `pinned_caption_height`), so its card begins at the
-    // window's own top and a point on it is already where the card is drawn.
+    // Caption offset only for a standing, non-overlay pin; a sound's caption is 0 and a collapsed
+    // pin's bubble has no caption band.
     let band = pin_state().and_then(|pinned| {
         let pin = pinned.pin()?;
         (!pin.collapsed && !pin.overlay).then_some(pin.caption)
@@ -326,15 +311,15 @@ pub(super) fn media_point(x: i32, y: i32) -> (i32, i32) {
     }
 }
 
-/// Answer a close asked of one of this app's windows: the Shell's **Close** on its taskbar button, its
-/// group's **Close all windows**, and `Alt`+`F4` where the key is not swallowed.
+/// Answers a close requested of one of this app's windows (Shell taskbar Close / Close all windows,
+/// `WM_CLOSE`, `SC_CLOSE`, `WM_POWERBROADCAST`): ends the standing pin.
 ///
-/// **The tray's ask is a different road, and this one exists because it is.** `request_pin_end` is the tray
-/// speaking to the pin it stood over, and a window of its own spends that without acting on it (see
-/// `PIN_END_REQUESTED`) — so a close pressed on the window standing on the screen would be swallowed by the
-/// very window it was pressed on. A close of the window's own is answered as the pin's own close instead,
-/// the road its caption's cross takes, which is what a window of its own needs: its window *is* it, and the
-/// loop's own take-down is what carries the process away with the window (see `detach_open::settle`).
+/// CONTRACT: detached viewer -> `ask_pin(PinCommand::Close)` (the caption cross's road:
+/// `end_pin_state(Reason::Closed)`; `src/ui/preview_window/detach_open.rs::settle` then ends the
+/// process once the pin is down); otherwise `request_pin_end()` -> `crate::app::seam::PIN_END_REQUESTED`
+/// -> the loop ends the pin with `Reason::Asked`. WHY not `request_pin_end` when detached: a
+/// detached loop swaps and ignores `PIN_END_REQUESTED`
+/// (`src/ui/preview_window/event_loop.rs`), so the window would stay up.
 pub(super) fn close_asked_of_the_window() {
     if crate::app::detach::is_detached() {
         ask_pin(PinCommand::Close);
@@ -350,33 +335,27 @@ pub(super) unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // **This window is the one the Shell may be answering a click with instead of the film host**, so
-    // the same set of messages is written down for it — and only while a pin stands, because this is
-    // the hover's own procedure as well and a hover is nobody's button (see
-    // `pin_trace::note_a_message_of_a_window`). Nothing is answered differently for the line.
+    // Trace messages only while a pin stands: this procedure also serves the hover preview window,
+    // which wears no taskbar button; the film host traces its own proc the same way
+    // (`pin_film_host::answer_a_host`, `pin_trace::note_a_message_of_a_window`).
     if pinned() {
         pin_trace::note_a_message_of_a_window("pin", hwnd, msg, wparam, lparam);
     }
 
-    // **A press on the pair's button is the Shell taking this app away and giving it straight back**, and
-    // this is where the first half of that blink is noted: the chrome is the window the Shell drives when
-    // it cannot put the host down, because it is the window already in front (see
-    // `pin_film_host::note_the_app_was_taken_away_while_the_pin_held_the_keyboard`). The note is what
-    // tells that click from every activation this app makes of itself, and it carries the caret too: only
-    // a taking made while the pin holds the keyboard is noted, because by the time the activation arrives
-    // Windows has taken the caret away with the app and not yet given it back. **And the thread the message
-    // names is asked as well**, because `WM_ACTIVATEAPP`'s `lParam` is the other side of the switch: a
-    // taking the taskbar did is a click on its button, and a taking any other program did — an Alt-Tab — is
-    // that program's hand on the app and no click at all.
+    // First half of a Shell click on the pair's taskbar button while the pin holds the keyboard:
+    // `src/ui/preview_window/pin_film_host.rs::note_the_app_was_taken_away_while_the_pin_held_the_keyboard`
+    // notes only `WM_ACTIVATEAPP(0)` with `pin_is_focused()` and a `lParam` equal to the taskbar's
+    // thread id (another program's thread means Alt-Tab, not a click). The caret is read at the
+    // take-away because Windows has already removed it by the time activation arrives.
     pin_film_host::note_the_app_was_taken_away_while_the_pin_held_the_keyboard(msg, wparam, lparam);
 
     match msg {
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            // A pin is not replayed from the pointer and its media is not something the pointer
-            // can be asked for again, so it survives the display it crossed to: nothing is put
-            // away, nothing is stopped and nothing is hidden, and the tick re-boxes it for the
-            // display it landed on (see `replace_pinned_window`). Hover is put away and drawn
-            // again, as it always has been.
+            // A pin survives a display/DPI change: nothing is hidden or stopped, the film host is
+            // re-synced to the pin box, and the tick re-boxes the pin for its new display
+            // (`src/ui/preview_window/pin_geometry.rs::replace_pinned_window`). A hover is torn down
+            // (`reset_preview_after_display_change`) and the tick replays it at the pointer. Either
+            // way `DISPLAY_RESET` drives the tick (`src/ui/preview_window/event_loop.rs`).
             if !pinned() {
                 reset_preview_after_display_change(hwnd);
             } else {
@@ -386,31 +365,24 @@ pub(super) unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_PIN_RELEASE_POINTER => {
-            // The watchdog gave up on a pin and cleared its state from outside the loop, and
-            // this is the loop letting go of what its own window was still holding. The pin is
-            // already gone by the time this arrives, so nothing here asks about one — the state
-            // has been taken and there is no release coming to take the pointer back (see
-            // `spawn_pin_watchdog`).
+            // Watchdog teardown (`src/ui/preview_window/tick.rs::spawn_pin_watchdog` ->
+            // `pin_window::end_pin` with `Reason::Hung`) already cleared pin state and posted this
+            // (`src/ui/preview_window/pin_window.rs::WM_PIN_RELEASE_POINTER`), because it must not
+            // wait on the loop; the loop thread releases the capture its own window still holds.
             release_pin_capture(hwnd);
             LRESULT(0)
         }
         WM_DROPFILES => {
-            // **A file dragged onto this window is a file the pin is asked to show.** This procedure
-            // is the hover's, the pin's own window's and the bubble's, so the answer is the pin's or
-            // nobody's: a hover is not a window a file is dropped onto and nothing of a drop before
-            // there is a pin is anyone's to answer (see `pin_drop`).
+            // Only a standing pin accepts a drop: this procedure serves the hover preview window and
+            // the real pin window (`src/ui/preview_window/pin_real_window.rs::REAL_PIN_CLASS`), not
+            // the bubble (which has its own `pin_bubble_proc`), and with no pin there is nothing to
+            // show a file.
             //
-            // The list is read and given back here rather than kept, because the handle belongs to
-            // this thread and the tick that plans a pick is the loop's own: what crosses between the
-            // two is a path and nothing else (see `pin_drop::take_drop`).
-            //
-            // **A drop changes nothing here, and the loop is what changes it.** The window is the
-            // furthest this procedure may go: a pick is planned, loaded and installed off a tick that
-            // waits in `MsgWaitForMultipleObjectsEx`, so the loop is woken the way every other ask
-            // made from a message is (see `crate::app::seam::wake_preview_loop`).
-            //
-            // Nothing is passed on to the default procedure either: a `WM_DROPFILES` left to it is a
-            // drop nobody answers, and the list it carries is the Shell's to finish (see `DragFinish`).
+            // `pin_drop::take_drop` consumes the `HDROP` and calls `DragFinish` (the list belongs to
+            // this thread); only the path is stored in `pin_drop::PIN_DROP` with the current
+            // collapsed state. Planning, loading and installing a pick happen on the loop's next
+            // tick, so wake it (`crate::app::seam::wake_preview_loop`). Nothing is passed to
+            // `DefWindowProcW`.
             if pinned() {
                 let path = pin_drop::take_drop(HDROP(wparam.0 as _));
                 if let Some(path) = path {
@@ -426,33 +398,28 @@ pub(super) unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            // **A press on the pair's taskbar button while the pin is in front is this pin going away**,
-            // and on the road the Shell takes for it the click arrives at this window rather than at the
-            // host the button belongs to (see `pin_film_host::answer_a_click_on_the_chromes_button`).
-            // Asked before the arm's own work: a deactivation is not an activation, so it falls through to
-            // what this arm has always answered it with.
+            // Chrome-road taskbar click while the pin is in front: queues `MinimizeTo(Taskbar)` and
+            // swallows on `WA_ACTIVE | WA_CLICKACTIVE`
+            // (`src/ui/preview_window/pin_film_host.rs::answer_a_click_on_the_chromes_button`).
+            // Checked before the `WA_INACTIVE` work; anything else returns `None` and falls through.
             if let Some(answer) = pin_film_host::answer_a_click_on_the_chromes_button(msg, wparam) {
                 return answer;
             }
 
-            // Windows is the only thing that can say which window the user is in, and it says it
-            // here: a pin that has lost the focus is a pin the user has clicked away from, and
-            // the keys belong to whatever is in front of it now. Nothing is asked of the pin on
-            // the way out — a walk the user started with the pin in front and finished with it
-            // behind is half a walk, not one.
+            // Losing focus drops the keyboard claim (`pin_model::pin_release_focus`) and closes the
+            // card menu: nothing now in front was clicked on the pin, so a menu left up goes away
+            // with the activation (`pin_menu::close_pin_menu`).
             if wparam.0 as u32 == WA_INACTIVE {
                 pin_release_focus();
-                // Whatever is in front now was clicked into rather than
-                // pressed here, so a menu left up over the card goes away
-                // with the activation: the capture path answers presses, and
-                // this answers the activation change that came without one.
                 close_pin_menu(hwnd);
             }
 
-            // **Alt+Tab, the taskbar button and a click on the chrome all activate this window
-            // rather than the page**, and the page is a window of its own that Windows does not
-            // bring along. It is placed again last, which shows it and puts it above the pin the
-            // activation has just raised (see `place_pinned_siblings` and `Host::put_window`).
+            // Activating this window does not activate the engine page (a top-level window of its
+            // own), so re-place the band's siblings when an engine page stands in the band: the
+            // page is shown and raised above the pin the activation just raised
+            // (`src/ui/preview_window/pin_lifecycle.rs::place_pinned_siblings`,
+            // `src/engines/webview_preview/host.rs::Host::put_window`). Fires for Alt+Tab, taskbar
+            // button clicks and chrome clicks alike (`WA_ACTIVE | WA_CLICKACTIVE`).
             if matches!((wparam.0 & 0xFFFF) as u32, WA_ACTIVE | WA_CLICKACTIVE)
                 && engine_page_in_the_band().is_some()
             {
@@ -461,33 +428,22 @@ pub(super) unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            // A key that arrives here is one Windows decided belonged to this window, which is the
-            // whole of the gate: while the pin is the window the user is in, an arrow walks the
-            // pin's own folder and is not sent on to the listing behind, and while it is not, no
-            // key arrives here at all and the arrow belongs to whatever the user is working in.
+            // A key reaches this arm only when Windows routed it to this focused pin window; while
+            // the pin is not focused no key arrives and Explorer keeps its own keys. Answered keys
+            // are queued as `PinCommand`s via `ask_pin` (the loop owns media and players; see
+            // `src/ui/preview_window/pin_geometry.rs::pin_command_request`).
             //
-            // **The class of the message is asked of the same rule the keyboard hook asks**, because
-            // the hook stands in for this window whenever the caret is in the player's rather than
-            // here (see `key_input::pin_key_message_acts`). One answer to a press rather than two: a
-            // chord counted over there and swallowed here would walk this window's folder for a
-            // `Ctrl`+Left this procedure answers with nothing but a swallow — and swallowing it is
-            // also what keeps the system chords away from `DefWindowProcW`, which is where Alt+F4
-            // turns into a close and Alt+Tab into an application switcher.
+            // Message class and Win chords go through the same rules the keyboard hook uses
+            // (`pinned_key_message_command`), because the hook stands in for this window while the
+            // caret is in the pin's player window: only plain `WM_KEYDOWN` is a command;
+            // `WM_SYSKEYDOWN` (`Alt+F4`, `Alt+Tab`) is swallowed with no command, and `Win`+arrows
+            // are dropped by `a_win_chord_takes`. None of them may reach `DefWindowProcW`.
             //
-            // A key this window *does* answer is left as the same command a caption button leaves,
-            // rather than acted on here, because that is where the walk is answered (see `ask_pin`
-            // and `pin_command_request`).
-            // A key that reaches the window puts the card's menu away before it is answered: the
-            // panel is drawn over the card, and a hand that has gone back to the keyboard has left
-            // it. Escape — a close everywhere else — is the menu's while it is up, as it is the
-            // bubble's own, so it puts the panel away rather than the pin under it (see
-            // `close_pin_menu` and `pin_bubble`).
-            //
-            // **A held modifier is not that hand.** `Ctrl`+right-click is the chord the menu is
-            // asked with where `Plain Right Click Navigates` is on, and a modifier held down
-            // repeats its key-down while it is held: those repeats put the panel away almost as
-            // soon as it appeared. A modifier is the chord's own key rather than a key that came
-            // to answer the menu, so it leaves the panel standing.
+            // A non-modifier key closes an open card menu first; `Esc` with the menu up is then
+            // swallowed (it closes the menu, not the pin; the bubble proc does the same). Modifiers
+            // are skipped: `Ctrl` is the chord for `Ctrl`+right-click with `Plain Right Click
+            // Navigates` on, and a held modifier repeats its key-down, which would dismiss the
+            // panel it just opened.
             let key = wparam.0 as i32;
             let held_modifier = key == VK_CONTROL.0 as i32
                 || key == VK_LCONTROL.0 as i32
@@ -507,15 +463,12 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            // **A find bar that is up owns the keyboard, and this arm is the only owner there is.**
-            // The keyboard hook stands down from the pin's keys for as long as a bar is up (see
-            // `key_input::publish_find_bar_up`), because a key it swallowed would never become the
-            // `WM_CHAR` of the arm below — the characters a query is typed from. So every key
-            // arrives here, and the bar's one table reads the ones it owns: a return, a backspace,
-            // the two arrows and the two page keys, the two ends, `Esc` and `F3` (see
-            // `text_find::key_edit_with`). Every other key is swallowed whole — a `Space`, a `T` and
-            // a `Tab` mean nothing to a query — and none of them may reach the page's own table
-            // below or `DefWindowProcW`'s.
+            // Find bar open: it owns every key. The hook passes all keys on while a text field is
+            // up (`crate::app::seam::publish_find_bar_up`, `PIN_FIND_BAR_UP`) so `TranslateMessage`
+            // can make the `WM_CHAR` of the arm below. `text_find::key_edit` handles Esc,
+            // Enter/Shift+Enter, F3, Up/Down history, Left/Right, Home/End, Backspace/Delete and
+            // Ctrl chords (`text_find::key_edit_with`); every other key is swallowed here and
+            // reaches neither a page table nor `DefWindowProcW`.
             if text_find::is_open() {
                 if let Some(edit) = text_find::key_edit(wparam.0 as i32) {
                     text_find::note(edit);
@@ -523,23 +476,21 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            // **And the band's own search field is the second text field a pin carries.** It is asked
-            // of the same table for the same reason, and it answers the keys it names — a backspace, a
-            // delete, the two arrows, the two ends, `Esc` and `Enter` — while a key it does not name is
-            // the pin's, so the arrows that step the list still do (see
-            // `pin_playlist::key_while_the_search_has_focus`). The characters are the `WM_CHAR` below,
-            // which exists only because the hook stood down for them (see
-            // `key_input::publish_find_bar_up` and `app::seam::PIN_PLAYLIST_SEARCH_UP`).
+            // Playlist band search field has the caret (`crate::app::seam::PIN_PLAYLIST_SEARCH_UP`):
+            // asked of the same edit table; `pin_playlist::key_while_the_search_has_focus` takes
+            // Esc (clear query + leave), Enter (leave), Backspace/Delete, Left/Right, Home/End,
+            // Ctrl+A and Ctrl+V, and returns false for the rest (Up/Down, F3, Ctrl+C/X/Z/Y) so the
+            // pin's own table still steps the list. Characters arrive as `WM_CHAR` below because
+            // the hook stood down (`crate::app::seam::publish_playlist_search_up`).
             if pin_playlist::key_while_the_search_has_focus(wparam.0 as i32) {
                 render_layered_preview(hwnd);
                 return LRESULT(0);
             }
 
-            // **`Ctrl`+`F` over a band that is up is the band's search field.** The chord is answered
-            // here rather than as a command of the pin's, because it is a caret moving into a field and
-            // not a walk of the folder: the command road ends in a `PinCommand`, and none of the pin's
-            // commands names a caret. It is swallowed whole, so the character the loop would have
-            // translated from it never reaches the field it has just focused.
+            // Ctrl+F over an open band focuses the band's search field
+            // (`pin_playlist::focus_the_search` returns false without a band). Answered here rather
+            // than as a `PinCommand` because it moves a caret, not the walk; swallowed so the
+            // control character `TranslateMessage` makes for it is dropped by the `WM_CHAR` arm.
             if wparam.0 as i32 == VK_F.0 as i32
                 && text_selection::control_is_down()
                 && pin_playlist::focus_the_search()
@@ -548,18 +499,15 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            // **The open key (`pin_open_key`), asked here before the pin's own key table.**
-            // A press of it hands the file in the window to its default app and asks for the
-            // pin's end, in `pin_command_request`'s own arm. It is asked at the press rather
-            // than mapped like the keys above because it is a setting a person rebinds in
-            // `config.ini`, companions and all, and because a plain `Return` is excepted from
-            // it: that spelling reaches the loop as `PlayRow` on both roads and falls through
-            // to the same hand-over only where a playlist band has no pick to play (see
-            // `pin_command_request`). A held key is one press, as `pinned_key_down_command`
-            // answers it for the keys below. shortcut: a rebound open key is answered on this
-            // road only, where this window holds the caret; the hook's own table is fixed, so
-            // over a player's window only the plain `Return` spelling opens — upgrade by
-            // packing this binding into the hook the way the pin key's is.
+            // Open key (`pin_open_key`, asked before the pin's key table): a non-repeat press asks
+            // for `OpenWithDefaultApp` (open with default app + hand-off + `request_pin_end`; see
+            // `src/ui/preview_window/pin_walk.rs::open_the_pinned_file`). Plain `Return` is excluded
+            // here: it reaches the loop as `PlayRow` on both roads, which falls through to the same
+            // hand-over only when no playlist row was picked (`pin_command_request`).
+            // `a_win_chord_takes` keeps a `Win`+arrow from opening.
+            // LIMIT: a rebound open key is answered only on this window-proc road (caret in the pin
+            // window); the hook's `PIN_KEY_COMMANDS` table is fixed, so the hook road can open only
+            // while the binding includes plain `Return` (`pin_open_includes_plain_enter`).
             let open_vk = wparam.0 as i32;
             let open_pressed = lparam.0 & KEY_REPEAT == 0
                 && pin_open_key_presses(open_vk)
@@ -576,9 +524,8 @@ pub(super) unsafe extern "system" fn window_proc(
                 lparam.0,
                 crate::shell::explorer_hook::a_win_key_is_down(),
             ) {
-                // `Space` where it is the pin key is the pin key's own press rather than the
-                // play/pause it is for a video or a sound: the loop answers it as the second press
-                // of the shortcut (see `PinCommand::PinKey`).
+                // `Space` where it is also the pin key is the pin key's own press (`PinKey`), not
+                // the play/pause `TogglePlayback` (`PinCommand::PinKey`).
                 let command = if matches!(command, PinCommand::TogglePlayback)
                     && pin_key_presses(wparam.0 as i32)
                 {
@@ -589,50 +536,32 @@ pub(super) unsafe extern "system" fn window_proc(
                 ask_pin(command);
             }
 
-            // Nothing is beeped at, and nothing is forwarded. A Space that reaches a pinned sound
-            // is answered by the loop rather than here, and a Space that reaches a pin of any
-            // other kind is answered by doing nothing at all, and letting `DefWindowProcW` ring
-            // for the one key that is meant to be swallowed is a beep out of a window nobody can
-            // see (see `pinned_key_command`).
+            // Swallow everything (no `DefWindowProcW`): a Space is answered by the loop or is a
+            // no-op on non-media pins, and letting `DefWindowProcW` beep for a swallowed key would
+            // sound out of an invisible window.
             LRESULT(0)
         }
         WM_CLOSE => {
-            // The window is never to be destroyed. It is created once, for the life of the
-            // process, and put up and taken down a thousand times over as previews come and go;
-            // letting a close reach `DestroyWindow` would end every preview from here on with
-            // nothing to report it, which is what Alt+F4 against a pin the user has clicked
-            // would otherwise do.
-            //
-            // A close is answered the way a close button is — by ending the pin, and with it the
-            // media under it and the claim on the keyboard. On a pin, a close is a close. On a
-            // hover, of which there is no window to close and no claim to drop, it is nothing at
-            // all, exactly as it was before this window could be activated (see
-            // `pin_window::Reason::Closed`).
+            // Never let `DefWindowProcW` destroy the window: this procedure serves the hover preview
+            // window (lives for the process) and the real pin window (destroyed only by
+            // `pin_real_window::destroy_real_pin_window` on the loop's road). A close ends the
+            // standing pin (`close_asked_of_the_window`: `PinCommand::Close` when detached, else
+            // `request_pin_end`); on a hover (no pin, no claim) it is a no-op.
             if pinned() {
                 close_asked_of_the_window();
             }
             LRESULT(0)
         }
         WM_SYSCOMMAND => {
-            // **Not every system command is a close**, and answering them all as one is what made
-            // `Win`+`D` end Pin Mode. Show Desktop is the Shell minimizing every window that offers
-            // a minimize box, and that ask arrives here as `SC_MINIMIZE` on the pin's own window: the
-            // gesture meant to clear the screen took the pin away with it, though nothing had closed
-            // and nothing had been collapsed (see `pin_real_window` for the styles that make the
-            // window one Show Desktop takes).
+            // Only `SC_CLOSE` is a close; mask with `0xFFF0` (low 4 bits are app flags; same mask
+            // as `src/ui/preview_window/pin_taskbar.rs::pin_taskbar_proc`). Treating every system
+            // command as a close broke `Win`+D: Show Desktop sends `SC_MINIMIZE` to the pin's own
+            // window (`WS_MINIMIZEBOX`; see `src/ui/preview_window/pin_real_window.rs::real_pin_style`),
+            // which must fall through to `DefWindowProcW` like any ordinary window.
             //
-            // Only `SC_CLOSE` is a close: the window's own button, and the row the Shell's menu
-            // beside its taskbar button puts on it. The rest of what a system command can be —
-            // minimizing with the desktop and coming back with it above all — is the desktop's
-            // business with the window and belongs to `DefWindowProcW`, the road every other window
-            // in the system takes for it.
-            //
-            // A stand-in of `pin_taskbar`'s window answers those two commands itself, because that
-            // window is not the pin and has nothing to minimize: the pin is put away into its bubble
-            // instead (see `handle_taskbar_restore`).
-            // The low four bits of a system command belong to the application that sends one, so the
-            // command is the word without them — the mask `pin_taskbar`'s own procedure reads its two
-            // with.
+            // The taskbar stand-in (`pin_taskbar::pin_taskbar_proc`) handles its own commands:
+            // `SC_RESTORE`/`SC_MINIMIZE` -> `pin_taskbar::handle_taskbar_restore` (asks the pin
+            // back or shows it), `SC_CLOSE`/`WM_CLOSE` -> close the stand-in and `PinCommand::Close`.
             if (wparam.0 & 0xFFF0) as u32 == SC_CLOSE {
                 if pinned() {
                     close_asked_of_the_window();
@@ -640,13 +569,12 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            // **A minimize of this window is the pair being put down, where this window is the pair's
-            // second one.** A film pin's chrome is unowned and not a tool window, so the Shell
-            // sometimes lists it beside its film host and a real click has been seen deactivating and
-            // re-activating it. Whichever window of the pair the Shell puts down, the pin's state and
-            // the collapse have to be the same, so the command is queued and `DefWindowProcW` is not
-            // reached: a bare minimize here would take the window down behind a pin that still
-            // believes it is up (see `pin_film_host::the_shell_put_the_chrome_down`).
+            // A Shell minimize of this window (either `SC_MINIMIZE` or `WM_SIZE`/`SIZE_MINIMIZED`) is
+            // the pair being put down when this is the chrome of a film-host pin: the chrome is
+            // unowned and not a tool window, so the Shell may list it beside its film host and a
+            // real click has been seen driving it. Queue the pin's own `MinimizeTo(Taskbar)` and do
+            // not call `DefWindowProcW`: a native minimize would take the window down while pin
+            // state still believes it is up (`pin_film_host::the_shell_put_the_chrome_down`).
             if pin_film_host::the_shell_put_the_chrome_down(msg, wparam) {
                 note_pin_trace!(
                     "pin decision the shell's minimize of the chrome: the taskbar minimize is queued"
@@ -655,14 +583,11 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            // **A maximize or a restore asked of this window is the pin's own box, not the
-            // window's.** A double-click on the caption arrives here as `SC_MAXIMIZE`, and the box
-            // `DefWindowProcW` would give the window natively is one the pin's state never hears
-            // about: no `pin.restore` to come back from and no `pin.bound` for the files that follow
-            // (see `toggle_pin_maximized`). So each is answered by the pin's own toggle — one
-            // command, because the state it pivots on is the same one either way — and the command
-            // is not passed on, a native box being a box nothing else records. Every other system
-            // command is still the desktop's business and reaches the default procedure below.
+            // `SC_MAXIMIZE`/`SC_RESTORE` of this window is the pin's own box toggle, not a native
+            // window box: a native box is unknown to pin state (no `pin.restore`/`pin.bound`
+            // update; see `pin_geometry::toggle_pin_maximized`). Queue `PinCommand::Maximize` (one
+            // command toggles both ways) only in the direction that changes state and swallow it;
+            // every other system command reaches `DefWindowProcW` below.
             let maximized = pin_state()
                 .and_then(|pinned| pinned.pin().map(|pin| pin.restore.is_some()))
                 .unwrap_or(false);
@@ -687,16 +612,15 @@ pub(super) unsafe extern "system" fn window_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SIZE => {
-            // **A pin put away as a window comes back as a window, and the pin's state has to follow it.**
-            // The gate and the ask are one implementation shared with the film host that owns the pin's
-            // chrome on the other road a pin is put away as a window (see `the_pin_came_back`).
+            // A taskbar-minimized own-window pin restored by the Shell sends `WM_SIZE`/`SIZE_RESTORED`:
+            // `src/ui/preview_window/pin_lifecycle.rs::the_pin_came_back` queues
+            // `PinCommand::CameBack` (`restore_pin(.., PinRestore::TheShell)`); the same helper
+            // serves the film host's road.
             the_pin_came_back(hwnd, msg, wparam);
 
-            // **And the size a minimize reports is the same put-away the command above is**, for the
-            // same reason: the Shell may be putting this window down rather than the host it is owned
-            // by, and a pin whose chrome went down believing it was up is a pin that answers no
-            // minimize and holds everything a collapse holds back (see
-            // `pin_film_host::the_shell_put_the_chrome_down`).
+            // `WM_SIZE`/`SIZE_MINIMIZED` is the same Shell put-down as `WM_SYSCOMMAND`/`SC_MINIMIZE`
+            // above: queue the pin's taskbar minimize and swallow, for the same reason
+            // (`pin_film_host::the_shell_put_the_chrome_down`).
             if pin_film_host::the_shell_put_the_chrome_down(msg, wparam) {
                 note_pin_trace!(
                     "pin decision the shell's minimize of the chrome: the taskbar minimize is queued"
@@ -705,19 +629,17 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            // A minimize, a restore or the Shell putting the window down answers the panel's
-            // visibility here as well as on the move: a hidden or minimized pin keeps no panel
-            // on the desktop, and one coming back beside it brings the panel back.
+            // Keep the persisted Info Panel in line with the pin's visibility/geometry on minimize,
+            // restore and Shell put-down as well as on move (`pin_info_panel::sync`).
             pin_info_panel::sync();
 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOVE | WM_WINDOWPOSCHANGED => {
-            // **The pin's own motion is the only road the caption's popup can follow it on**: a window
-            // that moves repaints nothing, so nothing of the paint road runs and the popup would be
-            // left standing where the pin was. A maximize, a restore and a minimize answer here too —
-            // and a pin that cannot show its popup hides it rather than leaving it on the desktop (see
-            // `follow_the_pin`).
+            // Moving a window repaints nothing, so no paint road runs: move/hide the caption popup
+            // (`pin_chrome_strips::follow_the_pin`) and the persisted Info Panel
+            // (`pin_info_panel::follow_pin`) here, and keep a film host synced to the pin box.
+            // Covers move, maximize, restore, minimize and off-screen.
             pin_chrome_strips::follow_the_pin(hwnd);
             pin_info_panel::follow_pin();
             if pinned() {
@@ -726,10 +648,9 @@ pub(super) unsafe extern "system" fn window_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CHAR => {
-            // **A character is the find bar's while it is up.** It arrives here as one UTF-16 code
-            // unit because the loop translates the key before dispatching it, and the bar is the
-            // one caret a pinned page has (see `text_find::typed_character`). The page's own key
-            // table is below this arm, so nothing of a typed character reaches it.
+            // Find bar open: a typed character (one UTF-16 code unit from `TranslateMessage` in the
+            // loop; `text_find::typed_character` drops control chars and surrogates) is queued into
+            // the bar and swallowed; nothing reaches the key table.
             if text_find::is_open() {
                 if let Some(character) = text_find::typed_character(wparam.0) {
                     text_find::note(FindEdit::Typed(character));
@@ -737,10 +658,10 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            // And a character is the band's search field's while that has the caret: the field is the
-            // second text field this window carries, and its query is typed from the same messages the
-            // page's is — dropped where the code unit is half a character the field does not hold (see
-            // `pin_playlist::type_into_the_search`).
+            // Playlist band search field has the caret: the second text field of this window, fed
+            // from the same `WM_CHAR` code units (`pin_playlist::type_into_the_search`); a code
+            // unit that is not a standalone char is dropped by `text_find::typed_character`.
+            // Repaint at once.
             if pin_playlist::search_has_focus() {
                 if let Some(character) = text_find::typed_character(wparam.0) {
                     pin_playlist::type_into_the_search(character);
@@ -749,26 +670,22 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            // The character a key press has already been answered as. It is swallowed for the
-            // same reason the key-down is: the pin has had the keyboard, and what it does with a
-            // key is decided there — a character left to the default procedure would beep for
-            // every key the pin answered silently, and would type into a caret there is none of.
+            // Swallow every other character: the key-down arm already answered the key, and
+            // `DefWindowProcW` would beep or type where there is no caret.
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            // What the pointer is over on a pinned window, said with the pointer itself: an edge
-            // of one is a resize, and a resize is the one thing a window has no other way of
-            // announcing (see `pinned_set_cursor`). The point is not in this message: its `lParam`
-            // is the hit-test code with the mouse message above it, so the cursor is asked where
-            // it is — which is what the function below does.
+            // Pinned window: let the pin pick the cursor for the pointer's place (edge/corner resize,
+            // move/pan, playlist band); `WM_SETCURSOR`'s `lParam` has no point (hit-test code low
+            // word, mouse message high word), so `pin_drag::pinned_set_cursor` polls `GetCursorPos`
+            // and the live window rect. Returning 1 stops `DefWindowProcW` setting the class cursor.
             if pinned() && pinned_set_cursor(hwnd) {
                 return LRESULT(1);
             }
 
-            // And everywhere else it is the arrow, set here rather than left to whatever the
-            // pointer was last told to be. A window that answers this message without setting a
-            // cursor is a window that keeps the shape the last one left behind, which is how a
-            // hover came to wear the diagonal that a pinned window's edge had put up.
+            // Force the arrow instead of leaving the last cursor shape: answering this message
+            // without `SetCursor` keeps whatever a previous window set (a hover once wore a pin
+            // edge's diagonal).
             if let Ok(cursor) = LoadCursorW(None, IDC_ARROW) {
                 SetCursor(cursor);
             }
@@ -776,43 +693,32 @@ pub(super) unsafe extern "system" fn window_proc(
         }
         WM_LBUTTONDOWN => {
             let (x, y) = message_point(lparam);
-            // A press on the pin's own window leaves the persistent Info Panel's text selection
-            // behind: the hand is on the pin now, and a later Ctrl+C belongs to what the pin holds
-            // (see `pin_info_panel::clear_selection`).
+            // A press on the pin window forgets the persisted Info Panel's text selection so a later
+            // Ctrl+C copies the pin's own selection (`pin_info_panel::clear_selection`).
             pin_info_panel::clear_selection();
-            // The point on the screen the press landed at, which is what the card's menu is
-            // asked in: its panels are drawn in a window of their own over the screen rather
-            // than inside this one (see `pin_menu_window`).
+            // Screen point of the press for the card menu, whose panels live in their own overlay
+            // window (`src/ui/preview_window/pin_menu_window.rs`); `pin_input::client_to_screen`
+            // returns the point unchanged on failure (tests/stand-in).
             let (screen_x, screen_y) = client_to_screen(hwnd, x, y);
-            // A captured press aimed elsewhere — another app, the taskbar —
-            // while the card's menu is up: the menu goes away with it, and the
-            // press goes no further. No focus is taken for it and no drag is
-            // begun from it: the hand is on another window, and answering it
-            // as a press on the card would carry this window for that hand.
+            // Captured press aimed outside the open menu's rows (another app, the taskbar): close
+            // the menu and swallow the press — no focus and no drag for a hand that is elsewhere
+            // (`pin_menu::pin_menu_is_open`, `pin_menu_point_is_outside`).
             if pin_menu_is_open() && pin_menu_point_is_outside(screen_x, screen_y) {
                 close_pin_menu(hwnd);
                 return LRESULT(0);
             }
 
-            // A press on a pinned window is what makes it the window the user is in. A pin is
-            // behind everything, so the press is the only thing that says the user means it rather
-            // than the file behind it — and once the keyboard is here, the keys the pin answers are
-            // keys the listing behind it is not sent (see `pin_take_focus`).
+            // The press takes the keyboard for the pin (`pin_model::pin_take_focus`), and the
+            // pointer work must run first: `pin_input::press_the_pin` handles the document viewer
+            // press, volume popup, chrome arms and drag/resize start (capture taken), then takes
+            // focus — `SetForegroundWindow`/`SetFocus` can synchronously deliver messages back into
+            // this thread and walk the listing behind the pin, so a hand already moving needs its
+            // drag begun first.
             //
-            // **And the press is answered before the keyboard is asked for.** A press on a pinned
-            // window is the pin's before it is anything else's: the volume popup over the picture,
-            // the caption's buttons, the caption itself, an edge, and the media under the hand are
-            // all things a window does with a pointer — and the drag or the resize one of them
-            // begins is the pointer taken for this window. That has to happen before any of the
-            // window-manager work the keyboard costs, or the first press of a hand that is already
-            // moving has nothing to carry it (see `press_the_pin`).
-            // **What the press was answered with, written down.** Every road a press can take on a
-            // pin is silent — a caption button, a panel, the transport bar and a drag all look the
-            // same from outside the window — and a press that carries nothing is the one fault no
-            // other line in this trace can name: the band a drag asks for on its way in is the only
-            // thing `begin_pin_drag` writes, so a press with no band line after it is a press some
-            // arm above the media took. The point, the chrome it was read against, the answer and
-            // what the pin is holding afterwards are the whole of that answer.
+            // Trace line: every press arm on a pin is silent from the OS's view; a press with no
+            // `band ... asked of ...` line after it (`pin_film_host::place_the_pin_in_the_band`,
+            // called by `pin_drag::begin_pin_drag`) was taken by an arm above the media. Logs the
+            // point, pinned/answered/dragging and the chrome caption/bar flags.
             let (answered, dragging, chrome) = {
                 let answered = pinned()
                     && unsafe { press_the_pin(hwnd, x, y, &Win32PinWindow, !pin_is_focused()) };
@@ -839,30 +745,27 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            // A find bar that is up is the first thing a hand on the page can land on: the card floats
-            // over the page's top-right corner, so a press inside it is the card's rather than the
-            // page's, and nothing under it was what the hand meant (see `text_find::press`).
+            // Find bar card floats over the page's top-right corner: a press it holds
+            // (`text_find::press`: records the press on the card and never reaches the page
+            // below) is answered here.
             if text_find::press(x, y) {
-                // A press on one of the card's controls is held until it is let go of, and the pointer
-                // is taken for as long as that lasts: a hand that slides off the card still lets go of
-                // the button it pressed, rather than leaving it lit under a pointer that is somewhere
-                // else (see `text_find::release`). A press in the query is held for the same reason: a
-                // drag grows the selection and the release is what ends it (see `text_find::drag`).
+                // Capture while a card control or the query is held
+                // (`text_find::a_control_is_held`), so a hand that slides off the card still
+                // releases here (`text_find::release`); a query press also starts a drag
+                // (`text_find::drag`).
                 if text_find::a_control_is_held() {
                     let _ = SetCapture(hwnd);
                 }
-                // A press in the query has moved the caret without asking for a search, so nothing
-                // else on this tick is going to paint it: the card is drawn again here rather than
-                // left showing the caret it had before the hand landed.
+                // A query press moves the caret without changing the query, so no other repaint is
+                // owed; draw the caret now.
                 render_layered_preview(hwnd);
                 return LRESULT(0);
             }
 
-            // A press on the scrollbar starts a drag from where it landed, so the
-            // thumb follows the pointer from the first click. Anywhere else, a
-            // press on a text preview starts a selection. What the media's own handlers are
-            // given is the point inside the frame, which for a pinned window begins below the
-            // caption (see `media_point`).
+            // Media handlers get the frame point (`media_point`, caption subtracted): inside the
+            // scrollbar track a press starts a scrollbar drag (capture + immediate scroll);
+            // elsewhere on a text preview it starts a selection (capture + repaint). See
+            // `pointer::text_scroll_drag_target`, `text_selection::begin_text_selection`.
             let (media_x, media_y) = media_point(x, y);
             if let Some(first_line) = text_scroll_drag_target(media_x, media_y) {
                 set_text_scroll_dragging(true);
@@ -875,9 +778,8 @@ pub(super) unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            // The rest of a drag a model's band owns: the window that took the down posts the moves, and
-            // ends it on the level of the button where the release was the engine's (see
-            // `f3d_player::answer_a_models_band`).
+            // Model band drag: moves come only from the window that took the down and end when the
+            // button level is up (`f3d_player::answer_a_models_band`).
             if pinned() {
                 if let Some(answer) =
                     unsafe { f3d_player::answer_a_models_band(hwnd, msg, wparam, lparam) }
@@ -889,10 +791,8 @@ pub(super) unsafe extern "system" fn window_proc(
             if pinned() {
                 pinned_mouse_move(hwnd, x, y);
             }
-            // A drag in the find bar's query is answered before the page's own selection, and only
-            // where the card really took the press: the selection grows to the place under the
-            // pointer, and the card is drawn again only where that place changed (see
-            // `text_find::drag`).
+            // Find bar query drag: only where the card took the press; repaint only when the caret
+            // moved (`text_find::drag`).
             if text_find::drag(x) {
                 render_layered_preview(hwnd);
             }
@@ -907,9 +807,8 @@ pub(super) unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            // The release that ends a model's drag is posted on and answered here, whatever window holds
-            // the pointer, so the pin's own arms never see the end of a press it did not take (see
-            // `f3d_player::answer_a_models_band`).
+            // Release ending a model-band drag is answered here whatever window holds the pointer,
+            // before the pin's own arms (`f3d_player::answer_a_models_band`).
             if pinned() {
                 if let Some(answer) =
                     unsafe { f3d_player::answer_a_models_band(hwnd, msg, wparam, lparam) }
@@ -918,11 +817,10 @@ pub(super) unsafe extern "system" fn window_proc(
                 }
             }
             let (x, y) = message_point(lparam);
-            // A press the find bar's card answered is released here, before the pin's own arms: the
-            // card owns the press from the moment it takes it, and a chevron held down stops where it
-            // got to. The capture the press took is given back here rather than left to the arm below,
-            // which this answer returns before — the same `GetCapture` guard, for the same reason (see
-            // `release_pin_capture`).
+            // Find-bar card release comes before the pin's own arms: the card owns the press, a
+            // chevron hold stops here, and the capture the press took is returned before
+            // `pinned_release` can see it (`text_find::release`, then `release_pin_capture`,
+            // repaint, swallow).
             if text_find::release() {
                 release_pin_capture(hwnd);
                 render_layered_preview(hwnd);
@@ -934,29 +832,21 @@ pub(super) unsafe extern "system" fn window_proc(
             if set_text_scroll_dragging(false) || end_text_selection() {
                 let _ = ReleaseCapture();
             }
-            // **The last resort, and the only writer on this road.** The arms above own the presses
-            // they answer, and an arm with nothing armed does not touch the pointer at all — so
-            // this is where the capture is given back, once, for a press no arm owns: the pin
-            // rebuilt under the hand, the teardown, the watchdog, a press that reached a window
-            // whose pin is gone. It runs after `pinned_release` has returned, which is what keeps
-            // it from preempting an arm, and it is guarded by `GetCapture`, so it is a no-op
-            // unless this window really is holding the pointer — and if it is, every mouse message
-            // on the desktop is arriving here instead of at whatever it was aimed at, which is the
-            // dead window a leaked capture looks like (see `release_pin_capture`).
+            // Last-resort capture release, after every owning arm declined (`pinned_release`):
+            // guarded by `GetCapture() == hwnd` (`pin_geometry::release_pin_capture`), it frees a
+            // capture no arm owns (pin rebuilt under the hand, teardown, watchdog, pin already gone).
+            // A leaked capture routes every desktop mouse message to this window.
             release_pin_capture(hwnd);
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
-            // A press the find bar's card took is over when the pointer is taken away from this window:
-            // a chevron that never sees its release would step for as long as the bar is up, a drag
-            // would go on growing a selection with nobody holding it, and the card would draw a button
-            // held under a hand that is no longer on it (see `text_find::release`).
+            // Capture lost: release any find-card press/hold so no chevron keeps stepping, no query
+            // drag keeps growing and no button stays drawn held (`text_find::release`).
             if text_find::release() {
                 render_layered_preview(hwnd);
             }
-            // **Who took the pointer, while a hand still held it**: a drag that neither moved nor
-            // clicked is a drag nobody's messages were carrying, and the window named here is the one
-            // that took them (see `pin_capture_lost`). `lParam` is the window gaining the capture.
+            // Trace who took the pointer while a pin drag is in hand (`lParam` = gaining window;
+            // `pin_drag::pin_is_dragging`, `pin_drag::left_button_down` is the hook-published level).
             if pinned() && pin_is_dragging() {
                 note_pin_trace!(
                     "the pointer was taken from the pin while a drag was in hand, by {:?} (button down {})",
@@ -964,50 +854,43 @@ pub(super) unsafe extern "system" fn window_proc(
                     left_button_down() as u8
                 );
             }
-            // Whatever a pinned window was doing with the pointer is over: a capture lost to
-            // another window is a drag that is not coming back, and one this app released itself
-            // is its own road's to finish (see `pin_capture_lost`).
+            // Settle every captured pin gesture (`pin_drag::pin_capture_lost`): `ReleaseCapture`
+            // re-enters here synchronously from this app's own release roads (which took their state
+            // first); a foreign capture loss clears the drag unless the button is still down.
             pin_capture_lost(&Win32PinWindow);
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
-            // A right-click on a pinned window asks for the window's own menu, at
-            // the point it was asked for: a sound's card carries the card's own rows
-            // and every other kind the rows a bubble's menu holds (see
-            // `pinned_menu_paint`). The menu is the preview's own, so the press does
-            // not dismiss the preview; a right-click on anything else is left to the
-            // default procedure — a hover's window has no menu, and the text
-            // preview's own opens on the release below.
+            // Right-click on a pin: the window's own card menu at the asked point (card rows:
+            // `pin_menu::pinned_menu_paint` gives a sound card `menu_rows`, other kinds page-own
+            // rows plus `bubble_menu_chrome_rows`). The press does not dismiss the preview. Not
+            // pinned (hover): falls to `DefWindowProcW`; a hover text preview's own menu opens on
+            // `WM_RBUTTONUP`.
             //
-            // **With `Pin Mode -> QoL` on, a plain right-click navigates instead** and the
-            // menu is `Ctrl`+right-click's, except where the press is the chrome's or
-            // the page's own: the caption, a sound's whole card, the text of a pinned
-            // page (an archive's listing included) and the band of a document handed
-            // whole to the PDF viewer always ask for the menu, a seek bar keeps its own
-            // press, and a model's picture keeps the model's (see
-            // `pin_right_click_answer`, which is the one place that answers for all of it).
+            // With `Pin Mode -> QoL -> Plain Right Click Navigates` on
+            // (`config.pin_ctrl_right_click_menu`, default off) a plain right-click navigates Body
+            // zones and Ctrl+right-click opens the menu; caption, whole sound card, pinned text
+            // page (archive listing included) and the full-mode Chromium PDF band stay the menu's,
+            // the transport bar stays the player's (`None`), and a model band is f3d's
+            // (`pin_menu::pin_right_click_answer` answers all of it).
             if pinned() {
                 let (x, y) = message_point(lparam);
-                // The point on the screen, which is the window the card's menu's panels are
-                // drawn in and the point one is asked of at.
+                // Screen point for the menu overlay window.
                 let (menu_x, menu_y) = client_to_screen(hwnd, x, y);
-                // A captured right-click aimed elsewhere while the menu is up
-                // puts it away rather than moving it: the panel belongs to the
-                // screen rather than to this window, and a point it holds no
-                // panel at is a hand that has left.
+                // Captured right-click aimed outside the open menu's rows puts the menu away
+                // rather than moving it: the panel belongs to the screen, and a point holding no
+                // row is a hand that has left (`pin_menu::pin_menu_point_is_outside`).
                 if pin_menu_is_open() && pin_menu_point_is_outside(menu_x, menu_y) {
                     close_pin_menu(hwnd);
                     return LRESULT(0);
                 }
-                // And a row the menu is not for — a film's transport bar — is left under the hand
-                // rather than answered here: what is there is the player's own strip (see
-                // `pin_right_click_page`). A right-click in the text of a pinned page is the
-                // window's own, with the page's two commands above its rows.
+                // Transport bar -> `pin_right_click_page` returns None (the player's own strip); a
+                // pinned text page -> the window's own `Text` page with its commands above the
+                // rows.
                 //
-                // **A model's band is neither**: it is f3d's pointer, so the press, the drag and
-                // the release are the engine's and this window holds no menu there at all (see
-                // `pin_band_is_the_models`). What keeps the menu reachable is the caption above
-                // the picture, which is the chrome's and answers below.
+                // Model band: f3d's pointer, so right press/drag/release are the engine's and this
+                // window keeps no menu there (`pin_menu::pin_band_is_the_models`); the caption
+                // above stays the chrome's and answers through the menu below.
                 if pin_band_is_the_models(y) {
                     unsafe { f3d_player::press_the_models_band_with(hwnd, x, y, msg) };
                     return LRESULT(0);
@@ -1023,9 +906,9 @@ pub(super) unsafe extern "system" fn window_proc(
                     pin_ctrl_right_click_menu(),
                 ) {
                     Some(PinRightClickAnswer::Menu(page)) => {
-                        // A right-click on the caption's written line — its name or the facts
-                        // after it — holds the three copy commands above the window's rows;
-                        // the rest of the caption and the media keep the page they asked for.
+                        // Caption's written line (name or facts after it) opens `CAPTION_COPY_ROWS`
+                        // (path, filename, details, rule) above the window rows; the rest of the
+                        // caption stays `Chrome` (`pin_input::pinned_caption_text_at`).
                         let page = if page == PinMenuPage::Chrome
                             && pinned_caption_text_at(x, y).is_some()
                         {
@@ -1043,16 +926,14 @@ pub(super) unsafe extern "system" fn window_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MBUTTONDOWN => {
-            // A middle press while the menu is up puts it away wherever it
-            // landed: the menu is answered press by press, and no middle press
-            // is a row's own.
+            // A middle press while the menu is up closes it wherever it landed: the menu is
+            // answered press by press and no row is a middle press's.
             if pin_menu_is_open() {
                 close_pin_menu(hwnd);
                 return LRESULT(0);
             }
-            // **And over a model's band it is the engine's**, as every press there is: f3d's own
-            // style pans by it, and this app answers nothing for a middle press on a picture but
-            // this (see `pin_band_is_the_models`).
+            // Over a model band a middle press is f3d's (pans by its own style); forwarded with
+            // `f3d_player::press_the_models_band_with`. Anywhere else it falls to `DefWindowProcW`.
             if pinned() {
                 let (x, y) = message_point(lparam);
                 if pin_band_is_the_models(y) {
@@ -1063,8 +944,7 @@ pub(super) unsafe extern "system" fn window_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MBUTTONUP => {
-            // The release that ends a middle press on a model's band, on the same road a left one
-            // ends (see `f3d_player::answer_a_models_band`).
+            // Release ending a model-band middle press (`f3d_player::answer_a_models_band`).
             if pinned() {
                 if let Some(answer) =
                     unsafe { f3d_player::answer_a_models_band(hwnd, msg, wparam, lparam) }
@@ -1075,9 +955,7 @@ pub(super) unsafe extern "system" fn window_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_RBUTTONUP => {
-            // The release that ends a right press on a model's band, which is the engine's own
-            // menu and its own drag rather than this window's (see
-            // `f3d_player::answer_a_models_band`).
+            // Release ending a model-band right press (`f3d_player::answer_a_models_band`).
             if pinned() {
                 if let Some(answer) =
                     unsafe { f3d_player::answer_a_models_band(hwnd, msg, wparam, lparam) }
@@ -1085,13 +963,10 @@ pub(super) unsafe extern "system" fn window_proc(
                     return answer;
                 }
             }
-            // The menu is the preview's own, so it opens where it was asked for,
-            // and the press that asks for it does not dismiss the preview.
             let (x, y) = message_point(lparam);
-            // A page's own `Select All` / `Copy` menu is for a text preview with no window
-            // around it, and opens on the release rather than the press: a pinned page asks
-            // the window's own menu for the same rows and the ones under them, and that menu
-            // is already up from the press (see `pin_right_click_page`).
+            // Right release for a hover text preview: its own `Select All` / `Copy` menu opens here
+            // (not on the press). A pinned page's menu (`pin_menu::pin_right_click_page` `Text` page)
+            // already opened on `WM_RBUTTONDOWN`.
             if TEXT_PREVIEW_HOLDING.load(Ordering::Acquire) && !pinned() {
                 show_text_preview_menu(hwnd, x, y);
             }
@@ -1101,32 +976,29 @@ pub(super) unsafe extern "system" fn window_proc(
             let power_event = wparam.0 as u32;
             match power_event {
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
-                    // System resumed from sleep — DWM has restarted and the
-                    // layered window's composition surface was destroyed.
-                    // Reset the preview so the next hover creates everything fresh.
-                    // A custom preview's program and host are a window and a DWM thumbnail
-                    // registration of the same compositor, so they are let go with the hover
-                    // rather than reused across the resume (see `custom_preview`).
+                    // Resume from sleep: DWM restarted and destroyed the layered window's
+                    // composition surface. Drop the custom preview (program + its DWM thumbnail
+                    // registration belong to the old compositor; `custom_preview::hide`), reset the
+                    // hover (`reset_preview_after_display_change` also hides the engine page), and
+                    // flag `RESUME_FROM_SLEEP` so the loop clears hover state for a fresh hover
+                    // (`src/ui/preview_window/event_loop.rs`).
                     custom_preview::hide();
                     reset_preview_after_display_change(hwnd);
                     RESUME_FROM_SLEEP.store(true, Ordering::Release);
                 }
                 PBT_APMSUSPEND | PBT_APMSTANDBY => {
-                    // System is going to sleep. Clean up video playback and
-                    // background decoding to avoid resource leaks.
+                    // Suspend/standby: same teardown to release players and background decode before
+                    // sleep.
                     custom_preview::hide();
                     reset_preview_after_display_change(hwnd);
                 }
                 _ => {}
             }
 
-            // A pinned preview does not survive either half of it: a suspension has already
-            // taken down every surface and every session the pin was a window onto, and what it
-            // holds is not something a resume can put back. The hook is told, and the loop takes
-            // the pin down on its next tick, which is the same path its close button takes.
-            // **A detached window is asked for its own close rather than through the tray's
-            // ask**, which a window of its own deliberately spends without acting on it — else
-            // the reset above would leave it standing hidden with no media behind it.
+            // A pin does not survive either half of the power event: the reset above hides its
+            // surfaces and drops its media, so end it through `close_asked_of_the_window` (detached
+            // -> `PinCommand::Close`; otherwise `request_pin_end()` -> `crate::app::seam::PIN_END_REQUESTED`
+            // -> the loop ends it with `Reason::Asked` on its next tick).
             if pinned() {
                 close_asked_of_the_window();
             }
@@ -1139,12 +1011,12 @@ pub(super) unsafe extern "system" fn window_proc(
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
-        // **The Shell's ask for the still of this window's taskbar button, while the window is down.** A
-        // pin that stands in a window of its own wears its own button, and a button whose window has been
-        // put away has no composition for the Shell to freeze — the picture the collapse took is what is
-        // handed over instead (see `pin_taskbar_mirror::answer_a_thumbnail_ask`). The same procedure is the
-        // hover's, and a hover answers nothing here: no picture is ever held for one, and an ask with
-        // nothing to hand it leaves the Shell its own fallback rather than anything this app draws.
+        // `WM_DWMSENDICONICTHUMBNAIL` / `WM_DWMSENDICONICLIVEPREVIEWBITMAP`: Shell asks for a taskbar
+        // button's still (iconic thumbnail / Aero Peek) while the window is down.
+        // `pin_taskbar_mirror::answer_a_thumbnail_ask` / `answer_a_live_preview_ask` hand over
+        // `PIN_PICTURE` (captured while the pin window is still visible, before collapse); with no
+        // picture held (always on the hover window) they call nothing and the Shell keeps its own
+        // fallback.
         windows::Win32::UI::WindowsAndMessaging::WM_DWMSENDICONICTHUMBNAIL => {
             pin_taskbar_mirror::answer_a_thumbnail_ask(hwnd, lparam)
         }
